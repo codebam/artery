@@ -118,6 +118,7 @@ pub struct ArteryRuntime {
     pub dmabuf_surface_opaque: Map<u64, bool> = Map.new()
     pub dmabuf_tex_by_buf: Map<u64, u64> = Map.new()
     pub dmabuf_buf_client: Map<u64, u64> = Map.new()
+    pub dmabuf_retired_texs: Vec<u64> = []
     pub fifo_surface_by_obj: Map<u64, u64> = Map.new()
     pub fifo_pending_set_barrier: Map<u64, bool> = Map.new()
     pub fifo_pending_wait_barrier: Map<u64, bool> = Map.new()
@@ -1689,12 +1690,16 @@ priv fn ArteryRuntime.dispatch_pointer_button(
             state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$cvid}", false)
             if state.views.find_index(cvid) is .Some(vidx) {
                 let cv = state.views.items[vidx]
-                if cv.is_x11 && cv.x11_win != 0u32 && rt.x11wm.is_some() {
+                if rt.x11wm.is_some() {
                     let taken = rt.x11wm.clone()
                     rt.x11wm = .None
                     if taken is .Some(wm_in) {
                         let wm = wm_in.clone()
-                        wm.set_focus(vein.xwayland.FocusTarget.X11 { window: cv.x11_win }, 0u32)
+                        if cv.is_x11 && cv.x11_win != 0u32 {
+                            wm.set_focus(vein.xwayland.FocusTarget.X11 { window: cv.x11_win }, 0u32)
+                        } else {
+                            wm.set_focus(vein.xwayland.FocusTarget.None, 0u32)
+                        }
                         rt.x11wm = .Some(move wm)
                     }
                 }
@@ -5073,6 +5078,10 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 }
                 rt.syncobj_release_surface(r.obj_id)
                 rt.clear_fifo_surface(r.obj_id)
+                let _ = rt.dmabuf_surfaces.remove(r.obj_id)
+                let _ = rt.dmabuf_surface_dims.remove(r.obj_id)
+                let _ = rt.dmabuf_surface_opaque.remove(r.obj_id)
+                rt.gc_retired_dmabuf_texs()
                 let kept_a: Vec<(u64, u64, u64)> = []
                 let drop_tls: Vec<u64> = []
                 for ai in 0..rt.surface_pending_acquire.len() {
@@ -5982,23 +5991,42 @@ priv fn ArteryRuntime.import_or_get_dmabuf_tex(
     .None
 }
 
+priv fn ArteryRuntime.is_dmabuf_tex_displayed(rt: ArteryRuntime, tid: u64) -> bool {
+    for entry in rt.dmabuf_surfaces.entries() {
+        if entry.1 == tid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ArteryRuntime.gc_retired_dmabuf_texs(mut rt: ArteryRuntime) needs { vein.render.VeinRenderSys } {
+    if rt.dmabuf_retired_texs.is_empty() {
+        return
+    }
+    let keep: Vec<u64> = []
+    for i in 0..rt.dmabuf_retired_texs.len() {
+        let tid = rt.dmabuf_retired_texs[i]
+        if rt.is_dmabuf_tex_displayed(tid) {
+            keep.push(tid)
+        } else if rt.vk is .Some(vk) {
+            vk.destroy_texture(vein.render.TextureId.new(tid))
+        } else if rt.gles is .Some(gles) {
+            gles.destroy_texture(vein.render.TextureId.new(tid))
+        }
+    }
+    rt.dmabuf_retired_texs = move keep
+}
+
 priv fn ArteryRuntime.destroy_cached_dmabuf_buf(mut rt: ArteryRuntime, buf_id: u64) needs { vein.render.VeinRenderSys } {
     let _ = rt.dmabuf_buf_client.remove(buf_id)
     if rt.dmabuf_tex_by_buf.remove(buf_id) is .Some(tid) {
-        // Detach any surface still referencing this texture before destroying it.
-        let drop_surfs: Vec<u64> = []
-        for entry in rt.dmabuf_surfaces.entries() {
-            if entry.1 == tid {
-                drop_surfs.push(entry.0)
-            }
-        }
-        for i in 0..drop_surfs.len() {
-            let sid = drop_surfs[i]
-            let _ = rt.dmabuf_surfaces.remove(sid)
-            let _ = rt.dmabuf_surface_dims.remove(sid)
-            let _ = rt.dmabuf_surface_opaque.remove(sid)
-        }
-        if rt.vk is .Some(vk) {
+        // Per Wayland spec, a client may destroy a wl_buffer while its wl_surface
+        // remains mapped showing that content; keep the imported texture alive until
+        // the surface commits a replacement buffer, null-attaches, or is destroyed.
+        if rt.is_dmabuf_tex_displayed(tid) {
+            rt.dmabuf_retired_texs.push(tid)
+        } else if rt.vk is .Some(vk) {
             vk.destroy_texture(vein.render.TextureId.new(tid))
         } else if rt.gles is .Some(gles) {
             gles.destroy_texture(vein.render.TextureId.new(tid))
@@ -6006,7 +6034,21 @@ priv fn ArteryRuntime.destroy_cached_dmabuf_buf(mut rt: ArteryRuntime, buf_id: u
     }
 }
 
-priv fn ArteryRuntime.destroy_cached_dmabuf_client(mut rt: ArteryRuntime, client_id: u64) needs { vein.render.VeinRenderSys } {
+priv fn ArteryRuntime.destroy_cached_dmabuf_client(mut rt: ArteryRuntime, client_id: u64) needs { vein.VeinSys, vein.render.VeinRenderSys } {
+    // Detach any surfaces owned by the disconnecting client first so their textures can be freed immediately.
+    let drop_surfs: Vec<u64> = []
+    for entry in rt.dmabuf_surfaces.entries() {
+        let scid = rt.surface_client_id(entry.0)
+        if scid == 0u64 || scid == client_id {
+            drop_surfs.push(entry.0)
+        }
+    }
+    for i in 0..drop_surfs.len() {
+        let sid = drop_surfs[i]
+        let _ = rt.dmabuf_surfaces.remove(sid)
+        let _ = rt.dmabuf_surface_dims.remove(sid)
+        let _ = rt.dmabuf_surface_opaque.remove(sid)
+    }
     let drop_bufs: Vec<u64> = []
     for entry in rt.dmabuf_buf_client.entries() {
         if entry.1 == client_id {
@@ -6016,6 +6058,7 @@ priv fn ArteryRuntime.destroy_cached_dmabuf_client(mut rt: ArteryRuntime, client
     for i in 0..drop_bufs.len() {
         rt.destroy_cached_dmabuf_buf(drop_bufs[i])
     }
+    rt.gc_retired_dmabuf_texs()
 }
 
 priv fn ArteryRuntime.clear_fifo_surface(mut rt: ArteryRuntime, surf_id: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys } {
@@ -6106,8 +6149,12 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
         copied_buf_id = buf_id
         if rt.compositor.get_single_pixel(buf_id) is .Some((sr, sg, sb, sa)) {
             rt.single_pixel_surfaces.insert(surf_id, (sr, sg, sb, sa))
+            let _ = rt.dmabuf_surfaces.remove(surf_id)
+            let _ = rt.dmabuf_surface_dims.remove(surf_id)
+            let _ = rt.dmabuf_surface_opaque.remove(surf_id)
             rt.lc.surface_has_committed_buf.insert(surf_id, true)
             committed_sp = true
+            rt.gc_retired_dmabuf_texs()
             if sync_rel.is_none() {
                 vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
             }
@@ -6118,6 +6165,7 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
                 rt.dmabuf_surface_opaque.insert(surf_id, vein.render.fourcc_is_opaque(dbuf.format))
                 rt.lc.surface_has_committed_buf.insert(surf_id, true)
                 committed_dmabuf = true
+                rt.gc_retired_dmabuf_texs()
             }
             if sync_rel.is_none() {
                 vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
@@ -6173,6 +6221,7 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
         let _ = rt.dmabuf_surface_dims.remove(surf_id)
         let _ = rt.dmabuf_surface_opaque.remove(surf_id)
         let _ = rt.lc.surface_has_committed_buf.remove(surf_id)
+        rt.gc_retired_dmabuf_texs()
     } else if !is_lock_surf && !null_attach && copied_opt.is_none() && !committed_sp && !committed_dmabuf && rt.find_surface_pixels(surf_id).is_none() && rt.dmabuf_surfaces.get_cloned(surf_id).is_none() && rt.single_pixel_surfaces.get_cloned(surf_id).is_none() {
         for ti in 0..rt.handlers.xdg.toplevels.len() {
             let tl_rec = rt.handlers.xdg.toplevels[ti]
@@ -6200,6 +6249,10 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
     let committed_shm = false
     if copied_opt is .Some(res) {
         committed_shm = true
+        let _ = rt.dmabuf_surfaces.remove(surf_id)
+        let _ = rt.dmabuf_surface_dims.remove(surf_id)
+        let _ = rt.dmabuf_surface_opaque.remove(surf_id)
+        rt.gc_retired_dmabuf_texs()
         rt.lc.surface_has_committed_buf.insert(surf_id, true)
         if rt.vk.is_some() || rt.gles.is_some() {
             let drm_fmt = if res.meta.format == 0u32 {
