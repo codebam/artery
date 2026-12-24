@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
@@ -307,6 +308,155 @@ int32_t artery_sys_pam_service_exists(const char *service) {
         return 0;
     }
     return access(path, R_OK) == 0 ? 1 : 0;
+}
+
+/* ---- Non-blocking serialized PAM worker thread ---- */
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int started;
+    int busy;
+    int has_job;
+    int has_result;
+    uint64_t job_gen;
+    char job_service[64];
+    char job_user[256];
+    char *job_password;
+    uint64_t res_gen;
+    int32_t res_ok;
+    char res_err[512];
+} ArteryPamAsyncState;
+
+static ArteryPamAsyncState g_pam_async = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .cv = PTHREAD_COND_INITIALIZER,
+    .started = 0,
+    .busy = 0,
+    .has_job = 0,
+    .has_result = 0,
+    .job_gen = 0,
+    .job_password = NULL,
+    .res_gen = 0,
+    .res_ok = 0,
+};
+
+static void *artery_pam_worker_main(void *arg) {
+    (void)arg;
+    ArteryPamHandle *handle = NULL;
+    char open_err[512] = {0};
+    for (;;) {
+        pthread_mutex_lock(&g_pam_async.mu);
+        while (!g_pam_async.has_job) {
+            pthread_cond_wait(&g_pam_async.cv, &g_pam_async.mu);
+        }
+        uint64_t gen = g_pam_async.job_gen;
+        char service[64];
+        char user[256];
+        memcpy(service, g_pam_async.job_service, sizeof(service));
+        memcpy(user, g_pam_async.job_user, sizeof(user));
+        char *pw = g_pam_async.job_password;
+        g_pam_async.job_password = NULL;
+        g_pam_async.has_job = 0;
+        pthread_mutex_unlock(&g_pam_async.mu);
+
+        char err[512] = {0};
+        int32_t ok = 0;
+        if (!handle) {
+            handle = artery_pam_open(open_err, sizeof(open_err));
+        }
+        if (!handle) {
+            write_err(err, sizeof(err), open_err[0] ? open_err : "failed to open libpam.so.0");
+            ok = 0;
+        } else {
+            int32_t rc = artery_pam_authenticate(handle, service, user, pw ? pw : "", err, sizeof(err));
+            ok = (rc == 0) ? 1 : 0;
+        }
+        if (pw) {
+            artery_sys_zero(pw, strlen(pw));
+            free(pw);
+        }
+
+        pthread_mutex_lock(&g_pam_async.mu);
+        g_pam_async.res_gen = gen;
+        g_pam_async.res_ok = ok;
+        memcpy(g_pam_async.res_err, err, sizeof(g_pam_async.res_err));
+        g_pam_async.has_result = 1;
+        g_pam_async.busy = 0;
+        pthread_mutex_unlock(&g_pam_async.mu);
+    }
+    return NULL;
+}
+
+int32_t artery_pam_async_submit(
+    uint64_t generation,
+    const char *service,
+    const char *user,
+    const char *password
+) {
+    if (!service || !user || !password) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&g_pam_async.mu);
+    if (g_pam_async.busy || g_pam_async.has_job || g_pam_async.has_result) {
+        pthread_mutex_unlock(&g_pam_async.mu);
+        return 1;
+    }
+    if (!g_pam_async.started) {
+        pthread_t tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        int trc = pthread_create(&tid, &attr, artery_pam_worker_main, NULL);
+        pthread_attr_destroy(&attr);
+        if (trc != 0) {
+            pthread_mutex_unlock(&g_pam_async.mu);
+            return -trc;
+        }
+        g_pam_async.started = 1;
+    }
+    size_t pw_len = strlen(password);
+    char *pw_copy = (char *)malloc(pw_len + 1);
+    if (!pw_copy) {
+        pthread_mutex_unlock(&g_pam_async.mu);
+        return -ENOMEM;
+    }
+    memcpy(pw_copy, password, pw_len + 1);
+    g_pam_async.job_gen = generation;
+    snprintf(g_pam_async.job_service, sizeof(g_pam_async.job_service), "%s", service);
+    snprintf(g_pam_async.job_user, sizeof(g_pam_async.job_user), "%s", user);
+    g_pam_async.job_password = pw_copy;
+    g_pam_async.busy = 1;
+    g_pam_async.has_job = 1;
+    pthread_cond_signal(&g_pam_async.cv);
+    pthread_mutex_unlock(&g_pam_async.mu);
+    return 0;
+}
+
+int32_t artery_pam_async_poll(
+    uint64_t *out_generation,
+    int32_t *out_ok,
+    char *err_buf,
+    size_t err_cap
+) {
+    pthread_mutex_lock(&g_pam_async.mu);
+    if (!g_pam_async.has_result) {
+        pthread_mutex_unlock(&g_pam_async.mu);
+        return 0;
+    }
+    if (out_generation) *out_generation = g_pam_async.res_gen;
+    if (out_ok) *out_ok = g_pam_async.res_ok;
+    write_err(err_buf, err_cap, g_pam_async.res_err);
+    g_pam_async.has_result = 0;
+    pthread_mutex_unlock(&g_pam_async.mu);
+    return 1;
+}
+
+int32_t artery_pam_async_in_flight(void) {
+    pthread_mutex_lock(&g_pam_async.mu);
+    int32_t active = (g_pam_async.busy || g_pam_async.has_job || g_pam_async.has_result) ? 1 : 0;
+    pthread_mutex_unlock(&g_pam_async.mu);
+    return active;
 }
 
 /* ---- UNIX domain sockets & peer credentials ---- */

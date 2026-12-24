@@ -132,6 +132,49 @@ pub fn PamAuthenticator.close(mut r#self: PamAuthenticator) needs { artery.sys.A
     }
 }
 
+/// Submit password verification to the serialized background PAM worker thread.
+/// Returns `.None` if queued (or dropped because another check is already in flight),
+/// or `.Some(verdict)` on immediate local error (e.g. unknown current user).
+pub fn PamAuthenticator.submit_async(mut r#self: PamAuthenticator, generation: u64, password: str) -> Option<PamVerdict> needs { artery.sys.ArterySys } {
+    let user = match artery.sys.get_current_user() {
+        .Some(u) => u
+        .None => return .Some(PamVerdict { generation, ok: false, message: .Some("no current user to authenticate") }),
+    }
+    r#self.service_name = select_pam_service()
+    let rc = provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(r#self.service_name) catch { std.Malformed { .. } => c"login" }
+        let cu = std.ffi.CStr.from_str(user) catch { std.Malformed { .. } => c"" }
+        let cp = std.ffi.CStr.from_str(password) catch { std.Malformed { .. } => c"" }
+        artery.sys.ArterySys.pam_async_submit(generation, cs, cu, cp)
+    }
+    if rc < 0 {
+        return .Some(PamVerdict { generation, ok: false, message: .Some("failed to start PAM worker") })
+    }
+    .None
+}
+
+/// Poll for a completed background PAM authentication verdict.
+pub fn PamAuthenticator.poll_async(r#self: PamAuthenticator) -> Option<PamVerdict> needs { artery.sys.ArterySys } {
+    let gen_buf: [u64; 1] = [0u64]
+    let ok_buf: [i32; 1] = [0i32]
+    let err_buf: Vec<u8> = Vec.filled(512, 0)
+    let ready = artery.sys.ArterySys.pam_async_poll(mut gen_buf, mut ok_buf, mut err_buf, 512)
+    if ready == 0 {
+        return .None
+    }
+    if ok_buf[0] != 0 {
+        .Some(PamVerdict { generation: gen_buf[0], ok: true, message: .None })
+    } else {
+        let msg = artery.sys.cbuf_to_str(err_buf.view_of())
+        let m = if msg.is_empty() { "authentication failed" } else { msg }
+        .Some(PamVerdict { generation: gen_buf[0], ok: false, message: .Some(m) })
+    }
+}
+
+pub fn PamAuthenticator.in_flight(r#self: PamAuthenticator) -> bool needs { artery.sys.ArterySys } {
+    artery.sys.ArterySys.pam_async_in_flight() != 0
+}
+
 /// Complete lock & power state matching `crates/viewport/src/state/lock_power.rs`.
 pub struct LockPowerState {
     pub mode: LockMode = .BuiltIn

@@ -473,6 +473,8 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             || !state.fade.popup_fades.is_empty()
         {
             4i32
+        } else if state.lock_power.auth.in_flight() {
+            20i32
         } else {
             250i32
         }
@@ -665,26 +667,58 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             }
             rt.display.flush()
         }
-        if ipc_due || !pending.is_empty() {
+        if ipc_due || !pending.is_empty() || state.ipc.has_pending_tx() {
             state.ipc.flush_and_reap(now_ms)
         }
         if !rt.xw.pending_reads.is_empty() {
             rt.poll_xw_pending_reads(now_ms)
         }
+        let pam_verdict: Option<artery.state.lock_power.PamVerdict> = .None
         if state.pending_unlock.clone() is .Some((ugen, upw)) {
             state.pending_unlock = .None
-            let v = state.lock_power.auth.verify(ugen, upw)
-            if v.ok {
-                state.lock_power.unlock()
-                artery.sys.log_err("session unlocked")
-                state.ipc.broadcast("{\"type\":\"session.unlock\",\"generation\":$ugen}", false)
-                rt.mark_all_outputs_dirty()
-                state.needs_render = true
-            } else {
-                let umsg = v.message ?? "authentication failed"
-                state.ipc.broadcast("{\"type\":\"session.lock.error\",\"generation\":$ugen,\"message\":\"$umsg\"}", false)
+            pam_verdict = state.lock_power.auth.submit_async(ugen, upw)
+        }
+        if pam_verdict.is_none() {
+            pam_verdict = state.lock_power.auth.poll_async()
+        }
+        if pam_verdict is .Some(v) {
+            let ugen = v.generation
+            if state.lock_power.locked && state.lock_power.lock_owned_by_shell && ugen == state.lock_power.lock_generation {
+                if v.ok {
+                    state.lock_power.unlock()
+                    rt.handlers.session_lock.unlock_from_builtin()
+                    artery.sys.log_err("session unlocked")
+                    state.ipc.broadcast("{\"type\":\"session.unlock\",\"generation\":$ugen}", false)
+                    // Restore keyboard focus to previously focused view if still mapped & visible.
+                    if state.focused_view_id > 0u32 {
+                        if state.views.find_index(state.focused_view_id) is .Some(fidx) {
+                            let fv = state.views.items[fidx]
+                            if fv.mapped && fv.visible && !fv.minimized && fv.surface_id != 0u64 {
+                                rt.focus_wl_surface(fv.surface_id)
+                                if rt.x11wm.is_some() {
+                                    let taken = rt.x11wm.clone()
+                                    rt.x11wm = .None
+                                    if taken is .Some(wm_in) {
+                                        let wm = wm_in.clone()
+                                        if fv.is_x11 && fv.x11_win != 0u32 {
+                                            wm.set_focus(vein.xwayland.FocusTarget.X11 { window: fv.x11_win }, 0u32)
+                                        } else {
+                                            wm.set_focus(vein.xwayland.FocusTarget.None, 0u32)
+                                        }
+                                        rt.x11wm = .Some(move wm)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    rt.mark_all_outputs_dirty()
+                    state.needs_render = true
+                } else {
+                    let umsg = artery.runtime.escape_json(v.message ?? "authentication failed")
+                    state.ipc.broadcast("{\"type\":\"session.lock.error\",\"generation\":$ugen,\"message\":\"$umsg\"}", false)
+                }
+                state.ipc.flush_and_reap(now_ms)
             }
-            state.ipc.flush_and_reap(now_ms)
         }
 
         // Poll XWayland WM events only when xwayland fd woke, dirty, or periodic fallback (8ms).
@@ -759,7 +793,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
         artery.ipc.settle.settle(mut state)
         if state.needs_render {
-            if state.lock_power.locked {
+            if state.lock_power.locked && state.lock_power.lock_owned_by_shell {
                 let shell_connected = false
                 for ci in 0..state.ipc.clients.len() {
                     if !state.ipc.clients[ci].dead && state.ipc.clients[ci].is_shell {
@@ -768,7 +802,12 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                     }
                 }
                 if shell_connected {
+                    let was_drawing = state.lock_power.is_drawing()
                     state.lock_power.on_frame_presented()
+                    if !was_drawing && state.lock_power.is_drawing() {
+                        rt.handlers.session_lock.builtin_drawing = true
+                        rt.mark_all_outputs_dirty()
+                    }
                 }
             }
             if rt.nested.is_some() {
@@ -776,6 +815,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             }
             let drm_done = rt.present_drm(state)
             state.needs_render = !drm_done
+        }
+        if state.ipc.has_pending_tx() {
+            state.ipc.flush_and_reap(now_ms)
         }
         if !rt.dbus_state.pw_streams.is_empty() && (last_sc_ns == 0u64 || now_ns >= last_sc_ns + artery.runtime_dbus.SCREENCAST_MIN_INTERVAL_NS) {
             last_sc_ns = now_ns

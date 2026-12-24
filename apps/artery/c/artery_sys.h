@@ -50,6 +50,26 @@ int32_t artery_sys_current_user(char *out_buf, size_t out_cap);
 /* Return 1 if /etc/pam.d/<service> exists and is readable, 0 otherwise. */
 int32_t artery_sys_pam_service_exists(const char *service);
 
+/* Non-blocking single-worker PAM authentication (keeps compositor loop smooth during pam_fail_delay).
+ * submit returns 0 if queued, 1 if another attempt is already in flight, <0 on error. */
+int32_t artery_pam_async_submit(
+    uint64_t generation,
+    const char *service,
+    const char *user,
+    const char *password
+);
+
+/* Poll for a completed async PAM verdict. Returns 1 if a result was popped, 0 if none ready. */
+int32_t artery_pam_async_poll(
+    uint64_t *out_generation,
+    int32_t *out_ok,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Return 1 if an async PAM check is currently running or has an unpolled result. */
+int32_t artery_pam_async_in_flight(void);
+
 /* Create connected AF_UNIX SOCK_STREAM|SOCK_CLOEXEC socket pair.
  * Writes fd0, fd1 into out_fds[2]. Returns 0 on success or -errno. */
 int32_t artery_sys_socketpair(int32_t *out_fds);
