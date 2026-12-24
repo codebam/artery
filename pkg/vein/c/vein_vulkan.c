@@ -62,6 +62,7 @@ typedef struct {
     VkDeviceMemory mem[VEIN_VK_MAX_PLANES];
     uint32_t mem_count;
     VkImageView view;
+    VkDescriptorSet cached_ds;
     uint32_t width;
     uint32_t height;
     uint32_t fourcc;
@@ -81,6 +82,8 @@ typedef struct {
     VkCommandBuffer cmd_buf;
     VkFence fence;
     VkDescriptorPool desc_pool;
+    VkDescriptorPool tex_desc_pool;
+    uint8_t desc_pool_dirty;
     VkPhysicalDeviceMemoryProperties mem_props;
     char dev_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 
@@ -158,6 +161,10 @@ typedef struct {
     void        *rb_mapped;
     VkDeviceSize rb_cap;
     int          rb_coherent;
+    VkBuffer     up_buf;
+    VkDeviceMemory up_mem;
+    void        *up_mapped;
+    VkDeviceSize up_cap;
 } VkCtx;
 
 static VkCtx g_vk_ctxs[MAX_VK_CTXS];
@@ -910,6 +917,21 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
         return 0u;
     }
 
+    VkDescriptorPoolSize tex_pool_sz;
+    tex_pool_sz.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    tex_pool_sz.descriptorCount = MAX_VK_TEXS;
+    VkDescriptorPoolCreateInfo tdpci;
+    memset(&tdpci, 0, sizeof(tdpci));
+    tdpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    tdpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    tdpci.maxSets = MAX_VK_TEXS;
+    tdpci.poolSizeCount = 1;
+    tdpci.pPoolSizes = &tex_pool_sz;
+    if (vkCreateDescriptorPool(c->dev, &tdpci, NULL, &c->tex_desc_pool) != VK_SUCCESS) {
+        c->tex_desc_pool = VK_NULL_HANDLE;
+    }
+    c->desc_pool_dirty = 0;
+
     if (init_vk_pipelines(c) != 0) {
         vein_vk_destroy(vk_mk_h((c->gen + 1u) ? (c->gen + 1u) : 1u, slot));
         return 0u;
@@ -935,6 +957,14 @@ void vein_vk_destroy(uint64_t ctx_id) {
     if (c->rb_buf) { vkDestroyBuffer(c->dev, c->rb_buf, NULL); c->rb_buf = VK_NULL_HANDLE; }
     c->rb_cap = 0;
     c->rb_coherent = 0;
+
+    if (c->up_mapped && c->up_mem) {
+        vkUnmapMemory(c->dev, c->up_mem);
+        c->up_mapped = NULL;
+    }
+    if (c->up_mem) { vkFreeMemory(c->dev, c->up_mem, NULL); c->up_mem = VK_NULL_HANDLE; }
+    if (c->up_buf) { vkDestroyBuffer(c->dev, c->up_buf, NULL); c->up_buf = VK_NULL_HANDLE; }
+    c->up_cap = 0;
 
     for (uint32_t i = 0; i < MAX_VK_TEXS; i++) {
         if (c->texs[i].in_use) {
@@ -1004,6 +1034,7 @@ void vein_vk_destroy(uint64_t ctx_id) {
     if (c->rp_load) vkDestroyRenderPass(c->dev, c->rp_load, NULL);
     if (c->rp_clear_bgra) vkDestroyRenderPass(c->dev, c->rp_clear_bgra, NULL);
     if (c->rp_load_bgra) vkDestroyRenderPass(c->dev, c->rp_load_bgra, NULL);
+    if (c->tex_desc_pool) vkDestroyDescriptorPool(c->dev, c->tex_desc_pool, NULL);
     if (c->desc_pool) vkDestroyDescriptorPool(c->dev, c->desc_pool, NULL);
     if (c->fence) vkDestroyFence(c->dev, c->fence, NULL);
     if (c->cmd_pool) vkDestroyCommandPool(c->dev, c->cmd_pool, NULL);
@@ -1659,6 +1690,76 @@ static int create_staging_buf(VkCtx *c, VkDeviceSize size, VkBufferUsageFlags us
     return 0;
 }
 
+static int ensure_upload_buf(VkCtx *c, VkDeviceSize needed) {
+    if (c->up_buf && c->up_mem && c->up_mapped && c->up_cap >= needed) {
+        return 0;
+    }
+    if (c->up_mapped && c->up_mem) {
+        vkUnmapMemory(c->dev, c->up_mem);
+        c->up_mapped = NULL;
+    }
+    if (c->up_mem) { vkFreeMemory(c->dev, c->up_mem, NULL); c->up_mem = VK_NULL_HANDLE; }
+    if (c->up_buf) { vkDestroyBuffer(c->dev, c->up_buf, NULL); c->up_buf = VK_NULL_HANDLE; }
+    c->up_cap = 0;
+    if (create_staging_buf(c, needed, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &c->up_buf, &c->up_mem) != 0) {
+        c->up_buf = VK_NULL_HANDLE;
+        c->up_mem = VK_NULL_HANDLE;
+        return -1;
+    }
+    if (vkMapMemory(c->dev, c->up_mem, 0, VK_WHOLE_SIZE, 0, &c->up_mapped) != VK_SUCCESS) {
+        vkFreeMemory(c->dev, c->up_mem, NULL);
+        vkDestroyBuffer(c->dev, c->up_buf, NULL);
+        c->up_buf = VK_NULL_HANDLE;
+        c->up_mem = VK_NULL_HANDLE;
+        c->up_mapped = NULL;
+        return -1;
+    }
+    c->up_cap = needed;
+    return 0;
+}
+
+static void alloc_tex_cached_ds(VkCtx *c, VkTexSlot *t) {
+    t->cached_ds = VK_NULL_HANDLE;
+    if (!c->tex_desc_pool || !c->dsl_tex || !t->view || t->ycbcr_idx >= 0) return;
+    VkDescriptorSetAllocateInfo ai;
+    memset(&ai, 0, sizeof(ai));
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = c->tex_desc_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &c->dsl_tex;
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return;
+    VkDescriptorImageInfo ii = { c->linear_sampler, t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet wr;
+    memset(&wr, 0, sizeof(wr));
+    wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wr.dstSet = ds;
+    wr.dstBinding = 0;
+    wr.descriptorCount = 1;
+    wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wr.pImageInfo = &ii;
+    vkUpdateDescriptorSets(c->dev, 1, &wr, 0, NULL);
+    t->cached_ds = ds;
+}
+
+static void copy_shm_rows_to_staging(uint8_t *dst, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc) {
+    size_t row = (size_t)width * 4u;
+    int force_opaque = (fourcc == DRM_FORMAT_XRGB8888 || fourcc == DRM_FORMAT_XBGR8888);
+    if (!force_opaque && stride == row) {
+        memcpy(dst, pixels, row * (size_t)height);
+        return;
+    }
+    for (uint32_t y = 0; y < height; y++) {
+        uint8_t *dst_row = dst + (size_t)y * row;
+        memcpy(dst_row, pixels + (size_t)y * (size_t)stride, row);
+        if (force_opaque) {
+            for (uint32_t x = 0; x < width; x++) {
+                dst_row[(size_t)x * 4u + 3u] = 255u;
+            }
+        }
+    }
+}
+
 uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc) {
     VkCtx *c = get_vk(ctx_id);
     if (!c || !pixels || width == 0u || height == 0u || stride < width * 4u) return 0u;
@@ -1672,28 +1773,8 @@ uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t wid
     if (idx >= MAX_VK_TEXS) return 0u;
 
     VkDeviceSize total = (VkDeviceSize)width * (VkDeviceSize)height * 4u;
-    VkBuffer sb = VK_NULL_HANDLE;
-    VkDeviceMemory sm = VK_NULL_HANDLE;
-    if (create_staging_buf(c, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sb, &sm) != 0) return 0u;
-
-    void *mapped = NULL;
-    if (vkMapMemory(c->dev, sm, 0, total, 0, &mapped) != VK_SUCCESS) {
-        vkFreeMemory(c->dev, sm, NULL);
-        vkDestroyBuffer(c->dev, sb, NULL);
-        return 0u;
-    }
-    size_t row = (size_t)width * 4u;
-    int force_opaque = (fourcc == DRM_FORMAT_XRGB8888 || fourcc == DRM_FORMAT_XBGR8888);
-    for (uint32_t y = 0; y < height; y++) {
-        uint8_t *dst_row = (uint8_t *)mapped + (size_t)y * row;
-        memcpy(dst_row, pixels + (size_t)y * (size_t)stride, row);
-        if (force_opaque) {
-            for (uint32_t x = 0; x < width; x++) {
-                dst_row[(size_t)x * 4u + 3u] = 255u;
-            }
-        }
-    }
-    vkUnmapMemory(c->dev, sm);
+    if (ensure_upload_buf(c, total) != 0) return 0u;
+    copy_shm_rows_to_staging((uint8_t *)c->up_mapped, pixels, width, height, stride, fourcc);
 
     VkTexSlot *t = &c->texs[idx];
     uint32_t old_gen = t->gen;
@@ -1703,8 +1784,6 @@ uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t wid
 
     if (create_image_2d(c, width, height, fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                         &t->image, &t->mem[0], &t->view) != 0) {
-        vkFreeMemory(c->dev, sm, NULL);
-        vkDestroyBuffer(c->dev, sb, NULL);
         return 0u;
     }
     t->mem_count = 1;
@@ -1729,7 +1808,7 @@ uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t wid
         reg.imageExtent.width = width;
         reg.imageExtent.height = height;
         reg.imageExtent.depth = 1;
-        vkCmdCopyBufferToImage(c->cmd_buf, sb, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        vkCmdCopyBufferToImage(c->cmd_buf, c->up_buf, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
 
         bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1739,16 +1818,56 @@ uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t wid
         run_oneshot_end(c);
     }
 
-    vkFreeMemory(c->dev, sm, NULL);
-    vkDestroyBuffer(c->dev, sb, NULL);
-
     t->width = width;
     t->height = height;
     t->fourcc = fourcc;
     t->format = fmt;
     t->gen = (t->gen + 1u) ? (t->gen + 1u) : 1u;
     t->in_use = 1;
+    alloc_tex_cached_ds(c, t);
     return vk_mk_h(t->gen, idx);
+}
+
+int32_t vein_vk_update_shm(uint64_t ctx_id, uint64_t tex_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc) {
+    VkCtx *c = get_vk(ctx_id);
+    VkTexSlot *t = get_tex(c, tex_id);
+    if (!c || !t || !pixels || width == 0u || height == 0u || stride < width * 4u) return -1;
+    if (t->width != width || t->height != height || t->fourcc != fourcc || t->ycbcr_idx >= 0) return -1;
+
+    VkDeviceSize total = (VkDeviceSize)width * (VkDeviceSize)height * 4u;
+    if (ensure_upload_buf(c, total) != 0) return -1;
+    copy_shm_rows_to_staging((uint8_t *)c->up_mapped, pixels, width, height, stride, fourcc);
+
+    if (run_oneshot_begin(c) != 0) return -1;
+    VkImageMemoryBarrier bar;
+    memset(&bar, 0, sizeof(bar));
+    bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bar.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bar.image = t->image;
+    bar.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    bar.subresourceRange.levelCount = 1;
+    bar.subresourceRange.layerCount = 1;
+    bar.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
+
+    VkBufferImageCopy reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    reg.imageSubresource.layerCount = 1;
+    reg.imageExtent.width = width;
+    reg.imageExtent.height = height;
+    reg.imageExtent.depth = 1;
+    vkCmdCopyBufferToImage(c->cmd_buf, c->up_buf, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+    bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
+    run_oneshot_end(c);
+    return 0;
 }
 
 uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
@@ -1939,6 +2058,7 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
     t->ycbcr_idx = ycbcr_idx;
     t->gen = (old_gen + 1u) ? (old_gen + 1u) : 1u;
     t->in_use = 1;
+    alloc_tex_cached_ds(c, t);
     return vk_mk_h(t->gen, idx);
 }
 
@@ -1946,7 +2066,13 @@ void vein_vk_destroy_texture(uint64_t ctx_id, uint64_t tex_id) {
     VkCtx *c = get_vk(ctx_id);
     VkTexSlot *t = get_tex(c, tex_id);
     if (!c || !t) return;
-    vkDeviceWaitIdle(c->dev);
+    if (c->in_frame) {
+        vkDeviceWaitIdle(c->dev);
+    }
+    if (t->cached_ds && c->tex_desc_pool) {
+        vkFreeDescriptorSets(c->dev, c->tex_desc_pool, 1, &t->cached_ds);
+        t->cached_ds = VK_NULL_HANDLE;
+    }
     if (t->view) vkDestroyImageView(c->dev, t->view, NULL);
     if (t->image) vkDestroyImage(c->dev, t->image, NULL);
     for (uint32_t m = 0; m < t->mem_count; m++) {
@@ -2087,6 +2213,11 @@ void vein_vk_clear_lut(uint64_t ctx_id) {
     }
 }
 
+int32_t vein_vk_has_lut(uint64_t ctx_id) {
+    VkCtx *c = get_vk(ctx_id);
+    return (c && c->has_lut) ? 1 : 0;
+}
+
 static void set_vp_sc(VkCtx *c, int32_t w, int32_t h) {
     VkViewport vp;
     vp.x = 0.0f;
@@ -2110,7 +2241,10 @@ int32_t vein_vk_begin_frame(uint64_t ctx_id, uint64_t target_id, float r, float 
     VkTargetSlot *t = get_target(c, target_id);
     if (!c || !t || c->in_frame) return -1;
 
-    vkResetDescriptorPool(c->dev, c->desc_pool, 0);
+    if (c->desc_pool_dirty) {
+        vkResetDescriptorPool(c->dev, c->desc_pool, 0);
+        c->desc_pool_dirty = 0;
+    }
     if (run_oneshot_begin(c) != 0) return -1;
 
     VkClearValue cv;
@@ -2155,6 +2289,7 @@ int32_t vein_vk_draw_solid(uint64_t ctx_id, const VeinVkPush *push) {
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &c->dsl_solid_lut;
         if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
+        c->desc_pool_dirty = 1;
 
         VkDescriptorImageInfo ii = { c->linear_sampler, c->lut_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         VkWriteDescriptorSet wr;
@@ -2199,6 +2334,7 @@ int32_t vein_vk_draw_texture(uint64_t ctx_id, uint64_t tex_id, const VeinVkPush 
         if (!ypipe) return -1;
         ai.pSetLayouts = &e->dsl;
         if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
+        c->desc_pool_dirty = 1;
         VkDescriptorImageInfo ii = { VK_NULL_HANDLE, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         VkWriteDescriptorSet wr;
         memset(&wr, 0, sizeof(wr));
@@ -2216,6 +2352,7 @@ int32_t vein_vk_draw_texture(uint64_t ctx_id, uint64_t tex_id, const VeinVkPush 
     } else if (c->has_lut && pipe_tex_lut) {
         ai.pSetLayouts = &c->dsl_tex_lut;
         if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
+        c->desc_pool_dirty = 1;
         VkDescriptorImageInfo ii0 = { c->linear_sampler, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         VkDescriptorImageInfo ii1 = { c->linear_sampler, c->lut_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         VkWriteDescriptorSet wr[2];
@@ -2239,18 +2376,23 @@ int32_t vein_vk_draw_texture(uint64_t ctx_id, uint64_t tex_id, const VeinVkPush 
         vkCmdPushConstants(c->cmd_buf, c->pl_tex_lut, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VeinVkPush), push);
     } else {
         if (!pipe_tex) return -1;
-        ai.pSetLayouts = &c->dsl_tex;
-        if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
-        VkDescriptorImageInfo ii = { c->linear_sampler, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-        VkWriteDescriptorSet wr;
-        memset(&wr, 0, sizeof(wr));
-        wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        wr.dstSet = ds;
-        wr.dstBinding = 0;
-        wr.descriptorCount = 1;
-        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        wr.pImageInfo = &ii;
-        vkUpdateDescriptorSets(c->dev, 1, &wr, 0, NULL);
+        if (tex->cached_ds != VK_NULL_HANDLE) {
+            ds = tex->cached_ds;
+        } else {
+            ai.pSetLayouts = &c->dsl_tex;
+            if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
+            c->desc_pool_dirty = 1;
+            VkDescriptorImageInfo ii = { c->linear_sampler, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkWriteDescriptorSet wr;
+            memset(&wr, 0, sizeof(wr));
+            wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr.dstSet = ds;
+            wr.dstBinding = 0;
+            wr.descriptorCount = 1;
+            wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wr.pImageInfo = &ii;
+            vkUpdateDescriptorSets(c->dev, 1, &wr, 0, NULL);
+        }
 
         vkCmdBindPipeline(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_tex);
         vkCmdBindDescriptorSets(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pl_tex, 0, 1, &ds, 0, NULL);
@@ -2346,6 +2488,7 @@ int32_t vein_vk_capture_and_blur(uint64_t ctx_id, uint64_t target_id, float x, f
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = (c->has_lut && pipe_blur_lut) ? &c->dsl_tex_lut : &c->dsl_tex;
     if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
+    c->desc_pool_dirty = 1;
 
     if (c->has_lut && pipe_blur_lut) {
         VkDescriptorImageInfo ii0 = { c->linear_sampler, t->capture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -2475,6 +2618,10 @@ int32_t vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync
     if (wait_sem) vkDestroySemaphore(c->dev, wait_sem, NULL);
     if (sig_sem) vkDestroySemaphore(c->dev, sig_sem, NULL);
     return rc;
+}
+
+int32_t vein_vk_end_frame_nosync(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync_fd) {
+    return vein_vk_end_frame(ctx_id, target_id, wait_sync_fd, NULL);
 }
 
 static int ensure_readback_buf(VkCtx *c, VkDeviceSize needed) {

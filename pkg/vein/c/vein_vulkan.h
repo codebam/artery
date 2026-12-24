@@ -77,12 +77,14 @@ int32_t  vein_vk_query_dmabuf_formats(
 
 // Textures (SHM & DMA-BUF with YCbCr conversion cache)
 uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc);
+int32_t  vein_vk_update_shm(uint64_t ctx_id, uint64_t tex_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc);
 uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc);
 void     vein_vk_destroy_texture(uint64_t ctx_id, uint64_t tex_id);
 
 // 3D Color LUT (.cube RGBA float data, size^3 samples, R varying fastest)
 int32_t  vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_data, size_t float_count);
 void     vein_vk_clear_lut(uint64_t ctx_id);
+int32_t  vein_vk_has_lut(uint64_t ctx_id);
 
 // Frame recording & submission
 int32_t  vein_vk_begin_frame(uint64_t ctx_id, uint64_t target_id, float r, float g, float b, float a);
@@ -90,6 +92,7 @@ int32_t  vein_vk_draw_solid(uint64_t ctx_id, const VeinVkPush *push);
 int32_t  vein_vk_draw_texture(uint64_t ctx_id, uint64_t tex_id, const VeinVkPush *push);
 int32_t  vein_vk_capture_and_blur(uint64_t ctx_id, uint64_t target_id, float x, float y, float w, float h, float alpha, int32_t fb_w, int32_t fb_h);
 int32_t  vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync_fd, int32_t *out_signal_sync_fd);
+int32_t  vein_vk_end_frame_nosync(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync_fd);
 
 // Staging readback
 int32_t  vein_vk_read_pixels(uint64_t ctx_id, uint64_t target_id, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out_rgba, size_t out_cap);

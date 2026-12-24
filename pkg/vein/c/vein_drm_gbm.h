@@ -190,6 +190,7 @@ int32_t  vein_drm_present_fb(
     uint32_t mode_index,
     uint32_t fb_id
 );
+int32_t  vein_drm_try_page_flip(uint64_t drm_id, uint32_t crtc_id, uint32_t fb_id);
 
 // DRM timeline syncobj (wp_linux_drm_syncobj_v1)
 uint32_t vein_drm_syncobj_import(uint64_t drm_id, int32_t syncobj_fd);

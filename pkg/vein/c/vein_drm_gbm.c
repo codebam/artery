@@ -1318,8 +1318,14 @@ uint32_t vein_drm_add_fb_from_dmabuf(
             handles, pitches, offsets, modifiers,
             &fb_id, DRM_MODE_FB_MODIFIERS
         );
-    }
-    if (rc != 0) {
+        if (rc != 0 && (errno == EOPNOTSUPP || errno == ENOSYS)) {
+            rc = drmModeAddFB2(
+                ctx->fd, width, height, fourcc,
+                handles, pitches, offsets,
+                &fb_id, 0u
+            );
+        }
+    } else {
         rc = drmModeAddFB2(
             ctx->fd, width, height, fourcc,
             handles, pitches, offsets,
@@ -1437,6 +1443,36 @@ int32_t vein_drm_present_fb(
     slot->mode_index = mode_index;
     slot->modeset_done = 1u;
     return 0;
+}
+
+int32_t vein_drm_try_page_flip(uint64_t drm_id, uint32_t crtc_id, uint32_t fb_id) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || crtc_id == 0u || fb_id == 0u) {
+        return -EINVAL;
+    }
+    FbOutSlot *slot = NULL;
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->fb_outs[i].in_use && ctx->fb_outs[i].crtc_id == crtc_id) {
+            slot = &ctx->fb_outs[i];
+            break;
+        }
+    }
+    if (!slot || !slot->modeset_done) {
+        return -EINVAL;
+    }
+    if (slot->flip_pending) {
+        vein_drm_handle_events(drm_id);
+        if (slot->flip_pending) {
+            return 1;
+        }
+    }
+    int frc = drmModePageFlip(ctx->fd, crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT, (void *)(uintptr_t)crtc_id);
+    if (frc == 0) {
+        slot->flip_pending = 1u;
+        return 0;
+    }
+    if (errno == EBUSY) return 1;
+    return -(errno ? errno : EINVAL);
 }
 
 uint64_t vein_gbm_create_device(int32_t drm_fd) {

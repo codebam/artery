@@ -445,6 +445,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     let last_vblank_ms: u64 = start_ms
     let last_status_ms: u64 = 0u64
     let last_sc_ns: u64 = 0u64
+    let last_x11_ms: u64 = 0u64
+    let last_aux_ms: u64 = 0u64
+    let last_housekeeping_ms: u64 = 0u64
     rt.lc.last_activity_ms = start_ms
     state.input.idle.notify_activity(start_ms)
     loop {
@@ -474,6 +477,12 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         let loop_events = rt.event_loop.poll(poll_ms) catch {
             _ => []
         }
+        let woke_x11 = false
+        let woke_dbus = false
+        let woke_udev = false
+        let woke_drm = false
+        let woke_input = false
+        let woke_shell_watch = false
         for i in 0..loop_events.len() {
             let lev = loop_events[i]
             if lev.kind is .Signal {
@@ -483,14 +492,24 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                     break
                 }
             }
+            if lev.token == rt.xwayland_tok && rt.xwayland_tok != 0u64 { woke_x11 = true }
+            if lev.token == rt.dbus_tok && rt.dbus_tok != 0u64 { woke_dbus = true }
+            if lev.token == rt.udev_tok && rt.udev_tok != 0u64 { woke_udev = true }
+            if lev.token == rt.drm_tok && rt.drm_tok != 0u64 { woke_drm = true }
+            if (lev.token == rt.input_tok && rt.input_tok != 0u64) || (lev.token == rt.seat_tok && rt.seat_tok != 0u64) { woke_input = true }
+            if lev.token == rt.shell_watch_tok && rt.shell_watch_tok != 0u64 { woke_shell_watch = true }
         }
         if state.quit_requested {
             break
         }
 
         // Poll nested host window or DRM/libseat/libinput events.
-        rt.poll_nested(mut state, now_ms)
-        rt.poll_drm(mut state, now_ms)
+        if rt.nested.is_some() {
+            rt.poll_nested(mut state, now_ms)
+        }
+        if woke_input || loop_events.is_empty() {
+            rt.poll_drm(mut state, now_ms)
+        }
         if state.quit_requested {
             break
         }
@@ -504,6 +523,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             last_vblank_ms = now_ms
             rt.flush_frame_callbacks(now_ms)
             rt.release_fifo_barriers(mut state, now_ns, true)
+            rt.display.flush()
         }
         if last_status_ms == 0u64 || now_ms >= last_status_ms + 2000u64 {
             last_status_ms = now_ms
@@ -514,6 +534,11 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
         // Dispatch IPC control socket accepts/reads/writes.
         let pending = state.ipc.accept_and_read(0)
+        if !pending.is_empty() {
+            rt.mark_all_outputs_dirty()
+            rt.configures_dirty = true
+            rt.x11_dirty = true
+        }
         for i in 0..pending.len() {
             let pair = pending[i]
             artery.ipc.server.dispatch_line(mut state, pair.0, pair.1)
@@ -551,13 +576,17 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             artery.runtime_dbus.handle_service_ipc(mut rt, mut state, pair.0, pair.1)
             rt.handle_ipc_xwayland(mut state, pair.0, pair.1, now_ms)
         }
-        rt.sync_view_configures(state)
+        if rt.configures_dirty || !pending.is_empty() {
+            rt.configures_dirty = false
+            rt.sync_view_configures(state)
+        }
         if state.pending_clip_paste_id is .Some(cid) {
             state.pending_clip_paste_id = .None
             if artery.runtime_lock_clip.paste_history_entry(mut rt.lc, mut rt.handlers.selection, cid) {
                 rt.publish_clipboard_bytes(false, rt.lc.internal_clip_mimes.clone(), rt.lc.internal_clip_bytes.clone(), false)
             }
             state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
+            rt.last_clip_id_formatted = rt.lc.next_clip_id
             rt.display.flush()
         }
         if state.pending_clip_forget {
@@ -566,6 +595,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             rt.clear_clipboard(false)
             rt.xw.clip_history = []
             state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
+            rt.last_clip_id_formatted = rt.lc.next_clip_id
             rt.display.flush()
         }
         if !state.pending_close_view_ids.is_empty() {
@@ -626,7 +656,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             rt.display.flush()
         }
         state.ipc.flush_and_reap(now_ms)
-        rt.poll_xw_pending_reads(now_ms)
+        if !rt.xw.pending_reads.is_empty() {
+            rt.poll_xw_pending_reads(now_ms)
+        }
         if state.pending_unlock.clone() is .Some((ugen, upw)) {
             state.pending_unlock = .None
             let v = state.lock_power.auth.verify(ugen, upw)
@@ -634,6 +666,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                 state.lock_power.unlock()
                 artery.sys.log_err("session unlocked")
                 state.ipc.broadcast("{\"type\":\"session.unlock\",\"generation\":$ugen}", false)
+                rt.mark_all_outputs_dirty()
                 state.needs_render = true
             } else {
                 let umsg = v.message ?? "authentication failed"
@@ -642,39 +675,56 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             state.ipc.flush_and_reap(now_ms)
         }
 
-        // Poll XWayland WM events if running.
-        if rt.x11wm.is_some() {
+        // Poll XWayland WM events only when xwayland fd woke, dirty, or periodic fallback (8ms).
+        if rt.x11wm.is_some() && (woke_x11 || rt.x11_dirty || now_ms >= last_x11_ms + 8u64) {
+            last_x11_ms = now_ms
+            let x11_had_events = false
             let taken = rt.x11wm.clone()
             rt.x11wm = .None
             if taken is .Some(wm_inner) {
                 let wm = wm_inner.clone()
                 if !wm.poll_events().is_empty() {
+                    x11_had_events = true
+                    rt.mark_all_outputs_dirty()
                     state.needs_render = true
                 }
                 rt.x11wm = .Some(move wm)
             }
-            rt.sync_x11_selections()
-            rt.sync_x11_views(mut state, now_ms)
+            if x11_had_events || rt.x11_dirty {
+                rt.x11_dirty = false
+                rt.sync_x11_selections()
+                rt.sync_x11_views(mut state, now_ms)
+                rt.configures_dirty = true
+            }
         }
 
-        // Poll D-Bus session events (services, portals including RemoteDesktop) if connected.
-        artery.runtime_dbus.poll_dbus(mut rt, mut state, now_ms)
+        let aux_due = now_ms >= last_aux_ms + 16u64
+        if aux_due {
+            last_aux_ms = now_ms
+        }
 
-        // Poll --watch-config live reload.
-        artery.runtime_dbus.poll_config_watch(mut rt, mut state)
+        // Poll D-Bus session events (services, portals including RemoteDesktop) when ready or on fallback.
+        if woke_dbus || aux_due || !pending.is_empty() {
+            artery.runtime_dbus.poll_dbus(mut rt, mut state, now_ms)
+        }
 
-        // Poll --watch-shell debounced reload.
-        rt.poll_shell_watch(mut state, now_ms)
-        artery.runtime_lock_clip.poll_config_watch(mut rt.lc, mut state, now_ms)
+        // Poll --watch-config / --watch-shell live reloads on watch wakeup or periodic fallback.
+        if woke_shell_watch || aux_due {
+            artery.runtime_dbus.poll_config_watch(mut rt, mut state)
+            rt.poll_shell_watch(mut state, now_ms)
+            artery.runtime_lock_clip.poll_config_watch(mut rt.lc, mut state, now_ms)
+        }
 
         // Apply pending DRM/KMS & libinput hardware state (VRR, HDR, gamma/night-light, cursor warp, input config).
         rt.apply_pending_hardware(mut state, now_ms)
-        let flips = artery.runtime_drm_ext.poll_drm_flips(mut rt, mut state, now_ns)
-        if flips > 0u64 {
-            last_vblank_ms = now_ms
+        if woke_drm || state.needs_render || now_ms >= last_vblank_ms + 4u64 {
+            let flips = artery.runtime_drm_ext.poll_drm_flips(mut rt, mut state, now_ns)
+            if flips > 0u64 {
+                last_vblank_ms = now_ms
+            }
         }
         artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
-        if rt.udev.is_some() {
+        if rt.udev.is_some() && (woke_udev || aux_due) {
             let taken_u = rt.udev
             rt.udev = .None
             if taken_u is .Some(um) {
@@ -683,15 +733,33 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             }
         }
 
-        state.tick_housekeeping(now_ms)
-        rt.report_shell_rate(now_ns)
+        if now_ms >= last_housekeeping_ms + 16u64 {
+            last_housekeeping_ms = now_ms
+            state.tick_housekeeping(now_ms)
+        }
+        if rt.shell_rate_verbose {
+            rt.report_shell_rate(now_ns)
+        }
         if state.auto_hdr_pending {
             state.sync_auto_hdr()
         }
         artery.ipc.settle.settle(mut state)
         if state.needs_render {
-            let _ = state.compose_outputs(now_ms)
-            rt.present_nested(state)
+            if state.lock_power.locked {
+                let shell_connected = false
+                for ci in 0..state.ipc.clients.len() {
+                    if !state.ipc.clients[ci].dead && state.ipc.clients[ci].is_shell {
+                        shell_connected = true
+                        break
+                    }
+                }
+                if shell_connected {
+                    state.lock_power.on_frame_presented()
+                }
+            }
+            if rt.nested.is_some() {
+                rt.present_nested(state)
+            }
             let drm_done = rt.present_drm(state)
             state.needs_render = !drm_done
         }
