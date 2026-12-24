@@ -169,6 +169,7 @@ pub struct ArteryRuntime {
     pub last_applied_dim: f64 = 1.0
     pub last_applied_gamma_temp: f64 = 6500.0
     pub last_blanked_state: bool = false
+    pub gamma_reapply_after_wake: bool = false
     pub evdev_mods: u32 = 0
     pub shell_overlay_open: bool = false
     pub libinput: Option<vein.backend.LibInputContext> = .None
@@ -4193,6 +4194,68 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
             }
         }
     }
+    if !state.pending_drm_power.is_empty() {
+        let plist = state.pending_drm_power.clone()
+        state.pending_drm_power = []
+        for pi in 0..plist.len() {
+            let (pname, on) = plist[pi]
+            if pname.is_empty() {
+                state.lock_power.outputs_blanked = !on
+            } else if state.outputs.find_index(pname) is .Some(oidx) {
+                state.outputs.list[oidx].power = on
+            }
+            state.needs_render = true
+        }
+    }
+    if !rt.handlers.output_mgmt.pending_power_modes.is_empty() {
+        let pms = rt.handlers.output_mgmt.pending_power_modes.clone()
+        rt.handlers.output_mgmt.pending_power_modes = []
+        for pi in 0..pms.len() {
+            let (oid, on) = pms[pi]
+            if oid > 0u64 && (oid - 1u64) < state.outputs.list.len() {
+                state.outputs.list[oid - 1u64].power = on
+            } else {
+                state.lock_power.outputs_blanked = !on
+            }
+            state.needs_render = true
+        }
+    }
+    // Synchronize real DRM DPMS / CRTC ACTIVE power state FIRST so HDR & GAMMA_LUT
+    // updates below see the updated `dpms_on` state immediately on wake.
+    rt.last_blanked_state = state.lock_power.outputs_blanked
+    if rt.drm is .Some(d) {
+        for oi in 0..rt.drm_outputs.len() {
+            let out_power = if state.outputs.find_index(rt.drm_outputs[oi].name) is .Some(oidx) {
+                state.outputs.list[oidx].enabled && state.outputs.list[oidx].power
+            } else {
+                true
+            }
+            let want_on = !state.lock_power.outputs_blanked && out_power
+            if want_on != rt.drm_outputs[oi].dpms_on {
+                let conn_id = rt.drm_outputs[oi].connector_id
+                let crtc_id = rt.drm_outputs[oi].crtc_id
+                let drc = d.set_dpms(conn_id, crtc_id, want_on)
+                rt.drm_outputs[oi].dpms_on = want_on
+                rt.drm_outputs[oi].active_direct_fb = 0u32
+                rt.drm_outputs[oi].pending_direct_fb = 0u32
+                if !want_on {
+                    let _ = d.move_cursor(crtc_id, 0i32, 0i32, false)
+                    rt.drm_outputs[oi].dirty = false
+                    artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS off (rc=$drc)")
+                } else {
+                    rt.drm_outputs[oi].dirty = true
+                    state.needs_render = true
+                    rt.xw.cursor_pos_dirty = true
+                    if rt.drm_outputs[oi].hdr_active {
+                        state.queue_drm_hdr(rt.drm_outputs[oi].name.clone(), true)
+                    }
+                    rt.last_applied_dim = -1.0
+                    rt.gamma_reapply_after_wake = true
+                    artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS on (rc=$drc)")
+                }
+            }
+        }
+    }
     if rt.drm is .Some(d) {
         if !state.pending_drm_vrr.is_empty() {
             let list = state.pending_drm_vrr.clone()
@@ -4328,64 +4391,6 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                         }
                         let _ = d.set_gamma_lut(crtc, lut.view_of(), n.to_u32())
                     }
-                }
-            }
-        }
-    }
-    if !state.pending_drm_power.is_empty() {
-        let plist = state.pending_drm_power.clone()
-        state.pending_drm_power = []
-        for pi in 0..plist.len() {
-            let (pname, on) = plist[pi]
-            if pname.is_empty() {
-                state.lock_power.outputs_blanked = !on
-            } else if state.outputs.find_index(pname) is .Some(oidx) {
-                state.outputs.list[oidx].power = on
-            }
-            state.needs_render = true
-        }
-    }
-    if !rt.handlers.output_mgmt.pending_power_modes.is_empty() {
-        let pms = rt.handlers.output_mgmt.pending_power_modes.clone()
-        rt.handlers.output_mgmt.pending_power_modes = []
-        for pi in 0..pms.len() {
-            let (oid, on) = pms[pi]
-            if oid > 0u64 && (oid - 1u64) < state.outputs.list.len() {
-                state.outputs.list[oid - 1u64].power = on
-            } else {
-                state.lock_power.outputs_blanked = !on
-            }
-            state.needs_render = true
-        }
-    }
-    // Synchronize real DRM DPMS / CRTC ACTIVE power state for every output.
-    rt.last_blanked_state = state.lock_power.outputs_blanked
-    if rt.drm is .Some(d) {
-        for oi in 0..rt.drm_outputs.len() {
-            let out_power = if state.outputs.find_index(rt.drm_outputs[oi].name) is .Some(oidx) {
-                state.outputs.list[oidx].enabled && state.outputs.list[oidx].power
-            } else {
-                true
-            }
-            let want_on = !state.lock_power.outputs_blanked && out_power
-            if want_on != rt.drm_outputs[oi].dpms_on {
-                let conn_id = rt.drm_outputs[oi].connector_id
-                let crtc_id = rt.drm_outputs[oi].crtc_id
-                let drc = d.set_dpms(conn_id, crtc_id, want_on)
-                rt.drm_outputs[oi].dpms_on = want_on
-                if !want_on {
-                    let _ = d.move_cursor(crtc_id, 0i32, 0i32, false)
-                    rt.drm_outputs[oi].dirty = false
-                    artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS off (rc=$drc)")
-                } else {
-                    rt.drm_outputs[oi].dirty = true
-                    state.needs_render = true
-                    rt.xw.cursor_pos_dirty = true
-                    if rt.drm_outputs[oi].hdr_active {
-                        state.queue_drm_hdr(rt.drm_outputs[oi].name.clone(), true)
-                    }
-                    rt.last_applied_dim = -1.0
-                    artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS on (rc=$drc)")
                 }
             }
         }

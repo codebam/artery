@@ -569,25 +569,27 @@ int32_t vein_drm_set_dpms(uint64_t drm_id, uint32_t connector_id, uint32_t crtc_
 
     int rc = -ENOTSUP;
     if (!on) {
+        // Drain any in-flight page flip briefly so atomic ACTIVE=0 never races a pending flip.
+        if (slot && slot->flip_pending) {
+            struct pollfd pfd;
+            pfd.fd = ctx->fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 25) > 0 && (pfd.revents & POLLIN)) {
+                vein_drm_handle_events(drm_id);
+            }
+        }
         if (ctx->atomic_ok && crtc_id != 0u) {
             drmModeAtomicReq *req = drmModeAtomicAlloc();
             if (req) {
-                uint32_t p_conn_crtc = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
                 uint32_t p_crtc_active = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE");
-                uint32_t p_crtc_mode = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID");
-                if (p_conn_crtc != 0u) drmModeAtomicAddProperty(req, connector_id, p_conn_crtc, 0u);
-                if (p_crtc_active != 0u) drmModeAtomicAddProperty(req, crtc_id, p_crtc_active, 0u);
-                if (p_crtc_mode != 0u) drmModeAtomicAddProperty(req, crtc_id, p_crtc_mode, 0u);
-                if (slot && slot->primary_plane_id != 0u) {
-                    uint32_t p_fb = slot->prop_fb_id ? slot->prop_fb_id : find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID");
-                    uint32_t p_pcrtc = find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
-                    if (p_fb != 0u) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_fb, 0u);
-                    if (p_pcrtc != 0u) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_pcrtc, 0u);
+                if (p_crtc_active != 0u) {
+                    drmModeAtomicAddProperty(req, crtc_id, p_crtc_active, 0u);
+                    int arc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+                    int aerr = errno;
+                    rc = (arc == 0) ? 0 : -(aerr ? aerr : EIO);
                 }
-                int arc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
-                int aerr = errno;
                 drmModeAtomicFree(req);
-                rc = (arc == 0) ? 0 : -(aerr ? aerr : EIO);
             }
         }
         if (rc != 0) {
@@ -604,6 +606,8 @@ int32_t vein_drm_set_dpms(uint64_t drm_id, uint32_t connector_id, uint32_t crtc_
         return rc;
     }
 
+    // Waking back up: clear legacy DPMS if present and let the next present_fb perform
+    // a clean atomic modeset (ACTIVE=1 + MODE_ID + primary plane FB_ID/SRC/CRTC).
     uint32_t dpms_prop = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "DPMS");
     if (dpms_prop != 0u) {
         int lrc = drmModeConnectorSetProperty(ctx->fd, connector_id, dpms_prop, DRM_MODE_DPMS_ON);
@@ -1646,16 +1650,69 @@ int32_t vein_drm_present_fb(
         return -ENODEV;
     }
     uint32_t mi = mode_index < (uint32_t)conn->count_modes ? mode_index : 0u;
-    uint32_t cid = connector_id;
-    int rc = drmModeSetCrtc(ctx->fd, crtc_id, fb_id, 0, 0, &cid, 1, &conn->modes[mi]);
-    int err = errno;
+    drmModeModeInfo mode = conn->modes[mi];
     drmModeFreeConnector(conn);
+
+    // Prefer full atomic modeset when atomic KMS is enabled (cleanly restores ACTIVE=1
+    // and primary plane FB/SRC/CRTC geometry after DPMS off on amdgpu).
+    if (ctx->atomic_ok && ensure_primary_plane(ctx, slot) == 0) {
+        uint32_t mode_blob = 0u;
+        if (drmModeCreatePropertyBlob(ctx->fd, &mode, sizeof(mode), &mode_blob) == 0 && mode_blob != 0u) {
+            drmModeAtomicReq *req = drmModeAtomicAlloc();
+            if (req) {
+                uint32_t p_conn_crtc = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
+                uint32_t p_crtc_active = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE");
+                uint32_t p_crtc_mode = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID");
+                uint32_t p_pcrtc = find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
+                uint32_t p_sx = find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X");
+                uint32_t p_sy = find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y");
+                uint32_t p_sw = find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W");
+                uint32_t p_sh = find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H");
+                uint32_t p_cx = find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X");
+                uint32_t p_cy = find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
+                uint32_t p_cw = find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
+                uint32_t p_ch = find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
+
+                if (p_conn_crtc) drmModeAtomicAddProperty(req, connector_id, p_conn_crtc, crtc_id);
+                if (p_crtc_active) drmModeAtomicAddProperty(req, crtc_id, p_crtc_active, 1u);
+                if (p_crtc_mode) drmModeAtomicAddProperty(req, crtc_id, p_crtc_mode, mode_blob);
+                drmModeAtomicAddProperty(req, slot->primary_plane_id, slot->prop_fb_id, fb_id);
+                if (p_pcrtc) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_pcrtc, crtc_id);
+                if (p_sx) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_sx, 0u);
+                if (p_sy) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_sy, 0u);
+                if (p_sw) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_sw, ((uint64_t)mode.hdisplay) << 16);
+                if (p_sh) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_sh, ((uint64_t)mode.vdisplay) << 16);
+                if (p_cx) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_cx, 0u);
+                if (p_cy) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_cy, 0u);
+                if (p_cw) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_cw, (uint64_t)mode.hdisplay);
+                if (p_ch) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_ch, (uint64_t)mode.vdisplay);
+
+                int arc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+                drmModeAtomicFree(req);
+                drmModeDestroyPropertyBlob(ctx->fd, mode_blob);
+                if (arc == 0) {
+                    slot->connector_id = connector_id;
+                    slot->mode_index = mode_index;
+                    slot->modeset_done = 1u;
+                    slot->flip_pending = 0u;
+                    return 0;
+                }
+            } else {
+                drmModeDestroyPropertyBlob(ctx->fd, mode_blob);
+            }
+        }
+    }
+
+    uint32_t cid = connector_id;
+    int rc = drmModeSetCrtc(ctx->fd, crtc_id, fb_id, 0, 0, &cid, 1, &mode);
+    int err = errno;
     if (rc != 0) {
         return -(err ? err : EIO);
     }
     slot->connector_id = connector_id;
     slot->mode_index = mode_index;
     slot->modeset_done = 1u;
+    slot->flip_pending = 0u;
     return 0;
 }
 
