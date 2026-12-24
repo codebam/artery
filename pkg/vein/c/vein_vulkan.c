@@ -72,6 +72,8 @@ typedef struct {
     uint8_t in_use;
 } VkTexSlot;
 
+#define VK_FRAME_SLOTS 4u
+
 typedef struct {
     VkInstance inst;
     VkPhysicalDevice phys;
@@ -80,10 +82,17 @@ typedef struct {
     uint32_t queue_family;
     VkCommandPool cmd_pool;
     VkCommandBuffer cmd_buf;
-    VkFence fence;
+    VkCommandBuffer oneshot_cmd;
+    VkFence oneshot_fence;
+    VkCommandBuffer frame_cmds[VK_FRAME_SLOTS];
+    VkFence frame_fences[VK_FRAME_SLOTS];
+    VkDescriptorPool frame_desc_pools[VK_FRAME_SLOTS];
+    uint8_t frame_desc_dirty[VK_FRAME_SLOTS];
+    uint8_t frame_pending[VK_FRAME_SLOTS];
+    uint32_t frame_cursor;
+    uint32_t active_frame_slot;
     VkDescriptorPool desc_pool;
     VkDescriptorPool tex_desc_pool;
-    uint8_t desc_pool_dirty;
     VkPhysicalDeviceMemoryProperties mem_props;
     char dev_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 
@@ -877,22 +886,28 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
     }
 
     VkCommandBufferAllocateInfo cbai;
+    VkCommandBuffer all_cmds[1u + VK_FRAME_SLOTS];
     memset(&cbai, 0, sizeof(cbai));
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cbai.commandPool = c->cmd_pool;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-    if (vkAllocateCommandBuffers(c->dev, &cbai, &c->cmd_buf) != VK_SUCCESS) {
+    cbai.commandBufferCount = 1u + VK_FRAME_SLOTS;
+    if (vkAllocateCommandBuffers(c->dev, &cbai, all_cmds) != VK_SUCCESS) {
         vkDestroyCommandPool(c->dev, c->cmd_pool, NULL);
         vkDestroyDevice(c->dev, NULL);
         vkDestroyInstance(c->inst, NULL);
         return 0u;
     }
+    c->oneshot_cmd = all_cmds[0];
+    c->cmd_buf = c->oneshot_cmd;
+    for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
+        c->frame_cmds[i] = all_cmds[1u + i];
+    }
 
     VkFenceCreateInfo fci;
     memset(&fci, 0, sizeof(fci));
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    if (vkCreateFence(c->dev, &fci, NULL, &c->fence) != VK_SUCCESS) {
+    if (vkCreateFence(c->dev, &fci, NULL, &c->oneshot_fence) != VK_SUCCESS) {
         vkDestroyCommandPool(c->dev, c->cmd_pool, NULL);
         vkDestroyDevice(c->dev, NULL);
         vkDestroyInstance(c->inst, NULL);
@@ -909,13 +924,18 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
     dpci.maxSets = 512;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &pool_sz;
-    if (vkCreateDescriptorPool(c->dev, &dpci, NULL, &c->desc_pool) != VK_SUCCESS) {
-        vkDestroyFence(c->dev, c->fence, NULL);
-        vkDestroyCommandPool(c->dev, c->cmd_pool, NULL);
-        vkDestroyDevice(c->dev, NULL);
-        vkDestroyInstance(c->inst, NULL);
-        return 0u;
+    for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
+        if (vkCreateFence(c->dev, &fci, NULL, &c->frame_fences[i]) != VK_SUCCESS ||
+            vkCreateDescriptorPool(c->dev, &dpci, NULL, &c->frame_desc_pools[i]) != VK_SUCCESS) {
+            vein_vk_destroy(vk_mk_h((c->gen + 1u) ? (c->gen + 1u) : 1u, slot));
+            return 0u;
+        }
+        c->frame_desc_dirty[i] = 0;
+        c->frame_pending[i] = 0;
     }
+    c->frame_cursor = 0;
+    c->active_frame_slot = 0;
+    c->desc_pool = c->frame_desc_pools[0];
 
     VkDescriptorPoolSize tex_pool_sz;
     tex_pool_sz.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -930,7 +950,6 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
     if (vkCreateDescriptorPool(c->dev, &tdpci, NULL, &c->tex_desc_pool) != VK_SUCCESS) {
         c->tex_desc_pool = VK_NULL_HANDLE;
     }
-    c->desc_pool_dirty = 0;
 
     if (init_vk_pipelines(c) != 0) {
         vein_vk_destroy(vk_mk_h((c->gen + 1u) ? (c->gen + 1u) : 1u, slot));
@@ -1035,8 +1054,19 @@ void vein_vk_destroy(uint64_t ctx_id) {
     if (c->rp_clear_bgra) vkDestroyRenderPass(c->dev, c->rp_clear_bgra, NULL);
     if (c->rp_load_bgra) vkDestroyRenderPass(c->dev, c->rp_load_bgra, NULL);
     if (c->tex_desc_pool) vkDestroyDescriptorPool(c->dev, c->tex_desc_pool, NULL);
-    if (c->desc_pool) vkDestroyDescriptorPool(c->dev, c->desc_pool, NULL);
-    if (c->fence) vkDestroyFence(c->dev, c->fence, NULL);
+    for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
+        if (c->frame_desc_pools[i]) {
+            vkDestroyDescriptorPool(c->dev, c->frame_desc_pools[i], NULL);
+            c->frame_desc_pools[i] = VK_NULL_HANDLE;
+        }
+        if (c->frame_fences[i]) {
+            vkDestroyFence(c->dev, c->frame_fences[i], NULL);
+            c->frame_fences[i] = VK_NULL_HANDLE;
+        }
+        c->frame_pending[i] = 0;
+        c->frame_desc_dirty[i] = 0;
+    }
+    if (c->oneshot_fence) { vkDestroyFence(c->dev, c->oneshot_fence, NULL); c->oneshot_fence = VK_NULL_HANDLE; }
     if (c->cmd_pool) vkDestroyCommandPool(c->dev, c->cmd_pool, NULL);
     if (c->dev) vkDestroyDevice(c->dev, NULL);
     if (c->inst) vkDestroyInstance(c->inst, NULL);
@@ -1636,25 +1666,36 @@ void vein_vk_destroy_target(uint64_t ctx_id, uint64_t target_id) {
     t->in_use = 0;
 }
 
+static void vk_wait_all_frames(VkCtx *c) {
+    if (!c || !c->dev) return;
+    for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
+        if (c->frame_pending[i] && c->frame_fences[i]) {
+            vkWaitForFences(c->dev, 1, &c->frame_fences[i], VK_TRUE, UINT64_MAX);
+            c->frame_pending[i] = 0;
+        }
+    }
+}
+
 static int run_oneshot_begin(VkCtx *c) {
-    vkResetCommandBuffer(c->cmd_buf, 0);
+    c->cmd_buf = c->oneshot_cmd;
+    vkResetCommandBuffer(c->oneshot_cmd, 0);
     VkCommandBufferBeginInfo bi;
     memset(&bi, 0, sizeof(bi));
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    return (vkBeginCommandBuffer(c->cmd_buf, &bi) == VK_SUCCESS) ? 0 : -1;
+    return (vkBeginCommandBuffer(c->oneshot_cmd, &bi) == VK_SUCCESS) ? 0 : -1;
 }
 
 static int run_oneshot_end(VkCtx *c) {
-    if (vkEndCommandBuffer(c->cmd_buf) != VK_SUCCESS) return -1;
-    vkResetFences(c->dev, 1, &c->fence);
+    if (vkEndCommandBuffer(c->oneshot_cmd) != VK_SUCCESS) return -1;
+    vkResetFences(c->dev, 1, &c->oneshot_fence);
     VkSubmitInfo si;
     memset(&si, 0, sizeof(si));
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &c->cmd_buf;
-    if (vkQueueSubmit(c->queue, 1, &si, c->fence) != VK_SUCCESS) return -1;
-    return (vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) ? 0 : -1;
+    si.pCommandBuffers = &c->oneshot_cmd;
+    if (vkQueueSubmit(c->queue, 1, &si, c->oneshot_fence) != VK_SUCCESS) return -1;
+    return (vkWaitForFences(c->dev, 1, &c->oneshot_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) ? 0 : -1;
 }
 
 static int create_staging_buf(VkCtx *c, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *out_buf, VkDeviceMemory *out_mem) {
@@ -2068,6 +2109,8 @@ void vein_vk_destroy_texture(uint64_t ctx_id, uint64_t tex_id) {
     if (!c || !t) return;
     if (c->in_frame) {
         vkDeviceWaitIdle(c->dev);
+    } else {
+        vk_wait_all_frames(c);
     }
     if (t->cached_ds && c->tex_desc_pool) {
         vkFreeDescriptorSets(c->dev, c->tex_desc_pool, 1, &t->cached_ds);
@@ -2241,11 +2284,25 @@ int32_t vein_vk_begin_frame(uint64_t ctx_id, uint64_t target_id, float r, float 
     VkTargetSlot *t = get_target(c, target_id);
     if (!c || !t || c->in_frame) return -1;
 
-    if (c->desc_pool_dirty) {
-        vkResetDescriptorPool(c->dev, c->desc_pool, 0);
-        c->desc_pool_dirty = 0;
+    uint32_t s = c->frame_cursor;
+    c->frame_cursor = (s + 1u) % VK_FRAME_SLOTS;
+    if (c->frame_pending[s] && c->frame_fences[s]) {
+        vkWaitForFences(c->dev, 1, &c->frame_fences[s], VK_TRUE, UINT64_MAX);
+        c->frame_pending[s] = 0;
     }
-    if (run_oneshot_begin(c) != 0) return -1;
+    c->active_frame_slot = s;
+    c->cmd_buf = c->frame_cmds[s];
+    c->desc_pool = c->frame_desc_pools[s];
+    if (c->frame_desc_dirty[s]) {
+        vkResetDescriptorPool(c->dev, c->desc_pool, 0);
+        c->frame_desc_dirty[s] = 0;
+    }
+    vkResetCommandBuffer(c->cmd_buf, 0);
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(c->cmd_buf, &bi) != VK_SUCCESS) return -1;
 
     VkClearValue cv;
     cv.color.float32[0] = r;
@@ -2289,7 +2346,7 @@ int32_t vein_vk_draw_solid(uint64_t ctx_id, const VeinVkPush *push) {
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &c->dsl_solid_lut;
         if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
-        c->desc_pool_dirty = 1;
+        c->frame_desc_dirty[c->active_frame_slot] = 1;
 
         VkDescriptorImageInfo ii = { c->linear_sampler, c->lut_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         VkWriteDescriptorSet wr;
@@ -2334,7 +2391,7 @@ int32_t vein_vk_draw_texture(uint64_t ctx_id, uint64_t tex_id, const VeinVkPush 
         if (!ypipe) return -1;
         ai.pSetLayouts = &e->dsl;
         if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
-        c->desc_pool_dirty = 1;
+        c->frame_desc_dirty[c->active_frame_slot] = 1;
         VkDescriptorImageInfo ii = { VK_NULL_HANDLE, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         VkWriteDescriptorSet wr;
         memset(&wr, 0, sizeof(wr));
@@ -2352,7 +2409,7 @@ int32_t vein_vk_draw_texture(uint64_t ctx_id, uint64_t tex_id, const VeinVkPush 
     } else if (c->has_lut && pipe_tex_lut) {
         ai.pSetLayouts = &c->dsl_tex_lut;
         if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
-        c->desc_pool_dirty = 1;
+        c->frame_desc_dirty[c->active_frame_slot] = 1;
         VkDescriptorImageInfo ii0 = { c->linear_sampler, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         VkDescriptorImageInfo ii1 = { c->linear_sampler, c->lut_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         VkWriteDescriptorSet wr[2];
@@ -2381,7 +2438,7 @@ int32_t vein_vk_draw_texture(uint64_t ctx_id, uint64_t tex_id, const VeinVkPush 
         } else {
             ai.pSetLayouts = &c->dsl_tex;
             if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
-            c->desc_pool_dirty = 1;
+            c->frame_desc_dirty[c->active_frame_slot] = 1;
             VkDescriptorImageInfo ii = { c->linear_sampler, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
             VkWriteDescriptorSet wr;
             memset(&wr, 0, sizeof(wr));
@@ -2488,7 +2545,7 @@ int32_t vein_vk_capture_and_blur(uint64_t ctx_id, uint64_t target_id, float x, f
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = (c->has_lut && pipe_blur_lut) ? &c->dsl_tex_lut : &c->dsl_tex;
     if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
-    c->desc_pool_dirty = 1;
+    c->frame_desc_dirty[c->active_frame_slot] = 1;
 
     if (c->has_lut && pipe_blur_lut) {
         VkDescriptorImageInfo ii0 = { c->linear_sampler, t->capture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -2521,12 +2578,15 @@ int32_t vein_vk_capture_and_blur(uint64_t ctx_id, uint64_t target_id, float x, f
     return 0;
 }
 
-int32_t vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync_fd, int32_t *out_signal_sync_fd) {
+static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync_fd, int32_t *out_signal_sync_fd, int async_nosync) {
     VkCtx *c = get_vk(ctx_id);
     if (!c || !c->in_frame) return -1;
     VkTargetSlot *t = get_target(c, target_id);
+    uint32_t s = c->active_frame_slot;
+    VkCommandBuffer cmd = c->frame_cmds[s];
+    VkFence fence = c->frame_fences[s];
 
-    vkCmdEndRenderPass(c->cmd_buf);
+    vkCmdEndRenderPass(cmd);
     if (t && t->is_scanout) {
         VkImageMemoryBarrier bar;
         memset(&bar, 0, sizeof(bar));
@@ -2542,7 +2602,7 @@ int32_t vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync
         bar.subresourceRange.levelCount = 1u;
         bar.subresourceRange.layerCount = 1u;
         vkCmdPipelineBarrier(
-            c->cmd_buf,
+            cmd,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             0, 0, NULL, 0, NULL, 1, &bar
@@ -2552,7 +2612,7 @@ int32_t vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync
         t->current_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
     c->in_frame = 0;
-    if (vkEndCommandBuffer(c->cmd_buf) != VK_SUCCESS) return -1;
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return -1;
 
     VkSemaphore wait_sem = VK_NULL_HANDLE;
     VkSemaphore sig_sem = VK_NULL_HANDLE;
@@ -2586,12 +2646,12 @@ int32_t vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync
     }
 
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    vkResetFences(c->dev, 1, &c->fence);
+    vkResetFences(c->dev, 1, &fence);
     VkSubmitInfo si;
     memset(&si, 0, sizeof(si));
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &c->cmd_buf;
+    si.pCommandBuffers = &cmd;
     if (wait_sem) {
         si.waitSemaphoreCount = 1;
         si.pWaitSemaphores = &wait_sem;
@@ -2602,7 +2662,13 @@ int32_t vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync
         si.pSignalSemaphores = &sig_sem;
     }
 
-    int rc = (vkQueueSubmit(c->queue, 1, &si, c->fence) == VK_SUCCESS) ? 0 : -1;
+    int rc = (vkQueueSubmit(c->queue, 1, &si, fence) == VK_SUCCESS) ? 0 : -1;
+    if (async_nosync && wait_sem == VK_NULL_HANDLE && sig_sem == VK_NULL_HANDLE) {
+        if (rc == 0) {
+            c->frame_pending[s] = 1;
+        }
+        return rc;
+    }
     if (rc == 0 && sig_sem && out_signal_sync_fd) {
         VkSemaphoreGetFdInfoKHR gfi;
         memset(&gfi, 0, sizeof(gfi));
@@ -2614,14 +2680,18 @@ int32_t vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync
             *out_signal_sync_fd = fd;
         }
     }
-    vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, UINT64_MAX);
+    vkWaitForFences(c->dev, 1, &fence, VK_TRUE, UINT64_MAX);
     if (wait_sem) vkDestroySemaphore(c->dev, wait_sem, NULL);
     if (sig_sem) vkDestroySemaphore(c->dev, sig_sem, NULL);
     return rc;
 }
 
+int32_t vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync_fd, int32_t *out_signal_sync_fd) {
+    return vein_vk_end_frame_impl(ctx_id, target_id, wait_sync_fd, out_signal_sync_fd, 0);
+}
+
 int32_t vein_vk_end_frame_nosync(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync_fd) {
-    return vein_vk_end_frame(ctx_id, target_id, wait_sync_fd, NULL);
+    return vein_vk_end_frame_impl(ctx_id, target_id, wait_sync_fd, NULL, 1);
 }
 
 static int ensure_readback_buf(VkCtx *c, VkDeviceSize needed) {

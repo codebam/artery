@@ -441,6 +441,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     let start_ns = artery.sys.ArterySys.monotonic_ns()
     let start_ms = start_ns / 1_000_000
     rt.shell_rate_verbose = std.sys.Env.var("VIEWPORT_SHELL_RATE").is_some()
+    rt.drm_trace = std.sys.Env.var("VIEWPORT_DRM_TRACE").is_some()
     rt.shell_rate_mark_ns = start_ns
     let last_vblank_ms: u64 = start_ms
     let last_status_ms: u64 = 0u64
@@ -448,6 +449,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     let last_x11_ms: u64 = 0u64
     let last_aux_ms: u64 = 0u64
     let last_housekeeping_ms: u64 = 0u64
+    let last_ipc_ms: u64 = 0u64
     rt.lc.last_activity_ms = start_ms
     state.input.idle.notify_activity(start_ms)
     loop {
@@ -483,6 +485,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         let woke_drm = false
         let woke_input = false
         let woke_shell_watch = false
+        let woke_ipc = false
         for i in 0..loop_events.len() {
             let lev = loop_events[i]
             if lev.kind is .Signal {
@@ -498,6 +501,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             if lev.token == rt.drm_tok && rt.drm_tok != 0u64 { woke_drm = true }
             if (lev.token == rt.input_tok && rt.input_tok != 0u64) || (lev.token == rt.seat_tok && rt.seat_tok != 0u64) { woke_input = true }
             if lev.token == rt.shell_watch_tok && rt.shell_watch_tok != 0u64 { woke_shell_watch = true }
+            if lev.token == rt.ipc_tok && rt.ipc_tok != 0u64 { woke_ipc = true }
         }
         if state.quit_requested {
             break
@@ -532,8 +536,14 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             }
         }
 
-        // Dispatch IPC control socket accepts/reads/writes.
-        let pending = state.ipc.accept_and_read(0)
+        // Dispatch IPC control socket accepts/reads/writes (on new connection or <=1ms cadence).
+        let ipc_due = woke_ipc || now_ms > last_ipc_ms
+        let pending: Vec<(u64, str)> = if ipc_due {
+            last_ipc_ms = now_ms
+            state.ipc.accept_and_read(0)
+        } else {
+            []
+        }
         if !pending.is_empty() {
             rt.mark_all_outputs_dirty()
             rt.configures_dirty = true
@@ -655,7 +665,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             }
             rt.display.flush()
         }
-        state.ipc.flush_and_reap(now_ms)
+        if ipc_due || !pending.is_empty() {
+            state.ipc.flush_and_reap(now_ms)
+        }
         if !rt.xw.pending_reads.is_empty() {
             rt.poll_xw_pending_reads(now_ms)
         }
@@ -716,7 +728,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
 
         // Apply pending DRM/KMS & libinput hardware state (VRR, HDR, gamma/night-light, cursor warp, input config).
-        rt.apply_pending_hardware(mut state, now_ms)
+        if woke_input || ipc_due || !pending.is_empty() {
+            rt.apply_pending_hardware(mut state, now_ms)
+        }
         if woke_drm || state.needs_render || now_ms >= last_vblank_ms + 4u64 {
             let flips = artery.runtime_drm_ext.poll_drm_flips(mut rt, mut state, now_ns)
             if flips > 0u64 {

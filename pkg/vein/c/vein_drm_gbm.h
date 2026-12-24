@@ -182,6 +182,17 @@ uint32_t vein_drm_add_fb_from_dmabuf(
     uint64_t modifier,
     int32_t dmabuf_fd
 );
+uint32_t vein_drm_add_fb_from_dmabuf_planes(
+    uint64_t drm_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fourcc,
+    uint32_t plane_count,
+    const uint32_t *strides,
+    const uint32_t *offsets,
+    const uint64_t *modifiers,
+    const int32_t *fds
+);
 void     vein_drm_rm_fb(uint64_t drm_id, uint32_t fb_id);
 int32_t  vein_drm_present_fb(
     uint64_t drm_id,

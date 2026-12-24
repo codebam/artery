@@ -119,7 +119,7 @@ pub struct ArteryRuntime {
     pub dmabuf_surfaces: Map<u64, u64> = Map.new()
     pub dmabuf_surface_dims: Map<u64, (u32, u32)> = Map.new()
     pub dmabuf_surface_opaque: Map<u64, bool> = Map.new()
-    pub dmabuf_tex_by_buf: Map<u64, u64> = Map.new()
+    pub dmabuf_tex_by_buf: Map<u64, (u64, u32, u32, bool)> = Map.new()
     pub dmabuf_buf_client: Map<u64, u64> = Map.new()
     pub dmabuf_retired_texs: Vec<u64> = []
     pub surface_buf_id: Map<u64, u64> = Map.new()
@@ -130,6 +130,9 @@ pub struct ArteryRuntime {
     pub x11_dirty: bool = true
     pub configures_dirty: bool = true
     pub last_clip_id_formatted: u64 = 0
+    pub drm_trace: bool = false
+    pub drm_trace_count: u32 = 0
+    pub drm_trace_last_flip_ns: u64 = 0
     pub fifo_surface_by_obj: Map<u64, u64> = Map.new()
     pub fifo_pending_set_barrier: Map<u64, bool> = Map.new()
     pub fifo_pending_wait_barrier: Map<u64, bool> = Map.new()
@@ -3235,6 +3238,20 @@ priv fn ArteryRuntime.mark_surface_dirty(mut rt: ArteryRuntime, state: artery.st
     true
 }
 
+priv fn ArteryRuntime.surface_is_opaque_full(rt: ArteryRuntime, surf_id: u64, w: i32, h: i32) -> bool {
+    if rt.compositor.surfaces.get_cloned(surf_id) is .Some(s) {
+        if s.current.opaque_region is .Some(reg) {
+            for ri in 0..reg.rects.len() {
+                let r = reg.rects[ri]
+                if r.x <= 0i32 && r.y <= 0i32 && (r.x.to_i64() + r.w.to_i64()) >= w.to_i64() && (r.y.to_i64() + r.h.to_i64()) >= h.to_i64() {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn ArteryRuntime.gc_retired_drm_fbs(mut rt: ArteryRuntime) needs { vein.backend.VeinBackendSys } {
     if rt.retired_drm_fbs.is_empty() {
         return
@@ -3404,34 +3421,70 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                                     }
                                     if !has_subs && gx_chk == 0i32 && gy_chk == 0i32 {
                                         if rt.surface_buf_id.get_cloned(v.surface_id) is .Some(bid) {
-                                            if rt.compositor.dmabuf_buffers.get_cloned(bid) is .Some(dbuf) {
-                                                let fmt_ok = dbuf.format == vein.render.FOURCC_XRGB8888
-                                                    || (v.fullscreen && dbuf.format == vein.render.FOURCC_ARGB8888)
-                                                if fmt_ok && dbuf.planes.len() == 1u64 && dbuf.width == o_w && dbuf.height == o_h {
-                                                    let fb_id: u32 = match rt.dmabuf_fb_by_buf.get_cloned(bid) {
-                                                        .Some(cached_fb) => cached_fb
-                                                        .None => {
-                                                            let p0 = dbuf.planes[0]
-                                                            let created = d.add_fb_from_dmabuf(o_w, o_h, vein.render.FOURCC_XRGB8888, p0.stride, p0.offset, p0.modifier, p0.fd)
+                                            let is_opq_surf = v.fullscreen || rt.surface_is_opaque_full(v.surface_id, ow, oh)
+                                            let cached_fb_opt = rt.dmabuf_fb_by_buf.get_cloned(bid)
+                                            let fb_id: u32 = match cached_fb_opt {
+                                                .Some(cached_fb) => cached_fb
+                                                .None => {
+                                                    let created: u32 = 0u32
+                                                    if rt.compositor.dmabuf_buffers.get_cloned(bid) is .Some(dbuf) {
+                                                        let fmt_ok = dbuf.format == vein.render.FOURCC_XRGB8888
+                                                            || (is_opq_surf && dbuf.format == vein.render.FOURCC_ARGB8888)
+                                                        let np = dbuf.planes.len()
+                                                        if fmt_ok && np >= 1u64 && np <= 4u64 && dbuf.width == o_w && dbuf.height == o_h {
+                                                            let p_strs: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+                                                            let p_offs: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+                                                            let p_mods: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+                                                            let p_fds: [i32; 4] = [-1i32, -1i32, -1i32, -1i32]
+                                                            let p_cnt: u32 = 0u32
+                                                            for target_pi in 0u32..4u32 {
+                                                                for pi in 0..np {
+                                                                    if dbuf.planes[pi].plane_idx == target_pi {
+                                                                        let k = p_cnt.to_u64()
+                                                                        p_strs[k] = dbuf.planes[pi].stride
+                                                                        p_offs[k] = dbuf.planes[pi].offset
+                                                                        p_mods[k] = dbuf.planes[pi].modifier
+                                                                        p_fds[k] = dbuf.planes[pi].fd
+                                                                        p_cnt += 1u32
+                                                                        break
+                                                                    }
+                                                                }
+                                                            }
+                                                            if p_cnt > 0u32 {
+                                                                created = d.add_fb_from_dmabuf_planes(
+                                                                    o_w,
+                                                                    o_h,
+                                                                    vein.render.FOURCC_XRGB8888,
+                                                                    p_cnt,
+                                                                    p_strs,
+                                                                    p_offs,
+                                                                    p_mods,
+                                                                    p_fds
+                                                                )
+                                                            }
                                                             rt.dmabuf_fb_by_buf.insert(bid, created)
-                                                            created
                                                         }
                                                     }
-                                                    if fb_id != 0u32 {
-                                                        let drc = d.try_page_flip(o_crtc, fb_id)
-                                                        if drc == 0i32 {
-                                                            rt.drm_outputs[oi].pending_direct_fb = fb_id
-                                                            rt.drm_outputs[oi].dirty = false
-                                                            any_ok = true
-                                                            direct_done = true
-                                                        } else if drc == 1i32 {
-                                                            all_ok = false
-                                                            direct_busy = true
-                                                        } else {
-                                                            d.rm_fb(fb_id)
-                                                            rt.dmabuf_fb_by_buf.insert(bid, 0u32)
-                                                        }
+                                                    created
+                                                }
+                                            }
+                                            if fb_id != 0u32 {
+                                                let drc = d.try_page_flip(o_crtc, fb_id)
+                                                if drc == 0i32 {
+                                                    rt.drm_outputs[oi].pending_direct_fb = fb_id
+                                                    rt.drm_outputs[oi].dirty = false
+                                                    any_ok = true
+                                                    direct_done = true
+                                                    if rt.drm_trace && rt.drm_trace_count < 24u32 {
+                                                        rt.drm_trace_count += 1u32
+                                                        artery.sys.log_err("drm-trace: direct-flip crtc=$o_crtc fb=$fb_id def=${rt.fifo_deferred.len()}")
                                                     }
+                                                } else if drc == 1i32 {
+                                                    all_ok = false
+                                                    direct_busy = true
+                                                } else {
+                                                    d.rm_fb(fb_id)
+                                                    rt.dmabuf_fb_by_buf.insert(bid, 0u32)
                                                 }
                                             }
                                         }
@@ -3480,7 +3533,7 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                                 if eff_op >= 0.999f32 && rad == 0.0f32 {
                                     let is_opq = (rt.dmabuf_surface_opaque.get_cloned(v.surface_id) ?? false)
                                         || (rt.find_surface_pixels(v.surface_id) is .Some(pi) && rt.surface_pixels[pi].format == 1u32)
-                                        || (v.fullscreen && (rt.dmabuf_surfaces.contains(v.surface_id) || rt.find_surface_pixels(v.surface_id).is_some()))
+                                        || ((v.fullscreen || rt.surface_is_opaque_full(v.surface_id, ow, oh)) && (rt.dmabuf_surfaces.contains(v.surface_id) || rt.find_surface_pixels(v.surface_id).is_some()))
                                     if is_opq {
                                         occluder_si = si.to_i64()
                                     }
@@ -5363,6 +5416,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
     let events = rt.display.drain_events()
     let now_ms = now_ns / 1_000_000u64
     let need_sync_views = rt.views_dirty
+    let selection_touched = false
 
     for i in 0..events.len() {
         let ev = events[i]
@@ -5370,6 +5424,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
 
         if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
             need_sync_views = true
+            selection_touched = true
             rt.configures_dirty = true
             rt.mark_all_outputs_dirty()
             rt.syncobj_on_client_disconnect(r.client_id)
@@ -5530,6 +5585,24 @@ pub fn ArteryRuntime.dispatch_wayland_events(
         }
 
         if r.kind == vein.wl.EV_REQUEST {
+            if r.iface_idx == vein.proto.IFACE_WL_DATA_OFFER
+                || r.iface_idx == vein.proto.IFACE_WL_DATA_SOURCE
+                || r.iface_idx == vein.proto.IFACE_WL_DATA_DEVICE
+                || r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1
+                || r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1
+                || r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_OFFER_V1
+                || r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1
+                || r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1
+                || r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1
+                || r.iface_idx == vein.proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE
+                || r.iface_idx == vein.proto.IFACE_GTK_PRIMARY_SELECTION_OFFER
+                || r.iface_idx == vein.proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE
+                || r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1
+                || r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1
+                || r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_OFFER_V1
+            {
+                selection_touched = true
+            }
             if r.iface_idx == vein.proto.IFACE_XDG_WM_BASE
                 || r.iface_idx == vein.proto.IFACE_XDG_SURFACE
                 || r.iface_idx == vein.proto.IFACE_XDG_TOPLEVEL
@@ -5775,7 +5848,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
     }
     if !rt.handlers.selection.pending_receives.is_empty()
         || !rt.lc.active_clip_pipes.is_empty()
-        || !events.is_empty()
+        || selection_touched
     {
         artery.runtime_lock_clip.service_clipboard_pipes(mut rt.lc, mut rt.handlers.selection, state.config.clipboard_history, now_ms)
     }
@@ -6350,9 +6423,9 @@ priv fn ArteryRuntime.import_or_get_dmabuf_tex(
     buf_id: u64,
     client_id: u64,
     dbuf: vein.compositor.DmabufBuffer,
-) -> Option<u64> needs { vein.render.VeinRenderSys } {
-    if rt.dmabuf_tex_by_buf.get_cloned(buf_id) is .Some(cached_tid) {
-        return .Some(cached_tid)
+) -> Option<(u64, u32, u32, bool)> needs { vein.render.VeinRenderSys } {
+    if rt.dmabuf_tex_by_buf.get_cloned(buf_id) is .Some(cached) {
+        return .Some(cached)
     }
     if rt.vk.is_none() && rt.gles.is_none() {
         return .None
@@ -6372,9 +6445,12 @@ priv fn ArteryRuntime.import_or_get_dmabuf_tex(
             }
         }
     }
+    let opq = vein.render.fourcc_is_opaque(dbuf.format)
+    let dw = dbuf.width
+    let dh = dbuf.height
     let desc = vein.render.DmabufDesc {
-        width: dbuf.width,
-        height: dbuf.height,
+        width: dw,
+        height: dh,
         fourcc: dbuf.format,
         fds: move fds,
         offsets: move offs,
@@ -6389,9 +6465,10 @@ priv fn ArteryRuntime.import_or_get_dmabuf_tex(
             _ => Option<vein.render.TextureId>.None
         }
         if tid_opt is .Some(tid) {
-            rt.dmabuf_tex_by_buf.insert(buf_id, tid.raw)
+            let entry = (tid.raw, dw, dh, opq)
+            rt.dmabuf_tex_by_buf.insert(buf_id, entry)
             rt.dmabuf_buf_client.insert(buf_id, client_id)
-            return .Some(tid.raw)
+            return .Some(entry)
         }
     } else if rt.gles is .Some(gles) {
         let tid_opt = try {
@@ -6400,9 +6477,10 @@ priv fn ArteryRuntime.import_or_get_dmabuf_tex(
             _ => Option<vein.render.TextureId>.None
         }
         if tid_opt is .Some(tid) {
-            rt.dmabuf_tex_by_buf.insert(buf_id, tid.raw)
+            let entry = (tid.raw, dw, dh, opq)
+            rt.dmabuf_tex_by_buf.insert(buf_id, entry)
             rt.dmabuf_buf_client.insert(buf_id, client_id)
-            return .Some(tid.raw)
+            return .Some(entry)
         }
     }
     .None
@@ -6453,7 +6531,8 @@ priv fn ArteryRuntime.destroy_cached_dmabuf_buf(mut rt: ArteryRuntime, buf_id: u
             }
         }
     }
-    if rt.dmabuf_tex_by_buf.remove(buf_id) is .Some(tid) {
+    if rt.dmabuf_tex_by_buf.remove(buf_id) is .Some(entry) {
+        let tid = entry.0
         // Per Wayland spec, a client may destroy a wl_buffer while its wl_surface
         // remains mapped showing that content; keep the imported texture alive until
         // the surface commits a replacement buffer, null-attaches, or is destroyed.
@@ -6573,7 +6652,11 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
             break
         }
     }
-    let is_lock_surf = rt.handlers.session_lock.is_any_lock_surface_id(surf_id)
+    let is_lock_surf = if rt.handlers.session_lock.locked || !rt.handlers.session_lock.surfaces.is_empty() {
+        rt.handlers.session_lock.is_any_lock_surface_id(surf_id)
+    } else {
+        false
+    }
     let was_committed = rt.lc.surface_has_committed_buf.get_cloned(surf_id) ?? false
     let had_buf_attach = null_attach || buf_opt.is_some()
     let copied_buf_id: u64 = 0u64
@@ -6582,7 +6665,21 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
     let committed_dmabuf = false
     if buf_opt is .Some(buf_id) {
         copied_buf_id = buf_id
-        if rt.compositor.get_single_pixel(buf_id) is .Some((sr, sg, sb, sa)) {
+        if rt.dmabuf_tex_by_buf.get_cloned(buf_id) is .Some((tid, dw, dh, opq)) {
+            // Fast zero-allocation DMA-BUF cache hit (avoids cloning DmabufBuffer/Vec<DmabufPlane>).
+            rt.surface_buf_id.insert(surf_id, buf_id)
+            rt.dmabuf_surfaces.insert(surf_id, tid)
+            rt.dmabuf_surface_dims.insert(surf_id, (dw, dh))
+            rt.dmabuf_surface_opaque.insert(surf_id, opq)
+            if !was_committed {
+                rt.lc.surface_has_committed_buf.insert(surf_id, true)
+            }
+            committed_dmabuf = true
+            rt.gc_retired_dmabuf_texs()
+            if sync_rel.is_none() {
+                vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+            }
+        } else if rt.compositor.get_single_pixel(buf_id) is .Some((sr, sg, sb, sa)) {
             rt.single_pixel_surfaces.insert(surf_id, (sr, sg, sb, sa))
             let _ = rt.surface_buf_id.remove(surf_id)
             let _ = rt.dmabuf_surfaces.remove(surf_id)
@@ -6595,11 +6692,11 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
                 vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
             }
         } else if rt.compositor.dmabuf_buffers.get_cloned(buf_id) is .Some(dbuf) {
-            if rt.import_or_get_dmabuf_tex(buf_id, client_id, dbuf.clone()) is .Some(tid) {
+            if rt.import_or_get_dmabuf_tex(buf_id, client_id, dbuf) is .Some((tid, dw, dh, opq)) {
                 rt.surface_buf_id.insert(surf_id, buf_id)
                 rt.dmabuf_surfaces.insert(surf_id, tid)
-                rt.dmabuf_surface_dims.insert(surf_id, (dbuf.width, dbuf.height))
-                rt.dmabuf_surface_opaque.insert(surf_id, vein.render.fourcc_is_opaque(dbuf.format))
+                rt.dmabuf_surface_dims.insert(surf_id, (dw, dh))
+                rt.dmabuf_surface_opaque.insert(surf_id, opq)
                 rt.lc.surface_has_committed_buf.insert(surf_id, true)
                 committed_dmabuf = true
                 rt.gc_retired_dmabuf_texs()

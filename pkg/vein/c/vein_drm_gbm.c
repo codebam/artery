@@ -71,7 +71,7 @@ typedef struct {
 
 typedef struct {
     uint32_t fb_id;
-    uint32_t gem_handle;
+    uint32_t gem_handles[4];
 } DmabufFbEntry;
 
 typedef struct {
@@ -1270,12 +1270,107 @@ uint64_t vein_drm_device_rdev(uint64_t drm_id) {
 }
 
 static int gem_handle_in_use(const VeinDrmCtx *ctx, uint32_t gem_handle) {
+    if (gem_handle == 0u) return 0;
     for (uint32_t i = 0; i < VEIN_MAX_DMABUF_FBS; i++) {
-        if (ctx->dmabuf_fbs[i].fb_id != 0u && ctx->dmabuf_fbs[i].gem_handle == gem_handle) {
-            return 1;
+        if (ctx->dmabuf_fbs[i].fb_id != 0u) {
+            for (uint32_t p = 0; p < 4u; p++) {
+                if (ctx->dmabuf_fbs[i].gem_handles[p] == gem_handle) return 1;
+            }
         }
     }
     return 0;
+}
+
+uint32_t vein_drm_add_fb_from_dmabuf_planes(
+    uint64_t drm_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fourcc,
+    uint32_t plane_count,
+    const uint32_t *strides,
+    const uint32_t *offsets,
+    const uint64_t *modifiers,
+    const int32_t *fds
+) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || width == 0u || height == 0u || plane_count == 0u || plane_count > 4u || !strides || !offsets || !modifiers || !fds) return 0u;
+
+    uint32_t slot = VEIN_MAX_DMABUF_FBS;
+    for (uint32_t i = 0; i < VEIN_MAX_DMABUF_FBS; i++) {
+        if (ctx->dmabuf_fbs[i].fb_id == 0u) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == VEIN_MAX_DMABUF_FBS) return 0u;
+
+    uint32_t handles[4] = { 0u, 0u, 0u, 0u };
+    uint32_t pitches[4] = { 0u, 0u, 0u, 0u };
+    uint32_t offs[4] = { 0u, 0u, 0u, 0u };
+    uint64_t mods[4] = { 0u, 0u, 0u, 0u };
+    int has_mod = 0;
+
+    for (uint32_t p = 0; p < plane_count; p++) {
+        if (fds[p] < 0) goto fail_close;
+        if (drmPrimeFDToHandle(ctx->fd, fds[p], &handles[p]) != 0 || handles[p] == 0u) {
+            goto fail_close;
+        }
+        pitches[p] = strides[p];
+        offs[p] = offsets[p];
+        mods[p] = modifiers[p];
+        if (mods[p] != 0u && mods[p] != DRM_FORMAT_MOD_INVALID) {
+            has_mod = 1;
+        }
+    }
+
+    uint32_t fb_id = 0u;
+    int rc = -1;
+    if (has_mod) {
+        rc = drmModeAddFB2WithModifiers(
+            ctx->fd, width, height, fourcc,
+            handles, pitches, offs, mods,
+            &fb_id, DRM_MODE_FB_MODIFIERS
+        );
+        if (rc != 0 && (errno == EOPNOTSUPP || errno == ENOSYS)) {
+            rc = drmModeAddFB2(
+                ctx->fd, width, height, fourcc,
+                handles, pitches, offs,
+                &fb_id, 0u
+            );
+        }
+    } else {
+        rc = drmModeAddFB2(
+            ctx->fd, width, height, fourcc,
+            handles, pitches, offs,
+            &fb_id, 0u
+        );
+    }
+    if (rc != 0 || fb_id == 0u) {
+        goto fail_close;
+    }
+
+    ctx->dmabuf_fbs[slot].fb_id = fb_id;
+    for (uint32_t p = 0; p < 4u; p++) {
+        ctx->dmabuf_fbs[slot].gem_handles[p] = handles[p];
+    }
+    return fb_id;
+
+fail_close:
+    for (uint32_t p = 0; p < 4u; p++) {
+        uint32_t h = handles[p];
+        if (h == 0u) continue;
+        int dup_earlier = 0;
+        for (uint32_t q = 0; q < p; q++) {
+            if (handles[q] == h) { dup_earlier = 1; break; }
+        }
+        if (!dup_earlier && !gem_handle_in_use(ctx, h)) {
+            struct drm_gem_close cl;
+            memset(&cl, 0, sizeof(cl));
+            cl.handle = h;
+            drmIoctl(ctx->fd, DRM_IOCTL_GEM_CLOSE, &cl);
+        }
+    }
+    return 0u;
 }
 
 uint32_t vein_drm_add_fb_from_dmabuf(
@@ -1288,63 +1383,10 @@ uint32_t vein_drm_add_fb_from_dmabuf(
     uint64_t modifier,
     int32_t dmabuf_fd
 ) {
-    VeinDrmCtx *ctx = drm_lookup(drm_id);
-    if (!ctx || ctx->fd < 0 || width == 0u || height == 0u || dmabuf_fd < 0) return 0u;
-
-    uint32_t slot = VEIN_MAX_DMABUF_FBS;
-    for (uint32_t i = 0; i < VEIN_MAX_DMABUF_FBS; i++) {
-        if (ctx->dmabuf_fbs[i].fb_id == 0u) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot == VEIN_MAX_DMABUF_FBS) return 0u;
-
-    uint32_t gem_handle = 0u;
-    if (drmPrimeFDToHandle(ctx->fd, dmabuf_fd, &gem_handle) != 0 || gem_handle == 0u) {
-        return 0u;
-    }
-
-    uint32_t handles[4] = { gem_handle, 0u, 0u, 0u };
-    uint32_t pitches[4] = { stride, 0u, 0u, 0u };
-    uint32_t offsets[4] = { offset, 0u, 0u, 0u };
-    uint64_t modifiers[4] = { modifier, 0u, 0u, 0u };
-    uint32_t fb_id = 0u;
-    int rc = -1;
-
-    if (modifier != 0u && modifier != DRM_FORMAT_MOD_INVALID) {
-        rc = drmModeAddFB2WithModifiers(
-            ctx->fd, width, height, fourcc,
-            handles, pitches, offsets, modifiers,
-            &fb_id, DRM_MODE_FB_MODIFIERS
-        );
-        if (rc != 0 && (errno == EOPNOTSUPP || errno == ENOSYS)) {
-            rc = drmModeAddFB2(
-                ctx->fd, width, height, fourcc,
-                handles, pitches, offsets,
-                &fb_id, 0u
-            );
-        }
-    } else {
-        rc = drmModeAddFB2(
-            ctx->fd, width, height, fourcc,
-            handles, pitches, offsets,
-            &fb_id, 0u
-        );
-    }
-    if (rc != 0 || fb_id == 0u) {
-        if (!gem_handle_in_use(ctx, gem_handle)) {
-            struct drm_gem_close cl;
-            memset(&cl, 0, sizeof(cl));
-            cl.handle = gem_handle;
-            drmIoctl(ctx->fd, DRM_IOCTL_GEM_CLOSE, &cl);
-        }
-        return 0u;
-    }
-
-    ctx->dmabuf_fbs[slot].fb_id = fb_id;
-    ctx->dmabuf_fbs[slot].gem_handle = gem_handle;
-    return fb_id;
+    return vein_drm_add_fb_from_dmabuf_planes(
+        drm_id, width, height, fourcc, 1u,
+        &stride, &offset, &modifier, &dmabuf_fd
+    );
 }
 
 void vein_drm_rm_fb(uint64_t drm_id, uint32_t fb_id) {
@@ -1353,20 +1395,30 @@ void vein_drm_rm_fb(uint64_t drm_id, uint32_t fb_id) {
 
     drmModeRmFB(ctx->fd, fb_id);
 
-    uint32_t gem_handle = 0u;
+    uint32_t saved[4] = { 0u, 0u, 0u, 0u };
     for (uint32_t i = 0; i < VEIN_MAX_DMABUF_FBS; i++) {
         if (ctx->dmabuf_fbs[i].fb_id == fb_id) {
-            gem_handle = ctx->dmabuf_fbs[i].gem_handle;
+            for (uint32_t p = 0; p < 4u; p++) {
+                saved[p] = ctx->dmabuf_fbs[i].gem_handles[p];
+                ctx->dmabuf_fbs[i].gem_handles[p] = 0u;
+            }
             ctx->dmabuf_fbs[i].fb_id = 0u;
-            ctx->dmabuf_fbs[i].gem_handle = 0u;
             break;
         }
     }
-    if (gem_handle != 0u && !gem_handle_in_use(ctx, gem_handle)) {
-        struct drm_gem_close cl;
-        memset(&cl, 0, sizeof(cl));
-        cl.handle = gem_handle;
-        drmIoctl(ctx->fd, DRM_IOCTL_GEM_CLOSE, &cl);
+    for (uint32_t p = 0; p < 4u; p++) {
+        uint32_t h = saved[p];
+        if (h == 0u) continue;
+        int dup_earlier = 0;
+        for (uint32_t q = 0; q < p; q++) {
+            if (saved[q] == h) { dup_earlier = 1; break; }
+        }
+        if (!dup_earlier && !gem_handle_in_use(ctx, h)) {
+            struct drm_gem_close cl;
+            memset(&cl, 0, sizeof(cl));
+            cl.handle = h;
+            drmIoctl(ctx->fd, DRM_IOCTL_GEM_CLOSE, &cl);
+        }
     }
 }
 
