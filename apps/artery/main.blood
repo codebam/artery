@@ -465,9 +465,10 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             break
         }
 
-        let poll_ms: i32 = if state.needs_render
-            || !rt.pending_frame_cbs.is_empty()
-            || !rt.fifo_deferred.is_empty()
+        let wake_retrying = rt.drm_wake_retry_until_ms > now_ms && rt.has_dirty_awake_drm_output()
+        let poll_ms: i32 = if (state.needs_render && !wake_retrying)
+            || !rt.pending_frame_cbs.is_empty() && !rt.all_drm_outputs_blanked()
+            || !rt.fifo_deferred.is_empty() && !rt.all_drm_outputs_blanked()
             || !rt.dbus_state.pw_streams.is_empty()
             || !state.fade.ghosts.is_empty()
             || !state.fade.popup_fades.is_empty()
@@ -475,7 +476,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             4i32
         } else if state.lock_power.auth.in_flight() {
             20i32
-        } else if state.input.idle.dim_after_ms > 0u64 && state.input.idle.current_dim < 1.0 && !state.lock_power.outputs_blanked {
+        } else if wake_retrying
+            || (state.input.idle.dim_after_ms > 0u64 && state.input.idle.current_dim < 1.0 && !state.lock_power.outputs_blanked)
+        {
             50i32
         } else {
             250i32
@@ -526,8 +529,10 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         rt.dispatch_wayland_events(mut state, now_ns)
         // On DRM, real vblanks flush frame callbacks in poll_drm_flips at exact panel cadence (240Hz/120Hz);
         // keep a 33ms fallback for unmapped/idle clients on DRM, or 16ms for nested/headless.
+        // Pause frame callbacks while every DRM output is DPMS-off so the Chromium shell and animated
+        // wallpapers do not spin GPU buffers all night against unpresented surfaces.
         let cb_fallback_ms: u64 = if rt.drm.is_some() { 33u64 } else { 16u64 }
-        if now_ms >= last_vblank_ms + cb_fallback_ms {
+        if !rt.all_drm_outputs_blanked() && now_ms >= last_vblank_ms + cb_fallback_ms {
             last_vblank_ms = now_ms
             rt.flush_frame_callbacks(now_ms)
             rt.release_fifo_barriers(mut state, now_ns, true)
@@ -782,6 +787,21 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         if now_ms >= last_housekeeping_ms + 16u64 {
             last_housekeeping_ms = now_ms
             state.tick_housekeeping(now_ms)
+            if state.shell_respawn_pending {
+                state.shell_respawn_pending = false
+                if !rt.shell_bin.is_empty() {
+                    artery.sys.log_err("shell exited; respawning ${rt.shell_bin}")
+                    let ok = rt.spawn_shell_if_configured(
+                        mut state,
+                        rt.shell_bin.clone(),
+                        rt.shell_ipc_socket.clone(),
+                        rt.shell_runtime_dir.clone()
+                    )
+                    if !ok {
+                        state.shell.on_child_exit(1i32, now_ms)
+                    }
+                }
+            }
             if state.input.cursor.tick_idle_hide(now_ms) {
                 rt.hide_cursor_for_idle(mut state)
             }
@@ -815,7 +835,13 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             rt.apply_pending_hardware(mut state, now_ms)
         }
         artery.ipc.settle.settle(mut state)
-        if state.needs_render {
+        let wake_retry_due = rt.drm_wake_retry_until_ms > now_ms
+            && rt.has_dirty_awake_drm_output()
+            && (rt.last_drm_wake_retry_ms == 0u64 || now_ms >= rt.last_drm_wake_retry_ms + 50u64)
+        if state.needs_render || wake_retry_due {
+            if wake_retry_due {
+                rt.last_drm_wake_retry_ms = now_ms
+            }
             if state.lock_power.locked && state.lock_power.lock_owned_by_shell {
                 let shell_connected = false
                 for ci in 0..state.ipc.clients.len() {
@@ -837,7 +863,17 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                 rt.present_nested(state)
             }
             let drm_done = rt.present_drm(state)
-            state.needs_render = !drm_done
+            if drm_done {
+                state.needs_render = false
+                if !rt.has_dirty_awake_drm_output() {
+                    rt.drm_wake_retry_until_ms = 0u64
+                }
+            } else if rt.drm_wake_retry_until_ms > now_ms {
+                // Paced at 50ms by wake_retry_due so a slow-training DP monitor retries cleanly without spinning.
+                state.needs_render = false
+            } else {
+                state.needs_render = true
+            }
             if drm_done && rt.gamma_reapply_after_wake {
                 rt.gamma_reapply_after_wake = false
                 rt.last_applied_dim = -1.0

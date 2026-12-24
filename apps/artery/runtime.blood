@@ -172,10 +172,16 @@ pub struct ArteryRuntime {
     pub last_applied_gamma_temp: f64 = 6500.0
     pub last_blanked_state: bool = false
     pub gamma_reapply_after_wake: bool = false
+    pub drm_wake_retry_until_ms: u64 = 0
+    pub last_drm_wake_retry_ms: u64 = 0
+    pub drm_present_err_logged: bool = false
     pub evdev_mods: u32 = 0
     pub shell_overlay_open: bool = false
     pub libinput: Option<vein.backend.LibInputContext> = .None
     pub xkb: Option<vein.backend.XkbState> = .None
+    pub shell_bin: str = ""
+    pub shell_ipc_socket: str = ""
+    pub shell_runtime_dir: str = ""
     pub shell_surface_id: u64 = 0
     pub shell_toplevel_obj_id: u64 = 0
     pub shell_xdg_surface_obj_id: u64 = 0
@@ -551,6 +557,27 @@ priv fn ArteryRuntime.surface_xdg_geometry_origin(rt: ArteryRuntime, surf_id: u6
 
 pub fn ArteryRuntime.is_builtin_locked(rt: ArteryRuntime, state: artery.state.ArteryState) -> bool {
     state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.is_external_locked()
+}
+
+pub fn ArteryRuntime.all_drm_outputs_blanked(rt: ArteryRuntime) -> bool {
+    if rt.drm.is_none() || rt.drm_outputs.is_empty() {
+        return false
+    }
+    for oi in 0..rt.drm_outputs.len() {
+        if rt.drm_outputs[oi].dpms_on {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ArteryRuntime.has_dirty_awake_drm_output(rt: ArteryRuntime) -> bool {
+    for oi in 0..rt.drm_outputs.len() {
+        if rt.drm_outputs[oi].dpms_on && rt.drm_outputs[oi].dirty {
+            return true
+        }
+    }
+    false
 }
 
 pub fn ArteryRuntime.focus_wl_surface(mut rt: ArteryRuntime, surf_id: u64) needs { vein.VeinSys } {
@@ -1904,9 +1931,10 @@ priv fn ArteryRuntime.dispatch_pointer_axis(
     v120_y: f64,
     time_ms: u32,
     now_ms: u64
-) needs { vein.VeinSys } {
-    rt.lc.last_activity_ms = now_ms
-    state.input.idle.notify_activity(now_ms)
+) needs { vein.VeinSys, artery.sys.ArterySys } {
+    if artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms) {
+        rt.mark_all_outputs_dirty()
+    }
     let pcid = rt.surface_client_id(rt.pointer_wl_surface)
     if pcid == 0u64 {
         return
@@ -3840,8 +3868,20 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                         rt.drm_outputs[oi].gpu_front = back_idx
                         rt.drm_outputs[oi].pending_direct_fb = 0u32
                         rt.drm_outputs[oi].dirty = false
+                        rt.drm_present_err_logged = false
                         any_ok = true
                     } else if rc == 1i32 {
+                        all_ok = false
+                    } else {
+                        // Transient modeset/link-training error (e.g. DP OLED waking from overnight sleep):
+                        // keep modeset_done cleared so the wake retry loop re-attempts a full atomic modeset.
+                        if !rt.drm_present_err_logged {
+                            rt.drm_present_err_logged = true
+                            artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} present_fb failed (rc=$rc); will retry modeset")
+                        }
+                        let _ = d.set_dpms(o_conn, o_crtc, true)
+                        rt.drm_outputs[oi].dirty = true
+                        rt.gamma_reapply_after_wake = true
                         all_ok = false
                     }
                 }
@@ -4047,8 +4087,18 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                     if rc == 0i32 {
                         rt.drm_outputs[oi].gpu_front = back_idx
                         rt.drm_outputs[oi].dirty = false
+                        rt.drm_present_err_logged = false
                         any_ok = true
                     } else if rc == 1i32 {
+                        all_ok = false
+                    } else {
+                        if !rt.drm_present_err_logged {
+                            rt.drm_present_err_logged = true
+                            artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} present_fb failed (rc=$rc); will retry modeset")
+                        }
+                        let _ = d.set_dpms(o.connector_id, o.crtc_id, true)
+                        rt.drm_outputs[oi].dirty = true
+                        rt.gamma_reapply_after_wake = true
                         all_ok = false
                     }
                 }
@@ -4289,6 +4339,10 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                     }
                     rt.last_applied_dim = -1.0
                     rt.gamma_reapply_after_wake = true
+                    rt.drm_wake_retry_until_ms = now_ms + 10_000u64
+                    rt.last_drm_wake_retry_ms = 0u64
+                    rt.drm_present_err_logged = false
+                    rt.flush_frame_callbacks(now_ms)
                     artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS on (rc=$drc)")
                 }
             }
@@ -4495,6 +4549,19 @@ pub fn ArteryRuntime.spawn_shell_if_configured(
 ) -> bool needs { artery.sys.ArterySys } {
     if shell_bin.is_empty() {
         return false
+    }
+    rt.shell_bin = shell_bin.clone()
+    rt.shell_ipc_socket = ipc_socket.clone()
+    rt.shell_runtime_dir = runtime_dir.clone()
+    rt.shell_surface_id = 0u64
+    rt.shell_toplevel_obj_id = 0u64
+    rt.shell_xdg_surface_obj_id = 0u64
+    rt.shell_cfg_w = 0i32
+    rt.shell_cfg_h = 0i32
+    state.shell.next_restart_ms = 0u64
+    if state.lock_power.locked && state.lock_power.lock_owned_by_shell {
+        state.lock_power.lock_drawn_frames = 0u64
+        rt.handlers.session_lock.builtin_drawing = false
     }
     let url = rt.shell_url ?? ""
     let pid_buf: [i32; 1] = [-1]
@@ -5755,6 +5822,17 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                     }
                 }
             }
+            if rt.shell_surface_id != 0u64 && rt.surface_client_id(rt.shell_surface_id) == r.client_id {
+                rt.shell_surface_id = 0u64
+                rt.shell_toplevel_obj_id = 0u64
+                rt.shell_xdg_surface_obj_id = 0u64
+                rt.shell_cfg_w = 0i32
+                rt.shell_cfg_h = 0i32
+                if state.lock_power.locked && state.lock_power.lock_owned_by_shell {
+                    state.lock_power.lock_drawn_frames = 0u64
+                    rt.handlers.session_lock.builtin_drawing = false
+                }
+            }
             rt.destroy_cached_dmabuf_client(r.client_id)
             state.needs_render = true
         }
@@ -5788,6 +5866,17 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 rt.xw.confined_pointer_surface = 0u64
             }
             if r.iface_idx == vein.proto.IFACE_WL_SURFACE {
+                if rt.shell_surface_id == r.obj_id {
+                    rt.shell_surface_id = 0u64
+                    rt.shell_toplevel_obj_id = 0u64
+                    rt.shell_xdg_surface_obj_id = 0u64
+                    rt.shell_cfg_w = 0i32
+                    rt.shell_cfg_h = 0i32
+                    if state.lock_power.locked && state.lock_power.lock_owned_by_shell {
+                        state.lock_power.lock_drawn_frames = 0u64
+                        rt.handlers.session_lock.builtin_drawing = false
+                    }
+                }
                 if rt.pointer_wl_surface == r.obj_id {
                     rt.pointer_wl_surface = 0u64
                 }
