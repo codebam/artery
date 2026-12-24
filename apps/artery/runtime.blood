@@ -71,6 +71,9 @@ pub struct DrmOutputSlot {
     pub dirty: bool = true
     pub active_direct_fb: u32 = 0
     pub pending_direct_fb: u32 = 0
+    pub dpms_on: bool = true
+    pub hdr_capable: bool = false
+    pub hdr_active: bool = false
 }
 
 /// Queued surface commit deferred by `wp_fifo_v1.wait_barrier` until the next vblank.
@@ -163,6 +166,9 @@ pub struct ArteryRuntime {
     pub interactive_grab_orig_h: i32 = 0
     pub hw_cursor_ok: bool = false
     pub hw_cursor_warned: bool = false
+    pub last_applied_dim: f64 = 1.0
+    pub last_applied_gamma_temp: f64 = 6500.0
+    pub last_blanked_state: bool = false
     pub evdev_mods: u32 = 0
     pub shell_overlay_open: bool = false
     pub libinput: Option<vein.backend.LibInputContext> = .None
@@ -1173,6 +1179,13 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
     if artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms) {
         rt.mark_all_outputs_dirty()
     }
+    if state.input.cursor.note_pointer_activity(now_ms) {
+        rt.xw.cursor_pos_dirty = true
+        if !rt.hw_cursor_ok {
+            rt.mark_all_outputs_dirty()
+            state.needs_render = true
+        }
+    }
     state.input.move_pointer(abs_x, abs_y, now_ms)
     // Track active output from pointer position so `output.query` / `screenshot` freeze the right monitor.
     let active_out_name = ""
@@ -1449,6 +1462,13 @@ priv fn ArteryRuntime.dispatch_pointer_button(
     if btn_state == 1u32 {
         if artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms) {
             rt.mark_all_outputs_dirty()
+        }
+        if state.input.cursor.note_pointer_activity(now_ms) {
+            rt.xw.cursor_pos_dirty = true
+            if !rt.hw_cursor_ok {
+                rt.mark_all_outputs_dirty()
+                state.needs_render = true
+            }
         }
     }
     if btn_state == 0u32 && rt.interactive_grab_kind != 0u32 {
@@ -2048,6 +2068,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                                 height: m.height,
                                 refresh_mhz: r_mhz,
                                 name: oname,
+                                hdr_capable: c.has_hdr_metadata,
                             })
                             artery.sys.log_err("drm: output ${drm_outs.len()} ${card_paths[pi]} connector=${c.connector_id} crtc=$crtc mode=${m.width}x${m.height}@${r_mhz}mHz at +${total_w}+0")
                             total_w += m.width
@@ -2350,6 +2371,11 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 cs_desc
             )
         }
+        let cfg_hdr = match state.config.output_hdr.get_cloned(o.name) {
+            .Some(v) => v
+            .None => state.config.output_hdr.get_cloned("*") ?? false
+        }
+        let want_hdr = cfg_hdr && o.hdr_capable
         state.outputs.list.push(artery.state.outputs.OutputInfo {
             name: o.name.clone(),
             x: o.x.to_i32(),
@@ -2358,7 +2384,12 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             height: o.height,
             refresh_mhz: o.refresh_mhz.to_u32(),
             active: oi == 0u64,
+            hdr_capable: o.hdr_capable,
+            hdr: want_hdr,
         })
+        if want_hdr {
+            state.queue_drm_hdr(o.name.clone(), true)
+        }
     }
     state.input.pointer_x = (drm_outs[0].width / 2u32).to_f64()
     state.input.pointer_y = (drm_outs[0].height / 2u32).to_f64()
@@ -2660,7 +2691,7 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                     let oy = o.y.to_i32()
                     let ow = o.width.to_i32()
                     let oh = o.height.to_i32()
-                    let on_out = px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
+                    let on_out = o.dpms_on && !state.input.cursor.idle_hidden && px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
                     let rc = d.move_cursor(o.crtc_id, px_i - ox, py_i - oy, on_out)
                     if rc == 0i32 && on_out {
                         hw_ok = true
@@ -2882,6 +2913,7 @@ priv fn ArteryRuntime.push_vk_surface_tree(
                 let uw = eff_src_w / bw.to_f32()
                 let uh = eff_src_h / bh.to_f32()
                 let opq = rt.dmabuf_surface_opaque.get_cloned(surf_id) ?? false
+                let cdesc = rt.handlers.color.surface_color_description(surf_id)
                 frame.push(vein.render.RenderElement.Texture {
                     tex: vein.render.TextureId.new(tex_id),
                     dst: vein.desktop.Rect.new(base_x - out_x, base_y - out_y, eff_dst_w, eff_dst_h),
@@ -2893,7 +2925,7 @@ priv fn ArteryRuntime.push_vk_surface_tree(
                     alpha,
                     transform: 0u32,
                     opaque: opq,
-                    color_desc: .Srgb,
+                    color_desc: cdesc,
                 })
             }
         }
@@ -3388,6 +3420,10 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                 let logo_held = ((rt.evdev_mods | state.input.modifiers) & artery.input.binding.MOD_LOGO) != 0u32
                 let has_vk_lut = vk.has_lut()
                 for oi in 0..rt.drm_outputs.len() {
+                    if !rt.drm_outputs[oi].dpms_on {
+                        rt.drm_outputs[oi].dirty = false
+                        continue
+                    }
                     if !rt.drm_outputs[oi].dirty {
                         continue
                     }
@@ -3474,7 +3510,9 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                                 // Found topmost visible view intersecting this output.
                                 let eff_op = v.opacity * v.rule_opacity
                                 let rad = if v.fullscreen || v.square { 0.0f32 } else { state.corner_radius.to_f32() }
-                                if v.clip.is_none() && vx == ox && vy == oy && vw == ow && vh == oh && rad == 0.0f32 && eff_op >= 0.999f32 {
+                                let surf_hdr = rt.handlers.color.surface_is_hdr(v.surface_id)
+                                let out_hdr = rt.drm_outputs[oi].hdr_active
+                                if v.clip.is_none() && vx == ox && vy == oy && vw == ow && vh == oh && rad == 0.0f32 && eff_op >= 0.999f32 && surf_hdr == out_hdr {
                                     let has_subs = match rt.compositor.subcompositor.children_of.get_cloned(v.surface_id) {
                                         .Some(ch) => !ch.is_empty()
                                         .None => false
@@ -3583,6 +3621,13 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                     }
 
                     let fctx = vein.render.FrameContext.new(ow, oh)
+                    if rt.drm_outputs[oi].hdr_active {
+                        fctx.output_color = vein.render.ColorDescription.Bt2020Pq { max_luminance: 1000.0f32, ref_white: 203.0f32 }
+                        fctx.tonemap = vein.render.TonemapMode.On
+                    } else {
+                        fctx.output_color = vein.render.ColorDescription.Srgb
+                        fctx.tonemap = vein.render.TonemapMode.On
+                    }
                     fctx.clear_color = if locked {
                         vein.render.Color4.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32)
                     } else {
@@ -3806,6 +3851,10 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                 let logo_held = ((rt.evdev_mods | state.input.modifiers) & artery.input.binding.MOD_LOGO) != 0u32
                 for oi in 0..rt.drm_outputs.len() {
                     let o = rt.drm_outputs[oi]
+                    if !o.dpms_on {
+                        rt.drm_outputs[oi].dirty = false
+                        continue
+                    }
                     if !o.dirty {
                         continue
                     }
@@ -3979,8 +4028,8 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
         }
     }
     rt.composite_framebuffer(state, false)
-    // Only draw software cursor if DRM hardware cursor is unavailable.
-    if !rt.hw_cursor_ok {
+    // Only draw software cursor if DRM hardware cursor is unavailable and not idle-hidden.
+    if !rt.hw_cursor_ok && !state.input.cursor.idle_hidden {
         let cx = state.input.pointer_x.to_i32()
         let cy = state.input.pointer_y.to_i32()
         let fw = rt.fb_width.to_i32()
@@ -4115,7 +4164,7 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                 let o = rt.drm_outputs[oi]
                 let ox = o.x.to_i32()
                 let oy = o.y.to_i32()
-                let on_out = px_i >= ox && px_i < ox + o.width.to_i32() && py_i >= oy && py_i < oy + o.height.to_i32()
+                let on_out = o.dpms_on && !state.input.cursor.idle_hidden && px_i >= ox && px_i < ox + o.width.to_i32() && py_i >= oy && py_i < oy + o.height.to_i32()
                 let _ = d.move_cursor(o.crtc_id, px_i - ox, py_i - oy, on_out)
             }
         }
@@ -4160,23 +4209,58 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
         if !state.pending_drm_hdr.is_empty() {
             let list = state.pending_drm_hdr.clone()
             state.pending_drm_hdr = []
+            let hdr_reverted = false
             for i in 0..list.len() {
                 let (oname, en) = list[i]
                 for oi in 0..rt.drm_outputs.len() {
                     if oname.is_empty() || rt.drm_outputs[oi].name == oname {
                         if en {
-                            let _ = d.set_hdr10_bt2020(rt.drm_outputs[oi].connector_id, 1000u32, 400u32, 1000u32, 50u32)
+                            let hrc = d.set_hdr10_bt2020(rt.drm_outputs[oi].connector_id, 1000u32, 400u32, 1000u32, 50u32)
+                            if hrc == 0i32 {
+                                rt.drm_outputs[oi].hdr_active = true
+                                rt.drm_outputs[oi].dirty = true
+                                rt.handlers.color.set_output_hdr(oi + 1u64, true)
+                                state.needs_render = true
+                                artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} switched to HDR10 (BT.2020/PQ)")
+                            } else {
+                                rt.drm_outputs[oi].hdr_active = false
+                                rt.handlers.color.set_output_hdr(oi + 1u64, false)
+                                if state.outputs.find_index(rt.drm_outputs[oi].name) is .Some(oidx) {
+                                    state.outputs.list[oidx].hdr = false
+                                }
+                                let _ = state.outputs.auto_hdr_tracked.remove(rt.drm_outputs[oi].name)
+                                hdr_reverted = true
+                                artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} refused HDR10/BT.2020 (rc=$hrc); staying SDR")
+                            }
                         } else {
-                            let _ = d.set_hdr10_bt2020(rt.drm_outputs[oi].connector_id, 0u32, 0u32, 0u32, 0u32)
+                            let _ = d.set_hdr_off(rt.drm_outputs[oi].connector_id)
+                            rt.drm_outputs[oi].hdr_active = false
+                            rt.drm_outputs[oi].dirty = true
+                            rt.handlers.color.set_output_hdr(oi + 1u64, false)
+                            state.needs_render = true
+                            artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} switched to SDR")
                         }
                     }
                 }
             }
+            if hdr_reverted {
+                artery.apply.output.broadcast_output_layout(mut state)
+            }
         }
-        if state.pending_drm_gamma_temp is .Some(temp_k) {
-            state.pending_drm_gamma_temp = .None
-            let (rg, gg, bg) = kelvin_to_rgb_gains(temp_k)
+        let want_dim = if state.lock_power.outputs_blanked { 1.0 } else { state.input.idle.current_dim }
+        let dim_diff = if want_dim >= rt.last_applied_dim { want_dim - rt.last_applied_dim } else { rt.last_applied_dim - want_dim }
+        if state.pending_drm_gamma_temp.is_some() || dim_diff >= 0.005 {
+            if state.pending_drm_gamma_temp is .Some(temp_k) {
+                state.pending_drm_gamma_temp = .None
+                rt.last_applied_gamma_temp = temp_k
+            }
+            rt.last_applied_dim = want_dim
+            let (rg0, gg0, bg0) = kelvin_to_rgb_gains(rt.last_applied_gamma_temp)
+            let rg = rg0 * want_dim
+            let gg = gg0 * want_dim
+            let bg = bg0 * want_dim
             for oi in 0..rt.drm_outputs.len() {
+                if !rt.drm_outputs[oi].dpms_on { continue }
                 let crtc = rt.drm_outputs[oi].crtc_id
                 let gsz = d.get_gamma_size(crtc)
                 if gsz > 1i32 && gsz <= 4096i32 {
@@ -4252,8 +4336,12 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
         let plist = state.pending_drm_power.clone()
         state.pending_drm_power = []
         for pi in 0..plist.len() {
-            let (_, on) = plist[pi]
-            state.lock_power.outputs_blanked = !on
+            let (pname, on) = plist[pi]
+            if pname.is_empty() {
+                state.lock_power.outputs_blanked = !on
+            } else if state.outputs.find_index(pname) is .Some(oidx) {
+                state.outputs.list[oidx].power = on
+            }
             state.needs_render = true
         }
     }
@@ -4261,10 +4349,59 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
         let pms = rt.handlers.output_mgmt.pending_power_modes.clone()
         rt.handlers.output_mgmt.pending_power_modes = []
         for pi in 0..pms.len() {
-            let (_, on) = pms[pi]
-            state.lock_power.outputs_blanked = !on
+            let (oid, on) = pms[pi]
+            if oid > 0u64 && (oid - 1u64) < state.outputs.list.len() {
+                state.outputs.list[oid - 1u64].power = on
+            } else {
+                state.lock_power.outputs_blanked = !on
+            }
             state.needs_render = true
         }
+    }
+    // Synchronize real DRM DPMS / CRTC ACTIVE power state for every output.
+    rt.last_blanked_state = state.lock_power.outputs_blanked
+    if rt.drm is .Some(d) {
+        for oi in 0..rt.drm_outputs.len() {
+            let out_power = if state.outputs.find_index(rt.drm_outputs[oi].name) is .Some(oidx) {
+                state.outputs.list[oidx].enabled && state.outputs.list[oidx].power
+            } else {
+                true
+            }
+            let want_on = !state.lock_power.outputs_blanked && out_power
+            if want_on != rt.drm_outputs[oi].dpms_on {
+                let conn_id = rt.drm_outputs[oi].connector_id
+                let crtc_id = rt.drm_outputs[oi].crtc_id
+                let drc = d.set_dpms(conn_id, crtc_id, want_on)
+                rt.drm_outputs[oi].dpms_on = want_on
+                if !want_on {
+                    let _ = d.move_cursor(crtc_id, 0i32, 0i32, false)
+                    rt.drm_outputs[oi].dirty = false
+                    artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS off (rc=$drc)")
+                } else {
+                    rt.drm_outputs[oi].dirty = true
+                    state.needs_render = true
+                    rt.xw.cursor_pos_dirty = true
+                    if rt.drm_outputs[oi].hdr_active {
+                        state.queue_drm_hdr(rt.drm_outputs[oi].name.clone(), true)
+                    }
+                    rt.last_applied_dim = -1.0
+                    artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS on (rc=$drc)")
+                }
+            }
+        }
+    }
+}
+
+/// Hide hardware/software cursor across all DRM outputs when `cursor.hide_after_ms` elapses.
+pub fn ArteryRuntime.hide_cursor_for_idle(mut rt: ArteryRuntime, mut state: artery.state.ArteryState) needs { vein.backend.VeinBackendSys } {
+    if rt.drm is .Some(d) {
+        for oi in 0..rt.drm_outputs.len() {
+            let _ = d.move_cursor(rt.drm_outputs[oi].crtc_id, 0i32, 0i32, false)
+        }
+    }
+    if !rt.hw_cursor_ok {
+        rt.mark_all_outputs_dirty()
+        state.needs_render = true
     }
 }
 
@@ -6997,6 +7134,15 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
     }
     if set_barrier {
         rt.fifo_barrier_active.insert(surf_id, now_ns)
+    }
+    if state.views.by_surface.get_cloned(surf_id) is .Some(vid_hdr) {
+        if state.views.find_index(vid_hdr) is .Some(vidx_hdr) {
+            let surf_is_hdr = rt.handlers.color.surface_is_hdr(surf_id)
+            if state.views.items[vidx_hdr].is_hdr_content != surf_is_hdr {
+                state.views.items[vidx_hdr].is_hdr_content = surf_is_hdr
+                state.auto_hdr_pending = true
+            }
+        }
     }
     if !was_committed && (committed_dmabuf || committed_sp || committed_shm) {
         rt.views_dirty = true

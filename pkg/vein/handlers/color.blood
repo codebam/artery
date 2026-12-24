@@ -51,6 +51,11 @@ pub struct ColorOutputState {
     pub output_id: u64
 }
 
+pub struct ColorFeedbackSurfaceState {
+    pub obj_id: u64
+    pub surface_id: u64
+}
+
 pub struct ColorReprSurfaceState {
     pub obj_id: u64
     pub surface_id: u64
@@ -67,6 +72,8 @@ pub struct ColorState {
     pub creators: Vec<ParametricCreator>
     pub surfaces: Vec<ColorSurfaceState>
     pub outputs: Vec<ColorOutputState>
+    pub feedback_surfaces: Vec<ColorFeedbackSurfaceState>
+    pub output_hdr: Map<u64, bool>
     pub repr_surfaces: Vec<ColorReprSurfaceState>
     pub last_error_code: u32
     pub last_error_count: u32
@@ -79,10 +86,105 @@ pub fn ColorState.new() -> ColorState {
         creators: [],
         surfaces: [],
         outputs: [],
+        feedback_surfaces: [],
+        output_hdr: Map.new(),
         repr_surfaces: [],
         last_error_code: 0u32,
         last_error_count: 0u32,
     }
+}
+
+pub fn ColorState.is_output_hdr(s: ColorState, output_id: u64) -> bool {
+    if output_id != 0u64 {
+        return s.output_hdr.get_cloned(output_id) ?? false
+    }
+    for entry in s.output_hdr.entries() {
+        if entry.1 { return true }
+    }
+    false
+}
+
+pub fn ColorState.set_output_hdr(mut s: ColorState, output_id: u64, enabled: bool) needs { vein.VeinSys } {
+    let prev = s.output_hdr.get_cloned(output_id) ?? false
+    s.output_hdr.insert(output_id, enabled)
+    if prev != enabled {
+        s.notify_output_changed(output_id)
+    }
+}
+
+/// Returns true if the surface has an HDR image description (PQ, HLG, Windows scRGB, Windows BT.2100, or OutputHdr).
+pub fn ColorState.surface_is_hdr(s: ColorState, surface_id: u64) -> bool {
+    let desc_id: u64 = 0u64
+    for cs in s.surfaces {
+        if cs.surface_id == surface_id {
+            desc_id = cs.desc_obj_id
+            break
+        }
+    }
+    if desc_id == 0u64 {
+        return false
+    }
+    for d in s.descriptions {
+        if d.obj_id == desc_id && d.ready {
+            return match d.kind {
+                .WindowsScrgb | .WindowsBt2100 | .OutputHdr => true
+                .OutputSdr => false
+                .Parametric => d.tf_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ
+                    || d.tf_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG
+            }
+        }
+    }
+    false
+}
+
+/// Convert a surface's active `wp_color_management_surface_v1` image description to a `vein.render.ColorDescription`.
+pub fn ColorState.surface_color_description(s: ColorState, surface_id: u64) -> vein.render.ColorDescription {
+    let desc_id: u64 = 0u64
+    for cs in s.surfaces {
+        if cs.surface_id == surface_id {
+            desc_id = cs.desc_obj_id
+            break
+        }
+    }
+    if desc_id == 0u64 {
+        return .Srgb
+    }
+    for d in s.descriptions {
+        if d.obj_id == desc_id && d.ready {
+            let max_l = if d.max_lum > 0u32 { d.max_lum.to_f32() } else { 1000.0f32 }
+            let ref_w = if d.ref_white > 0u32 { d.ref_white.to_f32() } else { 203.0f32 }
+            return match d.kind {
+                .OutputSdr => .Srgb
+                .OutputHdr => .Bt2020Pq { max_luminance: max_l, ref_white: ref_w }
+                .WindowsScrgb => .WindowsScrgb { ref_white: 80.0f32 }
+                .WindowsBt2100 => .WindowsBt2100 { max_luminance: max_l, ref_white: ref_w }
+                .Parametric => {
+                    let tf: vein.render.TransferFunction = if d.tf_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ {
+                        .Pq
+                    } else if d.tf_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG {
+                        .Hlg
+                    } else if d.tf_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR {
+                        .Linear
+                    } else if d.tf_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22 {
+                        .Gamma22
+                    } else {
+                        .Srgb
+                    }
+                    let prim: vein.render.PrimariesKind = if d.primaries_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020 {
+                        .Bt2020
+                    } else if d.primaries_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3 {
+                        .DisplayP3
+                    } else if d.primaries_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_ADOBE_RGB {
+                        .AdobeRgb
+                    } else {
+                        .Srgb
+                    }
+                    .Parametric { transfer: tf, primaries: prim, max_luminance: max_l, ref_white: ref_w }
+                }
+            }
+        }
+    }
+    .Srgb
 }
 
 pub fn is_supported_matrix(coeff: u32) -> bool {
@@ -247,10 +349,29 @@ pub fn ColorState.advertise_repr_manager(obj_id: u64) needs { vein.VeinSys } {
     vein.wl.post_event(obj_id, vein.proto.EV_WP_COLOR_REPRESENTATION_MANAGER_V1_DONE, [], [])
 }
 
-pub fn ColorState.notify_output_changed(s: ColorState, output_id: u64) needs { vein.VeinSys } {
+pub fn ColorState.notify_output_changed(mut s: ColorState, output_id: u64) needs { vein.VeinSys } {
     for o in s.outputs {
-        if o.output_id == output_id {
+        if o.output_id == output_id || output_id == 0u64 {
             vein.wl.post_event(o.obj_id, vein.proto.EV_WP_COLOR_MANAGEMENT_OUTPUT_V1_IMAGE_DESCRIPTION_CHANGED, [], [])
+        }
+    }
+    let id = s.next_identity
+    s.next_identity += 1u32
+    for fb in s.feedback_surfaces {
+        if vein.VeinSys.wl_obj_version(fb.obj_id) >= 2u32 {
+            vein.wl.post_event(
+                fb.obj_id,
+                vein.proto.EV_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_PREFERRED_CHANGED2,
+                [vein.wl.RawArg.uint(0u32), vein.wl.RawArg.uint(id)],
+                [],
+            )
+        } else {
+            vein.wl.post_event(
+                fb.obj_id,
+                vein.proto.EV_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_PREFERRED_CHANGED,
+                [vein.wl.RawArg.uint(id)],
+                [],
+            )
         }
     }
 }
@@ -350,7 +471,15 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
             })
             s.emit_ready(r.new_obj_id, id)
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_OUTPUT {
-            s.outputs.push(ColorOutputState { obj_id: r.new_obj_id, output_id: r.args[1].obj_id })
+            let resolved_oid = vein.VeinSys.wl_obj_output_id(r.args[1].obj_id)
+            let oid = if resolved_oid != 0u64 { resolved_oid } else { r.args[1].obj_id }
+            s.outputs.push(ColorOutputState { obj_id: r.new_obj_id, output_id: oid })
+        } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE_FEEDBACK {
+            let surf_id = r.args[1].obj_id
+            s.feedback_surfaces.push(ColorFeedbackSurfaceState {
+                obj_id: r.new_obj_id,
+                surface_id: surf_id,
+            })
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE {
             let surf_id = r.args[1].obj_id
             for cs in s.surfaces {
@@ -478,22 +607,94 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
 
     if r.iface_idx == vein.proto.IFACE_WP_COLOR_MANAGEMENT_OUTPUT_V1 {
         if r.opcode == vein.proto.REQ_WP_COLOR_MANAGEMENT_OUTPUT_V1_GET_IMAGE_DESCRIPTION {
+            let oid: u64 = 0u64
+            for o in s.outputs {
+                if o.obj_id == r.obj_id {
+                    oid = o.output_id
+                    break
+                }
+            }
+            let is_hdr = s.is_output_hdr(oid)
             let id = s.next_identity
             s.next_identity += 1u32
-            s.descriptions.push(ImageDescription {
-                obj_id: r.new_obj_id,
-                kind: .OutputHdr,
-                identity: id,
-                primaries_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
-                tf_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
-                min_lum_0001: HDR_MIN_0001_CDM2,
-                max_lum: HDR_TARGET_MAX_CDM2,
-                ref_white: HDR_REF_WHITE_CDM2,
-                ready: true,
-            })
+            if is_hdr {
+                s.descriptions.push(ImageDescription {
+                    obj_id: r.new_obj_id,
+                    kind: .OutputHdr,
+                    identity: id,
+                    primaries_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+                    tf_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
+                    min_lum_0001: HDR_MIN_0001_CDM2,
+                    max_lum: HDR_TARGET_MAX_CDM2,
+                    ref_white: HDR_REF_WHITE_CDM2,
+                    ready: true,
+                })
+            } else {
+                let sdr_tf = if vein.VeinSys.wl_obj_version(r.new_obj_id) >= 2u32 {
+                    vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4
+                } else {
+                    vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB
+                }
+                s.descriptions.push(ImageDescription {
+                    obj_id: r.new_obj_id,
+                    kind: .OutputSdr,
+                    identity: id,
+                    primaries_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
+                    tf_named: sdr_tf,
+                    min_lum_0001: 0u32,
+                    max_lum: 80u32,
+                    ref_white: 80u32,
+                    ready: true,
+                })
+            }
             s.emit_ready(r.new_obj_id, id)
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGEMENT_OUTPUT_V1_DESTROY {
             s.outputs.retain { o => o.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1 {
+        if r.opcode == vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_GET_PREFERRED
+            || r.opcode == vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_GET_PREFERRED_PARAMETRIC
+        {
+            let is_hdr = s.is_output_hdr(0u64)
+            let id = s.next_identity
+            s.next_identity += 1u32
+            if is_hdr {
+                s.descriptions.push(ImageDescription {
+                    obj_id: r.new_obj_id,
+                    kind: .OutputHdr,
+                    identity: id,
+                    primaries_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+                    tf_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
+                    min_lum_0001: HDR_MIN_0001_CDM2,
+                    max_lum: HDR_TARGET_MAX_CDM2,
+                    ref_white: HDR_REF_WHITE_CDM2,
+                    ready: true,
+                })
+            } else {
+                let sdr_tf = if vein.VeinSys.wl_obj_version(r.new_obj_id) >= 2u32 {
+                    vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4
+                } else {
+                    vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB
+                }
+                s.descriptions.push(ImageDescription {
+                    obj_id: r.new_obj_id,
+                    kind: .OutputSdr,
+                    identity: id,
+                    primaries_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
+                    tf_named: sdr_tf,
+                    min_lum_0001: 0u32,
+                    max_lum: 80u32,
+                    ref_white: 80u32,
+                    ready: true,
+                })
+            }
+            s.emit_ready(r.new_obj_id, id)
+        } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_DESTROY {
+            s.feedback_surfaces.retain { fb => fb.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true

@@ -555,12 +555,77 @@ static uint64_t find_enum_value(int fd, uint32_t obj_id, uint32_t obj_type, cons
     return out;
 }
 
+int32_t vein_drm_set_dpms(uint64_t drm_id, uint32_t connector_id, uint32_t crtc_id, int32_t on) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || connector_id == 0u) return -EINVAL;
+
+    FbOutSlot *slot = NULL;
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->fb_outs[i].in_use && (ctx->fb_outs[i].crtc_id == crtc_id || ctx->fb_outs[i].connector_id == connector_id)) {
+            slot = &ctx->fb_outs[i];
+            break;
+        }
+    }
+
+    int rc = -ENOTSUP;
+    if (!on) {
+        if (ctx->atomic_ok && crtc_id != 0u) {
+            drmModeAtomicReq *req = drmModeAtomicAlloc();
+            if (req) {
+                uint32_t p_conn_crtc = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
+                uint32_t p_crtc_active = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE");
+                uint32_t p_crtc_mode = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID");
+                if (p_conn_crtc != 0u) drmModeAtomicAddProperty(req, connector_id, p_conn_crtc, 0u);
+                if (p_crtc_active != 0u) drmModeAtomicAddProperty(req, crtc_id, p_crtc_active, 0u);
+                if (p_crtc_mode != 0u) drmModeAtomicAddProperty(req, crtc_id, p_crtc_mode, 0u);
+                if (slot && slot->primary_plane_id != 0u) {
+                    uint32_t p_fb = slot->prop_fb_id ? slot->prop_fb_id : find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID");
+                    uint32_t p_pcrtc = find_prop_id(ctx->fd, slot->primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
+                    if (p_fb != 0u) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_fb, 0u);
+                    if (p_pcrtc != 0u) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_pcrtc, 0u);
+                }
+                int arc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+                int aerr = errno;
+                drmModeAtomicFree(req);
+                rc = (arc == 0) ? 0 : -(aerr ? aerr : EIO);
+            }
+        }
+        if (rc != 0) {
+            uint32_t dpms_prop = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "DPMS");
+            if (dpms_prop != 0u) {
+                int lrc = drmModeConnectorSetProperty(ctx->fd, connector_id, dpms_prop, DRM_MODE_DPMS_OFF);
+                rc = (lrc == 0) ? 0 : -(errno ? errno : EIO);
+            }
+        }
+        if (slot) {
+            slot->flip_pending = 0u;
+            slot->modeset_done = 0u;
+        }
+        return rc;
+    }
+
+    uint32_t dpms_prop = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "DPMS");
+    if (dpms_prop != 0u) {
+        int lrc = drmModeConnectorSetProperty(ctx->fd, connector_id, dpms_prop, DRM_MODE_DPMS_ON);
+        rc = (lrc == 0) ? 0 : -(errno ? errno : EIO);
+    } else {
+        rc = 0;
+    }
+    if (slot) {
+        slot->flip_pending = 0u;
+        slot->modeset_done = 0u;
+    }
+    return rc;
+}
+
 int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32_t colorspace, const VeinHdrStaticMeta *meta) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx) return -EINVAL;
     uint32_t cs_prop = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "Colorspace");
     uint32_t hdr_prop = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "HDR_OUTPUT_METADATA");
-    if (cs_prop == 0u && hdr_prop == 0u) return -ENOTSUP;
+    int want_hdr = (colorspace == VEIN_DRM_COLORSPACE_BT2020RGB && meta && meta->eotf != 0u) ? 1 : 0;
+    if (want_hdr && (cs_prop == 0u || hdr_prop == 0u)) return -ENOTSUP;
+    if (!want_hdr && cs_prop == 0u && hdr_prop == 0u) return 0;
 
     drmModeAtomicReq *req = drmModeAtomicAlloc();
     if (!req) return -ENOMEM;
@@ -593,37 +658,68 @@ int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32
         }
         if (crtc) drmModeFreeCrtc(crtc);
     }
+
+    uint64_t want_cs_val = 0u;
+    int cs_found = 0;
     if (cs_prop != 0u) {
-        int found = 0;
-        const char *cs_name = (colorspace == VEIN_DRM_COLORSPACE_BT2020RGB) ? "BT2020_RGB" : "Default";
-        uint64_t cs_val = find_enum_value(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "Colorspace", cs_name, &found);
-        if (found) {
-            drmModeAtomicAddProperty(req, connector_id, cs_prop, cs_val);
+        const char *cs_name = want_hdr ? "BT2020_RGB" : "Default";
+        want_cs_val = find_enum_value(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "Colorspace", cs_name, &cs_found);
+        if (want_hdr && !cs_found) {
+            if (restate_mode_blob != 0u) drmModeDestroyPropertyBlob(ctx->fd, restate_mode_blob);
+            drmModeAtomicFree(req);
+            return -ENOTSUP;
+        }
+        if (cs_found) {
+            drmModeAtomicAddProperty(req, connector_id, cs_prop, want_cs_val);
         }
     }
-    if (hdr_prop != 0u && meta) {
-        struct hdr_output_metadata hm;
-        memset(&hm, 0, sizeof(hm));
-        hm.metadata_type = 0u; // HDMI_STATIC_METADATA_TYPE1
-        hm.hdmi_metadata_type1.eotf = (uint8_t)meta->eotf;
-        hm.hdmi_metadata_type1.metadata_type = 0u;
-        hm.hdmi_metadata_type1.max_display_mastering_luminance = (uint16_t)meta->max_luma;
-        hm.hdmi_metadata_type1.min_display_mastering_luminance = (uint16_t)meta->min_luma_0001;
-        hm.hdmi_metadata_type1.max_cll = (uint16_t)meta->max_cll;
-        hm.hdmi_metadata_type1.max_fall = (uint16_t)meta->max_fall;
-        if (drmModeCreatePropertyBlob(ctx->fd, &hm, sizeof(hm), &blob_id) == 0) {
+    if (hdr_prop != 0u) {
+        if (want_hdr) {
+            if (meta->eotf > 3u) {
+                if (restate_mode_blob != 0u) drmModeDestroyPropertyBlob(ctx->fd, restate_mode_blob);
+                drmModeAtomicFree(req);
+                return -EINVAL;
+            }
+            struct hdr_output_metadata hm;
+            memset(&hm, 0, sizeof(hm));
+            hm.metadata_type = 0u; // HDMI_STATIC_METADATA_TYPE1
+            hm.hdmi_metadata_type1.eotf = (uint8_t)meta->eotf;
+            hm.hdmi_metadata_type1.metadata_type = 0u;
+            hm.hdmi_metadata_type1.max_display_mastering_luminance = (uint16_t)meta->max_luma;
+            hm.hdmi_metadata_type1.min_display_mastering_luminance = (uint16_t)meta->min_luma_0001;
+            hm.hdmi_metadata_type1.max_cll = (uint16_t)meta->max_cll;
+            hm.hdmi_metadata_type1.max_fall = (uint16_t)meta->max_fall;
+            if (drmModeCreatePropertyBlob(ctx->fd, &hm, sizeof(hm), &blob_id) != 0 || blob_id == 0u) {
+                if (restate_mode_blob != 0u) drmModeDestroyPropertyBlob(ctx->fd, restate_mode_blob);
+                drmModeAtomicFree(req);
+                return -ENOMEM;
+            }
             drmModeAtomicAddProperty(req, connector_id, hdr_prop, blob_id);
+        } else {
+            drmModeAtomicAddProperty(req, connector_id, hdr_prop, 0u);
         }
     }
 
     int rc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+    int err = errno;
     if (rc == 0) {
         rc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+        err = errno;
     }
     if (blob_id != 0u) drmModeDestroyPropertyBlob(ctx->fd, blob_id);
     if (restate_mode_blob != 0u) drmModeDestroyPropertyBlob(ctx->fd, restate_mode_blob);
     drmModeAtomicFree(req);
-    return rc < 0 ? -errno : 0;
+    if (rc < 0) {
+        return -(err ? err : EIO);
+    }
+    if (want_hdr) {
+        uint64_t rb_cs = get_prop_val(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "Colorspace");
+        uint64_t rb_hdr = get_prop_val(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "HDR_OUTPUT_METADATA");
+        if ((cs_found && rb_cs != want_cs_val) || rb_hdr == 0u) {
+            return -EIO;
+        }
+    }
+    return 0;
 }
 
 int32_t vein_drm_set_gamma_lut(uint64_t drm_id, uint32_t crtc_id, const uint16_t *rgb, uint32_t lut_size) {
@@ -1540,6 +1636,10 @@ int32_t vein_drm_present_fb(
         }
     }
 
+    uint32_t dpms_prop = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "DPMS");
+    if (dpms_prop != 0u) {
+        (void)drmModeConnectorSetProperty(ctx->fd, connector_id, dpms_prop, DRM_MODE_DPMS_ON);
+    }
     drmModeConnector *conn = drmModeGetConnector(ctx->fd, connector_id);
     if (!conn || conn->count_modes <= 0) {
         if (conn) drmModeFreeConnector(conn);

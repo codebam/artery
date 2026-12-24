@@ -71,3 +71,111 @@ test "auto_hdr retry delay backs off exponentially and caps at max retries" {
     assert artery.state.outputs.auto_hdr_retry_delay_ms(7) == .Some(4000)
     assert artery.state.outputs.auto_hdr_retry_delay_ms(8) == .None
 }
+
+test "auto_hdr queues pending_drm_hdr, respects no_auto_hdr, and resolves surface HDR description" {
+    let state = new_test_state()
+    state.outputs.list[0].hdr_capable = true
+    state.outputs.list[0].hdr = false
+
+    let full = artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let vid = add_placed_view(mut state, 401, "game", "HDR Game", full, false)
+    if state.views.find_index(vid) is .Some(idx) {
+        state.views.items[idx].is_hdr_content = true
+        state.views.items[idx].rule_no_auto_hdr = true
+    }
+    artery.handlers.policy.on_client_fullscreen_commit(mut state, vid, true)
+    state.sync_auto_hdr()
+    assert !state.outputs.list[0].hdr
+    assert state.pending_drm_hdr.is_empty()
+
+    if state.views.find_index(vid) is .Some(idx) {
+        state.views.items[idx].rule_no_auto_hdr = false
+    }
+    state.auto_hdr_pending = true
+    state.sync_auto_hdr()
+    assert state.outputs.list[0].hdr
+    assert state.pending_drm_hdr.len() == 1
+    assert state.pending_drm_hdr[0].0 == "HEADLESS-1"
+    assert state.pending_drm_hdr[0].1
+
+    let cs = vein.handlers.ColorState.new()
+    cs.descriptions.push(vein.handlers.ImageDescription {
+        obj_id: 900u64,
+        kind: .WindowsBt2100,
+        identity: 1u32,
+        primaries_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+        tf_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
+        min_lum_0001: 1000u32,
+        max_lum: 1000u32,
+        ref_white: 203u32,
+        ready: true,
+    })
+    cs.surfaces.push(vein.handlers.ColorSurfaceState {
+        obj_id: 901u64,
+        surface_id: 401u64,
+        desc_obj_id: 900u64,
+        render_intent: vein.proto.ENUM_WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL,
+    })
+    assert cs.surface_is_hdr(401u64)
+    assert !cs.surface_is_hdr(999u64)
+    let cd = cs.surface_color_description(401u64)
+    assert cd.transfer() == .Pq
+    assert cd.primaries() == .Bt2020
+}
+
+test "cursor hide_after_ms hides on inactivity and restores on pointer activity" {
+    let cfg_res = artery.config.parse_config_json("{\"cursor\":{\"hide_after_ms\":2000,\"size\":32},\"idle\":{\"dim_after\":90,\"dim_floor\":0.2,\"blank_after\":120,\"lock_after\":120,\"lock_delay\":10},\"outputs\":{\"DP-1\":{\"hdr\":true}},\"render\":{\"cm_auto_hdr\":1}}")
+    assert cfg_res is .Ok(_)
+    let cfg = match cfg_res {
+        .Ok(c) => c
+        .Err(_) => artery.config.ConfigFile {}
+    }
+    assert cfg.cursor_hide_after_ms == .Some(2000u64)
+    assert cfg.cursor_size == .Some(32u32)
+    assert cfg.idle.dim_after == .Some(90u64)
+    assert cfg.idle.dim_floor == .Some(0.2)
+    assert cfg.output_hdr.get_cloned("DP-1") == .Some(true)
+    assert cfg.cm_auto_hdr == .Some(true)
+
+    let cur = artery.input.cursor.CursorState.new()
+    cur.hide_after_ms = 2000u64
+    assert !cur.note_pointer_activity(1000u64)
+    assert !cur.tick_idle_hide(2500u64)
+    assert !cur.idle_hidden
+    assert cur.tick_idle_hide(3000u64)
+    assert cur.idle_hidden
+    assert !cur.tick_idle_hide(4000u64)
+    assert cur.note_pointer_activity(4100u64)
+    assert !cur.idle_hidden
+}
+
+test "idle dim_level ramps smoothly to dim_floor and locked sessions still blank on idle" {
+    let idle = artery.input.idle.IdleState.new()
+    idle.dim_after_ms = 90_000u64
+    idle.dim_floor = 0.2
+    idle.blank_after_ms = 120_000u64
+    idle.notify_activity(10_000u64)
+
+    assert idle.dim_level(100_000u64) == 1.0
+    let mid = idle.dim_level(115_000u64)
+    assert mid > 0.59 && mid < 0.61
+    let end = idle.dim_level(130_000u64)
+    assert end > 0.19 && end < 0.21
+    assert idle.dim_level(200_000u64) == 0.2
+
+    // Locked session still blanks when blank_after_ms elapses.
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        state.input.idle.blank_after_ms = 120_000u64
+        state.input.idle.dim_after_ms = 90_000u64
+        state.input.idle.dim_floor = 0.0
+        state.input.idle.notify_activity(1000u64)
+        state.lock_session_now()
+        assert !state.lock_power.outputs_blanked
+        state.tick_housekeeping(106_000u64)
+        assert state.input.idle.current_dim > 0.49 && state.input.idle.current_dim < 0.51
+        assert !state.lock_power.outputs_blanked
+        state.tick_housekeeping(122_000u64)
+        assert state.lock_power.outputs_blanked
+    }
+}

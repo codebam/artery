@@ -110,6 +110,7 @@ int32_t  vein_drm_get_connector_modes(uint64_t drm_id, uint32_t connector_id, Ve
 int32_t  vein_drm_enum_crtcs(uint64_t drm_id, VeinDrmCrtcInfo *out_crtcs, uint32_t max_crtcs);
 int32_t  vein_drm_enum_planes(uint64_t drm_id, VeinDrmPlaneInfo *out_planes, uint32_t max_planes);
 int32_t  vein_drm_set_vrr(uint64_t drm_id, uint32_t crtc_id, uint32_t enabled);
+int32_t  vein_drm_set_dpms(uint64_t drm_id, uint32_t connector_id, uint32_t crtc_id, int32_t on);
 int32_t  vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32_t colorspace, const VeinHdrStaticMeta *meta);
 int32_t  vein_drm_set_gamma_lut(uint64_t drm_id, uint32_t crtc_id, const uint16_t *rgb, uint32_t lut_size);
 int32_t  vein_drm_set_ctm(uint64_t drm_id, uint32_t crtc_id, const int64_t *matrix9);

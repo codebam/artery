@@ -38,6 +38,8 @@ pub struct IdleConfig {
     pub lock_after: Option<u64> = .None
     pub lock_delay: Option<u64> = .None
     pub lock_command: Option<str> = .None
+    pub dim_after: Option<u64> = .None
+    pub dim_floor: Option<f64> = .None
 }
 
 /// Motion/animation config (windowsOut, fadeDim, fadePopups).
@@ -79,6 +81,8 @@ pub struct ConfigFile {
     pub wallpaper_extension: Option<str> = .None
     pub cursor_theme: Option<str> = .None
     pub cursor_size: Option<u32> = .None
+    pub cursor_hide_after_ms: Option<u64> = .None
+    pub output_hdr: Map<str, bool> = Map.new()
     pub shell_backend: Option<str> = .None
     pub lid_action: Option<str> = .None
     pub corner_radius: Option<i32> = .None
@@ -183,6 +187,13 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     cfg.cross_gpu = read_opt_str(root, "cross_gpu")
     cfg.adaptive_sync = read_opt_bool(root, "adaptive_sync")
     cfg.cm_auto_hdr = read_opt_bool(root, "cm_auto_hdr")
+    if (try { Option<std.json.Cursor>.Some(root.field("render")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rnd) {
+        if read_opt_bool(rnd, "cm_auto_hdr") is .Some(b) {
+            cfg.cm_auto_hdr = .Some(b)
+        } else if read_opt_i64(rnd, "cm_auto_hdr") is .Some(n) {
+            cfg.cm_auto_hdr = .Some(n > 0)
+        }
+    }
     cfg.enable_anr_dialog = read_opt_bool(root, "enable_anr_dialog")
     cfg.xwayland_scale = read_opt_f64(root, "xwayland_scale")
     if (try { Option<std.json.Cursor>.Some(root.field("xwayland")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(xw) {
@@ -218,6 +229,16 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     if read_opt_u64(root, "cursor_size") is .Some(cs) {
         cfg.cursor_size = .Some(cs.to_u32())
     }
+    if read_opt_i64(root, "cursor_hide_after_ms") is .Some(chm) {
+        if chm >= 0 { cfg.cursor_hide_after_ms = .Some(chm.to_u64()) }
+    }
+    if (try { Option<std.json.Cursor>.Some(root.field("cursor")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(cur_obj) {
+        if read_opt_str(cur_obj, "theme") is .Some(ct) { cfg.cursor_theme = .Some(ct) }
+        if read_opt_u64(cur_obj, "size") is .Some(cs) { cfg.cursor_size = .Some(cs.to_u32()) }
+        if read_opt_i64(cur_obj, "hide_after_ms") is .Some(chm) {
+            if chm >= 0 { cfg.cursor_hide_after_ms = .Some(chm.to_u64()) }
+        }
+    }
     cfg.shell_backend = read_opt_str(root, "shell_backend")
     cfg.lid_action = read_opt_str(root, "lid_action")
     if read_opt_i64(root, "corner_radius") is .Some(cr) {
@@ -252,6 +273,12 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
         cfg.idle.lock_after = read_opt_u64(idle, "lock_after")
         cfg.idle.lock_delay = read_opt_u64(idle, "lock_delay")
         cfg.idle.lock_command = read_opt_str(idle, "lock_command")
+        cfg.idle.dim_after = read_opt_u64(idle, "dim_after")
+        if read_opt_f64(idle, "dim_floor") is .Some(df) {
+            if df >= 0.0 && df <= 1.0 {
+                cfg.idle.dim_floor = .Some(df)
+            }
+        }
     }
     if (try { Option<std.json.Cursor>.Some(root.field("motion")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(m) {
         cfg.motion.enabled = read_opt_bool(m, "enabled")
@@ -303,6 +330,7 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                         rule.decorate = read_opt_bool(rc, "decorate")
                         rule.floating = read_opt_bool(rc, "floating")
                         rule.focus = read_opt_bool(rc, "focus")
+                        rule.no_auto_hdr = read_opt_bool(rc, "no_auto_hdr")
                         if read_opt_i64(rc, "x") is .Some(rx) { rule.x = .Some(rx.to_i32()) }
                         if read_opt_i64(rc, "y") is .Some(ry) { rule.y = .Some(ry.to_i32()) }
                         if read_opt_i64(rc, "width") is .Some(rw) { rule.width = .Some(rw.to_i32()) }
@@ -311,6 +339,55 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                             rule.opacity = .Some(rop.to_f32())
                         }
                         cfg.rules.push(move rule)
+                        pos = end + 1
+                        continue
+                    }
+                    break
+                }
+                pos += 1
+            }
+        }
+    }
+    // Parse outputs object ("outputs": { "DP-1": { "hdr": true }, ... }).
+    let out_key = text.find("\"outputs\"") catch { NotFound => text.len() }
+    if out_key < text.len() {
+        let after_ok = text[out_key..]
+        let br_open = after_ok.find("{") catch { NotFound => after_ok.len() }
+        if br_open < after_ok.len() {
+            let pos: u64 = out_key + br_open + 1
+            loop {
+                if pos >= text.len() { break }
+                let ch = text.byte(pos)
+                if ch == '}' { break }
+                if ch == '"' {
+                    let ks = pos + 1
+                    let ke = ks
+                    while ke < text.len() && text.byte(ke) != '"' { ke += 1 }
+                    if ke >= text.len() { break }
+                    let oname = text[ks..ke].clone()
+                    pos = ke + 1
+                    while pos < text.len() && text.byte(pos) != '{' && text.byte(pos) != '}' { pos += 1 }
+                    if pos >= text.len() || text.byte(pos) == '}' { break }
+                    let start = pos
+                    let depth: u64 = 0
+                    let end = start
+                    loop {
+                        if end >= text.len() { break }
+                        let c = text.byte(end)
+                        if c == '{' { depth += 1 }
+                        else if c == '}' {
+                            depth -= 1
+                            if depth == 0 { break }
+                        }
+                        end += 1
+                    }
+                    if end < text.len() && text.byte(end) == '}' {
+                        let obj_str = text[start..end + 1].clone()
+                        let oraw = std.bytes.of_str(obj_str)
+                        let oc = std.json.Cursor.new(oraw.view_of())
+                        if read_opt_bool(oc, "hdr") is .Some(hval) {
+                            cfg.output_hdr.insert(oname, hval)
+                        }
                         pos = end + 1
                         continue
                     }
