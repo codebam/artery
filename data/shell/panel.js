@@ -131,14 +131,45 @@ const WALLPAPER_SAMPLE_STRIP = [
   '.taskbar', '.mode', '.status-osd', '.wallpaper-media',
 ];
 
+/* Find a live wallpaper <canvas> directly drawn by an extension (ignoring any
+ * canvas inside shell furniture such as panel-drive sparklines). */
+function findWallpaperCanvas(rootEl) {
+  if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return null;
+  const stripSel = WALLPAPER_SAMPLE_STRIP.join(',');
+  for (const cv of rootEl.querySelectorAll('canvas')) {
+    if (cv.width <= 0 || cv.height <= 0) continue;
+    if (typeof cv.closest === 'function' && cv.closest(stripSel)) continue;
+    return cv;
+  }
+  return null;
+}
+
 /* Measure an output's wallpaper: its desktop element with the shell furniture
- * removed, at a bounded sample size. */
+ * removed, at a bounded sample size. Canvas-backed extensions (2D or WebGL
+ * with preserveDrawingBuffer) are read directly via drawImage because an SVG
+ * foreignObject clone drops live canvas pixels. */
 function sampleWallpaper(rootEl) {
   const cw = rootEl.clientWidth || rootEl.offsetWidth || 1;
   const ch = rootEl.clientHeight || rootEl.offsetHeight || 1;
   const scale = Math.min(1, OLED_SAMPLE_MAX / Math.max(cw, ch));
   const width = Math.max(1, Math.round(cw * scale));
   const height = Math.max(1, Math.round(ch * scale));
+  const liveCanvas = findWallpaperCanvas(rootEl);
+  if (liveCanvas) {
+    try {
+      const cv = document.createElement('canvas');
+      cv.width = width;
+      cv.height = height;
+      const ctx = cv.getContext('2d');
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(liveCanvas, 0, 0, width, height);
+      const data = ctx.getImageData(0, 0, width, height).data;
+      return Promise.resolve(measureImageData(data, width, height));
+    } catch (_) {
+      /* Fall back to DOM rasterisation below. */
+    }
+  }
   const clone = rootEl.cloneNode(true);
   inlineComputedStyles(rootEl, clone);
   for (const sel of WALLPAPER_SAMPLE_STRIP) {
