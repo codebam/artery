@@ -81,6 +81,8 @@ typedef struct {
     uint32_t mode_index;
     uint32_t modeset_done;
     uint32_t flip_pending;
+    uint32_t primary_plane_id;
+    uint32_t prop_fb_id;
 } FbOutSlot;
 
 typedef struct {
@@ -1422,6 +1424,65 @@ void vein_drm_rm_fb(uint64_t drm_id, uint32_t fb_id) {
     }
 }
 
+static int ensure_primary_plane(VeinDrmCtx *ctx, FbOutSlot *slot) {
+    if (slot->primary_plane_id != 0u && slot->prop_fb_id != 0u) return 0;
+    if (!ctx || !ctx->atomic_ok) return -1;
+    drmModeRes *res = drmModeGetResources(ctx->fd);
+    if (!res) return -1;
+    int crtc_idx = -1;
+    for (int i = 0; i < res->count_crtcs; i++) {
+        if (res->crtcs[i] == slot->crtc_id) { crtc_idx = i; break; }
+    }
+    drmModeFreeResources(res);
+    if (crtc_idx < 0) return -1;
+    uint32_t crtc_bit = 1u << (uint32_t)crtc_idx;
+    drmModePlaneRes *pres = drmModeGetPlaneResources(ctx->fd);
+    if (!pres) return -1;
+    uint32_t found_plane = 0u;
+    for (uint32_t i = 0; i < pres->count_planes; i++) {
+        drmModePlane *p = drmModeGetPlane(ctx->fd, pres->planes[i]);
+        if (!p) continue;
+        uint64_t ptype = get_prop_val(ctx->fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "type");
+        if (ptype == DRM_PLANE_TYPE_PRIMARY && (p->possible_crtcs & crtc_bit)) {
+            if (p->crtc_id == slot->crtc_id || found_plane == 0u) {
+                found_plane = p->plane_id;
+                if (p->crtc_id == slot->crtc_id) {
+                    drmModeFreePlane(p);
+                    break;
+                }
+            }
+        }
+        drmModeFreePlane(p);
+    }
+    drmModeFreePlaneResources(pres);
+    if (found_plane == 0u) return -1;
+    uint32_t p_fb = find_prop_id(ctx->fd, found_plane, DRM_MODE_OBJECT_PLANE, "FB_ID");
+    if (p_fb == 0u) return -1;
+    slot->primary_plane_id = found_plane;
+    slot->prop_fb_id = p_fb;
+    return 0;
+}
+
+static int atomic_flip_fb(VeinDrmCtx *ctx, FbOutSlot *slot, uint32_t fb_id) {
+    if (ensure_primary_plane(ctx, slot) != 0) return -ENOTSUP;
+    drmModeAtomicReq *req = drmModeAtomicAlloc();
+    if (!req) return -ENOMEM;
+    drmModeAtomicAddProperty(req, slot->primary_plane_id, slot->prop_fb_id, fb_id);
+    int rc = drmModeAtomicCommit(
+        ctx->fd, req,
+        DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,
+        (void *)(uintptr_t)slot->crtc_id
+    );
+    int err = errno;
+    drmModeAtomicFree(req);
+    if (rc == 0) {
+        slot->flip_pending = 1u;
+        return 0;
+    }
+    if (err == EBUSY) return 1;
+    return -(err ? err : EINVAL);
+}
+
 int32_t vein_drm_present_fb(
     uint64_t drm_id,
     uint32_t connector_id,
@@ -1441,11 +1502,11 @@ int32_t vein_drm_present_fb(
             break;
         }
     }
-    // Query-only mode (fb_id == 0): drain pending DRM flip events and return 1 if flip still in flight, 0 if ready.
+    // Query-only mode (fb_id == 0): return 1 if flip still in flight, 0 if ready.
+    // Do NOT drain the DRM fd here; poll_drm_flips owns draining so flip events
+    // always wake epoll and run frame-callback / wp_fifo_v1 barrier release.
     if (fb_id == 0u) {
-        if (!slot || !slot->flip_pending) return 0;
-        vein_drm_handle_events(drm_id);
-        return slot->flip_pending ? 1 : 0;
+        return (slot && slot->flip_pending) ? 1 : 0;
     }
     if (!slot) {
         for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
@@ -1463,12 +1524,9 @@ int32_t vein_drm_present_fb(
     int need_modeset = (!slot->modeset_done || slot->connector_id != connector_id || slot->mode_index != mode_index);
     if (!need_modeset) {
         // Never overwrite an active front buffer while a vblank page-flip is still in flight;
-        // drain any completed flip events non-blockingly first, else return 1 (retry next tick).
+        // let poll_drm_flips drain the DRM fd via epoll so callbacks/barriers never strand.
         if (slot->flip_pending) {
-            vein_drm_handle_events(drm_id);
-            if (slot->flip_pending) {
-                return 1;
-            }
+            return 1;
         }
         int frc = drmModePageFlip(ctx->fd, crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT, (void *)(uintptr_t)crtc_id);
         if (frc == 0) {
@@ -1476,6 +1534,10 @@ int32_t vein_drm_present_fb(
             return 0;
         }
         if (errno == EBUSY) return 1;
+        if (ctx->atomic_ok) {
+            int arc = atomic_flip_fb(ctx, slot, fb_id);
+            if (arc == 0 || arc == 1) return arc;
+        }
     }
 
     drmModeConnector *conn = drmModeGetConnector(ctx->fd, connector_id);
@@ -1513,10 +1575,7 @@ int32_t vein_drm_try_page_flip(uint64_t drm_id, uint32_t crtc_id, uint32_t fb_id
         return -EINVAL;
     }
     if (slot->flip_pending) {
-        vein_drm_handle_events(drm_id);
-        if (slot->flip_pending) {
-            return 1;
-        }
+        return 1;
     }
     int frc = drmModePageFlip(ctx->fd, crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT, (void *)(uintptr_t)crtc_id);
     if (frc == 0) {
@@ -1524,6 +1583,9 @@ int32_t vein_drm_try_page_flip(uint64_t drm_id, uint32_t crtc_id, uint32_t fb_id
         return 0;
     }
     if (errno == EBUSY) return 1;
+    if (ctx->atomic_ok) {
+        return atomic_flip_fb(ctx, slot, fb_id);
+    }
     return -(errno ? errno : EINVAL);
 }
 
