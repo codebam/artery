@@ -460,7 +460,18 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             break
         }
 
-        let loop_events = rt.event_loop.poll(16i32) catch {
+        let poll_ms: i32 = if state.needs_render
+            || !rt.pending_frame_cbs.is_empty()
+            || !rt.fifo_deferred.is_empty()
+            || !rt.dbus_state.pw_streams.is_empty()
+            || !state.fade.ghosts.is_empty()
+            || !state.fade.popup_fades.is_empty()
+        {
+            4i32
+        } else {
+            250i32
+        }
+        let loop_events = rt.event_loop.poll(poll_ms) catch {
             _ => []
         }
         for i in 0..loop_events.len() {
@@ -486,9 +497,13 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
         // Dispatch Wayland display events + screencopy readback.
         rt.dispatch_wayland_events(mut state, now_ns)
-        if now_ms >= last_vblank_ms + 16u64 {
+        // On DRM, real vblanks flush frame callbacks in poll_drm_flips at exact panel cadence (240Hz/120Hz);
+        // keep a 33ms fallback for unmapped/idle clients on DRM, or 16ms for nested/headless.
+        let cb_fallback_ms: u64 = if rt.drm.is_some() { 33u64 } else { 16u64 }
+        if now_ms >= last_vblank_ms + cb_fallback_ms {
             last_vblank_ms = now_ms
             rt.flush_frame_callbacks(now_ms)
+            rt.release_fifo_barriers(mut state, now_ns, true)
         }
         if last_status_ms == 0u64 || now_ms >= last_status_ms + 2000u64 {
             last_status_ms = now_ms
@@ -654,7 +669,10 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
         // Apply pending DRM/KMS & libinput hardware state (VRR, HDR, gamma/night-light, cursor warp, input config).
         rt.apply_pending_hardware(mut state, now_ms)
-        let _ = artery.runtime_drm_ext.poll_drm_flips(mut rt, now_ns)
+        let flips = artery.runtime_drm_ext.poll_drm_flips(mut rt, mut state, now_ns)
+        if flips > 0u64 {
+            last_vblank_ms = now_ms
+        }
         artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
         if rt.udev.is_some() {
             let taken_u = rt.udev

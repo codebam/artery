@@ -2472,9 +2472,6 @@ int32_t vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync
         }
     }
     vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, UINT64_MAX);
-    if (rc == 0 && t && t->is_scanout) {
-        vkQueueWaitIdle(c->queue);
-    }
     if (wait_sem) vkDestroySemaphore(c->dev, wait_sem, NULL);
     if (sig_sem) vkDestroySemaphore(c->dev, sig_sem, NULL);
     return rc;
