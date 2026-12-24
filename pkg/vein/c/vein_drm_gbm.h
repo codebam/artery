@@ -48,7 +48,7 @@ typedef struct {
     uint32_t hdr_max_cll;
     uint32_t hdr_max_fall;
     uint32_t hdr_min_luma_0001;
-    uint32_t _pad;
+    uint32_t vrr_capable;
     uint8_t  make[32];
     uint8_t  model[32];
     uint8_t  serial[32];

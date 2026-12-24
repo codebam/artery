@@ -74,6 +74,8 @@ pub struct DrmOutputSlot {
     pub dpms_on: bool = true
     pub hdr_capable: bool = false
     pub hdr_active: bool = false
+    pub vrr_capable: bool = false
+    pub vrr_active: bool = false
 }
 
 /// Queued surface commit deferred by `wp_fifo_v1.wait_barrier` until the next vblank.
@@ -2070,6 +2072,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                                 refresh_mhz: r_mhz,
                                 name: oname,
                                 hdr_capable: c.has_hdr_metadata,
+                                vrr_capable: c.vrr_capable,
                             })
                             artery.sys.log_err("drm: output ${drm_outs.len()} ${card_paths[pi]} connector=${c.connector_id} crtc=$crtc mode=${m.width}x${m.height}@${r_mhz}mHz at +${total_w}+0")
                             total_w += m.width
@@ -2377,6 +2380,13 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             .None => state.config.output_hdr.get_cloned("*") ?? false
         }
         let want_hdr = cfg_hdr && o.hdr_capable
+        let cfg_vrr_mode: artery.state.outputs.VrrMode = match state.config.output_vrr.get_cloned(o.name) {
+            .Some(s) => artery.state.outputs.VrrMode.from_str(s)
+            .None => match state.config.output_vrr.get_cloned("*") {
+                .Some(s) => artery.state.outputs.VrrMode.from_str(s)
+                .None => if state.outputs.adaptive_sync { .Always } else { .Off }
+            }
+        }
         state.outputs.list.push(artery.state.outputs.OutputInfo {
             name: o.name.clone(),
             x: o.x.to_i32(),
@@ -2387,9 +2397,14 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             active: oi == 0u64,
             hdr_capable: o.hdr_capable,
             hdr: want_hdr,
+            vrr: cfg_vrr_mode,
+            vrr_capable: o.vrr_capable,
         })
         if want_hdr {
             state.queue_drm_hdr(o.name.clone(), true)
+        }
+        if cfg_vrr_mode.is_enabled() && o.vrr_capable {
+            state.vrr_sync_pending = true
         }
     }
     state.input.pointer_x = (drm_outs[0].width / 2u32).to_f64()
@@ -2463,6 +2478,10 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                                 let _ = d.set_dpms(rt.drm_outputs[oi].connector_id, rt.drm_outputs[oi].crtc_id, true)
                                 if rt.drm_outputs[oi].hdr_active {
                                     state.queue_drm_hdr(rt.drm_outputs[oi].name.clone(), true)
+                                }
+                                if rt.drm_outputs[oi].vrr_active {
+                                    rt.drm_outputs[oi].vrr_active = false
+                                    state.queue_drm_vrr(rt.drm_outputs[oi].name.clone(), true)
                                 }
                             }
                         }
@@ -4264,6 +4283,10 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                     if rt.drm_outputs[oi].hdr_active {
                         state.queue_drm_hdr(rt.drm_outputs[oi].name.clone(), true)
                     }
+                    if rt.drm_outputs[oi].vrr_active {
+                        rt.drm_outputs[oi].vrr_active = false
+                        state.queue_drm_vrr(rt.drm_outputs[oi].name.clone(), true)
+                    }
                     rt.last_applied_dim = -1.0
                     rt.gamma_reapply_after_wake = true
                     artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS on (rc=$drc)")
@@ -4279,7 +4302,21 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                 let (oname, en) = list[i]
                 for oi in 0..rt.drm_outputs.len() {
                     if oname.is_empty() || rt.drm_outputs[oi].name == oname {
-                        let _ = d.set_vrr(rt.drm_outputs[oi].crtc_id, en)
+                        if !rt.drm_outputs[oi].dpms_on { continue }
+                        if en && !rt.drm_outputs[oi].vrr_capable {
+                            rt.drm_outputs[oi].vrr_active = false
+                            continue
+                        }
+                        if en == rt.drm_outputs[oi].vrr_active { continue }
+                        let vrc = d.set_vrr(rt.drm_outputs[oi].crtc_id, en)
+                        if vrc == 0i32 {
+                            rt.drm_outputs[oi].vrr_active = en
+                            let st = if en { "on" } else { "off" }
+                            artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} VRR $st")
+                        } else if en {
+                            rt.drm_outputs[oi].vrr_active = false
+                            artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} refused VRR (rc=$vrc)")
+                        }
                     }
                 }
             }
@@ -7162,6 +7199,18 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
             if state.views.items[vidx_hdr].is_hdr_content != surf_is_hdr {
                 state.views.items[vidx_hdr].is_hdr_content = surf_is_hdr
                 state.auto_hdr_pending = true
+            }
+            if rt.compositor.surfaces.get_cloned(surf_id) is .Some(sc_ct) {
+                let ctype_str: str = match sc_ct.current.content_type {
+                    .Game => "game"
+                    .Video => "video"
+                    .Photo => "photo"
+                    .None => ""
+                }
+                if state.views.items[vidx_hdr].content != ctype_str {
+                    state.views.items[vidx_hdr].content = ctype_str
+                    state.vrr_sync_pending = true
+                }
             }
         }
     }

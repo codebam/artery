@@ -429,6 +429,7 @@ int32_t vein_drm_enum_connectors(uint64_t drm_id, VeinDrmConnectorInfo *out_conn
         dst->physical_h_mm = c->mmHeight;
         dst->mode_count = (uint32_t)(c->count_modes > 0 ? c->count_modes : 0);
         dst->non_desktop = (uint32_t)get_prop_val(ctx->fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR, "non-desktop");
+        dst->vrr_capable = (get_prop_val(ctx->fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR, "vrr_capable") != 0u) ? 1u : 0u;
         if (c->encoder_id != 0u) {
             drmModeEncoder *enc = drmModeGetEncoder(ctx->fd, c->encoder_id);
             if (enc) {
