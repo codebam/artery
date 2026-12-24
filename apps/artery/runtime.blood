@@ -2455,6 +2455,21 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                     rt.evdev_mods = 0u32
                     state.input.modifiers = 0u32
                     state.ipc.broadcast("{\"type\":\"modifiers\",\"logo\":false}", false)
+                    if rt.drm is .Some(d) {
+                        for oi in 0..rt.drm_outputs.len() {
+                            rt.drm_outputs[oi].active_direct_fb = 0u32
+                            rt.drm_outputs[oi].pending_direct_fb = 0u32
+                            if rt.drm_outputs[oi].dpms_on {
+                                let _ = d.set_dpms(rt.drm_outputs[oi].connector_id, rt.drm_outputs[oi].crtc_id, true)
+                                if rt.drm_outputs[oi].hdr_active {
+                                    state.queue_drm_hdr(rt.drm_outputs[oi].name.clone(), true)
+                                }
+                            }
+                        }
+                    }
+                    rt.last_applied_dim = -1.0
+                    rt.gamma_reapply_after_wake = true
+                    rt.xw.cursor_pos_dirty = true
                     rt.mark_all_outputs_dirty()
                     state.needs_render = true
                 }
@@ -4318,13 +4333,19 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                 rt.last_applied_gamma_temp = temp_k
             }
             rt.last_applied_dim = want_dim
+            let identity_lut = want_dim >= 0.999 && rt.last_applied_gamma_temp >= 6499.0
             let (rg0, gg0, bg0) = kelvin_to_rgb_gains(rt.last_applied_gamma_temp)
             let rg = rg0 * want_dim
             let gg = gg0 * want_dim
             let bg = bg0 * want_dim
+            let empty_lut: [u16; 0] = []
             for oi in 0..rt.drm_outputs.len() {
                 if !rt.drm_outputs[oi].dpms_on { continue }
                 let crtc = rt.drm_outputs[oi].crtc_id
+                if identity_lut {
+                    let _ = d.set_gamma_lut(crtc, empty_lut, 0u32)
+                    continue
+                }
                 let gsz = d.get_gamma_size(crtc)
                 if gsz > 1i32 && gsz <= 4096i32 {
                     let n = gsz.to_u64()
@@ -4332,9 +4353,9 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                     let denom = (n - 1u64).to_f64()
                     for k in 0..n {
                         let frac = k.to_f64() / denom
-                        lut[k] = (frac * rg * 65535.0).to_u16()
-                        lut[n + k] = (frac * gg * 65535.0).to_u16()
-                        lut[2u64 * n + k] = (frac * bg * 65535.0).to_u16()
+                        lut[k * 3u64 + 0u64] = (frac * rg * 65535.0).to_u16()
+                        lut[k * 3u64 + 1u64] = (frac * gg * 65535.0).to_u16()
+                        lut[k * 3u64 + 2u64] = (frac * bg * 65535.0).to_u16()
                     }
                     let _ = d.set_gamma_lut(crtc, lut.view_of(), n.to_u32())
                 }
@@ -4345,20 +4366,27 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
             rt.handlers.output_mgmt.pending_gamma_fds = []
             for gi in 0..gfds.len() {
                 let (oid, fd, lsz) = gfds[gi]
-                let byte_len = lsz.to_u64() * 6u64
+                let n = lsz.to_u64()
+                let byte_len = n * 6u64
                 if fd >= 0i32 && lsz > 0u32 && byte_len <= 65536u64 {
                     let raw: Vec<u8> = std.Vec.filled(byte_len, 0u8)
                     let got: u64 = 0u64
                     while got < byte_len {
-                        let n = artery.sys.ArterySys.fd_read(fd, mut raw.slice_mut(got, byte_len - got), byte_len - got)
-                        if n <= 0 { break }
-                        got += n.to_u64()
+                        let nr = artery.sys.ArterySys.fd_read(fd, mut raw.slice_mut(got, byte_len - got), byte_len - got)
+                        if nr <= 0 { break }
+                        got += nr.to_u64()
                     }
                     let _ = artery.sys.ArterySys.fd_close(fd)
                     if got == byte_len {
-                        let lut: Vec<u16> = std.Vec.filled(lsz.to_u64() * 3u64, 0u16)
-                        for k in 0..(lsz.to_u64() * 3u64) {
-                            lut[k] = raw[k * 2u64].to_u16() | (raw[k * 2u64 + 1u64].to_u16() << 8u16)
+                        // zwlr_gamma_control_v1 sends planar [R0..Rn, G0..Gn, B0..Bn]; interleave for vein_drm_set_gamma_lut.
+                        let lut: Vec<u16> = std.Vec.filled(n * 3u64, 0u16)
+                        for k in 0..n {
+                            let ro = k * 2u64
+                            let go = (n + k) * 2u64
+                            let bo = (2u64 * n + k) * 2u64
+                            lut[k * 3u64 + 0u64] = raw[ro].to_u16() | (raw[ro + 1u64].to_u16() << 8u16)
+                            lut[k * 3u64 + 1u64] = raw[go].to_u16() | (raw[go + 1u64].to_u16() << 8u16)
+                            lut[k * 3u64 + 2u64] = raw[bo].to_u16() | (raw[bo + 1u64].to_u16() << 8u16)
                         }
                         let idx = if oid > 0u64 && (oid - 1u64) < rt.drm_outputs.len() { oid - 1u64 } else { 0u64 }
                         if idx < rt.drm_outputs.len() {
@@ -4373,24 +4401,12 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
         if !rt.handlers.output_mgmt.pending_gamma_resets.is_empty() {
             let rsts = rt.handlers.output_mgmt.pending_gamma_resets.clone()
             rt.handlers.output_mgmt.pending_gamma_resets = []
+            let empty_lut: [u16; 0] = []
             for ri in 0..rsts.len() {
                 let oid = rsts[ri]
                 let idx = if oid > 0u64 && (oid - 1u64) < rt.drm_outputs.len() { oid - 1u64 } else { 0u64 }
                 if idx < rt.drm_outputs.len() {
-                    let crtc = rt.drm_outputs[idx].crtc_id
-                    let gsz = d.get_gamma_size(crtc)
-                    if gsz > 1i32 && gsz <= 4096i32 {
-                        let n = gsz.to_u64()
-                        let lut: Vec<u16> = std.Vec.filled(n * 3u64, 0u16)
-                        let denom = (n - 1u64).to_f64()
-                        for k in 0..n {
-                            let v = ((k.to_f64() / denom) * 65535.0).to_u16()
-                            lut[k] = v
-                            lut[n + k] = v
-                            lut[2u64 * n + k] = v
-                        }
-                        let _ = d.set_gamma_lut(crtc, lut.view_of(), n.to_u32())
-                    }
+                    let _ = d.set_gamma_lut(rt.drm_outputs[idx].crtc_id, empty_lut, 0u32)
                 }
             }
         }
