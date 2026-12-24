@@ -137,6 +137,11 @@ pub struct ArteryRuntime {
     pub shell_xdg_surface_obj_id: u64 = 0
     pub shell_cfg_w: i32 = 0
     pub shell_cfg_h: i32 = 0
+    pub shell_rate_verbose: bool = false
+    pub shell_frames: u64 = 0
+    pub shell_rate_prev_frames: u64 = 0
+    pub shell_rate_mark_ns: u64 = 0
+    pub shell_frame_ns: Vec<u64> = []
     pub focused_wl_surface: u64 = 0
     pub pointer_wl_surface: u64 = 0
     pub ptr_clients: Map<u64, u64> = Map.new()
@@ -5391,6 +5396,11 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                         let _ = rt.pending_cb_by_surface.remove(r.obj_id)
                         continue
                     }
+                    if copied_opt.is_some() || committed_sp || committed_dmabuf {
+                        if rt.is_shell_surface_or_child(r.obj_id) {
+                            rt.note_shell_frame(now_ns)
+                        }
+                    }
                     if !is_lock_surf && null_attach && copied_opt.is_none() && !committed_sp && !committed_dmabuf {
                         rt.surface_pixels.retain { sp => sp.surface_id != r.obj_id }
                         let _ = rt.single_pixel_surfaces.remove(r.obj_id)
@@ -5822,6 +5832,7 @@ pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.sta
 
 /// Fire queued `wl_surface.frame` callbacks on the 16ms vblank cadence (avoids
 /// busy-spinning clients starving IPC).
+/// Flush pending wl_surface.frame callbacks at vblank cadence.
 pub fn ArteryRuntime.flush_frame_callbacks(mut rt: ArteryRuntime, now_ms: u64) needs { vein.VeinSys } {
     if !rt.pending_frame_cbs.is_empty() {
         let time_ms = now_ms.to_u32()
@@ -5971,4 +5982,121 @@ pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.Ar
 
     // 7. Destroy Wayland display LAST.
     rt.display.destroy()
+}
+
+pub fn ArteryRuntime.is_shell_surface_or_child(rt: ArteryRuntime, surf_id: u64) -> bool {
+    if rt.shell_surface_id == 0u64 || surf_id == 0u64 {
+        return false
+    }
+    if surf_id == rt.shell_surface_id {
+        return true
+    }
+    if rt.compositor.subcompositor.children_of.get_cloned(rt.shell_surface_id) is .Some(children) {
+        for i in 0..children.len() {
+            let cid = children[i]
+            if cid == surf_id {
+                return true
+            }
+            if rt.compositor.subcompositor.children_of.get_cloned(cid) is .Some(grand) {
+                for j in 0..grand.len() {
+                    if grand[j] == surf_id {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn ArteryRuntime.note_shell_frame(mut rt: ArteryRuntime, now_ns: u64) {
+    rt.shell_frames += 1u64
+    if !rt.shell_rate_verbose {
+        return
+    }
+    rt.shell_frame_ns.push(now_ns)
+}
+
+pub fn ArteryRuntime.report_shell_rate(mut rt: ArteryRuntime, now_ns: u64) needs { artery.sys.ArterySys } {
+    if !rt.shell_rate_verbose {
+        return
+    }
+    if rt.shell_rate_mark_ns == 0u64 {
+        rt.shell_rate_mark_ns = now_ns
+        rt.shell_rate_prev_frames = rt.shell_frames
+        return
+    }
+    if now_ns <= rt.shell_rate_mark_ns {
+        return
+    }
+    let elapsed_ns = now_ns - rt.shell_rate_mark_ns
+    if elapsed_ns < 1_000_000_000u64 {
+        return
+    }
+    let painted = if rt.shell_frames >= rt.shell_rate_prev_frames {
+        rt.shell_frames - rt.shell_rate_prev_frames
+    } else {
+        0u64
+    }
+    let elapsed_s = elapsed_ns.to_f64() / 1_000_000_000.0
+    let window_ms = elapsed_ns / 1_000_000u64
+    let rate = painted.to_f64() / elapsed_s
+
+    // Fastest output's refresh period (defaults to 60Hz when no DRM output is active).
+    let max_hz_mhz: u64 = 0u64
+    for oi in 0..rt.drm_outputs.len() {
+        let rm = rt.drm_outputs[oi].refresh_mhz
+        if rm > 0i32 && rm.to_u64() > max_hz_mhz {
+            max_hz_mhz = rm.to_u64()
+        }
+    }
+    let period_ms = if max_hz_mhz > 0u64 {
+        1_000_000.0 / max_hz_mhz.to_f64()
+    } else {
+        1000.0 / 60.0
+    }
+
+    let stamps = rt.shell_frame_ns.clone()
+    rt.shell_frame_ns = []
+    rt.shell_rate_mark_ns = now_ns
+    rt.shell_rate_prev_frames = rt.shell_frames
+
+    let count = stamps.len()
+    if count >= 2u64 {
+        let gaps: Vec<f64> = []
+        let hitch_thresh = if 2.0 * period_ms > 50.0 { 2.0 * period_ms } else { 50.0 }
+        let hitches: u64 = 0u64
+        let stalls: u64 = 0u64
+        for i in 1u64..count {
+            let dt_ns = if stamps[i] >= stamps[i - 1u64] { stamps[i] - stamps[i - 1u64] } else { 0u64 }
+            let g_ms = dt_ns.to_f64() / 1_000_000.0
+            if g_ms > hitch_thresh { hitches += 1u64 }
+            if g_ms > 250.0 { stalls += 1u64 }
+            gaps.push(g_ms)
+        }
+        // Simple insertion sort on small gap vector (<= ~240 entries/sec).
+        for i in 1u64..gaps.len() {
+            let key = gaps[i]
+            let j = i
+            while j > 0u64 && gaps[j - 1u64] > key {
+                gaps[j] = gaps[j - 1u64]
+                j -= 1u64
+            }
+            gaps[j] = key
+        }
+        let n = gaps.len()
+        let p50 = gaps[n / 2u64]
+        let p95_idx = ((n - 1u64) * 95u64) / 100u64
+        let p95 = gaps[p95_idx]
+        let mx = gaps[n - 1u64]
+        artery.sys.log_err(artery.state.shell_lifecycle.format_shell_pacing(
+            rate, painted, elapsed_s, window_ms, count, period_ms,
+            .Some(p50), .Some(p95), .Some(mx), hitches, stalls
+        ))
+    } else {
+        artery.sys.log_err(artery.state.shell_lifecycle.format_shell_pacing(
+            rate, painted, elapsed_s, window_ms, count, period_ms,
+            .None, .None, .None, 0u64, 0u64
+        ))
+    }
 }
