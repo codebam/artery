@@ -265,10 +265,47 @@ function retractVisibleOnce(id, view, why) {
      frame. */
   if (view.box !== null) {
     view.box = null;
+    view.measuredSize = null;
     send({ type: 'view.visible', id, visible: false });
     vpdbg('visible', { id, visible: false, why });
   }
   return false;
+}
+
+const SUBPIXEL_EPS = 1e-3;
+
+/* Snap one axis (origin, extent) to whole device pixels without shrinking a
+ * window by 1px when a pure translation (scrolling strip or FLIP slide) moves
+ * it across fractional coordinates.
+ *
+ * - Exact integer pixel extent (e.g. a 1260px scrolling column translating to
+ *   left=17.34): ceil(17.34)=18 and floor(1277.34)=1277 would shave 1px off an
+ *   unchanged width and force clients like Ghostty/tmux to redraw their whole
+ *   buffer twice per window switch. Round the origin and preserve the exact
+ *   integer extent.
+ * - Fractional layout extent while an animation is in flight and the unscaled
+ *   size has not changed: keep the settled size instead of oscillating by 1px
+ *   with translation phase.
+ * - Static fractional layout extent (e.g. CSS flex split 100.4..901.3): round
+ *   inwards (ceil/floor) so the client never overdraws a 1px frame border. */
+function snapHoleAxis(origin, extent, scale, prevSize, prevMeasured, inFlight) {
+  const roundedExtent = Math.round(extent);
+  if (Math.abs(extent - roundedExtent) < SUBPIXEL_EPS) {
+    const start = snapI32(Math.round(origin));
+    const end = start === null ? null : snapI32(start + roundedExtent);
+    return { start, end };
+  }
+  const unscaled = extent / scale;
+  if (inFlight && prevSize !== null && prevMeasured !== null
+      && Math.abs(unscaled - prevMeasured) < 0.01) {
+    const start = snapI32(Math.round(origin));
+    const end = start === null ? null : snapI32(start + Math.round(prevSize * scale));
+    return { start, end };
+  }
+  return {
+    start: snapI32(Math.ceil(origin)),
+    end: snapI32(Math.floor(origin + extent)),
+  };
 }
 
 /* Returns whether a view.layout was sent, which is what pumpGeometry() reads
@@ -296,13 +333,18 @@ function reportGeometry(id) {
   if (!Number.isFinite(scale) || scale <= 0) {
     return retractVisibleOnce(id, view, 'invalid-scale');
   }
-  /* Whole device pixels *inside* the measured rect (rounding inwards so the
-     client never covers a 1px frame border); sizes stay divided by scale. */
+  const inFlight = layoutInFlight();
+  const prevW = view.box ? view.box.width : null;
+  const prevH = view.box ? view.box.height : null;
+  const prevMW = view.measuredSize ? view.measuredSize.width : null;
+  const prevMH = view.measuredSize ? view.measuredSize.height : null;
+  const hAxis = snapHoleAxis(rect.left, rect.width, scale, prevW, prevMW, inFlight);
+  const vAxis = snapHoleAxis(rect.top, rect.height, scale, prevH, prevMH, inFlight);
   const inset = {
-    left: snapI32(Math.ceil(rect.left)),
-    top: snapI32(Math.ceil(rect.top)),
-    right: snapI32(Math.floor(rect.left + rect.width)),
-    bottom: snapI32(Math.floor(rect.top + rect.height)),
+    left: hAxis.start,
+    top: vAxis.start,
+    right: hAxis.end,
+    bottom: vAxis.end,
   };
   if (inset.left === null || inset.top === null
       || inset.right === null || inset.bottom === null) {
@@ -339,6 +381,7 @@ function reportGeometry(id) {
   }
 
   view.box = { ...box, scale };
+  view.measuredSize = { width: rect.width / scale, height: rect.height / scale };
   view.clip = clip;
   view.frame = frame;
   view.reportedFloating = floating;

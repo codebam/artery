@@ -15321,6 +15321,24 @@ if (mode !== 'scrolling') {
       laid === undefined || laid.clip === undefined ||
       (laid.clip.x >= laid.x &&
        laid.clip.x + laid.clip.width <= laid.x + laid.width));
+
+    /* Translating an integer-sized window across fractional pixel coordinates
+       (scrolling strip / FLIP slide on focus switch) must keep width and height
+       invariant instead of shrinking by 1px mid-slide and triggering SIGWINCH
+       redraws in terminal clients like Ghostty/tmux. */
+    const slideAt = sent.length;
+    for (const left of [17.0, 17.34, 184.72, 0.0]) {
+      framed.viewport.getBoundingClientRect = () => ({
+        left, top: 17.0, width: 1260.0, height: 1406.0,
+        x: left, y: 17.0,
+      });
+      globalThis.__shell.reportGeometryForTest(80);
+    }
+    framed.viewport.getBoundingClientRect = measured;
+    const slides = sent.slice(slideAt).filter((m) => m.type === 'view.layout' && m.id === 80);
+    check('translating an integer-sized window never shrinks width or height by 1px',
+      slides.length === 3 &&
+      slides.every((m) => m.width === 1260 && m.height === 1406));
   }
 
   /* Against the custom property rather than against #7aa2f7: a theme from the
