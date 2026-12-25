@@ -16,15 +16,34 @@ priv fn eprint(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
 }
 
-priv fn read_self_pid() -> u64 needs { std.sys.Fs } {
+priv fn read_self_pid() -> Result<u64, str> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text("/proc/self/stat") catch {
-        std.sys.IoError { .. } => return 1
-        std.Malformed { .. } => return 1
+        std.sys.IoError { .. } => return .Err("cannot read /proc/self/stat")
+        std.Malformed { .. } => return .Err("cannot read /proc/self/stat")
     }
-    let sp = raw.find(" ") catch { NotFound => raw.len() }
-    std.num.parse_u64(raw[..sp]) catch {
-        std.Malformed { .. } | std.Overflow { .. } => 1
+    let sp = raw.find(" ") catch { NotFound => return .Err("malformed /proc/self/stat") }
+    if sp == 0 {
+        return .Err("malformed /proc/self/stat")
     }
+    let pid = std.num.parse_u64(raw[..sp]) catch {
+        std.Malformed { .. } => return .Err("malformed /proc/self/stat pid")
+        std.Overflow { .. } => return .Err("/proc/self/stat pid overflow")
+    }
+    if pid == 0 {
+        return .Err("/proc/self/stat pid is zero")
+    }
+    .Ok(pid)
+}
+
+priv fn parse_u32_flag(flag: str, raw: str) -> Result<u32, str> {
+    let v = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => return .Err("invalid value for $flag: $raw")
+        std.Overflow { .. } => return .Err("value out of range for $flag: $raw")
+    }
+    if v > 4294967295u64 {
+        return .Err("value out of range for $flag: $raw")
+    }
+    .Ok(v.to_u32())
 }
 
 priv fn read_argv0_basename() -> str needs { std.sys.Fs } {
@@ -47,6 +66,9 @@ priv fn forge_restore_vendor(move raw_tlv: Vec<u8>, new_vendor: str) -> Result<V
     // Expects VARIANT("(suv)", STRUCT(STR old_vendor, U32 version, inner_tlv))
     let d = artery_dbus.TlvDecoder.new(move raw_tlv)
     let vsig = try { d.enter_variant()? } catch { std.Malformed { .. } => return .Err("restore token is not a variant") }
+    if vsig != "(suv)" {
+        return .Err("restore token variant signature is not (suv)")
+    }
     let sc = try { d.enter_struct()? } catch { std.Malformed { .. } => return .Err("restore token does not hold a (suv)") }
     if sc != 3 {
         return .Err("restore token does not hold three fields")
@@ -77,19 +99,45 @@ priv fn run_portal_frontend(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSy
     loop (i: u64 = 0) {
         if i >= args.len() { break }
         let a = args[i]
-        if a == "--types" && i + 1 < args.len() {
-            types = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }).to_u32()
+        if a == "--types" {
+            if i + 1 >= args.len() {
+                eprint("portal-frontend: missing value for --types")
+                return 1
+            }
+            types = match parse_u32_flag("--types", args[i + 1]) {
+                .Ok(v) => v
+                .Err(e) => { eprint("portal-frontend: $e"); return 1 }
+            }
             continue(i + 2)
-        } else if a == "--persist" && i + 1 < args.len() {
-            persist = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }).to_u32()
+        } else if a == "--persist" {
+            if i + 1 >= args.len() {
+                eprint("portal-frontend: missing value for --persist")
+                return 1
+            }
+            persist = match parse_u32_flag("--persist", args[i + 1]) {
+                .Ok(v) => v
+                .Err(e) => { eprint("portal-frontend: $e"); return 1 }
+            }
             continue(i + 2)
-        } else if a == "--restore" && i + 1 < args.len() {
+        } else if a == "--restore" {
+            if i + 1 >= args.len() {
+                eprint("portal-frontend: missing value for --restore")
+                return 1
+            }
             restore_path = .Some(args[i + 1].clone())
             continue(i + 2)
-        } else if a == "--save" && i + 1 < args.len() {
+        } else if a == "--save" {
+            if i + 1 >= args.len() {
+                eprint("portal-frontend: missing value for --save")
+                return 1
+            }
             save_path = .Some(args[i + 1].clone())
             continue(i + 2)
-        } else if a == "--forge-vendor" && i + 1 < args.len() {
+        } else if a == "--forge-vendor" {
+            if i + 1 >= args.len() {
+                eprint("portal-frontend: missing value for --forge-vendor")
+                return 1
+            }
             forge_vendor = .Some(args[i + 1].clone())
             continue(i + 2)
         }
@@ -127,7 +175,13 @@ priv fn run_portal_frontend(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSy
                 std.Malformed { .. } => { conn.close(); return 1 }
             }
             let d = artery_dbus.TlvDecoder.new(reply.body)
-            response = try { d.read_u32()? } catch { std.Malformed { .. } => 2 }
+            response = try { d.read_u32()? } catch {
+                std.Malformed { .. } => {
+                    eprint("portal-frontend: malformed CreateSession reply")
+                    conn.close()
+                    return 1
+                }
+            }
             if response == 0 { break }
             let _ = conn.dispatch(20)
         }
@@ -415,23 +469,47 @@ priv fn build_sni_props(title: str, has_menu: bool) -> artery_dbus.TlvEncoder {
     out
 }
 
+priv fn decode_i32_pair(mut d: artery_dbus.TlvDecoder) -> Option<(i32, i32)> {
+    let x = try { d.read_i32()? } catch { std.Malformed { .. } => return .None }
+    let y = try { d.read_i32()? } catch { std.Malformed { .. } => return .None }
+    .Some((x, y))
+}
+
+priv fn decode_scroll_args(mut d: artery_dbus.TlvDecoder) -> Option<(i32, str)> {
+    let delta = try { d.read_i32()? } catch { std.Malformed { .. } => return .None }
+    let orient = try { d.read_str()? } catch { std.Malformed { .. } => return .None }
+    .Some((delta, orient))
+}
+
 priv fn run_tray_item(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, std.sys.Stdio, std.sys.Fs } {
     let has_menu = true
     let title = "Test"
     for i in 0..args.len() {
-        if args[i] == "--no-menu" {
+        let a = args[i]
+        if a == "--no-menu" {
             has_menu = false
-        } else if !args[i].starts_with("--") {
-            title = args[i].clone()
+        } else if !a.starts_with("--") {
+            title = a.clone()
+        } else {
+            eprint("tray-item: unknown argument $a")
+            return 1
         }
     }
     let conn = artery_dbus.DbusConn.open_session() catch {
         artery_dbus.DbusError { message } => { eprint("tray-item: $message"); return 1 }
     }
     provide { std.mem.Arena } {
-        let pid = read_self_pid()
+        let pid = match read_self_pid() {
+            .Ok(p) => p
+            .Err(e) => { eprint("tray-item: $e"); conn.close(); return 1 }
+        }
         let well_known = "org.kde.StatusNotifierItem-$pid-1"
-        let _ = try { conn.request_name(well_known, 0)? } catch { std.Malformed { .. } => -1 }
+        let rc = try { conn.request_name(well_known, 0)? } catch { std.Malformed { .. } => -1 }
+        if rc < 0 {
+            eprint("tray-item: failed to claim $well_known")
+            conn.close()
+            return 1
+        }
         let unique = conn.unique_name()
 
         let reg_args = artery_dbus.TlvEncoder.new()
@@ -466,22 +544,33 @@ priv fn run_tray_item(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, std
                     let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
                 } else if msg.iface == "org.kde.StatusNotifierItem" {
                     let d = artery_dbus.TlvDecoder.new(msg.body)
-                    if msg.member == "Activate" {
-                        let x = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
-                        let y = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
-                        say("activate $x $y")
-                    } else if msg.member == "SecondaryActivate" {
-                        let x = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
-                        let y = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
-                        say("secondary $x $y")
-                    } else if msg.member == "ContextMenu" {
-                        let x = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
-                        let y = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
-                        say("menu $x $y")
+                    let malformed = false
+                    if msg.member == "Activate" || msg.member == "SecondaryActivate" || msg.member == "ContextMenu" {
+                        let args_pair = decode_i32_pair(mut d)
+                        if args_pair is .Some(p) {
+                            let (x, y) = p
+                            if msg.member == "Activate" {
+                                say("activate $x $y")
+                            } else if msg.member == "SecondaryActivate" {
+                                say("secondary $x $y")
+                            } else {
+                                say("menu $x $y")
+                            }
+                        } else {
+                            malformed = true
+                        }
                     } else if msg.member == "Scroll" {
-                        let delta = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
-                        let orient = try { d.read_str()? } catch { std.Malformed { .. } => "vertical" }
-                        say("scroll $delta $orient")
+                        let scroll_args = decode_scroll_args(mut d)
+                        if scroll_args is .Some(p) {
+                            let (delta, orient) = p
+                            say("scroll $delta $orient")
+                        } else {
+                            malformed = true
+                        }
+                    }
+                    if malformed {
+                        let _ = try { let _r = conn.send_error(msg.sender, msg.serial, "org.freedesktop.DBus.Error.InvalidArgs", "invalid arguments")?; } catch { std.Malformed { .. } => {} }
+                        continue
                     }
                     let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, artery_dbus.TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
                 } else if has_menu && msg.iface == "com.canonical.dbusmenu" && msg.path == "/MenuBar" {
@@ -568,6 +657,18 @@ priv fn build_mpris_props(title: str, playing: bool) -> artery_dbus.TlvEncoder {
     out
 }
 
+priv fn mpris_emit_status_changed(conn: artery_dbus.DbusConn, status: str) needs { artery_dbus.ArteryDbusSys, std.mem.Arena } {
+    let ch = artery_dbus.TlvEncoder.new()
+    let ck = artery_dbus.TlvEncoder.new(); ck.push_str("PlaybackStatus")
+    let cv = artery_dbus.TlvEncoder.new(); cv.push_variant_str(status)
+    ch.push_dict_entry(ck, cv)
+    let sig = artery_dbus.TlvEncoder.new()
+    sig.push_str("org.mpris.MediaPlayer2.Player")
+    sig.push_array("{sv}", ch)
+    sig.push_empty_array("s")
+    let _ = try { let _s = conn.emit_signal("", "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "PropertiesChanged", sig)?; } catch { std.Malformed { .. } => {} }
+}
+
 priv fn run_mpris_player(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, std.sys.Stdio, std.sys.Fs } {
     let title = if args.len() > 0 { args[0].clone() } else { "Rhubarb" }
     let playing = true
@@ -575,9 +676,17 @@ priv fn run_mpris_player(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, 
         artery_dbus.DbusError { message } => { eprint("mpris-player: $message"); return 1 }
     }
     provide { std.mem.Arena } {
-        let pid = read_self_pid()
+        let pid = match read_self_pid() {
+            .Ok(p) => p
+            .Err(e) => { eprint("mpris-player: $e"); conn.close(); return 1 }
+        }
         let bus_name = "org.mpris.MediaPlayer2.viewporttest$pid"
-        let _ = try { conn.request_name(bus_name, 0)? } catch { std.Malformed { .. } => -1 }
+        let rc = try { conn.request_name(bus_name, 0)? } catch { std.Malformed { .. } => -1 }
+        if rc < 0 {
+            eprint("mpris-player: failed to claim $bus_name")
+            conn.close()
+            return 1
+        }
         say("registered $bus_name")
 
         loop {
@@ -594,7 +703,14 @@ priv fn run_mpris_player(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, 
                 if msg.kind != artery_dbus.EVENT_METHOD_CALL { continue }
                 if msg.iface == "org.freedesktop.DBus.Properties" && msg.member == "GetAll" {
                     let d = artery_dbus.TlvDecoder.new(msg.body)
-                    let iface = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+                    let ro: Option<str> = try { .Some(d.read_str()?) } catch { std.Malformed { .. } => .None }
+                    let iface = match ro {
+                        .Some(s) => s
+                        .None => {
+                            let _ = try { let _r = conn.send_error(msg.sender, msg.serial, "org.freedesktop.DBus.Error.InvalidArgs", "invalid GetAll argument")?; } catch { std.Malformed { .. } => {} }
+                            continue
+                        }
+                    }
                     if iface == "org.mpris.MediaPlayer2.Player" {
                         let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, build_mpris_props(title, playing))?; } catch { std.Malformed { .. } => {} }
                     } else {
@@ -611,15 +727,7 @@ priv fn run_mpris_player(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, 
                         say("play-pause")
                         let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, artery_dbus.TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
                         // Emit PropertiesChanged so compositor refreshes live state.
-                        let ch = artery_dbus.TlvEncoder.new()
-                        let ck = artery_dbus.TlvEncoder.new(); ck.push_str("PlaybackStatus")
-                        let cv = artery_dbus.TlvEncoder.new(); cv.push_variant_str(if playing { "Playing" } else { "Paused" })
-                        ch.push_dict_entry(ck, cv)
-                        let sig = artery_dbus.TlvEncoder.new()
-                        sig.push_str("org.mpris.MediaPlayer2.Player")
-                        sig.push_array("{sv}", ch)
-                        sig.push_empty_array("s")
-                        let _ = try { let _s = conn.emit_signal("", "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "PropertiesChanged", sig)?; } catch { std.Malformed { .. } => {} }
+                        mpris_emit_status_changed(conn, if playing { "Playing" } else { "Paused" })
                     } else if msg.member == "Next" {
                         say("next")
                         let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, artery_dbus.TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
@@ -627,8 +735,10 @@ priv fn run_mpris_player(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, 
                         say("previous")
                         let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, artery_dbus.TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
                     } else if msg.member == "Stop" {
+                        playing = false
                         say("stop")
                         let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, artery_dbus.TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
+                        mpris_emit_status_changed(conn, "Stopped")
                     } else {
                         let _ = try { let _r = conn.send_error(msg.sender, msg.serial, "org.freedesktop.DBus.Error.UnknownMethod", "unknown")?; } catch { std.Malformed { .. } => {} }
                     }
@@ -667,7 +777,18 @@ priv fn run_inhibit_holder(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys
             std.Malformed { .. } => { conn.close(); return 1 }
         }
         let d = artery_dbus.TlvDecoder.new(reply.body)
-        let cookie = try { d.read_u32()? } catch { std.Malformed { .. } => 0 }
+        let cookie = try { d.read_u32()? } catch {
+            std.Malformed { .. } => {
+                eprint("inhibit-holder: malformed Inhibit reply")
+                conn.close()
+                return 1
+            }
+        }
+        if cookie == 0 {
+            eprint("inhibit-holder: Inhibit returned cookie 0")
+            conn.close()
+            return 1
+        }
         say("held $cookie")
         loop {
             if conn.dispatch(1000) < 0 { break }
@@ -712,6 +833,11 @@ priv fn run_notification_sender(args: [str]) -> i32 needs { artery_dbus.ArteryDb
                 artery_dbus.DbusError { message } => { eprint("notification-sender: $message"); conn.close(); return 1 }
                 std.Malformed { .. } => { conn.close(); return 1 }
             }
+            if id == 0 {
+                eprint("notification-sender: Notify returned id 0")
+                conn.close()
+                return 1
+            }
             say("id=$id")
             let ca = artery_dbus.TlvEncoder.new()
             ca.push_u32(id)
@@ -738,9 +864,19 @@ priv fn run_notification_sender(args: [str]) -> i32 needs { artery_dbus.ArteryDb
             artery_dbus.DbusError { message } => { eprint("notification-sender: $message"); conn.close(); return 1 }
             std.Malformed { .. } => { conn.close(); return 1 }
         }
+        if first == 0 {
+            eprint("notification-sender: Notify returned id 0")
+            conn.close()
+            return 1
+        }
         let second = send_notify(conn, first, "counting", "10 of 10") catch {
             artery_dbus.DbusError { message } => { eprint("notification-sender: $message"); conn.close(); return 1 }
             std.Malformed { .. } => { conn.close(); return 1 }
+        }
+        if second == 0 {
+            eprint("notification-sender: Notify returned id 0")
+            conn.close()
+            return 1
         }
         say("first=$first")
         say("second=$second")
@@ -754,6 +890,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         let args = std.os.args()
         let helper = ""
         let rest: Vec<str> = []
+        if args.len() >= 1 && args[0] == "--helper" && args.len() < 2 {
+            eprint("artery-test-helpers: missing helper name after --helper")
+            return 2
+        }
         if args.len() >= 2 && args[0] == "--helper" {
             helper = args[1].clone()
             for i in 2..args.len() { rest.push(args[i].clone()) }
