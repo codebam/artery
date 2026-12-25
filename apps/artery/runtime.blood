@@ -260,6 +260,8 @@ pub struct ArteryRuntime {
     pub appearance: artery.services.AppearanceSettings = artery.services.AppearanceSettings.default()
     pub cm_enabled: bool = true
     pub blur_enabled: bool = true
+    pub pixel_format: str = "auto"
+    pub auto_hdr_retry_at_ms: u64 = 0
     pub xw: XWaylandBridgeState = XWaylandBridgeState.new()
     pub lc: artery.runtime_lock_clip.LockClipState = artery.runtime_lock_clip.LockClipState.new(0u64)
 }
@@ -471,12 +473,14 @@ pub fn ArteryRuntime.create(
     let fb: Vec<u8> = std.Vec.filled(fb_size, 0u8)
 
     let xkb_init = vein.backend.XkbState.from_config(vein.backend.XkbConfig.default())
+    let handlers = vein.handlers.ProtocolHandlers.new(headless)
+    handlers.color.display_handle = display.handle
     .Ok(ArteryRuntime {
         display,
         socket_name,
         space,
         compositor: comp,
-        handlers: vein.handlers.ProtocolHandlers.new(headless),
+        handlers,
         event_loop: ev_loop,
         wayland_tok: wl_tok,
         default_output_global_id: default_out_gid,
@@ -2800,52 +2804,69 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             if v_try is .Some(vk) {
                 let vk_name = vk.device_name()
                 let vk_scanout_ok = true
+                // Prefer 10-bit scanout formats in `auto` / `10` mode (matching Viewport udev/gpu.rs)
+                // so HDR10 PQ output avoids 8-bit shadow banding, with clean fallback to XRGB8888.
+                let cand_fmts: Vec<u32> = if rt.pixel_format == "8" {
+                    [vein.render.FOURCC_XRGB8888]
+                } else if rt.pixel_format == "10" {
+                    [vein.render.FOURCC_XBGR2101010, vein.render.FOURCC_XRGB2101010]
+                } else {
+                    [vein.render.FOURCC_XBGR2101010, vein.render.FOURCC_XRGB2101010, vein.render.FOURCC_XRGB8888]
+                }
                 for oi in 0..drm_outs.len() {
                     let ow = drm_outs[oi].width.to_i32()
                     let oh = drm_outs[oi].height.to_i32()
-                    let t0_opt = try {
-                        Option<vein.render.VkScanoutTarget>.Some(vk.create_scanout_target(dev_ref.fd, ow, oh, vein.render.FOURCC_XRGB8888)?)
-                    } catch {
-                        _ => Option<vein.render.VkScanoutTarget>.None
-                    }
-                    let t1_opt = try {
-                        Option<vein.render.VkScanoutTarget>.Some(vk.create_scanout_target(dev_ref.fd, ow, oh, vein.render.FOURCC_XRGB8888)?)
-                    } catch {
-                        _ => Option<vein.render.VkScanoutTarget>.None
-                    }
-                    if t0_opt is .Some(t0) && t1_opt is .Some(t1) {
-                        let fb0 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, vein.render.FOURCC_XRGB8888, t0.stride, 0u32, t0.modifier, t0.dmabuf_fd)
-                        let fb1 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, vein.render.FOURCC_XRGB8888, t1.stride, 0u32, t1.modifier, t1.dmabuf_fd)
-                        if t0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t0.dmabuf_fd) }
-                        if t1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t1.dmabuf_fd) }
-                        if fb0 != 0u32 && fb1 != 0u32 {
-                            drm_outs[oi].vk_target_0 = t0.target_id
-                            drm_outs[oi].vk_target_1 = t1.target_id
-                            drm_outs[oi].gpu_fb_0 = fb0
-                            drm_outs[oi].gpu_fb_1 = fb1
-                            drm_outs[oi].gpu_front = 0u32
-                            artery.sys.log_err("drm: vulkan scanout out ${oi} fb0=$fb0 fb1=$fb1 stride=${t0.stride} mod=${t0.modifier}")
-                        } else {
-                            if fb0 != 0u32 { d_ref.rm_fb(fb0) }
-                            if fb1 != 0u32 { d_ref.rm_fb(fb1) }
-                            vk.destroy_target(t0.target_id)
-                            vk.destroy_target(t1.target_id)
-                            vk_scanout_ok = false
+                    let out_ok = false
+                    for fi in 0..cand_fmts.len() {
+                        let scan_fmt = cand_fmts[fi]
+                        let t0_opt = try {
+                            Option<vein.render.VkScanoutTarget>.Some(vk.create_scanout_target(dev_ref.fd, ow, oh, scan_fmt)?)
+                        } catch {
+                            _ => Option<vein.render.VkScanoutTarget>.None
                         }
-                    } else {
-                        if t0_opt is .Some(t0) {
+                        let t1_opt = try {
+                            Option<vein.render.VkScanoutTarget>.Some(vk.create_scanout_target(dev_ref.fd, ow, oh, scan_fmt)?)
+                        } catch {
+                            _ => Option<vein.render.VkScanoutTarget>.None
+                        }
+                        if t0_opt is .Some(t0) && t1_opt is .Some(t1) {
+                            let fb0 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, scan_fmt, t0.stride, 0u32, t0.modifier, t0.dmabuf_fd)
+                            let fb1 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, scan_fmt, t1.stride, 0u32, t1.modifier, t1.dmabuf_fd)
                             if t0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t0.dmabuf_fd) }
-                            vk.destroy_target(t0.target_id)
-                        }
-                        if t1_opt is .Some(t1) {
                             if t1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t1.dmabuf_fd) }
-                            vk.destroy_target(t1.target_id)
+                            if fb0 != 0u32 && fb1 != 0u32 {
+                                drm_outs[oi].vk_target_0 = t0.target_id
+                                drm_outs[oi].vk_target_1 = t1.target_id
+                                drm_outs[oi].gpu_fb_0 = fb0
+                                drm_outs[oi].gpu_fb_1 = fb1
+                                drm_outs[oi].gpu_front = 0u32
+                                let bpc_lbl = if scan_fmt == vein.render.FOURCC_XRGB8888 { "8bpc" } else { "10bpc" }
+                                artery.sys.log_err("drm: vulkan scanout out ${oi} ($bpc_lbl fmt=$scan_fmt) fb0=$fb0 fb1=$fb1 stride=${t0.stride} mod=${t0.modifier}")
+                                out_ok = true
+                                break
+                            } else {
+                                if fb0 != 0u32 { d_ref.rm_fb(fb0) }
+                                if fb1 != 0u32 { d_ref.rm_fb(fb1) }
+                                vk.destroy_target(t0.target_id)
+                                vk.destroy_target(t1.target_id)
+                            }
+                        } else {
+                            if t0_opt is .Some(t0) {
+                                if t0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t0.dmabuf_fd) }
+                                vk.destroy_target(t0.target_id)
+                            }
+                            if t1_opt is .Some(t1) {
+                                if t1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t1.dmabuf_fd) }
+                                vk.destroy_target(t1.target_id)
+                            }
                         }
+                    }
+                    if !out_ok {
                         vk_scanout_ok = false
                     }
                 }
                 if vk_scanout_ok {
-                    let fmts = vk.query_dmabuf_formats(64u32)
+                    let fmts = vk.query_dmabuf_formats(256u32)
                     if rdev != 0u64 && !fmts.is_empty() {
                         rt.compositor.dmabuf_main_device = rdev
                         rt.compositor.dmabuf_formats = []
@@ -2915,7 +2936,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             if g_try is .Some(gles) {
                 if opened_drm is .Some(d_ref) {
                     let rdev = d_ref.device_rdev()
-                    let fmts = gles.query_dmabuf_formats(64u32)
+                    let fmts = gles.query_dmabuf_formats(256u32)
                     if !dmabuf_global_added && rdev != 0u64 && !fmts.is_empty() {
                         rt.compositor.dmabuf_main_device = rdev
                         rt.compositor.dmabuf_formats = []
@@ -5021,8 +5042,12 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                                 // Found topmost visible view intersecting this output.
                                 let eff_op = v.opacity * v.rule_opacity
                                 let rad = if v.fullscreen || v.square { 0.0f32 } else { state.corner_radius.to_f32() }
-                                let surf_hdr = rt.handlers.color.surface_is_hdr(v.surface_id)
                                 let out_hdr = rt.drm_outputs[oi].hdr_active
+                                let color_scanout_ok = if out_hdr {
+                                    rt.handlers.color.surface_is_exact_hdr10(v.surface_id)
+                                } else {
+                                    rt.handlers.color.surface_is_exact_srgb(v.surface_id)
+                                }
                                 let surf_scanout_ok = match rt.compositor.surfaces.get_view(v.surface_id) {
                                     .Some(sv) => sv.current.alpha_modifier == 0xFFFF_FFFFu32
                                         && sv.current.viewport_src.is_none()
@@ -5030,7 +5055,7 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                                         && sv.current.buffer_transform == .Normal
                                     .None => true
                                 }
-                                if surf_scanout_ok && v.clip.is_none() && vx == ox && vy == oy && vw == ow && vh == oh && rad == 0.0f32 && eff_op >= 0.999f32 && surf_hdr == out_hdr {
+                                if surf_scanout_ok && v.clip.is_none() && vx == ox && vy == oy && vw == ow && vh == oh && rad == 0.0f32 && eff_op >= 0.999f32 && color_scanout_ok {
                                     let has_subs = match rt.compositor.subcompositor.children_of.get_cloned(v.surface_id) {
                                         .Some(ch) => !ch.is_empty()
                                         .None => false
@@ -5055,7 +5080,13 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                                                     let created: u32 = 0u32
                                                     if rt.compositor.dmabuf_buffers.get_cloned(bid) is .Some(dbuf) {
                                                         let fmt_ok = dbuf.format == vein.render.FOURCC_XRGB8888
-                                                            || (is_opq_surf && dbuf.format == vein.render.FOURCC_ARGB8888)
+                                                            || dbuf.format == vein.render.FOURCC_XRGB2101010
+                                                            || dbuf.format == vein.render.FOURCC_XBGR2101010
+                                                            || (is_opq_surf && (
+                                                                dbuf.format == vein.render.FOURCC_ARGB8888
+                                                                || dbuf.format == vein.render.FOURCC_ARGB2101010
+                                                                || dbuf.format == vein.render.FOURCC_ABGR2101010
+                                                            ))
                                                         let np = dbuf.planes.len()
                                                         if fmt_ok && np >= 1u64 && np <= 4u64 && dbuf.width == o_w && dbuf.height == o_h {
                                                             let p_strs: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
@@ -5077,11 +5108,7 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                                                                 }
                                                             }
                                                             if p_cnt > 0u32 {
-                                                                let scanout_fmt = if dbuf.format == vein.render.FOURCC_ARGB8888 {
-                                                                    vein.render.FOURCC_ARGB8888
-                                                                } else {
-                                                                    vein.render.FOURCC_XRGB8888
-                                                                }
+                                                                let scanout_fmt = dbuf.format
                                                                 created = d.add_fb_from_dmabuf_planes(
                                                                     o_w,
                                                                     o_h,
@@ -6055,38 +6082,73 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
             let list = state.pending_drm_hdr.clone()
             state.pending_drm_hdr = []
             let hdr_reverted = false
+            let hdr_refused = false
+            let color_notified = false
             for i in 0..list.len() {
                 let (oname, en) = list[i]
                 for oi in 0..rt.drm_outputs.len() {
                     if oname.is_empty() || rt.drm_outputs[oi].name == oname {
+                        if !rt.drm_outputs[oi].dpms_on { continue }
+                        let oid = if rt.drm_outputs[oi].output_id != 0u64 { rt.drm_outputs[oi].output_id } else { oi + 1u64 }
                         if en {
-                            let hrc = d.set_hdr10_bt2020(rt.drm_outputs[oi].connector_id, 1000u32, 400u32, 1000u32, 50u32)
+                            // Unset mastering primaries/luminances (0) matching Viewport hdr::own_metadata()
+                            // so the display uses its own capabilities.
+                            let hrc = d.set_hdr10_bt2020(rt.drm_outputs[oi].connector_id, 0u32, 0u32, 0u32, 0u32)
                             if hrc == 0i32 {
                                 rt.drm_outputs[oi].hdr_active = true
                                 rt.drm_outputs[oi].dirty = true
-                                rt.handlers.color.set_output_hdr(oi + 1u64, true)
+                                rt.handlers.color.set_output_hdr(oid, true)
+                                color_notified = true
                                 state.needs_render = true
                                 artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} switched to HDR10 (BT.2020/PQ)")
                             } else {
                                 rt.drm_outputs[oi].hdr_active = false
-                                rt.handlers.color.set_output_hdr(oi + 1u64, false)
+                                rt.handlers.color.set_output_hdr(oid, false)
+                                color_notified = true
                                 if state.outputs.find_index(rt.drm_outputs[oi].name) is .Some(oidx) {
                                     state.outputs.list[oidx].hdr = false
                                 }
                                 let _ = state.outputs.auto_hdr_tracked.remove(rt.drm_outputs[oi].name)
                                 hdr_reverted = true
+                                hdr_refused = true
                                 artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} refused HDR10/BT.2020 (rc=$hrc); staying SDR")
                             }
                         } else {
-                            let _ = d.set_hdr_off(rt.drm_outputs[oi].connector_id)
-                            rt.drm_outputs[oi].hdr_active = false
-                            rt.drm_outputs[oi].dirty = true
-                            rt.handlers.color.set_output_hdr(oi + 1u64, false)
-                            state.needs_render = true
-                            artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} switched to SDR")
+                            let hrc = d.set_hdr_off(rt.drm_outputs[oi].connector_id)
+                            if hrc == 0i32 {
+                                rt.drm_outputs[oi].hdr_active = false
+                                rt.drm_outputs[oi].dirty = true
+                                rt.handlers.color.set_output_hdr(oid, false)
+                                color_notified = true
+                                state.needs_render = true
+                                artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} switched to SDR")
+                            } else {
+                                // Leave hardware state recorded as HDR and retry instead of drawing SDR onto a PQ panel.
+                                rt.drm_outputs[oi].hdr_active = true
+                                if state.outputs.find_index(rt.drm_outputs[oi].name) is .Some(oidx) {
+                                    state.outputs.list[oidx].hdr = true
+                                }
+                                hdr_reverted = true
+                                hdr_refused = true
+                                artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} refused leaving HDR10 (rc=$hrc); retrying")
+                            }
                         }
                     }
                 }
+            }
+            if color_notified {
+                rt.display.flush()
+            }
+            if hdr_refused {
+                if rt.auto_hdr_retry_at_ms == 0u64 {
+                    if artery.state.outputs.auto_hdr_retry_delay_ms(state.outputs.auto_hdr_attempts) is .Some(delay_ms) {
+                        state.outputs.auto_hdr_attempts += 1u32
+                        rt.auto_hdr_retry_at_ms = now_ms + delay_ms
+                    }
+                }
+            } else {
+                state.outputs.auto_hdr_attempts = 0u32
+                rt.auto_hdr_retry_at_ms = 0u64
             }
             if hdr_reverted {
                 artery.apply.output.broadcast_output_layout(mut state)
@@ -6780,10 +6842,12 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
             }
         }
         let vid: u32 = 0u32
+        let newly_created_view = false
         if link_idx is .Some(li) {
             vid = rt.links[li].view_id
         } else {
             vid = artery.handlers.on_xdg_toplevel_mapped(mut state, surf_id, tl.app_id, tl.title, .None)
+            newly_created_view = true
             rt.links.push(ViewLink {
                 view_id: vid,
                 wl_win_id: tl.window_id,
@@ -6795,6 +6859,21 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
         }
         let v_idx_opt = state.views.find_index(vid)
         if v_idx_opt is .Some(vidx) {
+            if newly_created_view {
+                let init_hdr = rt.surface_tree_is_hdr(surf_id)
+                let init_acked_fs = rt.handlers.xdg.surface_committed_fullscreen(surf_id)
+                let _ = rt.handlers.xdg.take_fullscreen_commit_change(surf_id)
+                if init_hdr {
+                    state.views.items[vidx].is_hdr_content = true
+                    state.auto_hdr_pending = true
+                }
+                if init_acked_fs {
+                    state.views.items[vidx].acked_fullscreen = true
+                    state.auto_hdr_pending = true
+                }
+            } else if rt.handlers.xdg.take_fullscreen_commit_change(surf_id) is .Some(acked_fs) {
+                artery.handlers.policy.on_client_fullscreen_commit(mut state, vid, acked_fs)
+            }
             let changed_props = state.views.items[vidx].title != tl.title || state.views.items[vidx].app_id != tl.app_id
             state.views.items[vidx].app_id = tl.app_id.clone()
             state.views.items[vidx].title = tl.title.clone()
@@ -6804,6 +6883,11 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                 if rt.links[li_s].last_wl_fullscreen != tl.fullscreen {
                     rt.links[li_s].last_wl_fullscreen = tl.fullscreen
                     state.views.items[vidx].fullscreen = tl.fullscreen
+                    if rt.handlers.xdg.surface_committed_fullscreen(surf_id) == tl.fullscreen {
+                        artery.handlers.policy.on_client_fullscreen_commit(mut state, vid, tl.fullscreen)
+                    } else {
+                        state.auto_hdr_pending = true
+                    }
                     if rt.links[li_s].logged_map {
                         let fs_s = if tl.fullscreen { "1" } else { "0" }
                         state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.fullscreen.set\",\"args\":[\"$vid\",\"$fs_s\"]}", false)
@@ -7876,9 +7960,21 @@ pub fn ArteryRuntime.dispatch_wayland_events(
         }
 
         if r.kind == vein.wl.EV_OBJ_DESTROY {
+            let destroyed_hdr_root: u64 = 0u64
+            if r.iface_idx == vein.proto.IFACE_WL_SURFACE {
+                let maybe_root = rt.surface_root(r.obj_id)
+                if maybe_root != 0u64 && maybe_root != r.obj_id {
+                    destroyed_hdr_root = maybe_root
+                }
+            } else if r.iface_idx == vein.proto.IFACE_WL_SUBSURFACE {
+                if rt.compositor.subcompositor.obj_to_surface.get_cloned(r.obj_id) is .Some(child_surf) {
+                    destroyed_hdr_root = rt.surface_root(child_surf)
+                }
+            }
             if r.iface_idx == vein.proto.IFACE_WL_BUFFER {
                 rt.destroy_cached_dmabuf_buf(r.obj_id)
             } else if r.iface_idx == vein.proto.IFACE_WL_SURFACE
+                || r.iface_idx == vein.proto.IFACE_WL_SUBSURFACE
                 || r.iface_idx == vein.proto.IFACE_XDG_SURFACE
                 || r.iface_idx == vein.proto.IFACE_XDG_TOPLEVEL
                 || r.iface_idx == vein.proto.IFACE_XDG_POPUP
@@ -7886,6 +7982,9 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             {
                 need_sync_views = true
                 rt.mark_all_outputs_dirty()
+            }
+            if r.iface_idx == vein.proto.IFACE_WL_SURFACE {
+                rt.handlers.color.on_obj_destroy(r.obj_id)
             }
             if r.iface_idx == vein.proto.IFACE_WL_OUTPUT {
                 rt.wl_outputs.retain { pair => pair.0 != r.obj_id }
@@ -7980,6 +8079,11 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                     }
                 }
                 rt.syncobj_maybe_destroy(r.obj_id)
+            }
+            if destroyed_hdr_root != 0u64 {
+                let _ = rt.compositor.handle_request(ev, now_ns, rt.dmabuf_table_fd)
+                rt.sync_view_hdr_for_surface(mut state, destroyed_hdr_root)
+                continue
             }
         }
 
@@ -8146,8 +8250,29 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 let _ = rt.handlers.session_lock.handle_event_with_checks(ev, mut rt.space, has_role, has_buf)
                 continue
             }
+            if r.iface_idx == vein.proto.IFACE_WL_SUBSURFACE && r.opcode == vein.proto.REQ_WL_SUBSURFACE_DESTROY {
+                let hdr_root: u64 = 0u64
+                if rt.compositor.subcompositor.obj_to_surface.get_cloned(r.obj_id) is .Some(child_surf) {
+                    hdr_root = rt.surface_root(child_surf)
+                }
+                let _ = rt.compositor.handle_request(ev, now_ns, rt.dmabuf_table_fd)
+                if hdr_root != 0u64 {
+                    rt.sync_view_hdr_for_surface(mut state, hdr_root)
+                }
+                rt.mark_all_outputs_dirty()
+                continue
+            }
             if r.iface_idx == vein.proto.IFACE_WL_SURFACE {
-                if r.opcode == vein.proto.REQ_WL_SURFACE_ATTACH {
+                if r.opcode == vein.proto.REQ_WL_SURFACE_DESTROY {
+                    let maybe_root = rt.surface_root(r.obj_id)
+                    if maybe_root != 0u64 && maybe_root != r.obj_id {
+                        rt.handlers.color.on_obj_destroy(r.obj_id)
+                        let _ = rt.compositor.handle_request(ev, now_ns, rt.dmabuf_table_fd)
+                        rt.sync_view_hdr_for_surface(mut state, maybe_root)
+                        rt.mark_all_outputs_dirty()
+                        continue
+                    }
+                } else if r.opcode == vein.proto.REQ_WL_SURFACE_ATTACH {
                     let buf_id = r.args[0].obj_id
                     if buf_id != 0u64 {
                         rt.pending_buffer_by_surface.insert(r.obj_id, buf_id)
@@ -8577,28 +8702,52 @@ pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.sta
             if state.views.find_index(vid) is .Some(vidx) {
                 if resolved_surf != 0u64 && state.views.items[vidx].surface_id == 0u64 {
                     state.views.items[vidx].surface_id = resolved_surf
+                    state.views.by_surface.insert(resolved_surf, vid)
+                    let tree_hdr = rt.surface_tree_is_hdr(resolved_surf)
+                    if state.views.items[vidx].is_hdr_content != tree_hdr {
+                        state.views.items[vidx].is_hdr_content = tree_hdr
+                        state.auto_hdr_pending = true
+                    }
                 }
                 state.views.items[vidx].min_width = xw.min_width
                 state.views.items[vidx].min_height = xw.min_height
                 if rt.x11_links[li].last_state_flags != xw.state_flags {
-                    state.views.items[vidx].fullscreen = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
-                    state.views.items[vidx].maximized = (xw.state_flags & (vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ)) != 0u32
-                    state.views.items[vidx].minimized = (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32
+                    let prev_f = rt.x11_links[li].last_state_flags
+                    let max_mask = vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ
+                    let prev_flags = artery.handlers.policy.NetWmStateFlags {
+                        fullscreen: (prev_f & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32,
+                        maximized: (prev_f & max_mask) != 0u32,
+                        hidden: (prev_f & vein.xwayland.X11_STATE_HIDDEN) != 0u32,
+                    }
+                    let next_flags = artery.handlers.policy.NetWmStateFlags {
+                        fullscreen: (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32,
+                        maximized: (xw.state_flags & max_mask) != 0u32,
+                        hidden: (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32,
+                    }
+                    state.views.items[vidx].fullscreen = next_flags.fullscreen
+                    artery.handlers.policy.on_x11_net_wm_state(mut state, vid, prev_flags, next_flags)
                 }
             }
         } else {
             let allow_focus = x11_rule_allows_focus(state.config.rules.view_of(), xw.app_id, xw.wm_class, xw.title)
             vid = state.views.insert(resolved_surf, true, .None)
             if state.views.find_index(vid) is .Some(vidx) {
+                let init_fs = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
+                let init_hdr = if resolved_surf != 0u64 { rt.surface_tree_is_hdr(resolved_surf) } else { false }
                 state.views.items[vidx].x11_win = xw.x11_win
                 state.views.items[vidx].title = xw.title.clone()
                 state.views.items[vidx].app_id = xw.app_id.clone()
                 state.views.items[vidx].floating = xw.floating
                 state.views.items[vidx].min_width = xw.min_width
                 state.views.items[vidx].min_height = xw.min_height
-                state.views.items[vidx].fullscreen = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
+                state.views.items[vidx].fullscreen = init_fs
+                state.views.items[vidx].acked_fullscreen = init_fs
+                state.views.items[vidx].is_hdr_content = init_hdr
                 state.views.items[vidx].maximized = (xw.state_flags & (vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ)) != 0u32
                 state.views.items[vidx].minimized = (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32
+                if init_fs || init_hdr {
+                    state.auto_hdr_pending = true
+                }
                 state.views.items[vidx].mapped = true
                 state.views.items[vidx].placed = true
                 state.views.items[vidx].placed_at_ms = .Some(now_ms)
@@ -9545,7 +9694,10 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
                     if cfg_w > 0 && cfg_h > 0 {
                         rt.configure_toplevel(tl_rec.obj_id, tl_rec.xdg_surface_id, cfg_w, cfg_h)
                     } else {
-                        let _ = rt.handlers.xdg.configure_toplevel(tl_rec.obj_id, tl_rec.xdg_surface_id, 0i32, 0i32, [])
+                        let (bw, bh) = rt.output_bounds_for_rect(0i32, 0i32, 0i32, 0i32)
+                        let init_w = if tl_rec.fullscreen { bw } else { 0i32 }
+                        let init_h = if tl_rec.fullscreen { bh } else { 0i32 }
+                        rt.configure_toplevel_for_view(tl_rec.obj_id, tl_rec.xdg_surface_id, init_w, init_h, bw, bh, false, false, false, false)
                     }
                     break
                 }
@@ -9651,13 +9803,21 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
     if set_barrier {
         rt.fifo_barrier_active.insert(surf_id, now_ns)
     }
+    // Recompute view HDR state across the full surface + subsurface tree (handles Chromium/Firefox/mpv
+    // video subsurfaces and Wine/Proton DXVK swapchain subsurfaces) and propagate committed fullscreen acks.
+    let hdr_root = rt.surface_root(surf_id)
+    if surf_id != hdr_root && hdr_root != 0u64 {
+        let root_oid = rt.handlers.color.surface_outputs.get_cloned(hdr_root) ?? 0u64
+        if root_oid != 0u64 {
+            rt.handlers.color.set_surface_output(surf_id, root_oid)
+        }
+    }
+    rt.sync_view_hdr_for_surface(mut state, hdr_root)
     if state.views.by_surface.get_cloned(surf_id) is .Some(vid_hdr) {
+        if rt.handlers.xdg.take_fullscreen_commit_change(surf_id) is .Some(acked_fs) {
+            artery.handlers.policy.on_client_fullscreen_commit(mut state, vid_hdr, acked_fs)
+        }
         if state.views.find_index(vid_hdr) is .Some(vidx_hdr) {
-            let surf_is_hdr = rt.handlers.color.surface_is_hdr(surf_id)
-            if state.views.items[vidx_hdr].is_hdr_content != surf_is_hdr {
-                state.views.items[vidx_hdr].is_hdr_content = surf_is_hdr
-                state.auto_hdr_pending = true
-            }
             if rt.compositor.surfaces.get_cloned(surf_id) is .Some(sc_ct) {
                 let ctype_str: str = match sc_ct.current.content_type {
                     .Game => "game"
@@ -9915,6 +10075,76 @@ priv fn ArteryRuntime.im_popup_origin(
     (base_x + imp.text_input_rect.x, base_y + imp.text_input_rect.y + imp.text_input_rect.h)
 }
 
+/// Walk subsurface parent links to the root toplevel/layer `wl_surface` id.
+pub fn ArteryRuntime.surface_root(rt: ArteryRuntime, surf_id: u64) -> u64 {
+    let cur = surf_id
+    let depth: i32 = 0i32
+    while cur != 0u64 && depth < 16i32 {
+        if rt.compositor.subcompositor.nodes.get_view(cur) is .Some(node) {
+            if node.parent_id == 0u64 || node.parent_id == cur {
+                break
+            }
+            cur = node.parent_id
+            depth += 1i32
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+/// Returns true if `surf_id` or any descendant subsurface declares HDR content.
+pub fn ArteryRuntime.surface_tree_is_hdr(rt: ArteryRuntime, surf_id: u64) -> bool {
+    rt.surface_tree_is_hdr_depth(surf_id, 0i32)
+}
+
+priv fn ArteryRuntime.surface_tree_is_hdr_depth(rt: ArteryRuntime, surf_id: u64, depth: i32) -> bool {
+    if surf_id == 0u64 || depth > 16i32 {
+        return false
+    }
+    if rt.handlers.color.surface_is_hdr(surf_id) {
+        return true
+    }
+    if rt.compositor.subcompositor.children_of.get_cloned(surf_id) is .Some(children) {
+        for ci in 0..children.len() {
+            if rt.surface_tree_is_hdr_depth(children[ci], depth + 1i32) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Recompute `is_hdr_content` on the view owning `surf_id` (or its root surface)
+/// and mark `state.auto_hdr_pending` whenever the tree's HDR status changes.
+pub fn ArteryRuntime.sync_view_hdr_for_surface(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, surf_id: u64) {
+    let root = rt.surface_root(surf_id)
+    if root == 0u64 {
+        return
+    }
+    if state.views.by_surface.get_cloned(root) is .Some(vid) {
+        if state.views.find_index(vid) is .Some(vidx) {
+            let tree_hdr = rt.surface_tree_is_hdr(root)
+            if state.views.items[vidx].is_hdr_content != tree_hdr {
+                state.views.items[vidx].is_hdr_content = tree_hdr
+                state.auto_hdr_pending = true
+            }
+        }
+    }
+}
+
+priv fn ArteryRuntime.set_surface_tree_color_output(mut rt: ArteryRuntime, surf_id: u64, output_id: u64, depth: i32) needs { vein.VeinSys } {
+    if surf_id == 0u64 || depth > 16i32 {
+        return
+    }
+    rt.handlers.color.set_surface_output(surf_id, output_id)
+    if rt.compositor.subcompositor.children_of.get_cloned(surf_id) is .Some(children) {
+        for ci in 0..children.len() {
+            rt.set_surface_tree_color_output(children[ci], output_id, depth + 1i32)
+        }
+    }
+}
+
 /// Sync `wl_surface.enter`/`leave`, `preferred_buffer_scale`/`transform`,
 /// `wp_fractional_scale_v1`, `wp_color_manager_v1` output, and foreign-toplevel output membership.
 pub fn ArteryRuntime.sync_surface_outputs(
@@ -9994,7 +10224,7 @@ pub fn ArteryRuntime.sync_surface_outputs(
     let pref_int_scale = std.num.max(1i32, ((max_scale_120 + 119u32) / 120u32).to_i32())
     rt.compositor.send_preferred_buffer_scale(surf_id, pref_int_scale)
     rt.compositor.send_preferred_buffer_transform(surf_id, pref_transform)
-    rt.handlers.color.set_surface_output(surf_id, primary_oid)
+    rt.set_surface_tree_color_output(surf_id, primary_oid, 0i32)
     rt.compositor.presentation.set_surface_output(surf_id, primary_oid)
 }
 

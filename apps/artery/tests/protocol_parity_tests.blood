@@ -1398,3 +1398,229 @@ test "artery_sys_raise_nofile raises soft file descriptor limit" {
         assert lim >= 1024i32
     }
 }
+
+test "wp_color_manager_v1 wire intents roundtrip ordering and subsurface HDR auto_hdr" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.render.VeinRenderSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery.services.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+    } {
+        let rt = new_test_runtime()?
+        let _ = artery.runtime.register_globals(rt.display, true, false, false)
+        let _ = vein.VeinSys.wl_add_output_global(
+            rt.display.handle, 1u64, 0i32, 0i32, 1920i32, 1080i32, 60000i32, 508i32, 286i32, c"HEADLESS-1", c"Headless Output",
+        )
+        let state = new_test_state()
+        state.outputs.list[0].hdr_capable = true
+        state.outputs.list[0].hdr = false
+
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], 0u32)
+        assert cid != 0u64
+        let cfd = fds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(cfd, 1i32)
+
+        // 1. Discover globals.
+        let req: Vec<u8> = []
+        push_u32_le(mut req, 1u32)
+        push_u32_le(mut req, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut req, 2u32)
+        push_wl_sync(mut req, 3u32)
+        assert artery.sys.ArterySys.fd_write_all(cfd, req.view_of(), req.len()) == 0i32
+        let (_, globals) = pump_wl_client(mut rt, mut state, cfd, 0u32, 3u32, 30u64, 1_000_000_000u64)
+        let g_comp = globals.get_cloned("wl_compositor") ?? 0u32
+        let g_sub = globals.get_cloned("wl_subcompositor") ?? 0u32
+        let g_xdg = globals.get_cloned("xdg_wm_base") ?? 0u32
+        let g_out = globals.get_cloned("wl_output") ?? 0u32
+        let g_cm = globals.get_cloned("wp_color_manager_v1") ?? 0u32
+        let g_sp = globals.get_cloned("wp_single_pixel_buffer_manager_v1") ?? 0u32
+        assert g_comp != 0u32 && g_sub != 0u32 && g_xdg != 0u32 && g_out != 0u32 && g_cm != 0u32 && g_sp != 0u32
+
+        // 2. Bind globals + pipeline color requests + wl_display.sync in ONE burst.
+        // Object IDs: 4=comp, 5=subcomp, 6=xdg, 7=out, 8=cm, 9=sp,
+        // 10=bt2100_desc, 11=creator, 12=pq_desc, 13=cm_out, 14=out_desc, 15=out_info, 16=sync
+        let b1: Vec<u8> = []
+        push_wl_bind(mut b1, 2u32, g_comp, "wl_compositor", 4u32, 4u32)
+        push_wl_bind(mut b1, 2u32, g_sub, "wl_subcompositor", 1u32, 5u32)
+        push_wl_bind(mut b1, 2u32, g_xdg, "xdg_wm_base", 2u32, 6u32)
+        push_wl_bind(mut b1, 2u32, g_out, "wl_output", 4u32, 7u32)
+        push_wl_bind(mut b1, 2u32, g_cm, "wp_color_manager_v1", 3u32, 8u32)
+        push_wl_bind(mut b1, 2u32, g_sp, "wp_single_pixel_buffer_manager_v1", 1u32, 9u32)
+        // cm.create_windows_bt2100(10)
+        push_u32_le(mut b1, 8u32)
+        push_u32_le(mut b1, (12u32 << 16u32) | vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_WINDOWS_BT2100)
+        push_u32_le(mut b1, 10u32)
+        // cm.create_parametric_creator(11) -> set_primaries(BT2020) -> set_tf(ST2084_PQ) -> create(12)
+        push_u32_le(mut b1, 8u32)
+        push_u32_le(mut b1, (12u32 << 16u32) | vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_PARAMETRIC_CREATOR)
+        push_u32_le(mut b1, 11u32)
+        push_u32_le(mut b1, 11u32)
+        push_u32_le(mut b1, (12u32 << 16u32) | vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES_NAMED)
+        push_u32_le(mut b1, vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020)
+        push_u32_le(mut b1, 11u32)
+        push_u32_le(mut b1, (12u32 << 16u32) | vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_NAMED)
+        push_u32_le(mut b1, vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ)
+        push_u32_le(mut b1, 11u32)
+        push_u32_le(mut b1, (12u32 << 16u32) | vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_CREATE)
+        push_u32_le(mut b1, 12u32)
+        // cm.get_output(13, 7) -> cm_out.get_image_description(14) -> out_desc.get_information(15)
+        push_u32_le(mut b1, 8u32)
+        push_u32_le(mut b1, (16u32 << 16u32) | vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_OUTPUT)
+        push_u32_le(mut b1, 13u32)
+        push_u32_le(mut b1, 7u32)
+        push_u32_le(mut b1, 13u32)
+        push_u32_le(mut b1, (12u32 << 16u32) | vein.proto.REQ_WP_COLOR_MANAGEMENT_OUTPUT_V1_GET_IMAGE_DESCRIPTION)
+        push_u32_le(mut b1, 14u32)
+        push_u32_le(mut b1, 14u32)
+        push_u32_le(mut b1, (12u32 << 16u32) | vein.proto.REQ_WP_IMAGE_DESCRIPTION_V1_GET_INFORMATION)
+        push_u32_le(mut b1, 15u32)
+        push_wl_sync(mut b1, 16u32)
+        assert artery.sys.ArterySys.fd_write_all(cfd, b1.view_of(), b1.len()) == 0i32
+        let (evs1, _) = pump_wl_client(mut rt, mut state, cfd, 0u32, 16u32, 40u64, 2_000_000_000u64)
+
+        // Verify ONLY perceptual (0) intent advertised, and ALL ready2 + info.done precede sync 16 done.
+        let intents: Vec<u32> = []
+        let idx_bt_ready: i64 = -1i64
+        let idx_pq_ready: i64 = -1i64
+        let idx_out_ready: i64 = -1i64
+        let idx_info_done: i64 = -1i64
+        let idx_sync_done: i64 = -1i64
+        for ei in 0..evs1.len() {
+            let e = evs1[ei]
+            if e.obj_id == 8u32 && e.opcode == vein.proto.EV_WP_COLOR_MANAGER_V1_SUPPORTED_INTENT && e.body.len() >= 4u64 {
+                intents.push(read_u32_le(e.body.view_of(), 0u64))
+            }
+            if e.obj_id == 10u32 && e.opcode == vein.proto.EV_WP_IMAGE_DESCRIPTION_V1_READY2 { idx_bt_ready = ei.to_i64() }
+            if e.obj_id == 12u32 && e.opcode == vein.proto.EV_WP_IMAGE_DESCRIPTION_V1_READY2 { idx_pq_ready = ei.to_i64() }
+            if e.obj_id == 14u32 && e.opcode == vein.proto.EV_WP_IMAGE_DESCRIPTION_V1_READY2 { idx_out_ready = ei.to_i64() }
+            if e.obj_id == 15u32 && e.opcode == vein.proto.EV_WP_IMAGE_DESCRIPTION_INFO_V1_DONE { idx_info_done = ei.to_i64() }
+            if e.obj_id == 16u32 && e.opcode == 0u32 { idx_sync_done = ei.to_i64() }
+        }
+        assert intents.len() == 1u64
+        assert intents[0] == vein.proto.ENUM_WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL
+        assert idx_sync_done > 0i64
+        assert idx_bt_ready >= 0i64 && idx_bt_ready < idx_sync_done
+        assert idx_pq_ready >= 0i64 && idx_pq_ready < idx_sync_done
+        assert idx_out_ready >= 0i64 && idx_out_ready < idx_sync_done
+        assert idx_info_done >= 0i64 && idx_info_done < idx_sync_done
+
+        // 3. Create toplevel (17=surf, 18=xdg_surf, 19=toplevel, 20=sync) and request fullscreen.
+        let b2: Vec<u8> = []
+        push_u32_le(mut b2, 4u32)
+        push_u32_le(mut b2, (12u32 << 16u32) | 0u32)
+        push_u32_le(mut b2, 17u32)
+        push_u32_le(mut b2, 6u32)
+        push_u32_le(mut b2, (16u32 << 16u32) | vein.proto.REQ_XDG_WM_BASE_GET_XDG_SURFACE)
+        push_u32_le(mut b2, 18u32)
+        push_u32_le(mut b2, 17u32)
+        push_u32_le(mut b2, 18u32)
+        push_u32_le(mut b2, (12u32 << 16u32) | vein.proto.REQ_XDG_SURFACE_GET_TOPLEVEL)
+        push_u32_le(mut b2, 19u32)
+        push_u32_le(mut b2, 19u32)
+        push_u32_le(mut b2, (12u32 << 16u32) | vein.proto.REQ_XDG_TOPLEVEL_SET_FULLSCREEN)
+        push_u32_le(mut b2, 0u32)
+        push_u32_le(mut b2, 17u32)
+        push_u32_le(mut b2, (8u32 << 16u32) | vein.proto.REQ_WL_SURFACE_COMMIT)
+        push_wl_sync(mut b2, 20u32)
+        assert artery.sys.ArterySys.fd_write_all(cfd, b2.view_of(), b2.len()) == 0i32
+        let (evs2, _) = pump_wl_client(mut rt, mut state, cfd, 0u32, 20u32, 40u64, 3_000_000_000u64)
+        let cfg_serial: u32 = 0u32
+        for e in evs2 {
+            if e.obj_id == 18u32 && e.opcode == vein.proto.EV_XDG_SURFACE_CONFIGURE && e.body.len() >= 4u64 {
+                cfg_serial = read_u32_le(e.body.view_of(), 0u64)
+            }
+        }
+        assert cfg_serial != 0u32
+
+        // 4. Ack fullscreen configure, attach 1x1 buffer (21), AND create a child wl_subsurface (22=sub_surf, 23=sub, 24=cm_sub, 25=bt2100_desc2)
+        //    with pipelined create_windows_bt2100 + set_image_description + desc.destroy + commit!
+        let b3: Vec<u8> = []
+        // sp.create_u32_rgba_buffer(21, r, g, b, a)
+        push_u32_le(mut b3, 9u32)
+        push_u32_le(mut b3, (28u32 << 16u32) | vein.proto.REQ_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_CREATE_U32_RGBA_BUFFER)
+        push_u32_le(mut b3, 21u32)
+        push_u32_le(mut b3, 0xffffffffu32)
+        push_u32_le(mut b3, 0xffffffffu32)
+        push_u32_le(mut b3, 0xffffffffu32)
+        push_u32_le(mut b3, 0xffffffffu32)
+        // xdg_surface.ack_configure(cfg_serial)
+        push_u32_le(mut b3, 18u32)
+        push_u32_le(mut b3, (12u32 << 16u32) | vein.proto.REQ_XDG_SURFACE_ACK_CONFIGURE)
+        push_u32_le(mut b3, cfg_serial)
+        // parent attach(21, 0, 0)
+        push_u32_le(mut b3, 17u32)
+        push_u32_le(mut b3, (20u32 << 16u32) | vein.proto.REQ_WL_SURFACE_ATTACH)
+        push_u32_le(mut b3, 21u32)
+        push_u32_le(mut b3, 0u32)
+        push_u32_le(mut b3, 0u32)
+        // child surface 22 + subsurface 23 (parent=17)
+        push_u32_le(mut b3, 4u32)
+        push_u32_le(mut b3, (12u32 << 16u32) | 0u32)
+        push_u32_le(mut b3, 22u32)
+        push_u32_le(mut b3, 5u32)
+        push_u32_le(mut b3, (20u32 << 16u32) | vein.proto.REQ_WL_SUBCOMPOSITOR_GET_SUBSURFACE)
+        push_u32_le(mut b3, 23u32)
+        push_u32_le(mut b3, 22u32)
+        push_u32_le(mut b3, 17u32)
+        // cm.get_surface(24, 22) + cm.create_windows_bt2100(25) + cm_sub.set_image_description(25, perceptual) + desc25.destroy
+        push_u32_le(mut b3, 8u32)
+        push_u32_le(mut b3, (16u32 << 16u32) | vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE)
+        push_u32_le(mut b3, 24u32)
+        push_u32_le(mut b3, 22u32)
+        push_u32_le(mut b3, 8u32)
+        push_u32_le(mut b3, (12u32 << 16u32) | vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_WINDOWS_BT2100)
+        push_u32_le(mut b3, 25u32)
+        push_u32_le(mut b3, 24u32)
+        push_u32_le(mut b3, (16u32 << 16u32) | vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_SET_IMAGE_DESCRIPTION)
+        push_u32_le(mut b3, 25u32)
+        push_u32_le(mut b3, vein.proto.ENUM_WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL)
+        push_u32_le(mut b3, 25u32)
+        push_u32_le(mut b3, (8u32 << 16u32) | vein.proto.REQ_WP_IMAGE_DESCRIPTION_V1_DESTROY)
+        // commit child 22 then parent 17
+        push_u32_le(mut b3, 22u32)
+        push_u32_le(mut b3, (8u32 << 16u32) | vein.proto.REQ_WL_SURFACE_COMMIT)
+        push_u32_le(mut b3, 17u32)
+        push_u32_le(mut b3, (8u32 << 16u32) | vein.proto.REQ_WL_SURFACE_COMMIT)
+        push_wl_sync(mut b3, 26u32)
+        assert artery.sys.ArterySys.fd_write_all(cfd, b3.view_of(), b3.len()) == 0i32
+        let (_, _) = pump_wl_client(mut rt, mut state, cfd, 0u32, 26u32, 40u64, 4_000_000_000u64)
+
+        assert state.views.items.len() == 1u64
+        // Place view on output (simulating shell placement) and sync auto-HDR.
+        state.views.items[0].box_rect = artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+        assert state.views.items[0].acked_fullscreen
+        assert state.views.items[0].is_hdr_content
+        assert state.auto_hdr_pending
+        state.sync_auto_hdr()
+        assert state.outputs.list[0].hdr
+        assert state.pending_drm_hdr.len() == 1u64
+        assert state.pending_drm_hdr[0].1
+
+        // 5. Destroy child subsurface 23 -> view loses HDR content -> sync_auto_hdr switches back to SDR.
+        state.pending_drm_hdr = []
+        let b4: Vec<u8> = []
+        push_u32_le(mut b4, 23u32)
+        push_u32_le(mut b4, (8u32 << 16u32) | vein.proto.REQ_WL_SUBSURFACE_DESTROY)
+        push_wl_sync(mut b4, 27u32)
+        assert artery.sys.ArterySys.fd_write_all(cfd, b4.view_of(), b4.len()) == 0i32
+        let (_, _) = pump_wl_client(mut rt, mut state, cfd, 0u32, 27u32, 40u64, 5_000_000_000u64)
+
+        assert !state.views.items[0].is_hdr_content
+        assert state.auto_hdr_pending
+        state.sync_auto_hdr()
+        assert !state.outputs.list[0].hdr
+        assert state.pending_drm_hdr.len() == 1u64
+        assert !state.pending_drm_hdr[0].1
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        destroy_test_runtime(move rt)
+    }
+}
