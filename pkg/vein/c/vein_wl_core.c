@@ -42,16 +42,6 @@ typedef struct {
     uint32_t sync_id;
 } VeinColorSyncEntry;
 
-static VeinColorSyncEntry g_color_sync_ring[VEIN_COLOR_SYNC_RING];
-static uint32_t g_color_sync_head = 0u;
-
-static void color_record_sync_id(uint64_t obj_id, uint32_t sync_id) {
-    if (obj_id == 0u || sync_id == 0u) return;
-    g_color_sync_ring[g_color_sync_head % VEIN_COLOR_SYNC_RING].obj_id = obj_id;
-    g_color_sync_ring[g_color_sync_head % VEIN_COLOR_SYNC_RING].sync_id = sync_id;
-    g_color_sync_head++;
-}
-
 #define VEIN_COLOR_ID_SDR     1u
 #define VEIN_COLOR_ID_HDR     2u
 #define VEIN_COLOR_KIND_PARAM 0u
@@ -137,6 +127,8 @@ typedef struct {
     uint32_t color_next_id;
     VeinColorCreatorSlot color_creators[MAX_COLOR_CREATORS];
     VeinColorDescSlot color_descs[MAX_COLOR_DESCS];
+    VeinColorSyncEntry color_sync_ring[VEIN_COLOR_SYNC_RING];
+    uint32_t color_sync_head;
 } DispSlot;
 
 typedef struct {
@@ -184,6 +176,13 @@ static ClientSlot g_clients[MAX_CLIENTS];
 static ObjSlot    g_objs[MAX_OBJS];
 static GlobalSlot g_globals[MAX_GLOBALS];
 static uint32_t   g_obj_alloc_cursor = 0u;
+
+static void color_record_sync_id(DispSlot *d, uint64_t obj_id, uint32_t sync_id) {
+    if (!d || obj_id == 0u || sync_id == 0u) return;
+    d->color_sync_ring[d->color_sync_head % VEIN_COLOR_SYNC_RING].obj_id = obj_id;
+    d->color_sync_ring[d->color_sync_head % VEIN_COLOR_SYNC_RING].sync_id = sync_id;
+    d->color_sync_head++;
+}
 
 static uint64_t make_handle(uint32_t gen, uint32_t idx) {
     return ((uint64_t)gen << 32) | (uint64_t)idx;
@@ -407,7 +406,7 @@ static VeinColorDescSlot *color_alloc_desc(DispSlot *d, uint64_t obj_id) {
         }
         if (!d->color_descs[i].in_use && free_idx < 0) free_idx = (int)i;
     }
-    if (free_idx < 0) free_idx = 0;
+    if (free_idx < 0) return NULL;
     memset(&d->color_descs[free_idx], 0, sizeof(VeinColorDescSlot));
     d->color_descs[free_idx].in_use = 1u;
     d->color_descs[free_idx].obj_id = obj_id;
@@ -446,6 +445,10 @@ static void color_emit_output_desc(DispSlot *d, uint64_t desc_oid, uint8_t is_hd
     if (!dos || !dos->wl) return;
     uint32_t id = is_hdr ? VEIN_COLOR_ID_HDR : VEIN_COLOR_ID_SDR;
     VeinColorDescSlot *slot = color_alloc_desc(d, desc_oid);
+    if (!slot) {
+        wl_client_post_no_memory(wl_resource_get_client(dos->wl));
+        return;
+    }
     slot->identity = id;
     slot->ready = 1u;
     slot->has_stated_luminances = 0u;
@@ -464,7 +467,7 @@ static void color_emit_output_desc(DispSlot *d, uint64_t desc_oid, uint8_t is_hd
         slot->ref_white = 80u;
     }
     dos->color_sync_id = id;
-    color_record_sync_id(desc_oid, id);
+    color_record_sync_id(d, desc_oid, id);
     color_emit_ready(dos->wl, id);
 }
 
@@ -524,6 +527,10 @@ static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res
             if (dos && dos->wl) {
                 uint32_t id = color_alloc_id(d);
                 VeinColorDescSlot *slot = color_alloc_desc(d, ev->new_obj_id);
+                if (!slot) {
+                    wl_client_post_no_memory(wl_resource_get_client(res));
+                    return 1;
+                }
                 slot->identity = id;
                 slot->ready = 1u;
                 slot->has_stated_luminances = 0u;
@@ -540,7 +547,7 @@ static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res
                     slot->tf_named = 11u;
                 }
                 dos->color_sync_id = id;
-                color_record_sync_id(ev->new_obj_id, id);
+                color_record_sync_id(d, ev->new_obj_id, id);
                 color_emit_ready(dos->wl, id);
             }
             return 0;
@@ -549,10 +556,14 @@ static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res
             ObjSlot *dos = get_obj(ev->new_obj_id);
             if (dos && dos->wl) {
                 VeinColorDescSlot *slot = color_alloc_desc(d, ev->new_obj_id);
+                if (!slot) {
+                    wl_client_post_no_memory(wl_resource_get_client(res));
+                    return 1;
+                }
                 slot->kind = VEIN_COLOR_KIND_PARAM;
                 slot->ready = 0u;
                 dos->color_sync_id = 0xFFFFFFFFu;
-                color_record_sync_id(ev->new_obj_id, 0xFFFFFFFFu);
+                color_record_sync_id(d, ev->new_obj_id, 0xFFFFFFFFu);
                 wl_resource_post_event(dos->wl, 0u, 1u, "this compositor creates no image description references");
             }
             return 0;
@@ -637,6 +648,11 @@ static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res
             if (dos && dos->wl) {
                 uint32_t id = color_alloc_id(d);
                 VeinColorDescSlot *slot = color_alloc_desc(d, ev->new_obj_id);
+                if (!slot) {
+                    cr->in_use = 0u;
+                    wl_client_post_no_memory(wl_resource_get_client(res));
+                    return 1;
+                }
                 slot->kind = VEIN_COLOR_KIND_PARAM;
                 slot->identity = id;
                 slot->primaries_named = cr->primaries_named;
@@ -648,7 +664,7 @@ static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res
                 slot->ready = 1u;
                 slot->has_stated_luminances = cr->has_luminances;
                 dos->color_sync_id = id;
-                color_record_sync_id(ev->new_obj_id, id);
+                color_record_sync_id(d, ev->new_obj_id, id);
                 color_emit_ready(dos->wl, id);
             }
             cr->in_use = 0u;
@@ -663,10 +679,14 @@ static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res
         if (!alive) {
             if (dos && dos->wl) {
                 VeinColorDescSlot *slot = color_alloc_desc(d, ev->new_obj_id);
+                if (!slot) {
+                    wl_client_post_no_memory(wl_resource_get_client(res));
+                    return 1;
+                }
                 slot->kind = VEIN_COLOR_KIND_PARAM;
                 slot->ready = 0u;
                 dos->color_sync_id = 0xFFFFFFFFu;
-                color_record_sync_id(ev->new_obj_id, 0xFFFFFFFFu);
+                color_record_sync_id(d, ev->new_obj_id, 0xFFFFFFFFu);
                 wl_resource_post_event(dos->wl, 0u, 3u, "the output no longer exists"); // CAUSE_NO_OUTPUT = 3
             }
             return 0;
@@ -713,6 +733,7 @@ static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res
             wl_resource_post_event(ios->wl, 7u, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]); // target_primaries
             wl_resource_post_event(ios->wl, 8u, desc->min_lum_0001, tgt_max); // target_luminance
             wl_resource_post_event(ios->wl, 0u); // done
+            ios->suppress_destroy_ev = 1u;
             wl_resource_destroy(ios->wl);
         }
         return 1;
@@ -1331,6 +1352,8 @@ uint64_t vein_wl_display_create(void) {
             memset(g_disps[i].snaps, 0, sizeof(g_disps[i].snaps));
             memset(g_disps[i].color_creators, 0, sizeof(g_disps[i].color_creators));
             memset(g_disps[i].color_descs, 0, sizeof(g_disps[i].color_descs));
+            memset(g_disps[i].color_sync_ring, 0, sizeof(g_disps[i].color_sync_ring));
+            g_disps[i].color_sync_head = 0u;
             g_disps[i].client_created_listener.notify = on_client_created;
             wl_display_add_client_created_listener(wl, &g_disps[i].client_created_listener);
             wl_display_set_global_filter(wl, vein_global_filter, &g_disps[i]);
@@ -1383,6 +1406,8 @@ void vein_wl_display_destroy(uint64_t disp_id) {
     memset(d->snaps, 0, sizeof(d->snaps));
     memset(d->color_creators, 0, sizeof(d->color_creators));
     memset(d->color_descs, 0, sizeof(d->color_descs));
+    memset(d->color_sync_ring, 0, sizeof(d->color_sync_ring));
+    d->color_sync_head = 0u;
     d->out_w = 0;
     d->out_h = 0;
     d->out_refresh_mhz = 0;
@@ -1489,10 +1514,21 @@ void vein_wl_global_destroy(uint64_t disp_id, uint32_t global_id) {
     if (!d || global_id == 0 || global_id > MAX_GLOBALS) return;
     GlobalSlot *gs = &g_globals[global_id - 1u];
     if (gs->in_use && gs->disp_idx == (uint32_t)(d - g_disps)) {
+        uint64_t output_id = gs->output_id;
+        uint32_t iface_idx = gs->iface_idx;
         if (gs->wl) wl_global_destroy(gs->wl);
         gs->wl = NULL;
         gs->output_id = 0u;
         gs->in_use = 0;
+        if (iface_idx == VEIN_IFACE_wl_output && output_id != 0u) {
+            for (uint32_t i = 0; i < MAX_OUTPUT_DESCS; i++) {
+                if (d->outputs[i].in_use && d->outputs[i].output_id == output_id) {
+                    d->outputs[i].in_use = 0;
+                    d->outputs[i].output_id = 0u;
+                    d->outputs[i].is_hdr = 0u;
+                }
+            }
+        }
     }
 }
 
@@ -1653,11 +1689,16 @@ void vein_wl_set_surface_output(uint64_t surf_obj_id, uint64_t output_id) {
 uint32_t vein_wl_obj_color_id(uint64_t obj_id) {
     if (obj_id == 0u) return 0u;
     ObjSlot *os = get_obj(obj_id);
-    if (os && os->color_sync_id != 0u) return os->color_sync_id;
+    if (os) return os->color_sync_id;
+    uint32_t slot_idx = handle_idx(obj_id);
+    if (slot_idx >= MAX_OBJS) return 0u;
+    uint32_t disp_idx = g_objs[slot_idx].disp_idx;
+    if (disp_idx >= MAX_DISPLAYS || !g_disps[disp_idx].in_use) return 0u;
+    const DispSlot *d = &g_disps[disp_idx];
     for (uint32_t i = 0; i < VEIN_COLOR_SYNC_RING; i++) {
-        uint32_t idx = (g_color_sync_head - 1u - i) % VEIN_COLOR_SYNC_RING;
-        if (g_color_sync_ring[idx].obj_id == obj_id) {
-            return g_color_sync_ring[idx].sync_id;
+        uint32_t idx = (d->color_sync_head - 1u - i) % VEIN_COLOR_SYNC_RING;
+        if (d->color_sync_ring[idx].obj_id == obj_id) {
+            return d->color_sync_ring[idx].sync_id;
         }
     }
     return 0u;
