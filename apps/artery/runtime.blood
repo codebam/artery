@@ -170,6 +170,7 @@ pub struct ArteryRuntime {
     pub touch_clients: Map<u64, u64> = Map.new()
     pub sec_ctx_listeners: Vec<(u64, u64, i32, i32)> = []
     pub vkb_keymaps: Map<u64, vein.backend.XkbState> = Map.new()
+    pub active_vkb_keymap_obj: u64 = 0u64
     pub tablet_devices_registered: Vec<u32> = []
     pub tablet_tool_active_serial: u64 = 0u64
     pub tablet_tool_active_id: u64 = 0u64
@@ -1001,12 +1002,12 @@ pub fn ArteryRuntime.dispatch_injected_portal_inputs(
                 }
             }
             .KeyboardKeycode { keycode, pressed } => {
-                rt.dispatch_key_press_ex(mut state, keycode, pressed, tms, now_ms, false, 0u32, 0u32)
+                rt.dispatch_key_press_ex(mut state, keycode, pressed, tms, now_ms, false, 0u32, 0u32, false)
             }
             .KeyboardKeysym { keysym, pressed } => {
                 let code = keysym_to_evdev(keysym)
                 if code != 0u32 {
-                    rt.dispatch_key_press_ex(mut state, code, pressed, tms, now_ms, false, 0u32, keysym.to_u32())
+                    rt.dispatch_key_press_ex(mut state, code, pressed, tms, now_ms, false, 0u32, keysym.to_u32(), false)
                 }
             }
             .TouchDown { stream_id: _, slot, x, y } => {
@@ -1250,7 +1251,7 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
                     if !locked_any && artery.runtime_dbus.check_input_capture_key(mut rt.dbus_state, ic_mods, ic_ks, ev.raw.key, pressed, ev.raw.time_ms.to_u64() * 1000u64) {
                         continue
                     }
-                    rt.dispatch_key_press_ex(mut state, ev.raw.key, pressed, ev.raw.time_ms, now_ms, true, ic_mods, ic_ks)
+                    rt.dispatch_key_press_ex(mut state, ev.raw.key, pressed, ev.raw.time_ms, now_ms, true, ic_mods, ic_ks, false)
                 }
                 .Modifiers => {
                     let prev_logo = (state.input.modifiers & artery.input.binding.MOD_LOGO) != 0u32
@@ -1560,6 +1561,7 @@ priv fn ArteryRuntime.dispatch_key_press_ex(
     from_physical: bool,
     xkb_mods: u32,
     xkb_keysym: u32,
+    vkb_custom_keymap: bool,
 ) needs { vein.VeinSys, artery.sys.ArterySys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
     if is_pressed {
         if artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms) {
@@ -1578,7 +1580,11 @@ priv fn ArteryRuntime.dispatch_key_press_ex(
     let shortcuts_inhibited = rt.handlers.input_ext.is_shortcuts_inhibited(rt.focused_wl_surface)
     let xw_kbd_grab = rt.has_active_xw_keyboard_grab(rt.focused_wl_surface)
     if is_pressed && !shortcuts_inhibited && !xw_kbd_grab {
-        let ks = evdev_to_keysym(evdev_key)
+        let ks = if vkb_custom_keymap {
+            evdev_to_keysym(keysym_to_evdev(xkb_keysym.to_i32()))
+        } else {
+            evdev_to_keysym(evdev_key)
+        }
         if !ks.is_empty() {
             if artery.input.binding.match_key(
                 state.input.bindings.view_of(),
@@ -1695,7 +1701,12 @@ priv fn ArteryRuntime.dispatch_key_press_ex(
             }
         }
     }
-    if is_pressed && evdev_key == 1u32 && !state.lock_power.locked && !rt.handlers.session_lock.locked {
+    let is_escape = if vkb_custom_keymap || xkb_keysym != 0u32 {
+        xkb_keysym == 0xff1bu32
+    } else {
+        evdev_key == 1u32
+    }
+    if is_pressed && is_escape && !state.lock_power.locked && !rt.handlers.session_lock.locked {
         if rt.shell_overlay_open {
             rt.shell_overlay_open = false
             state.needs_render = true
@@ -3337,7 +3348,7 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 if !locked_any_k && artery.runtime_dbus.check_input_capture_key(mut rt.dbus_state, xkb_mods_cur, xkb_ks_cur, ev.code, pressed, ev.time_usec) {
                     continue
                 }
-                rt.dispatch_key_press_ex(mut state, ev.code, pressed, tms, now_ms, true, xkb_mods_cur, xkb_ks_cur)
+                rt.dispatch_key_press_ex(mut state, ev.code, pressed, tms, now_ms, true, xkb_mods_cur, xkb_ks_cur, false)
             } else if ev.kind == vein.backend.IN_POINTER_MOTION {
                 let lock_screen = state.lock_power.locked || rt.handlers.session_lock.locked
                 let shell_focused = rt.shell_surface_id != 0u64 && rt.focused_wl_surface == rt.shell_surface_id
@@ -6341,23 +6352,94 @@ priv fn ArteryRuntime.send_xdg_output_info(rt: ArteryRuntime, obj_id: u64) needs
     vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_DONE, [], [])
 }
 
-priv fn ArteryRuntime.send_keyboard_keymap(rt: ArteryRuntime, kbd_obj: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
-    let fd: i32 = -1i32
-    let size: u32 = 0u32
-    if rt.xkb is .Some(xkb) {
+priv fn ArteryRuntime.export_keymap_fd(rt: ArteryRuntime, xkb_handle: u64) -> (i32, u32) needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    if xkb_handle != 0u64 {
         let out_sz: u64 = 0u64
-        let xfd = vein.backend.VeinBackendSys.xkb_export_keymap_memfd(xkb.handle, mut out_sz)
+        let xfd = vein.backend.VeinBackendSys.xkb_export_keymap_memfd(xkb_handle, mut out_sz)
         if xfd >= 0i32 && out_sz > 0u64 {
-            fd = xfd
-            size = out_sz.to_u32()
+            return (xfd, out_sz.to_u32())
+        }
+        if xfd >= 0i32 {
+            let _ = artery.sys.ArterySys.fd_close(xfd)
         }
     }
-    if fd < 0i32 {
-        let kb = std.bytes.of_str(MIN_XKB_KEYMAP)
-        fd = artery.sys.ArterySys.create_keymap_fd(kb.view_of(), kb.len())
-        size = kb.len().to_u32()
+    let kb = std.bytes.of_str(MIN_XKB_KEYMAP)
+    let mfd = artery.sys.ArterySys.create_keymap_fd(kb.view_of(), kb.len())
+    (mfd, kb.len().to_u32())
+}
+
+priv fn ArteryRuntime.broadcast_keymap_xkb(rt: ArteryRuntime, xkb_handle: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    if rt.wl_keyboards.is_empty() {
+        return
     }
-    if fd >= 0 {
+    let (fd, size) = rt.export_keymap_fd(xkb_handle)
+    if fd >= 0i32 {
+        for ki in 0..rt.wl_keyboards.len() {
+            let k = rt.wl_keyboards[ki]
+            vein.wl.post_event(
+                k,
+                vein.proto.EV_WL_KEYBOARD_KEYMAP,
+                [
+                    vein.wl.RawArg.uint(vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1),
+                    vein.wl.RawArg.fd(fd),
+                    vein.wl.RawArg.uint(size),
+                ],
+                []
+            )
+        }
+        // vein_wl_post_event -> wl_resource_post_event_array dups fd per resource.
+        let _ = artery.sys.ArterySys.fd_close(fd)
+    }
+}
+
+priv fn ArteryRuntime.broadcast_seat_keymap(rt: ArteryRuntime) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let seat_handle: u64 = if rt.xkb is .Some(xkb) { xkb.handle } else { 0u64 }
+    rt.broadcast_keymap_xkb(seat_handle)
+}
+
+priv fn ArteryRuntime.restore_vkb_keymap(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let next_id: u64 = 0u64
+    let next_handle: u64 = 0u64
+    for k in rt.vkb_keymaps.keys_view() {
+        if rt.vkb_keymaps.get_view(k) is .Some(vk) {
+            next_id = k
+            next_handle = vk.handle
+            break
+        }
+    }
+    if next_id != 0u64 {
+        rt.active_vkb_keymap_obj = next_id
+        rt.broadcast_keymap_xkb(next_handle)
+    } else {
+        rt.active_vkb_keymap_obj = 0u64
+        rt.broadcast_seat_keymap()
+    }
+    rt.display.flush()
+}
+
+priv fn ArteryRuntime.remove_vkb_keymap(mut rt: ArteryRuntime, vkb_obj_id: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    if rt.vkb_keymaps.remove(vkb_obj_id) is .Some(old_xk) {
+        old_xk.destroy()
+    }
+    if rt.active_vkb_keymap_obj == vkb_obj_id {
+        rt.restore_vkb_keymap()
+    }
+}
+
+priv fn ArteryRuntime.send_keyboard_keymap(rt: ArteryRuntime, kbd_obj: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let km_handle: u64 = 0u64
+    if rt.active_vkb_keymap_obj != 0u64 {
+        if rt.vkb_keymaps.get_view(rt.active_vkb_keymap_obj) is .Some(vk) {
+            km_handle = vk.handle
+        }
+    }
+    if km_handle == 0u64 {
+        if rt.xkb is .Some(xkb) {
+            km_handle = xkb.handle
+        }
+    }
+    let (fd, size) = rt.export_keymap_fd(km_handle)
+    if fd >= 0i32 {
         vein.wl.post_event(
             kbd_obj,
             vein.proto.EV_WL_KEYBOARD_KEYMAP,
@@ -7465,6 +7547,14 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             rt.configures_dirty = true
             rt.mark_all_outputs_dirty()
             rt.syncobj_on_client_disconnect(r.client_id)
+            // Capture disconnecting client's virtual keyboards before `on_client_disconnect`
+            // removes them from `virtual_keyboard_clients`.
+            let dead_vkbs: Vec<u64> = []
+            for vkid in rt.vkb_keymaps.keys_view() {
+                if rt.handlers.input_ext.virtual_keyboard_clients.get_cloned(vkid) == .Some(r.client_id) {
+                    dead_vkbs.push(vkid)
+                }
+            }
             rt.handlers.input_ext.on_client_disconnect(r.client_id)
             if rt.xw.locked_pointer_active && rt.surface_client_id(rt.xw.locked_pointer_surface) == r.client_id {
                 rt.xw.locked_pointer_active = false
@@ -7511,15 +7601,17 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 if rt.wl_output_clients.get_cloned(k) == .Some(r.client_id) { dead_outs.push(k) }
             }
             for do_id in dead_outs { let _ = rt.wl_output_clients.remove(do_id) }
-            // Destroy any per-virtual-keyboard XKB states owned by disconnecting client.
-            let dead_vkbs: Vec<u64> = []
-            for vkid in rt.vkb_keymaps.keys_view() {
-                if rt.handlers.input_ext.virtual_keyboard_clients.get_cloned(vkid) == .Some(r.client_id) {
-                    dead_vkbs.push(vkid)
-                }
-            }
+            // Destroy any per-virtual-keyboard XKB states owned by disconnecting client
+            // and restore the seat (or next remaining sibling vkb) keymap once.
+            let need_restore_vkb = false
             for dvk in dead_vkbs {
                 if rt.vkb_keymaps.remove(dvk) is .Some(xk) { xk.destroy() }
+                if rt.active_vkb_keymap_obj == dvk {
+                    need_restore_vkb = true
+                }
+            }
+            if need_restore_vkb {
+                rt.restore_vkb_keymap()
             }
             if rt.pointer_wl_surface != 0u64 && rt.surface_client_id(rt.pointer_wl_surface) == r.client_id {
                 rt.pointer_wl_surface = 0u64
@@ -7577,7 +7669,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 rt.wl_touches.retain { tid => tid != r.obj_id }
                 let _ = rt.touch_clients.remove(r.obj_id)
             } else if r.iface_idx == vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1 {
-                if rt.vkb_keymaps.remove(r.obj_id) is .Some(xk) { xk.destroy() }
+                rt.remove_vkb_keymap(r.obj_id)
             }
             rt.handlers.input_ext.on_obj_destroy(r.obj_id, r.iface_idx)
             if rt.xw.locked_pointer_obj == r.obj_id || (r.iface_idx == vein.proto.IFACE_WL_SURFACE && rt.xw.locked_pointer_surface == r.obj_id) {
@@ -8512,6 +8604,7 @@ pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.Ar
     for vk_k in vkb_keys {
         if rt.vkb_keymaps.remove(vk_k) is .Some(xk) { xk.destroy() }
     }
+    rt.active_vkb_keymap_obj = 0u64
     if rt.nested is .Some(nb) {
         nb.destroy()
     }
@@ -10148,28 +10241,72 @@ priv fn ArteryRuntime.drain_virtual_input(
     let vkb_evs = rt.handlers.input_ext.drain_vkb_events()
     for i in 0..vkb_evs.len() {
         match vkb_evs[i] {
-            .Keymap { vkb_obj_id, fd, size, .. } => {
+            .Keymap { vkb_obj_id, format, fd, size } => {
                 if locked_any {
                     if fd >= 0i32 { vein.VeinSys.wl_close_fd(fd) }
                     continue
                 }
-                if fd >= 0i32 {
+                if format == vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP {
+                    if fd >= 0i32 { vein.VeinSys.wl_close_fd(fd) }
+                    rt.remove_vkb_keymap(vkb_obj_id)
+                    continue
+                }
+                if format == vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && fd >= 0i32 {
                     if vein.backend.XkbState.from_fd_safe(fd, size.to_u64()) is .Some(xk) {
+                        let new_handle = xk.handle
                         if rt.vkb_keymaps.remove(vkb_obj_id) is .Some(old_xk) {
                             old_xk.destroy()
                         }
                         rt.vkb_keymaps.insert(vkb_obj_id, move xk)
+                        rt.active_vkb_keymap_obj = vkb_obj_id
+                        rt.broadcast_keymap_xkb(new_handle)
+                        rt.display.flush()
                     }
+                    vein.VeinSys.wl_close_fd(fd)
+                } else if fd >= 0i32 {
                     vein.VeinSys.wl_close_fd(fd)
                 }
             }
-            .Key { time_ms, keycode, state: kst, .. } => {
+            .Key { vkb_obj_id, time_ms, keycode, state: kst } => {
                 if locked_any { continue }
-                rt.dispatch_key_press_ex(mut state, keycode, kst == 1u32, time_ms, now_ms, false, 0u32, 0u32)
+                let has_vkb_xk = false
+                let vkb_handle: u64 = 0u64
+                let vkb_ks: u32 = 0u32
+                let vkb_mods: u32 = 0u32
+                if rt.vkb_keymaps.get_view(vkb_obj_id) is .Some(vk) {
+                    has_vkb_xk = true
+                    vkb_handle = vk.handle
+                }
+                if has_vkb_xk {
+                    if rt.active_vkb_keymap_obj != vkb_obj_id {
+                        rt.active_vkb_keymap_obj = vkb_obj_id
+                        rt.broadcast_keymap_xkb(vkb_handle)
+                        rt.display.flush()
+                    }
+                    if rt.vkb_keymaps.get_view(vkb_obj_id) is .Some(vk2) {
+                        if vk2.feed_key(keycode, kst == 1u32) is .Some(xo) {
+                            vkb_ks = xo.keysym
+                            vkb_mods = xo.mods.depressed
+                        }
+                    }
+                }
+                rt.dispatch_key_press_ex(mut state, keycode, kst == 1u32, time_ms, now_ms, false, vkb_mods, vkb_ks, has_vkb_xk)
+                rt.display.flush()
             }
             .Modifiers { depressed, latched, locked: lck, group, .. } => {
                 if locked_any { continue }
+                let prev_logo = (rt.evdev_mods & artery.input.binding.MOD_LOGO) != 0u32
                 state.input.modifiers = xkb_mods_to_bind_mask(depressed)
+                rt.evdev_mods = state.input.modifiers
+                let cur_logo = (rt.evdev_mods & artery.input.binding.MOD_LOGO) != 0u32
+                if cur_logo != prev_logo {
+                    let lstr = if cur_logo { "true" } else { "false" }
+                    state.ipc.broadcast("{\"type\":\"modifiers\",\"logo\":$lstr}", false)
+                }
+                rt.last_xkb_dep = depressed
+                rt.last_xkb_lat = latched
+                rt.last_xkb_lock = lck
+                rt.last_xkb_group = group
                 let fcid = rt.surface_client_id(rt.focused_wl_surface)
                 let ser = rt.next_wl_serial
                 rt.next_wl_serial += 1u32
@@ -10190,11 +10327,11 @@ priv fn ArteryRuntime.drain_virtual_input(
                         )
                     }
                 }
+                artery.runtime_dbus.broadcast_ei_keyboard_modifiers(mut rt.dbus_state, depressed, latched, lck, group)
+                rt.display.flush()
             }
             .Destroy { vkb_obj_id } => {
-                if rt.vkb_keymaps.remove(vkb_obj_id) is .Some(old_xk) {
-                    old_xk.destroy()
-                }
+                rt.remove_vkb_keymap(vkb_obj_id)
             }
         }
     }

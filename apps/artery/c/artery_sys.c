@@ -622,6 +622,109 @@ int64_t artery_sys_fd_write(int32_t fd, const uint8_t *buf, size_t len) {
     }
 }
 
+int32_t artery_sys_fd_send_with_fd(int32_t sock_fd, const uint8_t *buf, size_t len, int32_t attach_fd) {
+    if (sock_fd < 0 || (!buf && len > 0) || (attach_fd >= 0 && len == 0)) {
+        return -EINVAL;
+    }
+    size_t off = 0;
+    int sent_fd = 0;
+    while (off < len) {
+        struct iovec iov;
+        iov.iov_base = (void *)(buf + off);
+        iov.iov_len = len - off;
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        union {
+            char buf[CMSG_SPACE(sizeof(int))];
+            struct cmsghdr align;
+        } u;
+        if (attach_fd >= 0 && !sent_fd) {
+            memset(&u, 0, sizeof(u));
+            msg.msg_control = u.buf;
+            msg.msg_controllen = sizeof(u.buf);
+            struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(cmsg), &attach_fd, sizeof(int));
+        }
+        ssize_t n = sendmsg(sock_fd, &msg, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) {
+            return -EPIPE;
+        }
+        sent_fd = 1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+int64_t artery_sys_fd_recv_with_fds(
+    int32_t sock_fd,
+    uint8_t *buf,
+    size_t cap,
+    int32_t *out_fds,
+    uint32_t max_fds,
+    uint32_t *out_fd_count
+) {
+    if (out_fd_count) {
+        *out_fd_count = 0u;
+    }
+    if (sock_fd < 0 || (!buf && cap > 0) || (!out_fds && max_fds > 0)) {
+        return -EINVAL;
+    }
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = cap;
+    union {
+        char buf[CMSG_SPACE(sizeof(int) * 16)];
+        struct cmsghdr align;
+    } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = u.buf;
+    msg.msg_controllen = sizeof(u.buf);
+
+    for (;;) {
+        ssize_t n = recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -(int64_t)errno;
+        }
+        uint32_t nfds = 0u;
+        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                size_t data_len = cmsg->cmsg_len > CMSG_LEN(0) ? (size_t)(cmsg->cmsg_len - CMSG_LEN(0)) : 0u;
+                size_t count = data_len / sizeof(int);
+                const int *fds = (const int *)CMSG_DATA(cmsg);
+                for (size_t i = 0; i < count; i++) {
+                    if (out_fds && nfds < max_fds) {
+                        out_fds[nfds++] = (int32_t)fds[i];
+                    } else if (fds[i] >= 0) {
+                        close(fds[i]);
+                    }
+                }
+            }
+        }
+        if (out_fd_count) {
+            *out_fd_count = nfds;
+        }
+        return (int64_t)n;
+    }
+}
+
 int32_t artery_sys_fd_close(int32_t fd) {
     if (fd < 0) {
         return 0;

@@ -102,6 +102,21 @@ int64_t artery_sys_fd_read(int32_t fd, uint8_t *buf, size_t cap);
 /* Nonblocking write from buf. Returns bytes >= 0, or -errno (e.g. -EAGAIN). */
 int64_t artery_sys_fd_write(int32_t fd, const uint8_t *buf, size_t len);
 
+/* Write all bytes from buf over an AF_UNIX socket, optionally attaching one SCM_RIGHTS fd
+ * (pass attach_fd < 0 to send without ancillary data). Returns 0 or -errno. */
+int32_t artery_sys_fd_send_with_fd(int32_t sock_fd, const uint8_t *buf, size_t len, int32_t attach_fd);
+
+/* Receive bytes and any attached SCM_RIGHTS fds (MSG_CMSG_CLOEXEC) from an AF_UNIX socket.
+ * Excess fds beyond max_fds are closed cleanly. Returns bytes >= 0, or -errno. */
+int64_t artery_sys_fd_recv_with_fds(
+    int32_t sock_fd,
+    uint8_t *buf,
+    size_t cap,
+    int32_t *out_fds,
+    uint32_t max_fds,
+    uint32_t *out_fd_count
+);
+
 /* Close an fd safely (retries EINTR ignored per POSIX close). Returns 0 or -errno. */
 int32_t artery_sys_fd_close(int32_t fd);
 

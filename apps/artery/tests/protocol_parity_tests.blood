@@ -795,3 +795,423 @@ test "portal runtime integration: GlobalShortcuts, InputCapture, RemoteDesktop l
         destroy_test_runtime(move rt)
     }
 }
+
+priv fn push_wl_str(mut buf: Vec<u8>, s: str) {
+    let bytes = std.bytes.of_str(s)
+    let len_with_nul = bytes.len() + 1u64
+    push_u32_le(mut buf, len_with_nul.to_u32())
+    for i in 0..bytes.len() {
+        buf.push(bytes.view_of()[i])
+    }
+    buf.push(0u8)
+    let rem = len_with_nul % 4u64
+    if rem != 0u64 {
+        for _ in 0..(4u64 - rem) {
+            buf.push(0u8)
+        }
+    }
+}
+
+priv fn push_wl_bind(mut buf: Vec<u8>, reg_id: u32, global_name: u32, iface: str, version: u32, new_id: u32) {
+    let body: Vec<u8> = []
+    push_u32_le(mut body, global_name)
+    push_wl_str(mut body, iface)
+    push_u32_le(mut body, version)
+    push_u32_le(mut body, new_id)
+    let total = 8u32 + body.len().to_u32()
+    push_u32_le(mut buf, reg_id)
+    push_u32_le(mut buf, total << 16u32)
+    for b in body { buf.push(b) }
+}
+
+priv fn push_wl_sync(mut buf: Vec<u8>, sync_id: u32) {
+    push_u32_le(mut buf, 1u32)
+    push_u32_le(mut buf, (12u32 << 16u32) | 0u32)
+    push_u32_le(mut buf, sync_id)
+}
+
+priv fn read_all_fd_str(fd: i32) -> str needs { artery.sys.ArterySys } {
+    let out: Vec<u8> = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    loop {
+        let n = artery.sys.ArterySys.fd_read(fd, mut scratch, 4096u64)
+        if n <= 0 { break }
+        for i in 0..n.to_u64() {
+            out.push(scratch[i])
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1u64] == 0u8 {
+        let _ = out.pop() catch { NotFound => break }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv struct WireEventFd {
+    pub obj_id: u32
+    pub opcode: u32
+    pub body: Vec<u8>
+    pub keymap_text: str
+}
+
+priv fn pump_wl_client(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    client_fd: i32,
+    kbd_id: u32,
+    stop_sync_id: u32,
+    iters: u64,
+    now_ns: u64,
+) -> (Vec<WireEventFd>, Map<str, u32>) needs {
+    vein.VeinSys,
+    vein.loop.VeinLoopSys,
+    vein.backend.VeinBackendSys,
+    vein.render.VeinRenderSys,
+    vein.xwayland.VeinXwaylandSys,
+    artery.sys.ArterySys,
+    artery.services.ArteryDbusSys,
+    artery.services.ArteryPwSys,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let raw: Vec<u8> = []
+    let fds: Vec<i32> = []
+    let fd_pos: u64 = 0u64
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let recv_fds: [i32; 16] = [-1i32; 16]
+    let recv_n: [u32; 1] = [0u32]
+    let evs: Vec<WireEventFd> = []
+    let globals: Map<str, u32> = Map.new()
+    let done = false
+
+    for step in 0..iters {
+        rt.dispatch_wayland_events(mut state, now_ns + step * 1_000_000u64)
+        rt.display.flush()
+        let pr = artery.sys.ArterySys.fd_poll(client_fd, 1i32, 10i32)
+        if pr > 0i32 {
+            loop {
+                recv_n[0] = 0u32
+                let n = artery.sys.ArterySys.fd_recv_with_fds(
+                    client_fd,
+                    mut scratch,
+                    4096u64,
+                    mut recv_fds,
+                    16u32,
+                    mut recv_n,
+                )
+                if n <= 0 { break }
+                for j in 0..n.to_u64() {
+                    raw.push(scratch[j])
+                }
+                for fi in 0..recv_n[0].to_u64() {
+                    fds.push(recv_fds[fi])
+                }
+            }
+        }
+        let pos: u64 = 0u64
+        while pos + 8u64 <= raw.len() {
+            let obj_id = read_u32_le(raw.view_of(), pos)
+            let word1 = read_u32_le(raw.view_of(), pos + 4u64)
+            let opcode = word1 & 0xffffu32
+            let size = (word1 >> 16u32).to_u64()
+            if size < 8u64 || pos + size > raw.len() {
+                break
+            }
+            let body = raw.view_of()[pos + 8u64..pos + size].to_vec()
+            let keymap_text = ""
+            if obj_id == 2u32 && opcode == 0u32 && body.len() >= 12u64 {
+                let gname = read_u32_le(body.view_of(), 0u64)
+                let slen = read_u32_le(body.view_of(), 4u64).to_u64()
+                if slen > 0u64 && 8u64 + slen <= body.len() {
+                    let iface_name = std.text.from_utf8_slice(body.view_of()[8u64..8u64 + slen - 1u64]) ?? ""
+                    globals.insert(iface_name, gname)
+                }
+            }
+            if kbd_id != 0u32 && obj_id == kbd_id && opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP {
+                if fd_pos < fds.len() {
+                    let kfd = fds[fd_pos]
+                    fd_pos += 1u64
+                    if kfd >= 0i32 {
+                        keymap_text = read_all_fd_str(kfd)
+                        let _ = artery.sys.ArterySys.fd_close(kfd)
+                    }
+                }
+            }
+            if stop_sync_id != 0u32 && obj_id == stop_sync_id && opcode == 0u32 {
+                done = true
+            }
+            evs.push(WireEventFd { obj_id, opcode, body, keymap_text })
+            pos += size
+        }
+        if pos > 0u64 {
+            raw = if pos < raw.len() { raw.view_of()[pos..].to_vec() } else { [] }
+        }
+        if done { break }
+    }
+    while fd_pos < fds.len() {
+        let extra = fds[fd_pos]
+        fd_pos += 1u64
+        if extra >= 0i32 { let _ = artery.sys.ArterySys.fd_close(extra) }
+    }
+    (evs, globals)
+}
+
+test "wtype virtual keyboard wire keymap broadcast, translation, restore, and lock refusal" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery.services.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+    } {
+        let rt = new_test_runtime()?
+        rt.xkb = vein.backend.XkbState.from_config(vein.backend.XkbConfig.default())
+        assert rt.xkb is .Some(_)
+        let _ = artery.runtime.register_globals(rt.display, false, false, false)
+        let state = new_test_state()
+
+        // Connect target Wayland client (surface + wl_keyboard).
+        let tfds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut tfds) == 0i32
+        let target_cid = rt.display.create_client_fd(tfds[0], 0u32)
+        assert target_cid != 0u64
+        let tfd = tfds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(tfd, 1i32)
+
+        let treq: Vec<u8> = []
+        push_u32_le(mut treq, 1u32)
+        push_u32_le(mut treq, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut treq, 2u32)
+        push_wl_sync(mut treq, 3u32)
+        assert artery.sys.ArterySys.fd_write_all(tfd, treq.view_of(), treq.len()) == 0i32
+        let (_, tglobals) = pump_wl_client(mut rt, mut state, tfd, 0u32, 3u32, 30u64, 1_000_000_000u64)
+        let comp_name = tglobals.get_cloned("wl_compositor") ?? 0u32
+        let seat_name = tglobals.get_cloned("wl_seat") ?? 0u32
+        assert comp_name != 0u32 && seat_name != 0u32
+
+        let tbind: Vec<u8> = []
+        push_wl_bind(mut tbind, 2u32, comp_name, "wl_compositor", 4u32, 4u32)
+        push_wl_bind(mut tbind, 2u32, seat_name, "wl_seat", 4u32, 5u32)
+        push_u32_le(mut tbind, 4u32)
+        push_u32_le(mut tbind, (12u32 << 16u32) | 0u32)
+        push_u32_le(mut tbind, 6u32)
+        push_u32_le(mut tbind, 5u32)
+        push_u32_le(mut tbind, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut tbind, 7u32)
+        push_wl_sync(mut tbind, 8u32)
+        assert artery.sys.ArterySys.fd_write_all(tfd, tbind.view_of(), tbind.len()) == 0i32
+        let (init_evs, _) = pump_wl_client(mut rt, mut state, tfd, 7u32, 8u32, 30u64, 2_000_000_000u64)
+        let saw_init_km = false
+        for ev in init_evs {
+            if ev.obj_id == 7u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP {
+                assert ev.keymap_text.contains("<ESC>")
+                assert ev.keymap_text.contains("0xff1b") || ev.keymap_text.contains("Escape")
+                assert !ev.keymap_text.contains("<K1>")
+                saw_init_km = true
+            }
+        }
+        assert saw_init_km
+
+        // Locate target's server-side wl_surface ID and focus it; open overlay to catch bogus Escape.
+        let target_surf: u64 = 0u64
+        for sk in rt.compositor.surfaces.keys_view() {
+            if rt.compositor.surfaces.get_view(sk) is .Some(st) {
+                if st.client_id == target_cid {
+                    target_surf = sk
+                    break
+                }
+            }
+        }
+        assert target_surf != 0u64
+        rt.focus_wl_surface(target_surf)
+        rt.display.flush()
+        rt.shell_overlay_open = true
+        let (_, _) = pump_wl_client(mut rt, mut state, tfd, 7u32, 0u32, 5u64, 3_000_000_000u64)
+
+        // Connect wtype client and bind zwp_virtual_keyboard_manager_v1.
+        let wfds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut wfds) == 0i32
+        let wtype_cid = rt.display.create_client_fd(wfds[0], 0u32)
+        assert wtype_cid != 0u64
+        let wfd = wfds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(wfd, 1i32)
+
+        let wreq: Vec<u8> = []
+        push_u32_le(mut wreq, 1u32)
+        push_u32_le(mut wreq, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut wreq, 2u32)
+        push_wl_sync(mut wreq, 3u32)
+        assert artery.sys.ArterySys.fd_write_all(wfd, wreq.view_of(), wreq.len()) == 0i32
+        let (_, wglobals) = pump_wl_client(mut rt, mut state, wfd, 0u32, 3u32, 30u64, 4_000_000_000u64)
+        let w_seat_name = wglobals.get_cloned("wl_seat") ?? 0u32
+        let vkm_name = wglobals.get_cloned("zwp_virtual_keyboard_manager_v1") ?? 0u32
+        assert w_seat_name != 0u32 && vkm_name != 0u32
+
+        let wbind: Vec<u8> = []
+        push_wl_bind(mut wbind, 2u32, w_seat_name, "wl_seat", 1u32, 4u32)
+        push_wl_bind(mut wbind, 2u32, vkm_name, "zwp_virtual_keyboard_manager_v1", 1u32, 5u32)
+        push_u32_le(mut wbind, 5u32)
+        push_u32_le(mut wbind, (16u32 << 16u32) | 0u32)
+        push_u32_le(mut wbind, 4u32)
+        push_u32_le(mut wbind, 6u32)
+        push_wl_sync(mut wbind, 7u32)
+        assert artery.sys.ArterySys.fd_write_all(wfd, wbind.view_of(), wbind.len()) == 0i32
+        let (_, _) = pump_wl_client(mut rt, mut state, wfd, 0u32, 7u32, 30u64, 5_000_000_000u64)
+
+        // Custom wtype-style XKB keymap: keycode 9 (evdev 1!) maps to `a`, NOT `Escape`!
+        let custom_km = """
+            xkb_keymap {
+            xkb_keycodes "wtype" { minimum = 8; maximum = 255; <K1> = 9; };
+            xkb_types "complete" { type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; }; };
+            xkb_compatibility "complete" { interpret Any + AnyOf(all) { action = SetMods(modifiers=modMapMods); }; };
+            xkb_symbols "pc" { key <K1> { [ a ] }; };
+            };
+            """
+        let km_bytes = std.bytes.of_str(custom_km)
+        km_bytes.push_byte(0u8)
+        let km_fd = artery.sys.ArterySys.create_keymap_fd(km_bytes.view_of(), km_bytes.len())
+        assert km_fd >= 0i32
+
+        let km_msg: Vec<u8> = []
+        push_u32_le(mut km_msg, 6u32)
+        push_u32_le(mut km_msg, (16u32 << 16u32) | vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP)
+        push_u32_le(mut km_msg, vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1)
+        push_u32_le(mut km_msg, km_bytes.len().to_u32())
+        assert artery.sys.ArterySys.fd_send_with_fd(wfd, km_msg.view_of(), km_msg.len(), km_fd) == 0i32
+        let _ = artery.sys.ArterySys.fd_close(km_fd)
+
+        let keys_msg: Vec<u8> = []
+        push_u32_le(mut keys_msg, 6u32)
+        push_u32_le(mut keys_msg, (20u32 << 16u32) | vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY)
+        push_u32_le(mut keys_msg, 100u32)
+        push_u32_le(mut keys_msg, 1u32)
+        push_u32_le(mut keys_msg, 1u32)
+        push_u32_le(mut keys_msg, 6u32)
+        push_u32_le(mut keys_msg, (20u32 << 16u32) | vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY)
+        push_u32_le(mut keys_msg, 110u32)
+        push_u32_le(mut keys_msg, 1u32)
+        push_u32_le(mut keys_msg, 0u32)
+        push_u32_le(mut keys_msg, 6u32)
+        push_u32_le(mut keys_msg, (8u32 << 16u32) | vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_DESTROY)
+        assert artery.sys.ArterySys.fd_write_all(wfd, keys_msg.view_of(), keys_msg.len()) == 0i32
+
+        let t_sync: Vec<u8> = []
+        push_wl_sync(mut t_sync, 9u32)
+        assert artery.sys.ArterySys.fd_write_all(tfd, t_sync.view_of(), t_sync.len()) == 0i32
+        let (seq_evs, _) = pump_wl_client(mut rt, mut state, tfd, 7u32, 0u32, 20u64, 6_000_000_000u64)
+
+        let trace: Vec<str> = []
+        for ev in seq_evs {
+            if ev.obj_id != 7u32 { continue }
+            if ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP {
+                if ev.keymap_text.contains("<K1>") && ev.keymap_text.contains("wtype") && (ev.keymap_text.contains("[ 0x61 ]") || ev.keymap_text.contains("[ a ]")) && !ev.keymap_text.contains("<ESC>") {
+                    trace.push("keymap:custom")
+                } else if ev.keymap_text.contains("<ESC>") && (ev.keymap_text.contains("0xff1b") || ev.keymap_text.contains("Escape")) && !ev.keymap_text.contains("<K1>") {
+                    trace.push("keymap:seat")
+                } else {
+                    trace.push("keymap:other")
+                }
+            } else if ev.opcode == vein.proto.EV_WL_KEYBOARD_KEY && ev.body.len() >= 16u64 {
+                let kc = read_u32_le(ev.body.view_of(), 8u64)
+                let ks = read_u32_le(ev.body.view_of(), 12u64)
+                trace.push("key:$kc:$ks")
+            }
+        }
+        assert trace.len() == 4u64
+        assert trace[0] == "keymap:custom"
+        assert trace[1] == "key:1:1"
+        assert trace[2] == "key:1:0"
+        assert trace[3] == "keymap:seat"
+        assert rt.shell_overlay_open
+        assert rt.active_vkb_keymap_obj == 0u64
+        assert rt.vkb_keymaps.len() == 0u64
+
+        // Lock refusal: while locked, keymap/modifiers/key must ALL be refused!
+        let w2: Vec<u8> = []
+        push_u32_le(mut w2, 5u32)
+        push_u32_le(mut w2, (16u32 << 16u32) | 0u32)
+        push_u32_le(mut w2, 4u32)
+        push_u32_le(mut w2, 8u32)
+        assert artery.sys.ArterySys.fd_write_all(wfd, w2.view_of(), w2.len()) == 0i32
+        let (_, _) = pump_wl_client(mut rt, mut state, tfd, 7u32, 0u32, 10u64, 7_000_000_000u64)
+
+        state.lock_power.locked = true
+        let km_fd2 = artery.sys.ArterySys.create_keymap_fd(km_bytes.view_of(), km_bytes.len())
+        assert km_fd2 >= 0i32
+        let km_msg2: Vec<u8> = []
+        push_u32_le(mut km_msg2, 8u32)
+        push_u32_le(mut km_msg2, (16u32 << 16u32) | vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP)
+        push_u32_le(mut km_msg2, vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1)
+        push_u32_le(mut km_msg2, km_bytes.len().to_u32())
+        assert artery.sys.ArterySys.fd_send_with_fd(wfd, km_msg2.view_of(), km_msg2.len(), km_fd2) == 0i32
+        let _ = artery.sys.ArterySys.fd_close(km_fd2)
+
+        let lk_msg: Vec<u8> = []
+        push_u32_le(mut lk_msg, 8u32)
+        push_u32_le(mut lk_msg, (24u32 << 16u32) | vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS)
+        push_u32_le(mut lk_msg, 4u32)
+        push_u32_le(mut lk_msg, 0u32)
+        push_u32_le(mut lk_msg, 0u32)
+        push_u32_le(mut lk_msg, 0u32)
+        push_u32_le(mut lk_msg, 8u32)
+        push_u32_le(mut lk_msg, (20u32 << 16u32) | vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY)
+        push_u32_le(mut lk_msg, 200u32)
+        push_u32_le(mut lk_msg, 30u32)
+        push_u32_le(mut lk_msg, 1u32)
+        assert artery.sys.ArterySys.fd_write_all(wfd, lk_msg.view_of(), lk_msg.len()) == 0i32
+
+        let (lk_evs, _) = pump_wl_client(mut rt, mut state, tfd, 7u32, 0u32, 15u64, 8_000_000_000u64)
+        for ev in lk_evs {
+            if ev.obj_id == 7u32 {
+                assert ev.opcode != vein.proto.EV_WL_KEYBOARD_KEYMAP
+                assert ev.opcode != vein.proto.EV_WL_KEYBOARD_KEY
+                assert ev.opcode != vein.proto.EV_WL_KEYBOARD_MODIFIERS
+            }
+        }
+        assert rt.active_vkb_keymap_obj == 0u64
+        assert rt.vkb_keymaps.len() == 0u64
+        assert state.input.modifiers == 0u32
+
+        // Unlock and verify abrupt client disconnect restores seat default keymap.
+        state.lock_power.locked = false
+        let km_fd3 = artery.sys.ArterySys.create_keymap_fd(km_bytes.view_of(), km_bytes.len())
+        assert km_fd3 >= 0i32
+        let km_msg3: Vec<u8> = []
+        push_u32_le(mut km_msg3, 8u32)
+        push_u32_le(mut km_msg3, (16u32 << 16u32) | vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP)
+        push_u32_le(mut km_msg3, vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1)
+        push_u32_le(mut km_msg3, km_bytes.len().to_u32())
+        assert artery.sys.ArterySys.fd_send_with_fd(wfd, km_msg3.view_of(), km_msg3.len(), km_fd3) == 0i32
+        let _ = artery.sys.ArterySys.fd_close(km_fd3)
+        let (dc_km_evs, _) = pump_wl_client(mut rt, mut state, tfd, 7u32, 0u32, 15u64, 9_000_000_000u64)
+        let saw_dc_custom = false
+        for ev in dc_km_evs {
+            if ev.obj_id == 7u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP {
+                if ev.keymap_text.contains("<K1>") && ev.keymap_text.contains("wtype") && (ev.keymap_text.contains("[ 0x61 ]") || ev.keymap_text.contains("[ a ]")) && !ev.keymap_text.contains("<ESC>") {
+                    saw_dc_custom = true
+                }
+            }
+        }
+        assert saw_dc_custom
+        assert rt.active_vkb_keymap_obj != 0u64
+
+        let _ = artery.sys.ArterySys.fd_close(wfd)
+        let (rest_evs, _) = pump_wl_client(mut rt, mut state, tfd, 7u32, 0u32, 15u64, 10_000_000_000u64)
+        let saw_restored = false
+        for ev in rest_evs {
+            if ev.obj_id == 7u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP && ev.keymap_text.contains("<ESC>") && (ev.keymap_text.contains("0xff1b") || ev.keymap_text.contains("Escape")) && !ev.keymap_text.contains("<K1>") {
+                saw_restored = true
+            }
+        }
+        assert saw_restored
+        assert rt.active_vkb_keymap_obj == 0u64
+        assert rt.vkb_keymaps.len() == 0u64
+
+        let _ = artery.sys.ArterySys.fd_close(tfd)
+        destroy_test_runtime(move rt)
+    }
+}
