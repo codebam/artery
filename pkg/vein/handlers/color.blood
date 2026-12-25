@@ -493,6 +493,37 @@ pub fn desc_forbids_get_information(kind: ImageDescKind) -> bool {
     }
 }
 
+/// (encoding, target) max luminance in cd/m2 for wp_image_description_info_v1.
+/// Stated parametric luminances win even for PQ; OutputHdr and unstated PQ use PQ defaults.
+pub fn image_desc_info_luminances(d: ImageDescription) -> (u32, u32) {
+    let is_pq = d.kind is .OutputHdr || d.tf_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ
+    let is_hlg = d.tf_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG
+    let has_parametric_lum = d.kind is .Parametric && d.has_stated_luminances
+    let enc_max = if has_parametric_lum {
+        d.max_lum
+    } else if is_pq {
+        PQ_PEAK_CDM2
+    } else if d.has_stated_luminances {
+        d.max_lum
+    } else if is_hlg {
+        HLG_PEAK_CDM2
+    } else {
+        d.ref_white
+    }
+    let target_max = if has_parametric_lum {
+        d.max_lum
+    } else if is_pq {
+        HDR_PEAK_LUMINANCE
+    } else if d.has_stated_luminances {
+        d.max_lum
+    } else if is_hlg {
+        HLG_PEAK_CDM2
+    } else {
+        d.ref_white
+    }
+    (enc_max, target_max)
+}
+
 // Pure check: committing YCbCr coefficients on an RGB buffer is a protocol error
 pub fn check_color_repr_commit_valid(coeff: u32, buffer_is_ycbcr: bool) -> bool {
     if is_ycbcr_coefficients(coeff) && !buffer_is_ycbcr {
@@ -631,12 +662,12 @@ pub fn ColorState.notify_output_changed(mut s: ColorState, output_id: u64) needs
             vein.wl.post_event(o.obj_id, vein.proto.EV_WP_COLOR_MANAGEMENT_OUTPUT_V1_IMAGE_DESCRIPTION_CHANGED, [], [])
         }
     }
-    let updated_id = s.output_identity(output_id)
+    let any_hdr_id = s.output_identity(0u64)
     for i in 0..s.feedback_surfaces.len() {
         if s.feedback_surfaces[i].inert { continue }
         let fb_oid = s.surface_outputs.get_cloned(s.feedback_surfaces[i].surface_id) ?? 0u64
         if output_id == 0u64 || fb_oid == output_id || fb_oid == 0u64 {
-            let target_id = if fb_oid != 0u64 { s.output_identity(fb_oid) } else { updated_id }
+            let target_id = if fb_oid != 0u64 { s.output_identity(fb_oid) } else { any_hdr_id }
             if s.feedback_surfaces[i].last_identity != target_id {
                 s.feedback_surfaces[i].last_identity = target_id
                 ColorState.emit_preferred_changed(s.feedback_surfaces[i].obj_id, target_id)
@@ -646,17 +677,18 @@ pub fn ColorState.notify_output_changed(mut s: ColorState, output_id: u64) needs
 }
 
 /// Apply double-buffered wp_color_management_surface_v1 and wp_color_representation_surface_v1 state on wl_surface.commit.
+/// Protocol objects destroyed before commit (obj_id == 0, marked inert) keep their committed state until this point.
 pub fn ColorState.commit_surface(mut s: ColorState, surface_id: u64) {
     if s.pending_surface_unsets.remove(surface_id) {
         for i in 0..s.surfaces.len() {
-            if s.surfaces[i].surface_id == surface_id && !s.surfaces[i].has_pending {
+            if s.surfaces[i].surface_id == surface_id && s.surfaces[i].obj_id != 0u64 && !s.surfaces[i].has_pending {
                 s.surfaces[i].desc_obj_id = 0u64
                 s.surfaces[i].committed_desc = .None
             }
         }
     }
     for i in 0..s.surfaces.len() {
-        if s.surfaces[i].surface_id == surface_id && s.surfaces[i].has_pending {
+        if s.surfaces[i].surface_id == surface_id && s.surfaces[i].obj_id != 0u64 && s.surfaces[i].has_pending {
             s.surfaces[i].desc_obj_id = s.surfaces[i].pending_desc_obj_id
             s.surfaces[i].render_intent = s.surfaces[i].pending_render_intent
             s.surfaces[i].committed_desc = s.surfaces[i].pending_desc
@@ -664,10 +696,11 @@ pub fn ColorState.commit_surface(mut s: ColorState, surface_id: u64) {
             break
         }
     }
+    s.surfaces.retain { cs => !(cs.surface_id == surface_id && cs.obj_id == 0u64) }
 
     if s.pending_repr_unsets.remove(surface_id) {
         for i in 0..s.repr_surfaces.len() {
-            if s.repr_surfaces[i].surface_id == surface_id && !s.repr_surfaces[i].has_pending {
+            if s.repr_surfaces[i].surface_id == surface_id && s.repr_surfaces[i].obj_id != 0u64 && !s.repr_surfaces[i].has_pending {
                 s.repr_surfaces[i].has_coefficients = false
                 s.repr_surfaces[i].has_chroma = false
                 s.repr_surfaces[i].coefficients = 0u32
@@ -677,7 +710,7 @@ pub fn ColorState.commit_surface(mut s: ColorState, surface_id: u64) {
         }
     }
     for i in 0..s.repr_surfaces.len() {
-        if s.repr_surfaces[i].surface_id == surface_id && s.repr_surfaces[i].has_pending {
+        if s.repr_surfaces[i].surface_id == surface_id && s.repr_surfaces[i].obj_id != 0u64 && s.repr_surfaces[i].has_pending {
             if s.repr_surfaces[i].pending_has_alpha {
                 s.repr_surfaces[i].alpha_mode = s.repr_surfaces[i].pending_alpha_mode
                 s.repr_surfaces[i].pending_has_alpha = false
@@ -697,11 +730,12 @@ pub fn ColorState.commit_surface(mut s: ColorState, surface_id: u64) {
             break
         }
     }
+    s.repr_surfaces.retain { rs => !(rs.surface_id == surface_id && rs.obj_id == 0u64) }
 }
 
 pub fn ColorState.validate_surface_commit(mut s: ColorState, surface_id: u64, buffer_is_ycbcr: bool) -> bool needs { vein.VeinSys } {
     for rs in s.repr_surfaces {
-        if rs.surface_id != surface_id { continue }
+        if rs.surface_id != surface_id || rs.obj_id == 0u64 { continue }
         let check_coeff = if rs.has_pending && rs.pending_has_coefficients {
             rs.pending_coefficients
         } else if rs.has_coefficients {
@@ -983,7 +1017,8 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE {
             let surf_id = r.args[1].obj_id
             for cs in s.surfaces {
-                if cs.surface_id == surf_id {
+                // obj_id == 0 marks a destroyed color surface awaiting commit pruning.
+                if cs.surface_id == surf_id && cs.obj_id != 0u64 {
                     s.record_error(
                         r.obj_id,
                         vein.proto.ENUM_WP_COLOR_MANAGER_V1_ERROR_SURFACE_EXISTS,
@@ -1138,6 +1173,11 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
             }
             return true
         }
+        if r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_CLL
+            || r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_FALL
+        {
+            return false
+        }
         return true
     }
 
@@ -1176,26 +1216,7 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                     [],
                 )
                 vein.wl.post_event(info_id, vein.proto.EV_WP_IMAGE_DESCRIPTION_INFO_V1_TF_NAMED, [vein.wl.RawArg.uint(d.tf_named)], [])
-                let is_pq = d.kind is .OutputHdr || d.tf_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ
-                let is_hlg = d.tf_named == vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG
-                let enc_max = if is_pq {
-                    PQ_PEAK_CDM2
-                } else if d.has_stated_luminances {
-                    d.max_lum
-                } else if is_hlg {
-                    HLG_PEAK_CDM2
-                } else {
-                    d.ref_white
-                }
-                let target_max = if is_pq {
-                    HDR_PEAK_LUMINANCE
-                } else if d.has_stated_luminances {
-                    d.max_lum
-                } else if is_hlg {
-                    HLG_PEAK_CDM2
-                } else {
-                    d.ref_white
-                }
+                let (enc_max, target_max) = image_desc_info_luminances(d)
                 vein.wl.post_event(
                     info_id,
                     vein.proto.EV_WP_IMAGE_DESCRIPTION_INFO_V1_LUMINANCES,
@@ -1223,6 +1244,12 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 vein.wl.destroy_resource(info_id)
                 return true
             }
+            s.record_error(
+                r.obj_id,
+                vein.proto.ENUM_WP_IMAGE_DESCRIPTION_V1_ERROR_NOT_READY,
+                "image description does not exist",
+            )
+            return true
         } else if r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_V1_DESTROY {
             for i in 0..s.descriptions.len() {
                 if s.descriptions[i].obj_id != r.obj_id { continue }
@@ -1261,8 +1288,9 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 return true
             }
             let is_hdr = s.is_output_hdr(oid)
-            let id = s.make_output_desc(r.new_obj_id, r.client_id, is_hdr)
-            s.output_desc_identity.insert(oid, id)
+            let _ = s.make_output_desc(r.new_obj_id, r.client_id, is_hdr)
+            let shared_id = s.ensure_desc_identity(is_hdr)
+            s.output_desc_identity.insert(oid, shared_id)
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGEMENT_OUTPUT_V1_DESTROY {
             for i in 0..s.outputs.len() {
                 if s.outputs[i].obj_id != r.obj_id { continue }
@@ -1303,11 +1331,19 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 }
                 let oid = s.surface_outputs.get_cloned(s.feedback_surfaces[idx].surface_id) ?? 0u64
                 let is_hdr = s.is_output_hdr(oid)
-                let id = s.make_output_desc(r.new_obj_id, r.client_id, is_hdr)
-                s.feedback_surfaces[idx].last_identity = id
+                let _ = s.make_output_desc(r.new_obj_id, r.client_id, is_hdr)
+                let shared_id = s.ensure_desc_identity(is_hdr)
+                s.feedback_surfaces[idx].last_identity = shared_id
                 if oid != 0u64 {
-                    s.output_desc_identity.insert(oid, id)
+                    s.output_desc_identity.insert(oid, shared_id)
                 }
+            } else {
+                s.emit_failed_desc(
+                    r.new_obj_id,
+                    r.client_id,
+                    vein.proto.ENUM_WP_IMAGE_DESCRIPTION_V1_CAUSE_UNSUPPORTED,
+                    "surface feedback object missing",
+                )
             }
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_DESTROY {
             for i in 0..s.feedback_surfaces.len() {
@@ -1333,9 +1369,14 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 if !s.surfaces[i].inert {
                     let _ = s.pending_surface_unsets.insert(s.surfaces[i].surface_id)
                 }
+                // Keep committed state active until wl_surface.commit consumes the pending unset.
+                s.surfaces[i].inert = true
+                s.surfaces[i].obj_id = 0u64
+                s.surfaces[i].has_pending = false
+                s.surfaces[i].pending_desc_obj_id = 0u64
+                s.surfaces[i].pending_desc = .None
                 break
             }
-            s.surfaces.retain { cs => cs.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
             return true
         }
@@ -1397,7 +1438,8 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
         if r.opcode == vein.proto.REQ_WP_COLOR_REPRESENTATION_MANAGER_V1_GET_SURFACE {
             let surf_id = r.args[1].obj_id
             for rs in s.repr_surfaces {
-                if rs.surface_id == surf_id {
+                // obj_id == 0 marks a destroyed repr surface awaiting commit pruning.
+                if rs.surface_id == surf_id && rs.obj_id != 0u64 {
                     s.record_error(
                         r.obj_id,
                         vein.proto.ENUM_WP_COLOR_REPRESENTATION_MANAGER_V1_ERROR_SURFACE_EXISTS,
@@ -1443,9 +1485,15 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 if !s.repr_surfaces[i].inert {
                     let _ = s.pending_repr_unsets.insert(s.repr_surfaces[i].surface_id)
                 }
+                // Keep committed YCbCr/alpha state active until wl_surface.commit consumes the pending unset.
+                s.repr_surfaces[i].inert = true
+                s.repr_surfaces[i].obj_id = 0u64
+                s.repr_surfaces[i].has_pending = false
+                s.repr_surfaces[i].pending_has_alpha = false
+                s.repr_surfaces[i].pending_has_coefficients = false
+                s.repr_surfaces[i].pending_has_chroma = false
                 break
             }
-            s.repr_surfaces.retain { rs => rs.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
             return true
         }
@@ -1684,5 +1732,197 @@ test "color unset owner allows requests and repr alpha mode clears unset while r
         assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_COEFFICIENTS_AND_RANGE, c1, 301u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709), vein.wl.RawArg.uint(999u32)]))
         assert cs.last_error_code == vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_COEFFICIENTS
         assert !cs.repr_surfaces[0].pending_has_coefficients
+    }
+}
+
+test "color destroy buffers unset until commit and allows recreation before commit" {
+    provide { vein.VeinSys } {
+        let cs = ColorState.new()
+        let mgr: u64 = 10u64
+        let c1: u64 = 101u64
+
+        // Ready parametric PQ HDR description 201 and sRGB description 203.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_PARAMETRIC_CREATOR, c1, mgr, 210u64, 3u32, []))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_NAMED, c1, 210u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES_NAMED, c1, 210u64, 0u64, 3u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_CREATE, c1, 210u64, 201u64, 3u32, []))
+
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_PARAMETRIC_CREATOR, c1, mgr, 211u64, 3u32, []))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_NAMED, c1, 211u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES_NAMED, c1, 211u64, 0u64, 3u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_SRGB)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_CREATE, c1, 211u64, 203u64, 3u32, []))
+
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE, c1, mgr, 300u64, 3u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(500u64)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_SET_IMAGE_DESCRIPTION, c1, 300u64, 0u64, 3u32, [vein.wl.RawArg.obj(201u64), vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_MANAGER_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_MANAGER_V1_GET_SURFACE, c1, mgr, 301u64, 1u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(500u64)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_COEFFICIENTS_AND_RANGE, c1, 301u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020), vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_CHROMA_LOCATION, c1, 301u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_0)]))
+        cs.commit_surface(500u64)
+        assert cs.surface_is_hdr(500u64)
+        assert cs.surface_color_representation(500u64) is .Some(vein.render.YcbcrInfo { matrix: .Bt2020, .. })
+        assert cs.surface_ycbcr_siting_code(500u64) == 3u32
+
+        // Stage uncommitted changes, then destroy both protocol objects.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_SET_IMAGE_DESCRIPTION, c1, 300u64, 0u64, 3u32, [vein.wl.RawArg.obj(203u64), vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_COEFFICIENTS_AND_RANGE, c1, 301u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601), vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_LIMITED)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_DESTROY, c1, 300u64, 0u64, 3u32, []))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_DESTROY, c1, 301u64, 0u64, 1u32, []))
+
+        assert cs.pending_surface_unsets.contains(500u64)
+        assert cs.pending_repr_unsets.contains(500u64)
+        assert cs.surfaces.len() == 1u64
+        assert cs.surfaces[0].inert
+        assert cs.surfaces[0].obj_id == 0u64
+        assert !cs.surfaces[0].has_pending
+        assert cs.surface_is_hdr(500u64)
+        assert cs.surface_color_representation(500u64) is .Some(vein.render.YcbcrInfo { matrix: .Bt2020, .. })
+
+        // Re-creating on the same wl_surface before commit must not raise SURFACE_EXISTS.
+        let errs0 = cs.last_error_count
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE, c1, mgr, 302u64, 3u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(500u64)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_MANAGER_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_MANAGER_V1_GET_SURFACE, c1, mgr, 303u64, 1u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(500u64)]))
+        assert cs.last_error_count == errs0
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_SET_IMAGE_DESCRIPTION, c1, 302u64, 0u64, 3u32, [vein.wl.RawArg.obj(203u64), vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_COEFFICIENTS_AND_RANGE, c1, 303u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709), vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL)]))
+
+        // Old committed state survives until commit; then new pending state applies and inert entries prune.
+        assert cs.surface_is_hdr(500u64)
+        cs.commit_surface(500u64)
+        assert !cs.surface_is_hdr(500u64)
+        assert cs.surface_color_representation(500u64) is .Some(vein.render.YcbcrInfo { matrix: .Bt709, .. })
+        assert cs.surfaces.len() == 1u64
+        assert cs.surfaces[0].obj_id == 302u64
+        assert cs.repr_surfaces.len() == 1u64
+        assert cs.repr_surfaces[0].obj_id == 303u64
+        assert !cs.pending_surface_unsets.contains(500u64)
+        assert !cs.pending_repr_unsets.contains(500u64)
+
+        // Destroy without re-creation unsets committed color/repr at commit and prunes records.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_DESTROY, c1, 302u64, 0u64, 3u32, []))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_DESTROY, c1, 303u64, 0u64, 1u32, []))
+        assert cs.surface_color_representation(500u64) is .Some(vein.render.YcbcrInfo { matrix: .Bt709, .. })
+        cs.commit_surface(500u64)
+        assert cs.surfaces.is_empty()
+        assert cs.repr_surfaces.is_empty()
+        assert cs.surface_color_representation(500u64) is .None
+    }
+}
+
+test "color PQ stated luminances preserved and missing description get_information errors" {
+    provide { vein.VeinSys } {
+        let pq_stated = ImageDescription {
+            obj_id: 1u64,
+            kind: .Parametric,
+            identity: 3u32,
+            primaries_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+            tf_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
+            min_lum_0001: 2000u32,
+            max_lum: 4000u32,
+            ref_white: 203u32,
+            ready: true,
+            has_stated_luminances: true,
+        }
+        let (enc_max, target_max) = image_desc_info_luminances(pq_stated)
+        assert enc_max == 4000u32
+        assert target_max == 4000u32
+
+        let pq_unstated = ImageDescription { has_stated_luminances: false, ..pq_stated }
+        let (u_enc, u_target) = image_desc_info_luminances(pq_unstated)
+        assert u_enc == PQ_PEAK_CDM2
+        assert u_target == HDR_PEAK_LUMINANCE
+
+        let out_hdr = ImageDescription { kind: .OutputHdr, has_stated_luminances: false, ..pq_stated }
+        let (o_enc, o_target) = image_desc_info_luminances(out_hdr)
+        assert o_enc == PQ_PEAK_CDM2
+        assert o_target == HDR_PEAK_LUMINANCE
+
+        let cs = ColorState.new()
+        let mgr: u64 = 10u64
+        let c1: u64 = 101u64
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_PARAMETRIC_CREATOR, c1, mgr, 210u64, 3u32, []))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_NAMED, c1, 210u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES_NAMED, c1, 210u64, 0u64, 3u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_LUMINANCES, c1, 210u64, 0u64, 3u32, [vein.wl.RawArg.uint(2000u32), vein.wl.RawArg.uint(4000u32), vein.wl.RawArg.uint(203u32)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_CREATE, c1, 210u64, 220u64, 3u32, []))
+        assert cs.descriptions.len() == 1u64
+        let (d_enc, d_target) = image_desc_info_luminances(cs.descriptions[0])
+        assert d_enc == 4000u32
+        assert d_target == 4000u32
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_V1_GET_INFORMATION, c1, 220u64, 221u64, 1u32, []))
+        assert cs.last_error_count == 0u32
+
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_V1_GET_INFORMATION, c1, 9999u64, 222u64, 1u32, []))
+        assert cs.last_error_code == vein.proto.ENUM_WP_IMAGE_DESCRIPTION_V1_ERROR_NOT_READY
+        assert cs.last_error_count == 1u32
+        assert !color_test_has_desc(cs, 222u64)
+    }
+}
+
+test "color unassigned feedback HDR identity output_desc_identity and missing feedback failure" {
+    provide { vein.VeinSys } {
+        let cs = ColorState.new()
+        let mgr: u64 = 10u64
+        let c1: u64 = 101u64
+
+        // Feedback on an unassigned surface (no surface_outputs mapping, so fb_oid == 0).
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE_FEEDBACK, c1, mgr, 400u64, 3u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(500u64)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_OUTPUT, c1, mgr, 401u64, 3u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(901u64)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_OUTPUT, c1, mgr, 402u64, 3u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(902u64)]))
+
+        cs.set_output_hdr(901u64, true)
+        cs.set_output_hdr(902u64, true)
+        assert cs.feedback_surfaces[0].last_identity == cs.hdr_identity
+
+        // Turning off 1 of 2 HDR outputs keeps fb_oid == 0 on the shared HDR identity.
+        cs.set_output_hdr(901u64, false)
+        assert cs.is_output_hdr(0u64)
+        assert cs.feedback_surfaces[0].last_identity == cs.hdr_identity
+        assert cs.feedback_surfaces[0].last_identity != cs.sdr_identity
+
+        // output_desc_identity stays on shared sdr/hdr identities for output and feedback requests.
+        cs.set_output_hdr(902u64, false)
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_OUTPUT_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_OUTPUT_V1_GET_IMAGE_DESCRIPTION, c1, 402u64, 403u64, 3u32, []))
+        assert (cs.output_desc_identity.get_cloned(902u64) ?? 0u32) == cs.sdr_identity
+        cs.set_output_hdr(901u64, true)
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_OUTPUT_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_OUTPUT_V1_GET_IMAGE_DESCRIPTION, c1, 401u64, 404u64, 3u32, []))
+        assert (cs.output_desc_identity.get_cloned(901u64) ?? 0u32) == cs.hdr_identity
+
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE_FEEDBACK, c1, mgr, 405u64, 3u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(600u64)]))
+        cs.surface_outputs.insert(600u64, 901u64)
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_GET_PREFERRED, c1, 405u64, 406u64, 3u32, []))
+        assert cs.feedback_surfaces[1].last_identity == cs.hdr_identity
+        assert (cs.output_desc_identity.get_cloned(901u64) ?? 0u32) == cs.hdr_identity
+
+        // Missing feedback object emits a failed image description with CAUSE_UNSUPPORTED.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_GET_PREFERRED, c1, 5555u64, 7777u64, 3u32, []))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_GET_PREFERRED_PARAMETRIC, c1, 5556u64, 7778u64, 3u32, []))
+        assert color_test_has_desc(cs, 7777u64)
+        assert color_test_has_desc(cs, 7778u64)
+        for d in cs.descriptions {
+            if d.obj_id == 7777u64 || d.obj_id == 7778u64 {
+                assert !d.ready
+                assert d.identity == 0u32
+            }
+        }
+    }
+}
+
+test "color SET_MAX_CLL and SET_MAX_FALL missing creator returns false and duplicate errors" {
+    provide { vein.VeinSys } {
+        let cs = ColorState.new()
+        assert !cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_CLL, 1u64, 8888u64, 0u64, 3u32, [vein.wl.RawArg.uint(1000u32)]))
+        assert !cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_FALL, 1u64, 8888u64, 0u64, 3u32, [vein.wl.RawArg.uint(500u32)]))
+        assert cs.last_error_count == 0u32
+
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_PARAMETRIC_CREATOR, 1u64, 10u64, 70u64, 3u32, []))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_CLL, 1u64, 70u64, 0u64, 3u32, [vein.wl.RawArg.uint(1000u32)]))
+        assert cs.creators[0].has_max_cll
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_CLL, 1u64, 70u64, 0u64, 3u32, [vein.wl.RawArg.uint(900u32)]))
+        assert cs.last_error_code == vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_ALREADY_SET
+
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_FALL, 1u64, 70u64, 0u64, 3u32, [vein.wl.RawArg.uint(500u32)]))
+        assert cs.creators[0].has_max_fall
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_FALL, 1u64, 70u64, 0u64, 3u32, [vein.wl.RawArg.uint(400u32)]))
+        assert cs.last_error_code == vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_ALREADY_SET
     }
 }
