@@ -1,0 +1,502 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit test matrices for key/button binding parsing and matching, plus
+/// edge-case coverage for the ANR ping/pong liveness watchdog.
+namespace artery.tests
+
+priv fn action_kind(act: artery.input.binding.Action) -> str {
+    match act {
+        .Exec(_) => "exec"
+        .Close => "close"
+        .Exit => "exit"
+        .Focus(_) => "focus"
+        .Reload => "reload"
+        .Mode(_) => "mode"
+        .Appearance => "appearance"
+        .Lock => "lock"
+        .Blank => "blank"
+        .LockBlank => "lock-blank"
+        .GameMode => "game-mode"
+        .Background => "background"
+        .MagnifyStep(_) => "magnify"
+        .Volume { .. } => "volume"
+        .Brightness(_) => "brightness"
+        .Shell(_) => "shell"
+    }
+}
+
+priv fn assert_chord_ok(chord: str, want_mods: u32, want_key: str) {
+    let parsed = artery.input.binding.parse_chord(chord)
+    assert parsed is .Ok(_)
+    if parsed is .Ok((mods, key)) {
+        assert mods == want_mods
+        assert key == want_key
+    }
+}
+
+priv fn assert_chord_err(chord: str) {
+    let parsed = artery.input.binding.parse_chord(chord)
+    assert parsed is .Err(_)
+}
+
+test "binding parse_chord modifier aliases, trimming, and error matrix" {
+    let mod_shift = artery.input.binding.MOD_SHIFT
+    let mod_ctrl = artery.input.binding.MOD_CTRL
+    let mod_alt = artery.input.binding.MOD_ALT
+    let mod_logo = artery.input.binding.MOD_LOGO
+
+    // Shift aliases (case-sensitive pair supported by parse_chord).
+    assert_chord_ok("Shift+a", mod_shift, "a")
+    assert_chord_ok("shift+a", mod_shift, "a")
+    // Control aliases.
+    assert_chord_ok("Control+a", mod_ctrl, "a")
+    assert_chord_ok("Ctrl+a", mod_ctrl, "a")
+    assert_chord_ok("ctrl+a", mod_ctrl, "a")
+    // Alt aliases.
+    assert_chord_ok("Alt+a", mod_alt, "a")
+    assert_chord_ok("Mod1+a", mod_alt, "a")
+    assert_chord_ok("alt+a", mod_alt, "a")
+    // Super/Logo aliases.
+    assert_chord_ok("Super+a", mod_logo, "a")
+    assert_chord_ok("Mod4+a", mod_logo, "a")
+    assert_chord_ok("Logo+a", mod_logo, "a")
+    assert_chord_ok("logo+a", mod_logo, "a")
+
+    // Combined modifiers OR into the bitmask and order does not matter.
+    let all_mods = mod_shift | mod_ctrl | mod_alt | mod_logo
+    assert_chord_ok("Mod4+Shift+Control+Alt+x", all_mods, "x")
+    assert_chord_ok("alt+Super+ctrl+shift+x", all_mods, "x")
+    assert_chord_ok("Mod4+Shift+Return", mod_logo | mod_shift, "Return")
+
+    // Whitespace around tokens is trimmed; modifier names with surrounding spaces still alias.
+    assert_chord_ok("  Mod4 + Shift + Return  ", mod_logo | mod_shift, "Return")
+    assert_chord_ok("\tCtrl +\talt + d\n", mod_ctrl | mod_alt, "d")
+    assert_chord_ok("Logo+plus", mod_logo, "plus")
+
+    // Empty, separator-only, and whitespace-only chords have no key.
+    assert_chord_err("")
+    assert_chord_err("   ")
+    assert_chord_err("\t\n")
+    assert_chord_err("+")
+    assert_chord_err("++")
+    // Modifier-only chords have no key.
+    assert_chord_err("Mod4")
+    assert_chord_err("Shift")
+    assert_chord_err("shift")
+    assert_chord_err("Ctrl+Alt")
+    assert_chord_err("Mod4+Shift+")
+    assert_chord_err("+Mod4")
+    // Whitespace/control-only trailing token after a valid modifier still lacks a key.
+    assert_chord_err("Mod4+ \t")
+    assert_chord_err("Ctrl+\n ")
+    // Bare "Ctrl" is a modifier alias, not a key, so it errors.
+    assert_chord_err("Ctrl")
+}
+
+test "binding keysym_matches folds only single ASCII letter case" {
+    // Exact matches always succeed, including literal '+' and named keys.
+    assert artery.input.binding.keysym_matches("q", "q")
+    assert artery.input.binding.keysym_matches("Return", "Return")
+    assert artery.input.binding.keysym_matches("+", "+")
+    assert artery.input.binding.keysym_matches("", "")
+    // Single ASCII letters fold case in both directions.
+    assert artery.input.binding.keysym_matches("Q", "q")
+    assert artery.input.binding.keysym_matches("q", "Q")
+    assert artery.input.binding.keysym_matches("A", "a")
+    assert artery.input.binding.keysym_matches("z", "Z")
+    // Named and multi-byte/multi-char keysyms require exact equality.
+    assert !artery.input.binding.keysym_matches("Return", "return")
+    assert !artery.input.binding.keysym_matches("return", "Return")
+    assert !artery.input.binding.keysym_matches("Retur", "Return")
+    assert !artery.input.binding.keysym_matches("ab", "AB")
+    assert !artery.input.binding.keysym_matches("AB", "ab")
+    // Only ASCII letters fold; punctuation and non-letter single chars stay exact.
+    assert !artery.input.binding.keysym_matches("-", "_")
+    assert !artery.input.binding.keysym_matches("+", "plus")
+    assert !artery.input.binding.keysym_matches("1", "2")
+}
+
+test "binding match_key skips pointer bindings, honors modes, lock, and modifiers" {
+    let mod_shift = artery.input.binding.MOD_SHIFT
+    let mod_ctrl = artery.input.binding.MOD_CTRL
+    let mod_logo = artery.input.binding.MOD_LOGO
+
+    let bindings: Vec<artery.input.binding.Binding> = [
+        artery.input.binding.Binding {
+            modifiers: mod_logo, keysym: "Return", action: .Exec("foot"),
+            mode: "", allow_locked: false,
+        },
+        artery.input.binding.Binding {
+            modifiers: mod_logo, keysym: "q", action: .Close,
+            mode: "", allow_locked: false,
+        },
+        artery.input.binding.Binding {
+            modifiers: mod_logo | mod_shift, keysym: "Escape", action: .Lock,
+            mode: "custom", allow_locked: true,
+        },
+        artery.input.binding.Binding {
+            modifiers: mod_ctrl, keysym: "F1", action: .Reload,
+            mode: "default", allow_locked: true,
+        },
+        artery.input.binding.Binding {
+            modifiers: 0u32, keysym: "F2", action: .Appearance,
+            mode: "", allow_locked: true,
+        },
+        // Pointer bindings must be ignored by match_key, even with empty keysym.
+        artery.input.binding.Binding {
+            modifiers: 0u32, keysym: "", button: .Some(1u32), action: .Close,
+            mode: "", allow_locked: true,
+        },
+        artery.input.binding.Binding {
+            modifiers: 0u32, keysym: "", wheel: .Some(.Up), action: .Lock,
+            mode: "", allow_locked: true,
+        },
+    ]
+    let b = bindings.view_of()
+
+    // Basic key match with exact modifier mask.
+    let r_exec = artery.input.binding.match_key(b, "", mod_logo, "Return", false)
+    assert r_exec is .Some(_)
+    if r_exec is .Some(act) { assert action_kind(act) == "exec" }
+
+    // Single-letter case folding works through match_key.
+    let r_close = artery.input.binding.match_key(b, "", mod_logo, "Q", false)
+    assert r_close is .Some(_)
+    if r_close is .Some(act) { assert action_kind(act) == "close" }
+
+    // Button/wheel bindings are skipped: neither their button nor empty keysym matches.
+    assert artery.input.binding.match_key(b, "", 0u32, "", false).is_none()
+    assert artery.input.binding.match_key(b, "", 0u32, "Return", false).is_none()
+
+    // Modifier bitmask is exact equality: missing or extra bits never match.
+    assert artery.input.binding.match_key(b, "", mod_logo | mod_shift, "Return", false).is_none()
+    assert artery.input.binding.match_key(b, "custom", mod_logo, "Escape", false).is_none()
+    assert artery.input.binding.match_key(b, "custom", mod_logo | mod_shift | mod_ctrl, "Escape", false).is_none()
+    let r_lock = artery.input.binding.match_key(b, "custom", mod_logo | mod_shift, "Escape", false)
+    assert r_lock is .Some(_)
+    if r_lock is .Some(act) { assert action_kind(act) == "lock" }
+
+    // '' and 'default' mode names are equivalent in both directions.
+    let r_default_as_empty = artery.input.binding.match_key(b, "default", mod_logo, "Return", false)
+    assert r_default_as_empty is .Some(_)
+    if r_default_as_empty is .Some(act) { assert action_kind(act) == "exec" }
+    let r_empty_as_default = artery.input.binding.match_key(b, "", mod_ctrl, "F1", false)
+    assert r_empty_as_default is .Some(_)
+    if r_empty_as_default is .Some(act) { assert action_kind(act) == "reload" }
+    let r_explicit_default = artery.input.binding.match_key(b, "default", mod_ctrl, "F1", false)
+    assert r_explicit_default is .Some(_)
+    if r_explicit_default is .Some(act) { assert action_kind(act) == "reload" }
+
+    // Custom active mode does not match bindings scoped to '' or 'default'.
+    assert artery.input.binding.match_key(b, "custom", mod_logo, "Return", false).is_none()
+    assert artery.input.binding.match_key(b, "custom", mod_ctrl, "F1", false).is_none()
+    // A 'default'-scoped binding does not match an unrelated custom mode.
+    assert artery.input.binding.match_key(b, "other", mod_ctrl, "F1", false).is_none()
+
+    // locked && !allow_locked suppresses non-exempt bindings.
+    assert artery.input.binding.match_key(b, "", mod_logo, "Return", true).is_none()
+    assert artery.input.binding.match_key(b, "", mod_logo, "q", true).is_none()
+    // allow_locked bindings remain active while locked.
+    let r_locked_exempt = artery.input.binding.match_key(b, "custom", mod_logo | mod_shift, "Escape", true)
+    assert r_locked_exempt is .Some(_)
+    if r_locked_exempt is .Some(act) { assert action_kind(act) == "lock" }
+    let r_locked_default = artery.input.binding.match_key(b, "", mod_ctrl, "F1", true)
+    assert r_locked_default is .Some(_)
+    if r_locked_default is .Some(act) { assert action_kind(act) == "reload" }
+}
+
+test "binding match_button wheel exclusion, mode, lock, and modifier equality" {
+    let mod_alt = artery.input.binding.MOD_ALT
+    let mod_logo = artery.input.binding.MOD_LOGO
+
+    let bindings: Vec<artery.input.binding.Binding> = [
+        artery.input.binding.Binding {
+            modifiers: mod_logo, keysym: "", button: .Some(1u32), action: .Close,
+            mode: "", allow_locked: false,
+        },
+        artery.input.binding.Binding {
+            modifiers: mod_alt, keysym: "", button: .Some(3u32), action: .Mode("custom"),
+            mode: "custom", allow_locked: true,
+        },
+        artery.input.binding.Binding {
+            modifiers: 0u32, keysym: "", button: .Some(2u32), action: .Reload,
+            mode: "default", allow_locked: true,
+        },
+        // Wheel-only binding must never satisfy match_button.
+        artery.input.binding.Binding {
+            modifiers: 0u32, keysym: "", wheel: .Some(.Down), action: .Lock,
+            mode: "", allow_locked: true,
+        },
+        // Key-only binding must never satisfy match_button.
+        artery.input.binding.Binding {
+            modifiers: 0u32, keysym: "Return", action: .Exit,
+            mode: "", allow_locked: true,
+        },
+    ]
+    let b = bindings.view_of()
+
+    let r_left = artery.input.binding.match_button(b, "", mod_logo, 1u32, false)
+    assert r_left is .Some(_)
+    if r_left is .Some(act) { assert action_kind(act) == "close" }
+    // Wrong button or modifier mask does not match.
+    assert artery.input.binding.match_button(b, "", mod_logo, 2u32, false).is_none()
+    assert artery.input.binding.match_button(b, "", mod_logo | mod_alt, 1u32, false).is_none()
+    assert artery.input.binding.match_button(b, "", 0u32, 1u32, false).is_none()
+    // Wheel-only binding ignored for any button number.
+    assert artery.input.binding.match_button(b, "", 0u32, 4u32, false).is_none()
+    assert artery.input.binding.match_button(b, "", 0u32, 5u32, false).is_none()
+
+    // '' == 'default' equivalence works for button bindings too.
+    let r_default = artery.input.binding.match_button(b, "", 0u32, 2u32, false)
+    assert r_default is .Some(_)
+    if r_default is .Some(act) { assert action_kind(act) == "reload" }
+    let r_reverse = artery.input.binding.match_button(b, "default", mod_logo, 1u32, false)
+    assert r_reverse is .Some(_)
+    if r_reverse is .Some(act) { assert action_kind(act) == "close" }
+
+    // Custom mode scoping and allow_locked.
+    let r_custom = artery.input.binding.match_button(b, "custom", mod_alt, 3u32, false)
+    assert r_custom is .Some(_)
+    if r_custom is .Some(act) { assert action_kind(act) == "mode" }
+    assert artery.input.binding.match_button(b, "", mod_alt, 3u32, false).is_none()
+    assert artery.input.binding.match_button(b, "other", mod_alt, 3u32, false).is_none()
+
+    // locked && !allow_locked skips button 1.
+    assert artery.input.binding.match_button(b, "", mod_logo, 1u32, true).is_none()
+    // allow_locked buttons still match while locked.
+    let r_locked_custom = artery.input.binding.match_button(b, "custom", mod_alt, 3u32, true)
+    assert r_locked_custom is .Some(_)
+    if r_locked_custom is .Some(act) { assert action_kind(act) == "mode" }
+    let r_locked_default = artery.input.binding.match_button(b, "default", 0u32, 2u32, true)
+    assert r_locked_default is .Some(_)
+    if r_locked_default is .Some(act) { assert action_kind(act) == "reload" }
+}
+
+test "anr watchdog constants and tick rate-limit including same-ms ticks" {
+    assert artery.input.anr.PING_INTERVAL_MS == 1_000u64
+    assert artery.input.anr.ANR_TIMEOUT_MS == 5_000u64
+    assert artery.input.anr.ANR_GRACE_MS == 10_000u64
+
+    let wd = artery.input.anr.AnrWatchdog.new()
+    let views: Vec<artery.state.views.View> = [
+        artery.state.views.View { id: 1u32, mapped: true },
+    ]
+    let v = views.view_of()
+
+    // First tick at t=1000 pings the mapped view.
+    let f1 = wd.tick(v, false, 1_000)
+    assert f1.is_empty()
+    assert wd.last_round_ms == 1_000
+    assert wd.pending.lookup(1u32) == .Some(1_000)
+
+    // Same-millisecond tick is not blocked by the strict `< PING_INTERVAL_MS` guard,
+    // but does not overwrite the original pending timestamp either (elapsed 0 => Wait).
+    let f_same = wd.tick(v, false, 1_000)
+    assert f_same.is_empty()
+    assert wd.last_round_ms == 1_000
+    assert wd.pending.lookup(1u32) == .Some(1_000)
+
+    // A tick 999ms later is suppressed and leaves last_round_ms untouched.
+    let f_early = wd.tick(v, false, 1_999)
+    assert f_early.is_empty()
+    assert wd.last_round_ms == 1_000
+
+    // Suppression also skips newly-mapped views (no ping recorded while throttled).
+    let views2: Vec<artery.state.views.View> = [
+        artery.state.views.View { id: 1u32, mapped: true },
+        artery.state.views.View { id: 2u32, mapped: true },
+    ]
+    let _ = wd.tick(views2.view_of(), false, 1_999)
+    assert wd.pending.lookup(2u32) == .None
+    assert wd.last_round_ms == 1_000
+
+    // Exactly PING_INTERVAL_MS later is allowed and pings the new view.
+    let f_open = wd.tick(views2.view_of(), false, 2_000)
+    assert f_open.is_empty()
+    assert wd.last_round_ms == 2_000
+    assert wd.pending.lookup(2u32) == .Some(2_000)
+    assert wd.pending.lookup(1u32) == .Some(1_000)
+}
+
+test "anr watchdog clock rollback rewinds last_round without flagging" {
+    let wd = artery.input.anr.AnrWatchdog.new()
+    let views: Vec<artery.state.views.View> = [
+        artery.state.views.View { id: 4u32, mapped: true },
+    ]
+    let v = views.view_of()
+
+    let _ = wd.tick(v, false, 5_000)
+    assert wd.last_round_ms == 5_000
+    assert wd.pending.lookup(4u32) == .Some(5_000)
+
+    // now_ms < last_round_ms is NOT treated as throttled: the round executes and rewinds.
+    let rollback = wd.tick(v, false, 4_000)
+    assert rollback.is_empty()
+    assert wd.last_round_ms == 4_000
+    // Pending timestamp is in the future of now_ms; decide_step clamps elapsed to 0 (Wait).
+    assert wd.pending.lookup(4u32) == .Some(5_000)
+    assert wd.flagged.lookup(4u32) == .None
+
+    // Subsequent 900ms delta is throttled relative to the rewound timestamp.
+    let throttled = wd.tick(v, false, 4_900)
+    assert throttled.is_empty()
+    assert wd.last_round_ms == 4_000
+
+    // A later timestamp past the timeout proceeds and flags the silent view.
+    let flagged = wd.tick(v, false, 10_000)
+    assert flagged.len() == 1
+    assert flagged[0] == 4u32
+    assert wd.pending.lookup(4u32) == .Some(5_000)
+    assert wd.flagged.lookup(4u32) == .Some(10_000)
+}
+
+test "anr watchdog enabled=false suppression and locked pause/resume" {
+    let views: Vec<artery.state.views.View> = [
+        artery.state.views.View { id: 9u32, mapped: true },
+    ]
+    let v = views.view_of()
+
+    // enabled=false returns empty without advancing last_round_ms or recording pings.
+    let disabled = artery.input.anr.AnrWatchdog.new()
+    disabled.enabled = false
+    let off = disabled.tick(v, false, 20_000)
+    assert off.is_empty()
+    assert disabled.last_round_ms == 0u64
+    assert disabled.pending.lookup(9u32) == .None
+    assert disabled.flagged.lookup(9u32) == .None
+
+    // locked=true pauses a running watchdog without advancing last_round_ms.
+    let wd = artery.input.anr.AnrWatchdog.new()
+    let _ = wd.tick(v, false, 1_000)
+    assert wd.pending.lookup(9u32) == .Some(1_000)
+    assert wd.last_round_ms == 1_000
+
+    let paused1 = wd.tick(v, true, 10_000)
+    assert paused1.is_empty()
+    assert wd.last_round_ms == 1_000
+    assert wd.pending.lookup(9u32) == .Some(1_000)
+    assert wd.flagged.lookup(9u32) == .None
+
+    // A second locked tick also leaves the elapsed state untouched.
+    let paused2 = wd.tick(v, true, 30_000)
+    assert paused2.is_empty()
+    assert wd.last_round_ms == 1_000
+    assert wd.pending.lookup(9u32) == .Some(1_000)
+    assert wd.flagged.lookup(9u32) == .None
+
+    // Resuming unlocked runs the round and flags the view since timeout elapsed.
+    let resumed = wd.tick(v, false, 10_000)
+    assert resumed.len() == 1
+    assert resumed[0] == 9u32
+    assert wd.pending.lookup(9u32) == .Some(1_000)
+    assert wd.flagged.lookup(9u32) == .Some(10_000)
+    assert wd.last_round_ms == 10_000
+}
+
+test "anr watchdog ignores unmapped and X11 views" {
+    let wd = artery.input.anr.AnrWatchdog.new()
+    let views: Vec<artery.state.views.View> = [
+        artery.state.views.View { id: 1u32, mapped: false },
+        artery.state.views.View { id: 2u32, mapped: true, is_x11: true },
+        artery.state.views.View { id: 3u32, mapped: true, is_x11: false },
+    ]
+    let v = views.view_of()
+
+    let f = wd.tick(v, false, 2_000)
+    assert f.is_empty()
+    assert wd.pending.lookup(1u32) == .None
+    assert wd.pending.lookup(2u32) == .None
+    assert wd.pending.lookup(3u32) == .Some(2_000)
+    assert wd.flagged.lookup(1u32) == .None
+    assert wd.flagged.lookup(2u32) == .None
+
+    // Even after the timeout window, only the mapped Wayland view is flagged.
+    let f2 = wd.tick(v, false, 10_000)
+    assert f2.len() == 1
+    assert f2[0] == 3u32
+    assert wd.flagged.lookup(1u32) == .None
+    assert wd.flagged.lookup(2u32) == .None
+    assert wd.flagged.lookup(3u32) == .Some(10_000)
+}
+
+test "anr watchdog on_pong clears both pending and flagged maps" {
+    let wd = artery.input.anr.AnrWatchdog.new()
+    let views: Vec<artery.state.views.View> = [
+        artery.state.views.View { id: 7u32, mapped: true },
+    ]
+    let v = views.view_of()
+
+    let _ = wd.tick(v, false, 1_000)
+    let flagged = wd.tick(v, false, 6_000)
+    assert flagged.len() == 1
+    assert flagged[0] == 7u32
+    assert wd.pending.lookup(7u32) == .Some(1_000)
+    assert wd.flagged.lookup(7u32) == .Some(6_000)
+
+    // on_pong removes the view from both maps.
+    wd.on_pong(7u32)
+    assert wd.pending.lookup(7u32) == .None
+    assert wd.flagged.lookup(7u32) == .None
+
+    // Pong for an unknown view id is a harmless no-op.
+    wd.on_pong(999u32)
+    assert wd.pending.lookup(7u32) == .None
+    assert wd.flagged.lookup(7u32) == .None
+    assert wd.pending.lookup(999u32) == .None
+
+    // After pong, a fresh tick pings again instead of reviving the old pending timestamp.
+    let rearmed = wd.tick(v, false, 7_000)
+    assert rearmed.is_empty()
+    assert wd.pending.lookup(7u32) == .Some(7_000)
+}
+
+test "anr watchdog Flag to AutoWait cleanup and re-ping cycle" {
+    let wd = artery.input.anr.AnrWatchdog.new()
+    let views: Vec<artery.state.views.View> = [
+        artery.state.views.View { id: 5u32, mapped: true },
+    ]
+    let v = views.view_of()
+
+    // t=1000: Ping records pending_since=1000.
+    let _ = wd.tick(v, false, 1_000)
+    assert wd.pending.lookup(5u32) == .Some(1_000)
+    assert wd.flagged.lookup(5u32) == .None
+
+    // t=5999: 4999ms elapsed (< TIMEOUT 5000) => Wait, still not flagged.
+    let wait = wd.tick(v, false, 5_999)
+    assert wait.is_empty()
+    assert wd.pending.lookup(5u32) == .Some(1_000)
+    assert wd.flagged.lookup(5u32) == .None
+
+    // t=6999: 5999ms elapsed (>= TIMEOUT 5000) => Flag, returned once as newly flagged.
+    let flagged = wd.tick(v, false, 6_999)
+    assert flagged.len() == 1
+    assert flagged[0] == 5u32
+    assert wd.flagged.lookup(5u32) == .Some(6_999)
+    assert wd.pending.lookup(5u32) == .Some(1_000)
+
+    // t=7999: flagged only 1000ms ago => Flagged (suppressed, not re-returned).
+    let still_flagged = wd.tick(v, false, 7_999)
+    assert still_flagged.is_empty()
+    assert wd.flagged.lookup(5u32) == .Some(6_999)
+    assert wd.pending.lookup(5u32) == .Some(1_000)
+
+    // t=16999: 10000ms since flag (>= GRACE 10000) => AutoWait clears both maps.
+    let autowait = wd.tick(v, false, 16_999)
+    assert autowait.is_empty()
+    assert wd.flagged.lookup(5u32) == .None
+    assert wd.pending.lookup(5u32) == .None
+    assert wd.last_round_ms == 16_999
+
+    // t=17999: clean state => Ping again with a fresh pending timestamp.
+    let re_ping = wd.tick(v, false, 17_999)
+    assert re_ping.is_empty()
+    assert wd.pending.lookup(5u32) == .Some(17_999)
+    assert wd.flagged.lookup(5u32) == .None
+
+    // t=22999: another 5000ms elapsed => Flag again with the new flag timestamp.
+    let re_flag = wd.tick(v, false, 22_999)
+    assert re_flag.len() == 1
+    assert re_flag[0] == 5u32
+    assert wd.flagged.lookup(5u32) == .Some(22_999)
+    assert wd.pending.lookup(5u32) == .Some(17_999)
+}
