@@ -408,21 +408,25 @@ priv fn ArteryRuntime.send_wl_ptr_enter_motion(mut rt: ArteryRuntime, surf_id: u
     for i in 0..rt.wl_pointers.len() {
         let ptr = rt.wl_pointers[i]
         let pc = vein.VeinSys.wl_obj_client(ptr)
+        let sent_to_ptr = false
         if prev != surf_id {
             if prev != 0u64 && vein.VeinSys.wl_obj_client(prev) == pc {
                 vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(prev)], [])
                 let _ = rt.entered_pointers.remove(ptr)
                 rt.clear_pointer_enter_serial(ptr, pc)
+                sent_to_ptr = true
             }
             if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
                 vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_ENTER, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
                 rt.entered_pointers.insert(ptr, surf_id)
                 rt.note_pointer_enter_serial(ptr, pc, serial)
+                sent_to_ptr = true
             }
         } else if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
             vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_MOTION, [vein.wl.RawArg.uint(now_ms.to_u32()), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
+            sent_to_ptr = true
         }
-        if vein.VeinSys.wl_obj_version(ptr) >= 5u32 {
+        if sent_to_ptr && vein.VeinSys.wl_obj_version(ptr) >= 5u32 {
             vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_FRAME, [], [])
         }
     }
@@ -2697,13 +2701,18 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
         return
     }
     if req_type == "input.pointer" {
+        // Synthetic pointer injection is refused while either lock (built-in or ext_session_lock_v1) is active.
+        if rt.is_session_locked(state) { return }
         let .Some(px) = msg.x else { return }
         let .Some(py) = msg.y else { return }
+        if !is_finite_f64(px) || !is_finite_f64(py) { return }
         let old_x = state.input.pointer_x
         let old_y = state.input.pointer_y
-        state.input.move_pointer(px, py, now_ms)
-        let dx = px - old_x
-        let dy = py - old_y
+        // Honor zwp_confined_pointer_v1 region, window-rule confinement, and output layout bounds.
+        let (cx, cy) = rt.clamp_pointer_with_constraints(state, px, py)
+        state.input.move_pointer(cx, cy, now_ms)
+        let dx = cx - old_x
+        let dy = cy - old_y
         if rt.xw.locked_pointer_active {
             // Forward relative motion only to the locked/focused client (never broadcast).
             let fsurf = if rt.xw.locked_pointer_surface != 0u64 {
@@ -2725,27 +2734,18 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
             }
             return
         }
-        // Hit-test topmost mapped view under pointer.
-        let hit_surf: u64 = 0u64
-        let lx: f64 = 0.0
-        let ly: f64 = 0.0
-        let si = state.stack_order.len()
-        while si > 0u64 {
-            si -= 1u64
-            let vid = state.stack_order[si]
-            if state.views.find_index(vid) is .Some(vidx) {
-                let v = state.views.items[vidx]
-                if v.mapped && v.visible && v.surface_id != 0u64 {
-                    let rx = v.box_rect.x.to_f64()
-                    let ry = v.box_rect.y.to_f64()
-                    let rw = v.box_rect.width.to_f64()
-                    let rh = v.box_rect.height.to_f64()
-                    if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
-                        hit_surf = v.surface_id
-                        lx = px - rx
-                        ly = py - ry
-                        break
-                    }
+        // Full hit-test: session lock / builtin lock, layer-shell, shell overlays, OR windows, popups, views.
+        let hit_surf = rt.surface_under_point(state, cx, cy)
+        let lx: f64 = cx
+        let ly: f64 = cy
+        if hit_surf != 0u64 {
+            if rt.surface_layout_placement(state, hit_surf) is .Some((ox, oy, scale)) {
+                if scale > 0.0 && is_finite_f64(scale) {
+                    lx = (cx - ox) / scale
+                    ly = (cy - oy) / scale
+                } else {
+                    lx = cx - ox
+                    ly = cy - oy
                 }
             }
         }
@@ -2754,14 +2754,27 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
         return
     }
     if req_type == "input.button" {
+        if rt.is_session_locked(state) { return }
         let .Some(btn_u64) = msg.button else { return }
         let .Some(pressed) = ipc_pressed_flag(msg.pressed, msg.state) else { return }
+        // Deliver button events ONLY to the client holding pointer focus — never broadcast to background clients.
+        let ptr_surf = rt.pointer_wl_surface
+        if ptr_surf == 0u64 { return }
+        let target_client = vein.VeinSys.wl_obj_client(ptr_surf)
+        if target_client == 0u64 { return }
         let btn = btn_u64.to_u32()
         let serial = rt.next_serial()
         let bstate = if pressed { 1u32 } else { 0u32 }
         // Forward button ONLY — never synthesize motion while locked!
+        let sent_any = false
         for i in 0..rt.wl_pointers.len() {
             let ptr = rt.wl_pointers[i]
+            if vein.VeinSys.wl_obj_client(ptr) != target_client {
+                continue
+            }
+            if rt.entered_pointers.get_cloned(ptr) is .Some(entered_surf) {
+                if entered_surf != ptr_surf { continue }
+            }
             vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_BUTTON, [
                 vein.wl.RawArg.uint(serial),
                 vein.wl.RawArg.uint(now_ms.to_u32()),
@@ -2771,31 +2784,41 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
             if vein.VeinSys.wl_obj_version(ptr) >= 5u32 {
                 vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_FRAME, [], [])
             }
+            sent_any = true
         }
-        rt.display.flush()
+        if sent_any {
+            rt.display.flush()
+        }
         return
     }
     if req_type == "input.key" {
+        if rt.is_session_locked(state) { return }
         let .Some(kc_u64) = msg.keycode else { return }
         let .Some(pressed) = ipc_pressed_flag(msg.pressed, msg.state) else { return }
+        let target_surf = if rt.xw.last_kbd_surface != 0u64 { rt.xw.last_kbd_surface } else { rt.focused_wl_surface }
+        let target_client: u64 = if target_surf != 0u64 { vein.VeinSys.wl_obj_client(target_surf) } else { 0u64 }
+        if target_client == 0u64 { return }
         let kc = kc_u64.to_u32()
         let serial = rt.next_serial()
         let kstate = if pressed { 1u32 } else { 0u32 }
         // Keep FocusTarget.X11 intact — send wl_keyboard.key directly without any leave!
-        let target_surf = rt.xw.last_kbd_surface
-        let target_client: u64 = if target_surf != 0u64 { vein.VeinSys.wl_obj_client(target_surf) } else { rt.xw.xw_client_id }
+        // Scoped strictly to the target client's keyboards (never broadcast).
+        let sent_any = false
         for i in 0..rt.wl_keyboards.len() {
             let kbd = rt.wl_keyboards[i]
-            if target_client == 0u64 || vein.VeinSys.wl_obj_client(kbd) == target_client {
+            if vein.VeinSys.wl_obj_client(kbd) == target_client {
                 vein.wl.post_event(kbd, vein.proto.EV_WL_KEYBOARD_KEY, [
                     vein.wl.RawArg.uint(serial),
                     vein.wl.RawArg.uint(now_ms.to_u32()),
                     vein.wl.RawArg.uint(kc),
                     vein.wl.RawArg.uint(kstate),
                 ], [])
+                sent_any = true
             }
         }
-        rt.display.flush()
+        if sent_any {
+            rt.display.flush()
+        }
         return
     }
     if req_type == "shell.overlay" {
