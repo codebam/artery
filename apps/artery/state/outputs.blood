@@ -12,13 +12,19 @@ pub enum VrrMode {
 }
 
 pub fn VrrMode.from_str(s: str) -> VrrMode {
+    VrrMode.parse_strict(s) ?? .Off
+}
+
+/// Strict VRR mode parser: returns `.None` for unknown strings instead of coercing to `.Off`.
+pub fn VrrMode.parse_strict(s: str) -> Option<VrrMode> {
     match VrrMode.from_name(s) {
-        .Some(m) => m
+        .Some(m) => .Some(m)
         .None => match s {
-            "on" | "true" | "1" => .Always
-            "2" => .Fullscreen
-            "game_or_video" | "auto" | "3" => .GameOrVideo
-            _ => .Off
+            "off" | "false" | "0" => .Some(.Off)
+            "on" | "true" | "1" => .Some(.Always)
+            "2" => .Some(.Fullscreen)
+            "game_or_video" | "auto" | "3" => .Some(.GameOrVideo)
+            _ => .None
         }
     }
 }
@@ -178,17 +184,18 @@ pub fn plan_auto_hdr(
     if enabled {
         for i in 0..views.len() {
             let v = views[i]
-            if !v.mapped || v.minimized || !v.visible || !v.acked_fullscreen || !v.is_hdr_content || v.rule_no_auto_hdr {
+            if !v.mapped || (!v.placed && !v.fullscreen) || v.minimized || !v.visible || !v.acked_fullscreen || !v.is_hdr_content || v.rule_no_auto_hdr {
                 continue
             }
-            // Match output whose whole geometry is covered by this view.
+            // Match output whose whole non-empty geometry is covered by this view.
             let matched_any = false
             for j in 0..outputs.len() {
                 let o = outputs[j]
                 if !o.enabled || !o.hdr_capable {
                     continue
                 }
-                if artery.state.views.clip_covers(v.box_rect, o.logical_rect()) {
+                let area = o.logical_rect()
+                if !area.is_empty() && artery.state.views.clip_covers(v.box_rect, area) {
                     wanted.insert(o.name.clone(), v.id)
                     matched_any = true
                 }
@@ -201,7 +208,7 @@ pub fn plan_auto_hdr(
                     let tname = tkeys[ti]
                     if tracked.get_cloned(tname) == .Some(v.id) {
                         for j in 0..outputs.len() {
-                            if outputs[j].name == tname && outputs[j].enabled && outputs[j].hdr_capable {
+                            if outputs[j].name == tname && outputs[j].enabled && outputs[j].hdr_capable && !outputs[j].logical_rect().is_empty() {
                                 wanted.insert(tname.clone(), v.id)
                                 break
                             }
@@ -355,13 +362,28 @@ pub fn OutputManager.enabled_count(r#self: OutputManager) -> u64 {
 }
 
 pub fn OutputManager.mirror_source_name(r#self: OutputManager, name: str) -> str {
-    match r#self.find_index(name) {
-        .Some(idx) => match r#self.list[idx].mirror_of {
-            .Some(src) => src.clone()
-            .None => name.clone(),
+    let visited: Vec<str> = []
+    let cur = name.clone()
+    let steps: u64 = 0
+    while steps <= r#self.list.len() {
+        if visited.contains(cur) {
+            // Cycle: fall back to the original name deterministically.
+            return name.clone()
         }
-        .None => name.clone(),
+        visited.push(cur.clone())
+        let idx = match r#self.find_index(cur) {
+            .Some(i) => i
+            .None => return cur,
+        }
+        match r#self.list[idx].mirror_of {
+            .Some(src) => {
+                cur = src.clone()
+                steps += 1
+            }
+            .None => return cur,
+        }
     }
+    name.clone()
 }
 
 pub fn OutputManager.begin_provisional(mut r#self: OutputManager, name: str, now_ms: u64) {
@@ -468,17 +490,19 @@ pub fn OutputManager.desired_vrr(r#self: OutputManager, name: str, views: [arter
         return vrr_effective(out.vrr, false, false)
     }
     let area = out.logical_rect()
+    if area.is_empty() {
+        return false
+    }
     let has_fs: bool = false
     let has_gov: bool = false
     for i in 0..views.len() {
         let v = views[i]
-        if !v.mapped || !v.visible || v.minimized {
+        if !v.mapped || !v.placed || !v.visible || v.minimized {
             continue
         }
-        if v.box_rect.intersection(area) is .Some(_) {
-            if v.acked_fullscreen && artery.state.views.clip_covers(v.box_rect, area) {
-                has_fs = true
-            }
+        // GameOrVideo requires game/video content on the SAME covering fullscreen view.
+        if v.acked_fullscreen && artery.state.views.clip_covers(v.box_rect, area) {
+            has_fs = true
             if v.content == "game" || v.content == "video" {
                 has_gov = true
             }

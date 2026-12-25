@@ -154,9 +154,21 @@ pub fn dispatch(
                 }
             }
             let mode: artery.state.outputs.VrrMode = match (cur.opt_str("vrr") catch { std.json.Bad { .. } => .None }) {
-                .Some(s) => artery.state.outputs.VrrMode.from_str(s)
+                .Some(s) => match artery.state.outputs.VrrMode.parse_strict(s) {
+                    .Some(m) => m
+                    .None => {
+                        send_err(mut state, client_id, "output.vrr", "output.vrr: unknown vrr mode $s")
+                        return
+                    }
+                }
                 .None => match (cur.opt_str("mode") catch { std.json.Bad { .. } => .None }) {
-                    .Some(s) => artery.state.outputs.VrrMode.from_str(s)
+                    .Some(s) => match artery.state.outputs.VrrMode.parse_strict(s) {
+                        .Some(m) => m
+                        .None => {
+                            send_err(mut state, client_id, "output.vrr", "output.vrr: unknown vrr mode $s")
+                            return
+                        }
+                    }
                     .None => match (cur.opt_bool("enabled") catch { std.json.Bad { .. } => .None }) {
                         .Some(true) => artery.state.outputs.VrrMode.Always
                         .Some(false) => artery.state.outputs.VrrMode.Off
@@ -167,6 +179,10 @@ pub fn dispatch(
                         }
                     }
                 }
+            }
+            if mode.is_enabled() && !state.outputs.list[idx].vrr_capable {
+                send_err(mut state, client_id, "output.vrr", "output.vrr: output $name is not VRR capable")
+                return
             }
             state.outputs.list[idx].vrr = mode
             state.vrr_sync_pending = true
@@ -191,6 +207,10 @@ pub fn dispatch(
                     .None => !state.outputs.list[idx].hdr
                 }
             }
+            if want && !state.outputs.list[idx].hdr_capable {
+                send_err(mut state, client_id, "output.hdr", "output.hdr: no colour pipeline on $name (output is not HDR capable)")
+                return
+            }
             state.outputs.list[idx].hdr = want
             let target_name = state.outputs.list[idx].name.clone()
             let _ = state.outputs.auto_hdr_tracked.remove(target_name)
@@ -214,7 +234,11 @@ pub fn dispatch(
                     .None => match (cur.opt_str("state") catch { std.json.Bad { .. } => .None }) {
                         .Some("on") | .Some("true") | .Some("1") => true
                         .Some("off") | .Some("false") | .Some("0") => false
-                        _ => !state.outputs.list[idx].power
+                        .Some(other) => {
+                            send_err(mut state, client_id, "output.power", "output.power: unrecognized state $other")
+                            return
+                        }
+                        .None => !state.outputs.list[idx].power
                     }
                 }
             }
@@ -290,6 +314,14 @@ pub fn dispatch(
             }
             state.outputs.list = keep
             let _ = state.outputs.auto_hdr_tracked.remove(name)
+            let _ = state.outputs.vrr_applied.remove(name)
+            let keep_prov: Vec<artery.state.outputs.ProvisionalChange> = []
+            for i in 0..state.outputs.provisional.len() {
+                if state.outputs.provisional[i].output_name != name {
+                    keep_prov.push(state.outputs.provisional[i].clone())
+                }
+            }
+            state.outputs.provisional = keep_prov
             let has_active = false
             let has_primary = false
             for i in 0..state.outputs.list.len() {
@@ -395,13 +427,38 @@ pub fn dispatch(
                     }
                 }
             }
+            let req_hdr = cur.opt_bool("hdr") catch { std.json.Bad { .. } => .None }
+            if req_hdr == .Some(true) && !state.outputs.list[idx].hdr_capable {
+                send_err(mut state, client_id, "output.configure", "output.configure: output $name is not HDR capable")
+                return
+            }
+            let req_vrr: Option<artery.state.outputs.VrrMode> = match (cur.opt_str("vrr") catch { std.json.Bad { .. } => .None }) {
+                .Some(v) => match artery.state.outputs.VrrMode.parse_strict(v) {
+                    .Some(m) => .Some(m)
+                    .None => {
+                        send_err(mut state, client_id, "output.configure", "output.configure: unknown vrr mode $v")
+                        return
+                    }
+                }
+                .None => .None
+            }
+            if req_vrr is .Some(vm) {
+                if vm.is_enabled() && !state.outputs.list[idx].vrr_capable {
+                    send_err(mut state, client_id, "output.configure", "output.configure: output $name is not VRR capable")
+                    return
+                }
+            }
+            if (cur.opt_bool("adaptive_sync") catch { std.json.Bad { .. } => .None }) == .Some(true) && !state.outputs.list[idx].vrr_capable {
+                send_err(mut state, client_id, "output.configure", "output.configure: output $name is not VRR capable")
+                return
+            }
             state.outputs.begin_provisional(name, now_ms)
             if (cur.opt_bool("enabled") catch { std.json.Bad { .. } => .None }) is .Some(en) {
                 state.outputs.list[idx].enabled = en
                 state.outputs.list[idx].power = en
                 state.queue_drm_power(state.outputs.list[idx].name, en)
             }
-            if (cur.opt_bool("hdr") catch { std.json.Bad { .. } => .None }) is .Some(hdr) {
+            if req_hdr is .Some(hdr) {
                 state.outputs.list[idx].hdr = hdr
                 state.queue_drm_hdr(state.outputs.list[idx].name, hdr)
             }
@@ -409,8 +466,7 @@ pub fn dispatch(
             if (cur.opt_str("transform") catch { std.json.Bad { .. } => .None }) is .Some(tr) { state.outputs.list[idx].transform = tr }
             if (cur.opt_i64("x") catch { std.json.Bad { .. } => .None }) is .Some(x) { state.outputs.list[idx].x = x.to_i32() }
             if (cur.opt_i64("y") catch { std.json.Bad { .. } => .None }) is .Some(y) { state.outputs.list[idx].y = y.to_i32() }
-            if (cur.opt_str("vrr") catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                let vm = artery.state.outputs.VrrMode.from_str(v)
+            if req_vrr is .Some(vm) {
                 state.outputs.list[idx].vrr = vm
                 state.vrr_sync_pending = true
             } else if (cur.opt_bool("adaptive_sync") catch { std.json.Bad { .. } => .None }) is .Some(as_on) {
@@ -422,13 +478,39 @@ pub fn dispatch(
                 state.outputs.list[idx].mirror_of = if m.is_empty() { .None } else { .Some(m) }
             }
             if (cur.opt_str("icc") catch { std.json.Bad { .. } => .None }) is .Some(icc) {
-                state.outputs.list[idx].icc_path = if icc.is_empty() { .None } else { .Some(icc) }
-                state.outputs.list[idx].icc_generation += 1
+                let next_icc: Option<str> = if icc.is_empty() { .None } else { .Some(icc.clone()) }
+                if state.outputs.list[idx].icc_path != next_icc {
+                    state.outputs.list[idx].icc_path = next_icc
+                    state.outputs.list[idx].icc_generation += 1
+                }
             }
             if (cur.opt_field("mode") catch { std.json.Bad { .. } => .None }) is .Some(mode_obj) {
                 if (mode_obj.opt_u64("width") catch { std.json.Bad { .. } => .None }) is .Some(w) { if w > 0 && w <= 4_294_967_295 { state.outputs.list[idx].width = w.to_u32() } }
                 if (mode_obj.opt_u64("height") catch { std.json.Bad { .. } => .None }) is .Some(h) { if h > 0 && h <= 4_294_967_295 { state.outputs.list[idx].height = h.to_u32() } }
                 if (mode_obj.opt_u64("refresh") catch { std.json.Bad { .. } => .None }) is .Some(r) { if r > 0 && r <= 4_294_967_295 { state.outputs.list[idx].refresh_mhz = r.to_u32() } }
+            }
+            // Re-elect an enabled active output when the active output was disabled.
+            if (cur.opt_bool("enabled") catch { std.json.Bad { .. } => .None }) == .Some(false) {
+                if state.outputs.list[idx].active {
+                    state.outputs.list[idx].active = false
+                    state.outputs.list[idx].primary = false
+                }
+                let has_enabled_active = false
+                for i in 0..state.outputs.list.len() {
+                    if state.outputs.list[i].active && state.outputs.list[i].enabled {
+                        has_enabled_active = true
+                        break
+                    }
+                }
+                if !has_enabled_active {
+                    for i in 0..state.outputs.list.len() {
+                        if state.outputs.list[i].enabled && state.outputs.list[i].mirror_of.is_none() {
+                            let elect_name = state.outputs.list[i].name.clone()
+                            let _ = state.outputs.set_active(elect_name)
+                            break
+                        }
+                    }
+                }
             }
             state.auto_hdr_pending = true
             state.needs_render = true
