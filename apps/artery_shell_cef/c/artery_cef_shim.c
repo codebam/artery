@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -251,9 +252,9 @@ static int CEF_CALLBACK win_is_frameless(cef_window_delegate_t *self, cef_window
     return 1;
 }
 
-static int CEF_CALLBACK win_can_resize(cef_view_delegate_t *self, cef_view_t *view)
+static int CEF_CALLBACK win_can_resize(cef_window_delegate_t *self, cef_window_t *window)
 {
-    (void)self; (void)view;
+    (void)self; (void)window;
     return 1;
 }
 
@@ -386,10 +387,17 @@ static void CEF_CALLBACK bph_on_context_initialized(cef_browser_process_handler_
 
     cef_string_t url_str;
     memset(&url_str, 0, sizeof(url_str));
-    cef_string_from_utf8(b->url, strlen(b->url), &url_str);
+    if (b->url == NULL || b->url[0] == '\0' ||
+        !cef_string_from_utf8(b->url, strlen(b->url), &url_str)) {
+        fprintf(stderr, "artery_cef_shim: failed to convert browser URL from UTF-8\n");
+        cef_string_clear(&url_str);
+        client->base.base.release(&client->base.base);
+        return;
+    }
     cef_browser_view_t *view = cef_browser_view_create(&client->base, &url_str, &bs, NULL, NULL, NULL);
     cef_string_clear(&url_str);
     if (view == NULL) {
+        client->base.base.release(&client->base.base);
         return;
     }
 
@@ -403,7 +411,7 @@ static void CEF_CALLBACK bph_on_context_initialized(cef_browser_process_handler_
     wd->base.base.base.base.release = win_release;
     wd->base.base.base.base.has_one_ref = win_has_one_ref;
     wd->base.base.base.base.has_at_least_one_ref = win_has_at_least_one_ref;
-    wd->base.base.base.can_resize = win_can_resize;
+    wd->base.can_resize = win_can_resize;
     wd->base.is_frameless = win_is_frameless;
     wd->base.can_maximize = win_can_maximize;
     wd->base.can_minimize = win_can_minimize;
@@ -419,7 +427,7 @@ static void CEF_CALLBACK bph_on_context_initialized(cef_browser_process_handler_
 
     cef_window_t *win = cef_window_create_top_level(&wd->base);
     if (win != NULL) {
-        win->base.base.release(&win->base.base);
+        win->base.base.base.release(&win->base.base.base);
     }
 }
 
@@ -461,9 +469,61 @@ static cef_browser_process_handler_t *CEF_CALLBACK app_get_bph(cef_app_t *self)
     return NULL;
 }
 
+static int artery_cef_check_api_abi(void)
+{
+    const char *hash = cef_api_hash(CEF_API_VERSION, 0);
+    if (hash == NULL || strcmp(hash, CEF_API_HASH_PLATFORM) != 0) {
+        fprintf(stderr,
+                "artery_cef_shim: CEF API hash mismatch (expected %s, got %s); refusing ABI-incompatible libcef\n",
+                CEF_API_HASH_PLATFORM,
+                hash != NULL ? hash : "(null)");
+        return -EPROTONOSUPPORT;
+    }
+    return 0;
+}
+
+static int artery_cef_validate_main_args(int argc, char **argv)
+{
+    if (argc < 0) {
+        return -EINVAL;
+    }
+    if (argc > 0 && argv == NULL) {
+        return -EINVAL;
+    }
+    for (int i = 0; i < argc; i++) {
+        if (argv[i] == NULL) {
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+static int artery_cef_no_sandbox_opt_in(int argc, char **argv)
+{
+    const char *env = getenv("VIEWPORT_CEF_NO_SANDBOX");
+    if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) {
+        return 1;
+    }
+    if (argv != NULL) {
+        for (int i = 0; i < argc; i++) {
+            if (strcmp(argv[i], "--no-sandbox") == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int artery_cef_execute_process(int argc, char **argv)
 {
-    (void)cef_api_hash(CEF_API_VERSION_LAST, 0);
+    int arc_rc = artery_cef_validate_main_args(argc, argv);
+    if (arc_rc != 0) {
+        return arc_rc;
+    }
+    int abi_rc = artery_cef_check_api_abi();
+    if (abi_rc != 0) {
+        return abi_rc;
+    }
     cef_main_args_t args;
     args.argc = argc;
     args.argv = argv;
@@ -481,10 +541,17 @@ int artery_cef_run(
     ArteryCefRenderCrashCb on_crash,
     ArteryCefWindowClosedCb on_closed)
 {
-    if (url == NULL || cache_dir == NULL) {
+    if (url == NULL || url[0] == '\0' || cache_dir == NULL || cache_dir[0] == '\0') {
         return -EINVAL;
     }
-    (void)cef_api_hash(CEF_API_VERSION_LAST, 0);
+    int arc_rc = artery_cef_validate_main_args(argc, argv);
+    if (arc_rc != 0) {
+        return arc_rc;
+    }
+    int abi_rc = artery_cef_check_api_abi();
+    if (abi_rc != 0) {
+        return abi_rc;
+    }
 
     ArteryCefBph *bph = (ArteryCefBph *)calloc(1, sizeof(*bph));
     ArteryCefApp *app = (ArteryCefApp *)calloc(1, sizeof(*app));
@@ -523,14 +590,28 @@ int artery_cef_run(
     cef_settings_t settings;
     memset(&settings, 0, sizeof(settings));
     settings.size = sizeof(settings);
-    settings.no_sandbox = 1;
-    cef_string_from_utf8(cache_dir, strlen(cache_dir), &settings.root_cache_path);
-    cef_string_from_utf8(cache_dir, strlen(cache_dir), &settings.cache_path);
+    /* Sandbox stays enabled unless explicitly opted out via VIEWPORT_CEF_NO_SANDBOX=1
+     * or an explicit --no-sandbox entry in argv. */
+    settings.no_sandbox = artery_cef_no_sandbox_opt_in(argc, argv);
+    if (!cef_string_from_utf8(cache_dir, strlen(cache_dir), &settings.root_cache_path)) {
+        fprintf(stderr, "artery_cef_shim: failed to convert root_cache_path from UTF-8\n");
+        cef_string_clear(&settings.root_cache_path);
+        app->base.base.release(&app->base.base);
+        return -EINVAL;
+    }
+    if (!cef_string_from_utf8(cache_dir, strlen(cache_dir), &settings.cache_path)) {
+        fprintf(stderr, "artery_cef_shim: failed to convert cache_path from UTF-8\n");
+        cef_string_clear(&settings.root_cache_path);
+        cef_string_clear(&settings.cache_path);
+        app->base.base.release(&app->base.base);
+        return -EINVAL;
+    }
 
     int ok = cef_initialize(&args, &settings, &app->base, NULL);
     cef_string_clear(&settings.root_cache_path);
     cef_string_clear(&settings.cache_path);
     if (!ok) {
+        app->base.base.release(&app->base.base);
         return -EIO;
     }
 
