@@ -351,6 +351,7 @@
             blood build artery.shell.cef.main -o out-bin/artery-shell-cef
             blood build artery.shell.servoshell.main -o out-bin/artery-shell-servoshell
             blood build artery.test_helpers.main -o out-bin/artery-test-helpers
+            blood build artery.mcp.main -o out-bin/artery-mcp
             runHook postBuild
           '';
 
@@ -408,6 +409,8 @@ EOF
               mkdir -p $out/bin $out/share
               cp ${arteryBin}/bin/artery $out/bin/artery
               ln -sf artery $out/bin/viewport
+              cp ${arteryBin}/bin/artery-mcp $out/bin/artery-mcp
+              ln -sf artery-mcp $out/bin/viewport-mcp
 
               mkdir -p $out/share/viewport
               cp -r ${viewportAssets}/data/shell $out/share/viewport/shell

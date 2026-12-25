@@ -1,0 +1,146 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Unit and live socketpair integration tests for `artery_mcp`.
+namespace artery.mcp;
+
+priv fn read_ndjson_line(fd: i32, mut reader: artery.bridge.LineReader) -> str needs { artery.bridge.BridgeSys } {
+    let buf: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    let got_n = std.ffi.CSize.from_u64(0u64)
+    for _ in 0..200 {
+        if reader.next_line(false) is .Line(line) {
+            return line
+        }
+        let rc = artery.bridge.read_fd_chunk(fd, mut buf, mut got_n)
+        if rc == artery.bridge.LINE_OK {
+            let _ = reader.feed(buf[0..got_n.to_u64()])
+            if reader.next_line(false) is .Line(line) {
+                return line
+            }
+        }
+    }
+    ""
+}
+
+test "query_target_name_round_trip" {
+    let all: [QueryTarget; 5] = [.Views, .Outputs, .Config, .Lock, .Session]
+    let expected: [str; 5] = ["views", "outputs", "config", "lock", "session"]
+    for i in 0..5 {
+        let name = std.Name.name(all[i])
+        assert name == expected[i]
+        let parsed: Option<QueryTarget> = std.FromName.from_name(name)
+        assert parsed == .Some(all[i])
+    }
+    let bad: Option<QueryTarget> = std.FromName.from_name("unknown")
+    assert bad is .None
+}
+
+test "cli_parsing" {
+    let empty: Vec<str> = []
+    let o0 = parse_cli(empty.view_of())
+    assert o0 is .Ok(v) && !v.help && v.socket is .None
+
+    let args1: Vec<str> = ["--socket", "/tmp/a.sock"]
+    let o1 = parse_cli(args1.view_of())
+    assert o1 is .Ok(v) && v.socket == .Some("/tmp/a.sock")
+
+    let args2: Vec<str> = ["--socket=/tmp/b.sock"]
+    let o2 = parse_cli(args2.view_of())
+    assert o2 is .Ok(v) && v.socket == .Some("/tmp/b.sock")
+
+    let args3: Vec<str> = ["--help"]
+    let o3 = parse_cli(args3.view_of())
+    assert o3 is .Ok(v) && v.help
+
+    let args4: Vec<str> = ["--socket"]
+    assert parse_cli(args4.view_of()) is .Err(_)
+}
+
+test "socket_path_precedence" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        assert resolve_socket_path(.Some("/custom/explicit.sock")) == .Ok("/custom/explicit.sock")
+        let fallback = resolve_socket_path(.None)
+        match std.sys.Env.var("ARTERY_SOCKET") {
+            .Some(p) if !p.is_empty() => assert fallback == .Ok(p)
+            _ => match std.sys.Env.var("VIEWPORT_SOCKET") {
+                .Some(p) if !p.is_empty() => assert fallback == .Ok(p)
+                _ => match std.sys.Env.var("XDG_RUNTIME_DIR") {
+                    .Some(d) if !d.is_empty() => assert fallback is .Ok(s) && s.starts_with(d) && s.ends_with(".sock")
+                    _ => assert fallback is .Err(_)
+                }
+            }
+        }
+    }
+}
+
+test "mcp_initialize_ping_list_unknown" {
+    let server = jsonrpc.Server.new(McpHandler {})
+
+    let init_resp = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}")
+    assert init_resp is .Some(s) && s.contains("\"protocolVersion\":\"2025-06-18\"") && s.contains("\"name\":\"artery-mcp\"") && s.contains("\"version\":\"0.13.0\"")
+
+    let ping_resp = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
+    assert ping_resp == .Some("{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":2}")
+
+    let list_resp = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")
+    assert list_resp is .Some(s) && s.contains("\"artery_query\"") && s.contains("\"artery_send\"")
+
+    let notif = server.handle_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert notif is .None
+
+    let unknown = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope/method\"}")
+    assert unknown is .Some(s) && s.contains("-32601")
+}
+
+test "tool_call_invalid_args_returns_is_error" {
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        let server = jsonrpc.Server.new(McpHandler {})
+
+        let bad_target = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"artery_query\",\"arguments\":{\"target\":\"bogus\"}}}", "/nonexistent.sock", 200)
+        assert bad_target is .Some(s) && s.contains("\"isError\":true") && s.contains("unknown target")
+
+        let missing_type = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"artery_send\",\"arguments\":{\"request\":{}}}}", "/nonexistent.sock", 200)
+        assert missing_type is .Some(s) && s.contains("\"isError\":true") && s.contains("type")
+
+        let unknown_tool = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}", "/nonexistent.sock", 200)
+        assert unknown_tool is .Some(s) && s.contains("\"isError\":true") && s.contains("unknown tool")
+
+        let disconnected = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"artery_query\",\"arguments\":{\"target\":\"lock\"}}}", "/tmp/artery-mcp-does-not-exist-test.sock", 200)
+        assert disconnected is .Some(s) && s.contains("\"isError\":true") && s.contains("failed to connect")
+    }
+}
+
+test "live_socketpair_query_and_send" {
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        let (client_fd, server_fd) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(client_fd)
+        defer artery.bridge.close_fd(server_fd)
+        let srv_reader = artery.bridge.LineReader.new()
+
+        // Single-reply query (session.lock.query).
+        let lock_reply = "{\"type\":\"session.lock.state\",\"locked\":false,\"drawing\":false,\"generation\":0}\n"
+        let _ = artery.bridge.write_fd(server_fd, lock_reply)
+        let got_lock = exchange_fd(client_fd, QueryTarget.Lock.request_json(), QueryTarget.Lock.reply_mode(), 500)
+        assert got_lock == .Ok("{\"type\":\"session.lock.state\",\"locked\":false,\"drawing\":false,\"generation\":0}")
+        assert read_ndjson_line(server_fd, mut srv_reader) == "{\"type\":\"session.lock.query\"}"
+
+        // Multi-line snapshot query (view.query).
+        let snap = "{\"type\":\"view.open\",\"id\":1}\n{\"type\":\"artery.snapshot.complete\"}\n"
+        let _ = artery.bridge.write_fd(server_fd, snap)
+        let got_views = exchange_fd(client_fd, QueryTarget.Views.request_json(), QueryTarget.Views.reply_mode(), 500)
+        assert got_views == .Ok("[{\"type\":\"view.open\",\"id\":1},{\"type\":\"artery.snapshot.complete\"}]")
+        assert read_ndjson_line(server_fd, mut srv_reader) == "{\"type\":\"view.query\"}"
+
+        // Command with barrier ack (artery_send view.focus).
+        let barrier_echo = "{\"type\":\"error\",\"context\":\"artery.msg.barrier\",\"message\":\"barrier\"}\n"
+        let _ = artery.bridge.write_fd(server_fd, barrier_echo)
+        let got_ack = exchange_fd(client_fd, "{\"type\":\"view.focus\",\"id\":7}", reply_mode_for("view.focus"), 500)
+        assert got_ack == .Ok("{\"ok\":true,\"type\":\"view.focus\"}")
+        assert read_ndjson_line(server_fd, mut srv_reader) == "{\"type\":\"view.focus\",\"id\":7}"
+        assert read_ndjson_line(server_fd, mut srv_reader) == "{\"type\":\"artery.msg.barrier\"}"
+    }
+}

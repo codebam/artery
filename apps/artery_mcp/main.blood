@@ -1,0 +1,568 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Standalone MCP stdio JSON-RPC 2.0 server exposing Artery compositor control.
+namespace artery.mcp;
+
+pub const SERVER_NAME: str = "artery-mcp"
+pub const SERVER_VERSION: str = "0.13.0"
+pub const PROTOCOL_VERSION: str = "2025-06-18"
+pub const DEFAULT_TIMEOUT_MS: i32 = 2000
+const POLL_SLEEP_MS: i64 = 5
+const BARRIER_JSON: str = "{\"type\":\"artery.msg.barrier\"}\n"
+
+/// Targets supported by the `artery_query` MCP tool.
+@derive(Copy, Eq, Show, std.Name, std.FromName)
+pub enum QueryTarget {
+    Views
+    Outputs
+    Config
+    Lock
+    Session
+}
+
+pub fn QueryTarget.request_json(t: QueryTarget) -> str {
+    match t {
+        .Views => "{\"type\":\"view.query\"}"
+        .Outputs => "{\"type\":\"output.query\"}"
+        .Config => "{\"type\":\"config.query\"}"
+        .Lock => "{\"type\":\"session.lock.query\"}"
+        .Session => "{\"type\":\"session.query\"}"
+    }
+}
+
+pub fn QueryTarget.reply_mode(t: QueryTarget) -> ReplyMode {
+    match t {
+        .Views => .UntilSnapshot
+        .Outputs => .First("output.layout")
+        .Config => .First("config")
+        .Lock => .First("session.lock.state")
+        .Session => .First("session.restore")
+    }
+}
+
+/// Reply-matching mode matching `artery.msg.reply_for`.
+@derive(Eq, Show)
+pub enum ReplyMode {
+    First(str)
+    UntilSnapshot
+    Barrier(str)
+}
+
+pub fn reply_mode_for(req_type: str) -> ReplyMode {
+    match req_type {
+        "view.query" => .UntilSnapshot
+        "output.query" => .First("output.layout")
+        "config.query" => .First("config")
+        "config.save" => .First("config.saved")
+        "session.query" => .First("session.restore")
+        "session.lock.query" => .First("session.lock.state")
+        "launcher.query" => .First("launcher.list")
+        "clipboard.query" => .First("clipboard.history")
+        "notification.list" => .First("notification.history")
+        "extensions.query" => .First("extensions.list")
+        "extensions.reload" => .First("extensions.changed")
+        _ => .Barrier(req_type.clone())
+    }
+}
+
+@derive(std.Json)
+pub struct ToolsCapability {}
+
+@derive(std.Json)
+pub struct ServerCapabilities {
+    pub tools: ToolsCapability = ToolsCapability {}
+}
+
+@derive(std.Json)
+pub struct ServerInfo {
+    pub name: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct InitializeResult {
+    @std.Json(rename: "protocolVersion")
+    pub protocol_version: str
+    pub capabilities: ServerCapabilities
+    @std.Json(rename: "serverInfo")
+    pub server_info: ServerInfo
+}
+
+@derive(std.Json)
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    @std.Json(rename: "inputSchema", raw)
+    pub input_schema: str
+}
+
+@derive(std.Json)
+pub struct ToolsListResult {
+    pub tools: Vec<ToolDef>
+}
+
+@derive(std.Json)
+pub struct TextContent {
+    @std.Json(rename: "type")
+    pub kind: str = "text"
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct ToolCallResult {
+    pub content: Vec<TextContent>
+    @std.Json(rename: "isError")
+    pub is_error: bool
+}
+
+@derive(std.Json)
+pub struct ToolCallParams {
+    pub name: str
+    @std.Json(raw)
+    pub arguments: str = "{}"
+}
+
+@derive(std.Json)
+pub struct AckResult {
+    pub ok: bool
+    @std.Json(rename: "type")
+    pub kind: str
+}
+
+@derive(std.Json)
+pub struct EmptyObject {}
+
+pub struct CliOptions {
+    pub socket: Option<str> = .None
+    pub help: bool = false
+}
+
+pub fn parse_cli(args: [str]) -> Result<CliOptions, str> {
+    let opts = CliOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            opts.help = true
+            i += 1
+        } else if arg == "--socket" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --socket")
+            }
+            opts.socket = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg.starts_with("--socket=") {
+            opts.socket = .Some(arg[9..arg.len()].clone())
+            i += 1
+        } else {
+            return .Err("unknown argument: $arg")
+        }
+    }
+    .Ok(opts)
+}
+
+/// Resolve socket: `--socket` > `$ARTERY_SOCKET` > `$VIEWPORT_SOCKET` >
+/// `$XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock` (fallback `artery-$WAYLAND_DISPLAY.sock` / `wayland-0`).
+pub fn resolve_socket_path(explicit: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if explicit is .Some(p) {
+        if !p.is_empty() {
+            return .Ok(p.clone())
+        }
+    }
+    if std.sys.Env.var("ARTERY_SOCKET") is .Some(p) {
+        if !p.is_empty() {
+            return .Ok(p.clone())
+        }
+    }
+    if std.sys.Env.var("VIEWPORT_SOCKET") is .Some(p) {
+        if !p.is_empty() {
+            return .Ok(p.clone())
+        }
+    }
+    let runtime = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(d) if !d.is_empty() => d
+        _ => return .Err("no compositor socket found: set --socket, ARTERY_SOCKET, VIEWPORT_SOCKET, or XDG_RUNTIME_DIR")
+    }
+    let disp = match std.sys.Env.var("WAYLAND_DISPLAY") {
+        .Some(d) if !d.is_empty() => d
+        _ => "wayland-0"
+    }
+    let vp_path = std.path.join(runtime, "viewport-$disp.sock")
+    let vp_exists = try { std.sys.Fs.exists(vp_path)? } catch { std.sys.IoError { .. } => false }
+    if vp_exists {
+        return .Ok(vp_path)
+    }
+    let ar_path = std.path.join(runtime, "artery-$disp.sock")
+    let ar_exists = try { std.sys.Fs.exists(ar_path)? } catch { std.sys.IoError { .. } => false }
+    if ar_exists {
+        return .Ok(ar_path)
+    }
+    .Ok(vp_path)
+}
+
+pub fn initialize_result() -> InitializeResult {
+    InitializeResult {
+        protocol_version: PROTOCOL_VERSION
+        capabilities: ServerCapabilities {}
+        server_info: ServerInfo { name: SERVER_NAME, version: SERVER_VERSION }
+    }
+}
+
+pub fn tools_list_result() -> ToolsListResult {
+    let tools: Vec<ToolDef> = []
+    tools.push(ToolDef {
+        name: "artery_query"
+        description: "Query live Artery compositor state (views, outputs, config, lock, session)."
+        input_schema: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"enum\":[\"views\",\"outputs\",\"config\",\"lock\",\"session\"]}},\"required\":[\"target\"],\"additionalProperties\":false}"
+    })
+    tools.push(ToolDef {
+        name: "artery_send"
+        description: "Send an Artery IPC JSON request object with a \"type\" field and return the reply."
+        input_schema: "{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"}},\"required\":[\"type\"]}},\"required\":[\"request\"],\"additionalProperties\":false}"
+    })
+    ToolsListResult { tools }
+}
+
+pub fn tool_ok(text: str) -> ToolCallResult {
+    let content: Vec<TextContent> = []
+    content.push(TextContent { text: text.clone() })
+    ToolCallResult { content, is_error: false }
+}
+
+pub fn tool_err(text: str) -> ToolCallResult {
+    let content: Vec<TextContent> = []
+    content.push(TextContent { text: text.clone() })
+    ToolCallResult { content, is_error: true }
+}
+
+/// Validated live compositor request parsed from a `tools/call` invocation.
+pub struct ToolAction {
+    pub req_json: str
+    pub mode: ReplyMode
+}
+
+priv fn extract_json_str(json: str, key: str) -> Option<str> {
+    let trimmed = json.trim()
+    if !trimmed.starts_with("{") {
+        return .None
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    cur.opt_str(key) catch { std.json.Bad { .. } => .None }
+}
+
+pub fn parse_tool_action(name: str, args_json: str) -> Result<ToolAction, str> {
+    if name == "artery_query" {
+        let target_str = match extract_json_str(args_json, "target") {
+            .Some(s) => s
+            .None => return .Err("artery_query requires string argument \"target\" (views, outputs, config, lock, session)")
+        }
+        let parsed_target: Option<QueryTarget> = std.FromName.from_name(target_str)
+        let target = match parsed_target {
+            .Some(t) => t
+            .None => return .Err("unknown target \"$target_str\"; expected one of: views, outputs, config, lock, session")
+        }
+        return .Ok(ToolAction { req_json: target.request_json(), mode: target.reply_mode() })
+    }
+    if name == "artery_send" {
+        let trimmed = args_json.trim()
+        if !trimmed.starts_with("{") {
+            return .Err("artery_send arguments must be a JSON object with \"request\"")
+        }
+        let bytes = std.bytes.of_str(trimmed)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let req_cur = match (cur.opt_field("request") catch { std.json.Bad { .. } => .None }) {
+            .Some(c) => c
+            .None => return .Err("artery_send requires object argument \"request\"")
+        }
+        let req_kind = req_cur.kind() catch { std.json.Bad { .. } => return .Err("invalid JSON in \"request\"") }
+        if !(req_kind is .Object) {
+            return .Err("artery_send \"request\" must be a JSON object")
+        }
+        let req_type = match (req_cur.opt_str("type") catch { std.json.Bad { .. } => .None }) {
+            .Some(t) if !t.is_empty() => t
+            _ => return .Err("artery_send \"request\" requires non-empty string field \"type\"")
+        }
+        let raw_bytes = req_cur.raw() catch { std.json.Bad { .. } => return .Err("failed to read \"request\" JSON") }
+        let req_json = std.bytes.to_str(raw_bytes) catch { std.Malformed { .. } => return .Err("invalid UTF-8 in \"request\"") }
+        return .Ok(ToolAction { req_json, mode: reply_mode_for(req_type) })
+    }
+    .Err("unknown tool: $name")
+}
+
+priv fn join_json_array(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(items[i])
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn write_all_fd(fd: i32, data: [u8], deadline_ns: u64) -> Result<(), str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        let rc = artery.bridge.write_fd(fd, data[sent..data.len()])
+        if rc < 0 {
+            return .Err("socket write failed (errno ${0 - rc})")
+        }
+        if rc == 0 {
+            if std.sys.Clock.now() >= deadline_ns {
+                return .Err("timed out writing to compositor socket")
+            }
+            std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS))
+        } else {
+            sent = sent + rc.to_u64()
+        }
+    }
+    .Ok(())
+}
+
+/// Exchange one NDJSON request on an already-connected non-blocking socket fd.
+pub fn exchange_fd(
+    fd: i32,
+    req_json: str,
+    mode: ReplyMode,
+    timeout_ms: i32,
+) -> Result<str, str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    let budget_ns = if timeout_ms > 0 { timeout_ms.to_u64() * 1_000_000u64 } else { 1_000_000u64 }
+    let deadline_ns = std.sys.Clock.now() + budget_ns
+    let payload = std.bytes.Bytes.new()
+    payload.push_str(req_json)
+    payload.push_byte('\n')
+    if mode is .Barrier(_) {
+        payload.push_str(BARRIER_JSON)
+    }
+    write_all_fd(fd, payload.view_of(), deadline_ns)?
+
+    let reader = artery.bridge.LineReader.new()
+    let collected: Vec<str> = []
+    let buf: Vec<u8> = std.Vec.filled(16384u64, 0u8)
+    let got_n = std.ffi.CSize.from_u64(0u64)
+    let eof = false
+    loop {
+        if !eof {
+            let rrc = artery.bridge.read_fd_chunk(fd, mut buf, mut got_n)
+            if rrc == artery.bridge.LINE_OK {
+                let n = got_n.to_u64()
+                if !reader.feed(buf[0..n]) {
+                    return .Err("compositor reply exceeded maximum line length")
+                }
+            } else if rrc == artery.bridge.LINE_EOF {
+                eof = true
+            } else if rrc == artery.bridge.LINE_ERR || rrc == artery.bridge.LINE_OVERRUN {
+                return .Err("socket read failed from compositor")
+            } else if std.sys.Clock.now() >= deadline_ns {
+                if mode is .UntilSnapshot && !collected.is_empty() {
+                    return .Ok(join_json_array(collected.view_of()))
+                }
+                return .Err("timed out waiting for compositor reply (${timeout_ms}ms)")
+            } else {
+                std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS))
+                continue
+            }
+        }
+        loop {
+            match reader.next_line(eof) {
+                .Line(raw) => {
+                    let line = raw.trim()
+                    if line.is_empty() {
+                        continue
+                    }
+                    let msg_type = extract_json_str(line, "type") ?? ""
+                    if msg_type == "error" {
+                        let ctx = extract_json_str(line, "context") ?? ""
+                        if ctx == "artery.msg.barrier" || ctx == "viewport.msg.barrier" {
+                            match mode {
+                                .Barrier(req_t) => return .Ok(std.json.encode(AckResult { ok: true, kind: req_t.clone() }))
+                                _ => return .Err("compositor did not reply before barrier")
+                            }
+                        }
+                        return .Err(line.clone())
+                    }
+                    match mode {
+                        .First(want) => {
+                            if msg_type == want {
+                                return .Ok(line.clone())
+                            }
+                        }
+                        .UntilSnapshot => {
+                            collected.push(line.clone())
+                            if msg_type == "artery.snapshot.complete" || msg_type == "viewport.snapshot.complete" {
+                                return .Ok(join_json_array(collected.view_of()))
+                            }
+                        }
+                        .Barrier(_) => ()
+                    }
+                }
+                .Pending => break
+                .Eof => {
+                    if mode is .UntilSnapshot && !collected.is_empty() {
+                        return .Ok(join_json_array(collected.view_of()))
+                    }
+                    return .Err("compositor closed control socket before replying")
+                }
+                .Overrun => return .Err("compositor reply exceeded maximum line length")
+            }
+        }
+    }
+}
+
+pub fn send_to_socket(
+    socket_path: str,
+    req_json: str,
+    mode: ReplyMode,
+    timeout_ms: i32,
+) -> Result<str, str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    let fd = artery.bridge.connect_socket(socket_path)
+    if fd < 0 {
+        return .Err("failed to connect to compositor socket $socket_path (errno ${0 - fd})")
+    }
+    defer artery.bridge.close_fd(fd)
+    exchange_fd(fd, req_json, mode, timeout_ms)
+}
+
+/// Pure JSON-RPC 2.0 handler for MCP lifecycle and tool discovery methods.
+pub struct McpHandler {
+    pub initialized: bool = false
+}
+
+impl jsonrpc.Handler for McpHandler {
+    fn call(mut h: McpHandler, req: jsonrpc.RequestView, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+        if req.method_eq("initialize") {
+            h.initialized = true
+            out.value(initialize_result())
+            return
+        }
+        if req.method_eq("ping") {
+            out.value(EmptyObject {})
+            return
+        }
+        if req.method_eq("tools/list") {
+            out.value(tools_list_result())
+            return
+        }
+        let method = req.method_str() catch { _ => "unknown" }
+        fail jsonrpc.RpcError.method_not_found_name(method)
+    }
+
+    fn notify(mut h: McpHandler, req: jsonrpc.RequestView) {
+        if req.method_eq("notifications/initialized") {
+            h.initialized = true
+        }
+    }
+}
+
+priv fn handle_tools_call_req(
+    req: jsonrpc.Request,
+    socket_path: str,
+    timeout_ms: i32,
+) -> str needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let params = try {
+        req.decode_params<ToolCallParams>()?
+    } catch {
+        err => {
+            jsonrpc.encode_error_into(req.id, err, mut out)
+            return out.into_str_lossy()
+        }
+    }
+    let result = match parse_tool_action(params.name, params.arguments) {
+        .Err(msg) => tool_err(msg)
+        .Ok(action) => match send_to_socket(socket_path, action.req_json, action.mode, timeout_ms) {
+            .Ok(reply) => tool_ok(reply)
+            .Err(msg) => tool_err(msg)
+        }
+    }
+    jsonrpc.encode_result_into(req.id, result, mut out)
+    out.into_str_lossy()
+}
+
+/// Handle one JSON-RPC 2.0 payload line. Live `tools/call` executes against `socket_path`.
+pub fn handle_line(
+    mut server: jsonrpc.Server<McpHandler>,
+    line: str,
+    socket_path: str,
+    timeout_ms: i32,
+) -> Option<str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.starts_with("{") {
+        let parsed = try {
+            Result<jsonrpc.Incoming, ()>.Ok(jsonrpc.parse_incoming(trimmed)?)
+        } catch {
+            _ => Result<jsonrpc.Incoming, ()>.Err(())
+        }
+        if parsed is .Ok(.Single { item: .Request { request } }) {
+            if request.method == "tools/call" {
+                return .Some(handle_tools_call_req(request, socket_path, timeout_ms))
+            }
+        }
+    }
+    server.handle_str(trimmed)
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(line)
+    buf.push_byte('\n')
+    std.sys.Stdio.write_out(buf.view_of()) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { artery.bridge.BridgeSys } {
+        let argv = std.os.args()
+        let opts = match parse_cli(argv.view_of()) {
+            .Ok(o) => o
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("artery-mcp: $msg")
+                return 2
+            }
+        }
+        if opts.help {
+            write_stdout_line("usage: artery-mcp [--socket PATH] [--help]")
+            return 0
+        }
+        let socket_path = match resolve_socket_path(opts.socket) {
+            .Ok(s) => s
+            .Err(_) => ""
+        }
+        let server = jsonrpc.Server.new(McpHandler {})
+        let reader = artery.bridge.LineReader.new()
+        let chunk = std.bytes.Bytes.new()
+        let eof = false
+        loop {
+            if !eof {
+                chunk.clear()
+                let n = std.sys.Stdio.read_in(mut chunk) catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0u64 {
+                    eof = true
+                } else if !reader.feed(chunk.view_of()) {
+                    std.sys.Stdio.eprintln("artery-mcp: stdin line exceeded maximum length")
+                    return 1
+                }
+            }
+            loop {
+                match reader.next_line(eof) {
+                    .Line(line) => {
+                        if handle_line(mut server, line, socket_path, DEFAULT_TIMEOUT_MS) is .Some(resp) {
+                            write_stdout_line(resp)
+                        }
+                    }
+                    .Pending => break
+                    .Eof => return 0
+                    .Overrun => {
+                        std.sys.Stdio.eprintln("artery-mcp: stdin overrun")
+                        return 1
+                    }
+                }
+            }
+        }
+    }
+}
