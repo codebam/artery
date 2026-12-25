@@ -2922,25 +2922,29 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
 
     VkSemaphore wait_sem = VK_NULL_HANDLE;
     VkSemaphore sig_sem = VK_NULL_HANDLE;
-    if (wait_sync_fd >= 0 && c->has_ext_sem && c->p_vkImportSemaphoreFdKHR) {
+    if (out_signal_sync_fd) *out_signal_sync_fd = -1;
+    if (wait_sync_fd >= 0) {
+        if (!c->has_ext_sem || !c->p_vkImportSemaphoreFdKHR) {
+            return -1;
+        }
         VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0 };
-        if (vkCreateSemaphore(c->dev, &sci, NULL, &wait_sem) == VK_SUCCESS) {
-            VkImportSemaphoreFdInfoKHR imp;
-            memset(&imp, 0, sizeof(imp));
-            imp.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
-            imp.semaphore = wait_sem;
-            imp.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
-            imp.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-            imp.fd = dup(wait_sync_fd);
-            if (imp.fd < 0 || c->p_vkImportSemaphoreFdKHR(c->dev, &imp) != VK_SUCCESS) {
-                if (imp.fd >= 0) close(imp.fd);
-                vkDestroySemaphore(c->dev, wait_sem, NULL);
-                wait_sem = VK_NULL_HANDLE;
-            }
+        if (vkCreateSemaphore(c->dev, &sci, NULL, &wait_sem) != VK_SUCCESS) {
+            return -1;
+        }
+        VkImportSemaphoreFdInfoKHR imp;
+        memset(&imp, 0, sizeof(imp));
+        imp.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+        imp.semaphore = wait_sem;
+        imp.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+        imp.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        imp.fd = dup(wait_sync_fd);
+        if (imp.fd < 0 || c->p_vkImportSemaphoreFdKHR(c->dev, &imp) != VK_SUCCESS) {
+            if (imp.fd >= 0) close(imp.fd);
+            vkDestroySemaphore(c->dev, wait_sem, NULL);
+            return -1;
         }
     }
     if (out_signal_sync_fd && c->has_ext_sem && c->p_vkGetSemaphoreFdKHR) {
-        *out_signal_sync_fd = -1;
         VkExportSemaphoreCreateInfo esci;
         memset(&esci, 0, sizeof(esci));
         esci.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
@@ -2951,7 +2955,7 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
         }
     }
 
-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     vkResetFences(c->dev, 1, &fence);
     VkSubmitInfo si;
     memset(&si, 0, sizeof(si));
@@ -2982,8 +2986,11 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
         gfi.semaphore = sig_sem;
         gfi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
         int fd = -1;
-        if (c->p_vkGetSemaphoreFdKHR(c->dev, &gfi, &fd) == VK_SUCCESS) {
+        if (c->p_vkGetSemaphoreFdKHR(c->dev, &gfi, &fd) == VK_SUCCESS && fd >= 0) {
             *out_signal_sync_fd = fd;
+        } else {
+            if (fd >= 0) close(fd);
+            rc = -1;
         }
     }
     vkWaitForFences(c->dev, 1, &fence, VK_TRUE, UINT64_MAX);
