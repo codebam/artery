@@ -139,6 +139,26 @@ pub fn decode_view_layout(bytes: [u8]) -> Option<ViewLayout> {
         std.json.Bad { .. } => false,
     }
     if !ok_tag { return .None }
+    // Decline the fast path on duplicate top-level keys: `parse` rejects them.
+    // Otherwise `opt_str("type")` (first match) could disagree with `j_get` (last).
+    let unique_keys: bool = try {
+        let seen: Set<str> = Set.new<str>()
+        loop {
+            match c.next_field()? {
+                .None => break true,
+                .Some(f) => {
+                    let k: str = f.key_str()?
+                    if seen.contains(k) {
+                        break false
+                    }
+                    let _ = seen.insert(move k)
+                },
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !unique_keys { return .None }
     try { .Some(std.json.decode_bytes<ViewLayout>(bytes)?) } catch { std.json.Bad { .. } => .None }
 }
 
@@ -526,11 +546,19 @@ impl std.Show for Request {
     }
 }
 
-/// Validates protocol-specific constraints that go beyond typed JSON decoding
-/// (explicit-null rejections, retained config value caps, scroll clamping, and
-/// array length caps).
-pub fn Request.from_json_value(v: std.json.Value) -> Result<Request, str> {
+priv fn check_array_cap(v: std.json.Value, field: str, max_len: u64, unit: str) -> Option<str> {
+    match j_get(v, field) {
+        .Some(.List { items }) => if items.len() > max_len { .Some("more than ${max_len} ${unit}") } else { .None },
+        _ => .None,
+    }
+}
+
+/// Decodes a `Request` after validating pre-decode invariants on `v`, reading
+/// field bytes directly from `raw` (the original JSON slice for `v`) so callers
+/// holding raw bytes avoid re-encoding `v` and re-parsing a serialized copy.
+pub fn request_from_value_and_bytes(v: std.json.Value, raw: [u8]) -> Result<Request, str> {
     if !v.is_object() { return .Err("JSON root is not an object") }
+    if j_has_duplicate_key(v) { return .Err("duplicate object key in IPC message") }
     let tag: str = match j_get(v, "type") {
         .Some(.Str { value }) => value.clone(),
         _ => return .Err("missing field `type`"),
@@ -592,14 +620,33 @@ pub fn Request.from_json_value(v: std.json.Value) -> Result<Request, str> {
         .None
     }
     if val_err is .Some(msg) { return .Err(msg) }
-    // 4. Decode via derived IpcJson codec.
-    let raw: str = std.json.Value.encode(v)
+    // 4. Pre-decode array length caps on `Value` (before allocating typed elements).
+    let arr_err: Option<str> = if tag == "shell.overlay" {
+        check_array_cap(v, "rects", MAX_OVERLAY_RECTS, "rectangles")
+    } else if tag == "workspace.list" {
+        check_array_cap(v, "workspaces", MAX_WORKSPACES, "workspaces")
+    } else if tag == "gesture.capture" {
+        check_array_cap(v, "gestures", MAX_GESTURE_CAPTURES, "gesture captures")
+    } else if tag == "shell.command" {
+        check_array_cap(v, "args", MAX_SHELL_COMMAND_ARGS, "arguments")
+    } else if tag == "config.layout_extensions" {
+        check_array_cap(v, "extensions", MAX_LAYOUT_EXTENSIONS, "layout extensions")
+    } else if tag == "config.extensions" {
+        match check_array_cap(v, "enable", MAX_EXTENSION_NAMES, "extension names") {
+            .Some(m) => .Some(m),
+            .None => check_array_cap(v, "disable", MAX_EXTENSION_NAMES, "extension names"),
+        }
+    } else {
+        .None
+    }
+    if arr_err is .Some(msg) { return .Err(msg) }
+    // 5. Decode via derived IpcJson codec straight from raw input bytes.
     let dec_res: Result<Request, str> = try { .Ok(IpcJson.decode_tagged<Request>(tag, raw)?) } catch { b => .Err(format_bad_body(b, raw)) }
     let req: Request = match dec_res {
         .Ok(r) => r,
         .Err(e) => return .Err(e),
     }
-    // 5. Post-decode array length caps.
+    // 6. Post-decode array length caps (defense-in-depth).
     match req {
         .ShellOverlay { rects } if rects.len() > MAX_OVERLAY_RECTS => return .Err("more than ${MAX_OVERLAY_RECTS} rectangles"),
         .WorkspaceList { workspaces } if workspaces.len() > MAX_WORKSPACES => return .Err("more than ${MAX_WORKSPACES} workspaces"),
@@ -611,4 +658,11 @@ pub fn Request.from_json_value(v: std.json.Value) -> Result<Request, str> {
         _ => (),
     }
     .Ok(req)
+}
+
+/// Validates protocol-specific constraints that go beyond typed JSON decoding
+/// (explicit-null rejections, retained config value caps, scroll clamping, and
+/// array length caps).
+pub fn Request.from_json_value(v: std.json.Value) -> Result<Request, str> {
+    request_from_value_and_bytes(v, std.json.Value.encode(v))
 }
