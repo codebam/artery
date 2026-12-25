@@ -136,6 +136,10 @@ static void on_video_param_changed(
         return;
     }
     if (spa_format_video_raw_parse(param, &info.info.raw) < 0) return;
+    if (info.info.raw.format != SPA_VIDEO_FORMAT_BGRx &&
+        info.info.raw.format != SPA_VIDEO_FORMAT_BGRA) {
+        return;
+    }
 
     uint32_t width = info.info.raw.size.width;
     uint32_t height = info.info.raw.size.height;
@@ -162,8 +166,9 @@ static void on_video_param_changed(
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
     const struct spa_pod *params[5];
     uint32_t n_params = 0;
+    struct spa_pod *p = NULL;
 
-    params[n_params++] = (const struct spa_pod *)spa_pod_builder_add_object(
+    p = spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 16),
@@ -173,35 +178,49 @@ static void on_video_param_changed(
         SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
         SPA_PARAM_BUFFERS_dataType, SPA_POD_Int((int32_t)data_types)
     );
-    params[n_params++] = (const struct spa_pod *)spa_pod_builder_add_object(
+    if (!p) return;
+    params[n_params++] = (const struct spa_pod *)p;
+
+    p = spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
         SPA_PARAM_META_size, SPA_POD_Int((int32_t)sizeof(struct spa_meta_header))
     );
-    params[n_params++] = (const struct spa_pod *)spa_pod_builder_add_object(
+    if (!p) return;
+    params[n_params++] = (const struct spa_pod *)p;
+
+    p = spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoCrop),
         SPA_PARAM_META_size, SPA_POD_Int((int32_t)sizeof(struct spa_meta_region))
     );
-    params[n_params++] = (const struct spa_pod *)spa_pod_builder_add_object(
+    if (!p) return;
+    params[n_params++] = (const struct spa_pod *)p;
+
+    p = spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoDamage),
         SPA_PARAM_META_size,
         SPA_POD_Int((int32_t)(sizeof(struct spa_meta_region) * ARTERY_PW_MAX_DAMAGE))
     );
+    if (!p) return;
+    params[n_params++] = (const struct spa_pod *)p;
+
     if (v->cursor_meta_enabled) {
         size_t cursor_meta_size = sizeof(struct spa_meta_cursor)
             + sizeof(struct spa_meta_bitmap)
             + ARTERY_PW_MAX_CURSOR_BYTES;
-        params[n_params++] = (const struct spa_pod *)spa_pod_builder_add_object(
+        p = spa_pod_builder_add_object(
             &b,
             SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
             SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor),
             SPA_PARAM_META_size, SPA_POD_Int((int32_t)cursor_meta_size)
         );
+        if (!p) return;
+        params[n_params++] = (const struct spa_pod *)p;
     }
     pw_stream_update_params(v->stream, params, n_params);
 }
@@ -283,6 +302,10 @@ ArteryPwVideo *artery_pw_video_create(
     struct spa_fraction zero_fps = SPA_FRACTION(0, 1);
     struct spa_fraction max_fps = SPA_FRACTION(v->fps_num, v->fps_den);
     struct spa_fraction min_fps = SPA_FRACTION(1, 1);
+    if ((uint64_t)min_fps.num * (uint64_t)max_fps.denom
+        > (uint64_t)max_fps.num * (uint64_t)min_fps.denom) {
+        min_fps = max_fps;
+    }
     params[0] = (const struct spa_pod *)spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
@@ -299,7 +322,7 @@ ArteryPwVideo *artery_pw_video_create(
     enum pw_stream_flags flags = (enum pw_stream_flags)(
         PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_MAP_BUFFERS
     );
-    if (pw_stream_connect(v->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) < 0) {
+    if (!params[0] || pw_stream_connect(v->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) < 0) {
         pw_stream_destroy(v->stream);
         pw_core_disconnect(v->core);
         pw_context_destroy(v->ctx);
@@ -374,7 +397,13 @@ void artery_pw_video_set_cursor(
             memcpy(v->cursor_bgra, bgra, bytes);
             v->cursor_w = cw;
             v->cursor_h = ch;
+        } else {
+            v->cursor_w = 0;
+            v->cursor_h = 0;
         }
+    } else if (bgra) {
+        v->cursor_w = 0;
+        v->cursor_h = 0;
     }
     pw_thread_loop_unlock(v->loop);
 }
@@ -397,21 +426,61 @@ static void attach_video_meta(
         sbuf, SPA_META_VideoCrop, sizeof(*crop)
     );
     if (crop) {
-        crop->region.position.x = v->crop_x;
-        crop->region.position.y = v->crop_y;
+        crop->region.position.x = v->crop_x > 0 ? v->crop_x : 0;
+        crop->region.position.y = v->crop_y > 0 ? v->crop_y : 0;
         crop->region.size.width = v->crop_w > 0 ? (uint32_t)v->crop_w : v->width;
         crop->region.size.height = v->crop_h > 0 ? (uint32_t)v->crop_h : v->height;
+        if (crop->region.size.width > v->width) crop->region.size.width = v->width;
+        if (crop->region.size.height > v->height) crop->region.size.height = v->height;
     }
     struct spa_meta *dmg_meta = spa_buffer_find_meta(sbuf, SPA_META_VideoDamage);
-    if (dmg_meta && damage && damage_count > 0) {
+    if (dmg_meta && dmg_meta->data) {
         uint32_t cap = dmg_meta->size / (uint32_t)sizeof(struct spa_meta_region);
-        uint32_t n = damage_count < cap ? damage_count : cap;
         struct spa_meta_region *dst = (struct spa_meta_region *)dmg_meta->data;
-        for (uint32_t i = 0; i < n; i++) {
-            dst[i].region.position.x = damage[i].x;
-            dst[i].region.position.y = damage[i].y;
-            dst[i].region.size.width = damage[i].w > 0 ? (uint32_t)damage[i].w : 0u;
-            dst[i].region.size.height = damage[i].h > 0 ? (uint32_t)damage[i].h : 0u;
+        uint32_t written = 0;
+        if (damage && damage_count > 0 && cap > 0) {
+            uint32_t plain = damage_count < cap ? damage_count : cap - 1u;
+            for (uint32_t i = 0; i < plain; i++) {
+                dst[i].region.position.x = damage[i].x;
+                dst[i].region.position.y = damage[i].y;
+                dst[i].region.size.width = damage[i].w > 0 ? (uint32_t)damage[i].w : 0u;
+                dst[i].region.size.height = damage[i].h > 0 ? (uint32_t)damage[i].h : 0u;
+            }
+            written = plain;
+            if (damage_count > cap) {
+                // Merge the remaining rects (including slot plain) into one bounding box.
+                int64_t min_x = damage[plain].x;
+                int64_t min_y = damage[plain].y;
+                int64_t max_x = min_x + (damage[plain].w > 0 ? damage[plain].w : 0);
+                int64_t max_y = min_y + (damage[plain].h > 0 ? damage[plain].h : 0);
+                for (uint32_t i = plain + 1u; i < damage_count; i++) {
+                    int64_t x0 = damage[i].x;
+                    int64_t y0 = damage[i].y;
+                    int64_t w = damage[i].w > 0 ? damage[i].w : 0;
+                    int64_t h = damage[i].h > 0 ? damage[i].h : 0;
+                    if (x0 < min_x) min_x = x0;
+                    if (y0 < min_y) min_y = y0;
+                    if (x0 + w > max_x) max_x = x0 + w;
+                    if (y0 + h > max_y) max_y = y0 + h;
+                }
+                int64_t bw = max_x - min_x;
+                int64_t bh = max_y - min_y;
+                if (min_x < INT32_MIN) min_x = INT32_MIN;
+                if (min_x > INT32_MAX) min_x = INT32_MAX;
+                if (min_y < INT32_MIN) min_y = INT32_MIN;
+                if (min_y > INT32_MAX) min_y = INT32_MAX;
+                if (bw > (int64_t)UINT32_MAX) bw = (int64_t)UINT32_MAX;
+                if (bh > (int64_t)UINT32_MAX) bh = (int64_t)UINT32_MAX;
+                dst[plain].region.position.x = (int32_t)min_x;
+                dst[plain].region.position.y = (int32_t)min_y;
+                dst[plain].region.size.width = bw > 0 ? (uint32_t)bw : 0u;
+                dst[plain].region.size.height = bh > 0 ? (uint32_t)bh : 0u;
+                written = plain + 1u;
+            }
+        }
+        // Zero trailing slots: width==0/height==0 is invalid and terminates iteration.
+        for (uint32_t i = written; i < cap; i++) {
+            memset(&dst[i], 0, sizeof(dst[i]));
         }
     }
     if (v->cursor_enabled) {
@@ -482,7 +551,7 @@ int32_t artery_pw_video_push_shm(
         return 1;
     }
     struct spa_buffer *sbuf = pbuf->buffer;
-    if (sbuf->n_datas == 0 || !sbuf->datas[0].data) {
+    if (sbuf->n_datas == 0 || !sbuf->datas[0].data || !sbuf->datas[0].chunk) {
         pw_stream_queue_buffer(v->stream, pbuf);
         pw_thread_loop_unlock(v->loop);
         return -1;
@@ -535,13 +604,17 @@ int32_t artery_pw_video_push_dmabuf(
     uint32_t buf_size = (uint32_t)buf_size64;
 
     pw_thread_loop_lock(v->loop);
+    if (!v->streaming) {
+        pw_thread_loop_unlock(v->loop);
+        return 1;
+    }
     struct pw_buffer *pbuf = pw_stream_dequeue_buffer(v->stream);
     if (!pbuf) {
         pw_thread_loop_unlock(v->loop);
         return 1;
     }
     struct spa_buffer *sbuf = pbuf->buffer;
-    if (sbuf->n_datas == 0) {
+    if (sbuf->n_datas == 0 || !sbuf->datas[0].chunk) {
         pw_stream_queue_buffer(v->stream, pbuf);
         pw_thread_loop_unlock(v->loop);
         return -1;
