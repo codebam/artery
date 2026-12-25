@@ -1,0 +1,315 @@
+namespace vein
+
+priv fn cc_mk_req(
+    iface_idx: u32,
+    opcode: u32,
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    version: u32,
+    args: [wl.RawArg],
+) -> wl.WlEvent {
+    let ev = wl.RawEvent.zero()
+    ev.kind = wl.EV_REQUEST
+    ev.iface_idx = iface_idx
+    ev.opcode = opcode
+    ev.client_id = client_id
+    ev.obj_id = obj_id
+    ev.new_obj_id = new_obj_id
+    ev.version = version
+    ev.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        ev.args[i] = args[i]
+    }
+    wl.WlEvent { raw: ev, payload: [] }
+}
+
+test "color manager v3 features tfs primaries and luminance validation match viewport" {
+    // Features: parametric, set_luminances, windows_scrgb; windows_bt2100 ONLY v3+; NO extended_target_volume
+    assert handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC)
+    assert handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES)
+    assert handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB)
+    assert handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_BT2100)
+    assert !handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_EXTENDED_TARGET_VOLUME)
+    assert handlers.is_advertised_feature_for_version(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_BT2100, 3u32)
+    assert !handlers.is_advertised_feature_for_version(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_BT2100, 2u32)
+    assert !handlers.is_advertised_feature_for_version(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_BT2100, 1u32)
+    assert handlers.is_forbidden_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_EXTENDED_TARGET_VOLUME)
+    assert handlers.is_forbidden_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES)
+
+    // Transfer functions: GAMMA28 added, BT1886 dropped, versioned sRGB/compound_power_2_4
+    assert handlers.is_supported_tf(proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA28, 1u32)
+    assert handlers.is_supported_tf(proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA28, 3u32)
+    assert !handlers.is_supported_tf(proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886, 1u32)
+    assert !handlers.is_supported_tf(proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886, 3u32)
+    assert handlers.is_supported_tf(proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB, 1u32)
+    assert !handlers.is_supported_tf(proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB, 2u32)
+    assert handlers.is_supported_tf(proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4, 2u32)
+    assert !handlers.is_supported_tf(proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4, 1u32)
+
+    // Primaries: DCI_P3 dropped
+    assert handlers.is_supported_primaries(proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_SRGB)
+    assert handlers.is_supported_primaries(proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020)
+    assert handlers.is_supported_primaries(proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3)
+    assert handlers.is_supported_primaries(proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_ADOBE_RGB)
+    assert !handlers.is_supported_primaries(proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_DCI_P3)
+
+    // Luminances: max_lum > min_cdm2 && ref_white > min_cdm2; ref_white > max_lum is LEGAL
+    assert handlers.luminances_are_valid(2000u32, 80u32, 80u32)
+    assert handlers.luminances_are_valid(2000u32, 10000u32, 203u32)
+    assert handlers.luminances_are_valid(2000u32, 100u32, 203u32)
+    assert handlers.luminances_are_valid(2000u32, 0xffffffffu32, 203u32)
+    assert !handlers.luminances_are_valid(2000u32, 1000u32, 0u32)
+    assert !handlers.luminances_are_valid(10000u32, 1u32, 80u32)
+    assert !handlers.luminances_are_valid(1000u32, 0u32, 80u32)
+
+    // Mastering creator requests refused
+    assert handlers.creator_request_refused(proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MASTERING_DISPLAY_PRIMARIES)
+    assert handlers.creator_request_refused(proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MASTERING_LUMINANCE)
+}
+
+test "color manager parametric validation double-buffered commit identity sync and cleanup" {
+    provide { VeinSys } {
+        let cs = handlers.ColorState.new()
+        let mgr: u64 = 10u64
+        let c1: u64 = 1u64
+        let c2: u64 = 2u64
+
+        // get_image_description from reference creates failed description
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_MANAGER_V1, proto.REQ_WP_COLOR_MANAGER_V1_GET_IMAGE_DESCRIPTION, c1, mgr, 100u64, 3u32, [wl.RawArg.empty(), wl.RawArg.obj(99u64)]))
+        assert cs.descriptions.len() == 1u64
+        assert !cs.descriptions[0].ready
+
+        // Reject unsupported TF (BT1886) and unsupported primaries (DCI_P3)
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_MANAGER_V1, proto.REQ_WP_COLOR_MANAGER_V1_CREATE_PARAMETRIC_CREATOR, c1, mgr, 200u64, 3u32, []))
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_NAMED, c1, 200u64, 0u64, 3u32, [wl.RawArg.uint(proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886)]))
+        assert cs.last_error_code == proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_TF
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES_NAMED, c1, 200u64, 0u64, 3u32, [wl.RawArg.uint(proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_DCI_P3)]))
+        assert cs.last_error_code == proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_PRIMARIES_NAMED
+
+        // Accept valid GAMMA28 + BT2020 + ref_white > max_lum
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_NAMED, c1, 200u64, 0u64, 3u32, [wl.RawArg.uint(proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA28)]))
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES_NAMED, c1, 200u64, 0u64, 3u32, [wl.RawArg.uint(proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020)]))
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_LUMINANCES, c1, 200u64, 0u64, 3u32, [wl.RawArg.uint(2000u32), wl.RawArg.uint(100u32), wl.RawArg.uint(203u32)]))
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_CREATE, c1, 200u64, 201u64, 3u32, []))
+        assert cs.creators.is_empty()
+
+        // Create Windows BT2100 desc and attach to surface 500 — must NOT apply until commit_surface!
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_MANAGER_V1, proto.REQ_WP_COLOR_MANAGER_V1_CREATE_WINDOWS_BT2100, c1, mgr, 202u64, 3u32, []))
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_MANAGER_V1, proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE, c1, mgr, 300u64, 3u32, [wl.RawArg.empty(), wl.RawArg.obj(500u64)]))
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_SET_IMAGE_DESCRIPTION, c1, 300u64, 0u64, 3u32, [wl.RawArg.obj(202u64), wl.RawArg.uint(proto.ENUM_WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL)]))
+        assert !cs.surface_is_hdr(500u64)
+        // Destroy desc before commit: snapshot keeps it valid on commit
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_IMAGE_DESCRIPTION_V1, proto.REQ_WP_IMAGE_DESCRIPTION_V1_DESTROY, c1, 202u64, 0u64, 3u32, []))
+        cs.commit_surface(500u64)
+        assert cs.surface_is_hdr(500u64)
+
+        // Unset is also double-buffered
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_UNSET_IMAGE_DESCRIPTION, c1, 300u64, 0u64, 3u32, []))
+        assert cs.surface_is_hdr(500u64)
+        cs.commit_surface(500u64)
+        assert !cs.surface_is_hdr(500u64)
+
+        // Check preferred identity sync & output scoping
+        let sdr_id_a = cs.output_identity(1u64)
+        let sdr_id_b = cs.output_identity(1u64)
+        assert sdr_id_a == sdr_id_b
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_MANAGER_V1, proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE_FEEDBACK, c1, mgr, 400u64, 3u32, [wl.RawArg.empty(), wl.RawArg.obj(500u64)]))
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_MANAGER_V1, proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE_FEEDBACK, c2, mgr, 401u64, 3u32, [wl.RawArg.empty(), wl.RawArg.obj(600u64)]))
+        cs.set_surface_output(500u64, 1u64)
+        cs.set_surface_output(600u64, 2u64)
+        cs.set_output_hdr(1u64, true)
+        let hdr_id = cs.output_identity(1u64)
+        assert hdr_id != sdr_id_a
+        assert cs.feedback_surfaces[0].last_identity == hdr_id
+        assert cs.feedback_surfaces[1].last_identity == sdr_id_a
+
+        // Inert surface error when wl_surface 500 destroyed
+        cs.on_obj_destroy(500u64)
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_UNSET_IMAGE_DESCRIPTION, c1, 300u64, 0u64, 3u32, []))
+        assert cs.last_error_code == proto.ENUM_WP_COLOR_MANAGEMENT_SURFACE_V1_ERROR_INERT
+
+        // Disconnect client 1 cleans all c1 objects and keeps c2
+        cs.on_client_disconnect(c1)
+        assert cs.surfaces.is_empty()
+        assert cs.descriptions.is_empty()
+        assert cs.feedback_surfaces.len() == 1u64
+        assert cs.feedback_surfaces[0].obj_id == 401u64
+    }
+}
+
+test "color representation validation double buffering and rgb vs ycbcr check" {
+    assert !handlers.is_supported_matrix(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY)
+    assert handlers.is_supported_matrix(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601)
+    assert handlers.is_supported_matrix(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709)
+    assert handlers.is_supported_matrix(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020)
+    assert handlers.is_supported_alpha_mode(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ALPHA_MODE_PREMULTIPLIED_ELECTRICAL)
+    assert !handlers.is_supported_alpha_mode(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ALPHA_MODE_STRAIGHT)
+    assert !handlers.is_supported_chroma_location(0u32)
+    assert handlers.is_supported_chroma_location(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_0)
+    assert handlers.is_supported_chroma_location(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_3)
+    assert !handlers.is_supported_chroma_location(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_4)
+
+    provide { VeinSys } {
+        let cs = handlers.ColorState.new()
+        let mgr: u64 = 20u64
+        let c1: u64 = 7u64
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_REPRESENTATION_MANAGER_V1, proto.REQ_WP_COLOR_REPRESENTATION_MANAGER_V1_GET_SURFACE, c1, mgr, 700u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(701u64)]))
+
+        // Reject straight alpha mode and chroma location 0
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_ALPHA_MODE, c1, 700u64, 0u64, 1u32, [wl.RawArg.uint(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ALPHA_MODE_STRAIGHT)]))
+        assert cs.last_error_code == proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_ALPHA_MODE
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_CHROMA_LOCATION, c1, 700u64, 0u64, 1u32, [wl.RawArg.uint(0u32)]))
+        assert cs.last_error_code == proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_CHROMA_LOCATION
+
+        // Reject IDENTITY coefficients
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_COEFFICIENTS_AND_RANGE, c1, 700u64, 0u64, 1u32, [wl.RawArg.uint(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY), wl.RawArg.uint(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL)]))
+        assert cs.last_error_code == proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_COEFFICIENTS
+
+        // Stage valid BT.2020 limited + H.273 type 0 (cosited/midpoint -> siting code 3)
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_COEFFICIENTS_AND_RANGE, c1, 700u64, 0u64, 1u32, [wl.RawArg.uint(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020), wl.RawArg.uint(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_LIMITED)]))
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_CHROMA_LOCATION, c1, 700u64, 0u64, 1u32, [wl.RawArg.uint(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_0)]))
+
+        // Not visible before commit_surface
+        assert cs.surface_color_representation(701u64) is .None
+        // RGB commit rejected with PIXEL_FORMAT
+        assert !cs.validate_surface_commit(701u64, false)
+        assert cs.last_error_code == proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_PIXEL_FORMAT
+        // YCbCr commit allowed and publishes on commit_surface
+        assert cs.validate_surface_commit(701u64, true)
+        cs.commit_surface(701u64)
+        let info = cs.surface_color_representation(701u64)
+        assert info is .Some(render.YcbcrInfo { matrix: .Bt2020, range: .Narrow, .. })
+        assert cs.surface_ycbcr_siting_code(701u64) == 3u32
+
+        // GLES flag packing round-trip
+        let flags = render.pack_gles_ycbcr_flags(3u32, 1u32, 3u32)
+        assert (flags & render.GLES_DMABUF_FLAG_HAS_YCBCR) != 0u32
+        assert ((flags >> render.GLES_DMABUF_MATRIX_SHIFT) & 3u32) == 3u32
+        assert ((flags >> render.GLES_DMABUF_RANGE_SHIFT) & 3u32) == 1u32
+        assert ((flags >> render.GLES_DMABUF_SITING_SHIFT) & 7u32) == 3u32
+
+        // Inert error after surface destroyed
+        cs.on_obj_destroy(701u64)
+        assert cs.handle_event(cc_mk_req(proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_ALPHA_MODE, c1, 700u64, 0u64, 1u32, [wl.RawArg.uint(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ALPHA_MODE_PREMULTIPLIED_ELECTRICAL)]))
+        assert cs.last_error_code == proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_INERT
+    }
+}
+
+test "wl_region drops on op overflow instead of expanding bbox and bg effect double-buffers" {
+    let reg = compositor.WlRegion.new()
+    reg.add(0i32, 0i32, 200i32, 200i32)
+    reg.subtract(50i32, 50i32, 100i32, 100i32)
+    for i in 0..260 {
+        reg.add(i.to_i32(), 0i32, 2i32, 2i32)
+    }
+    assert reg.overflowed
+    assert reg.is_empty()
+    assert !reg.contains_point(100i32, 100i32)
+
+    provide { VeinSys } {
+        let bg = handlers.BackgroundEffectState.new()
+        let regions: Map<u64, compositor.WlRegion> = Map.new()
+        let good = compositor.WlRegion.new()
+        good.add(10i32, 10i32, 80i32, 60i32)
+        regions.insert(11u64, move good)
+        regions.insert(12u64, move reg)
+
+        assert bg.handle_event(cc_mk_req(proto.IFACE_EXT_BACKGROUND_EFFECT_MANAGER_V1, proto.REQ_EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT, 1u64, 1u64, 50u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(100u64)]))
+        assert bg.handle_event(cc_mk_req(proto.IFACE_EXT_BACKGROUND_EFFECT_SURFACE_V1, proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION, 1u64, 50u64, 0u64, 1u32, [wl.RawArg.obj(11u64)]))
+        // Pending only: not active before commit
+        assert !bg.effects[0].active
+        assert bg.effective_blur_rects(100u64, 200i32, 200i32).is_empty()
+
+        bg.commit_surface(100u64, regions)
+        assert bg.effects[0].active
+        let rects = bg.effective_blur_rects(100u64, 200i32, 200i32)
+        assert rects.len() == 1u64
+        // Exceeding MAX_BG_TEXELS (2049 * 2048 > 4194304) returns empty
+        assert bg.effective_blur_rects(100u64, 2049i32, 2048i32).is_empty()
+
+        // Overflowed region drops blur on commit
+        assert bg.handle_event(cc_mk_req(proto.IFACE_EXT_BACKGROUND_EFFECT_SURFACE_V1, proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION, 1u64, 50u64, 0u64, 1u32, [wl.RawArg.obj(12u64)]))
+        bg.commit_surface(100u64, regions)
+        assert !bg.effects[0].active
+        assert bg.effective_blur_rects(100u64, 200i32, 200i32).is_empty()
+
+        // Cleanup via on_obj_destroy and on_client_disconnect
+        assert bg.handle_event(cc_mk_req(proto.IFACE_EXT_BACKGROUND_EFFECT_MANAGER_V1, proto.REQ_EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT, 2u64, 1u64, 51u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(101u64)]))
+        bg.on_obj_destroy(50u64)
+        assert bg.effects.len() == 1u64
+        bg.on_client_disconnect(2u64)
+        assert bg.effects.is_empty()
+    }
+}
+
+test "screencopy and image copy capture enforce bounds cursor sessions stop and lock reap" {
+    // Region clipping never wraps extremes or turns negative into 1
+    assert handlers.clamp_capture_region(10i32, 20i32, 0i32, 100i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(10i32, 20i32, -5i32, 100i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(0x7fffffffi32, 0x7fffffffi32, 0x7fffffffi32, 0x7fffffffi32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(-50i32, -50i32, 150i32, 100i32, 1920i32, 1080i32) is .Some(desktop.Rect { x: 0i32, y: 0i32, width: 100i32, height: 50i32 })
+
+    provide { VeinSys } {
+        let sc = handlers.ScreencopyState.new()
+        let space = desktop.Space.new()
+        let o1 = desktop.Output.new(10u64, "DP-1", "Test", "A", "1", 600i32, 340i32, 1920i32, 1080i32, 60000i32)
+        let o2 = desktop.Output.new(20u64, "DP-2", "Test", "B", "2", 600i32, 340i32, 1280i32, 720i32, 60000i32)
+        o2.transform = proto.ENUM_WL_OUTPUT_TRANSFORM_90
+        space.add_output(move o1)
+        space.add_output(move o2)
+
+        // capture_output stores overlay_cursor and resolves exact output
+        assert sc.handle_event(cc_mk_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, 1u64, 1u64, 100u64, 3u32, [wl.RawArg.empty(), wl.RawArg.int(1i32), wl.RawArg.obj(20u64)]), space)
+        assert sc.wlr_frames.len() == 1u64
+        assert sc.wlr_frames[0].overlay_cursor
+        assert sc.wlr_frames[0].resolved_output_id == 20u64
+        // 90-degree rotated 1280x720 -> 720x1280
+        assert sc.wlr_frames[0].width == 720u32
+        assert sc.wlr_frames[0].height == 1280u32
+
+        // Output source resolves exact output (o2, NOT o1!)
+        assert sc.handle_event(cc_mk_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, 1u64, 2u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(20u64)]), space)
+        assert sc.handle_event(cc_mk_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, 1u64, 3u64, 300u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(1u32)]), space)
+        assert sc.sessions.len() == 1u64
+        assert sc.sessions[0].width == 720u32
+        assert sc.sessions[0].height == 1280u32
+        assert sc.sessions[0].transform == proto.ENUM_WL_OUTPUT_TRANSFORM_90
+
+        // Cursor session lifecycle
+        assert sc.handle_event(cc_mk_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_POINTER_CURSOR_SESSION, 1u64, 3u64, 400u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.obj(99u64)]), space)
+        assert sc.cursor_sessions.len() == 1u64
+        assert sc.handle_event(cc_mk_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_GET_CAPTURE_SESSION, 1u64, 400u64, 401u64, 1u32, []), space)
+        assert sc.sessions.len() == 2u64
+        sc.send_cursor_enter(400u64)
+        sc.send_cursor_position(400u64, 100i32, 200i32)
+        sc.send_cursor_hotspot(400u64, 4i32, 6i32)
+        assert sc.cursor_sessions[0].entered
+        assert sc.cursor_sessions[0].cursor_x == 100i32
+        assert sc.cursor_sessions[0].hotspot_y == 6i32
+        sc.send_cursor_leave(400u64)
+        assert !sc.cursor_sessions[0].entered
+
+        // Create frame, register matching dmabuf, capture, then lock reap
+        sc.register_dmabuf_buffer(900u64, 720u32, 1280u32)
+        assert sc.handle_event(cc_mk_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, 1u64, 300u64, 500u64, 1u32, []), space)
+        assert sc.handle_event(cc_mk_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, 1u64, 500u64, 0u64, 1u32, [wl.RawArg.obj(900u64)]), space)
+        assert sc.handle_event(cc_mk_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, 1u64, 500u64, 0u64, 1u32, []), space)
+        assert sc.sessions[0].active_frame == 500u64
+
+        sc.reap_all_on_lock()
+        assert sc.wlr_frames.is_empty()
+        assert sc.copy_frames.is_empty()
+        assert sc.sessions[0].active_frame == 0u64
+
+        // notify_output_removed marks session stopped
+        sc.notify_output_removed(20u64)
+        assert sc.sessions[0].stopped
+
+        // on_client_disconnect cleans everything for client 1
+        sc.on_client_disconnect(1u64)
+        assert sc.sources.is_empty()
+        assert sc.sessions.is_empty()
+        assert sc.cursor_sessions.is_empty()
+    }
+}

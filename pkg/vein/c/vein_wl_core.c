@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
+#include <wayland-server-protocol.h>
 
 #define MAX_DISPLAYS 16u
 #define MAX_CLIENTS  1024u
@@ -41,6 +42,7 @@ typedef struct {
     int32_t  refresh_mhz;
     int32_t  phys_w_mm;
     int32_t  phys_h_mm;
+    int32_t  scale;
     char     name[64];
     char     desc[128];
     uint8_t  in_use;
@@ -663,7 +665,7 @@ static void on_global_bind(struct wl_client *client, void *data, uint32_t versio
     // receives all advertisements BEFORE `wl_callback.done`.
     DispSlot *disp = &g_disps[gs->disp_idx];
     if (gs->iface_idx == VEIN_IFACE_wl_seat) {
-        wl_resource_post_event(res, 0u, 3u); // capabilities: POINTER | KEYBOARD
+        wl_resource_post_event(res, 0u, 7u); // capabilities: POINTER | KEYBOARD | TOUCH
         if (bound_ver >= 2u) {
             wl_resource_post_event(res, 1u, "seat0");
         }
@@ -677,11 +679,12 @@ static void on_global_bind(struct wl_client *client, void *data, uint32_t versio
             int32_t oref = od->refresh_mhz > 0 ? od->refresh_mhz : (disp->out_refresh_mhz > 0 ? disp->out_refresh_mhz : 60000);
             int32_t pw = od->phys_w_mm > 0 ? od->phys_w_mm : 508;
             int32_t ph = od->phys_h_mm > 0 ? od->phys_h_mm : 286;
+            int32_t oscale = od->scale > 0 ? od->scale : 1;
             const char *oname = od->name[0] ? od->name : "OUTPUT";
             const char *odesc = od->desc[0] ? od->desc : oname;
             wl_resource_post_event(res, 0u, od->x, od->y, pw, ph, 0, "Vein", oname, 0);
             wl_resource_post_event(res, 1u, 3u, ow, oh, oref);
-            if (bound_ver >= 2u) wl_resource_post_event(res, 3u, 1);
+            if (bound_ver >= 2u) wl_resource_post_event(res, 3u, oscale);
             if (bound_ver >= 4u) {
                 wl_resource_post_event(res, 4u, oname);
                 wl_resource_post_event(res, 5u, odesc);
@@ -717,20 +720,25 @@ static void on_global_bind(struct wl_client *client, void *data, uint32_t versio
         wl_resource_post_event(res, 2u); // done
         return;
     } else if (gs->iface_idx == VEIN_IFACE_wp_color_manager_v1) {
+        // Match Viewport color_management.rs supported intents, features, TFs, and primaries.
         wl_resource_post_event(res, 0u, 0u); // perceptual
         wl_resource_post_event(res, 0u, 1u); // relative
         wl_resource_post_event(res, 0u, 3u); // absolute
-        const uint32_t feats[5] = { 1u, 4u, 6u, 7u, 8u }; // parametric, set_luminances, extended_target_volume, windows_scrgb, windows_bt2100
-        for (int fi = 0; fi < 5; fi++) wl_resource_post_event(res, 1u, feats[fi]);
+        wl_resource_post_event(res, 1u, 1u); // parametric
+        wl_resource_post_event(res, 1u, 4u); // set_luminances
+        wl_resource_post_event(res, 1u, 7u); // windows_scrgb
+        if (bound_ver >= 3u) {
+            wl_resource_post_event(res, 1u, 8u); // windows_bt2100 (v3+)
+        }
         if (bound_ver >= 2u) {
-            const uint32_t tfs[6] = { 14u, 5u, 2u, 1u, 11u, 13u }; // compound_power_2_4, ext_linear, gamma22, bt1886, st2084_pq, hlg
+            const uint32_t tfs[6] = { 14u, 5u, 2u, 3u, 11u, 13u }; // compound_power_2_4, ext_linear, gamma22, gamma28, st2084_pq, hlg
             for (int ti = 0; ti < 6; ti++) wl_resource_post_event(res, 2u, tfs[ti]);
         } else {
-            const uint32_t tfs[7] = { 9u, 10u, 5u, 2u, 1u, 11u, 13u }; // srgb, ext_srgb, ext_linear, gamma22, bt1886, st2084_pq, hlg
+            const uint32_t tfs[7] = { 9u, 10u, 5u, 2u, 3u, 11u, 13u }; // srgb, ext_srgb, ext_linear, gamma22, gamma28, st2084_pq, hlg
             for (int ti = 0; ti < 7; ti++) wl_resource_post_event(res, 2u, tfs[ti]);
         }
-        const uint32_t prims[5] = { 1u, 6u, 9u, 8u, 10u }; // srgb, bt2020, display_p3, dci_p3, adobe_rgb
-        for (int pi = 0; pi < 5; pi++) wl_resource_post_event(res, 3u, prims[pi]);
+        const uint32_t prims[4] = { 1u, 6u, 9u, 10u }; // srgb, bt2020, display_p3, adobe_rgb
+        for (int pi = 0; pi < 4; pi++) wl_resource_post_event(res, 3u, prims[pi]);
         wl_resource_post_event(res, 4u); // done
         return;
     } else if (gs->iface_idx == VEIN_IFACE_org_kde_kwin_server_decoration_manager) {
@@ -758,6 +766,16 @@ static void on_global_bind(struct wl_client *client, void *data, uint32_t versio
             wl_resource_post_event(h, 4u, idbuf);                  // identifier
             wl_resource_post_event(h, 1u);                         // done
         }
+        // Forward bind to Blood with opcode=1 indicating initial snapshots were already emitted in C.
+        VeinWlEvent ev = {0};
+        ev.kind = VEIN_WL_EV_GLOBAL_BIND;
+        ev.iface_idx = gs->iface_idx;
+        ev.opcode = 1u;
+        ev.version = bound_ver;
+        ev.client_id = cid;
+        ev.obj_id = oid;
+        ev.global_id = (uint32_t)(gs - g_globals) + 1u;
+        push_event(&g_disps[gs->disp_idx], &ev, NULL, 0);
         return;
     }
 
@@ -1005,6 +1023,7 @@ uint64_t vein_wl_add_output_global(uint64_t disp_id, uint64_t output_id,
     od->refresh_mhz = refresh_mhz;
     od->phys_w_mm = phys_w_mm;
     od->phys_h_mm = phys_h_mm;
+    if (!existed || od->scale <= 0) od->scale = 1;
     snprintf(od->name, sizeof(od->name), "%s", name ? name : "");
     snprintf(od->desc, sizeof(od->desc), "%s", desc ? desc : (name ? name : ""));
     od->in_use = 1;
@@ -1046,6 +1065,18 @@ uint64_t vein_wl_add_output_global(uint64_t disp_id, uint64_t output_id,
         od->output_id = 0u;
     }
     return 0u;
+}
+
+void vein_wl_set_output_scale(uint64_t disp_id, uint64_t output_id, int32_t scale) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d || output_id == 0u) return;
+    int32_t clamped = scale > 0 ? scale : 1;
+    for (uint32_t i = 0; i < MAX_OUTPUT_DESCS; i++) {
+        if (d->outputs[i].in_use && d->outputs[i].output_id == output_id) {
+            d->outputs[i].scale = clamped;
+            return;
+        }
+    }
 }
 
 uint64_t vein_wl_obj_output_id(uint64_t obj_id) {
@@ -1350,7 +1381,13 @@ int32_t vein_wl_shm_write_buffer(uint64_t buffer_obj_id, const uint8_t *src, siz
     int32_t w = wl_shm_buffer_get_width(shm);
     int32_t h = wl_shm_buffer_get_height(shm);
     int32_t stride = wl_shm_buffer_get_stride(shm);
+    uint32_t fmt = wl_shm_buffer_get_format(shm);
     if (w <= 0 || h <= 0 || stride <= 0) return -3;
+    if ((uint64_t)w * 4u > (uint64_t)stride) return -3;
+    int is_argb = (fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888);
+    int is_abgr = (fmt == WL_SHM_FORMAT_ABGR8888 || fmt == WL_SHM_FORMAT_XBGR8888);
+    if (!is_argb && !is_abgr) return -4;
+    int is_opaque = (fmt == WL_SHM_FORMAT_XRGB8888 || fmt == WL_SHM_FORMAT_XBGR8888);
 
     wl_shm_buffer_begin_access(shm);
     uint8_t *data = (uint8_t *)wl_shm_buffer_get_data(shm);
@@ -1382,10 +1419,17 @@ int32_t vein_wl_shm_write_buffer(uint64_t buffer_obj_id, const uint8_t *src, siz
                 } else {
                     size_t soff = (size_t)sy * (size_t)src_stride + (size_t)sx * 4u;
                     if (soff + 4u <= src_len) {
-                        dp[0] = src[soff + 0];
-                        dp[1] = src[soff + 1];
-                        dp[2] = src[soff + 2];
-                        dp[3] = src[soff + 3];
+                        if (is_abgr) {
+                            dp[0] = src[soff + 2];
+                            dp[1] = src[soff + 1];
+                            dp[2] = src[soff + 0];
+                            dp[3] = is_opaque ? 0xffu : src[soff + 3];
+                        } else {
+                            dp[0] = src[soff + 0];
+                            dp[1] = src[soff + 1];
+                            dp[2] = src[soff + 2];
+                            dp[3] = is_opaque ? 0xffu : src[soff + 3];
+                        }
                     } else {
                         dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0xffu;
                     }

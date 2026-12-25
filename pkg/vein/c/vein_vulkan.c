@@ -24,7 +24,8 @@ typedef struct {
     uint32_t swap_chroma;
     VkSamplerYcbcrModelConversion model;
     VkSamplerYcbcrRange range;
-    VkChromaLocation siting;
+    VkChromaLocation siting_x;
+    VkChromaLocation siting_y;
     VkFilter filter;
     VkSamplerYcbcrConversion conv;
     VkSampler sampler;
@@ -32,6 +33,10 @@ typedef struct {
     VkPipelineLayout pl;
     VkPipeline pipe;
     VkPipeline pipe_bgra;
+    VkDescriptorSetLayout dsl_lut;
+    VkPipelineLayout pl_lut;
+    VkPipeline pipe_lut;
+    VkPipeline pipe_lut_bgra;
     uint8_t in_use;
 } VkYcbcrEntry;
 
@@ -303,10 +308,29 @@ static VkSamplerYcbcrRange resolve_ycbcr_range(uint32_t code) {
         : VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
 }
 
-static VkChromaLocation resolve_ycbcr_siting(uint32_t code) {
-    return (code == VEIN_YCBCR_SITING_MIDPOINT)
-        ? VK_CHROMA_LOCATION_MIDPOINT
-        : VK_CHROMA_LOCATION_COSITED_EVEN;
+static void resolve_ycbcr_siting_xy(uint32_t code, VkChromaLocation *out_x, VkChromaLocation *out_y) {
+    switch (code) {
+        case VEIN_YCBCR_SITING_COSITED_COSITED:
+            *out_x = VK_CHROMA_LOCATION_COSITED_EVEN;
+            *out_y = VK_CHROMA_LOCATION_COSITED_EVEN;
+            break;
+        case VEIN_YCBCR_SITING_MIDPOINT_COSITED:
+            *out_x = VK_CHROMA_LOCATION_MIDPOINT;
+            *out_y = VK_CHROMA_LOCATION_COSITED_EVEN;
+            break;
+        case VEIN_YCBCR_SITING_COSITED_MIDPOINT:
+            *out_x = VK_CHROMA_LOCATION_COSITED_EVEN;
+            *out_y = VK_CHROMA_LOCATION_MIDPOINT;
+            break;
+        case VEIN_YCBCR_SITING_MIDPOINT_MIDPOINT:
+            *out_x = VK_CHROMA_LOCATION_MIDPOINT;
+            *out_y = VK_CHROMA_LOCATION_MIDPOINT;
+            break;
+        default:
+            *out_x = VK_CHROMA_LOCATION_COSITED_EVEN;
+            *out_y = VK_CHROMA_LOCATION_COSITED_EVEN;
+            break;
+    }
 }
 
 // IEEE 754 binary32 -> binary16 conversion for 3D R16G16B16A16_SFLOAT LUT upload.
@@ -590,13 +614,15 @@ static int get_or_create_ycbcr_entry(
     uint32_t swap_chroma,
     VkSamplerYcbcrModelConversion model,
     VkSamplerYcbcrRange range,
-    VkChromaLocation siting
+    VkChromaLocation siting_x,
+    VkChromaLocation siting_y
 ) {
     if (!c->has_ycbcr) return -1;
     for (uint32_t i = 0; i < MAX_VK_YCBCR; i++) {
         VkYcbcrEntry *e = &c->ycbcr_cache[i];
         if (e->in_use && e->format == fmt && e->swap_chroma == swap_chroma &&
-            e->model == model && e->range == range && e->siting == siting) {
+            e->model == model && e->range == range &&
+            e->siting_x == siting_x && e->siting_y == siting_y) {
             return (int)i;
         }
     }
@@ -624,8 +650,8 @@ static int get_or_create_ycbcr_entry(
         yci.components.b = VK_COMPONENT_SWIZZLE_R;
         yci.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
     }
-    yci.xChromaOffset = siting;
-    yci.yChromaOffset = siting;
+    yci.xChromaOffset = siting_x;
+    yci.yChromaOffset = siting_y;
     yci.chromaFilter = filter;
     yci.forceExplicitReconstruction = VK_FALSE;
 
@@ -685,11 +711,31 @@ static int get_or_create_ycbcr_entry(
         return -1;
     }
 
+    if (c->sm_tex_lut_frag) {
+        VkDescriptorSetLayoutBinding b_lut[2];
+        memset(b_lut, 0, sizeof(b_lut));
+        b_lut[0] = b;
+        b_lut[1].binding = 1;
+        b_lut[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b_lut[1].descriptorCount = 1;
+        b_lut[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        dslci.bindingCount = 2;
+        dslci.pBindings = b_lut;
+        if (vkCreateDescriptorSetLayout(c->dev, &dslci, NULL, &e->dsl_lut) == VK_SUCCESS) {
+            e->pl_lut = create_pl(c->dev, e->dsl_lut);
+            e->pipe_lut = e->pl_lut ? create_quad_pipeline(c, e->pl_lut, c->sm_tex_lut_frag) : VK_NULL_HANDLE;
+            e->pipe_lut_bgra = (e->pl_lut && c->rp_clear_bgra)
+                ? create_quad_pipeline_rp(c, e->pl_lut, c->sm_tex_lut_frag, c->rp_clear_bgra)
+                : VK_NULL_HANDLE;
+        }
+    }
+
     e->format = fmt;
     e->swap_chroma = swap_chroma;
     e->model = model;
     e->range = range;
-    e->siting = siting;
+    e->siting_x = siting_x;
+    e->siting_y = siting_y;
     e->filter = filter;
     e->in_use = 1;
     return slot;
@@ -1012,6 +1058,10 @@ void vein_vk_destroy(uint64_t ctx_id) {
     for (uint32_t i = 0; i < MAX_VK_YCBCR; i++) {
         VkYcbcrEntry *e = &c->ycbcr_cache[i];
         if (e->in_use) {
+            if (e->pipe_lut_bgra) vkDestroyPipeline(c->dev, e->pipe_lut_bgra, NULL);
+            if (e->pipe_lut) vkDestroyPipeline(c->dev, e->pipe_lut, NULL);
+            if (e->pl_lut) vkDestroyPipelineLayout(c->dev, e->pl_lut, NULL);
+            if (e->dsl_lut) vkDestroyDescriptorSetLayout(c->dev, e->dsl_lut, NULL);
             if (e->pipe_bgra) vkDestroyPipeline(c->dev, e->pipe_bgra, NULL);
             if (e->pipe) vkDestroyPipeline(c->dev, e->pipe, NULL);
             if (e->pl) vkDestroyPipelineLayout(c->dev, e->pl, NULL);
@@ -1926,17 +1976,43 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
     VkFormat fmt = fourcc_to_vk(desc->fourcc);
     if (fmt == VK_FORMAT_UNDEFINED) return 0u;
 
+    for (uint32_t p = 0; p < desc->num_planes; p++) {
+        if (desc->fds[p] < 0) return 0u;
+    }
+
     int is_yuv = fourcc_is_yuv(desc->fourcc);
     int ycbcr_idx = -1;
     if (is_yuv) {
         if (!c->has_ycbcr) return 0u;
+        VkChromaLocation sx = VK_CHROMA_LOCATION_COSITED_EVEN;
+        VkChromaLocation sy = VK_CHROMA_LOCATION_COSITED_EVEN;
+        resolve_ycbcr_siting_xy(desc->ycbcr_siting, &sx, &sy);
         ycbcr_idx = get_or_create_ycbcr_entry(
             c, fmt, fourcc_swaps_chroma(desc->fourcc),
             resolve_ycbcr_model(desc->ycbcr_matrix, desc->height),
             resolve_ycbcr_range(desc->ycbcr_range),
-            resolve_ycbcr_siting(desc->ycbcr_siting)
+            sx,
+            sy
         );
         if (ycbcr_idx < 0) return 0u;
+    }
+
+    // Compare (st_dev, st_ino) across planes to detect disjoint multi-FD DMA-BUFs.
+    int disjoint = 0;
+    if (desc->num_planes > 1u) {
+        struct stat st0;
+        if (fstat(desc->fds[0], &st0) != 0) return 0u;
+        for (uint32_t p = 1; p < desc->num_planes; p++) {
+            struct stat stp;
+            if (fstat(desc->fds[p], &stp) != 0) return 0u;
+            if (stp.st_dev != st0.st_dev || stp.st_ino != st0.st_ino) {
+                disjoint = 1;
+                break;
+            }
+        }
+    }
+    if (disjoint && desc->num_planes > 3u) {
+        return 0u;
     }
 
     uint32_t idx = MAX_VK_TEXS;
@@ -1969,6 +2045,9 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
     memset(&ici, 0, sizeof(ici));
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.pNext = &ext_ci;
+    if (disjoint) {
+        ici.flags = VK_IMAGE_CREATE_DISJOINT_BIT;
+    }
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = fmt;
     ici.extent.width = desc->width;
@@ -1985,59 +2064,144 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
     VkImage img = VK_NULL_HANDLE;
     if (vkCreateImage(c->dev, &ici, NULL, &img) != VK_SUCCESS) return 0u;
 
-    int dup_fd = dup(desc->fds[0]);
-    if (dup_fd < 0) {
-        vkDestroyImage(c->dev, img, NULL);
-        return 0u;
-    }
+    VkDeviceMemory mems[VEIN_VK_MAX_PLANES];
+    memset(mems, 0, sizeof(mems));
+    uint32_t mem_count = 0u;
 
-    VkMemoryFdPropertiesKHR fd_props;
-    memset(&fd_props, 0, sizeof(fd_props));
-    fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
-    if (c->p_vkGetMemoryFdPropertiesKHR(c->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup_fd, &fd_props) != VK_SUCCESS) {
-        close(dup_fd);
-        vkDestroyImage(c->dev, img, NULL);
-        return 0u;
-    }
+    if (disjoint) {
+        static const VkImageAspectFlagBits k_plane_aspects[3] = {
+            VK_IMAGE_ASPECT_PLANE_0_BIT,
+            VK_IMAGE_ASPECT_PLANE_1_BIT,
+            VK_IMAGE_ASPECT_PLANE_2_BIT,
+        };
+        VkBindImagePlaneMemoryInfo plane_binds[3];
+        VkBindImageMemoryInfo bind_infos[3];
+        memset(plane_binds, 0, sizeof(plane_binds));
+        memset(bind_infos, 0, sizeof(bind_infos));
 
-    VkMemoryRequirements mr;
-    vkGetImageMemoryRequirements(c->dev, img, &mr);
-    uint32_t mt = find_mem_type(c, mr.memoryTypeBits & fd_props.memoryTypeBits, 0);
-    if (mt == UINT32_MAX) {
-        close(dup_fd);
-        vkDestroyImage(c->dev, img, NULL);
-        return 0u;
-    }
+        for (uint32_t p = 0; p < desc->num_planes; p++) {
+            int dup_fd = dup(desc->fds[p]);
+            if (dup_fd < 0) {
+                for (uint32_t m = 0; m < mem_count; m++) vkFreeMemory(c->dev, mems[m], NULL);
+                vkDestroyImage(c->dev, img, NULL);
+                return 0u;
+            }
+            VkMemoryFdPropertiesKHR fd_props;
+            memset(&fd_props, 0, sizeof(fd_props));
+            fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+            if (c->p_vkGetMemoryFdPropertiesKHR(c->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup_fd, &fd_props) != VK_SUCCESS) {
+                close(dup_fd);
+                for (uint32_t m = 0; m < mem_count; m++) vkFreeMemory(c->dev, mems[m], NULL);
+                vkDestroyImage(c->dev, img, NULL);
+                return 0u;
+            }
+            VkImagePlaneMemoryRequirementsInfo plane_req;
+            memset(&plane_req, 0, sizeof(plane_req));
+            plane_req.sType = VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO;
+            plane_req.planeAspect = k_plane_aspects[p];
+            VkImageMemoryRequirementsInfo2 req2;
+            memset(&req2, 0, sizeof(req2));
+            req2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+            req2.pNext = &plane_req;
+            req2.image = img;
+            VkMemoryRequirements2 mr2;
+            memset(&mr2, 0, sizeof(mr2));
+            mr2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+            vkGetImageMemoryRequirements2(c->dev, &req2, &mr2);
 
-    VkMemoryDedicatedAllocateInfo ded;
-    memset(&ded, 0, sizeof(ded));
-    ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
-    ded.image = img;
+            uint32_t mt = find_mem_type(c, mr2.memoryRequirements.memoryTypeBits & fd_props.memoryTypeBits, 0);
+            if (mt == UINT32_MAX) {
+                close(dup_fd);
+                for (uint32_t m = 0; m < mem_count; m++) vkFreeMemory(c->dev, mems[m], NULL);
+                vkDestroyImage(c->dev, img, NULL);
+                return 0u;
+            }
+            VkImportMemoryFdInfoKHR imp;
+            memset(&imp, 0, sizeof(imp));
+            imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+            imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            imp.fd = dup_fd;
+            VkMemoryAllocateInfo mai;
+            memset(&mai, 0, sizeof(mai));
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.pNext = &imp;
+            mai.allocationSize = mr2.memoryRequirements.size;
+            mai.memoryTypeIndex = mt;
+            if (vkAllocateMemory(c->dev, &mai, NULL, &mems[p]) != VK_SUCCESS) {
+                close(dup_fd);
+                for (uint32_t m = 0; m < mem_count; m++) vkFreeMemory(c->dev, mems[m], NULL);
+                vkDestroyImage(c->dev, img, NULL);
+                return 0u;
+            }
+            mem_count++;
+            plane_binds[p].sType = VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO;
+            plane_binds[p].planeAspect = k_plane_aspects[p];
+            bind_infos[p].sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+            bind_infos[p].pNext = &plane_binds[p];
+            bind_infos[p].image = img;
+            bind_infos[p].memory = mems[p];
+            bind_infos[p].memoryOffset = 0;
+        }
+        if (vkBindImageMemory2(c->dev, desc->num_planes, bind_infos) != VK_SUCCESS) {
+            for (uint32_t m = 0; m < mem_count; m++) vkFreeMemory(c->dev, mems[m], NULL);
+            vkDestroyImage(c->dev, img, NULL);
+            return 0u;
+        }
+    } else {
+        int dup_fd = dup(desc->fds[0]);
+        if (dup_fd < 0) {
+            vkDestroyImage(c->dev, img, NULL);
+            return 0u;
+        }
 
-    VkImportMemoryFdInfoKHR imp;
-    memset(&imp, 0, sizeof(imp));
-    imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
-    imp.pNext = &ded;
-    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-    imp.fd = dup_fd;
+        VkMemoryFdPropertiesKHR fd_props;
+        memset(&fd_props, 0, sizeof(fd_props));
+        fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+        if (c->p_vkGetMemoryFdPropertiesKHR(c->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup_fd, &fd_props) != VK_SUCCESS) {
+            close(dup_fd);
+            vkDestroyImage(c->dev, img, NULL);
+            return 0u;
+        }
 
-    VkMemoryAllocateInfo mai;
-    memset(&mai, 0, sizeof(mai));
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.pNext = &imp;
-    mai.allocationSize = mr.size;
-    mai.memoryTypeIndex = mt;
+        VkMemoryRequirements mr;
+        vkGetImageMemoryRequirements(c->dev, img, &mr);
+        uint32_t mt = find_mem_type(c, mr.memoryTypeBits & fd_props.memoryTypeBits, 0);
+        if (mt == UINT32_MAX) {
+            close(dup_fd);
+            vkDestroyImage(c->dev, img, NULL);
+            return 0u;
+        }
 
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    if (vkAllocateMemory(c->dev, &mai, NULL, &mem) != VK_SUCCESS) {
-        close(dup_fd);
-        vkDestroyImage(c->dev, img, NULL);
-        return 0u;
-    }
-    if (vkBindImageMemory(c->dev, img, mem, 0) != VK_SUCCESS) {
-        vkFreeMemory(c->dev, mem, NULL);
-        vkDestroyImage(c->dev, img, NULL);
-        return 0u;
+        VkMemoryDedicatedAllocateInfo ded;
+        memset(&ded, 0, sizeof(ded));
+        ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        ded.image = img;
+
+        VkImportMemoryFdInfoKHR imp;
+        memset(&imp, 0, sizeof(imp));
+        imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+        imp.pNext = &ded;
+        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        imp.fd = dup_fd;
+
+        VkMemoryAllocateInfo mai;
+        memset(&mai, 0, sizeof(mai));
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.pNext = &imp;
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = mt;
+
+        if (vkAllocateMemory(c->dev, &mai, NULL, &mems[0]) != VK_SUCCESS) {
+            close(dup_fd);
+            vkDestroyImage(c->dev, img, NULL);
+            return 0u;
+        }
+        mem_count = 1u;
+        if (vkBindImageMemory(c->dev, img, mems[0], 0) != VK_SUCCESS) {
+            vkFreeMemory(c->dev, mems[0], NULL);
+            vkDestroyImage(c->dev, img, NULL);
+            return 0u;
+        }
     }
 
     VkSamplerYcbcrConversionInfo conv_info;
@@ -2059,7 +2223,7 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
     ivci.subresourceRange.layerCount = 1;
     VkImageView view = VK_NULL_HANDLE;
     if (vkCreateImageView(c->dev, &ivci, NULL, &view) != VK_SUCCESS) {
-        vkFreeMemory(c->dev, mem, NULL);
+        for (uint32_t m = 0; m < mem_count; m++) vkFreeMemory(c->dev, mems[m], NULL);
         vkDestroyImage(c->dev, img, NULL);
         return 0u;
     }
@@ -2093,8 +2257,10 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
     uint32_t old_gen = t->gen;
     memset(t, 0, sizeof(*t));
     t->image = img;
-    t->mem[0] = mem;
-    t->mem_count = 1;
+    for (uint32_t m = 0; m < mem_count; m++) {
+        t->mem[m] = mems[m];
+    }
+    t->mem_count = mem_count;
     t->view = view;
     t->width = desc->width;
     t->height = desc->height;
@@ -2391,25 +2557,53 @@ int32_t vein_vk_draw_texture(uint64_t ctx_id, uint64_t tex_id, const VeinVkPush 
 
     if (tex->ycbcr_idx >= 0) {
         VkYcbcrEntry *e = &c->ycbcr_cache[tex->ycbcr_idx];
-        VkPipeline ypipe = c->active_is_bgra ? e->pipe_bgra : e->pipe;
-        if (!ypipe) return -1;
-        ai.pSetLayouts = &e->dsl;
-        if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
-        c->frame_desc_dirty[c->active_frame_slot] = 1;
-        VkDescriptorImageInfo ii = { VK_NULL_HANDLE, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-        VkWriteDescriptorSet wr;
-        memset(&wr, 0, sizeof(wr));
-        wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        wr.dstSet = ds;
-        wr.dstBinding = 0;
-        wr.descriptorCount = 1;
-        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        wr.pImageInfo = &ii;
-        vkUpdateDescriptorSets(c->dev, 1, &wr, 0, NULL);
+        VkPipeline ypipe_lut = c->active_is_bgra ? e->pipe_lut_bgra : e->pipe_lut;
+        if (c->has_lut && c->lut_view && ypipe_lut && e->dsl_lut && e->pl_lut) {
+            ai.pSetLayouts = &e->dsl_lut;
+            if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
+            c->frame_desc_dirty[c->active_frame_slot] = 1;
+            VkDescriptorImageInfo ii0 = { VK_NULL_HANDLE, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo ii1 = { c->linear_sampler, c->lut_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkWriteDescriptorSet wr[2];
+            memset(wr, 0, sizeof(wr));
+            wr[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[0].dstSet = ds;
+            wr[0].dstBinding = 0;
+            wr[0].descriptorCount = 1;
+            wr[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wr[0].pImageInfo = &ii0;
+            wr[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[1].dstSet = ds;
+            wr[1].dstBinding = 1;
+            wr[1].descriptorCount = 1;
+            wr[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wr[1].pImageInfo = &ii1;
+            vkUpdateDescriptorSets(c->dev, 2, wr, 0, NULL);
 
-        vkCmdBindPipeline(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, ypipe);
-        vkCmdBindDescriptorSets(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, e->pl, 0, 1, &ds, 0, NULL);
-        vkCmdPushConstants(c->cmd_buf, e->pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VeinVkPush), push);
+            vkCmdBindPipeline(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, ypipe_lut);
+            vkCmdBindDescriptorSets(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, e->pl_lut, 0, 1, &ds, 0, NULL);
+            vkCmdPushConstants(c->cmd_buf, e->pl_lut, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VeinVkPush), push);
+        } else {
+            VkPipeline ypipe = c->active_is_bgra ? e->pipe_bgra : e->pipe;
+            if (!ypipe) return -1;
+            ai.pSetLayouts = &e->dsl;
+            if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
+            c->frame_desc_dirty[c->active_frame_slot] = 1;
+            VkDescriptorImageInfo ii = { VK_NULL_HANDLE, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkWriteDescriptorSet wr;
+            memset(&wr, 0, sizeof(wr));
+            wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr.dstSet = ds;
+            wr.dstBinding = 0;
+            wr.descriptorCount = 1;
+            wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wr.pImageInfo = &ii;
+            vkUpdateDescriptorSets(c->dev, 1, &wr, 0, NULL);
+
+            vkCmdBindPipeline(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, ypipe);
+            vkCmdBindDescriptorSets(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, e->pl, 0, 1, &ds, 0, NULL);
+            vkCmdPushConstants(c->cmd_buf, e->pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VeinVkPush), push);
+        }
     } else if (c->has_lut && pipe_tex_lut) {
         ai.pSetLayouts = &c->dsl_tex_lut;
         if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;

@@ -1,6 +1,12 @@
 namespace vein.handlers
 
-// ext_workspace_manager_v1, ext_workspace_group_handle_v1, ext_workspace_handle_v1
+// ext_workspace_manager_v1, ext_workspace_group_handle_v1, ext_workspace_handle_v1 (v1)
+// Shell-relay model matching Viewport `workspace.rs`:
+// - Shell sends workspace list via `reconcile_from_shell`.
+// - Client requests are queued per manager (capped at MAX_PENDING_ASKS) without
+//   mutating local workspace state; `commit` flushes them into `committed_requests`.
+
+pub const MAX_PENDING_ASKS: u64 = 256u64
 
 pub struct WorkspaceItem {
     pub id: u64
@@ -18,11 +24,66 @@ pub struct WorkspaceGroupItem {
     pub handles: Vec<u64>
 }
 
+pub struct ShellWorkspaceItem {
+    pub id: str
+    pub name: str
+    pub output_name: str
+    pub output_id: u64
+    pub active: bool
+    pub urgent: bool
+    pub hidden: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceClientAction {
+    Activate
+    Deactivate
+    Assign
+    Remove
+    Create
+}
+
+pub struct WorkspaceClientRequest {
+    pub action: WorkspaceClientAction
+    pub workspace_id: str
+    pub output_name: str
+    pub output_id: u64
+    pub name: str
+    pub client_id: u64
+    pub manager_obj_id: u64
+}
+
+pub struct WorkspaceMgrGroup {
+    pub obj_id: u64
+    pub output_name: str
+    pub output_id: u64
+    pub entered_wl_outputs: Vec<u64>
+}
+
+pub struct WorkspaceMgrHandle {
+    pub obj_id: u64
+    pub workspace_id: str
+    pub group_output: str
+    pub last_name: str
+    pub last_state_bits: u32
+}
+
+pub struct WorkspaceMgrRecord {
+    pub obj_id: u64
+    pub client_id: u64
+    pub groups: Vec<WorkspaceMgrGroup>
+    pub handles: Vec<WorkspaceMgrHandle>
+    pub pending: Vec<WorkspaceClientRequest>
+}
+
 pub struct WorkspaceState {
     pub next_id: u64
     pub managers: Vec<u64>
+    pub manager_records: Vec<WorkspaceMgrRecord>
     pub groups: Vec<WorkspaceGroupItem>
     pub workspaces: Vec<WorkspaceItem>
+    pub shell_workspaces: Vec<ShellWorkspaceItem>
+    pub committed_requests: Vec<WorkspaceClientRequest>
     pub dirty: bool
 }
 
@@ -30,8 +91,11 @@ pub fn WorkspaceState.new() -> WorkspaceState {
     WorkspaceState {
         next_id: 1u64,
         managers: [],
+        manager_records: [],
         groups: [],
         workspaces: [],
+        shell_workspaces: [],
+        committed_requests: [],
         dirty: false,
     }
 }
@@ -44,6 +108,303 @@ priv fn ws_push_str(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
     a.offset = off
     a.len = payload.len().to_u32() - off
     a
+}
+
+priv fn ws_state_bits(active: bool, urgent: bool, hidden: bool) -> u32 {
+    let bits: u32 = 0u32
+    if active { bits |= vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_STATE_ACTIVE }
+    if urgent { bits |= vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_STATE_URGENT }
+    if hidden { bits |= vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_STATE_HIDDEN }
+    bits
+}
+
+priv fn ws_find_group_obj(mgr: WorkspaceMgrRecord, output_name: str) -> Option<u64> {
+    for g in mgr.groups {
+        if g.output_name == output_name {
+            return .Some(g.obj_id)
+        }
+    }
+    .None
+}
+
+priv fn ws_reconcile_mgr(
+    mut mgr: WorkspaceMgrRecord,
+    items: [ShellWorkspaceItem],
+    outputs: [(u64, str, Vec<u64>)],
+) -> bool needs { vein.VeinSys } {
+    let changed = false
+
+    // Collect distinct non-empty output names wanted by current workspace list.
+    let wanted_names: Vec<str> = []
+    let wanted_ids: Vec<u64> = []
+    for item in items {
+        if item.output_name.len() == 0u64 {
+            continue
+        }
+        let exists = false
+        for wn in wanted_names {
+            if wn == item.output_name {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            wanted_names.push(item.output_name.clone())
+            wanted_ids.push(item.output_id)
+        }
+    }
+
+    // 1. Remove groups no longer wanted.
+    let old_groups = std.mem.take(mut mgr.groups)
+    let keep_groups: Vec<WorkspaceMgrGroup> = []
+    for g in move old_groups {
+        let keep = false
+        for wn in wanted_names {
+            if wn == g.output_name {
+                keep = true
+                break
+            }
+        }
+        if keep {
+            keep_groups.push(move g)
+        } else {
+            vein.wl.post_event(g.obj_id, vein.proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_REMOVED, [], [])
+            changed = true
+        }
+    }
+    mgr.groups = move keep_groups
+
+    // Clear membership for handles whose group was removed so they can enter their next group.
+    for hi in 0..mgr.handles.len() {
+        let grp = mgr.handles[hi].group_output.clone()
+        if grp.len() > 0u64 {
+            let still_exists = false
+            for wn in wanted_names {
+                if wn == grp {
+                    still_exists = true
+                    break
+                }
+            }
+            if !still_exists {
+                mgr.handles[hi].group_output = ""
+            }
+        }
+    }
+
+    // 2. Create missing groups and diff output_enter / output_leave.
+    for wi in 0..wanted_names.len() {
+        let oname = wanted_names[wi].clone()
+        let oid = wanted_ids[wi]
+        let gidx_opt: Option<u64> = .None
+        for gi in 0..mgr.groups.len() {
+            if mgr.groups[gi].output_name == oname {
+                gidx_opt = .Some(gi)
+                break
+            }
+        }
+        let gidx: u64 = 0u64
+        if gidx_opt is .Some(found_gi) {
+            gidx = found_gi
+        } else {
+            let gh = vein.wl.create_server_resource(mgr.client_id, vein.proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1, 1u32)
+            if gh == 0u64 {
+                continue
+            }
+            vein.wl.post_event(mgr.obj_id, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE_GROUP, [vein.wl.RawArg.obj(gh)], [])
+            vein.wl.post_event(
+                gh,
+                vein.proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_CAPABILITIES,
+                [vein.wl.RawArg.uint(vein.proto.ENUM_EXT_WORKSPACE_GROUP_HANDLE_V1_GROUP_CAPABILITIES_CREATE_WORKSPACE)],
+                [],
+            )
+            mgr.groups.push(WorkspaceMgrGroup {
+                obj_id: gh,
+                output_name: oname.clone(),
+                output_id: oid,
+                entered_wl_outputs: [],
+            })
+            gidx = mgr.groups.len() - 1u64
+            changed = true
+        }
+
+        // Gather wl_output obj IDs for this manager's client on this output.
+        let want_wl_outs: Vec<u64> = []
+        for out_info in outputs {
+            if out_info.1 == oname || (oid != 0u64 && out_info.0 == oid) {
+                for wlo in out_info.2 {
+                    if !want_wl_outs.contains(wlo) {
+                        want_wl_outs.push(wlo)
+                    }
+                }
+                if out_info.0 != 0u64 {
+                    mgr.groups[gidx].output_id = out_info.0
+                }
+            }
+        }
+        let gobj = mgr.groups[gidx].obj_id
+        for prev_wlo in mgr.groups[gidx].entered_wl_outputs {
+            if !want_wl_outs.contains(prev_wlo) {
+                vein.wl.post_event(
+                    gobj,
+                    vein.proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_LEAVE,
+                    [vein.wl.RawArg.obj(prev_wlo)],
+                    [],
+                )
+                changed = true
+            }
+        }
+        for next_wlo in want_wl_outs {
+            if !mgr.groups[gidx].entered_wl_outputs.contains(next_wlo) {
+                vein.wl.post_event(
+                    gobj,
+                    vein.proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_ENTER,
+                    [vein.wl.RawArg.obj(next_wlo)],
+                    [],
+                )
+                changed = true
+            }
+        }
+        mgr.groups[gidx].entered_wl_outputs = move want_wl_outs
+    }
+
+    // 3. Remove workspace handles no longer in shell list.
+    let old_handles = std.mem.take(mut mgr.handles)
+    let keep_handles: Vec<WorkspaceMgrHandle> = []
+    for h in move old_handles {
+        let keep = false
+        for item in items {
+            if item.id == h.workspace_id {
+                keep = true
+                break
+            }
+        }
+        if keep {
+            keep_handles.push(move h)
+        } else {
+            vein.wl.post_event(h.obj_id, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_REMOVED, [], [])
+            changed = true
+        }
+    }
+    mgr.handles = move keep_handles
+
+    // 4. Create / update workspace handles, emitting leave before enter on group move.
+    let caps = vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE
+        | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_DEACTIVATE
+        | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ASSIGN
+        | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_REMOVE
+
+    for item in items {
+        let hidx_opt: Option<u64> = .None
+        for hi in 0..mgr.handles.len() {
+            if mgr.handles[hi].workspace_id == item.id {
+                hidx_opt = .Some(hi)
+                break
+            }
+        }
+        let is_new = false
+        let hidx: u64 = 0u64
+        if hidx_opt is .Some(found_hi) {
+            hidx = found_hi
+        } else {
+            let wh = vein.wl.create_server_resource(mgr.client_id, vein.proto.IFACE_EXT_WORKSPACE_HANDLE_V1, 1u32)
+            if wh == 0u64 {
+                continue
+            }
+            vein.wl.post_event(mgr.obj_id, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE, [vein.wl.RawArg.obj(wh)], [])
+            let p_id: Vec<u8> = []
+            let ia = ws_push_str(mut p_id, item.id)
+            vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_ID, [ia], p_id.view_of())
+            vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_CAPABILITIES, [vein.wl.RawArg.uint(caps)], [])
+            mgr.handles.push(WorkspaceMgrHandle {
+                obj_id: wh,
+                workspace_id: item.id.clone(),
+                group_output: "",
+                last_name: "",
+                last_state_bits: 0u32,
+            })
+            hidx = mgr.handles.len() - 1u64
+            is_new = true
+            changed = true
+        }
+
+        let wh = mgr.handles[hidx].obj_id
+        let prev_group = mgr.handles[hidx].group_output.clone()
+        if prev_group != item.output_name {
+            if prev_group.len() > 0u64 {
+                if ws_find_group_obj(mgr, prev_group) is .Some(old_gobj) {
+                    vein.wl.post_event(
+                        old_gobj,
+                        vein.proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_LEAVE,
+                        [vein.wl.RawArg.obj(wh)],
+                        [],
+                    )
+                    changed = true
+                }
+            }
+            mgr.handles[hidx].group_output = ""
+            if item.output_name.len() > 0u64 {
+                if ws_find_group_obj(mgr, item.output_name) is .Some(new_gobj) {
+                    vein.wl.post_event(
+                        new_gobj,
+                        vein.proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_ENTER,
+                        [vein.wl.RawArg.obj(wh)],
+                        [],
+                    )
+                    mgr.handles[hidx].group_output = item.output_name.clone()
+                    changed = true
+                }
+            }
+        }
+
+        if is_new || mgr.handles[hidx].last_name != item.name {
+            let p_name: Vec<u8> = []
+            let na = ws_push_str(mut p_name, item.name)
+            vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_NAME, [na], p_name.view_of())
+            mgr.handles[hidx].last_name = item.name.clone()
+            changed = true
+        }
+
+        let bits = ws_state_bits(item.active, item.urgent, item.hidden)
+        if is_new || mgr.handles[hidx].last_state_bits != bits {
+            vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_STATE, [vein.wl.RawArg.uint(bits)], [])
+            mgr.handles[hidx].last_state_bits = bits
+            changed = true
+        }
+    }
+
+    changed
+}
+
+/// Diff groups and workspaces from the shell across ALL bound `ext_workspace_manager_v1` clients,
+/// emitting a single `done` per manager that changed.
+/// `outputs`: `[(output_id, output_name, [(client_id, wl_output_obj_id)])]`.
+pub fn WorkspaceState.reconcile_from_shell(
+    mut s: WorkspaceState,
+    items: Vec<ShellWorkspaceItem>,
+    outputs: Vec<(u64, str, Vec<(u64, u64)>)>,
+) needs { vein.VeinSys } {
+    s.shell_workspaces = items.clone()
+    for mi in 0..s.manager_records.len() {
+        let cid = s.manager_records[mi].client_id
+        let filtered_outs: Vec<(u64, str, Vec<u64>)> = []
+        for o in outputs {
+            let client_wlos: Vec<u64> = []
+            for pair in o.2 {
+                if pair.0 == cid {
+                    client_wlos.push(pair.1)
+                }
+            }
+            filtered_outs.push((o.0, o.1.clone(), move client_wlos))
+        }
+        let did_change = ws_reconcile_mgr(mut s.manager_records[mi], s.shell_workspaces.view_of(), filtered_outs.view_of())
+        if did_change {
+            vein.wl.post_event(s.manager_records[mi].obj_id, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE, [], [])
+        }
+    }
+}
+
+pub fn WorkspaceState.take_committed_requests(mut s: WorkspaceState) -> Vec<WorkspaceClientRequest> {
+    std.mem.take(mut s.committed_requests)
 }
 
 pub fn WorkspaceState.create_group(mut s: WorkspaceState, output_id: u64) -> u64 {
@@ -70,10 +431,46 @@ pub fn WorkspaceState.create_workspace(mut s: WorkspaceState, group_id: u64, nam
 }
 
 pub fn WorkspaceState.send_snapshot(mut s: WorkspaceState, mgr_obj: u64, client_id: u64) needs { vein.VeinSys } {
+    // Ensure a manager record exists for batched commit tracking.
+    let m_idx_opt: Option<u64> = .None
+    for mi in 0..s.manager_records.len() {
+        if s.manager_records[mi].obj_id == mgr_obj {
+            m_idx_opt = .Some(mi)
+            break
+        }
+    }
+    let m_idx: u64 = 0u64
+    if m_idx_opt is .Some(found_mi) {
+        m_idx = found_mi
+    } else {
+        s.manager_records.push(WorkspaceMgrRecord {
+            obj_id: mgr_obj,
+            client_id,
+            groups: [],
+            handles: [],
+            pending: [],
+        })
+        m_idx = s.manager_records.len() - 1u64
+    }
+
+    if !s.shell_workspaces.is_empty() {
+        let empty_outs: Vec<(u64, str, Vec<u64>)> = []
+        let _ = ws_reconcile_mgr(mut s.manager_records[m_idx], s.shell_workspaces.view_of(), empty_outs.view_of())
+        vein.wl.post_event(mgr_obj, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE, [], [])
+        return
+    }
+
+    // Legacy fallback for callers populating `s.groups` / `s.workspaces` directly.
     for gi in 0..s.groups.len() {
         let gh = vein.wl.create_server_resource(client_id, vein.proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1, 1u32)
         if gh == 0u64 { continue }
         s.groups[gi].handles.push(gh)
+        s.manager_records[m_idx].groups.push(WorkspaceMgrGroup {
+            obj_id: gh,
+            output_name: "output-${s.groups[gi].output_id}",
+            output_id: s.groups[gi].output_id,
+            entered_wl_outputs: [],
+        })
         vein.wl.post_event(mgr_obj, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE_GROUP, [vein.wl.RawArg.obj(gh)], [])
         vein.wl.post_event(
             gh,
@@ -83,38 +480,99 @@ pub fn WorkspaceState.send_snapshot(mut s: WorkspaceState, mgr_obj: u64, client_
         )
     }
 
+    let caps = vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE
+        | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_DEACTIVATE
+        | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ASSIGN
+        | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_REMOVE
+
     for wi in 0..s.workspaces.len() {
         let wh = vein.wl.create_server_resource(client_id, vein.proto.IFACE_EXT_WORKSPACE_HANDLE_V1, 1u32)
         if wh == 0u64 { continue }
         s.workspaces[wi].handles.push(wh)
+        let id_str = "ws-${s.workspaces[wi].id}"
+        let bits = ws_state_bits(s.workspaces[wi].active, s.workspaces[wi].urgent, s.workspaces[wi].hidden)
+        s.manager_records[m_idx].handles.push(WorkspaceMgrHandle {
+            obj_id: wh,
+            workspace_id: id_str.clone(),
+            group_output: "",
+            last_name: s.workspaces[wi].name.clone(),
+            last_state_bits: bits,
+        })
         vein.wl.post_event(mgr_obj, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE, [vein.wl.RawArg.obj(wh)], [])
 
         let p_id: Vec<u8> = []
-        let ia = ws_push_str(mut p_id, "ws-${s.workspaces[wi].id}")
+        let ia = ws_push_str(mut p_id, id_str)
         vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_ID, [ia], p_id.view_of())
 
         let p_name: Vec<u8> = []
         let na = ws_push_str(mut p_name, s.workspaces[wi].name)
         vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_NAME, [na], p_name.view_of())
 
-        let state_bits: u32 = 0u32
-        if s.workspaces[wi].active { state_bits |= vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_STATE_ACTIVE }
-        if s.workspaces[wi].urgent { state_bits |= vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_STATE_URGENT }
-        if s.workspaces[wi].hidden { state_bits |= vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_STATE_HIDDEN }
-        vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_STATE, [vein.wl.RawArg.uint(state_bits)], [])
-
-        let caps = vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE
-            | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_DEACTIVATE
-            | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ASSIGN
-            | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_REMOVE
+        vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_STATE, [vein.wl.RawArg.uint(bits)], [])
         vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_CAPABILITIES, [vein.wl.RawArg.uint(caps)], [])
     }
 
     vein.wl.post_event(mgr_obj, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE, [], [])
 }
 
+priv fn ws_push_pending(mut mgr: WorkspaceMgrRecord, move req: WorkspaceClientRequest) {
+    if mgr.pending.len() >= MAX_PENDING_ASKS {
+        return
+    }
+    mgr.pending.push(move req)
+}
+
+priv fn ws_forget_manager(mut s: WorkspaceState, mgr_obj: u64) {
+    let dead_groups: Vec<u64> = []
+    let dead_handles: Vec<u64> = []
+    for mgr in s.manager_records {
+        if mgr.obj_id == mgr_obj {
+            for g in mgr.groups { dead_groups.push(g.obj_id) }
+            for h in mgr.handles { dead_handles.push(h.obj_id) }
+            break
+        }
+    }
+    s.managers.retain { m => m != mgr_obj }
+    s.manager_records.retain { mgr => mgr.obj_id != mgr_obj }
+    for gi in 0..s.groups.len() {
+        for dg in dead_groups {
+            s.groups[gi].handles.retain { h => h != dg }
+        }
+    }
+    for wi in 0..s.workspaces.len() {
+        for dh in dead_handles {
+            s.workspaces[wi].handles.retain { h => h != dh }
+        }
+    }
+}
+
+priv fn ws_cleanup_client(mut s: WorkspaceState, client_id: u64) {
+    let dead_mgrs: Vec<u64> = []
+    for mgr in s.manager_records {
+        if mgr.client_id == client_id {
+            dead_mgrs.push(mgr.obj_id)
+        }
+    }
+    for dm in dead_mgrs {
+        ws_forget_manager(mut s, dm)
+    }
+}
+
 pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -> bool needs { vein.VeinSys } {
     let r = ev.raw
+
+    if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
+        ws_cleanup_client(mut s, r.client_id)
+        return false
+    }
+    if r.kind == vein.wl.EV_OBJ_DESTROY {
+        ws_forget_manager(mut s, r.obj_id)
+        for mi in 0..s.manager_records.len() {
+            s.manager_records[mi].groups.retain { g => g.obj_id != r.obj_id }
+            s.manager_records[mi].handles.retain { h => h.obj_id != r.obj_id }
+        }
+        return false
+    }
 
     if r.kind == vein.wl.EV_GLOBAL_BIND && r.iface_idx == vein.proto.IFACE_EXT_WORKSPACE_MANAGER_V1 {
         s.managers.push(r.obj_id)
@@ -128,14 +586,17 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_EXT_WORKSPACE_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_EXT_WORKSPACE_MANAGER_V1_COMMIT {
-            if s.dirty {
-                s.dirty = false
-                for m in s.managers {
-                    vein.wl.post_event(m, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE, [], [])
+            for mi in 0..s.manager_records.len() {
+                if s.manager_records[mi].obj_id == r.obj_id {
+                    let batch = std.mem.take(mut s.manager_records[mi].pending)
+                    for req in move batch {
+                        s.committed_requests.push(move req)
+                    }
+                    break
                 }
             }
         } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_MANAGER_V1_STOP {
-            s.managers.retain { m => m != r.obj_id }
+            ws_forget_manager(mut s, r.obj_id)
             vein.wl.post_event(r.obj_id, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_FINISHED, [], [])
         }
         return true
@@ -144,52 +605,104 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
     if r.iface_idx == vein.proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1 {
         if r.opcode == vein.proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_CREATE_WORKSPACE {
             let name = ev.arg_str(0u64)
-            let gid: u64 = 0u64
-            for g in s.groups {
-                for h in g.handles {
-                    if h == r.obj_id { gid = g.id }
+            for mi in 0..s.manager_records.len() {
+                for g in s.manager_records[mi].groups {
+                    if g.obj_id == r.obj_id {
+                        let req = WorkspaceClientRequest {
+                            action: .Create,
+                            workspace_id: "",
+                            output_name: g.output_name.clone(),
+                            output_id: g.output_id,
+                            name: name.clone(),
+                            client_id: s.manager_records[mi].client_id,
+                            manager_obj_id: s.manager_records[mi].obj_id,
+                        }
+                        ws_push_pending(mut s.manager_records[mi], move req)
+                        return true
+                    }
                 }
             }
-            let _ = s.create_workspace(gid, name, false)
         } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_DESTROY {
+            for mi in 0..s.manager_records.len() {
+                s.manager_records[mi].groups.retain { g => g.obj_id != r.obj_id }
+            }
+            for gi in 0..s.groups.len() {
+                s.groups[gi].handles.retain { h => h != r.obj_id }
+            }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
     }
 
     if r.iface_idx == vein.proto.IFACE_EXT_WORKSPACE_HANDLE_V1 {
-        for wi in 0..s.workspaces.len() {
-            let matched = false
-            for h in s.workspaces[wi].handles {
-                if h == r.obj_id { matched = true }
+        if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_DESTROY {
+            for mi in 0..s.manager_records.len() {
+                s.manager_records[mi].handles.retain { h => h.obj_id != r.obj_id }
             }
-            if !matched { continue }
-            if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_ACTIVATE {
-                let gid = s.workspaces[wi].group_id
-                for j in 0..s.workspaces.len() {
-                    if s.workspaces[j].group_id == gid {
-                        s.workspaces[j].active = j == wi
-                    }
+            for wi in 0..s.workspaces.len() {
+                s.workspaces[wi].handles.retain { h => h != r.obj_id }
+            }
+            vein.wl.destroy_resource(r.obj_id)
+            return true
+        }
+        for mi in 0..s.manager_records.len() {
+            let matched_ws_id: Option<str> = .None
+            for h in s.manager_records[mi].handles {
+                if h.obj_id == r.obj_id {
+                    matched_ws_id = .Some(h.workspace_id.clone())
+                    break
                 }
-                s.dirty = true
+            }
+            let .Some(ws_id) = matched_ws_id else { continue }
+            let cid = s.manager_records[mi].client_id
+            let mgr_oid = s.manager_records[mi].obj_id
+            if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_ACTIVATE {
+                ws_push_pending(mut s.manager_records[mi], WorkspaceClientRequest {
+                    action: .Activate,
+                    workspace_id: ws_id,
+                    output_name: "",
+                    output_id: 0u64,
+                    name: "",
+                    client_id: cid,
+                    manager_obj_id: mgr_oid,
+                })
             } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_DEACTIVATE {
-                s.workspaces[wi].active = false
-                s.dirty = true
+                ws_push_pending(mut s.manager_records[mi], WorkspaceClientRequest {
+                    action: .Deactivate,
+                    workspace_id: ws_id,
+                    output_name: "",
+                    output_id: 0u64,
+                    name: "",
+                    client_id: cid,
+                    manager_obj_id: mgr_oid,
+                })
             } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_ASSIGN {
                 let target_gh = r.args[0].obj_id
-                for g in s.groups {
-                    for h in g.handles {
-                        if h == target_gh {
-                            s.workspaces[wi].group_id = g.id
-                            s.dirty = true
+                for g in s.manager_records[mi].groups {
+                    if g.obj_id == target_gh {
+                        let req = WorkspaceClientRequest {
+                            action: .Assign,
+                            workspace_id: ws_id.clone(),
+                            output_name: g.output_name.clone(),
+                            output_id: g.output_id,
+                            name: "",
+                            client_id: cid,
+                            manager_obj_id: mgr_oid,
                         }
+                        ws_push_pending(mut s.manager_records[mi], move req)
+                        break
                     }
                 }
             } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_REMOVE {
-                vein.wl.post_event(r.obj_id, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_REMOVED, [], [])
-                s.dirty = true
-            } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_DESTROY {
-                vein.wl.destroy_resource(r.obj_id)
+                ws_push_pending(mut s.manager_records[mi], WorkspaceClientRequest {
+                    action: .Remove,
+                    workspace_id: ws_id,
+                    output_name: "",
+                    output_id: 0u64,
+                    name: "",
+                    client_id: cid,
+                    manager_obj_id: mgr_oid,
+                })
             }
             return true
         }

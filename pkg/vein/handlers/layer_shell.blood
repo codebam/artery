@@ -1,6 +1,11 @@
 namespace vein.handlers
 
-// zwlr_layer_shell_v1 & zwlr_layer_surface_v1 state machine
+// zwlr_layer_shell_v1 & zwlr_layer_surface_v1 state machine (v5, double-buffered)
+
+pub struct LayerPopupLink {
+    pub layer_surface_id: u64
+    pub popup_obj_id: u64
+}
 
 pub struct LayerSurfaceRecord {
     pub obj_id: u64
@@ -10,15 +15,184 @@ pub struct LayerSurfaceRecord {
     pub last_serial: u32
     pub acked_serial: u32
     pub last_rect: vein.desktop.Rect
+    pub mapped: bool
+    pub has_pending: bool
+    pub pending_anchor: u32
+    pub pending_desired_w: u32
+    pub pending_desired_h: u32
+    pub pending_exclusive_zone: i32
+    pub pending_exclusive_edge: u32
+    pub pending_margin_top: i32
+    pub pending_margin_right: i32
+    pub pending_margin_bottom: i32
+    pub pending_margin_left: i32
+    pub pending_keyboard_interactivity: vein.desktop.KeyboardInteractivity
+    pub pending_layer: vein.desktop.LayerLevel
+    pub sent_serials: Vec<u32>
+    pub last_exclusive_zone: i32
+    pub closed_sent: bool
 }
 
 pub struct LayerShellState {
     pub next_serial: u32
     pub surfaces: Vec<LayerSurfaceRecord>
+    pub pending_layer_popups: Vec<LayerPopupLink>
+    pub dismissed_popups: Vec<u64>
 }
 
 pub fn LayerShellState.new() -> LayerShellState {
-    LayerShellState { next_serial: 1u32, surfaces: [] }
+    LayerShellState {
+        next_serial: 1u32,
+        surfaces: [],
+        pending_layer_popups: [],
+        dismissed_popups: [],
+    }
+}
+
+priv fn ls_is_valid_exclusive_edge(edge: u32) -> bool {
+    edge == 0u32
+        || edge == vein.desktop.ANCHOR_TOP
+        || edge == vein.desktop.ANCHOR_BOTTOM
+        || edge == vein.desktop.ANCHOR_LEFT
+        || edge == vein.desktop.ANCHOR_RIGHT
+}
+
+priv fn ls_alloc_serial(mut s: LayerShellState) -> u32 {
+    let serial = s.next_serial
+    if serial == 0u32 {
+        s.next_serial = 2u32
+        return 1u32
+    }
+    s.next_serial = s.next_serial + 1u32
+    if s.next_serial == 0u32 {
+        s.next_serial = 1u32
+    }
+    serial
+}
+
+priv fn ls_record_serial(mut rec: LayerSurfaceRecord, serial: u32) {
+    if rec.sent_serials.len() >= 64u64 {
+        let _ = rec.sent_serials.try_remove(0u64)
+    }
+    rec.sent_serials.push(serial)
+    rec.last_serial = serial
+}
+
+priv fn ls_output_usable(space: vein.desktop.Space, output_id: u64) -> Option<vein.desktop.Rect> {
+    for o in space.outputs {
+        if o.id == output_id {
+            return .Some(o.usable_rect)
+        }
+    }
+    .None
+}
+
+priv fn ls_find_rect(space: vein.desktop.Space, obj_id: u64) -> Option<vein.desktop.Rect> {
+    for lm in space.layer_maps {
+        for ls in lm.layers {
+            if ls.id == obj_id {
+                return .Some(ls.configured_rect)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ls_apply_pending_to_space(
+    rec: LayerSurfaceRecord,
+    mut space: vein.desktop.Space,
+) -> (bool, i32) {
+    let ez_changed = false
+    let new_ez = rec.pending_exclusive_zone
+    for i in 0..space.layer_maps.len() {
+        for j in 0..space.layer_maps[i].layers.len() {
+            if space.layer_maps[i].layers[j].id == rec.obj_id {
+                let prev_ez = space.layer_maps[i].layers[j].exclusive_zone
+                if rec.has_pending {
+                    space.layer_maps[i].layers[j].anchor = vein.desktop.Anchor.new(rec.pending_anchor)
+                    space.layer_maps[i].layers[j].desired_w = rec.pending_desired_w
+                    space.layer_maps[i].layers[j].desired_h = rec.pending_desired_h
+                    space.layer_maps[i].layers[j].exclusive_zone = rec.pending_exclusive_zone
+                    space.layer_maps[i].layers[j].exclusive_edge = rec.pending_exclusive_edge
+                    space.layer_maps[i].layers[j].margin_top = rec.pending_margin_top
+                    space.layer_maps[i].layers[j].margin_right = rec.pending_margin_right
+                    space.layer_maps[i].layers[j].margin_bottom = rec.pending_margin_bottom
+                    space.layer_maps[i].layers[j].margin_left = rec.pending_margin_left
+                    space.layer_maps[i].layers[j].keyboard_interactivity = rec.pending_keyboard_interactivity
+                    space.layer_maps[i].layers[j].level = rec.pending_layer
+                }
+                new_ez = space.layer_maps[i].layers[j].exclusive_zone
+                if prev_ez != new_ez {
+                    ez_changed = true
+                }
+                return (ez_changed, new_ez)
+            }
+        }
+    }
+    (ez_changed, new_ez)
+}
+
+priv fn ls_set_mapped_in_space(mut space: vein.desktop.Space, obj_id: u64, mapped: bool) {
+    for i in 0..space.layer_maps.len() {
+        for j in 0..space.layer_maps[i].layers.len() {
+            if space.layer_maps[i].layers[j].id == obj_id {
+                space.layer_maps[i].layers[j].mapped = mapped
+                return
+            }
+        }
+    }
+}
+
+pub fn LayerShellState.send_closed(mut s: LayerShellState, obj_id: u64) needs { vein.VeinSys } {
+    for i in 0..s.surfaces.len() {
+        if s.surfaces[i].obj_id == obj_id {
+            if s.surfaces[i].closed_sent {
+                return
+            }
+            s.surfaces[i].closed_sent = true
+            s.surfaces[i].mapped = false
+            break
+        }
+    }
+    let _ = s.dismiss_popups_for_layer(obj_id)
+    vein.wl.post_event(obj_id, vein.proto.EV_ZWLR_LAYER_SURFACE_V1_CLOSED, [], [])
+}
+
+pub fn LayerShellState.close_output(mut s: LayerShellState, output_id: u64) needs { vein.VeinSys } {
+    let to_close: Vec<u64> = []
+    for rec in s.surfaces {
+        if rec.output_id == output_id && !rec.closed_sent {
+            to_close.push(rec.obj_id)
+        }
+    }
+    for oid in to_close {
+        s.send_closed(oid)
+    }
+}
+
+pub fn LayerShellState.dismiss_popups_for_layer(
+    mut s: LayerShellState,
+    layer_surface_id: u64,
+) -> Vec<u64> needs { vein.VeinSys } {
+    let dismissed: Vec<u64> = []
+    let keep: Vec<LayerPopupLink> = []
+    for link in s.pending_layer_popups {
+        if link.layer_surface_id == layer_surface_id {
+            dismissed.push(link.popup_obj_id)
+            s.dismissed_popups.push(link.popup_obj_id)
+            if link.popup_obj_id != 0u64 {
+                vein.wl.post_event(link.popup_obj_id, vein.proto.EV_XDG_POPUP_POPUP_DONE, [], [])
+            }
+        } else {
+            keep.push(link.clone())
+        }
+    }
+    s.pending_layer_popups = move keep
+    dismissed
+}
+
+pub fn LayerShellState.take_dismissed_popups(mut s: LayerShellState) -> Vec<u64> {
+    std.mem.take(mut s.dismissed_popups)
 }
 
 pub fn LayerShellState.configure_output(
@@ -31,10 +205,14 @@ pub fn LayerShellState.configure_output(
         if lm.output_id == output_id {
             for ls in lm.layers {
                 let rect = ls.configured_rect
+                let idx_opt: Option<u64> = .None
                 let skip = false
                 for i in 0..s.surfaces.len() {
                     if s.surfaces[i].obj_id == ls.id {
-                        if s.surfaces[i].last_serial != 0u32 && s.surfaces[i].last_rect == rect {
+                        idx_opt = .Some(i)
+                        if s.surfaces[i].closed_sent {
+                            skip = true
+                        } else if s.surfaces[i].last_serial != 0u32 && s.surfaces[i].last_rect == rect {
                             skip = true
                         }
                         break
@@ -43,16 +221,12 @@ pub fn LayerShellState.configure_output(
                 if skip {
                     continue
                 }
-                let serial = s.next_serial
-                s.next_serial += 1u32
+                let serial = ls_alloc_serial(mut s)
                 let w = std.num.max(rect.width, 0i32).to_u32()
                 let h = std.num.max(rect.height, 0i32).to_u32()
-                for i in 0..s.surfaces.len() {
-                    if s.surfaces[i].obj_id == ls.id {
-                        s.surfaces[i].last_serial = serial
-                        s.surfaces[i].last_rect = rect
-                        break
-                    }
+                if idx_opt is .Some(idx) {
+                    ls_record_serial(mut s.surfaces[idx], serial)
+                    s.surfaces[idx].last_rect = rect
                 }
                 vein.wl.post_event(
                     ls.id,
@@ -65,12 +239,116 @@ pub fn LayerShellState.configure_output(
     }
 }
 
+/// Apply staged double-buffered layer state on `wl_surface.commit`.
+/// Updates `mapped = has_buffer`, rearranges layers, sends `configure` whenever
+/// the configured rect changed (or on first unbuffered commit), dismisses popups on
+/// unmap, and returns `true` when output usable area / exclusive zone changed.
+pub fn LayerShellState.commit_surface(
+    mut s: LayerShellState,
+    surface_id: u64,
+    has_buffer: bool,
+    mut space: vein.desktop.Space,
+) -> bool needs { vein.VeinSys } {
+    let idx_opt: Option<u64> = .None
+    for i in 0..s.surfaces.len() {
+        if s.surfaces[i].surface_id == surface_id {
+            idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = idx_opt else { return false }
+    if s.surfaces[idx].closed_sent {
+        return false
+    }
+
+    let obj_id = s.surfaces[idx].obj_id
+    let output_id = s.surfaces[idx].output_id
+    let was_mapped = s.surfaces[idx].mapped
+    let prev_ez = s.surfaces[idx].last_exclusive_zone
+    let old_usable = ls_output_usable(space, output_id)
+    let just_unmapped = was_mapped && !has_buffer
+
+    let (ez_changed, new_ez) = ls_apply_pending_to_space(s.surfaces[idx], mut space)
+    s.surfaces[idx].has_pending = false
+    s.surfaces[idx].mapped = has_buffer
+    s.surfaces[idx].last_exclusive_zone = new_ez
+    ls_set_mapped_in_space(mut space, obj_id, has_buffer)
+
+    if just_unmapped {
+        s.surfaces[idx].last_serial = 0u32
+        s.surfaces[idx].acked_serial = 0u32
+        s.surfaces[idx].sent_serials = []
+        s.surfaces[idx].last_rect = vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32)
+        let _ = s.dismiss_popups_for_layer(obj_id)
+    }
+
+    space.arrange_layers()
+
+    let new_usable = ls_output_usable(space, output_id)
+    let usable_changed = (old_usable != new_usable) || ez_changed || ((was_mapped != has_buffer) && (prev_ez != 0i32 || new_ez != 0i32))
+
+    if !just_unmapped {
+        if ls_find_rect(space, obj_id) is .Some(rect) {
+            if s.surfaces[idx].last_serial == 0u32 || s.surfaces[idx].last_rect != rect {
+                let serial = ls_alloc_serial(mut s)
+                ls_record_serial(mut s.surfaces[idx], serial)
+                s.surfaces[idx].last_rect = rect
+                let w = std.num.max(rect.width, 0i32).to_u32()
+                let h = std.num.max(rect.height, 0i32).to_u32()
+                vein.wl.post_event(
+                    obj_id,
+                    vein.proto.EV_ZWLR_LAYER_SURFACE_V1_CONFIGURE,
+                    [vein.wl.RawArg.uint(serial), vein.wl.RawArg.uint(w), vein.wl.RawArg.uint(h)],
+                    [],
+                )
+            }
+        }
+    }
+
+    usable_changed
+}
+
+pub fn LayerShellState.on_obj_destroy(
+    mut s: LayerShellState,
+    obj_id: u64,
+    mut space: vein.desktop.Space,
+) -> bool needs { vein.VeinSys } {
+    let found_layer = false
+    for rec in s.surfaces {
+        if rec.obj_id == obj_id {
+            found_layer = true
+            break
+        }
+    }
+    if found_layer {
+        let _ = s.dismiss_popups_for_layer(obj_id)
+        for i in 0..space.layer_maps.len() {
+            space.layer_maps[i].remove(obj_id)
+        }
+        s.surfaces.retain { rec => rec.obj_id != obj_id }
+        space.arrange_layers()
+        return true
+    }
+    let before = s.pending_layer_popups.len()
+    s.pending_layer_popups.retain { link => link.popup_obj_id != obj_id }
+    s.pending_layer_popups.len() != before
+}
+
 pub fn LayerShellState.handle_event(
     mut s: LayerShellState,
     ev: vein.wl.WlEvent,
     mut space: vein.desktop.Space,
 ) -> bool needs { vein.VeinSys } {
     let r = ev.raw
+
+    if r.kind == vein.wl.EV_OBJ_DESTROY {
+        let _ = s.on_obj_destroy(r.obj_id, mut space)
+        return false
+    }
+    if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
+        let _ = s.on_client_disconnect(r.client_id, mut space)
+        return false
+    }
     if r.kind != vein.wl.EV_REQUEST {
         return false
     }
@@ -81,6 +359,31 @@ pub fn LayerShellState.handle_event(
             let out_id = r.args[2].obj_id
             let layer_val = r.args[3].u
             let ns = ev.arg_str(4u64)
+
+            // Reject duplicate role on same wl_surface
+            for rec in s.surfaces {
+                if rec.surface_id == surf_id {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_ZWLR_LAYER_SHELL_V1_ERROR_ALREADY_CONSTRUCTED,
+                        "surface already has a layer_surface role",
+                    )
+                    return true
+                }
+            }
+            for lm in space.layer_maps {
+                for existing in lm.layers {
+                    if existing.surface_id == surf_id {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_ZWLR_LAYER_SHELL_V1_ERROR_ALREADY_CONSTRUCTED,
+                            "surface already has a layer_surface role",
+                        )
+                        return true
+                    }
+                }
+            }
+
             let lvl = match vein.desktop.LayerLevel.from_u32(layer_val) {
                 .Some(l) => l,
                 .None => {
@@ -92,6 +395,7 @@ pub fn LayerShellState.handle_event(
                     return true
                 },
             }
+
             let target_out = out_id
             let found_out = false
             if target_out != 0u64 {
@@ -116,9 +420,41 @@ pub fn LayerShellState.handle_event(
             }
             if !found_out && space.outputs.len() > 0u64 {
                 target_out = space.outputs[0].id
+                found_out = true
             }
+            if !found_out {
+                // No output exists to attach to: emit closed immediately.
+                s.surfaces.push(LayerSurfaceRecord {
+                    obj_id: r.new_obj_id,
+                    surface_id: surf_id,
+                    client_id: r.client_id,
+                    output_id: 0u64,
+                    last_serial: 0u32,
+                    acked_serial: 0u32,
+                    last_rect: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
+                    mapped: false,
+                    has_pending: false,
+                    pending_anchor: 0u32,
+                    pending_desired_w: 0u32,
+                    pending_desired_h: 0u32,
+                    pending_exclusive_zone: 0i32,
+                    pending_exclusive_edge: 0u32,
+                    pending_margin_top: 0i32,
+                    pending_margin_right: 0i32,
+                    pending_margin_bottom: 0i32,
+                    pending_margin_left: 0i32,
+                    pending_keyboard_interactivity: .None,
+                    pending_layer: lvl,
+                    sent_serials: [],
+                    last_exclusive_zone: 0i32,
+                    closed_sent: true,
+                })
+                vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWLR_LAYER_SURFACE_V1_CLOSED, [], [])
+                return true
+            }
+
             let ls = vein.desktop.LayerSurface.new(r.new_obj_id, surf_id, target_out, lvl, ns)
-            ls.mapped = true
+            ls.mapped = false
             let inserted = false
             for i in 0..space.layer_maps.len() {
                 if space.layer_maps[i].output_id == target_out {
@@ -140,6 +476,22 @@ pub fn LayerShellState.handle_event(
                 last_serial: 0u32,
                 acked_serial: 0u32,
                 last_rect: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
+                mapped: false,
+                has_pending: false,
+                pending_anchor: 0u32,
+                pending_desired_w: 0u32,
+                pending_desired_h: 0u32,
+                pending_exclusive_zone: 0i32,
+                pending_exclusive_edge: 0u32,
+                pending_margin_top: 0i32,
+                pending_margin_right: 0i32,
+                pending_margin_bottom: 0i32,
+                pending_margin_left: 0i32,
+                pending_keyboard_interactivity: .None,
+                pending_layer: lvl,
+                sent_serials: [],
+                last_exclusive_zone: 0i32,
+                closed_sent: false,
             })
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SHELL_V1_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
@@ -151,65 +503,68 @@ pub fn LayerShellState.handle_event(
         if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR {
             let bits = r.args[0].u
             if !vein.desktop.Anchor.is_valid(bits) {
-                vein.wl.post_error(r.obj_id, vein.proto.ENUM_ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR, "invalid anchor bits")
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR,
+                    "invalid anchor bits",
+                )
                 return true
             }
-            for i in 0..space.layer_maps.len() {
-                for j in 0..space.layer_maps[i].layers.len() {
-                    if space.layer_maps[i].layers[j].id == r.obj_id {
-                        space.layer_maps[i].layers[j].anchor = vein.desktop.Anchor.new(bits)
-                    }
+            for i in 0..s.surfaces.len() {
+                if s.surfaces[i].obj_id == r.obj_id {
+                    s.surfaces[i].pending_anchor = bits
+                    s.surfaces[i].has_pending = true
+                    break
                 }
             }
-            space.arrange_layers()
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE {
             let dw = r.args[0].u
             let dh = r.args[1].u
-            for i in 0..space.layer_maps.len() {
-                for j in 0..space.layer_maps[i].layers.len() {
-                    if space.layer_maps[i].layers[j].id == r.obj_id {
-                        space.layer_maps[i].layers[j].desired_w = dw
-                        space.layer_maps[i].layers[j].desired_h = dh
-                    }
+            for i in 0..s.surfaces.len() {
+                if s.surfaces[i].obj_id == r.obj_id {
+                    s.surfaces[i].pending_desired_w = dw
+                    s.surfaces[i].pending_desired_h = dh
+                    s.surfaces[i].has_pending = true
+                    break
                 }
             }
-            space.arrange_layers()
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_ZONE {
             let ez = r.args[0].i
-            for i in 0..space.layer_maps.len() {
-                for j in 0..space.layer_maps[i].layers.len() {
-                    if space.layer_maps[i].layers[j].id == r.obj_id {
-                        space.layer_maps[i].layers[j].exclusive_zone = ez
-                    }
+            for i in 0..s.surfaces.len() {
+                if s.surfaces[i].obj_id == r.obj_id {
+                    s.surfaces[i].pending_exclusive_zone = ez
+                    s.surfaces[i].has_pending = true
+                    break
                 }
             }
-            space.arrange_layers()
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE {
             let edge = r.args[0].u
-            if !vein.desktop.Anchor.is_valid(edge) {
-                vein.wl.post_error(r.obj_id, vein.proto.ENUM_ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_EXCLUSIVE_EDGE, "invalid exclusive edge")
+            if !ls_is_valid_exclusive_edge(edge) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_EXCLUSIVE_EDGE,
+                    "invalid exclusive edge",
+                )
                 return true
             }
-            for i in 0..space.layer_maps.len() {
-                for j in 0..space.layer_maps[i].layers.len() {
-                    if space.layer_maps[i].layers[j].id == r.obj_id {
-                        space.layer_maps[i].layers[j].exclusive_edge = edge
-                    }
+            for i in 0..s.surfaces.len() {
+                if s.surfaces[i].obj_id == r.obj_id {
+                    s.surfaces[i].pending_exclusive_edge = edge
+                    s.surfaces[i].has_pending = true
+                    break
                 }
             }
-            space.arrange_layers()
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_MARGIN {
-            for i in 0..space.layer_maps.len() {
-                for j in 0..space.layer_maps[i].layers.len() {
-                    if space.layer_maps[i].layers[j].id == r.obj_id {
-                        space.layer_maps[i].layers[j].margin_top = r.args[0].i
-                        space.layer_maps[i].layers[j].margin_right = r.args[1].i
-                        space.layer_maps[i].layers[j].margin_bottom = r.args[2].i
-                        space.layer_maps[i].layers[j].margin_left = r.args[3].i
-                    }
+            for i in 0..s.surfaces.len() {
+                if s.surfaces[i].obj_id == r.obj_id {
+                    s.surfaces[i].pending_margin_top = r.args[0].i
+                    s.surfaces[i].pending_margin_right = r.args[1].i
+                    s.surfaces[i].pending_margin_bottom = r.args[2].i
+                    s.surfaces[i].pending_margin_left = r.args[3].i
+                    s.surfaces[i].has_pending = true
+                    break
                 }
             }
-            space.arrange_layers()
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY {
             let ki = match vein.desktop.KeyboardInteractivity.from_u32(r.args[0].u) {
                 .Some(k) => k,
@@ -222,32 +577,77 @@ pub fn LayerShellState.handle_event(
                     return true
                 },
             }
-            for i in 0..space.layer_maps.len() {
-                for j in 0..space.layer_maps[i].layers.len() {
-                    if space.layer_maps[i].layers[j].id == r.obj_id {
-                        space.layer_maps[i].layers[j].keyboard_interactivity = ki
-                    }
+            for i in 0..s.surfaces.len() {
+                if s.surfaces[i].obj_id == r.obj_id {
+                    s.surfaces[i].pending_keyboard_interactivity = ki
+                    s.surfaces[i].has_pending = true
+                    break
                 }
             }
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_LAYER {
-            if vein.desktop.LayerLevel.from_u32(r.args[0].u) is .Some(lvl) {
-                for i in 0..space.layer_maps.len() {
-                    for j in 0..space.layer_maps[i].layers.len() {
-                        if space.layer_maps[i].layers[j].id == r.obj_id {
-                            space.layer_maps[i].layers[j].level = lvl
-                        }
+            let lvl = match vein.desktop.LayerLevel.from_u32(r.args[0].u) {
+                .Some(l) => l,
+                .None => {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER,
+                        "invalid layer level",
+                    )
+                    return true
+                },
+            }
+            for i in 0..s.surfaces.len() {
+                if s.surfaces[i].obj_id == r.obj_id {
+                    s.surfaces[i].pending_layer = lvl
+                    s.surfaces[i].has_pending = true
+                    break
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_GET_POPUP {
+            let popup_obj = r.args[0].obj_id
+            if popup_obj != 0u64 {
+                let exists = false
+                for link in s.pending_layer_popups {
+                    if link.layer_surface_id == r.obj_id && link.popup_obj_id == popup_obj {
+                        exists = true
+                        break
                     }
                 }
-                space.arrange_layers()
+                if !exists {
+                    s.pending_layer_popups.push(LayerPopupLink {
+                        layer_surface_id: r.obj_id,
+                        popup_obj_id: popup_obj,
+                    })
+                }
             }
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_ACK_CONFIGURE {
             let serial = r.args[0].u
             for i in 0..s.surfaces.len() {
                 if s.surfaces[i].obj_id == r.obj_id {
+                    let valid = false
+                    if serial != 0u32 {
+                        for sent in s.surfaces[i].sent_serials {
+                            if sent == serial {
+                                valid = true
+                                break
+                            }
+                        }
+                    }
+                    if !valid {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SURFACE_STATE,
+                            "invalid ack_configure serial",
+                        )
+                        return true
+                    }
                     s.surfaces[i].acked_serial = serial
+                    s.surfaces[i].sent_serials.retain { x => x >= serial }
+                    break
                 }
             }
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_DESTROY {
+            let _ = s.dismiss_popups_for_layer(r.obj_id)
             for i in 0..space.layer_maps.len() {
                 space.layer_maps[i].remove(r.obj_id)
             }
@@ -268,19 +668,23 @@ pub fn LayerShellState.on_client_disconnect(
     client_id: u64,
     mut space: vein.desktop.Space,
 ) -> bool {
-    let removed = false
+    let removed_ids: Vec<u64> = []
     for i in 0..s.surfaces.len() {
         if s.surfaces[i].client_id == client_id {
             let oid = s.surfaces[i].obj_id
+            removed_ids.push(oid)
             for j in 0..space.layer_maps.len() {
                 space.layer_maps[j].remove(oid)
             }
-            removed = true
         }
     }
-    if removed {
+    if removed_ids.len() > 0u64 {
+        for oid in removed_ids {
+            s.pending_layer_popups.retain { link => link.layer_surface_id != oid }
+        }
         s.surfaces.retain { rec => rec.client_id != client_id }
         space.arrange_layers()
+        return true
     }
-    removed
+    false
 }

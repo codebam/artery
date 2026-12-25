@@ -7,6 +7,15 @@
 
 #define VEIN_GLES_MAX_PLANES 4u
 
+// Packed YCbCr EGL_EXT_image_dma_buf_import hint bits in VeinGlesDmabuf.flags.
+#define VEIN_GLES_DMABUF_FLAG_HAS_YCBCR (1u << 0)
+#define VEIN_GLES_DMABUF_MATRIX_SHIFT   1u
+#define VEIN_GLES_DMABUF_MATRIX_MASK    (3u << 1)
+#define VEIN_GLES_DMABUF_RANGE_SHIFT    3u
+#define VEIN_GLES_DMABUF_RANGE_MASK     (3u << 3)
+#define VEIN_GLES_DMABUF_SITING_SHIFT   5u
+#define VEIN_GLES_DMABUF_SITING_MASK    (7u << 5)
+
 typedef struct {
     uint32_t width;
     uint32_t height;

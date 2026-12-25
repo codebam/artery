@@ -109,6 +109,7 @@ int32_t  vein_drm_enum_connectors(uint64_t drm_id, VeinDrmConnectorInfo *out_con
 int32_t  vein_drm_get_connector_modes(uint64_t drm_id, uint32_t connector_id, VeinDrmMode *out_modes, uint32_t max_modes);
 int32_t  vein_drm_enum_crtcs(uint64_t drm_id, VeinDrmCrtcInfo *out_crtcs, uint32_t max_crtcs);
 int32_t  vein_drm_enum_planes(uint64_t drm_id, VeinDrmPlaneInfo *out_planes, uint32_t max_planes);
+int32_t  vein_drm_enum_plane_formats(uint64_t drm_id, uint32_t plane_id, uint32_t *out_fourccs, uint64_t *out_mods, uint32_t max_pairs);
 int32_t  vein_drm_set_vrr(uint64_t drm_id, uint32_t crtc_id, uint32_t enabled);
 int32_t  vein_drm_set_dpms(uint64_t drm_id, uint32_t connector_id, uint32_t crtc_id, int32_t on);
 int32_t  vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32_t colorspace, const VeinHdrStaticMeta *meta);
@@ -203,11 +204,16 @@ int32_t  vein_drm_present_fb(
     uint32_t fb_id
 );
 int32_t  vein_drm_try_page_flip(uint64_t drm_id, uint32_t crtc_id, uint32_t fb_id);
+int32_t  vein_drm_try_page_flip_ex(uint64_t drm_id, uint32_t crtc_id, uint32_t fb_id, int32_t allow_tearing);
+int32_t  vein_drm_has_async_page_flip(uint64_t drm_id);
 
 // DRM timeline syncobj (wp_linux_drm_syncobj_v1)
+int32_t  vein_drm_has_syncobj_timeline(uint64_t drm_id);
 uint32_t vein_drm_syncobj_import(uint64_t drm_id, int32_t syncobj_fd);
 void     vein_drm_syncobj_destroy(uint64_t drm_id, uint32_t handle);
 int32_t  vein_drm_syncobj_wait(uint64_t drm_id, uint32_t handle, uint64_t point, int64_t timeout_ms);
+int32_t  vein_drm_syncobj_wait_poll(uint64_t drm_id, uint32_t handle, uint64_t point);
+int32_t  vein_drm_syncobj_export_eventfd(uint64_t drm_id, uint32_t handle, uint64_t point);
 int32_t  vein_drm_syncobj_signal(uint64_t drm_id, uint32_t handle, uint64_t point);
 
 // libgbm buffer objects

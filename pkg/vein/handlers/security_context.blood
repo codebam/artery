@@ -1,10 +1,14 @@
 namespace vein.handlers
 
 // wp_security_context_manager_v1 & wp_security_context_v1
-// Forbids nested security contexts and tags accepted clients with CAP_SANDBOXED.
+// Forbids nested security contexts, closes uncommitted FDs immediately, hands off
+// committed listeners via `pending_listeners` (keeping listen_fd/close_fd alive
+// after wp_security_context_v1.destroy until close_fd signals HUP), and tags
+// accepted clients with CAP_SANDBOXED.
 
 pub struct SecurityContextListener {
     pub obj_id: u64
+    pub client_id: u64
     pub listen_fd: i32
     pub close_fd: i32
     pub sandbox_engine: str
@@ -16,12 +20,32 @@ pub struct SecurityContextListener {
     pub committed: bool
 }
 
+pub struct CommittedSecurityContext {
+    pub obj_id: u64
+    pub client_id: u64
+    pub listen_fd: i32
+    pub close_fd: i32
+    pub sandbox_engine: str
+    pub app_id: str
+    pub instance_id: str
+}
+
 pub struct SecurityContextState {
     pub listeners: Vec<SecurityContextListener>
+    pub pending_listeners: Vec<CommittedSecurityContext>
 }
 
 pub fn SecurityContextState.new() -> SecurityContextState {
-    SecurityContextState { listeners: [] }
+    SecurityContextState {
+        listeners: [],
+        pending_listeners: [],
+    }
+}
+
+pub fn SecurityContextState.drain_pending_listeners(mut s: SecurityContextState) -> Vec<CommittedSecurityContext> {
+    let out = move s.pending_listeners
+    s.pending_listeners = []
+    out
 }
 
 pub fn SecurityContextState.tag_accepted_client(client_id: u64) needs { vein.VeinSys } {
@@ -32,17 +56,69 @@ pub fn SecurityContextState.tag_accepted_client(client_id: u64) needs { vein.Vei
     }
 }
 
+priv fn close_uncommitted_fds(l: SecurityContextListener) needs { vein.VeinSys } {
+    if !l.committed {
+        if l.listen_fd >= 0i32 {
+            vein.VeinSys.wl_close_fd(l.listen_fd)
+        }
+        if l.close_fd >= 0i32 {
+            vein.VeinSys.wl_close_fd(l.close_fd)
+        }
+    }
+}
+
+pub fn SecurityContextState.on_obj_destroy(mut s: SecurityContextState, obj_id: u64, iface_idx: u32) needs { vein.VeinSys } {
+    if iface_idx != vein.proto.IFACE_WP_SECURITY_CONTEXT_V1 {
+        return
+    }
+    let keep: Vec<SecurityContextListener> = []
+    for l in move std.mem.take(mut s.listeners) {
+        if l.obj_id == obj_id {
+            // Committed listeners stay open until close_fd signals HUP;
+            // only uncommitted contexts have their FDs closed here.
+            close_uncommitted_fds(l)
+        } else {
+            keep.push(move l)
+        }
+    }
+    s.listeners = move keep
+}
+
+pub fn SecurityContextState.on_client_disconnect(mut s: SecurityContextState, client_id: u64) needs { vein.VeinSys } {
+    let keep: Vec<SecurityContextListener> = []
+    for l in move std.mem.take(mut s.listeners) {
+        if l.client_id == client_id {
+            close_uncommitted_fds(l)
+        } else {
+            keep.push(move l)
+        }
+    }
+    s.listeners = move keep
+}
+
 pub fn SecurityContextState.handle_event(mut s: SecurityContextState, ev: vein.wl.WlEvent) -> bool needs { vein.VeinSys } {
     let r = ev.raw
+    if r.kind == vein.wl.EV_OBJ_DESTROY {
+        s.on_obj_destroy(r.obj_id, r.iface_idx)
+        return false
+    }
+    if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
+        s.on_client_disconnect(r.client_id)
+        return false
+    }
     if r.kind != vein.wl.EV_REQUEST {
         return false
     }
 
     if r.iface_idx == vein.proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER {
+            let lfd = r.args[1].fd
+            let cfd = r.args[2].fd
             // Forbid nested security contexts
             if vein.wl.client_creds(r.client_id) is .Some(creds) {
                 if (creds.cap_mask & vein.wl.CAP_SANDBOXED) != 0u32 {
+                    if lfd >= 0i32 { vein.VeinSys.wl_close_fd(lfd) }
+                    if cfd >= 0i32 { vein.VeinSys.wl_close_fd(cfd) }
                     vein.wl.post_error(
                         r.obj_id,
                         vein.proto.ENUM_WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_NESTED,
@@ -51,9 +127,9 @@ pub fn SecurityContextState.handle_event(mut s: SecurityContextState, ev: vein.w
                     return true
                 }
             }
-            let lfd = r.args[1].fd
-            let cfd = r.args[2].fd
             if lfd < 0i32 || cfd < 0i32 {
+                if lfd >= 0i32 { vein.VeinSys.wl_close_fd(lfd) }
+                if cfd >= 0i32 { vein.VeinSys.wl_close_fd(cfd) }
                 vein.wl.post_error(
                     r.obj_id,
                     vein.proto.ENUM_WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD,
@@ -63,6 +139,7 @@ pub fn SecurityContextState.handle_event(mut s: SecurityContextState, ev: vein.w
             }
             s.listeners.push(SecurityContextListener {
                 obj_id: r.new_obj_id,
+                client_id: r.client_id,
                 listen_fd: lfd,
                 close_fd: cfd,
                 sandbox_engine: "",
@@ -83,6 +160,12 @@ pub fn SecurityContextState.handle_event(mut s: SecurityContextState, ev: vein.w
         for i in 0..s.listeners.len() {
             if s.listeners[i].obj_id == r.obj_id {
                 if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY {
+                    if !s.listeners[i].committed {
+                        let lfd = s.listeners[i].listen_fd
+                        let cfd = s.listeners[i].close_fd
+                        if lfd >= 0i32 { vein.VeinSys.wl_close_fd(lfd) }
+                        if cfd >= 0i32 { vein.VeinSys.wl_close_fd(cfd) }
+                    }
                     s.listeners.retain { l => l.obj_id != r.obj_id }
                     vein.wl.destroy_resource(r.obj_id)
                     return true
@@ -118,6 +201,15 @@ pub fn SecurityContextState.handle_event(mut s: SecurityContextState, ev: vein.w
                     s.listeners[i].has_instance_id = true
                 } else if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_V1_COMMIT {
                     s.listeners[i].committed = true
+                    s.pending_listeners.push(CommittedSecurityContext {
+                        obj_id: s.listeners[i].obj_id,
+                        client_id: s.listeners[i].client_id,
+                        listen_fd: s.listeners[i].listen_fd,
+                        close_fd: s.listeners[i].close_fd,
+                        sandbox_engine: s.listeners[i].sandbox_engine.clone(),
+                        app_id: s.listeners[i].app_id.clone(),
+                        instance_id: s.listeners[i].instance_id.clone(),
+                    })
                 }
                 return true
             }

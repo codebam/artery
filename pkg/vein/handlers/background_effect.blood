@@ -1,11 +1,12 @@
 namespace vein.handlers
 
 // ext_background_effect_manager_v1 & ext_background_effect_surface_v1
-// Resource bounds enforced strictly:
+// Resource bounds enforced strictly (matching Viewport background_effect.rs):
 pub const MAX_BG_EFFECTS: u64 = 64u64
 pub const MAX_BG_TEXELS: u64 = 4194304u64
 pub const MAX_BG_REGION_OPS: u64 = 256u64
 pub const MAX_BG_RECTS: u64 = 1024u64
+pub const MAX_BG_REGION_WORK: u64 = 65536u64
 
 pub struct BackgroundEffectSurface {
     pub obj_id: u64
@@ -16,6 +17,11 @@ pub struct BackgroundEffectSurface {
     pub region_ops: u64
     pub rect_count: u64
     pub active: bool
+    pub client_id: u64 = 0u64
+    pub pending_region_obj_id: u64 = 0u64
+    pub has_pending_blur: bool = false
+    pub committed_region: Option<vein.compositor.WlRegion> = .None
+    pub inert: bool = false
 }
 
 pub struct BackgroundEffectState {
@@ -46,6 +52,14 @@ pub fn BackgroundEffectState.can_add_effect(s: BackgroundEffectState) -> bool {
     s.effects.len() < MAX_BG_EFFECTS
 }
 
+priv fn BackgroundEffectState.recompute_total_rects(mut s: BackgroundEffectState) {
+    let total: u64 = 0u64
+    for e in s.effects {
+        total += e.rect_count
+    }
+    s.total_rects = total
+}
+
 pub fn BackgroundEffectState.set_surface_metrics(
     mut s: BackgroundEffectState,
     obj_id: u64,
@@ -64,10 +78,127 @@ pub fn BackgroundEffectState.set_surface_metrics(
             s.effects[i].region_ops = region_ops
             s.effects[i].rect_count = rect_count
             s.effects[i].active = width > 0u32 && height > 0u32 && s.effects[i].blur_region_id != 0u64
+            s.recompute_total_rects()
             return true
         }
     }
     false
+}
+
+/// Apply staged `set_blur_region` state on `wl_surface.commit`.
+/// Overflowed, empty, or destroyed regions drop the blur region cleanly.
+pub fn BackgroundEffectState.commit_surface(
+    mut s: BackgroundEffectState,
+    surf_id: u64,
+    regions: Map<u64, vein.compositor.WlRegion>,
+) {
+    let changed = false
+    for i in 0..s.effects.len() {
+        if s.effects[i].surface_id != surf_id { continue }
+        if !s.effects[i].has_pending_blur { return }
+        s.effects[i].has_pending_blur = false
+        let rid = s.effects[i].pending_region_obj_id
+        changed = true
+        if rid == 0u64 {
+            s.effects[i].blur_region_id = 0u64
+            s.effects[i].committed_region = .None
+            s.effects[i].region_ops = 0u64
+            s.effects[i].rect_count = 0u64
+            s.effects[i].active = false
+            break
+        }
+        if regions.get_view(rid) is .Some(reg) {
+            if reg.overflowed
+                || reg.op_count > MAX_BG_REGION_OPS
+                || reg.rects.len() > MAX_BG_RECTS
+                || reg.work_count > MAX_BG_REGION_WORK
+                || reg.rects.is_empty()
+            {
+                s.effects[i].blur_region_id = 0u64
+                s.effects[i].committed_region = .None
+                s.effects[i].region_ops = reg.op_count
+                s.effects[i].rect_count = 0u64
+                s.effects[i].active = false
+            } else {
+                s.effects[i].blur_region_id = rid
+                s.effects[i].region_ops = reg.op_count
+                s.effects[i].rect_count = reg.rects.len()
+                s.effects[i].committed_region = .Some(reg.clone_region())
+                s.effects[i].active = true
+            }
+        } else {
+            // Region object no longer exists: unset cleanly.
+            s.effects[i].blur_region_id = 0u64
+            s.effects[i].committed_region = .None
+            s.effects[i].region_ops = 0u64
+            s.effects[i].rect_count = 0u64
+            s.effects[i].active = false
+        }
+        break
+    }
+    if changed {
+        s.recompute_total_rects()
+    }
+}
+
+/// Return committed blur rects clipped to `(0, 0, surface_w, surface_h)`.
+/// Enforces MAX_BG_EFFECTS, MAX_BG_TEXELS, MAX_BG_REGION_OPS, MAX_BG_RECTS, and MAX_BG_REGION_WORK.
+pub fn BackgroundEffectState.effective_blur_rects(
+    s: BackgroundEffectState,
+    surf_id: u64,
+    surface_w: i32,
+    surface_h: i32,
+) -> Vec<vein.util.RectI32> {
+    if surface_w <= 0i32 || surface_h <= 0i32 { return [] }
+    let texels = surface_w.to_u64() * surface_h.to_u64()
+    if texels > MAX_BG_TEXELS { return [] }
+    let surf_bounds = vein.util.RectI32.new(0i32, 0i32, surface_w, surface_h)
+    for i in 0..s.effects.len() {
+        if i >= MAX_BG_EFFECTS { return [] }
+        if s.effects[i].surface_id != surf_id { continue }
+        if !s.effects[i].active || s.effects[i].inert { return [] }
+        if s.effects[i].committed_region is .Some(reg) {
+            if reg.overflowed
+                || reg.op_count > MAX_BG_REGION_OPS
+                || reg.rects.len() > MAX_BG_RECTS
+                || reg.work_count > MAX_BG_REGION_WORK
+            {
+                return []
+            }
+            let out: Vec<vein.util.RectI32> = []
+            for rect in reg.rects {
+                if vein.util.RectI32.intersect(rect, surf_bounds) is .Some(clipped) {
+                    if !clipped.is_empty() {
+                        out.push(clipped)
+                    }
+                }
+            }
+            return out
+        }
+        return []
+    }
+    []
+}
+
+pub fn BackgroundEffectState.on_obj_destroy(mut s: BackgroundEffectState, obj_id: u64) {
+    s.effects.retain { e => e.obj_id != obj_id }
+    for i in 0..s.effects.len() {
+        if s.effects[i].surface_id == obj_id {
+            s.effects[i].inert = true
+            s.effects[i].active = false
+            s.effects[i].blur_region_id = 0u64
+            s.effects[i].pending_region_obj_id = 0u64
+            s.effects[i].has_pending_blur = false
+            s.effects[i].committed_region = .None
+            s.effects[i].rect_count = 0u64
+        }
+    }
+    s.recompute_total_rects()
+}
+
+pub fn BackgroundEffectState.on_client_disconnect(mut s: BackgroundEffectState, client_id: u64) {
+    s.effects.retain { e => e.client_id != client_id }
+    s.recompute_total_rects()
 }
 
 pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein.wl.WlEvent) -> bool needs { vein.VeinSys } {
@@ -111,6 +242,11 @@ pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein
                 region_ops: 0u64,
                 rect_count: 0u64,
                 active: false,
+                client_id: r.client_id,
+                pending_region_obj_id: 0u64,
+                has_pending_blur: false,
+                committed_region: .None,
+                inert: false,
             })
         } else if r.opcode == vein.proto.REQ_EXT_BACKGROUND_EFFECT_MANAGER_V1_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
@@ -123,12 +259,23 @@ pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein
             let region_id = r.args[0].obj_id
             for i in 0..s.effects.len() {
                 if s.effects[i].obj_id == r.obj_id {
-                    s.effects[i].blur_region_id = region_id
-                    s.effects[i].active = region_id != 0u64
+                    if s.effects[i].inert {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_EXT_BACKGROUND_EFFECT_SURFACE_V1_ERROR_SURFACE_DESTROYED,
+                            "surface of background effect has been destroyed",
+                        )
+                        return true
+                    }
+                    // Double-buffered: stage until wl_surface.commit.
+                    s.effects[i].pending_region_obj_id = region_id
+                    s.effects[i].has_pending_blur = true
+                    break
                 }
             }
         } else if r.opcode == vein.proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY {
             s.effects.retain { e => e.obj_id != r.obj_id }
+            s.recompute_total_rects()
             vein.wl.destroy_resource(r.obj_id)
         }
         return true

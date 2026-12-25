@@ -1,0 +1,797 @@
+namespace vein
+
+priv fn xdg_mk_req(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    new_obj_id: u64,
+    args: [wl.RawArg],
+    move payload: Vec<u8>,
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload }
+}
+
+priv fn xdg_mk_str_arg(mut payload: Vec<u8>, s: str) -> wl.RawArg {
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a = wl.RawArg.empty()
+    a.kind = wl.ARG_STR
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+priv fn xdg_mk_bind(client_id: u64, obj_id: u64, iface_idx: u32) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_GLOBAL_BIND
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn xdg_mk_obj_destroy(client_id: u64, obj_id: u64, iface_idx: u32) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_OBJ_DESTROY
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn xdg_spawn_toplevel(
+    mut xdg: handlers.XdgShellState,
+    mut space: desktop.Space,
+    client_id: u64,
+    wm_base: u64,
+    wl_surf: u64,
+    xdg_surf: u64,
+    tl_obj: u64,
+) needs { VeinSys } {
+    let _ = xdg.handle_event(xdg_mk_bind(client_id, wm_base, proto.IFACE_XDG_WM_BASE), mut space)
+    let _ = xdg.handle_event(
+        xdg_mk_req(client_id, wm_base, proto.IFACE_XDG_WM_BASE, proto.REQ_XDG_WM_BASE_GET_XDG_SURFACE, xdg_surf, [wl.RawArg.empty(), wl.RawArg.obj(wl_surf)], []),
+        mut space,
+    )
+    let _ = xdg.handle_event(
+        xdg_mk_req(client_id, xdg_surf, proto.IFACE_XDG_SURFACE, proto.REQ_XDG_SURFACE_GET_TOPLEVEL, tl_obj, [wl.RawArg.empty()], []),
+        mut space,
+    )
+}
+
+test "xdg_wm_dialog_v1 set_modal unset_modal destroy and ALREADY_USED" {
+    provide { VeinSys } {
+        let xdg = handlers.XdgShellState.new()
+        let space = desktop.Space.new()
+        xdg_spawn_toplevel(mut xdg, mut space, 1u64, 10u64, 100u64, 200u64, 300u64)
+
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 400u64, proto.IFACE_XDG_WM_DIALOG_V1, proto.REQ_XDG_WM_DIALOG_V1_GET_XDG_DIALOG, 500u64, [wl.RawArg.empty(), wl.RawArg.obj(300u64)], []),
+            mut space,
+        )
+        assert xdg.dialogs.len() == 1u64
+        assert !xdg.toplevels[0].modal
+
+        // Duplicate get_xdg_dialog on same toplevel rejected (ALREADY_USED)
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 400u64, proto.IFACE_XDG_WM_DIALOG_V1, proto.REQ_XDG_WM_DIALOG_V1_GET_XDG_DIALOG, 501u64, [wl.RawArg.empty(), wl.RawArg.obj(300u64)], []),
+            mut space,
+        )
+        assert xdg.dialogs.len() == 1u64
+
+        // set_modal
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 500u64, proto.IFACE_XDG_DIALOG_V1, proto.REQ_XDG_DIALOG_V1_SET_MODAL, 0u64, [], []),
+            mut space,
+        )
+        assert xdg.dialogs[0].modal
+        assert xdg.toplevels[0].modal
+        assert space.windows[0].modal
+        assert xdg.pending_modal_changes.len() == 1u64
+        assert xdg.pending_modal_changes[0].surface_id == 100u64
+        assert xdg.pending_modal_changes[0].modal
+
+        // Duplicate set_modal does not emit redundant transition
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 500u64, proto.IFACE_XDG_DIALOG_V1, proto.REQ_XDG_DIALOG_V1_SET_MODAL, 0u64, [], []),
+            mut space,
+        )
+        assert xdg.pending_modal_changes.len() == 1u64
+
+        // unset_modal
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 500u64, proto.IFACE_XDG_DIALOG_V1, proto.REQ_XDG_DIALOG_V1_UNSET_MODAL, 0u64, [], []),
+            mut space,
+        )
+        assert !xdg.dialogs[0].modal
+        assert !xdg.toplevels[0].modal
+        assert !space.windows[0].modal
+        assert xdg.pending_modal_changes.len() == 2u64
+        assert !xdg.pending_modal_changes[1].modal
+
+        // Re-set modal then destroy clears modal cleanly
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 500u64, proto.IFACE_XDG_DIALOG_V1, proto.REQ_XDG_DIALOG_V1_SET_MODAL, 0u64, [], []),
+            mut space,
+        )
+        assert xdg.toplevels[0].modal
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 500u64, proto.IFACE_XDG_DIALOG_V1, proto.REQ_XDG_DIALOG_V1_DESTROY, 0u64, [], []),
+            mut space,
+        )
+        assert xdg.dialogs.is_empty()
+        assert !xdg.toplevels[0].modal
+        assert !space.windows[0].modal
+        assert xdg.pending_modal_changes.len() == 4u64
+        assert !xdg.pending_modal_changes[3].modal
+    }
+}
+
+test "xdg_foreign_v2 export import set_parent_of and destroy invalidation" {
+    provide { VeinSys } {
+        let xdg = handlers.XdgShellState.new()
+        let space = desktop.Space.new()
+        xdg_spawn_toplevel(mut xdg, mut space, 1u64, 10u64, 100u64, 200u64, 300u64)
+        xdg_spawn_toplevel(mut xdg, mut space, 2u64, 20u64, 110u64, 210u64, 310u64)
+
+        // Exporting a non-toplevel surface is rejected
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 600u64, proto.IFACE_ZXDG_EXPORTER_V2, proto.REQ_ZXDG_EXPORTER_V2_EXPORT_TOPLEVEL, 601u64, [wl.RawArg.empty(), wl.RawArg.obj(999u64)], []),
+            mut space,
+        )
+        assert xdg.exports.is_empty()
+
+        // Valid export
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 600u64, proto.IFACE_ZXDG_EXPORTER_V2, proto.REQ_ZXDG_EXPORTER_V2_EXPORT_TOPLEVEL, 602u64, [wl.RawArg.empty(), wl.RawArg.obj(100u64)], []),
+            mut space,
+        )
+        assert xdg.exports.len() == 1u64
+        let handle = xdg.exports[0].handle.clone()
+
+        // Unknown handle does not record import
+        let p_bad: Vec<u8> = []
+        let a_bad = xdg_mk_str_arg(mut p_bad, "no-such-handle")
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 700u64, proto.IFACE_ZXDG_IMPORTER_V2, proto.REQ_ZXDG_IMPORTER_V2_IMPORT_TOPLEVEL, 701u64, [wl.RawArg.empty(), a_bad], move p_bad),
+            mut space,
+        )
+        assert xdg.imports.is_empty()
+
+        // Valid import
+        let p_ok: Vec<u8> = []
+        let a_ok = xdg_mk_str_arg(mut p_ok, handle)
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 700u64, proto.IFACE_ZXDG_IMPORTER_V2, proto.REQ_ZXDG_IMPORTER_V2_IMPORT_TOPLEVEL, 702u64, [wl.RawArg.empty(), a_ok], move p_ok),
+            mut space,
+        )
+        assert xdg.imports.len() == 1u64
+        assert xdg.imports[0].parent_surface_id == 100u64
+
+        // set_parent_of non-toplevel rejected
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 702u64, proto.IFACE_ZXDG_IMPORTED_V2, proto.REQ_ZXDG_IMPORTED_V2_SET_PARENT_OF, 0u64, [wl.RawArg.obj(888u64)], []),
+            mut space,
+        )
+        assert xdg.pending_parent_changes.is_empty()
+
+        // Valid set_parent_of links child -> parent
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 702u64, proto.IFACE_ZXDG_IMPORTED_V2, proto.REQ_ZXDG_IMPORTED_V2_SET_PARENT_OF, 0u64, [wl.RawArg.obj(110u64)], []),
+            mut space,
+        )
+        assert xdg.imports[0].child_surface_id == 110u64
+        assert xdg.toplevels[1].parent_toplevel_id == 300u64
+        assert xdg.toplevels[1].parent_surface_id == 100u64
+        assert space.windows[1].parent_id == space.windows[0].id
+        assert xdg.pending_parent_changes.len() == 1u64
+        assert xdg.pending_parent_changes[0].child_surface_id == 110u64
+        assert xdg.pending_parent_changes[0].parent_surface_id == 100u64
+
+        // Destroying export invalidates import and clears child parent link
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 602u64, proto.IFACE_ZXDG_EXPORTED_V2, proto.REQ_ZXDG_EXPORTED_V2_DESTROY, 0u64, [], []),
+            mut space,
+        )
+        assert xdg.exports.is_empty()
+        assert xdg.imports.is_empty()
+        assert xdg.toplevels[1].parent_toplevel_id == 0u64
+        assert xdg.toplevels[1].parent_surface_id == 0u64
+        assert space.windows[1].parent_id == 0u64
+        assert xdg.pending_parent_changes.len() == 2u64
+        assert xdg.pending_parent_changes[1].child_surface_id == 110u64
+        assert xdg.pending_parent_changes[1].parent_surface_id == 0u64
+
+        // Re-export/import then destroy imported object clears child parent link too
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 600u64, proto.IFACE_ZXDG_EXPORTER_V2, proto.REQ_ZXDG_EXPORTER_V2_EXPORT_TOPLEVEL, 603u64, [wl.RawArg.empty(), wl.RawArg.obj(100u64)], []),
+            mut space,
+        )
+        let h2 = xdg.exports[0].handle.clone()
+        let p_h2: Vec<u8> = []
+        let a_h2 = xdg_mk_str_arg(mut p_h2, h2)
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 700u64, proto.IFACE_ZXDG_IMPORTER_V2, proto.REQ_ZXDG_IMPORTER_V2_IMPORT_TOPLEVEL, 703u64, [wl.RawArg.empty(), a_h2], move p_h2),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 703u64, proto.IFACE_ZXDG_IMPORTED_V2, proto.REQ_ZXDG_IMPORTED_V2_SET_PARENT_OF, 0u64, [wl.RawArg.obj(110u64)], []),
+            mut space,
+        )
+        assert xdg.toplevels[1].parent_surface_id == 100u64
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 703u64, proto.IFACE_ZXDG_IMPORTED_V2, proto.REQ_ZXDG_IMPORTED_V2_DESTROY, 0u64, [], []),
+            mut space,
+        )
+        assert xdg.imports.is_empty()
+        assert xdg.toplevels[1].parent_surface_id == 0u64
+        assert space.windows[1].parent_id == 0u64
+        assert xdg.pending_parent_changes.len() == 4u64
+        assert xdg.pending_parent_changes[3].parent_surface_id == 0u64
+    }
+}
+
+test "xdg_activation_v1 validates TTL user-action serial external tokens and single-use" {
+    provide { VeinSys } {
+        let xdg = handlers.XdgShellState.new()
+        let space = desktop.Space.new()
+        xdg_spawn_toplevel(mut xdg, mut space, 1u64, 10u64, 100u64, 200u64, 300u64)
+        xdg_spawn_toplevel(mut xdg, mut space, 2u64, 20u64, 110u64, 210u64, 310u64)
+        // Ensure window 0 is at front before activation attempts; activation must NOT raise directly.
+        space.raise_window(xdg.toplevels[0].window_id)
+        let front_before = space.windows[space.windows.len() - 1u64].id
+
+        xdg.set_clock_ms(1000u64)
+        xdg.record_user_action_serial(42u32)
+
+        // 1. Valid client token (destroyed right after commit, redeemed at exactly +10_000ms)
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 800u64, proto.IFACE_XDG_ACTIVATION_V1, proto.REQ_XDG_ACTIVATION_V1_GET_ACTIVATION_TOKEN, 801u64, [wl.RawArg.empty()], []),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 801u64, proto.IFACE_XDG_ACTIVATION_TOKEN_V1, proto.REQ_XDG_ACTIVATION_TOKEN_V1_SET_SERIAL, 0u64, [wl.RawArg.uint(42u32), wl.RawArg.obj(50u64)], []),
+            mut space,
+        )
+        let p_app: Vec<u8> = []
+        let a_app = xdg_mk_str_arg(mut p_app, "firefox")
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 801u64, proto.IFACE_XDG_ACTIVATION_TOKEN_V1, proto.REQ_XDG_ACTIVATION_TOKEN_V1_SET_APP_ID, 0u64, [a_app], move p_app),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 801u64, proto.IFACE_XDG_ACTIVATION_TOKEN_V1, proto.REQ_XDG_ACTIVATION_TOKEN_V1_SET_SURFACE, 0u64, [wl.RawArg.obj(100u64)], []),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 801u64, proto.IFACE_XDG_ACTIVATION_TOKEN_V1, proto.REQ_XDG_ACTIVATION_TOKEN_V1_COMMIT, 0u64, [], []),
+            mut space,
+        )
+        let tok_valid = xdg.tokens[0].token.clone()
+        // Mutating after commit is ignored (ALREADY_USED)
+        let p_badapp: Vec<u8> = []
+        let a_badapp = xdg_mk_str_arg(mut p_badapp, "evil")
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 801u64, proto.IFACE_XDG_ACTIVATION_TOKEN_V1, proto.REQ_XDG_ACTIVATION_TOKEN_V1_SET_APP_ID, 0u64, [a_badapp], move p_badapp),
+            mut space,
+        )
+        assert xdg.tokens[0].app_id == "firefox"
+        // Destroying token object after commit keeps token redeemable
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 801u64, proto.IFACE_XDG_ACTIVATION_TOKEN_V1, proto.REQ_XDG_ACTIVATION_TOKEN_V1_DESTROY, 0u64, [], []),
+            mut space,
+        )
+        assert xdg.tokens.len() == 1u64
+
+        xdg.set_clock_ms(11_000u64)
+        let p_act1: Vec<u8> = []
+        let a_act1 = xdg_mk_str_arg(mut p_act1, tok_valid)
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 800u64, proto.IFACE_XDG_ACTIVATION_V1, proto.REQ_XDG_ACTIVATION_V1_ACTIVATE, 0u64, [a_act1, wl.RawArg.obj(110u64)], move p_act1),
+            mut space,
+        )
+        assert xdg.pending_activations.len() == 1u64
+        assert xdg.pending_activations[0].target_surface_id == 110u64
+        assert xdg.pending_activations[0].app_id == "firefox"
+        // Must NOT have raised window directly inside space
+        assert space.windows[space.windows.len() - 1u64].id == front_before
+
+        // Reusing consumed token does nothing
+        let p_reuse: Vec<u8> = []
+        let a_reuse = xdg_mk_str_arg(mut p_reuse, tok_valid)
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 800u64, proto.IFACE_XDG_ACTIVATION_V1, proto.REQ_XDG_ACTIVATION_V1_ACTIVATE, 0u64, [a_reuse, wl.RawArg.obj(110u64)], move p_reuse),
+            mut space,
+        )
+        assert xdg.pending_activations.len() == 1u64
+
+        // 2. Expired token (> 10_000ms) rejected
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 800u64, proto.IFACE_XDG_ACTIVATION_V1, proto.REQ_XDG_ACTIVATION_V1_GET_ACTIVATION_TOKEN, 802u64, [wl.RawArg.empty()], []),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 802u64, proto.IFACE_XDG_ACTIVATION_TOKEN_V1, proto.REQ_XDG_ACTIVATION_TOKEN_V1_SET_SERIAL, 0u64, [wl.RawArg.uint(42u32), wl.RawArg.obj(50u64)], []),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 802u64, proto.IFACE_XDG_ACTIVATION_TOKEN_V1, proto.REQ_XDG_ACTIVATION_TOKEN_V1_COMMIT, 0u64, [], []),
+            mut space,
+        )
+        let tok_exp = xdg.tokens[0].token.clone()
+        xdg.set_clock_ms(21_001u64)
+        let p_exp: Vec<u8> = []
+        let a_exp = xdg_mk_str_arg(mut p_exp, tok_exp)
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 800u64, proto.IFACE_XDG_ACTIVATION_V1, proto.REQ_XDG_ACTIVATION_V1_ACTIVATE, 0u64, [a_exp, wl.RawArg.obj(110u64)], move p_exp),
+            mut space,
+        )
+        assert xdg.pending_activations.len() == 1u64
+
+        // 3. Invalid serial rejected
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 800u64, proto.IFACE_XDG_ACTIVATION_V1, proto.REQ_XDG_ACTIVATION_V1_GET_ACTIVATION_TOKEN, 803u64, [wl.RawArg.empty()], []),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 803u64, proto.IFACE_XDG_ACTIVATION_TOKEN_V1, proto.REQ_XDG_ACTIVATION_TOKEN_V1_SET_SERIAL, 0u64, [wl.RawArg.uint(9999u32), wl.RawArg.obj(50u64)], []),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 803u64, proto.IFACE_XDG_ACTIVATION_TOKEN_V1, proto.REQ_XDG_ACTIVATION_TOKEN_V1_COMMIT, 0u64, [], []),
+            mut space,
+        )
+        let tok_bads = xdg.tokens[0].token.clone()
+        let p_bads: Vec<u8> = []
+        let a_bads = xdg_mk_str_arg(mut p_bads, tok_bads)
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 800u64, proto.IFACE_XDG_ACTIVATION_V1, proto.REQ_XDG_ACTIVATION_V1_ACTIVATE, 0u64, [a_bads, wl.RawArg.obj(110u64)], move p_bads),
+            mut space,
+        )
+        assert xdg.pending_activations.len() == 1u64
+
+        // 4. External launcher token accepted without user serial
+        let ext_tok = xdg.mint_external_token("foot", 21_001u64)
+        let p_ext: Vec<u8> = []
+        let a_ext = xdg_mk_str_arg(mut p_ext, ext_tok)
+        let _ = xdg.handle_event(
+            xdg_mk_req(2u64, 800u64, proto.IFACE_XDG_ACTIVATION_V1, proto.REQ_XDG_ACTIVATION_V1_ACTIVATE, 0u64, [a_ext, wl.RawArg.obj(110u64)], move p_ext),
+            mut space,
+        )
+        assert xdg.pending_activations.len() == 2u64
+        assert xdg.pending_activations[1].app_id == "foot"
+    }
+}
+
+test "xdg_toplevel_icon_v1 stages immutably promotes on commit and clears on null" {
+    provide { VeinSys } {
+        let xdg = handlers.XdgShellState.new()
+        let space = desktop.Space.new()
+        xdg_spawn_toplevel(mut xdg, mut space, 1u64, 10u64, 100u64, 200u64, 300u64)
+
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 900u64, proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1, proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_CREATE_ICON, 901u64, [wl.RawArg.empty()], []),
+            mut space,
+        )
+        let p_name: Vec<u8> = []
+        let a_name = xdg_mk_str_arg(mut p_name, "org.example.app")
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 901u64, proto.IFACE_XDG_TOPLEVEL_ICON_V1, proto.REQ_XDG_TOPLEVEL_ICON_V1_SET_NAME, 0u64, [a_name], move p_name),
+            mut space,
+        )
+        assert xdg.icons[0].name == "org.example.app"
+
+        // Non-shm buffer rejected by wl_shm_buffer_size validation
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 901u64, proto.IFACE_XDG_TOPLEVEL_ICON_V1, proto.REQ_XDG_TOPLEVEL_ICON_V1_ADD_BUFFER, 0u64, [wl.RawArg.obj(7777u64), wl.RawArg.int(1i32)], []),
+            mut space,
+        )
+        assert xdg.icons[0].buffer_count == 0u32
+
+        // set_icon marks immutable and stages pending (not yet current)
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 900u64, proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1, proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_SET_ICON, 0u64, [wl.RawArg.obj(300u64), wl.RawArg.obj(901u64)], []),
+            mut space,
+        )
+        assert xdg.icons[0].immutable
+        assert xdg.toplevels[0].pending_icon_name == "org.example.app"
+        assert xdg.toplevels[0].current_icon_name == ""
+        assert xdg.pending_icon_changes.is_empty()
+
+        // Mutating immutable icon is rejected
+        let p_mut: Vec<u8> = []
+        let a_mut = xdg_mk_str_arg(mut p_mut, "mutated")
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 901u64, proto.IFACE_XDG_TOPLEVEL_ICON_V1, proto.REQ_XDG_TOPLEVEL_ICON_V1_SET_NAME, 0u64, [a_mut], move p_mut),
+            mut space,
+        )
+        assert xdg.icons[0].name == "org.example.app"
+
+        // Commit promotes pending -> current and enqueues PendingIconChange
+        xdg.commit_surface_extensions(100u64)
+        assert xdg.toplevels[0].current_icon_name == "org.example.app"
+        assert xdg.pending_icon_changes.len() == 1u64
+        assert xdg.pending_icon_changes[0].icon_name == "org.example.app"
+
+        // Null icon clears on next commit
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 900u64, proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1, proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_SET_ICON, 0u64, [wl.RawArg.obj(300u64), wl.RawArg.obj(0u64)], []),
+            mut space,
+        )
+        assert xdg.toplevels[0].current_icon_name == "org.example.app"
+        xdg.commit_surface_extensions(100u64)
+        assert xdg.toplevels[0].current_icon_name == ""
+        assert xdg.pending_icon_changes.len() == 2u64
+        assert xdg.pending_icon_changes[1].icon_name == ""
+    }
+}
+
+test "xdg_toplevel_tag_v1 and xdg_system_bell_v1 enqueue runtime events" {
+    provide { VeinSys } {
+        let xdg = handlers.XdgShellState.new()
+        let space = desktop.Space.new()
+        xdg_spawn_toplevel(mut xdg, mut space, 1u64, 10u64, 100u64, 200u64, 300u64)
+
+        let p_tag: Vec<u8> = []
+        let a_tag = xdg_mk_str_arg(mut p_tag, "scratchpad")
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 950u64, proto.IFACE_XDG_TOPLEVEL_TAG_MANAGER_V1, proto.REQ_XDG_TOPLEVEL_TAG_MANAGER_V1_SET_TOPLEVEL_TAG, 0u64, [wl.RawArg.obj(300u64), a_tag], move p_tag),
+            mut space,
+        )
+        assert xdg.toplevels[0].tag == "scratchpad"
+        assert xdg.toplevels[0].tag_dirty
+        assert space.windows[0].tag == "scratchpad"
+        assert xdg.pending_tag_changes.len() == 1u64
+        assert xdg.pending_tag_changes[0].tag == "scratchpad"
+
+        let p_desc: Vec<u8> = []
+        let a_desc = xdg_mk_str_arg(mut p_desc, "Drop-down terminal")
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 950u64, proto.IFACE_XDG_TOPLEVEL_TAG_MANAGER_V1, proto.REQ_XDG_TOPLEVEL_TAG_MANAGER_V1_SET_TOPLEVEL_DESCRIPTION, 0u64, [wl.RawArg.obj(300u64), a_desc], move p_desc),
+            mut space,
+        )
+        assert xdg.toplevels[0].description == "Drop-down terminal"
+        assert xdg.pending_tag_changes.len() == 2u64
+        assert xdg.pending_tag_changes[1].tag == "scratchpad"
+        assert xdg.pending_tag_changes[1].description == "Drop-down terminal"
+
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 960u64, proto.IFACE_XDG_SYSTEM_BELL_V1, proto.REQ_XDG_SYSTEM_BELL_V1_RING, 0u64, [wl.RawArg.obj(100u64)], []),
+            mut space,
+        )
+        assert xdg.bell_count == 1u64
+        assert xdg.last_bell_surface == 100u64
+        assert xdg.pending_bells.len() == 1u64
+        assert xdg.pending_bells[0] == 100u64
+    }
+}
+
+test "xdg_wm_base ping pong serial validation ack_configure and v7 helpers" {
+    provide { VeinSys } {
+        let xdg = handlers.XdgShellState.new()
+        let space = desktop.Space.new()
+        let out = desktop.Output.new(1u64, "DP-1", "Test", "Monitor", "001", 600i32, 340i32, 1920i32, 1080i32, 60000i32)
+        space.add_output(move out)
+        xdg_spawn_toplevel(mut xdg, mut space, 7u64, 10u64, 100u64, 200u64, 300u64)
+
+        // ping/pong matching
+        let ping_opt = xdg.send_ping_for_client(7u64)
+        let .Some(ping_ser) = ping_opt else {
+            assert false
+            return
+        }
+        assert xdg.pending_pings.len() == 1u64
+        assert xdg.send_ping_for_client(999u64) is .None
+
+        // Wrong serial ignored
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 10u64, proto.IFACE_XDG_WM_BASE, proto.REQ_XDG_WM_BASE_PONG, 0u64, [wl.RawArg.uint(ping_ser + 99u32)], []),
+            mut space,
+        )
+        assert xdg.acked_pong_clients.is_empty()
+        assert xdg.pending_pings.len() == 1u64
+
+        // Valid serial recorded
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 10u64, proto.IFACE_XDG_WM_BASE, proto.REQ_XDG_WM_BASE_PONG, 0u64, [wl.RawArg.uint(ping_ser)], []),
+            mut space,
+        )
+        assert xdg.pending_pings.is_empty()
+        assert xdg.last_pong_serial == ping_ser
+        assert xdg.acked_pong_clients.len() == 1u64
+        assert xdg.acked_pong_clients[0] == 7u64
+        assert xdg.acked_pong_serials[0] == ping_ser
+
+        // configure_toplevel_full + ack_configure validation
+        let cser = xdg.configure_toplevel_full(300u64, 800i32, 600i32, 1920i32, 1080i32, true, false, true, true)
+        assert cser > 0u32
+        assert xdg.surfaces[0].pending_serial == cser
+        assert xdg.surfaces[0].sent_serials.contains(cser)
+
+        // Unknown serial rejected (acked_serial remains 0)
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 200u64, proto.IFACE_XDG_SURFACE, proto.REQ_XDG_SURFACE_ACK_CONFIGURE, 0u64, [wl.RawArg.uint(99999u32)], []),
+            mut space,
+        )
+        assert xdg.surfaces[0].acked_serial == 0u32
+
+        // Sent serial accepted
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 200u64, proto.IFACE_XDG_SURFACE, proto.REQ_XDG_SURFACE_ACK_CONFIGURE, 0u64, [wl.RawArg.uint(cser)], []),
+            mut space,
+        )
+        assert xdg.surfaces[0].acked_serial == cser
+
+        // set_fullscreen captures requested output object
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 300u64, proto.IFACE_XDG_TOPLEVEL, proto.REQ_XDG_TOPLEVEL_SET_FULLSCREEN, 0u64, [wl.RawArg.obj(4242u64)], []),
+            mut space,
+        )
+        assert xdg.toplevels[0].fullscreen
+        assert xdg.toplevels[0].fullscreen_output_obj_id == 4242u64
+        assert xdg.toplevels[0].pending_state.fullscreen_output_obj_id == 4242u64
+
+        // show_window_menu queued
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 300u64, proto.IFACE_XDG_TOPLEVEL, proto.REQ_XDG_TOPLEVEL_SHOW_WINDOW_MENU, 0u64, [wl.RawArg.obj(55u64), wl.RawArg.uint(12u32), wl.RawArg.int(10i32), wl.RawArg.int(20i32)], []),
+            mut space,
+        )
+        assert xdg.pending_window_menu_requests.len() == 1u64
+        assert xdg.pending_window_menu_requests[0].seat_id == 55u64
+        assert xdg.pending_window_menu_requests[0].x == 10i32
+        assert xdg.pending_window_menu_requests[0].y == 20i32
+
+        // Duplicate role on same xdg_surface rejected
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 200u64, proto.IFACE_XDG_SURFACE, proto.REQ_XDG_SURFACE_GET_TOPLEVEL, 301u64, [wl.RawArg.empty()], []),
+            mut space,
+        )
+        assert xdg.toplevels.len() == 1u64
+
+        // xdg_wm_base.destroy with live surfaces refused
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 10u64, proto.IFACE_XDG_WM_BASE, proto.REQ_XDG_WM_BASE_DESTROY, 0u64, [], []),
+            mut space,
+        )
+        assert xdg.surfaces.len() == 1u64
+        assert xdg.wm_bases.len() == 1u64
+
+        // Layer-parented popup + grab validation
+        let ls = desktop.LayerSurface.new(5000u64, 5001u64, 1u64, .Top, "bar")
+        ls.anchor = desktop.Anchor.new(desktop.ANCHOR_TOP | desktop.ANCHOR_LEFT | desktop.ANCHOR_RIGHT)
+        ls.desired_h = 32u32
+        ls.mapped = true
+        space.layer_maps[0].upsert(move ls)
+        space.arrange_layers()
+
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 10u64, proto.IFACE_XDG_WM_BASE, proto.REQ_XDG_WM_BASE_CREATE_POSITIONER, 600u64, [wl.RawArg.empty()], []),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 600u64, proto.IFACE_XDG_POSITIONER, proto.REQ_XDG_POSITIONER_SET_SIZE, 0u64, [wl.RawArg.int(200i32), wl.RawArg.int(100i32)], []),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 10u64, proto.IFACE_XDG_WM_BASE, proto.REQ_XDG_WM_BASE_GET_XDG_SURFACE, 601u64, [wl.RawArg.empty(), wl.RawArg.obj(150u64)], []),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 601u64, proto.IFACE_XDG_SURFACE, proto.REQ_XDG_SURFACE_GET_POPUP, 602u64, [wl.RawArg.empty(), wl.RawArg.obj(0u64), wl.RawArg.obj(600u64)], []),
+            mut space,
+        )
+        assert xdg.attach_popup_to_layer(602u64, 5001u64, mut space)
+        assert xdg.popups[0].parent_layer_surface_id == 5001u64
+
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 602u64, proto.IFACE_XDG_POPUP, proto.REQ_XDG_POPUP_GRAB, 0u64, [wl.RawArg.obj(55u64), wl.RawArg.uint(77u32)], []),
+            mut space,
+        )
+        assert xdg.popups[0].grab_pending
+        assert !xdg.popups[0].grabbed
+        assert xdg.popups[0].grab_seat_id == 55u64
+        assert xdg.popups[0].grab_serial == 77u32
+        assert xdg.popups[0].grab_client_id == 7u64
+
+        // Denied when locked
+        assert !xdg.validate_popup_grab(602u64, true, true, true, mut space)
+        assert !xdg.popups[0].grabbed
+        assert !xdg.popups[0].grab_pending
+
+        // Approved when unlocked, active client, valid serial
+        assert xdg.validate_popup_grab(602u64, false, true, true, mut space)
+        assert xdg.popups[0].grabbed
+
+        // Zero seat id on popup.grab dismisses immediately
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 602u64, proto.IFACE_XDG_POPUP, proto.REQ_XDG_POPUP_GRAB, 0u64, [wl.RawArg.obj(0u64), wl.RawArg.uint(78u32)], []),
+            mut space,
+        )
+        assert !xdg.popups[0].grab_pending
+        assert !xdg.popups[0].grabbed
+
+        // xdg_toplevel.set_parent updates parent_toplevel_id and queues PendingParentChange
+        xdg_spawn_toplevel(mut xdg, mut space, 7u64, 10u64, 101u64, 201u64, 301u64)
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 301u64, proto.IFACE_XDG_TOPLEVEL, proto.REQ_XDG_TOPLEVEL_SET_PARENT, 0u64, [wl.RawArg.obj(300u64)], []),
+            mut space,
+        )
+        assert xdg.toplevels[1].parent_toplevel_id == 300u64
+        assert xdg.pending_parent_changes.len() == 1u64
+        assert xdg.pending_parent_changes[0].child_surface_id == 101u64
+        assert xdg.pending_parent_changes[0].parent_surface_id == 100u64
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 301u64, proto.IFACE_XDG_TOPLEVEL, proto.REQ_XDG_TOPLEVEL_SET_PARENT, 0u64, [wl.RawArg.obj(0u64)], []),
+            mut space,
+        )
+        assert xdg.toplevels[1].parent_toplevel_id == 0u64
+        assert xdg.pending_parent_changes.len() == 2u64
+        assert xdg.pending_parent_changes[1].parent_surface_id == 0u64
+
+        // xdg_surface.destroy while role object is still alive cleans up gracefully
+        let _ = xdg.handle_event(
+            xdg_mk_req(7u64, 201u64, proto.IFACE_XDG_SURFACE, proto.REQ_XDG_SURFACE_DESTROY, 0u64, [], []),
+            mut space,
+        )
+        assert xdg.toplevels.len() == 1u64
+    }
+}
+
+test "zxdg_decoration and org_kde_kwin_server_decoration enforce policy live" {
+    provide { VeinSys } {
+        let xdg = handlers.XdgShellState.new()
+        let space = desktop.Space.new()
+        xdg_spawn_toplevel(mut xdg, mut space, 1u64, 10u64, 100u64, 200u64, 300u64)
+
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 1000u64, proto.IFACE_ZXDG_DECORATION_MANAGER_V1, proto.REQ_ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, 1001u64, [wl.RawArg.empty(), wl.RawArg.obj(300u64)], []),
+            mut space,
+        )
+        assert xdg.decorations.len() == 1u64
+        assert xdg.decorations[0].mode == proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+
+        // Duplicate get_toplevel_decoration rejected
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 1000u64, proto.IFACE_ZXDG_DECORATION_MANAGER_V1, proto.REQ_ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, 1002u64, [wl.RawArg.empty(), wl.RawArg.obj(300u64)], []),
+            mut space,
+        )
+        assert xdg.decorations.len() == 1u64
+
+        // Client asks for client-side, compositor enforces server-side policy
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 1001u64, proto.IFACE_ZXDG_TOPLEVEL_DECORATION_V1, proto.REQ_ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE, 0u64, [wl.RawArg.uint(proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE)], []),
+            mut space,
+        )
+        assert xdg.decorations[0].client_requested_mode == proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+        assert xdg.decorations[0].mode == proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+
+        // KDE decoration created with server-side policy
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 1100u64, proto.IFACE_ORG_KDE_KWIN_SERVER_DECORATION_MANAGER, proto.REQ_ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_CREATE, 1101u64, [wl.RawArg.empty(), wl.RawArg.obj(100u64)], []),
+            mut space,
+        )
+        assert xdg.kde_decorations.len() == 1u64
+        assert xdg.kde_decorations[0].mode == proto.ENUM_ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER
+
+        // Live policy flip to client-side updates both xdg and KDE records
+        xdg.set_surface_decoration_policy(100u64, false)
+        assert xdg.decorations[0].mode == proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+        assert xdg.kde_decorations[0].mode == proto.ENUM_ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT
+
+        // KDE request_mode(SERVER) does NOT override compositor policy (CLIENT)
+        let _ = xdg.handle_event(
+            xdg_mk_req(1u64, 1101u64, proto.IFACE_ORG_KDE_KWIN_SERVER_DECORATION, proto.REQ_ORG_KDE_KWIN_SERVER_DECORATION_REQUEST_MODE, 0u64, [wl.RawArg.uint(proto.ENUM_ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER)], []),
+            mut space,
+        )
+        assert xdg.kde_decorations[0].mode == proto.ENUM_ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT
+    }
+}
+
+test "on_client_disconnect and EV_OBJ_DESTROY prune all xdg extension records" {
+    provide { VeinSys } {
+        let xdg = handlers.XdgShellState.new()
+        let space = desktop.Space.new()
+        xdg_spawn_toplevel(mut xdg, mut space, 1u64, 10u64, 100u64, 200u64, 300u64)
+        xdg_spawn_toplevel(mut xdg, mut space, 2u64, 20u64, 110u64, 210u64, 310u64)
+
+        let _ = xdg.send_ping_for_client(1u64)
+        let _ = xdg.mint_external_token("launcher", 0u64)
+        let _ = xdg.handle_event(xdg_mk_req(1u64, 10u64, proto.IFACE_XDG_WM_BASE, proto.REQ_XDG_WM_BASE_CREATE_POSITIONER, 400u64, [wl.RawArg.empty()], []), mut space)
+        let _ = xdg.handle_event(xdg_mk_req(1u64, 800u64, proto.IFACE_XDG_ACTIVATION_V1, proto.REQ_XDG_ACTIVATION_V1_GET_ACTIVATION_TOKEN, 801u64, [wl.RawArg.empty()], []), mut space)
+        let _ = xdg.handle_event(xdg_mk_req(1u64, 900u64, proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1, proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_CREATE_ICON, 901u64, [wl.RawArg.empty()], []), mut space)
+        let _ = xdg.handle_event(xdg_mk_req(1u64, 920u64, proto.IFACE_XDG_WM_DIALOG_V1, proto.REQ_XDG_WM_DIALOG_V1_GET_XDG_DIALOG, 921u64, [wl.RawArg.empty(), wl.RawArg.obj(300u64)], []), mut space)
+        let _ = xdg.handle_event(xdg_mk_req(1u64, 930u64, proto.IFACE_ZXDG_DECORATION_MANAGER_V1, proto.REQ_ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, 931u64, [wl.RawArg.empty(), wl.RawArg.obj(300u64)], []), mut space)
+        let _ = xdg.handle_event(xdg_mk_req(1u64, 940u64, proto.IFACE_ORG_KDE_KWIN_SERVER_DECORATION_MANAGER, proto.REQ_ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_CREATE, 941u64, [wl.RawArg.empty(), wl.RawArg.obj(100u64)], []), mut space)
+        let _ = xdg.handle_event(xdg_mk_req(1u64, 950u64, proto.IFACE_ZXDG_EXPORTER_V2, proto.REQ_ZXDG_EXPORTER_V2_EXPORT_TOPLEVEL, 951u64, [wl.RawArg.empty(), wl.RawArg.obj(100u64)], []), mut space)
+        let h1 = xdg.exports[0].handle.clone()
+        let ph: Vec<u8> = []
+        let ah = xdg_mk_str_arg(mut ph, h1)
+        let _ = xdg.handle_event(xdg_mk_req(2u64, 960u64, proto.IFACE_ZXDG_IMPORTER_V2, proto.REQ_ZXDG_IMPORTER_V2_IMPORT_TOPLEVEL, 961u64, [wl.RawArg.empty(), ah], move ph), mut space)
+        let _ = xdg.handle_event(xdg_mk_req(2u64, 961u64, proto.IFACE_ZXDG_IMPORTED_V2, proto.REQ_ZXDG_IMPORTED_V2_SET_PARENT_OF, 0u64, [wl.RawArg.obj(110u64)], []), mut space)
+
+        // Disconnect client 1: prunes all client 1 records, invalidates client 2's import & clears parent link, preserves client 2 & external token
+        assert xdg.on_client_disconnect(1u64, mut space)
+        assert xdg.positioners.is_empty()
+        assert xdg.icons.is_empty()
+        assert xdg.dialogs.is_empty()
+        assert xdg.decorations.is_empty()
+        assert xdg.kde_decorations.is_empty()
+        assert xdg.pending_pings.is_empty()
+        assert xdg.exports.is_empty()
+        assert xdg.imports.is_empty()
+        assert xdg.tokens.len() == 1u64
+        assert xdg.tokens[0].external
+        assert xdg.toplevels.len() == 1u64
+        assert xdg.toplevels[0].client_id == 2u64
+        assert xdg.toplevels[0].parent_surface_id == 0u64
+
+        // EV_OBJ_DESTROY clears client 2 export -> import invalidation & icon/decoration cleanup
+        let _ = xdg.handle_event(xdg_mk_req(2u64, 950u64, proto.IFACE_ZXDG_EXPORTER_V2, proto.REQ_ZXDG_EXPORTER_V2_EXPORT_TOPLEVEL, 952u64, [wl.RawArg.empty(), wl.RawArg.obj(110u64)], []), mut space)
+        let _ = xdg.handle_event(xdg_mk_obj_destroy(2u64, 952u64, proto.IFACE_ZXDG_EXPORTED_V2), mut space)
+        assert xdg.exports.is_empty()
+    }
+}
+
+test "x11wm net_wm_state diff and disconnect cleanup helpers" {
+    assert xwayland.MAX_X11_CONFIGURE_DIMENSION == 32768i32
+    let base = xwayland.NetWmStateFlags.from_bits(xwayland.X11_STATE_FULLSCREEN | xwayland.X11_STATE_MODAL)
+    assert base.fullscreen
+    assert !base.maximized
+    assert !base.hidden
+    let same_diff = xwayland.diff_net_wm_state(base, base)
+    assert same_diff.fullscreen is .None
+    assert same_diff.maximized is .None
+    assert same_diff.hidden is .None
+
+    let next = xwayland.refresh_net_wm_state_flags(base, .Some(false), .Some(true))
+    let d = xwayland.diff_net_wm_state(base, next)
+    assert d.fullscreen is .Some(false)
+    assert d.maximized is .Some(true)
+    assert d.hidden is .None
+
+    let w = xwayland.X11WindowState.new(42u32)
+    w.state_flags = xwayland.X11_STATE_FULLSCREEN | xwayland.X11_STATE_MODAL
+    assert w.is_fullscreen()
+    assert w.is_modal()
+    assert !w.is_maximized()
+    assert !w.is_hidden()
+
+    let wm = xwayland.X11Wm {
+        handle: 0u64,
+        root: 1u32,
+        wm_window: 2u32,
+        client_scale: 1i32,
+        publish_xsettings: false,
+        xsettings_serial: 1u32,
+        focus: xwayland.FocusTarget.X11 { window: 42u32 },
+        keyboard_grabbed_win: 42u32,
+        auto_focus_on_map: true,
+        locked: false,
+        windows: [w],
+        selection: xwayland.SelectionBridgeState.new(),
+        pending_activations: [42u32],
+        pending_parent_changes: [(42u32, 1u32)],
+        pending_props_changes: [42u32],
+    }
+    wm.selection.x11_owns_clipboard = true
+    wm.on_disconnect()
+    assert wm.windows.is_empty()
+    assert wm.focus is .None
+    assert wm.keyboard_grabbed_win == 0u32
+    assert wm.pending_activations.is_empty()
+    assert !wm.selection.x11_owns_clipboard
+    assert wm.selection.x11_clipboard_cleared
+    assert !wm.selection.x11_primary_cleared
+}

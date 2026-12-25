@@ -9,6 +9,52 @@ pub enum FocusTarget {
 
 pub const INCR_CHUNK_BYTES: u64 = 65536u64
 pub const SEL_MAX_BYTES: u64 = 4_194_304u64
+pub const MAX_X11_CONFIGURE_DIMENSION: i32 = 32768i32
+
+@derive(Copy, Eq, Show)
+pub struct NetWmStateFlags {
+    pub fullscreen: bool
+    pub maximized: bool
+    pub hidden: bool
+}
+
+pub fn NetWmStateFlags.from_bits(state_flags: u32) -> NetWmStateFlags {
+    NetWmStateFlags {
+        fullscreen: (state_flags & X11_STATE_FULLSCREEN) != 0u32,
+        maximized: (state_flags & (X11_STATE_MAXIMIZED_VERT | X11_STATE_MAXIMIZED_HORZ)) != 0u32,
+        hidden: (state_flags & X11_STATE_HIDDEN) != 0u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NetWmStateDiff {
+    pub fullscreen: Option<bool>
+    pub maximized: Option<bool>
+    pub hidden: Option<bool>
+}
+
+pub fn diff_net_wm_state(prev: NetWmStateFlags, next: NetWmStateFlags) -> NetWmStateDiff {
+    NetWmStateDiff {
+        fullscreen: if prev.fullscreen != next.fullscreen { .Some(next.fullscreen) } else { .None },
+        maximized: if prev.maximized != next.maximized { .Some(next.maximized) } else { .None },
+        hidden: if prev.hidden != next.hidden { .Some(next.hidden) } else { .None },
+    }
+}
+
+pub fn refresh_net_wm_state_flags(
+    prev: NetWmStateFlags,
+    fullscreen: Option<bool>,
+    maximized: Option<bool>,
+) -> NetWmStateFlags {
+    let out = prev
+    if fullscreen is .Some(fs) {
+        out.fullscreen = fs
+    }
+    if maximized is .Some(mx) {
+        out.maximized = mx
+    }
+    out
+}
 
 pub struct X11WindowState {
     pub x11_win: u32
@@ -32,6 +78,7 @@ pub struct X11WindowState {
     pub floating: bool
     pub override_redirect: bool
     pub mapped: bool
+    pub placed: bool
     pub state_flags: u32
     pub fs_mon_top: u32
     pub fs_mon_bottom: u32
@@ -64,6 +111,7 @@ pub fn X11WindowState.new(x11_win: u32) -> X11WindowState {
         floating: false,
         override_redirect: false,
         mapped: false,
+        placed: false,
         state_flags: 0u32,
         fs_mon_top: 0u32,
         fs_mon_bottom: 0u32,
@@ -251,8 +299,28 @@ pub struct X11Wm {
     pub focus: FocusTarget
     pub keyboard_grabbed_win: u32
     pub auto_focus_on_map: bool
+    pub locked: bool
     pub windows: Vec<X11WindowState>
     pub selection: SelectionBridgeState
+    pub pending_activations: Vec<u32>
+    pub pending_parent_changes: Vec<(u32, u32)>
+    pub pending_props_changes: Vec<u32>
+}
+
+pub fn X11WindowState.is_fullscreen(w: X11WindowState) -> bool {
+    (w.state_flags & X11_STATE_FULLSCREEN) != 0u32
+}
+
+pub fn X11WindowState.is_maximized(w: X11WindowState) -> bool {
+    (w.state_flags & (X11_STATE_MAXIMIZED_VERT | X11_STATE_MAXIMIZED_HORZ)) != 0u32
+}
+
+pub fn X11WindowState.is_hidden(w: X11WindowState) -> bool {
+    (w.state_flags & X11_STATE_HIDDEN) != 0u32
+}
+
+pub fn X11WindowState.is_modal(w: X11WindowState) -> bool {
+    (w.state_flags & X11_STATE_MODAL) != 0u32
 }
 
 pub fn X11Wm.connect_with_xsettings(wm_fd: i32, client_scale: i32, publish_xsettings: bool) -> Option<X11Wm> needs { VeinXwaylandSys } {
@@ -271,13 +339,114 @@ pub fn X11Wm.connect_with_xsettings(wm_fd: i32, client_scale: i32, publish_xsett
         focus: .None,
         keyboard_grabbed_win: 0u32,
         auto_focus_on_map: true,
+        locked: false,
         windows: [],
         selection: SelectionBridgeState.new(),
+        pending_activations: [],
+        pending_parent_changes: [],
+        pending_props_changes: [],
     }
     if publish_xsettings {
         wm.apply_xsettings()
     }
     .Some(wm)
+}
+
+pub fn X11Wm.find_window(wm: X11Wm, x11_win: u32) -> Option<u64> {
+    for i in 0..wm.windows.len() {
+        if wm.windows[i].x11_win == x11_win {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn X11Wm.window_parent(wm: X11Wm, x11_win: u32) -> u32 {
+    for i in 0..wm.windows.len() {
+        if wm.windows[i].x11_win == x11_win {
+            return wm.windows[i].transient_for
+        }
+    }
+    0u32
+}
+
+pub fn X11Wm.set_locked(mut wm: X11Wm, locked: bool) {
+    wm.locked = locked
+}
+
+pub fn X11Wm.set_window_placed(mut wm: X11Wm, x11_win: u32, placed: bool) {
+    for i in 0..wm.windows.len() {
+        if wm.windows[i].x11_win == x11_win {
+            wm.windows[i].placed = placed
+            break
+        }
+    }
+}
+
+priv fn X11Wm.update_state_mask(mut wm: X11Wm, x11_win: u32, mask: u32, on: bool) -> bool needs { VeinXwaylandSys } {
+    for i in 0..wm.windows.len() {
+        if wm.windows[i].x11_win == x11_win {
+            if on {
+                wm.windows[i].state_flags |= mask
+            } else {
+                wm.windows[i].state_flags &= (~mask)
+            }
+            if wm.handle != 0u64 {
+                let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, x11_win, wm.windows[i].state_flags)
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn X11Wm.set_window_fullscreen(mut wm: X11Wm, x11_win: u32, on: bool) -> bool needs { VeinXwaylandSys } {
+    wm.update_state_mask(x11_win, X11_STATE_FULLSCREEN, on)
+}
+
+pub fn X11Wm.set_window_maximized(mut wm: X11Wm, x11_win: u32, on: bool) -> bool needs { VeinXwaylandSys } {
+    wm.update_state_mask(x11_win, X11_STATE_MAXIMIZED_VERT | X11_STATE_MAXIMIZED_HORZ, on)
+}
+
+pub fn X11Wm.set_window_hidden(mut wm: X11Wm, x11_win: u32, on: bool) -> bool needs { VeinXwaylandSys } {
+    wm.update_state_mask(x11_win, X11_STATE_HIDDEN, on)
+}
+
+pub fn X11Wm.set_window_modal(mut wm: X11Wm, x11_win: u32, on: bool) -> bool needs { VeinXwaylandSys } {
+    if wm.locked {
+        return false
+    }
+    wm.update_state_mask(x11_win, X11_STATE_MODAL, on)
+}
+
+pub fn X11Wm.on_disconnect(mut wm: X11Wm) {
+    wm.focus = .None
+    wm.keyboard_grabbed_win = 0u32
+    wm.windows = []
+    wm.pending_activations = []
+    wm.pending_parent_changes = []
+    wm.pending_props_changes = []
+    if wm.selection.x11_owns_clipboard {
+        wm.selection.x11_owns_clipboard = false
+        wm.selection.x11_clipboard_owner = 0u32
+        wm.selection.x11_clipboard_bytes = []
+        wm.selection.x11_clipboard_mimes = []
+        wm.selection.x11_clipboard_changed = false
+        wm.selection.x11_clipboard_cleared = true
+    }
+    if wm.selection.x11_owns_primary {
+        wm.selection.x11_owns_primary = false
+        wm.selection.x11_primary_owner = 0u32
+        wm.selection.x11_primary_bytes = []
+        wm.selection.x11_primary_mimes = []
+        wm.selection.x11_primary_changed = false
+        wm.selection.x11_primary_cleared = true
+    }
+    wm.selection.incr_in_active = false
+    wm.selection.incr_in_buf = []
+    wm.selection.incr_out_active = false
+    wm.selection.incr_out_bytes = []
+    wm.selection.incr_out_offset = 0u64
 }
 
 pub fn X11Wm.connect(wm_fd: i32, client_scale: i32) -> Option<X11Wm> needs { VeinXwaylandSys } {
@@ -404,11 +573,15 @@ pub fn X11Wm.refresh_window_hints(mut wm: X11Wm, idx: u64) needs { VeinXwaylandS
             0i32
         }
     }
+    let old_parent = wm.windows[idx].transient_for
     let parent: u32 = 0u32
     if VeinXwaylandSys.wm_get_transient_for(wm.handle, win, mut parent) == 0i32 {
         wm.windows[idx].transient_for = parent
     } else {
         wm.windows[idx].transient_for = 0u32
+    }
+    if wm.windows[idx].transient_for != old_parent {
+        wm.pending_parent_changes.push((win, wm.windows[idx].transient_for))
     }
     wm.windows[idx].type_floating = VeinXwaylandSys.wm_get_window_type_floating(wm.handle, win) != 0i32
     wm.windows[idx].floating = compute_x11_floating(wm.windows[idx])
@@ -467,8 +640,11 @@ pub fn X11Wm.set_focus(mut wm: X11Wm, target: FocusTarget, time: u32) needs { Ve
     }
 }
 
-// Focus-gated XGrabKeyboard: ONLY succeeds when FocusTarget.X11 matches `win`
+// Focus-gated XGrabKeyboard: ONLY succeeds when unlocked and FocusTarget.X11 matches `win`
 pub fn X11Wm.grab_keyboard_if_focused(mut wm: X11Wm, win: u32, time: u32) -> bool needs { VeinXwaylandSys } {
+    if wm.locked {
+        return false
+    }
     let allowed = match wm.focus {
         .X11 { window } => window == win,
         _ => false,
@@ -726,7 +902,7 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         wm.refresh_window_fs_monitors(idx)
         wm.windows[idx].mapped = true
         let _ = VeinXwaylandSys.wm_map_window(wm.handle, ev.window)
-        if !wm.windows[idx].override_redirect && wm.auto_focus_on_map {
+        if !wm.windows[idx].override_redirect && wm.auto_focus_on_map && !wm.locked {
             wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
         }
     } else if ev.kind == X11_EV_MAP_NOTIFY {
@@ -785,15 +961,25 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         }
     } else if ev.kind == X11_EV_CONFIGURE_REQUEST {
         let idx = wm.ensure_window(ev.window)
+        if wm.windows[idx].placed || wm.windows[idx].is_fullscreen() {
+            let kx = scale_logical_to_x11(wm.windows[idx].x, wm.client_scale)
+            let ky = scale_logical_to_x11(wm.windows[idx].y, wm.client_scale)
+            let kw = scale_logical_to_x11(std.num.max(wm.windows[idx].width, 1i32), wm.client_scale)
+            let kh = scale_logical_to_x11(std.num.max(wm.windows[idx].height, 1i32), wm.client_scale)
+            let _ = VeinXwaylandSys.wm_configure_window(wm.handle, ev.window, kx, ky, kw.to_u32(), kh.to_u32(), 0x0fu32)
+            return
+        }
         let mask = ev.value_mask
         let nx = if (mask & XCB_CFG_X) != 0u32 { ev.x } else { scale_logical_to_x11(wm.windows[idx].x, wm.client_scale) }
         let ny = if (mask & XCB_CFG_Y) != 0u32 { ev.y } else { scale_logical_to_x11(wm.windows[idx].y, wm.client_scale) }
-        let nw = if (mask & XCB_CFG_WIDTH) != 0u32 { std.num.max(ev.width, 1i32) } else { scale_logical_to_x11(wm.windows[idx].width, wm.client_scale) }
-        let nh = if (mask & XCB_CFG_HEIGHT) != 0u32 { std.num.max(ev.height, 1i32) } else { scale_logical_to_x11(wm.windows[idx].height, wm.client_scale) }
+        let raw_w = if (mask & XCB_CFG_WIDTH) != 0u32 { std.num.clamp(ev.width, 1i32, MAX_X11_CONFIGURE_DIMENSION) } else { scale_logical_to_x11(std.num.max(wm.windows[idx].width, 1i32), wm.client_scale) }
+        let raw_h = if (mask & XCB_CFG_HEIGHT) != 0u32 { std.num.clamp(ev.height, 1i32, MAX_X11_CONFIGURE_DIMENSION) } else { scale_logical_to_x11(std.num.max(wm.windows[idx].height, 1i32), wm.client_scale) }
+        let nw = std.num.clamp(raw_w, 1i32, MAX_X11_CONFIGURE_DIMENSION)
+        let nh = std.num.clamp(raw_h, 1i32, MAX_X11_CONFIGURE_DIMENSION)
         wm.windows[idx].x = scale_x11_to_logical(nx, wm.client_scale)
         wm.windows[idx].y = scale_x11_to_logical(ny, wm.client_scale)
-        wm.windows[idx].width = scale_x11_size_to_logical(std.num.max(nw, 1i32).to_u32(), wm.client_scale).to_i32()
-        wm.windows[idx].height = scale_x11_size_to_logical(std.num.max(nh, 1i32).to_u32(), wm.client_scale).to_i32()
+        wm.windows[idx].width = scale_x11_size_to_logical(nw.to_u32(), wm.client_scale).to_i32()
+        wm.windows[idx].height = scale_x11_size_to_logical(nh.to_u32(), wm.client_scale).to_i32()
         let _ = VeinXwaylandSys.wm_configure_window(wm.handle, ev.window, nx, ny, nw.to_u32(), nh.to_u32(), mask)
     } else if ev.kind == X11_EV_PROPERTY_NOTIFY {
         // Handle incoming INCR selection chunks on wm_window (XCB_PROPERTY_NEW_VALUE == 0)
@@ -869,9 +1055,11 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         if ev.atom == atom_net_name || ev.atom == atom_wm_name {
             let idx = wm.ensure_window(ev.window)
             wm.refresh_window_title(idx)
+            wm.pending_props_changes.push(ev.window)
         } else if ev.atom == atom_wm_class {
             let idx = wm.ensure_window(ev.window)
             wm.refresh_window_class(idx)
+            wm.pending_props_changes.push(ev.window)
         } else if ev.atom == atom_hints || ev.atom == atom_transient || ev.atom == atom_wtype {
             let idx = wm.ensure_window(ev.window)
             wm.refresh_window_hints(idx)
@@ -920,7 +1108,11 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
                 if prop_atom == max_v { flag |= X11_STATE_MAXIMIZED_VERT }
                 else if prop_atom == max_h { flag |= X11_STATE_MAXIMIZED_HORZ }
                 else if prop_atom == fs { flag |= X11_STATE_FULLSCREEN }
-                else if prop_atom == modal { flag |= X11_STATE_MODAL }
+                else if prop_atom == modal {
+                    if !wm.locked {
+                        flag |= X11_STATE_MODAL
+                    }
+                }
                 else if prop_atom == hidden { flag |= X11_STATE_HIDDEN }
             }
             let was_hidden = (wm.windows[idx].state_flags & X11_STATE_HIDDEN) != 0u32
@@ -946,7 +1138,9 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
                 wm.windows[idx].state_flags &= (~X11_STATE_HIDDEN)
                 wm.windows[idx].restore_focus_pending = true
                 let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, ev.window, wm.windows[idx].state_flags)
-                wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
+                if !wm.locked {
+                    wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
+                }
             }
         } else if ev.atom == atom_fs_mon {
             let idx = wm.ensure_window(ev.window)
@@ -958,12 +1152,25 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         } else if ev.atom == atom_active {
             for i in 0..wm.windows.len() {
                 if wm.windows[i].x11_win == ev.window && wm.windows[i].mapped && !wm.windows[i].override_redirect {
-                    wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
+                    wm.pending_activations.push(ev.window)
+                    if !wm.locked {
+                        wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
+                    }
                     break
                 }
             }
         }
     } else if ev.kind == X11_EV_UNMAP_NOTIFY {
+        if wm.keyboard_grabbed_win == ev.window {
+            wm.keyboard_grabbed_win = 0u32
+        }
+        let had_focus = match wm.focus {
+            .X11 { window } => window == ev.window,
+            _ => false,
+        }
+        if had_focus {
+            wm.focus = .None
+        }
         for i in 0..wm.windows.len() {
             if wm.windows[i].x11_win == ev.window {
                 wm.windows[i].mapped = false
@@ -972,6 +1179,13 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
     } else if ev.kind == X11_EV_DESTROY_NOTIFY {
         if wm.keyboard_grabbed_win == ev.window {
             wm.keyboard_grabbed_win = 0u32
+        }
+        let had_focus = match wm.focus {
+            .X11 { window } => window == ev.window,
+            _ => false,
+        }
+        if had_focus {
+            wm.focus = .None
         }
         wm.windows.retain { w => w.x11_win != ev.window }
     } else if ev.kind == X11_EV_SELECTION_REQUEST {

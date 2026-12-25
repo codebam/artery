@@ -1,0 +1,821 @@
+namespace vein
+
+priv fn mk_req_ev(
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    args: [wl.RawArg],
+    move payload: Vec<u8>,
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload }
+}
+
+priv fn mk_bind_ev(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    version: u32,
+    global_id: u32,
+    opcode: u32,
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_GLOBAL_BIND
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.version = version
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.global_id = global_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn mk_disconnect_ev(client_id: u64) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_CLIENT_DISCONNECT
+    raw.client_id = client_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn mk_destroy_ev(client_id: u64, obj_id: u64) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_OBJ_DESTROY
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn mk_space_one_output(id: u64, name: str, w: i32, h: i32) -> desktop.Space {
+    let space = desktop.Space.new()
+    let o = desktop.Output.new(id, name, "Test", "Panel", "SN123", 600i32, 340i32, w, h, 60000i32)
+    space.add_output(move o)
+    space
+}
+
+priv fn mk_str_payload_arg(mut payload: Vec<u8>, s: str) -> wl.RawArg {
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a = wl.RawArg.empty()
+    a.kind = wl.ARG_STR
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+// =========================================================================
+// 1. zwlr_layer_shell_v1 (v5) tests
+// =========================================================================
+
+test "layer shell double-buffered commit, exclusive edge validation, invalid layer, and popup link" {
+    provide { VeinSys } {
+        let space = mk_space_one_output(10u64, "DP-1", 1920i32, 1080i32)
+        let ls_state = handlers.LayerShellState.new()
+
+        // Invalid layer enum is rejected (no record added).
+        let p_bad: Vec<u8> = []
+        let ns_bad = mk_str_payload_arg(mut p_bad, "bad")
+        let ev_bad_layer = mk_req_ev(
+            1u64, 50u64, 100u64,
+            proto.IFACE_ZWLR_LAYER_SHELL_V1,
+            proto.REQ_ZWLR_LAYER_SHELL_V1_GET_LAYER_SURFACE,
+            [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.obj(10u64), wl.RawArg.uint(99u32), ns_bad],
+            move p_bad,
+        )
+        assert ls_state.handle_event(ev_bad_layer, mut space)
+        assert ls_state.surfaces.is_empty()
+
+        // Valid get_layer_surface starts unmapped.
+        let p_bar: Vec<u8> = []
+        let ns_bar = mk_str_payload_arg(mut p_bar, "bar")
+        let ev_get = mk_req_ev(
+            1u64, 50u64, 101u64,
+            proto.IFACE_ZWLR_LAYER_SHELL_V1,
+            proto.REQ_ZWLR_LAYER_SHELL_V1_GET_LAYER_SURFACE,
+            [wl.RawArg.empty(), wl.RawArg.obj(201u64), wl.RawArg.obj(10u64), wl.RawArg.uint(proto.ENUM_ZWLR_LAYER_SHELL_V1_LAYER_TOP), ns_bar],
+            move p_bar,
+        )
+        assert ls_state.handle_event(ev_get, mut space)
+        assert ls_state.surfaces.len() == 1u64
+        assert !ls_state.surfaces[0].mapped
+        assert !space.layer_maps[0].layers[0].mapped
+
+        // Duplicate role on same wl_surface 201 is rejected (ALREADY_CONSTRUCTED).
+        let p_dup: Vec<u8> = []
+        let ns_dup = mk_str_payload_arg(mut p_dup, "dup")
+        let ev_dup = mk_req_ev(
+            1u64, 50u64, 102u64,
+            proto.IFACE_ZWLR_LAYER_SHELL_V1,
+            proto.REQ_ZWLR_LAYER_SHELL_V1_GET_LAYER_SURFACE,
+            [wl.RawArg.empty(), wl.RawArg.obj(201u64), wl.RawArg.obj(10u64), wl.RawArg.uint(proto.ENUM_ZWLR_LAYER_SHELL_V1_LAYER_TOP), ns_dup],
+            move p_dup,
+        )
+        assert ls_state.handle_event(ev_dup, mut space)
+        assert ls_state.surfaces.len() == 1u64
+
+        // Double-buffered set_* requests stage pending fields WITHOUT mutating space.
+        let anchor_bits = desktop.ANCHOR_TOP | desktop.ANCHOR_LEFT | desktop.ANCHOR_RIGHT
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR, [wl.RawArg.uint(anchor_bits)], []),
+            mut space,
+        )
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE, [wl.RawArg.uint(0u32), wl.RawArg.uint(32u32)], []),
+            mut space,
+        )
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_ZONE, [wl.RawArg.int(32i32)], []),
+            mut space,
+        )
+        // Invalid exclusive_edge (3 = TOP|BOTTOM, 16 = invalid) must NOT mutate pending_exclusive_edge.
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE, [wl.RawArg.uint(3u32)], []),
+            mut space,
+        )
+        assert ls_state.surfaces[0].pending_exclusive_edge == 0u32
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE, [wl.RawArg.uint(16u32)], []),
+            mut space,
+        )
+        assert ls_state.surfaces[0].pending_exclusive_edge == 0u32
+        // Single cardinal edge (TOP = 1) succeeds.
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE, [wl.RawArg.uint(desktop.ANCHOR_TOP)], []),
+            mut space,
+        )
+        assert ls_state.surfaces[0].pending_exclusive_edge == desktop.ANCHOR_TOP
+        // Space is NOT mutated before commit!
+        assert space.layer_maps[0].layers[0].exclusive_zone == 0i32
+        assert space.layer_maps[0].layers[0].desired_h == 0u32
+
+        // First commit (unbuffered) applies pending state, arranges layers, returns true (exclusive zone changed), sends serial 1.
+        let ez_changed = ls_state.commit_surface(201u64, false, mut space)
+        assert ez_changed
+        assert !ls_state.surfaces[0].mapped
+        assert ls_state.surfaces[0].last_serial == 1u32
+        assert space.outputs[0].usable_rect.y == 32i32
+        assert space.outputs[0].usable_rect.height == 1048i32
+
+        // Bogus ack_configure serial is rejected.
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_ACK_CONFIGURE, [wl.RawArg.uint(999u32)], []),
+            mut space,
+        )
+        assert ls_state.surfaces[0].acked_serial == 0u32
+
+        // Valid ack_configure serial is accepted.
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_ACK_CONFIGURE, [wl.RawArg.uint(1u32)], []),
+            mut space,
+        )
+        assert ls_state.surfaces[0].acked_serial == 1u32
+
+        // Commit with buffer maps the layer surface.
+        let _ = ls_state.commit_surface(201u64, true, mut space)
+        assert ls_state.surfaces[0].mapped
+        assert space.layer_maps[0].layers[0].mapped
+
+        // Resize via double-buffered set_size + set_exclusive_zone -> commit re-sends configure with new serial!
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE, [wl.RawArg.uint(0u32), wl.RawArg.uint(48u32)], []),
+            mut space,
+        )
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_ZONE, [wl.RawArg.int(48i32)], []),
+            mut space,
+        )
+        assert ls_state.commit_surface(201u64, true, mut space)
+        assert ls_state.surfaces[0].last_serial == 2u32
+        assert space.outputs[0].usable_rect.y == 48i32
+
+        // get_popup records unique LayerPopupLink; unmap dismisses it.
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_GET_POPUP, [wl.RawArg.obj(301u64)], []),
+            mut space,
+        )
+        let _ = ls_state.handle_event(
+            mk_req_ev(1u64, 101u64, 0u64, proto.IFACE_ZWLR_LAYER_SURFACE_V1, proto.REQ_ZWLR_LAYER_SURFACE_V1_GET_POPUP, [wl.RawArg.obj(301u64)], []),
+            mut space,
+        )
+        assert ls_state.pending_layer_popups.len() == 1u64
+        let _ = ls_state.commit_surface(201u64, false, mut space)
+        assert !ls_state.surfaces[0].mapped
+        assert ls_state.pending_layer_popups.is_empty()
+        assert ls_state.take_dismissed_popups() == [301u64]
+
+        // on_client_disconnect removes surface & layer_map entry and returns false from handle_event.
+        assert !ls_state.handle_event(mk_disconnect_ev(1u64), mut space)
+        assert ls_state.surfaces.is_empty()
+        assert space.layer_maps[0].layers.is_empty()
+    }
+}
+
+test "layer shell closes immediately when no output exists and cleans up on obj destroy" {
+    provide { VeinSys } {
+        let empty_space = desktop.Space.new()
+        let ls_state = handlers.LayerShellState.new()
+        let p: Vec<u8> = []
+        let ns = mk_str_payload_arg(mut p, "orphan")
+        let ev = mk_req_ev(
+            2u64, 50u64, 110u64,
+            proto.IFACE_ZWLR_LAYER_SHELL_V1,
+            proto.REQ_ZWLR_LAYER_SHELL_V1_GET_LAYER_SURFACE,
+            [wl.RawArg.empty(), wl.RawArg.obj(210u64), wl.RawArg.obj(0u64), wl.RawArg.uint(proto.ENUM_ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY), ns],
+            move p,
+        )
+        assert ls_state.handle_event(ev, mut empty_space)
+        assert ls_state.surfaces.len() == 1u64
+        assert ls_state.surfaces[0].closed_sent
+        assert ls_state.on_obj_destroy(110u64, mut empty_space)
+        assert ls_state.surfaces.is_empty()
+    }
+}
+
+// =========================================================================
+// 2. ext_session_lock_v1 tests
+// =========================================================================
+
+test "session lock tracks just_locked/just_unlocked, real output dimensions, duplicates, and reconfigure" {
+    provide { VeinSys } {
+        let space = mk_space_one_output(42u64, "DP-2", 2560i32, 1440i32)
+        let sl = handlers.SessionLockState.new()
+
+        // Grant external lock.
+        let ev_lock = mk_req_ev(
+            7u64, 10u64, 20u64,
+            proto.IFACE_EXT_SESSION_LOCK_MANAGER_V1,
+            proto.REQ_EXT_SESSION_LOCK_MANAGER_V1_LOCK,
+            [wl.RawArg.empty()],
+            [],
+        )
+        assert sl.handle_event(ev_lock, mut space)
+        assert sl.locked
+        assert sl.just_locked
+        assert !sl.just_unlocked
+        assert sl.is_external_locked()
+
+        // Create lock surface on output 42 -> real 2560x1440 (NOT hardcoded 1920x1080).
+        let ev_surf = mk_req_ev(
+            7u64, 20u64, 30u64,
+            proto.IFACE_EXT_SESSION_LOCK_V1,
+            proto.REQ_EXT_SESSION_LOCK_V1_GET_LOCK_SURFACE,
+            [wl.RawArg.empty(), wl.RawArg.obj(300u64), wl.RawArg.obj(42u64)],
+            [],
+        )
+        assert sl.handle_event(ev_surf, mut space)
+        assert sl.surfaces.len() == 1u64
+        assert sl.surfaces[0].output_id == 42u64
+        assert sl.surfaces[0].width == 2560u32
+        assert sl.surfaces[0].height == 1440u32
+
+        // Duplicate output 42 is rejected.
+        let ev_dup = mk_req_ev(
+            7u64, 20u64, 31u64,
+            proto.IFACE_EXT_SESSION_LOCK_V1,
+            proto.REQ_EXT_SESSION_LOCK_V1_GET_LOCK_SURFACE,
+            [wl.RawArg.empty(), wl.RawArg.obj(301u64), wl.RawArg.obj(42u64)],
+            [],
+        )
+        assert sl.handle_event(ev_dup, mut space)
+        assert sl.surfaces.len() == 1u64
+
+        // Unknown output 999 goes to stale_surfaces unconfigured (no fake 1920x1080).
+        let ev_unk = mk_req_ev(
+            7u64, 20u64, 32u64,
+            proto.IFACE_EXT_SESSION_LOCK_V1,
+            proto.REQ_EXT_SESSION_LOCK_V1_GET_LOCK_SURFACE,
+            [wl.RawArg.empty(), wl.RawArg.obj(302u64), wl.RawArg.obj(999u64)],
+            [],
+        )
+        assert sl.handle_event(ev_unk, mut space)
+        assert sl.surfaces.len() == 1u64
+        assert sl.stale_surfaces.len() == 1u64
+        assert sl.stale_surfaces[0].width == 0u32
+
+        // Reconfigure on resize updates active lock surface dimensions & bumps serial.
+        let prev_ser = sl.surfaces[0].last_serial
+        sl.reconfigure_for_output(42u64, 3840u32, 2160u32)
+        assert sl.surfaces[0].width == 3840u32
+        assert sl.surfaces[0].height == 2160u32
+        assert sl.surfaces[0].last_serial != prev_ser
+
+        // Unlock sets just_unlocked = true.
+        let ev_unlock = mk_req_ev(
+            7u64, 20u64, 0u64,
+            proto.IFACE_EXT_SESSION_LOCK_V1,
+            proto.REQ_EXT_SESSION_LOCK_V1_UNLOCK_AND_DESTROY,
+            [],
+            [],
+        )
+        assert sl.handle_event(ev_unlock, mut space)
+        assert !sl.locked
+        assert sl.just_unlocked
+        assert !sl.just_locked
+        assert sl.surfaces.is_empty()
+    }
+}
+
+// =========================================================================
+// 3. output_mgmt tests (xdg_output, wlr_output_manager, power, gamma, lease)
+// =========================================================================
+
+test "xdg_output registration deduplicates and cleans up on destroy and disconnect" {
+    provide { VeinSys } {
+        let space = mk_space_one_output(5u64, "HDMI-A-1", 1920i32, 1080i32)
+        let om = handlers.OutputMgmtState.new(false)
+
+        let ev_get = mk_req_ev(
+            3u64, 10u64, 20u64,
+            proto.IFACE_ZXDG_OUTPUT_MANAGER_V1,
+            proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT,
+            [wl.RawArg.empty(), wl.RawArg.obj(5u64)],
+            [],
+        )
+        assert om.handle_event(ev_get, mut space)
+        assert om.xdg_outputs.len() == 1u64
+        assert space.outputs[0].xdg_outputs == [20u64]
+
+        // Duplicate request for same new_obj_id does not duplicate entries.
+        let ev_get_dup = mk_req_ev(
+            3u64, 10u64, 20u64,
+            proto.IFACE_ZXDG_OUTPUT_MANAGER_V1,
+            proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT,
+            [wl.RawArg.empty(), wl.RawArg.obj(5u64)],
+            [],
+        )
+        assert om.handle_event(ev_get_dup, mut space)
+        assert om.xdg_outputs.len() == 1u64
+        assert space.outputs[0].xdg_outputs.len() == 1u64
+
+        // Disconnect removes xdg_output from both handler and space output.
+        assert !om.handle_event(mk_disconnect_ev(3u64), mut space)
+        assert om.xdg_outputs.is_empty()
+        assert space.outputs[0].xdg_outputs.is_empty()
+    }
+}
+
+test "wlr_output_manager config validation enforces serial, lock, scale, transform, coords, enabled count, custom mode, and adaptive_sync" {
+    provide { VeinSys } {
+        let space = mk_space_one_output(1u64, "DP-1", 1920i32, 1080i32)
+        let om = handlers.OutputMgmtState.new(false)
+        om.managers.push(50u64)
+        om.manager_records.push(handlers.WlrOutputMgrRecord { obj_id: 50u64, client_id: 9u64, version: 4u32 })
+        om.heads.push(handlers.OutputHeadRecord { head_obj_id: 60u64, mgr_obj_id: 50u64, client_id: 9u64, version: 4u32, output_id: 1u64 })
+
+        // Helper inline sequence: stale serial is cancelled (serial unchanged, no pending config).
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 50u64, 70u64, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(99u32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 70u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, [], []),
+            mut space,
+        )
+        assert om.config_serial == 1u32
+        assert om.pending_output_configs.is_empty()
+
+        // Disabling the only enabled output fails validation.
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 50u64, 71u64, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(1u32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 71u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_DISABLE_HEAD, [wl.RawArg.obj(60u64)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 71u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, [], []),
+            mut space,
+        )
+        assert om.config_serial == 1u32
+        assert om.pending_output_configs.is_empty()
+
+        // Invalid scale (20.0 > 16.0) fails validation.
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 50u64, 72u64, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(1u32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 72u64, 82u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [wl.RawArg.empty(), wl.RawArg.obj(60u64)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 82u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_SCALE, [wl.RawArg.fixed_raw(20i32 * 256i32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 72u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_TEST, [], []),
+            mut space,
+        )
+        assert om.config_serial == 1u32
+
+        // Invalid transform (8) fails validation.
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 50u64, 73u64, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(1u32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 73u64, 83u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [wl.RawArg.empty(), wl.RawArg.obj(60u64)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 83u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_TRANSFORM, [wl.RawArg.int(8i32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 73u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, [], []),
+            mut space,
+        )
+        assert om.config_serial == 1u32
+        assert om.pending_output_configs.is_empty()
+
+        // Invalid custom mode (0x720) fails validation.
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 50u64, 74u64, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(1u32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 74u64, 84u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [wl.RawArg.empty(), wl.RawArg.obj(60u64)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 84u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_CUSTOM_MODE, [wl.RawArg.int(0i32), wl.RawArg.int(720i32), wl.RawArg.int(60000i32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 74u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, [], []),
+            mut space,
+        )
+        assert om.pending_output_configs.is_empty()
+
+        // Locked session rejects even a valid config.
+        om.session_locked = true
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 50u64, 75u64, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(1u32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 75u64, 85u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [wl.RawArg.empty(), wl.RawArg.obj(60u64)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 75u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, [], []),
+            mut space,
+        )
+        assert om.pending_output_configs.is_empty()
+
+        // Valid config with adaptive_sync=1 succeeds when unlocked!
+        om.session_locked = false
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 50u64, 76u64, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(1u32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 76u64, 86u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [wl.RawArg.empty(), wl.RawArg.obj(60u64)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 86u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_POSITION, [wl.RawArg.int(-1920i32), wl.RawArg.int(0i32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 86u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_ADAPTIVE_SYNC, [wl.RawArg.uint(1u32)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 76u64, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, [], []),
+            mut space,
+        )
+        assert om.config_serial == 2u32
+        assert om.pending_output_configs.len() == 1u64
+        assert om.pending_output_configs[0].x == -1920i32
+        assert om.pending_output_configs[0].adaptive_sync == .Some(true)
+
+        // reconcile_outputs bumps serial; STOP removes manager.
+        om.reconcile_outputs(space)
+        assert om.config_serial == 3u32
+        let _ = om.handle_event(
+            mk_req_ev(9u64, 50u64, 0u64, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_STOP, [], []),
+            mut space,
+        )
+        assert om.managers.is_empty()
+        assert om.manager_records.is_empty()
+    }
+}
+
+test "output power enforces single owner, locked guard, notify, and output_gone" {
+    provide { VeinSys } {
+        let space = mk_space_one_output(2u64, "eDP-1", 1920i32, 1080i32)
+        let om = handlers.OutputMgmtState.new(false)
+
+        // First client acquires power control for output 2.
+        let _ = om.handle_event(
+            mk_req_ev(1u64, 10u64, 100u64, proto.IFACE_ZWLR_OUTPUT_POWER_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_POWER_MANAGER_V1_GET_OUTPUT_POWER, [wl.RawArg.empty(), wl.RawArg.obj(2u64)], []),
+            mut space,
+        )
+        assert om.powers.len() == 1u64
+
+        // Second client requesting same output is refused (NOT added).
+        let _ = om.handle_event(
+            mk_req_ev(2u64, 11u64, 101u64, proto.IFACE_ZWLR_OUTPUT_POWER_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_POWER_MANAGER_V1_GET_OUTPUT_POWER, [wl.RawArg.empty(), wl.RawArg.obj(2u64)], []),
+            mut space,
+        )
+        assert om.powers.len() == 1u64
+
+        // While session_locked, SET_MODE OFF does NOT turn off output or enqueue pending change.
+        om.session_locked = true
+        let _ = om.handle_event(
+            mk_req_ev(1u64, 100u64, 0u64, proto.IFACE_ZWLR_OUTPUT_POWER_V1, proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE, [wl.RawArg.uint(proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF)], []),
+            mut space,
+        )
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        assert om.pending_power_modes.is_empty()
+
+        // Unlocked SET_MODE OFF succeeds.
+        om.session_locked = false
+        let _ = om.handle_event(
+            mk_req_ev(1u64, 100u64, 0u64, proto.IFACE_ZWLR_OUTPUT_POWER_V1, proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE, [wl.RawArg.uint(proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF)], []),
+            mut space,
+        )
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF
+        assert om.pending_power_modes.len() == 1u64
+
+        // External wake updates watcher mode.
+        om.notify_output_power_changed(2u64, true)
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+
+        // output_gone removes controller.
+        om.output_gone(2u64)
+        assert om.powers.is_empty()
+    }
+}
+
+test "gamma control uses per-output size, replacement policy, lock refusal, and destroy reset" {
+    provide { VeinSys } {
+        let space = mk_space_one_output(3u64, "DP-3", 2560i32, 1440i32)
+        let om = handlers.OutputMgmtState.new(false)
+
+        // Size 0 refuses gamma control.
+        om.set_output_gamma_size(3u64, 0u32)
+        let _ = om.handle_event(
+            mk_req_ev(1u64, 10u64, 200u64, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(3u64)], []),
+            mut space,
+        )
+        assert om.gammas.is_empty()
+
+        // Per-output size 1024 accepted.
+        om.set_output_gamma_size(3u64, 1024u32)
+        let _ = om.handle_event(
+            mk_req_ev(1u64, 10u64, 201u64, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(3u64)], []),
+            mut space,
+        )
+        assert om.gammas.len() == 1u64
+        assert om.gammas[0].gamma_size == 1024u32
+
+        // Second controller replaces first (Viewport policy), with NO reset queued.
+        let _ = om.handle_event(
+            mk_req_ev(2u64, 11u64, 202u64, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(3u64)], []),
+            mut space,
+        )
+        assert om.gammas.len() == 1u64
+        assert om.gammas[0].obj_id == 202u64
+        assert om.pending_gamma_resets.is_empty()
+
+        // SET_GAMMA queues PendingGammaFd record.
+        let payload: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let fd = VeinSys.wl_create_memfd_with_bytes(payload, std.ffi.CSize.from_u64(4u64))
+        assert fd >= 0i32
+        let _ = om.handle_event(
+            mk_req_ev(2u64, 202u64, 0u64, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, proto.REQ_ZWLR_GAMMA_CONTROL_V1_SET_GAMMA, [wl.RawArg.fd(fd)], []),
+            mut space,
+        )
+        let gfds = om.take_pending_gamma_fds()
+        assert gfds.len() == 1u64
+        assert gfds[0].output_id == 3u64
+        assert gfds[0].ctrl_obj_id == 202u64
+        assert gfds[0].expected_size == 1024u32
+        VeinSys.wl_close_fd(gfds[0].fd)
+
+        // DESTROY queues reset for output 3.
+        let _ = om.handle_event(
+            mk_req_ev(2u64, 202u64, 0u64, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, proto.REQ_ZWLR_GAMMA_CONTROL_V1_DESTROY, [], []),
+            mut space,
+        )
+        assert om.gammas.is_empty()
+        assert om.take_pending_gamma_resets() == [3u64]
+    }
+}
+
+test "drm lease queues pending request, grants, revokes on destroy and disconnect, and withdraws connectors" {
+    provide { VeinSys } {
+        let space = desktop.Space.new()
+        let om = handlers.OutputMgmtState.new(false)
+        om.register_lease_card(12u32, 0u32, -1i32)
+        om.add_lease_connector(0u32, 77u32, "DP-VR", "HMD")
+        assert om.lease_cards.len() == 1u64
+        assert om.lease_cards[0].connectors.len() == 1u64
+
+        assert om.handle_event(mk_bind_ev(4u64, 500u64, proto.IFACE_WP_DRM_LEASE_DEVICE_V1, 1u32, 12u32, 0u32), mut space)
+        assert om.lease_devices.len() == 1u64
+        om.lease_connectors.push(handlers.LeaseConnectorHandle {
+            obj_id: 510u64,
+            device_obj_id: 500u64,
+            client_id: 4u64,
+            card_index: 0u32,
+            connector_id: 77u32,
+            withdrawn: false,
+        })
+
+        // Create request, add connector, submit -> pending_lease_requests.
+        let _ = om.handle_event(
+            mk_req_ev(4u64, 500u64, 520u64, proto.IFACE_WP_DRM_LEASE_DEVICE_V1, proto.REQ_WP_DRM_LEASE_DEVICE_V1_CREATE_LEASE_REQUEST, [wl.RawArg.empty()], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(4u64, 520u64, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(510u64)], []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            mk_req_ev(4u64, 520u64, 530u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_SUBMIT, [wl.RawArg.empty()], []),
+            mut space,
+        )
+        let pending = om.take_pending_lease_requests()
+        assert pending.len() == 1u64
+        assert pending[0].lease_obj_id == 530u64
+        assert pending[0].connector_ids == [77u32]
+
+        // Grant lease and revoke on destroy.
+        om.grant_lease(530u64, 42u32, -1i32)
+        assert om.leases.len() == 1u64
+        let _ = om.handle_event(
+            mk_req_ev(4u64, 530u64, 0u64, proto.IFACE_WP_DRM_LEASE_V1, proto.REQ_WP_DRM_LEASE_V1_DESTROY, [], []),
+            mut space,
+        )
+        assert om.leases.is_empty()
+        let rev = om.take_revoked_lessees()
+        assert rev.len() == 1u64
+        assert rev[0].card_index == 0u32
+        assert rev[0].lessee_id == 42u32
+
+        // Withdraw connector marks handle withdrawn and removes from card.
+        om.remove_lease_connector(0u32, 77u32)
+        assert om.lease_cards[0].connectors.is_empty()
+        assert om.lease_connectors[0].withdrawn
+    }
+}
+
+// =========================================================================
+// 4. foreign_toplevel tests
+// =========================================================================
+
+test "foreign toplevel queues actions without mutating space, tracks parent/closed, and cleans up on stop/disconnect" {
+    provide { VeinSys } {
+        let space = desktop.Space.new()
+        let win = desktop.Window.new_wayland(10u64, 100u64)
+        win.mapped = true
+        win.title = "Editor"
+        win.app_id = "org.example.Editor"
+        space.windows.push(move win)
+
+        let ft = handlers.ForeignToplevelState.new()
+
+        // C-side snapshot bind (opcode == 1) registers ext manager without duplicating handles.
+        assert ft.handle_event(mk_bind_ev(1u64, 40u64, proto.IFACE_EXT_FOREIGN_TOPLEVEL_LIST_V1, 1u32, 0u32, 1u32), mut space)
+        assert ft.ext_lists == [40u64]
+        assert ft.c_bound_ext_lists.contains(40u64)
+        assert ft.handles.is_empty()
+
+        // Simulate a wlr manager and handle for window 10.
+        ft.wlr_managers.push(50u64)
+        ft.manager_clients.insert(50u64, 2u64)
+        ft.manager_records.push(handlers.ForeignMgrRecord { obj_id: 50u64, client_id: 2u64, version: 3u32, is_ext: false })
+        ft.handles.push(handlers.ForeignToplevelHandle { obj_id: 60u64, window_id: 10u64, is_ext: false })
+        ft.handle_records.push(handlers.ForeignHandleRecord { obj_id: 60u64, mgr_obj_id: 50u64, client_id: 2u64, window_id: 10u64, is_ext: false, version: 3u32 })
+
+        // Self-parenting is ignored; real parent recorded; closing parent clears orphan link.
+        ft.sync_window_parent(10u64, 10u64)
+        assert ft.window_parents.get_cloned(10u64).is_none()
+        ft.sync_window_parent(11u64, 10u64)
+        assert ft.window_parents.get_cloned(11u64) == .Some(10u64)
+
+        // Client requests queue actions WITHOUT mutating space.windows.
+        let _ = ft.handle_event(mk_req_ev(2u64, 60u64, 0u64, proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_MAXIMIZED, [], []), mut space)
+        let _ = ft.handle_event(mk_req_ev(2u64, 60u64, 0u64, proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_MINIMIZED, [], []), mut space)
+        let _ = ft.handle_event(mk_req_ev(2u64, 60u64, 0u64, proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_ACTIVATE, [wl.RawArg.obj(9u64)], []), mut space)
+        let _ = ft.handle_event(mk_req_ev(2u64, 60u64, 0u64, proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_CLOSE, [], []), mut space)
+        assert !space.windows[0].maximized
+        assert !space.windows[0].minimized
+        let acts = ft.take_pending_actions()
+        assert acts.len() == 4u64
+        assert acts[0].kind == .SetMaximized
+        assert acts[1].kind == .SetMinimized
+        assert acts[2].kind == .Activate
+        assert acts[2].seat_obj_id == 9u64
+        assert acts[3].kind == .Close
+
+        // notify_window_closed prunes handles for 10 and clears child 11's parent.
+        ft.notify_window_closed(10u64)
+        assert ft.handles.is_empty()
+        assert ft.handle_records.is_empty()
+        assert ft.window_parents.get_cloned(11u64).is_none()
+
+        // STOP removes manager; client disconnect removes ext list.
+        let _ = ft.handle_event(mk_req_ev(2u64, 50u64, 0u64, proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1, proto.REQ_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_STOP, [], []), mut space)
+        assert ft.wlr_managers.is_empty()
+        assert !ft.handle_event(mk_disconnect_ev(1u64), mut space)
+        assert ft.ext_lists.is_empty()
+    }
+}
+
+// =========================================================================
+// 5. ext_workspace_manager_v1 tests
+// =========================================================================
+
+test "workspace manager batches asks until commit, enforces cap, and cleans up on stop and disconnect" {
+    provide { VeinSys } {
+        let ws = handlers.WorkspaceState.new()
+        ws.managers.push(100u64)
+        ws.manager_records.push(handlers.WorkspaceMgrRecord {
+            obj_id: 100u64,
+            client_id: 5u64,
+            groups: [
+                handlers.WorkspaceMgrGroup { obj_id: 200u64, output_name: "DP-1", output_id: 1u64, entered_wl_outputs: [] },
+                handlers.WorkspaceMgrGroup { obj_id: 201u64, output_name: "DP-2", output_id: 2u64, entered_wl_outputs: [] },
+            ],
+            handles: [
+                handlers.WorkspaceMgrHandle { obj_id: 300u64, workspace_id: "ws-a", group_output: "DP-1", last_name: "1", last_state_bits: 1u32 },
+                handlers.WorkspaceMgrHandle { obj_id: 301u64, workspace_id: "ws-b", group_output: "DP-2", last_name: "2", last_state_bits: 0u32 },
+            ],
+            pending: [],
+        })
+        ws.shell_workspaces.push(handlers.ShellWorkspaceItem {
+            id: "ws-a", name: "1", output_name: "DP-1", output_id: 1u64, active: true, urgent: false, hidden: false,
+        })
+
+        // Queue activate, assign, create_workspace -> NOTHING committed yet, shell state unchanged!
+        let _ = ws.handle_event(mk_req_ev(5u64, 301u64, 0u64, proto.IFACE_EXT_WORKSPACE_HANDLE_V1, proto.REQ_EXT_WORKSPACE_HANDLE_V1_ACTIVATE, [], []))
+        let _ = ws.handle_event(mk_req_ev(5u64, 300u64, 0u64, proto.IFACE_EXT_WORKSPACE_HANDLE_V1, proto.REQ_EXT_WORKSPACE_HANDLE_V1_ASSIGN, [wl.RawArg.obj(201u64)], []))
+        let p_name: Vec<u8> = []
+        let na = mk_str_payload_arg(mut p_name, "term")
+        let _ = ws.handle_event(mk_req_ev(5u64, 200u64, 0u64, proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1, proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_CREATE_WORKSPACE, [na], move p_name))
+        assert ws.committed_requests.is_empty()
+        assert ws.shell_workspaces[0].active
+        assert ws.manager_records[0].pending.len() == 3u64
+
+        // Commit flushes batch in exact FIFO order.
+        let _ = ws.handle_event(mk_req_ev(5u64, 100u64, 0u64, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, proto.REQ_EXT_WORKSPACE_MANAGER_V1_COMMIT, [], []))
+        let reqs = ws.take_committed_requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].action == .Activate
+        assert reqs[0].workspace_id == "ws-b"
+        assert reqs[1].action == .Assign
+        assert reqs[1].workspace_id == "ws-a"
+        assert reqs[1].output_name == "DP-2"
+        assert reqs[2].action == .Create
+        assert reqs[2].output_name == "DP-1"
+        assert reqs[2].name == "term"
+
+        // Enforce MAX_PENDING_ASKS = 256 cap.
+        for _ in 0..300u64 {
+            let _ = ws.handle_event(mk_req_ev(5u64, 300u64, 0u64, proto.IFACE_EXT_WORKSPACE_HANDLE_V1, proto.REQ_EXT_WORKSPACE_HANDLE_V1_DEACTIVATE, [], []))
+        }
+        assert ws.manager_records[0].pending.len() == handlers.MAX_PENDING_ASKS
+
+        // STOP removes manager, groups, handles, and pending asks.
+        let _ = ws.handle_event(mk_req_ev(5u64, 100u64, 0u64, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, proto.REQ_EXT_WORKSPACE_MANAGER_V1_STOP, [], []))
+        assert ws.managers.is_empty()
+        assert ws.manager_records.is_empty()
+
+        // Client disconnect cleans up another manager.
+        ws.managers.push(101u64)
+        ws.manager_records.push(handlers.WorkspaceMgrRecord {
+            obj_id: 101u64,
+            client_id: 8u64,
+            groups: [],
+            handles: [],
+            pending: [],
+        })
+        assert !ws.handle_event(mk_disconnect_ev(8u64))
+        assert ws.managers.is_empty()
+        assert ws.manager_records.is_empty()
+
+        // reconcile_from_shell updates shell_workspaces and removes stale objects cleanly.
+        let items: Vec<handlers.ShellWorkspaceItem> = [
+            handlers.ShellWorkspaceItem { id: "ws-x", name: "web", output_name: "DP-1", output_id: 1u64, active: true, urgent: false, hidden: false },
+        ]
+        ws.reconcile_from_shell(items, [(1u64, "DP-1", [])])
+        assert ws.shell_workspaces.len() == 1u64
+        assert ws.shell_workspaces[0].id == "ws-x"
+    }
+}

@@ -39,6 +39,20 @@
 #define EGL_GL_TEXTURE_2D_KHR 0x30B1
 #endif
 
+#ifndef EGL_YUV_COLOR_SPACE_HINT_EXT
+#define EGL_YUV_COLOR_SPACE_HINT_EXT              0x327B
+#define EGL_SAMPLE_RANGE_HINT_EXT                 0x327C
+#define EGL_YUV_CHROMA_HORIZONTAL_SITING_HINT_EXT 0x327D
+#define EGL_YUV_CHROMA_VERTICAL_SITING_HINT_EXT   0x327E
+#define EGL_ITU_REC601_EXT                        0x327F
+#define EGL_ITU_REC709_EXT                        0x3280
+#define EGL_ITU_REC2020_EXT                       0x3281
+#define EGL_YUV_FULL_RANGE_EXT                    0x3282
+#define EGL_YUV_NARROW_RANGE_EXT                  0x3283
+#define EGL_YUV_CHROMA_SITING_0_EXT               0x3284
+#define EGL_YUV_CHROMA_SITING_0_5_EXT             0x3285
+#endif
+
 #define MAX_GLES_CTXS 8u
 #define MAX_GLES_FBOS 64u
 #define MAX_GLES_TEXS 1024u
@@ -1229,7 +1243,13 @@ uint64_t vein_gles_import_dmabuf(uint64_t ctx_id, const VeinGlesDmabuf *desc) {
     }
     if (idx >= MAX_GLES_TEXS) return 0u;
 
-    EGLint attribs[48];
+    int is_yuv = (desc->fourcc == DRM_FORMAT_NV12 || desc->fourcc == DRM_FORMAT_NV21 ||
+                  desc->fourcc == DRM_FORMAT_NV16 || desc->fourcc == DRM_FORMAT_YUV420 ||
+                  desc->fourcc == DRM_FORMAT_YVU420 || desc->fourcc == DRM_FORMAT_YUV422 ||
+                  desc->fourcc == DRM_FORMAT_YUV444 || desc->fourcc == DRM_FORMAT_P010 ||
+                  desc->fourcc == DRM_FORMAT_P016);
+
+    EGLint attribs[64];
     int n = 0;
     attribs[n++] = EGL_WIDTH;
     attribs[n++] = (EGLint)desc->width;
@@ -1273,16 +1293,45 @@ uint64_t vein_gles_import_dmabuf(uint64_t ctx_id, const VeinGlesDmabuf *desc) {
             attribs[n++] = (EGLint)((desc->modifiers[p] >> 32) & 0xFFFFFFFFu);
         }
     }
+    if (is_yuv && (desc->flags & VEIN_GLES_DMABUF_FLAG_HAS_YCBCR)) {
+        uint32_t mat = (desc->flags & VEIN_GLES_DMABUF_MATRIX_MASK) >> VEIN_GLES_DMABUF_MATRIX_SHIFT;
+        uint32_t rng = (desc->flags & VEIN_GLES_DMABUF_RANGE_MASK) >> VEIN_GLES_DMABUF_RANGE_SHIFT;
+        uint32_t sit = (desc->flags & VEIN_GLES_DMABUF_SITING_MASK) >> VEIN_GLES_DMABUF_SITING_SHIFT;
+
+        EGLint egl_mat = (desc->height <= 576u) ? EGL_ITU_REC601_EXT : EGL_ITU_REC709_EXT;
+        if (mat == 1u) egl_mat = EGL_ITU_REC709_EXT;
+        else if (mat == 2u) egl_mat = EGL_ITU_REC601_EXT;
+        else if (mat == 3u) egl_mat = EGL_ITU_REC2020_EXT;
+
+        EGLint egl_rng = (rng == 2u) ? EGL_YUV_FULL_RANGE_EXT : EGL_YUV_NARROW_RANGE_EXT;
+
+        EGLint sit_x = EGL_YUV_CHROMA_SITING_0_EXT;
+        EGLint sit_y = EGL_YUV_CHROMA_SITING_0_EXT;
+        if (sit == 2u) {
+            sit_x = EGL_YUV_CHROMA_SITING_0_5_EXT;
+            sit_y = EGL_YUV_CHROMA_SITING_0_EXT;
+        } else if (sit == 3u) {
+            sit_x = EGL_YUV_CHROMA_SITING_0_EXT;
+            sit_y = EGL_YUV_CHROMA_SITING_0_5_EXT;
+        } else if (sit == 4u) {
+            sit_x = EGL_YUV_CHROMA_SITING_0_5_EXT;
+            sit_y = EGL_YUV_CHROMA_SITING_0_5_EXT;
+        }
+
+        attribs[n++] = EGL_YUV_COLOR_SPACE_HINT_EXT;
+        attribs[n++] = egl_mat;
+        attribs[n++] = EGL_SAMPLE_RANGE_HINT_EXT;
+        attribs[n++] = egl_rng;
+        attribs[n++] = EGL_YUV_CHROMA_HORIZONTAL_SITING_HINT_EXT;
+        attribs[n++] = sit_x;
+        attribs[n++] = EGL_YUV_CHROMA_VERTICAL_SITING_HINT_EXT;
+        attribs[n++] = sit_y;
+    }
     attribs[n++] = EGL_NONE;
 
     EGLImageKHR img = c->p_eglCreateImageKHR(c->dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attribs);
     if (img == EGL_NO_IMAGE_KHR) return 0u;
 
-    int is_yuv = (desc->fourcc == DRM_FORMAT_NV12 || desc->fourcc == DRM_FORMAT_NV21 ||
-                  desc->fourcc == DRM_FORMAT_NV16 || desc->fourcc == DRM_FORMAT_YUV420 ||
-                  desc->fourcc == DRM_FORMAT_YVU420 || desc->fourcc == DRM_FORMAT_YUV422 ||
-                  desc->fourcc == DRM_FORMAT_YUV444 || desc->fourcc == DRM_FORMAT_P010 ||
-                  desc->fourcc == DRM_FORMAT_P016);
     GLenum target = (is_yuv && c->has_oes_external) ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
 
     GLuint tex = 0;

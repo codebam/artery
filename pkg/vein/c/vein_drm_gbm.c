@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -514,6 +515,62 @@ int32_t vein_drm_enum_planes(uint64_t drm_id, VeinDrmPlaneInfo *out_planes, uint
         drmModeFreePlane(p);
     }
     drmModeFreePlaneResources(pres);
+    return (int32_t)count;
+}
+
+int32_t vein_drm_enum_plane_formats(
+    uint64_t drm_id,
+    uint32_t plane_id,
+    uint32_t *out_fourccs,
+    uint64_t *out_mods,
+    uint32_t max_pairs
+) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || plane_id == 0u || !out_fourccs || !out_mods || max_pairs == 0u) {
+        return -EINVAL;
+    }
+    uint8_t *blob_data = NULL;
+    size_t blob_len = 0u;
+    int got_blob = get_prop_blob(ctx->fd, plane_id, DRM_MODE_OBJECT_PLANE, "IN_FORMATS", &blob_data, &blob_len);
+    uint32_t count = 0u;
+    if (got_blob > 0 && blob_data && blob_len >= sizeof(struct drm_format_modifier_blob)) {
+        const struct drm_format_modifier_blob *hdr = (const struct drm_format_modifier_blob *)blob_data;
+        uint64_t fmts_end = (uint64_t)hdr->formats_offset + (uint64_t)hdr->count_formats * sizeof(uint32_t);
+        uint64_t mods_end = (uint64_t)hdr->modifiers_offset + (uint64_t)hdr->count_modifiers * sizeof(struct drm_format_modifier);
+        if (hdr->version == FORMAT_BLOB_CURRENT
+            && fmts_end <= (uint64_t)blob_len
+            && mods_end <= (uint64_t)blob_len
+            && (hdr->formats_offset % sizeof(uint32_t)) == 0u
+            && (hdr->modifiers_offset % sizeof(uint64_t)) == 0u) {
+            const uint32_t *formats = (const uint32_t *)(blob_data + hdr->formats_offset);
+            const struct drm_format_modifier *mods = (const struct drm_format_modifier *)(blob_data + hdr->modifiers_offset);
+            for (uint32_t mi = 0; mi < hdr->count_modifiers && count < max_pairs; mi++) {
+                uint64_t mask = mods[mi].formats;
+                uint32_t base = mods[mi].offset;
+                for (uint32_t bit = 0; bit < 64u && count < max_pairs; bit++) {
+                    if ((mask & (1ull << bit)) == 0u) continue;
+                    uint64_t fi = (uint64_t)base + (uint64_t)bit;
+                    if (fi < (uint64_t)hdr->count_formats) {
+                        out_fourccs[count] = formats[fi];
+                        out_mods[count] = mods[mi].modifier;
+                        count++;
+                    }
+                }
+            }
+        }
+        free(blob_data);
+        return (int32_t)count;
+    }
+    if (blob_data) free(blob_data);
+
+    drmModePlane *p = drmModeGetPlane(ctx->fd, plane_id);
+    if (!p) return -errno;
+    for (uint32_t i = 0; i < p->count_formats && count < max_pairs; i++) {
+        out_fourccs[count] = p->formats[i];
+        out_mods[count] = DRM_FORMAT_MOD_LINEAR;
+        count++;
+    }
+    drmModeFreePlane(p);
     return (int32_t)count;
 }
 
@@ -1564,14 +1621,16 @@ static int ensure_primary_plane(VeinDrmCtx *ctx, FbOutSlot *slot) {
     return 0;
 }
 
-static int atomic_flip_fb(VeinDrmCtx *ctx, FbOutSlot *slot, uint32_t fb_id) {
+static int atomic_flip_fb_ex(VeinDrmCtx *ctx, FbOutSlot *slot, uint32_t fb_id, int32_t allow_tearing) {
     if (ensure_primary_plane(ctx, slot) != 0) return -ENOTSUP;
     drmModeAtomicReq *req = drmModeAtomicAlloc();
     if (!req) return -ENOMEM;
     drmModeAtomicAddProperty(req, slot->primary_plane_id, slot->prop_fb_id, fb_id);
+    uint32_t flags = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
+    if (allow_tearing) flags |= DRM_MODE_PAGE_FLIP_ASYNC;
     int rc = drmModeAtomicCommit(
         ctx->fd, req,
-        DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,
+        flags,
         (void *)(uintptr_t)slot->crtc_id
     );
     int err = errno;
@@ -1582,6 +1641,10 @@ static int atomic_flip_fb(VeinDrmCtx *ctx, FbOutSlot *slot, uint32_t fb_id) {
     }
     if (err == EBUSY) return 1;
     return -(err ? err : EINVAL);
+}
+
+static int atomic_flip_fb(VeinDrmCtx *ctx, FbOutSlot *slot, uint32_t fb_id) {
+    return atomic_flip_fb_ex(ctx, slot, fb_id, 0);
 }
 
 int32_t vein_drm_present_fb(
@@ -1717,7 +1780,23 @@ int32_t vein_drm_present_fb(
     return 0;
 }
 
-int32_t vein_drm_try_page_flip(uint64_t drm_id, uint32_t crtc_id, uint32_t fb_id) {
+int32_t vein_drm_has_async_page_flip(uint64_t drm_id) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0) return 0;
+    uint64_t cap = 0u;
+    if (ctx->atomic_ok) {
+        if (drmGetCap(ctx->fd, DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, &cap) == 0 && cap != 0u) {
+            return 1;
+        }
+    }
+    cap = 0u;
+    if (drmGetCap(ctx->fd, DRM_CAP_ASYNC_PAGE_FLIP, &cap) == 0 && cap != 0u) {
+        return 1;
+    }
+    return 0;
+}
+
+int32_t vein_drm_try_page_flip_ex(uint64_t drm_id, uint32_t crtc_id, uint32_t fb_id, int32_t allow_tearing) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || ctx->fd < 0 || crtc_id == 0u || fb_id == 0u) {
         return -EINVAL;
@@ -1735,16 +1814,21 @@ int32_t vein_drm_try_page_flip(uint64_t drm_id, uint32_t crtc_id, uint32_t fb_id
     if (slot->flip_pending) {
         return 1;
     }
-    int frc = drmModePageFlip(ctx->fd, crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT, (void *)(uintptr_t)crtc_id);
+    uint32_t flip_flags = DRM_MODE_PAGE_FLIP_EVENT | (allow_tearing ? DRM_MODE_PAGE_FLIP_ASYNC : 0u);
+    int frc = drmModePageFlip(ctx->fd, crtc_id, fb_id, flip_flags, (void *)(uintptr_t)crtc_id);
     if (frc == 0) {
         slot->flip_pending = 1u;
         return 0;
     }
     if (errno == EBUSY) return 1;
     if (ctx->atomic_ok) {
-        return atomic_flip_fb(ctx, slot, fb_id);
+        return atomic_flip_fb_ex(ctx, slot, fb_id, allow_tearing);
     }
     return -(errno ? errno : EINVAL);
+}
+
+int32_t vein_drm_try_page_flip(uint64_t drm_id, uint32_t crtc_id, uint32_t fb_id) {
+    return vein_drm_try_page_flip_ex(drm_id, crtc_id, fb_id, 0);
 }
 
 uint64_t vein_gbm_create_device(int32_t drm_fd) {
@@ -1854,6 +1938,35 @@ void vein_gbm_bo_destroy(uint64_t gbm_id, uint64_t bo_handle) {
     }
 }
 
+int32_t vein_drm_has_syncobj_timeline(uint64_t drm_id) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0) return 0;
+    uint64_t cap = 0u;
+    if (drmGetCap(ctx->fd, DRM_CAP_SYNCOBJ_TIMELINE, &cap) != 0 || cap == 0u) {
+        return 0;
+    }
+    // Probe DRM_IOCTL_SYNCOBJ_EVENTFD so callers know export_eventfd is supported.
+    uint32_t tmp_handle = 0u;
+    if (drmSyncobjCreate(ctx->fd, 0u, &tmp_handle) != 0 || tmp_handle == 0u) {
+        return 0;
+    }
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) {
+        (void)drmSyncobjDestroy(ctx->fd, tmp_handle);
+        return 0;
+    }
+    struct drm_syncobj_eventfd args;
+    memset(&args, 0, sizeof(args));
+    args.handle = tmp_handle;
+    args.flags = 0u;
+    args.point = 0u;
+    args.fd = efd;
+    int rc = drmIoctl(ctx->fd, DRM_IOCTL_SYNCOBJ_EVENTFD, &args);
+    close(efd);
+    (void)drmSyncobjDestroy(ctx->fd, tmp_handle);
+    return rc == 0 ? 1 : 0;
+}
+
 uint32_t vein_drm_syncobj_import(uint64_t drm_id, int32_t syncobj_fd) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || ctx->fd < 0 || syncobj_fd < 0) return 0u;
@@ -1892,6 +2005,44 @@ int32_t vein_drm_syncobj_wait(uint64_t drm_id, uint32_t handle, uint64_t point, 
     if (rc == 0) return 0;
     if (errno == ETIME) return 1;
     return -1;
+}
+
+int32_t vein_drm_syncobj_wait_poll(uint64_t drm_id, uint32_t handle, uint64_t point) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || handle == 0u) return -EINVAL;
+    uint32_t h = handle;
+    uint64_t p = point;
+    int rc = drmSyncobjTimelineWait(
+        ctx->fd,
+        &h,
+        &p,
+        1u,
+        0LL,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+        NULL
+    );
+    if (rc == 0) return 1;
+    if (errno == ETIME) return 0;
+    return -(errno ? errno : EIO);
+}
+
+int32_t vein_drm_syncobj_export_eventfd(uint64_t drm_id, uint32_t handle, uint64_t point) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || handle == 0u) return -EINVAL;
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) return -(errno ? errno : EMFILE);
+    struct drm_syncobj_eventfd args;
+    memset(&args, 0, sizeof(args));
+    args.handle = handle;
+    args.flags = 0u;
+    args.point = point;
+    args.fd = efd;
+    if (drmIoctl(ctx->fd, DRM_IOCTL_SYNCOBJ_EVENTFD, &args) != 0) {
+        int err = errno;
+        close(efd);
+        return -(err ? err : ENOTSUP);
+    }
+    return (int32_t)efd;
 }
 
 int32_t vein_drm_syncobj_signal(uint64_t drm_id, uint32_t handle, uint64_t point) {

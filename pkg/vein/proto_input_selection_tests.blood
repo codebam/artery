@@ -1,0 +1,771 @@
+namespace vein
+
+priv fn inpsel_mk_req(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, new_obj_id: u64, args: [wl.RawArg]) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn inpsel_mk_req_str(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, new_obj_id: u64, str_idx: u64, s: str, args: [wl.RawArg]) -> wl.WlEvent {
+    let payload: Vec<u8> = []
+    payload.push_str(s)
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    raw.args[str_idx].kind = wl.ARG_STR
+    raw.args[str_idx].offset = 0u32
+    raw.args[str_idx].len = payload.len().to_u32()
+    wl.WlEvent { raw, payload }
+}
+
+priv fn inpsel_mk_disconnect(client_id: u64) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_CLIENT_DISCONNECT
+    raw.client_id = client_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn inpsel_mk_obj_destroy(client_id: u64, obj_id: u64, iface_idx: u32) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_OBJ_DESTROY
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    wl.WlEvent { raw, payload: [] }
+}
+
+test "selection dnd action negotiation, accept, drop, finish" {
+    provide { VeinSys } {
+        let sel = handlers.SelectionState.new()
+        let copy = proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+        let mov = proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+        let ask = proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK
+
+        // Pure action picker rules
+        assert handlers.pick_dnd_action(copy | mov, copy | mov, mov) == mov
+        assert handlers.pick_dnd_action(copy | mov, copy | mov, 0u32) == copy
+        assert handlers.pick_dnd_action(mov | ask, ask, 0u32) == ask
+        assert handlers.pick_dnd_action(copy, mov, 0u32) == 0u32
+
+        // Client 1 creates source 101, offers text/plain, sets COPY|MOVE
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+        assert sel.handle_event(inpsel_mk_req_str(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, 0u64, "text/plain", [wl.RawArg.empty()]))
+        assert sel.handle_event(inpsel_mk_req(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [wl.RawArg.uint(copy | mov)]))
+        assert sel.sources.len() == 1u64
+        assert sel.sources[0].dnd_actions == (copy | mov)
+
+        // Start drag from client 1, surface 20
+        assert sel.handle_event(inpsel_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(101u64),
+            wl.RawArg.obj(20u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.uint(5u32),
+        ]))
+        assert sel.dnd_active
+        assert !sel.dnd_is_touch
+        assert sel.sources[0].used
+
+        // Seed DnD offer 201 for target client 2, device 22
+        sel.dnd_target_device_id = 22u64
+        sel.dnd_target_surface_id = 30u64
+        sel.offers.push(handlers.DataOfferRecord {
+            obj_id: 201u64,
+            device_id: 22u64,
+            client_id: 2u64,
+            source_id: 101u64,
+            is_internal: false,
+            is_primary: false,
+            is_dnd: true,
+            dnd_actions: 0u32,
+            preferred_action: 0u32,
+            selected_action: 0u32,
+            accepted: false,
+            finished: false,
+        })
+
+        // Accept text/plain
+        assert sel.handle_event(inpsel_mk_req_str(2u64, 201u64, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_ACCEPT, 0u64, 1u64, "text/plain", [
+            wl.RawArg.uint(5u32),
+            wl.RawArg.empty(),
+        ]))
+        assert sel.offers[0].accepted
+        assert sel.dnd_accepted_mime == "text/plain"
+
+        // Set actions preferring MOVE -> selected_action becomes MOVE
+        assert sel.handle_event(inpsel_mk_req(2u64, 201u64, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_SET_ACTIONS, 0u64, [
+            wl.RawArg.uint(copy | mov),
+            wl.RawArg.uint(mov),
+        ]))
+        assert sel.offers[0].selected_action == mov
+        assert sel.dnd_selected_action == mov
+
+        // Drop marks dnd_drop_performed and clears active drag while preserving offer for finish()
+        sel.dnd_drop()
+        assert !sel.dnd_active
+        assert sel.dnd_drop_performed
+        assert sel.offers.len() == 1u64
+
+        // Finish marks dnd_finished
+        assert sel.handle_event(inpsel_mk_req(2u64, 201u64, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_FINISH, 0u64, []))
+        assert sel.offers[0].finished
+        assert sel.dnd_finished
+    }
+}
+
+test "selection touch dnd, lock gate, used source, data control finish, primary serial, disconnect" {
+    provide { VeinSys } {
+        let sel = handlers.SelectionState.new()
+
+        // Create wl_data_source 101 and mark used via set_selection
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+        assert sel.handle_event(inpsel_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(101u64),
+            wl.RawArg.uint(10u32),
+        ]))
+        assert sel.clipboard_source == 101u64
+        assert sel.sources[0].used
+
+        // Reusing source 101 on set_selection is refused (does not crash / stays intact)
+        assert sel.handle_event(inpsel_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(101u64),
+            wl.RawArg.uint(11u32),
+        ]))
+        assert sel.clipboard_source == 101u64
+
+        // Reusing source 101 on start_drag is refused
+        assert sel.handle_event(inpsel_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(101u64),
+            wl.RawArg.obj(20u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.uint(12u32),
+        ]))
+        assert !sel.dnd_active
+
+        // Lock gate refuses set_selection and start_drag
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 102u64, []))
+        sel.session_locked = true
+        assert sel.handle_event(inpsel_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(102u64),
+            wl.RawArg.uint(20u32),
+        ]))
+        assert sel.clipboard_source == 101u64
+        assert !sel.start_touch_drag(102u64, 20u64, 0u64, 21u32, 3i32)
+        assert !sel.dnd_active
+
+        // Unlock -> touch DnD starts, ignores wrong slot, drops cleanly
+        sel.session_locked = false
+        assert sel.start_touch_drag(102u64, 20u64, 0u64, 21u32, 3i32)
+        assert sel.dnd_active
+        assert sel.dnd_is_touch
+        assert sel.dnd_touch_slot == 3i32
+        sel.touch_dnd_motion(9i32, 50u64, 2u64, 10.0, 20.0, 100u32, 22u32)
+        assert sel.dnd_target_surface_id == 0u64
+        sel.touch_dnd_drop()
+        assert !sel.dnd_active
+        assert !sel.dnd_is_touch
+        assert sel.dnd_touch_slot == -1i32
+
+        // Touch DnD cancel on client disconnect (origin client)
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 103u64, []))
+        assert sel.start_touch_drag(103u64, 20u64, 0u64, 30u32, 1i32)
+        sel.offers.push(handlers.DataOfferRecord {
+            obj_id: 901u64,
+            device_id: 11u64,
+            client_id: 1u64,
+            source_id: 103u64,
+            is_internal: false,
+            is_primary: false,
+            is_dnd: true,
+            dnd_actions: 0u32,
+            preferred_action: 0u32,
+            selected_action: 0u32,
+            accepted: false,
+            finished: false,
+        })
+        sel.on_client_disconnect(1u64)
+        assert !sel.dnd_active
+        assert sel.offers.is_empty()
+
+        // Primary selection serial validation (active once note_user_serial called)
+        sel.note_user_serial(50u32)
+        assert sel.is_valid_user_serial(0u32)
+        assert sel.is_valid_user_serial(50u32)
+        assert !sel.is_valid_user_serial(99u32)
+        assert sel.handle_event(inpsel_mk_req(2u64, 30u64, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE, 301u64, []))
+        // Forged serial 99 refused
+        assert sel.handle_event(inpsel_mk_req(2u64, 31u64, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(301u64),
+            wl.RawArg.uint(99u32),
+        ]))
+        assert sel.primary_source == 0u64
+        // Valid serial 50 accepted
+        assert sel.handle_event(inpsel_mk_req(2u64, 31u64, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(301u64),
+            wl.RawArg.uint(50u32),
+        ]))
+        assert sel.primary_source == 301u64
+
+        // Data control invalidation & used source check
+        assert sel.handle_event(inpsel_mk_req(5u64, 50u64, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE, 501u64, [wl.RawArg.obj(1u64)]))
+        assert sel.handle_event(inpsel_mk_req(5u64, 51u64, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE, 502u64, [wl.RawArg.obj(1u64)]))
+        assert sel.wlr_control_devices.len() == 1u64
+        assert sel.ext_control_devices.len() == 1u64
+        sel.invalidate_data_control_client(5u64)
+        assert sel.wlr_control_devices.is_empty()
+        assert sel.ext_control_devices.is_empty()
+
+        // Lock gate refuses receive and closes FD cleanly
+        sel.session_locked = true
+        let sample: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        let fd = VeinSys.wl_create_memfd_with_bytes(sample, std.ffi.CSize.from_u64(4u64))
+        assert fd >= 0i32
+        assert sel.handle_event(inpsel_mk_req_str(2u64, 700u64, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_RECEIVE, 0u64, 0u64, "text/plain", [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(fd),
+        ]))
+        assert sel.pending_receives.is_empty()
+    }
+}
+
+test "cursor_shape v2 distinguishes pointer and tablet_tool and maps all shape names" {
+    provide { VeinSys } {
+        assert handlers.cursor_shape_name(1u32) == "default"
+        assert handlers.cursor_shape_name(4u32) == "pointer"
+        assert handlers.cursor_shape_name(9u32) == "text"
+        assert handlers.cursor_shape_name(16u32) == "grab"
+        assert handlers.cursor_shape_name(17u32) == "grabbing"
+        assert handlers.cursor_shape_name(33u32) == "zoom-in"
+        assert handlers.cursor_shape_name(34u32) == "zoom-out"
+        assert handlers.cursor_shape_name(35u32) == "dnd-ask"
+        assert handlers.cursor_shape_name(36u32) == "all-resize"
+        assert handlers.cursor_shape_name(0u32) == ""
+        assert handlers.cursor_shape_name(99u32) == ""
+
+        let ie = handlers.InputExtState.new()
+        assert ie.handle_event(inpsel_mk_req(1u64, 5u64, proto.IFACE_WP_CURSOR_SHAPE_MANAGER_V1, proto.REQ_WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, 51u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(10u64),
+        ]), desktop.Space.new())
+        assert ie.handle_event(inpsel_mk_req(2u64, 5u64, proto.IFACE_WP_CURSOR_SHAPE_MANAGER_V1, proto.REQ_WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2, 52u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(20u64),
+        ]), desktop.Space.new())
+        assert ie.cursor_shape_devices.len() == 2u64
+
+        // Pointer shape
+        assert ie.handle_event(inpsel_mk_req(1u64, 51u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [
+            wl.RawArg.uint(42u32),
+            wl.RawArg.uint(proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER),
+        ]), desktop.Space.new())
+        assert ie.cursor_shape_id == proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
+        assert ie.cursor_shape_client_id == 1u64
+        assert ie.cursor_shape_serial == 42u32
+        assert ie.cursor_shape_dirty
+        assert !ie.tablet_cursor_shape_dirty
+
+        // Tablet tool shape (v2 dnd-ask)
+        assert ie.handle_event(inpsel_mk_req(2u64, 52u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [
+            wl.RawArg.uint(77u32),
+            wl.RawArg.uint(proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DND_ASK),
+        ]), desktop.Space.new())
+        assert ie.tablet_cursor_shape_id == proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DND_ASK
+        assert ie.tablet_cursor_shape_client_id == 2u64
+        assert ie.tablet_cursor_shape_serial == 77u32
+        assert ie.tablet_cursor_shape_dirty
+        // Pointer shape remained untouched
+        assert ie.cursor_shape_id == proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
+
+        // Invalid shape rejected
+        ie.cursor_shape_dirty = false
+        assert ie.handle_event(inpsel_mk_req(1u64, 51u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [
+            wl.RawArg.uint(88u32),
+            wl.RawArg.uint(99u32),
+        ]), desktop.Space.new())
+        assert !ie.cursor_shape_dirty
+        assert ie.cursor_shape_id == proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
+    }
+}
+
+test "pointer_constraints set_region staging, commit, hit-test, active, hint" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        // Lock pointer on surface 100 with initial region 0
+        assert ie.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, 101u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(100u64),
+            wl.RawArg.obj(11u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.uint(proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+        ]), space)
+        assert ie.pointer_constraints.len() == 1u64
+        assert ie.pending_constraint_region_obj(100u64).is_none()
+
+        // Empty region matches whole surface
+        assert handlers.point_in_constraint_region(ie.pointer_constraints[0], 50.0, 50.0)
+
+        // Stage region 555 and commit
+        assert ie.handle_event(inpsel_mk_req(1u64, 101u64, proto.IFACE_ZWP_LOCKED_POINTER_V1, proto.REQ_ZWP_LOCKED_POINTER_V1_SET_REGION, 0u64, [
+            wl.RawArg.obj(555u64),
+        ]), space)
+        assert ie.pending_constraint_region_obj(100u64) is .Some(555u64)
+        ie.commit_constraint_region(100u64, [util.RectI32.new(10i32, 10i32, 40i32, 30i32)])
+        assert ie.pending_constraint_region_obj(100u64).is_none()
+        assert handlers.point_in_constraint_region(ie.pointer_constraints[0], 20.5, 25.0)
+        assert !handlers.point_in_constraint_region(ie.pointer_constraints[0], 5.0, 25.0)
+
+        // Hint ignored while inactive, accepted while active
+        assert ie.handle_event(inpsel_mk_req(1u64, 101u64, proto.IFACE_ZWP_LOCKED_POINTER_V1, proto.REQ_ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT, 0u64, [
+            wl.RawArg.fixed_raw(2560i32),
+            wl.RawArg.fixed_raw(5120i32),
+        ]), space)
+        assert !ie.pointer_constraints[0].has_hint
+
+        ie.set_constraint_active(101u64, true)
+        assert ie.pointer_constraints[0].active
+        assert ie.handle_event(inpsel_mk_req(1u64, 101u64, proto.IFACE_ZWP_LOCKED_POINTER_V1, proto.REQ_ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT, 0u64, [
+            wl.RawArg.fixed_raw(2560i32),
+            wl.RawArg.fixed_raw(5120i32),
+        ]), space)
+        assert ie.pointer_constraints[0].has_hint
+        assert ie.pointer_constraints[0].hint_x == 10.0
+        assert ie.pointer_constraints[0].hint_y == 20.0
+
+        // Clearing region with NULL clears region_rects on next commit
+        assert ie.handle_event(inpsel_mk_req(1u64, 101u64, proto.IFACE_ZWP_LOCKED_POINTER_V1, proto.REQ_ZWP_LOCKED_POINTER_V1_SET_REGION, 0u64, [
+            wl.RawArg.obj(0u64),
+        ]), space)
+        ie.commit_constraint_region(100u64, [util.RectI32.new(0i32, 0i32, 5i32, 5i32)])
+        assert ie.pointer_constraints[0].region_rects.is_empty()
+        assert handlers.point_in_constraint_region(ie.pointer_constraints[0], 999.0, 999.0)
+
+        // Duplicate constraint rejected
+        assert ie.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER, 102u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(100u64),
+            wl.RawArg.obj(11u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.uint(proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT),
+        ]), space)
+        assert ie.pointer_constraints.len() == 1u64
+    }
+}
+
+test "tablet_v2 seat/device/tool lifecycle and seat.TabletHandle tilt" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        // Device & tool registered before seat binds
+        ie.add_tablet_device(1u64, "Wacom Intuos", "/dev/input/event5", 0x056au32, 0x0374u32)
+        ie.add_tablet_device(1u64, "Wacom Intuos", "/dev/input/event5", 0x056au32, 0x0374u32) // dedup
+        assert ie.tablet_devices.len() == 1u64
+        ie.ensure_tablet_tool(0x1234u64, 0x5678u64, proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN)
+        ie.ensure_tablet_tool(0x1234u64, 0x5678u64, proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN) // dedup
+        assert ie.tablet_tool_infos.len() == 1u64
+
+        assert ie.handle_event(inpsel_mk_req(1u64, 20u64, proto.IFACE_ZWP_TABLET_MANAGER_V2, proto.REQ_ZWP_TABLET_MANAGER_V2_GET_TABLET_SEAT, 201u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.tablet_seats.len() == 1u64
+
+        // set_cursor tracked on tool
+        assert ie.handle_event(inpsel_mk_req(1u64, 202u64, proto.IFACE_ZWP_TABLET_TOOL_V2, proto.REQ_ZWP_TABLET_TOOL_V2_SET_CURSOR, 0u64, [
+            wl.RawArg.uint(9u32),
+            wl.RawArg.obj(77u64),
+            wl.RawArg.int(4i32),
+            wl.RawArg.int(6i32),
+        ]), space)
+        assert ie.tablet_cursor_surface_id == 77u64
+        assert ie.tablet_cursor_hot_x == 4i32
+        assert ie.tablet_cursor_hot_y == 6i32
+        assert ie.tablet_cursor_serial == 9u32
+        assert ie.tablet_cursor_dirty
+
+        // Remove device cleans up
+        ie.remove_tablet_device(1u64)
+        assert ie.tablet_devices.is_empty()
+
+        // Seat TabletHandle tilt and seat tracking
+        let th = seat.TabletHandle.new()
+        th.add_tablet_seat(201u64)
+        th.proximity(0x1234u64, 0x5678u64, true, seat.FocusTarget.Wayland { surface_id: 77u64 })
+        assert th.is_in_proximity(0x1234u64, 0x5678u64)
+        th.set_tilt(0x1234u64, 0x5678u64, 12.5, -3.25)
+        assert th.tools[0].tilt_x_milli == 12500i32
+        assert th.tools[0].tilt_y_milli == -3250i32
+        th.remove_tablet_seat(201u64)
+        assert th.wl_tablet_seats.is_empty()
+    }
+}
+
+test "shortcuts_inhibit enforces ALREADY_INHIBITED and toggles active/inactive on focus" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        assert ie.handle_event(inpsel_mk_req(1u64, 30u64, proto.IFACE_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1, proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_INHIBIT_SHORTCUTS, 301u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(100u64),
+            wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.is_shortcuts_inhibited(100u64)
+
+        // Duplicate inhibitor on same surface+seat rejected
+        assert ie.handle_event(inpsel_mk_req(1u64, 30u64, proto.IFACE_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1, proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_INHIBIT_SHORTCUTS, 302u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(100u64),
+            wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.shortcut_inhibitors.len() == 1u64
+
+        // Focus leaves 100 -> inactive
+        ie.sync_shortcuts_inhibit_focus(100u64, 200u64)
+        assert !ie.is_shortcuts_inhibited(100u64)
+
+        // Focus returns to 100 -> active
+        ie.sync_shortcuts_inhibit_focus(200u64, 100u64)
+        assert ie.is_shortcuts_inhibited(100u64)
+    }
+}
+
+test "text_input_v3 + input_method_v2 OSK fallback, cursor rect, unavailable IM, popup, grab" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        // Create text_input with NO external input_method (compositor-as-IM fallback)
+        assert ie.handle_event(inpsel_mk_req(1u64, 40u64, proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, 401u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(1u64, 401u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_ENABLE, 0u64, []), space)
+        assert ie.handle_event(inpsel_mk_req(1u64, 401u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE, 0u64, [
+            wl.RawArg.int(120i32),
+            wl.RawArg.int(240i32),
+            wl.RawArg.int(4i32),
+            wl.RawArg.int(20i32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(1u64, 401u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert ie.osk_wanted
+        assert ie.ti_cursor_rect.x == 120i32
+        assert ie.ti_cursor_rect.y == 240i32
+
+        // First IM succeeds; second IM on same seat stays out of active list (gets UNAVAILABLE)
+        assert ie.handle_event(inpsel_mk_req(2u64, 41u64, proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2, proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD, 411u64, [
+            wl.RawArg.obj(10u64),
+            wl.RawArg.empty(),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(3u64, 41u64, proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2, proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD, 412u64, [
+            wl.RawArg.obj(10u64),
+            wl.RawArg.empty(),
+        ]), space)
+        assert ie.input_methods.len() == 1u64
+        assert ie.active_input_method == 411u64
+
+        // Popup gets current cursor rect
+        assert ie.handle_event(inpsel_mk_req(2u64, 411u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE, 421u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(900u64),
+        ]), space)
+        assert ie.im_popups.len() == 1u64
+        assert ie.im_popups[0].text_input_rect.x == 120i32
+        assert ie.im_popups[0].text_input_rect.h == 20i32
+
+        // Updating cursor rect forwards to popup
+        assert ie.handle_event(inpsel_mk_req(1u64, 401u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE, 0u64, [
+            wl.RawArg.int(50i32),
+            wl.RawArg.int(60i32),
+            wl.RawArg.int(2i32),
+            wl.RawArg.int(18i32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(1u64, 401u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert ie.im_popups[0].text_input_rect.x == 50i32
+        assert ie.im_popups[0].text_input_rect.y == 60i32
+
+        // Grab keyboard & release
+        assert ie.handle_event(inpsel_mk_req(2u64, 411u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_GRAB_KEYBOARD, 431u64, [
+            wl.RawArg.empty(),
+        ]), space)
+        assert ie.im_keyboard_grab_obj_id == 431u64
+        assert ie.im_keyboard_grab_client_id == 2u64
+        ie.send_im_grab_key(1u32, 100u32, 30u32, 1u32)
+        ie.send_im_grab_modifiers(2u32, 1u32, 0u32, 0u32, 0u32)
+        ie.send_im_grab_repeat_info(25i32, 600i32)
+        assert ie.handle_event(inpsel_mk_req(2u64, 431u64, proto.IFACE_ZWP_INPUT_METHOD_KEYBOARD_GRAB_V2, proto.REQ_ZWP_INPUT_METHOD_KEYBOARD_GRAB_V2_RELEASE, 0u64, []), space)
+        assert ie.im_keyboard_grab_obj_id == 0u64
+
+        // Disable turns off osk_wanted
+        assert ie.handle_event(inpsel_mk_req(1u64, 401u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_DISABLE, 0u64, []), space)
+        assert ie.handle_event(inpsel_mk_req(1u64, 401u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert !ie.osk_wanted
+    }
+}
+
+test "virtual_keyboard and virtual_pointer queue all opcodes including output_obj_id" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        // Virtual keyboard events
+        assert ie.handle_event(inpsel_mk_req(1u64, 50u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, 501u64, [
+            wl.RawArg.obj(10u64),
+            wl.RawArg.empty(),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(1u64, 501u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+            wl.RawArg.uint(1u32),
+            wl.RawArg.fd(7i32),
+            wl.RawArg.uint(4096u32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(1u64, 501u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, [
+            wl.RawArg.uint(100u32),
+            wl.RawArg.uint(30u32),
+            wl.RawArg.uint(1u32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(1u64, 501u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS, 0u64, [
+            wl.RawArg.uint(1u32),
+            wl.RawArg.uint(2u32),
+            wl.RawArg.uint(4u32),
+            wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(1u64, 501u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_DESTROY, 0u64, []), space)
+        let vkbs = ie.drain_vkb_events()
+        assert vkbs.len() == 4u64
+        assert vkbs[0] is handlers.VirtualKeyboardEvent.Keymap { vkb_obj_id: 501u64, format: 1u32, fd: 7i32, size: 4096u32 }
+        assert vkbs[1] is handlers.VirtualKeyboardEvent.Key { vkb_obj_id: 501u64, time_ms: 100u32, keycode: 30u32, state: 1u32 }
+        assert vkbs[2] is handlers.VirtualKeyboardEvent.Modifiers { vkb_obj_id: 501u64, depressed: 1u32, latched: 2u32, locked: 4u32, group: 0u32 }
+        assert vkbs[3] is handlers.VirtualKeyboardEvent.Destroy { vkb_obj_id: 501u64 }
+
+        // Virtual pointer with output + all 8 opcodes + destroy
+        assert ie.handle_event(inpsel_mk_req(2u64, 60u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER_WITH_OUTPUT, 601u64, [
+            wl.RawArg.obj(10u64),
+            wl.RawArg.obj(777u64),
+            wl.RawArg.empty(),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(2u64, 601u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION, 0u64, [
+            wl.RawArg.uint(1u32),
+            wl.RawArg.fixed_raw(512i32),
+            wl.RawArg.fixed_raw(-256i32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(2u64, 601u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE, 0u64, [
+            wl.RawArg.uint(2u32),
+            wl.RawArg.uint(100u32),
+            wl.RawArg.uint(200u32),
+            wl.RawArg.uint(1920u32),
+            wl.RawArg.uint(1080u32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(2u64, 601u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_BUTTON, 0u64, [
+            wl.RawArg.uint(3u32),
+            wl.RawArg.uint(272u32),
+            wl.RawArg.uint(1u32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(2u64, 601u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS, 0u64, [
+            wl.RawArg.uint(4u32),
+            wl.RawArg.uint(0u32),
+            wl.RawArg.fixed_raw(3840i32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(2u64, 601u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS_SOURCE, 0u64, [
+            wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(2u64, 601u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS_STOP, 0u64, [
+            wl.RawArg.uint(5u32),
+            wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(2u64, 601u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS_DISCRETE, 0u64, [
+            wl.RawArg.uint(6u32),
+            wl.RawArg.uint(1u32),
+            wl.RawArg.fixed_raw(-3840i32),
+            wl.RawArg.int(-1i32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(2u64, 601u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_FRAME, 0u64, []), space)
+        assert ie.handle_event(inpsel_mk_req(2u64, 601u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_DESTROY, 0u64, []), space)
+
+        let vptrs = ie.drain_vptr_events()
+        assert vptrs.len() == 9u64
+        assert vptrs[0] is handlers.VirtualPointerEvent.Motion { vptr_obj_id: 601u64, output_obj_id: 777u64, time_ms: 1u32, .. }
+        assert vptrs[1] is handlers.VirtualPointerEvent.MotionAbsolute { vptr_obj_id: 601u64, output_obj_id: 777u64, x: 100u32, y: 200u32, .. }
+        assert vptrs[2] is handlers.VirtualPointerEvent.Button { vptr_obj_id: 601u64, output_obj_id: 777u64, button: 272u32, state: 1u32, .. }
+        assert vptrs[3] is handlers.VirtualPointerEvent.Axis { vptr_obj_id: 601u64, output_obj_id: 777u64, axis: 0u32, .. }
+        assert vptrs[4] is handlers.VirtualPointerEvent.AxisSource { vptr_obj_id: 601u64, output_obj_id: 777u64, axis_source: 0u32 }
+        assert vptrs[5] is handlers.VirtualPointerEvent.AxisStop { vptr_obj_id: 601u64, output_obj_id: 777u64, axis: 0u32, .. }
+        assert vptrs[6] is handlers.VirtualPointerEvent.AxisDiscrete { vptr_obj_id: 601u64, output_obj_id: 777u64, axis: 1u32, discrete: -1i32, .. }
+        assert vptrs[7] is handlers.VirtualPointerEvent.Frame { vptr_obj_id: 601u64, output_obj_id: 777u64 }
+        assert vptrs[8] is handlers.VirtualPointerEvent.Destroy { vptr_obj_id: 601u64, output_obj_id: 777u64 }
+    }
+}
+
+test "ext_idle_notifier_v1 v2 get_input_idle_notification ignores inhibitors" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        assert ie.handle_event(inpsel_mk_req(1u64, 70u64, proto.IFACE_EXT_IDLE_NOTIFIER_V1, proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_IDLE_NOTIFICATION, 701u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.uint(1000u32),
+            wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(1u64, 70u64, proto.IFACE_EXT_IDLE_NOTIFIER_V1, proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_INPUT_IDLE_NOTIFICATION, 702u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.uint(1000u32),
+            wl.RawArg.obj(10u64),
+        ]), space)
+        assert !ie.idle_notifications[0].ignores_inhibitors
+        assert ie.idle_notifications[1].ignores_inhibitors
+
+        // With Wayland inhibitor active: only input idle notification fires
+        ie.tick_idle_notifications(2000u64, 500u64, true, false)
+        assert !ie.idle_notifications[0].idled
+        assert ie.idle_notifications[1].idled
+
+        // With D-Bus inhibitor active: still only input idle notification fires
+        ie.tick_idle_notifications(2000u64, 500u64, false, true)
+        assert !ie.idle_notifications[0].idled
+        assert ie.idle_notifications[1].idled
+
+        // Without inhibitors: both fire
+        ie.tick_idle_notifications(2000u64, 500u64, false, false)
+        assert ie.idle_notifications[0].idled
+        assert ie.idle_notifications[1].idled
+
+        // Activity resumes both
+        ie.tick_idle_notifications(2100u64, 2050u64, false, false)
+        assert !ie.idle_notifications[0].idled
+        assert !ie.idle_notifications[1].idled
+    }
+}
+
+test "security_context uncommitted FD close vs committed listener handoff" {
+    provide { VeinSys } {
+        let sc = handlers.SecurityContextState.new()
+        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+
+        // 1. Uncommitted context destroyed -> FDs closed immediately, nothing queued
+        let l1 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let c1 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert l1 >= 0i32 && c1 >= 0i32
+        assert sc.handle_event(inpsel_mk_req(1u64, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 801u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(l1),
+            wl.RawArg.fd(c1),
+        ]))
+        assert sc.listeners.len() == 1u64
+        assert sc.handle_event(inpsel_mk_req(1u64, 801u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY, 0u64, []))
+        assert sc.listeners.is_empty()
+        assert sc.drain_pending_listeners().is_empty()
+
+        // 2. Uncommitted context client disconnect -> FDs closed immediately
+        let l2 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let c2 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert sc.handle_event(inpsel_mk_req(2u64, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 802u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(l2),
+            wl.RawArg.fd(c2),
+        ]))
+        assert !sc.handle_event(inpsel_mk_disconnect(2u64))
+        assert sc.listeners.is_empty()
+
+        // 3. Committed context -> pushed to pending_listeners, survives destroy with metadata intact
+        let l3 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let c3 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert sc.handle_event(inpsel_mk_req(3u64, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 803u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(l3),
+            wl.RawArg.fd(c3),
+        ]))
+        assert sc.handle_event(inpsel_mk_req_str(3u64, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE, 0u64, 0u64, "org.flatpak", [wl.RawArg.empty()]))
+        assert sc.handle_event(inpsel_mk_req_str(3u64, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID, 0u64, 0u64, "org.example.App", [wl.RawArg.empty()]))
+        assert sc.handle_event(inpsel_mk_req_str(3u64, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, 0u64, 0u64, "inst-42", [wl.RawArg.empty()]))
+        assert sc.handle_event(inpsel_mk_req(3u64, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_COMMIT, 0u64, []))
+        assert sc.handle_event(inpsel_mk_req(3u64, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY, 0u64, []))
+        assert sc.listeners.is_empty()
+        let pending = sc.drain_pending_listeners()
+        assert pending.len() == 1u64
+        assert pending[0].listen_fd == l3
+        assert pending[0].close_fd == c3
+        assert pending[0].sandbox_engine == "org.flatpak"
+        assert pending[0].app_id == "org.example.App"
+        assert pending[0].instance_id == "inst-42"
+        // Clean up committed test FDs (runtime would own them until close_fd HUP)
+        VeinSys.wl_close_fd(pending[0].listen_fd)
+        VeinSys.wl_close_fd(pending[0].close_fd)
+    }
+}
+
+test "InputExtState on_client_disconnect prunes all 18 resource collections cleanly" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let cid = 9u64
+
+        // Populate every single collection for client 9
+        assert ie.handle_event(inpsel_mk_req(cid, 1u64, proto.IFACE_ZWP_RELATIVE_POINTER_MANAGER_V1, proto.REQ_ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER, 901u64, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 2u64, proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, 902u64, [wl.RawArg.empty(), wl.RawArg.obj(20u64), wl.RawArg.obj(10u64), wl.RawArg.obj(0u64), wl.RawArg.uint(1u32)]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 3u64, proto.IFACE_ZWP_POINTER_GESTURES_V1, proto.REQ_ZWP_POINTER_GESTURES_V1_GET_SWIPE_GESTURE, 903u64, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 3u64, proto.IFACE_ZWP_POINTER_GESTURES_V1, proto.REQ_ZWP_POINTER_GESTURES_V1_GET_PINCH_GESTURE, 904u64, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 3u64, proto.IFACE_ZWP_POINTER_GESTURES_V1, proto.REQ_ZWP_POINTER_GESTURES_V1_GET_HOLD_GESTURE, 905u64, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 4u64, proto.IFACE_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1, proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_INHIBIT_SHORTCUTS, 906u64, [wl.RawArg.empty(), wl.RawArg.obj(20u64), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 5u64, proto.IFACE_ZWP_IDLE_INHIBIT_MANAGER_V1, proto.REQ_ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR, 907u64, [wl.RawArg.empty(), wl.RawArg.obj(20u64)]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 6u64, proto.IFACE_EXT_IDLE_NOTIFIER_V1, proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_IDLE_NOTIFICATION, 908u64, [wl.RawArg.empty(), wl.RawArg.uint(500u32), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 7u64, proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, 909u64, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 8u64, proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2, proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD, 910u64, [wl.RawArg.obj(10u64), wl.RawArg.empty()]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 910u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE, 911u64, [wl.RawArg.empty(), wl.RawArg.obj(21u64)]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 910u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_GRAB_KEYBOARD, 912u64, [wl.RawArg.empty()]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 9u64, proto.IFACE_ZWP_TABLET_MANAGER_V2, proto.REQ_ZWP_TABLET_MANAGER_V2_GET_TABLET_SEAT, 913u64, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        ie.tablet_objs.push(handlers.TabletObjRecord { obj_id: 914u64, client_id: cid, seat_obj_id: 913u64, device_id: 1u64 })
+        ie.tablet_tools.push(handlers.TabletToolRecord { obj_id: 915u64, client_id: cid, tablet_seat_obj_id: 913u64, tool_serial: 1u64, tool_id: 1u64, tool_type: 0x140u32 })
+        assert ie.handle_event(inpsel_mk_req(cid, 11u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, 916u64, [wl.RawArg.obj(10u64), wl.RawArg.empty()]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 12u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER, 917u64, [wl.RawArg.obj(10u64), wl.RawArg.empty()]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 13u64, proto.IFACE_WP_CURSOR_SHAPE_MANAGER_V1, proto.REQ_WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, 918u64, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 14u64, proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1, proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD, 919u64, [wl.RawArg.empty(), wl.RawArg.obj(20u64), wl.RawArg.obj(10u64)]), space)
+
+        ie.on_client_disconnect(cid)
+
+        assert ie.relative_pointers.is_empty()
+        assert ie.pointer_constraints.is_empty()
+        assert ie.swipe_gestures.is_empty()
+        assert ie.pinch_gestures.is_empty()
+        assert ie.hold_gestures.is_empty()
+        assert ie.shortcut_inhibitors.is_empty()
+        assert ie.idle_inhibitors.is_empty()
+        assert ie.idle_notifications.is_empty()
+        assert ie.text_inputs.is_empty()
+        assert ie.text_input_records.is_empty()
+        assert ie.input_methods.is_empty()
+        assert ie.input_method_records.is_empty()
+        assert ie.im_popups.is_empty()
+        assert ie.im_keyboard_grab_obj_id == 0u64
+        assert ie.tablet_seats.is_empty()
+        assert ie.tablet_objs.is_empty()
+        assert ie.tablet_tools.is_empty()
+        assert ie.virtual_keyboards.is_empty()
+        assert ie.virtual_pointers.is_empty()
+        assert ie.cursor_shape_devices.is_empty()
+        assert ie.xw_grabs.is_empty()
+        assert ie.active_text_input == 0u64
+        assert ie.active_input_method == 0u64
+        assert ie.pending_vkb_events.len() == 1u64
+        assert ie.pending_vptr_events.len() == 1u64
+
+        // Also smoke-test EV_OBJ_DESTROY path is idempotent
+        assert !ie.handle_event(inpsel_mk_obj_destroy(cid, 918u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1), space)
+    }
+}

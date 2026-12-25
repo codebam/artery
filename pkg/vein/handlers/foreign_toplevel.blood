@@ -1,6 +1,6 @@
 namespace vein.handlers
 
-// ext_foreign_toplevel_list_v1 & zwlr_foreign_toplevel_management_v1
+// ext_foreign_toplevel_list_v1 (v1) & zwlr_foreign_toplevel_management_v1 (v3)
 
 pub struct ForeignToplevelHandle {
     pub obj_id: u64
@@ -8,11 +8,53 @@ pub struct ForeignToplevelHandle {
     pub is_ext: bool
 }
 
+pub struct ForeignMgrRecord {
+    pub obj_id: u64
+    pub client_id: u64
+    pub version: u32
+    pub is_ext: bool
+}
+
+pub struct ForeignHandleRecord {
+    pub obj_id: u64
+    pub mgr_obj_id: u64
+    pub client_id: u64
+    pub window_id: u64
+    pub is_ext: bool
+    pub version: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum ForeignToplevelActionKind {
+    Activate
+    Close
+    SetMaximized
+    UnsetMaximized
+    SetMinimized
+    UnsetMinimized
+    SetFullscreen
+    UnsetFullscreen
+}
+
+@derive(Copy, Eq, Show)
+pub struct ForeignToplevelAction {
+    pub kind: ForeignToplevelActionKind
+    pub window_id: u64
+    pub handle_obj_id: u64
+    pub seat_obj_id: u64
+    pub output_obj_id: u64
+}
+
 pub struct ForeignToplevelState {
     pub ext_lists: Vec<u64>
     pub wlr_managers: Vec<u64>
     pub manager_clients: Map<u64, u64>
+    pub manager_records: Vec<ForeignMgrRecord>
+    pub c_bound_ext_lists: Set<u64>
     pub handles: Vec<ForeignToplevelHandle>
+    pub handle_records: Vec<ForeignHandleRecord>
+    pub window_parents: Map<u64, u64>
+    pub pending_actions: Vec<ForeignToplevelAction>
 }
 
 pub fn ForeignToplevelState.new() -> ForeignToplevelState {
@@ -20,7 +62,12 @@ pub fn ForeignToplevelState.new() -> ForeignToplevelState {
         ext_lists: [],
         wlr_managers: [],
         manager_clients: Map.new(),
+        manager_records: [],
+        c_bound_ext_lists: Set.new(),
         handles: [],
+        handle_records: [],
+        window_parents: Map.new(),
+        pending_actions: [],
     }
 }
 
@@ -87,44 +134,221 @@ pub fn ForeignToplevelState.sync_window_to_handle(handle_obj: u64, is_ext: bool,
     }
 }
 
-pub fn ForeignToplevelState.notify_window_mapped(mut s: ForeignToplevelState, w: vein.desktop.Window) needs { vein.VeinSys } {
-    for mgr in s.ext_lists {
-        let already = false
-        for h in s.handles {
-            if h.window_id == w.id && h.is_ext {
-                if vein.VeinSys.wl_obj_client(h.obj_id) == (s.manager_clients.get_cloned(mgr) ?? 0u64) {
-                    already = true
+pub fn ForeignToplevelState.take_pending_actions(mut s: ForeignToplevelState) -> Vec<ForeignToplevelAction> {
+    std.mem.take(mut s.pending_actions)
+}
+
+/// Register an `ext_foreign_toplevel_list_v1` manager whose initial snapshots were already emitted by C.
+pub fn ForeignToplevelState.register_ext_list_after_c_bind(
+    mut s: ForeignToplevelState,
+    mgr_obj_id: u64,
+    client_id: u64,
+    version: u32,
+) {
+    let ver = if version > 0u32 { std.num.min(version, 1u32) } else { 1u32 }
+    if !s.ext_lists.contains(mgr_obj_id) {
+        s.ext_lists.push(mgr_obj_id)
+    }
+    s.manager_clients.insert(mgr_obj_id, client_id)
+    let _ = s.c_bound_ext_lists.insert(mgr_obj_id)
+    let has_rec = false
+    for rec in s.manager_records {
+        if rec.obj_id == mgr_obj_id {
+            has_rec = true
+            break
+        }
+    }
+    if !has_rec {
+        s.manager_records.push(ForeignMgrRecord {
+            obj_id: mgr_obj_id,
+            client_id,
+            version: ver,
+            is_ext: true,
+        })
+    }
+}
+
+priv fn ft_has_handle_for_mgr(s: ForeignToplevelState, mgr_obj: u64, client_id: u64, window_id: u64, is_ext: bool) -> bool needs { vein.VeinSys } {
+    for hr in s.handle_records {
+        if hr.mgr_obj_id == mgr_obj && hr.window_id == window_id && hr.is_ext == is_ext {
+            return true
+        }
+    }
+    // Check legacy handles pushed directly into `s.handles` without `handle_records`.
+    for h in s.handles {
+        if h.window_id == window_id && h.is_ext == is_ext {
+            let tracked = false
+            for hr in s.handle_records {
+                if hr.obj_id == h.obj_id {
+                    tracked = true
                     break
                 }
             }
+            if !tracked && vein.VeinSys.wl_obj_client(h.obj_id) == client_id {
+                return true
+            }
         }
-        if already { continue }
+    }
+    false
+}
+
+priv fn ft_mgr_version(s: ForeignToplevelState, mgr_obj: u64, is_ext: bool) -> u32 {
+    for rec in s.manager_records {
+        if rec.obj_id == mgr_obj {
+            return rec.version
+        }
+    }
+    if is_ext { 1u32 } else { 3u32 }
+}
+
+priv fn ft_emit_parent_for_handle(
+    s: ForeignToplevelState,
+    hr: ForeignHandleRecord,
+    parent_win_id: u64,
+) -> bool needs { vein.VeinSys } {
+    if hr.is_ext || hr.version < 3u32 {
+        return false
+    }
+    if parent_win_id == 0u64 {
+        vein.wl.post_event(
+            hr.obj_id,
+            vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_PARENT,
+            [vein.wl.RawArg.obj(0u64)],
+            [],
+        )
+        return true
+    }
+    for other in s.handle_records {
+        if !other.is_ext && other.mgr_obj_id == hr.mgr_obj_id && other.window_id == parent_win_id {
+            vein.wl.post_event(
+                hr.obj_id,
+                vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_PARENT,
+                [vein.wl.RawArg.obj(other.obj_id)],
+                [],
+            )
+            return true
+        }
+    }
+    false
+}
+
+pub fn ForeignToplevelState.sync_window_parent(
+    mut s: ForeignToplevelState,
+    window_id: u64,
+    parent_window_id: u64,
+) needs { vein.VeinSys } {
+    let pid = if parent_window_id == window_id { 0u64 } else { parent_window_id }
+    if pid == 0u64 {
+        let _ = s.window_parents.remove(window_id)
+    } else {
+        s.window_parents.insert(window_id, pid)
+    }
+    for hr in s.handle_records {
+        if hr.window_id == window_id && !hr.is_ext {
+            if ft_emit_parent_for_handle(s, hr, pid) {
+                vein.wl.post_event(hr.obj_id, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_DONE, [], [])
+            }
+        }
+    }
+}
+
+pub fn ForeignToplevelState.sync_window_outputs(
+    s: ForeignToplevelState,
+    window_id: u64,
+    entered_wl_output_obj_ids: [u64],
+    left_wl_output_obj_ids: [u64],
+) needs { vein.VeinSys } {
+    for hr in s.handle_records {
+        if hr.window_id != window_id || hr.is_ext {
+            continue
+        }
+        let sent_any = false
+        for out_obj in left_wl_output_obj_ids {
+            let oc = vein.VeinSys.wl_obj_client(out_obj)
+            if oc == 0u64 || oc == hr.client_id {
+                vein.wl.post_event(
+                    hr.obj_id,
+                    vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_OUTPUT_LEAVE,
+                    [vein.wl.RawArg.obj(out_obj)],
+                    [],
+                )
+                sent_any = true
+            }
+        }
+        for out_obj in entered_wl_output_obj_ids {
+            let oc = vein.VeinSys.wl_obj_client(out_obj)
+            if oc == 0u64 || oc == hr.client_id {
+                vein.wl.post_event(
+                    hr.obj_id,
+                    vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_OUTPUT_ENTER,
+                    [vein.wl.RawArg.obj(out_obj)],
+                    [],
+                )
+                sent_any = true
+            }
+        }
+        if sent_any {
+            vein.wl.post_event(hr.obj_id, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_DONE, [], [])
+        }
+    }
+}
+
+pub fn ForeignToplevelState.notify_window_mapped(mut s: ForeignToplevelState, w: vein.desktop.Window) needs { vein.VeinSys } {
+    if w.parent_id != 0u64 && w.parent_id != w.id {
+        s.window_parents.insert(w.id, w.parent_id)
+    }
+    let ext_list = s.ext_lists.clone()
+    for mgr in ext_list {
         let cid = s.manager_clients.get_cloned(mgr) ?? vein.VeinSys.wl_obj_client(mgr)
         if cid == 0u64 { continue }
-        let h = vein.wl.create_server_resource(cid, vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_HANDLE_V1, 1u32)
+        if ft_has_handle_for_mgr(s, mgr, cid, w.id, true) { continue }
+        let ver = ft_mgr_version(s, mgr, true)
+        let h = vein.wl.create_server_resource(cid, vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_HANDLE_V1, ver)
         if h == 0u64 { continue }
         vein.wl.post_event(mgr, vein.proto.EV_EXT_FOREIGN_TOPLEVEL_LIST_V1_TOPLEVEL, [vein.wl.RawArg.obj(h)], [])
         s.handles.push(ForeignToplevelHandle { obj_id: h, window_id: w.id, is_ext: true })
+        s.handle_records.push(ForeignHandleRecord {
+            obj_id: h,
+            mgr_obj_id: mgr,
+            client_id: cid,
+            window_id: w.id,
+            is_ext: true,
+            version: ver,
+        })
         ForeignToplevelState.sync_window_to_handle(h, true, w)
     }
-    for mgr in s.wlr_managers {
-        let already = false
-        for h in s.handles {
-            if h.window_id == w.id && !h.is_ext {
-                if vein.VeinSys.wl_obj_client(h.obj_id) == (s.manager_clients.get_cloned(mgr) ?? 0u64) {
-                    already = true
-                    break
-                }
-            }
-        }
-        if already { continue }
+    let wlr_list = s.wlr_managers.clone()
+    for mgr in wlr_list {
         let cid = s.manager_clients.get_cloned(mgr) ?? vein.VeinSys.wl_obj_client(mgr)
         if cid == 0u64 { continue }
-        let h = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, 3u32)
+        if ft_has_handle_for_mgr(s, mgr, cid, w.id, false) { continue }
+        let ver = ft_mgr_version(s, mgr, false)
+        let h = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, ver)
         if h == 0u64 { continue }
         vein.wl.post_event(mgr, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_TOPLEVEL, [vein.wl.RawArg.obj(h)], [])
         s.handles.push(ForeignToplevelHandle { obj_id: h, window_id: w.id, is_ext: false })
+        s.handle_records.push(ForeignHandleRecord {
+            obj_id: h,
+            mgr_obj_id: mgr,
+            client_id: cid,
+            window_id: w.id,
+            is_ext: false,
+            version: ver,
+        })
         ForeignToplevelState.sync_window_to_handle(h, false, w)
+    }
+    // Emit parent batch for this window and any children that mapped before it.
+    if s.window_parents.get_cloned(w.id) is .Some(pid) {
+        s.sync_window_parent(w.id, pid)
+    }
+    let children: Vec<u64> = []
+    for k in s.window_parents.keys_view() {
+        if k != w.id && (s.window_parents.get_cloned(k) ?? 0u64) == w.id {
+            children.push(k)
+        }
+    }
+    for child in children {
+        s.sync_window_parent(child, w.id)
     }
 }
 
@@ -136,6 +360,101 @@ pub fn ForeignToplevelState.notify_window_changed(s: ForeignToplevelState, w: ve
     }
 }
 
+pub fn ForeignToplevelState.notify_window_closed(mut s: ForeignToplevelState, window_id: u64) needs { vein.VeinSys } {
+    let keep_handles: Vec<ForeignToplevelHandle> = []
+    for h in s.handles {
+        if h.window_id == window_id {
+            if h.is_ext {
+                vein.wl.post_event(h.obj_id, vein.proto.EV_EXT_FOREIGN_TOPLEVEL_HANDLE_V1_CLOSED, [], [])
+            } else {
+                vein.wl.post_event(h.obj_id, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_CLOSED, [], [])
+            }
+        } else {
+            keep_handles.push(h.clone())
+        }
+    }
+    s.handles = move keep_handles
+    s.handle_records.retain { hr => hr.window_id != window_id }
+    let _ = s.window_parents.remove(window_id)
+
+    let orphans: Vec<u64> = []
+    for k in s.window_parents.keys_view() {
+        if (s.window_parents.get_cloned(k) ?? 0u64) == window_id {
+            orphans.push(k)
+        }
+    }
+    for child in orphans {
+        s.sync_window_parent(child, 0u64)
+    }
+}
+
+priv fn ft_forget_manager(mut s: ForeignToplevelState, mgr_obj: u64) {
+    s.ext_lists.retain { id => id != mgr_obj }
+    s.wlr_managers.retain { id => id != mgr_obj }
+    s.manager_records.retain { rec => rec.obj_id != mgr_obj }
+    let _ = s.manager_clients.remove(mgr_obj)
+    let _ = s.c_bound_ext_lists.remove(mgr_obj)
+    let dead_handles: Vec<u64> = []
+    for hr in s.handle_records {
+        if hr.mgr_obj_id == mgr_obj {
+            dead_handles.push(hr.obj_id)
+        }
+    }
+    s.handle_records.retain { hr => hr.mgr_obj_id != mgr_obj }
+    for dh in dead_handles {
+        s.handles.retain { h => h.obj_id != dh }
+    }
+}
+
+priv fn ft_cleanup_client(mut s: ForeignToplevelState, client_id: u64) needs { vein.VeinSys } {
+    let keep_ext: Vec<u64> = []
+    for id in s.ext_lists {
+        if (s.manager_clients.get_cloned(id) ?? 0u64) != client_id {
+            keep_ext.push(id)
+        } else {
+            let _ = s.manager_clients.remove(id)
+            let _ = s.c_bound_ext_lists.remove(id)
+        }
+    }
+    s.ext_lists = move keep_ext
+
+    let keep_wlr: Vec<u64> = []
+    for id in s.wlr_managers {
+        if (s.manager_clients.get_cloned(id) ?? 0u64) != client_id {
+            keep_wlr.push(id)
+        } else {
+            let _ = s.manager_clients.remove(id)
+        }
+    }
+    s.wlr_managers = move keep_wlr
+
+    s.manager_records.retain { rec => rec.client_id != client_id }
+
+    let dead_handles: Set<u64> = Set.new()
+    let keep_hr: Vec<ForeignHandleRecord> = []
+    for hr in s.handle_records {
+        if hr.client_id == client_id {
+            let _ = dead_handles.insert(hr.obj_id)
+        } else {
+            keep_hr.push(hr.clone())
+        }
+    }
+    s.handle_records = move keep_hr
+
+    let keep_h: Vec<ForeignToplevelHandle> = []
+    for h in s.handles {
+        if dead_handles.contains(h.obj_id) {
+            continue
+        }
+        let owner = vein.VeinSys.wl_obj_client(h.obj_id)
+        if owner == client_id {
+            continue
+        }
+        keep_h.push(h.clone())
+    }
+    s.handles = move keep_h
+}
+
 pub fn ForeignToplevelState.handle_event(
     mut s: ForeignToplevelState,
     ev: vein.wl.WlEvent,
@@ -144,44 +463,104 @@ pub fn ForeignToplevelState.handle_event(
     let r = ev.raw
 
     if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
-        let keep_ext: Vec<u64> = []
-        for id in s.ext_lists {
-            if (s.manager_clients.get_cloned(id) ?? 0u64) != r.client_id { keep_ext.push(id) }
-            else { let _ = s.manager_clients.remove(id) }
-        }
-        s.ext_lists = keep_ext
-        let keep_wlr: Vec<u64> = []
-        for id in s.wlr_managers {
-            if (s.manager_clients.get_cloned(id) ?? 0u64) != r.client_id { keep_wlr.push(id) }
-            else { let _ = s.manager_clients.remove(id) }
-        }
-        s.wlr_managers = keep_wlr
+        ft_cleanup_client(mut s, r.client_id)
+        return false
+    }
+
+    if r.kind == vein.wl.EV_OBJ_DESTROY {
+        ft_forget_manager(mut s, r.obj_id)
+        s.handle_records.retain { hr => hr.obj_id != r.obj_id }
+        s.handles.retain { h => h.obj_id != r.obj_id }
         return false
     }
 
     if r.kind == vein.wl.EV_GLOBAL_BIND {
         if r.iface_idx == vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_LIST_V1 {
+            let ver = if r.version > 0u32 {
+                std.num.min(r.version, vein.proto.VERSION_EXT_FOREIGN_TOPLEVEL_LIST_V1)
+            } else {
+                let v = vein.VeinSys.wl_obj_version(r.obj_id)
+                if v > 0u32 { std.num.min(v, vein.proto.VERSION_EXT_FOREIGN_TOPLEVEL_LIST_V1) } else { 1u32 }
+            }
+            if r.opcode == 1u32 {
+                // C already emitted initial snapshots for disp->snaps; avoid duplicating handles.
+                s.register_ext_list_after_c_bind(r.obj_id, r.client_id, ver)
+                return true
+            }
             s.ext_lists.push(r.obj_id)
             s.manager_clients.insert(r.obj_id, r.client_id)
+            s.manager_records.push(ForeignMgrRecord {
+                obj_id: r.obj_id,
+                client_id: r.client_id,
+                version: ver,
+                is_ext: true,
+            })
             for w in space.windows {
                 if !w.mapped { continue }
-                let h = vein.wl.create_server_resource(r.client_id, vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_HANDLE_V1, 1u32)
+                let h = vein.wl.create_server_resource(r.client_id, vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_HANDLE_V1, ver)
                 if h == 0u64 { continue }
                 vein.wl.post_event(r.obj_id, vein.proto.EV_EXT_FOREIGN_TOPLEVEL_LIST_V1_TOPLEVEL, [vein.wl.RawArg.obj(h)], [])
                 s.handles.push(ForeignToplevelHandle { obj_id: h, window_id: w.id, is_ext: true })
+                s.handle_records.push(ForeignHandleRecord {
+                    obj_id: h,
+                    mgr_obj_id: r.obj_id,
+                    client_id: r.client_id,
+                    window_id: w.id,
+                    is_ext: true,
+                    version: ver,
+                })
                 ForeignToplevelState.sync_window_to_handle(h, true, w)
             }
             return true
         } else if r.iface_idx == vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 {
+            let ver = if r.version > 0u32 {
+                std.num.min(r.version, vein.proto.VERSION_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1)
+            } else {
+                let v = vein.VeinSys.wl_obj_version(r.obj_id)
+                if v > 0u32 { std.num.min(v, vein.proto.VERSION_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1) } else { 3u32 }
+            }
             s.wlr_managers.push(r.obj_id)
             s.manager_clients.insert(r.obj_id, r.client_id)
+            s.manager_records.push(ForeignMgrRecord {
+                obj_id: r.obj_id,
+                client_id: r.client_id,
+                version: ver,
+                is_ext: false,
+            })
+            let mapped_ids: Vec<u64> = []
             for w in space.windows {
                 if !w.mapped { continue }
-                let h = vein.wl.create_server_resource(r.client_id, vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, 3u32)
+                if w.parent_id != 0u64 && w.parent_id != w.id {
+                    s.window_parents.insert(w.id, w.parent_id)
+                }
+                let h = vein.wl.create_server_resource(r.client_id, vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, ver)
                 if h == 0u64 { continue }
                 vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_TOPLEVEL, [vein.wl.RawArg.obj(h)], [])
                 s.handles.push(ForeignToplevelHandle { obj_id: h, window_id: w.id, is_ext: false })
+                s.handle_records.push(ForeignHandleRecord {
+                    obj_id: h,
+                    mgr_obj_id: r.obj_id,
+                    client_id: r.client_id,
+                    window_id: w.id,
+                    is_ext: false,
+                    version: ver,
+                })
                 ForeignToplevelState.sync_window_to_handle(h, false, w)
+                mapped_ids.push(w.id)
+            }
+            // Emit parent links in a second pass after all handles for this manager exist.
+            if ver >= 3u32 {
+                for wid in mapped_ids {
+                    if s.window_parents.get_cloned(wid) is .Some(pid) {
+                        for hr in s.handle_records {
+                            if hr.mgr_obj_id == r.obj_id && hr.window_id == wid && !hr.is_ext {
+                                if ft_emit_parent_for_handle(s, hr, pid) {
+                                    vein.wl.post_event(hr.obj_id, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_DONE, [], [])
+                                }
+                            }
+                        }
+                    }
+                }
             }
             return true
         }
@@ -194,10 +573,10 @@ pub fn ForeignToplevelState.handle_event(
 
     if r.iface_idx == vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_LIST_V1 {
         if r.opcode == vein.proto.REQ_EXT_FOREIGN_TOPLEVEL_LIST_V1_STOP {
-            s.ext_lists.retain { id => id != r.obj_id }
+            ft_forget_manager(mut s, r.obj_id)
             vein.wl.post_event(r.obj_id, vein.proto.EV_EXT_FOREIGN_TOPLEVEL_LIST_V1_FINISHED, [], [])
         } else if r.opcode == vein.proto.REQ_EXT_FOREIGN_TOPLEVEL_LIST_V1_DESTROY {
-            s.ext_lists.retain { id => id != r.obj_id }
+            ft_forget_manager(mut s, r.obj_id)
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -205,6 +584,7 @@ pub fn ForeignToplevelState.handle_event(
 
     if r.iface_idx == vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_HANDLE_V1 {
         if r.opcode == vein.proto.REQ_EXT_FOREIGN_TOPLEVEL_HANDLE_V1_DESTROY {
+            s.handle_records.retain { hr => hr.obj_id != r.obj_id }
             s.handles.retain { h => h.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
         }
@@ -213,7 +593,7 @@ pub fn ForeignToplevelState.handle_event(
 
     if r.iface_idx == vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_STOP {
-            s.wlr_managers.retain { id => id != r.obj_id }
+            ft_forget_manager(mut s, r.obj_id)
             vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_FINISHED, [], [])
         }
         return true
@@ -221,36 +601,30 @@ pub fn ForeignToplevelState.handle_event(
 
     if r.iface_idx == vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1 {
         for h in s.handles {
-            if h.obj_id == r.obj_id {
+            if h.obj_id == r.obj_id && !h.is_ext {
                 let wid = h.window_id
-                let changed = false
                 if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_MAXIMIZED {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].maximized = true; changed = true } }
+                    s.pending_actions.push(ForeignToplevelAction { kind: .SetMaximized, window_id: wid, handle_obj_id: r.obj_id, seat_obj_id: 0u64, output_obj_id: 0u64 })
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_MAXIMIZED {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].maximized = false; changed = true } }
+                    s.pending_actions.push(ForeignToplevelAction { kind: .UnsetMaximized, window_id: wid, handle_obj_id: r.obj_id, seat_obj_id: 0u64, output_obj_id: 0u64 })
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_MINIMIZED {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].minimized = true; space.windows[i].activated = false; changed = true } }
+                    s.pending_actions.push(ForeignToplevelAction { kind: .SetMinimized, window_id: wid, handle_obj_id: r.obj_id, seat_obj_id: 0u64, output_obj_id: 0u64 })
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_MINIMIZED {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].minimized = false; changed = true } }
+                    s.pending_actions.push(ForeignToplevelAction { kind: .UnsetMinimized, window_id: wid, handle_obj_id: r.obj_id, seat_obj_id: 0u64, output_obj_id: 0u64 })
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_FULLSCREEN {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].fullscreen = true; changed = true } }
+                    let out_obj = if r.arg_count >= 1u32 { r.args[0].obj_id } else { 0u64 }
+                    s.pending_actions.push(ForeignToplevelAction { kind: .SetFullscreen, window_id: wid, handle_obj_id: r.obj_id, seat_obj_id: 0u64, output_obj_id: out_obj })
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_FULLSCREEN {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].fullscreen = false; changed = true } }
+                    s.pending_actions.push(ForeignToplevelAction { kind: .UnsetFullscreen, window_id: wid, handle_obj_id: r.obj_id, seat_obj_id: 0u64, output_obj_id: 0u64 })
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_ACTIVATE {
-                    space.raise_window(wid)
+                    let seat_obj = if r.arg_count >= 1u32 { r.args[0].obj_id } else { 0u64 }
+                    s.pending_actions.push(ForeignToplevelAction { kind: .Activate, window_id: wid, handle_obj_id: r.obj_id, seat_obj_id: seat_obj, output_obj_id: 0u64 })
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_CLOSE {
-                    space.remove_window(wid)
-                    vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_CLOSED, [], [])
+                    s.pending_actions.push(ForeignToplevelAction { kind: .Close, window_id: wid, handle_obj_id: r.obj_id, seat_obj_id: 0u64, output_obj_id: 0u64 })
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_DESTROY {
+                    s.handle_records.retain { hr => hr.obj_id != r.obj_id }
                     s.handles.retain { x => x.obj_id != r.obj_id }
                     vein.wl.destroy_resource(r.obj_id)
-                }
-                if changed {
-                    for i in 0..space.windows.len() {
-                        if space.windows[i].id == wid {
-                            s.notify_window_changed(space.windows[i])
-                        }
-                    }
                 }
                 return true
             }
