@@ -244,15 +244,8 @@ function handleShellCommand(command, args) {
     case 'calendar':
       toggleCalendar();
       break;
-    /* The on-screen keyboard. Bound to Mod4+Shift+k for a desk that has a
-       real keyboard and wants to raise it anyway; a touch-only desk never
-       needs the chord, because `osk.wanted` already brings it up. See
-       osk.js. */
     case 'settings':
       toggleSettings();
-      break;
-    case 'osk':
-      toggleOsk();
       break;
 
     case 'bar.toggle':
@@ -686,8 +679,7 @@ function sanitizeInbound(message) {
       return out;
     }
 
-    case 'view.removed':
-    case 'view.anr_resolved': {
+    case 'view.removed': {
       const id = inboundId(message.id);
       return id === null ? null : { ...message, id };
     }
@@ -744,16 +736,6 @@ function sanitizeInbound(message) {
       const height = inboundAmount(message.height, 0, MAX_INBOUND_PX);
       if (width === null || height === null) return null;
       return { ...message, id, width, height };
-    }
-
-    case 'view.anr': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      if (!inboundOptional(message, 'app_id', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'title', (v) => typeof v === 'string')) {
-        return null;
-      }
-      return { ...message, id };
     }
 
     case 'notification.add': {
@@ -1475,9 +1457,6 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
      because the bar toggle is a switch and a switch that forgets it was on
      after a restart is the bug this key exists to fix. */
   applyNotificationConfig(message.notifications);
-  /* 'auto', 'manual' or 'off' — see applyOskMode in osk.js for what
-     changing it does to a keyboard already on screen. */
-  applyOskMode(message.osk);
   const documentFlagsSignature = configSignatureOf([
     message.logo,
     message.tutorial,
@@ -1675,9 +1654,6 @@ function dispatchViewport(message) {
     case 'view.removed':
       selectedIds.delete(message.id);
       removeView(message.id);
-      /* A window that goes — force-quit or on its own — takes its
-         not-responding dialog with it. */
-      hideAnrDialog(message.id);
       break;
 
     case 'view.focused': {
@@ -1759,14 +1735,6 @@ function dispatchViewport(message) {
       hideScreencastPicker(message.id);
       break;
 
-    case 'view.anr':
-      showAnrDialog(message);
-      break;
-
-    case 'view.anr_resolved':
-      hideAnrDialog(message.id);
-      break;
-
     case 'screencast.active':
       setScreencastActive(message.active === true);
       break;
@@ -1812,10 +1780,6 @@ function dispatchViewport(message) {
     case 'power.update':
       applyPower(message);
       notifyShellExtensionsState();
-      break;
-
-    case 'osk.wanted':
-      applyOskWanted(message.wanted === true);
       break;
 
     /* The lock screen. Nothing here decides any of it: whether the session is

@@ -143,7 +143,6 @@ function redockOpenOverlays() {
     if (typeof closeNetworkPicker === 'function') closeNetworkPicker();
     if (typeof closeBluetoothPicker === 'function') closeBluetoothPicker();
     if (typeof closeSettings === 'function') closeSettings();
-    if (typeof hideOsk === 'function') hideOsk();
     if (typeof hideScreencastPicker === 'function' && typeof screencastPick !== 'undefined'
         && screencastPick) {
       hideScreencastPicker();
@@ -151,11 +150,6 @@ function redockOpenOverlays() {
     if (typeof hideShortcutsPicker === 'function' && typeof shortcutsPick !== 'undefined'
         && shortcutsPick) {
       hideShortcutsPicker();
-    }
-    if (typeof hideAnrDialog === 'function' && typeof anrId !== 'undefined'
-        && (anrId !== 0
-          || (typeof anrQueue !== 'undefined' && anrQueue.length > 0))) {
-      hideAnrDialog();
     }
     return;
   }
@@ -176,9 +170,7 @@ function redockOpenOverlays() {
     [networkEl, 'network'],
     [bluetoothEl, 'bluetooth'],
     [settingsEl, 'settings'],
-    [oskEl, 'osk'],
     [screencastEl, 'screencast'],
-    [anrEl, 'anr'],
   ]) {
     if (!el || el.hidden) continue;
     dockToOutput(el);

@@ -258,7 +258,7 @@ function sameReportedGeometry(view, box, scale, clip, frame, floating, square) {
     && view.reportedSquare === square;
 }
 
-function retractVisibleOnce(id, view, why) {
+function retractVisibleOnce(id, view) {
   /* Only on the visible-to-invisible edge, matching the hide path in
      syncViewsState: `view.box` is the last state reported to the compositor,
      so a zero-rect or hidden view emits the retraction once instead of every
@@ -267,7 +267,6 @@ function retractVisibleOnce(id, view, why) {
     view.box = null;
     view.measuredSize = null;
     send({ type: 'view.visible', id, visible: false });
-    vpdbg('visible', { id, visible: false, why });
   }
   return false;
 }
@@ -316,13 +315,13 @@ function reportGeometry(id) {
   const view = views.get(id);
   if (!view) return false;
   if (view.el?.hidden || view.el?.isConnected === false) {
-    return retractVisibleOnce(id, view, 'hidden');
+    return retractVisibleOnce(id, view);
   }
 
   const rect = measureOf(view.viewport);
   if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)
       || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
-    return retractVisibleOnce(id, view, 'non-finite-rect');
+    return retractVisibleOnce(id, view);
   }
   /* A layout may scale the window (overview thumbnails, solar's outer orbits,
      the canvas plane); an entrance scales on top of that, so the two multiply.
@@ -331,7 +330,7 @@ function reportGeometry(id) {
     ?? view.canvas?.scale ?? 1;
   const scale = layoutScale * (view.entrance?.scale ?? 1);
   if (!Number.isFinite(scale) || scale <= 0) {
-    return retractVisibleOnce(id, view, 'invalid-scale');
+    return retractVisibleOnce(id, view);
   }
   const inFlight = layoutInFlight();
   const prevW = view.box ? view.box.width : null;
@@ -348,7 +347,7 @@ function reportGeometry(id) {
   };
   if (inset.left === null || inset.top === null
       || inset.right === null || inset.bottom === null) {
-    return retractVisibleOnce(id, view, 'overflow-rect');
+    return retractVisibleOnce(id, view);
   }
   const box = {
     x: inset.left,
@@ -359,7 +358,7 @@ function reportGeometry(id) {
 
   if (box.width === null || box.height === null
       || box.width <= 0 || box.height <= 0) {
-    return retractVisibleOnce(id, view, 'zero-rect');
+    return retractVisibleOnce(id, view);
   }
 
   /* Lifted: floating windows, solar's sun, the canvas's focused window, or a
@@ -394,8 +393,6 @@ function reportGeometry(id) {
   if (floating) message.floating = true;
   if (square) message.square = true;
   send(message);
-  vpdbg('layout', { id, x: box.x, y: box.y, w: box.width, h: box.height,
-    scale, clip, floating, square });
   return true;
 }
 
@@ -523,8 +520,6 @@ function flipFrom(before) {
     offsets.push([id, view.el, dx, dy]);
   }
 
-  vpdbg('flip', { windows: offsets.length, strips: strips.length });
-
   /* A spring cannot be a CSS transition, so the slide is sampled here — the
      pump is measuring these rects every frame either way, and the compositor
      follows them. Without one, the slide stays where CSS can do it. */
@@ -620,15 +615,12 @@ function pendingStrips() {
 }
 
 function releaseStrips() {
-  const targets = [];
   for (const strip of pendingStrips()) {
     const target = Number(strip.dataset.scroll);
     if (Number.isFinite(target)) {
       strip.style.transform = `translateX(${-target}px)`;
-      targets.push(target);
     }
   }
-  vpdbg('strip-release', { targets });
 }
 
 /* Measure every window on screen and tell the compositor where it is.
@@ -653,7 +645,6 @@ function reportAllGeometry() {
 }
 
 function pumpGeometry() {
-  vpdbg('pump-arm', {});
   pumpRemaining = PUMP_IDLE_FRAMES;
   /* Both counters are reset, not just the idle one: a relayout landing while a
      pump winds down joins the running loop, and a window opening mid-pump used
@@ -687,10 +678,6 @@ function pumpGeometry() {
       requestAnimationFrame(step);
     } else {
       pumping = false;
-      vpdbg('pump-stop', {
-        frames, idle: pumpRemaining <= 0, inFlight,
-        ms: Math.round(pumpLastStep - pumpArmedAt),
-      });
       /* One last look after the ceiling, for the transition that lands just
          past it: cheap, deduplicated, and the difference between a settled
          desktop and a window drawn where it was a second ago. */
@@ -884,7 +871,6 @@ function fadeIn(id, category = 'windows_in') {
      visibility pass and once from the arrival pass that knows what a switch
      is — and two tweens fighting over one opacity is a fade that stutters. */
   if (view.entranceTween) {
-    vpdbg('fade-busy', { id, category });
     return false;
   }
 
@@ -948,8 +934,6 @@ function fadeIn(id, category = 'windows_in') {
     view.el.style.transform = '';
     reportGeometry(id);
   });
-
-  vpdbg('fade', { id, category, style, move, started, resting });
 
   /* The window was just told to be invisible. If no tween is going to bring it
      back up — a shell whose tween engine did not load is the way that happens
@@ -1361,7 +1345,6 @@ function syncViewsState(shown) {
     if (!visible && view.box !== null) {
       view.box = null;
       send({ type: 'view.visible', id, visible: false });
-      vpdbg('visible', { id, visible: false, why: 'off-screen' });
     }
     /* Before the class is set, so this reads the previous frame's answer: the
        flare belongs to focus moving, not to the window being re-rendered while
