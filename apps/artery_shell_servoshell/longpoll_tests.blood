@@ -1,0 +1,108 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Regression tests for non-blocking `/events` long-poll, `Connection: close` framing,
+/// bounded request body framing, and bridge pump stop behavior on `403`/`503`.
+namespace artery.shell.servoshell;
+
+priv fn parse_str(raw: str) -> HttpParse {
+    parse_http_bytes(std.bytes.of_str(raw).view_of())
+}
+
+test "idle long-poll stays pending until timeout and returns 503 when closed" {
+    let log = EventLog.new()
+    // Idle bridge with time remaining: hold the request open (no immediate 204 to spin on).
+    assert poll_events_response(mut log, 0, true, false) == .None
+
+    // Timeout budget elapsed with still no events: 204 timeout with close framing.
+    let timeout_resp = poll_events_response(mut log, 0, true, true)
+    let .Some(t) = timeout_resp else { assert false; return }
+    assert t.status == 204
+    assert !t.keep_alive
+
+    // Bridge closes while poll is still pending: immediate 503, not 204.
+    log.close()
+    let closed_resp = poll_events_response(mut log, 0, false, false)
+    let .Some(c) = closed_resp else { assert false; return }
+    assert c.status == 503
+    assert !c.keep_alive
+}
+
+test "long-poll pending then event push resolves 200 without busy-wait" {
+    let log = EventLog.new()
+    assert poll_events_response(mut log, 0, false, false) == .None
+    log.push(.Event("{\"type\":\"view.focused\"}"))
+    let hit = poll_events_response(mut log, 0, false, false)
+    let .Some(r) = hit else { assert false; return }
+    assert r.status == 200
+    assert r.body.contains("view.focused")
+}
+
+test "http responses always declare Connection: close" {
+    // Even if a caller passes keep_alive = true on the struct, the wire header must be close.
+    let wire = format_http_response(BridgeResponse {
+        status: 200
+        content_type: "application/json"
+        body: "{}"
+        keep_alive: true
+    })
+    assert wire.contains("Connection: close\r\n")
+    assert !wire.contains("Connection: keep-alive")
+    let req = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: ""
+        token: .Some("tok")
+        content_length: .Some(2)
+        keep_alive: true
+    }
+    let log = EventLog.new()
+    let (resp, _) = handle_bridge_request(req, "{}", "tok", mut log)
+    assert !resp.keep_alive
+}
+
+test "parse_http_bytes validates content_length and incomplete body framing" {
+    let head = "POST /send HTTP/1.1\r\nX-Viewport-Token: tok\r\nContent-Length: 7\r\n\r\n"
+    // Partial body must not be dispatched as complete.
+    assert parse_str("${head}abc") == .Incomplete
+
+    // Exact body completes and body.len() == content_length.
+    let full = parse_str("${head}{\"a\":1}")
+    match full {
+        .Ready(req, body) => {
+            assert body == "{\"a\":1}"
+            assert body.len() == 7
+            assert req.content_length == .Some(7)
+        }
+        _ => assert false
+    }
+
+    // Extra trailing bytes are not included in the framed body.
+    match parse_str("${head}{\"a\":1}EXTRA") {
+        .Ready(_, body) => assert body.len() == 7
+        _ => assert false
+    }
+
+    // Declared length cutting mid-UTF-8 sequence returns Bad rather than trapping.
+    let mid_utf8 = "POST /send HTTP/1.1\r\nContent-Length: 2\r\n\r\n€"
+    assert parse_str(mid_utf8) == .Bad
+
+    // Oversized Content-Length fails through to handler 413 rather than buffering forever.
+    let oversized = "POST /send HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n"
+    match parse_str(oversized) {
+        .Ready(req, _) => assert req.content_length == .Some(1048577)
+        _ => assert false
+    }
+}
+
+test "HttpConn read deadline uses SOCKET_TIMEOUT_MS and bridge_script stops on 403 and 503" {
+    let c = HttpConn.new(42, 1000)
+    assert c.state == HTTP_READING
+    assert c.read_deadline_ms == 1000 + SOCKET_TIMEOUT_MS
+    assert SOCKET_TIMEOUT_MS <= 10000
+
+    let s = bridge_script(4321, "deadbeef")
+    assert s.contains("if (r.status === 403 || r.status === 503) { stopped = true; return null; }")
+    assert s.contains("if (stopped) return;")
+    assert s.contains("setTimeout(pump, 250)")
+    assert !s.contains("return r.status === 204 ? null : r.json();")
+}
