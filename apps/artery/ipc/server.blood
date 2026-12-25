@@ -761,6 +761,16 @@ priv fn password_secret_from_json_string(field_raw: [u8]) -> Option<artery_ipc.S
     .Some(secret)
 }
 
+priv fn has_ascii_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
 priv fn validate_bind_chord(chord: str) -> bool {
     if chord.is_empty() || chord.len() > MAX_BIND_CHORD_LEN {
         return false
@@ -934,6 +944,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         }
     } else if req_type == "input.config" {
         if (try { Option<InputConfigReq>.Some(cur.decode<InputConfigReq>()?) } catch { std.json.Bad { .. } => .None }) is .Some(req) {
+            let any_field = req.accel_speed is .Some(_) || req.accel_profile is .Some(_) || req.natural_scroll is .Some(_) || req.tap_to_click is .Some(_) || req.disable_while_typing is .Some(_) || req.left_handed is .Some(_) || req.scroll_method is .Some(_) || req.click_method is .Some(_) || req.middle_emulation is .Some(_) || req.scroll_factor is .Some(_) || req.repeat_rate is .Some(_) || req.repeat_delay is .Some(_) || req.layout is .Some(_) || req.xkb_layout is .Some(_) || req.variant is .Some(_) || req.xkb_variant is .Some(_) || req.options is .Some(_) || req.xkb_options is .Some(_) || req.rules is .Some(_) || req.model is .Some(_) || req.numlock_by_default is .Some(_)
             if req.accel_speed is .Some(v) {
                 if clamped_accel_speed(v) is .Some(clamped) {
                     state.input_config.accel_speed = .Some(clamped)
@@ -989,8 +1000,12 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             if req.rules is .Some(s) { state.config.keyboard.rules = .Some(s) }
             if req.model is .Some(s) { state.config.keyboard.model = .Some(s) }
             if req.numlock_by_default is .Some(b) { state.config.keyboard.numlock_by_default = .Some(b) }
-            state.pending_input_config_dirty = true
-            state.needs_render = true
+            if any_field {
+                state.pending_input_config_dirty = true
+                state.needs_render = true
+            }
+        } else {
+            send_err(mut state, client_id, "input.config", "input.config: invalid payload")
         }
     } else if req_type == "background.focus" {
         state.focused_view_id = 0
@@ -1013,6 +1028,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         state.ipc.send_to(client_id, "{\"type\":\"extensions.list\",\"extensions\":[]}")
     } else if req_type == "extensions.reload" {
         state.needs_render = true
+        state.ipc.send_to(client_id, "{\"type\":\"extensions.changed\",\"extensions\":[]}")
     } else if req_type == "config.extensions" {
         state.needs_render = true
     } else if req_type == "bind.add" {
@@ -1032,20 +1048,23 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
                 return
             }
         }
-        if !validate_bind_chord(chord) {
+        let trimmed_chord = chord.trim().clone()
+        if has_ascii_control(chord) || !validate_bind_chord(trimmed_chord) {
             send_err(mut state, client_id, "bind.add", "bind.add: invalid chord")
+        } else if action.is_empty() || has_ascii_control(action) {
+            send_err(mut state, client_id, "bind.add", "bind.add: invalid action")
         } else {
             let formatted_act = if action.starts_with("shell.") { "shell $action" } else { action.clone() }
             let replaced = for bi in 0..state.config.binds.len() {
-                if state.config.binds[bi].0 == chord {
-                    state.config.binds[bi] = (chord.clone(), formatted_act.clone())
+                if state.config.binds[bi].0 == trimmed_chord {
+                    state.config.binds[bi] = (trimmed_chord.clone(), formatted_act.clone())
                     break true
                 }
             } else {
                 false
             }
             if !replaced {
-                state.config.binds.push((chord.clone(), formatted_act))
+                state.config.binds.push((trimmed_chord, formatted_act))
             }
         }
     } else if req_type == "shell.exec" {
@@ -1058,7 +1077,10 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             send_err(mut state, client_id, "shell.exec", "shell.exec: command exceeds maximum size or contains NUL")
         } else {
             artery.sys.log_err("audit: shell.exec client_id=$client_id bytes=${cmd.len()}")
-            let _ = artery.sys.spawn_sh(cmd)
+            match artery.sys.spawn_sh(cmd) {
+                .Ok(_) => {}
+                .Err(_) => send_err(mut state, client_id, "shell.exec", "shell.exec: failed to spawn command"),
+            }
         }
     } else if req_type == "shell.focus" {
         state.focused_view_id = 0
@@ -1125,7 +1147,11 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     } else if req_type == "clipboard.query" {
         state.ipc.send_to(client_id, state.clipboard_history_json.clone())
     } else if req_type == "clipboard.paste" {
-        let id = (cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) ?? 0u64
+        let .Some(id) = (cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) else {
+            send_err(mut state, client_id, "clipboard.paste", "clipboard.paste: missing or invalid id")
+            state.dispatch_client = 0
+            return
+        }
         state.pending_clip_paste_id = .Some(id)
     } else if req_type == "clipboard.forget" {
         if (cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) is .Some(forget_id) {
@@ -1148,7 +1174,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         state.ipc.send_to(client_id, std.json.encode(SessionRestoreMsg { state: blob.clone() }))
         if is_shell && state.lock_power.locked && state.lock_power.lock_owned_by_shell {
             let gen = state.lock_power.lock_generation
-            state.ipc.send_to(client_id, "{\"locked\":true,\"generation\":$gen,\"can_unlock\":true,\"can_authenticate\":true,\"type\":\"session.lock\"}")
+            state.ipc.send_to(client_id, "{\"generation\":$gen,\"can_authenticate\":true,\"type\":\"session.lock\"}")
         }
     } else if req_type == "session.lock" {
         let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
@@ -1158,13 +1184,12 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             state.input.release_grabs()
             let gen = state.lock_power.lock_generation
             state.lock_power.lock_broadcast_generation = gen
-            state.ipc.broadcast("{\"locked\":true,\"generation\":$gen,\"can_unlock\":true,\"can_authenticate\":true,\"type\":\"session.lock\"}", true)
+            state.ipc.broadcast("{\"generation\":$gen,\"can_authenticate\":true,\"type\":\"session.lock\"}", true)
         }
         state.needs_render = true
     } else if req_type == "session.lock.query" {
         let l = if state.lock_power.locked { "true" } else { "false" }
-        let d = if state.lock_power.is_drawing() { "true" } else { "false" }
-        state.ipc.send_to(client_id, "{\"type\":\"session.lock.state\",\"locked\":$l,\"drawing\":$d,\"generation\":${state.lock_power.lock_generation}}")
+        state.ipc.send_to(client_id, "{\"type\":\"session.lock.state\",\"locked\":$l}")
     } else if req_type == "session.lock.drawn" {
         let from_shell = client_id == 0 || is_shell
         if !from_shell {
@@ -1382,6 +1407,7 @@ pub fn IpcServer.poll_once(mut r#self: IpcServer, mut state: artery.state.Artery
         let pair = pending_lines[i]
         dispatch_line(mut state, pair.0, pair.1)
     }
+    artery.ipc.settle.settle(mut state)
     let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
     r#self.flush_and_reap(now_ms)
 }
@@ -2728,5 +2754,163 @@ test "control_socket launcher.launch rejects generation zero and separator trave
         let lines0 = take_test_ipc_lines(mut state, 1)
         assert lines0.len() == 1
         assert lines0[0].contains("\"error\"")
+    }
+}
+
+test "control_socket extensions reload replies extensions.changed to requester" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        add_test_ipc_client(mut state, 2, true, false)
+
+        state.needs_render = false
+        dispatch_line(mut state, 1, "{\"type\":\"extensions.reload\"}")
+        assert state.needs_render
+        let lines1 = take_test_ipc_lines(mut state, 1)
+        assert lines1.len() == 1
+        assert lines1[0].contains("\"extensions.changed\"")
+        assert lines1[0].contains("\"extensions\":[]")
+        assert take_test_ipc_lines(mut state, 2).is_empty()
+    }
+}
+
+test "control_socket bind.add trims chord before dedup and rejects empty or control action" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        let base = state.config.binds.len()
+
+        dispatch_line(mut state, 1, "{\"type\":\"bind.add\",\"chord\":\"  Mod4+F24  \",\"action\":\"view.focus\"}")
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        assert state.config.binds.len() == base + 1
+        assert state.config.binds[base].0 == "Mod4+F24"
+
+        // Whitespace-padded duplicate replaces the trimmed chord instead of adding a second entry.
+        dispatch_line(mut state, 1, "{\"type\":\"bind.add\",\"chord\":\"Mod4+F24\",\"action\":\"view.close\"}")
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        assert state.config.binds.len() == base + 1
+        assert state.config.binds[base].0 == "Mod4+F24"
+        assert state.config.binds[base].1 == "view.close"
+
+        for bad in [
+            "{\"type\":\"bind.add\",\"chord\":\"Mod4+F25\",\"action\":\"\"}",
+            "{\"type\":\"bind.add\",\"chord\":\"Mod4+F25\",\"action\":\"exec\\tfoo\"}",
+            "{\"type\":\"bind.add\",\"chord\":\"Mod4+F25\",\"action\":\"exec\\u007ffoo\"}",
+            "{\"type\":\"bind.add\",\"chord\":\"\\tMod4+F25\",\"action\":\"view.close\"}",
+            "{\"type\":\"bind.add\",\"chord\":\"Mod4+F25\\n\",\"action\":\"view.close\"}",
+        ] {
+            dispatch_line(mut state, 1, bad)
+            let lines = take_test_ipc_lines(mut state, 1)
+            assert lines.len() == 1
+            assert lines[0].contains("\"type\":\"error\"")
+            assert lines[0].contains("bind.add")
+        }
+        assert state.config.binds.len() == base + 1
+    }
+}
+
+test "control_socket input.config clipboard.paste and launcher.launch error and no-op rules" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\"}")
+        assert !state.pending_input_config_dirty
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+
+        for bad in [
+            "{\"type\":\"input.config\",\"accel_speed\":\"fast\"}",
+            "{\"type\":\"input.config\",\"natural_scroll\":42}",
+        ] {
+            state.pending_input_config_dirty = false
+            dispatch_line(mut state, 1, bad)
+            let lines = take_test_ipc_lines(mut state, 1)
+            assert lines.len() == 1
+            assert lines[0].contains("\"type\":\"error\"")
+            assert lines[0].contains("input.config")
+            assert !state.pending_input_config_dirty
+        }
+
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"natural_scroll\":true}")
+        assert state.pending_input_config_dirty
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+
+        state.pending_clip_paste_id = .None
+        for bad_clip in [
+            "{\"type\":\"clipboard.paste\"}",
+            "{\"type\":\"clipboard.paste\",\"id\":\"zero\"}",
+            "{\"type\":\"clipboard.paste\",\"id\":-1}",
+        ] {
+            dispatch_line(mut state, 1, bad_clip)
+            let lines = take_test_ipc_lines(mut state, 1)
+            assert lines.len() == 1
+            assert lines[0].contains("\"type\":\"error\"")
+            assert state.pending_clip_paste_id.is_none()
+        }
+
+        for bad_launch in [
+            "{\"type\":\"launcher.launch\",\"generation\":1}",
+            "{\"type\":\"launcher.launch\",\"id\":0,\"generation\":1}",
+        ] {
+            dispatch_line(mut state, 1, bad_launch)
+            let lines = take_test_ipc_lines(mut state, 1)
+            assert lines.len() == 1
+            assert lines[0].contains("\"type\":\"error\"")
+        }
+    }
+}
+
+test "control_socket session.lock and session.lock.state match artery_ipc Event schema" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+
+        dispatch_line(mut state, 1, "{\"type\":\"session.lock.query\"}")
+        let st_lines = take_test_ipc_lines(mut state, 1)
+        assert st_lines.len() == 1
+        let want_st: artery_ipc.Event = .SessionLockState { locked: false }
+        assert artery_ipc.Event.from_json_str(st_lines[0]) == .Ok(want_st)
+        assert !st_lines[0].contains("drawing")
+
+        dispatch_line(mut state, 1, "{\"type\":\"session.lock\"}")
+        assert state.lock_power.locked
+        let gen = state.lock_power.lock_generation
+        let lock_lines = take_test_ipc_lines(mut state, 1)
+        let found = false
+        for l in lock_lines {
+            if l.contains("\"type\":\"session.lock\"") {
+                let want: artery_ipc.Event = .SessionLock { generation: gen, can_authenticate: true }
+                assert artery_ipc.Event.from_json_str(l) == .Ok(want)
+                assert !l.contains("can_unlock")
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "control_socket poll_once settles pure view.layout batch immediately" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        let vid = state.views.insert(4242u64, false, .None)
+        add_test_ipc_client(mut state, 1, true, false)
+
+        let srv = IpcServer.new()
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[0], 1i32) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[1], 1i32) == 0i32
+        srv.clients.push(IpcClient { id: 1, fd: fds[0], trusted: true })
+
+        let line = "{\"type\":\"view.layout\",\"id\":$vid,\"x\":10,\"y\":20,\"width\":300,\"height\":200}\n"
+        let b = std.bytes.of_str(line)
+        assert artery.sys.ArterySys.fd_write(fds[1], b.view_of(), b.len()) == b.len().to_i64()
+        srv.poll_once(mut state, 0)
+        assert !state.restack_pending
+        assert !state.pointer_refresh_pending
+        assert !state.input.constraints.pointer_refresh_pending
+
+        srv.shutdown()
+        let _ = artery.sys.ArterySys.fd_close(fds[1])
     }
 }
