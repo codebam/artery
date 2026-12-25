@@ -234,6 +234,21 @@ pub fn ScreencastPortal.new(shell_live: bool) -> ScreencastPortal {
 
 pub fn ScreencastPortal.set_locked(mut p: ScreencastPortal, locked: bool) {
     p.locked = locked
+    if locked {
+        p.pending_consents.clear()
+        let paths: Vec<str> = []
+        for k in p.sessions.keys_view() {
+            paths.push(k.clone())
+        }
+        for path in paths {
+            if p.sessions.get_cloned(path) is .Some(s) {
+                if s.eis_connected {
+                    s.eis_connected = false
+                    p.sessions.insert(path.clone(), s)
+                }
+            }
+        }
+    }
 }
 
 pub fn ScreencastPortal.remember_source(mut p: ScreencastPortal, r: RememberedSource) -> bool {
@@ -266,6 +281,15 @@ pub fn ScreencastPortal.owns_session(p: ScreencastPortal, path: str, sender: str
     (!s.owner.is_empty() && s.owner == sender) || p.is_frontend(sender)
 }
 
+priv fn ScreencastPortal.has_pending_consent(p: ScreencastPortal, path: str) -> bool {
+    for i in 0..p.pending_consents.len() {
+        if p.pending_consents[i].session_handle == path {
+            return true
+        }
+    }
+    false
+}
+
 pub fn ScreencastPortal.create_session(
     mut p: ScreencastPortal,
     path: str,
@@ -273,6 +297,9 @@ pub fn ScreencastPortal.create_session(
     owner: str,
     remote: bool,
 ) -> Result<(), str> {
+    if path.is_empty() {
+        return .Err("empty session path")
+    }
     if p.sessions.contains_str(path) && !p.owns_session(path, owner) {
         return .Err("session path already owned by another sender")
     }
@@ -337,6 +364,12 @@ pub fn ScreencastPortal.select_sources_with_options(
         return .Err("unknown session")
     }
     if s.started { return .Err("session already started") }
+    if p.has_pending_consent(path) {
+        return .Err("consent prompt pending for session")
+    }
+    if persist_mode > 2u32 {
+        return .Err("invalid persist_mode")
+    }
     let effective_cursor = if cursor_mode == CURSOR_MODE_HIDDEN
         || cursor_mode == CURSOR_MODE_EMBEDDED
         || cursor_mode == CURSOR_MODE_METADATA
@@ -388,6 +421,9 @@ pub fn ScreencastPortal.request_clipboard(mut p: ScreencastPortal, path: str) ->
     if !s.remote || s.started {
         return false
     }
+    if p.has_pending_consent(path) {
+        return false
+    }
     s.clipboard_requested = true
     p.sessions.insert(path.clone(), s)
     true
@@ -408,6 +444,9 @@ pub fn ScreencastPortal.select_devices(
     }
     if !s.remote || s.started {
         return .Err("invalid session state for SelectDevices")
+    }
+    if p.has_pending_consent(path) {
+        return .Err("consent prompt pending for session")
     }
     s.wanted_devices = devices & ALL_DEVICES
     p.sessions.insert(path.clone(), s)
@@ -433,6 +472,9 @@ pub fn ScreencastPortal.request_start(
     path: str,
     app_id: str,
 ) -> Result<PendingRemoteConsent, str> {
+    if req_path.is_empty() {
+        return .Err("empty request path")
+    }
     let .Some(s) = p.sessions.get_view(path) else {
         return .Err("unknown session")
     }
@@ -486,6 +528,10 @@ pub fn ScreencastPortal.resolve_remote_consent(
         }
     }
     let .Some(idx) = found_idx else {
+        // Lock purges pending_consents; late replies for purged prompts must still fail closed as cancelled.
+        if p.locked {
+            return .Ok(("", PORTAL_RESPONSE_CANCELLED, 0u32, false))
+        }
         return .Err("unknown consent request")
     }
     let consent = try { p.pending_consents.remove(idx)? } catch { std.NotFound { .. } => return .Err("consent disappeared") }
@@ -499,15 +545,22 @@ pub fn ScreencastPortal.resolve_remote_consent(
     if s.started {
         return .Ok((path, PORTAL_RESPONSE_FAILED, 0u32, false))
     }
-    let offered = shape_grant(s.wanted_devices, s.sources_selected)
+    if shape_grant(s.wanted_devices, s.sources_selected) != consent.devices
+        || s.sources_selected != consent.sources_selected
+        || s.source_types != consent.source_types
+        || s.clipboard_requested != consent.clipboard_requested
+    {
+        return .Ok((path, PORTAL_RESPONSE_FAILED, 0u32, false))
+    }
+    let offered = shape_grant(consent.devices, consent.sources_selected)
     let granted = offered & user_granted_devices & ALL_DEVICES
-    if granted == 0 && !s.sources_selected {
+    if granted == 0 && !consent.sources_selected {
         return .Ok((path, PORTAL_RESPONSE_CANCELLED, 0u32, false))
     }
-    let clip = s.clipboard_requested && clipboard_allowed && granted != 0
+    let clip = consent.clipboard_requested && clipboard_allowed && granted != 0
     s.granted_devices = granted
     s.clipboard_granted = clip
-    s.pw_node_id = pw_node_id
+    s.pw_node_id = if consent.sources_selected { pw_node_id } else { 0u32 }
     s.started = true
     p.sessions.insert(path.clone(), s)
     .Ok((path, PORTAL_RESPONSE_SUCCESS, granted, clip))
