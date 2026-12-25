@@ -50,8 +50,9 @@ function isInDocument(el) {
 }
 
 class El {
-  constructor(tag) {
+  constructor(tag, namespaceURI = 'http://www.w3.org/1999/xhtml') {
     this.tagName = tag;
+    this.namespaceURI = namespaceURI;
     this.children = [];
     this.parentElement = null;
     const props = {};
@@ -87,7 +88,10 @@ class El {
        stub that accepted it hid the lock box's call-before-append bug. */
     this._connected = false;
   }
-  setAttribute(name, value) { this.attrs[name] = String(value); }
+  setAttribute(name, value) {
+    this.attrs[name] = String(value);
+    if (name === 'class') this.className = value;
+  }
   getAttribute(name) { return this.attrs[name] ?? null; }
   removeAttribute(name) { delete this.attrs[name]; }
   focus() {
@@ -110,6 +114,24 @@ class El {
   }
   get className() { return [...this._classes].join(' '); }
   set className(v) { this._classes = new Set(String(v).split(/\s+/).filter(Boolean)); }
+  /* Whether this element matches a simple selector (a tag, `.class` or `*`),
+     or any of a comma-separated list. Enough for the wallpaper sampler's
+     strip list and its canvas search. */
+  matches(sel) {
+    return String(sel).split(',').some((part) => {
+      const want = part.trim();
+      if (!want) return false;
+      if (want === '*') return true;
+      if (want.startsWith('.')) return this._classes.has(want.slice(1));
+      return this.tagName === want;
+    });
+  }
+  closest(sel) {
+    for (let el = this; el; el = el.parentElement) {
+      if (el.matches?.(sel)) return el;
+    }
+    return null;
+  }
   get classList() {
     const self = this;
     return {
@@ -193,6 +215,17 @@ class El {
     };
     return walk(this);
   }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (el) => {
+      for (const c of el.children) {
+        if (c.matches(sel)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
   getBoundingClientRect() {
     /* Overridable per element, so a test can place a window off the edge of
      * its output and check what gets clipped. */
@@ -200,7 +233,18 @@ class El {
       { left: 0, top: 0, width: 1920, height: 1050 };
     return { ...r, x: r.left, y: r.top };
   }
-  cloneNode() { return buildDesktop(); }
+  cloneNode(deep = false) {
+    const copy = new El(this.tagName, this.namespaceURI);
+    copy._classes = new Set(this._classes);
+    copy.hidden = this.hidden;
+    copy.textContent = this.textContent;
+    copy.attrs = { ...this.attrs };
+    copy.dataset = { ...this.dataset };
+    if (deep) {
+      for (const child of this.children) copy.append(child.cloneNode(true));
+    }
+    return copy;
+  }
 }
 
 function buildDesktop() {
@@ -437,6 +481,7 @@ global.document = {
     'window-template': windowTemplate,
   }[id]),
   createElement: (tag) => new El(tag),
+  createElementNS: (ns, tag) => new El(tag, ns),
   /* Listeners on the document itself, which the shell uses for the things
      that hold for the whole desktop rather than for one element — the
      right-click menu it turns off. Recorded so a test can fire one. */
@@ -11482,6 +11527,71 @@ if (mode === 'scrolling') {
   }
 }
 
+/* --- wallpaper sampling strips furniture before inlining styles --------
+ *
+ * sampleWallpaper rasterises a clone of the desktop with the windows and bar
+ * stripped out. Inlining computed styles is the expensive part — a property
+ * read per node — so it must run over what survives the strip, not over
+ * windows and bar modules that are removed straight afterwards. The clone is
+ * matched to the live tree by document order, so the strip and the live crawl
+ * have to agree on which subtrees are gone. ------------------------------ */
+{
+  const sample = globalThis.sampleWallpaper;
+  const hasSample = typeof sample === 'function';
+  const root = new El('main');
+  root.clientWidth = 64;
+  root.clientHeight = 32;
+  const windows = new El('div');
+  windows.className = 'windows';
+  const win = new El('div');
+  win.className = 'window';
+  windows.append(win);
+  const bg = new El('div');
+  bg.className = 'wallpaper';
+  const bgChild = new El('div');
+  bgChild.className = 'gradient';
+  bg.append(bgChild);
+  const bar = new El('div');
+  bar.className = 'bar';
+  const barChild = new El('span');
+  barChild.className = 'module';
+  bar.append(barChild);
+  root.append(windows, bg, bar);
+
+  const styled = [];
+  const computed = {
+    [Symbol.iterator]: function* () { yield 'color'; },
+    getPropertyValue: (p) => (p === 'color' ? 'rgb(1, 2, 3)' : ''),
+  };
+  const realGetComputedStyle = global.getComputedStyle;
+  const realRasterizeClone = globalThis.rasterizeClone;
+  let captured = null;
+  global.getComputedStyle = (el) => { styled.push(el); return computed; };
+  globalThis.rasterizeClone = (clone) => {
+    captured = clone;
+    return Promise.resolve({ apl: 0, drive50: 0, over25: 0, max: 0 });
+  };
+  if (hasSample) sample(root).catch(() => {});
+
+  check('sampling queries computed styles only for the wallpaper subtree',
+    hasSample && styled.length === 3
+    && styled.includes(root) && styled.includes(bg) && styled.includes(bgChild));
+  check('stripped furniture is not style-inlined',
+    hasSample && !styled.includes(windows) && !styled.includes(win)
+    && !styled.includes(bar) && !styled.includes(barChild));
+  check('the rasterised clone has the furniture removed',
+    hasSample && captured !== null
+    && captured.querySelector('.windows') === null
+    && captured.querySelector('.bar') === null);
+  check('what survives the strip still gets its computed styles',
+    hasSample && captured?.querySelector('.gradient')
+      ?.style.getPropertyValue('color') === 'rgb(1, 2, 3)');
+
+  if (realGetComputedStyle === undefined) delete global.getComputedStyle;
+  else global.getComputedStyle = realGetComputedStyle;
+  globalThis.rasterizeClone = realRasterizeClone;
+}
+
 /* --- the panel-drive bar widget ----------------------------------------
  *
  * Opt-in via bar_items ("panel"): it samples each output's wallpaper on a slow
@@ -11579,6 +11689,9 @@ if (mode === 'scrolling') {
     hasSpark && el.textContent.includes('31.0%')
     && sparkOf()?.tagName === 'svg'
     && lineOf()?.tagName === 'polyline');
+  check('the sparkline SVG and polyline are created in the SVG namespace',
+    hasSpark && sparkOf()?.namespaceURI === 'http://www.w3.org/2000/svg'
+    && lineOf()?.namespaceURI === 'http://www.w3.org/2000/svg');
   const pts = hasSpark ? (lineOf()?.getAttribute('points') ?? '') : '';
   const pairs = pts === '' ? []
     : pts.split(' ').map((p) => p.split(',').map(Number));
@@ -11691,6 +11804,78 @@ if (mode === 'scrolling') {
     check('removing the module again stops it', sh.panelWidgetTimerForTest === null);
   }
 
+  global.setInterval = realSetInterval;
+  global.clearInterval = realClearInterval;
+  globalThis.sampleWallpaper = realSample;
+}
+
+/* --- a hidden bar stops the panel widget timer ---------------------------
+ *
+ * barOnScreen() already gates the clock and weather timers: a bar that is
+ * toggled off, auto-hidden, or covered by a fullscreen window has nothing to
+ * update. The panel module stays in the DOM through all of that, so a widget
+ * that only checked for the module kept sampling and redrawing its wallpaper
+ * every five seconds. Treating an off-screen bar as not a target pauses the
+ * interval until the bar is revealed again. ------------------------------- */
+{
+  const sh = globalThis.__shell;
+  const out = sh.outputs.get('DP-1');
+  const hasApi = Boolean(out) && typeof sh.syncPanelWidget === 'function';
+  const realSample = globalThis.sampleWallpaper;
+  const realSetInterval = global.setInterval;
+  const realClearInterval = global.clearInterval;
+  let started = 0;
+  let cleared = 0;
+  globalThis.sampleWallpaper = () => Promise.resolve({ apl: 0.01, max: 0.4, drive50: 0, over25: 0 });
+  global.setInterval = () => { started++; return 800 + started; };
+  global.clearInterval = () => { cleared++; };
+  const hadHidden = Boolean(out?.el.classList.contains('bar-hidden'));
+  const hadFullscreen = Boolean(out?.el.classList.contains('has-fullscreen'));
+  let visibleArmed = false;
+  let hiddenPaused = false;
+  let hiddenTargetGone = false;
+  let revealRearmed = false;
+  let revealTargetBack = false;
+  let fullscreenPaused = false;
+  let fullscreenTargetGone = false;
+  if (hasApi) {
+    out.el.classList.remove('bar-hidden');
+    out.el.classList.remove('has-fullscreen');
+    out.modules.panel = document.createElement('span');
+    sh.syncPanelWidget();
+    visibleArmed = sh.panelWidgetTimerForTest !== null && started === 1;
+    out.el.classList.add('bar-hidden');
+    const clearedBefore = cleared;
+    sh.syncPanelWidget();
+    hiddenPaused = sh.panelWidgetTimerForTest === null && cleared === clearedBefore + 1;
+    hiddenTargetGone = !sh.panelWidgetOutputs().some((o) => o.name === 'DP-1');
+    out.el.classList.remove('bar-hidden');
+    const startsBefore = started;
+    sh.syncPanelWidget();
+    revealRearmed = sh.panelWidgetTimerForTest !== null && started === startsBefore + 1;
+    revealTargetBack = sh.panelWidgetOutputs().some((o) => o.name === 'DP-1');
+    out.el.classList.add('has-fullscreen');
+    const clearedFull = cleared;
+    sh.syncPanelWidget();
+    fullscreenPaused = sh.panelWidgetTimerForTest === null && cleared === clearedFull + 1;
+    fullscreenTargetGone = !sh.panelWidgetOutputs().some((o) => o.name === 'DP-1');
+    out.el.classList.remove('has-fullscreen');
+    sh.syncPanelWidget();
+    delete out.modules.panel;
+    sh.syncPanelWidget();
+  }
+  check('the panel widget arms on a visible bar', hasApi && visibleArmed);
+  check('a hidden bar pauses the panel widget timer', hasApi && hiddenPaused);
+  check('and is not a panel widget target while hidden', hasApi && hiddenTargetGone);
+  check('revealing the bar re-arms the panel widget timer',
+    hasApi && revealRearmed && revealTargetBack);
+  check('a fullscreen bar pauses the panel widget timer', hasApi && fullscreenPaused);
+  check('and is not a panel widget target under fullscreen',
+    hasApi && fullscreenTargetGone);
+  if (out) {
+    out.el.classList.toggle('bar-hidden', hadHidden);
+    out.el.classList.toggle('has-fullscreen', hadFullscreen);
+  }
   global.setInterval = realSetInterval;
   global.clearInterval = realClearInterval;
   globalThis.sampleWallpaper = realSample;
