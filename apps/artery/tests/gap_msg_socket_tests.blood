@@ -1,0 +1,344 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security and gap tests for `apps/artery/msg/socket.blood` socket validation and discovery.
+namespace artery.tests
+
+priv fn remove_gap_msg_dir_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn close_gap_msg_fd(fd: i32) needs { artery.sys.ArterySys } {
+    if fd >= 0 {
+        let _ = artery.sys.ArterySys.fd_close(fd)
+    }
+}
+
+priv fn bind_gap_msg_socket(path: str) -> i32 needs { artery.sys.ArterySys } {
+    let fd = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return -1 }
+        artery.sys.ArterySys.unix_listen(cp, 16, 1)
+    }
+    assert fd >= 0
+    fd
+}
+
+priv fn chmod_gap_msg(path: str, octal_mode: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("chmod")
+    cmd.args = [octal_mode.clone(), path.clone()]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn expect_discovered_named(res: Result<artery.msg.socket.Discovered, str>, expected: str) {
+    match res {
+        .Ok(.Named(p)) => assert p == expected,
+        _ => assert false,
+    }
+}
+
+priv fn expect_discovered_newest(res: Result<artery.msg.socket.Discovered, str>, expected: str) {
+    match res {
+        .Ok(.Newest(p)) => assert p == expected,
+        _ => assert false,
+    }
+}
+
+/// Wraps the outer Fs and fails `stat` for one chosen socket path (to exercise stat-failure skipping).
+priv layer GapMsgFailStatFs(move fail_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == fail_path {
+            fail std.sys.io_of(5, path)
+        }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+/// Wraps the outer Fs and lists directory entries in reverse name order (`viewport-*` before `artery-*`).
+priv layer GapMsgReverseListFs: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let entries = std.sys.Fs.list(dir)?
+        entries.sort_by { (a, b) -> Ordering => b.name.cmp(a.name) }
+        entries
+    }
+    ..
+}
+
+test "gap_msg_socket validate_socket rejects NUL symlink regular file 0644 mode and missing path" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("gap-msg-validate")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer remove_gap_msg_dir_quiet(dir.path)
+
+        // Valid 0600 socket baseline.
+        let good_path = std.path.join(dir.path, "artery-good.sock")
+        let good_fd = bind_gap_msg_socket(good_path)
+        defer close_gap_msg_fd(good_fd)
+        assert artery.msg.socket.validate_socket(good_path) is .Ok(())
+
+        // Embedded NUL is rejected before reaching lstat.
+        let nul_buf = std.bytes.Bytes.new()
+        nul_buf.push_str(good_path)
+        nul_buf.push_byte(0u8)
+        nul_buf.push_str(".sock")
+        let nul_res = artery.msg.socket.validate_socket(nul_buf.to_str() ?? "")
+        assert nul_res is .Err(_)
+        if nul_res is .Err(e) { assert e.contains("NUL") }
+
+        // Symlink to a perfectly valid 0600 socket must still be refused (no-follow check).
+        let link_path = std.path.join(dir.path, "artery-link.sock")
+        std.sys.Fs.symlink(good_path, link_path)?
+        defer cleanup_socket(link_path)
+        let link_res = artery.msg.socket.validate_socket(link_path)
+        assert link_res is .Err(_)
+        if link_res is .Err(e) { assert e.contains("symlink") }
+
+        // Regular file (even with 0600 permissions) is not an AF_UNIX socket.
+        let regular_path = std.path.join(dir.path, "artery-regular.sock")
+        std.sys.Fs.write(regular_path, b"not a socket")?
+        let reg_res = artery.msg.socket.validate_socket(regular_path)
+        assert reg_res is .Err(_)
+        if reg_res is .Err(e) { assert e == "not a socket" }
+
+        // World/group-readable socket mode 0644 (passed as octal string to chmod) reports 0644 octal.
+        let mode_path = std.path.join(dir.path, "artery-badmode.sock")
+        let mode_fd = bind_gap_msg_socket(mode_path)
+        defer close_gap_msg_fd(mode_fd)
+        chmod_gap_msg(mode_path, "0644")?
+        let mode_res = artery.msg.socket.validate_socket(mode_path)
+        assert mode_res is .Err(_)
+        if mode_res is .Err(e) {
+            assert e.contains("0644")
+            assert !e.contains("420")
+            assert e.contains("not 0600")
+        }
+
+        // Missing path fails with stat error.
+        let missing = std.path.join(dir.path, "artery-missing.sock")
+        let miss_res = artery.msg.socket.validate_socket(missing)
+        assert miss_res is .Err(_)
+        if miss_res is .Err(e) { assert e.contains("cannot stat socket") }
+    }
+}
+
+test "gap_msg_socket newest_socket ignores non-matching bad perms and Fs.stat failures and handles empty dirs" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("gap-msg-newest")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer remove_gap_msg_dir_quiet(dir.path)
+
+        // Missing and empty directories yield no socket.
+        assert artery.msg.socket.newest_socket(std.path.join(dir.path, "does-not-exist")) is .None
+        assert artery.msg.socket.newest_socket(dir.path) is .None
+
+        // Non-matching names with valid sockets must never be selected.
+        let other_fd = bind_gap_msg_socket(std.path.join(dir.path, "other.sock"))
+        defer close_gap_msg_fd(other_fd)
+        let prefix_fd = bind_gap_msg_socket(std.path.join(dir.path, "x-artery-ignored.sock"))
+        defer close_gap_msg_fd(prefix_fd)
+        let suffix_path = std.path.join(dir.path, "artery-no-suffix")
+        let suffix_fd = bind_gap_msg_socket(suffix_path)
+        defer close_gap_msg_fd(suffix_fd)
+        assert artery.msg.socket.newest_socket(dir.path) is .None
+
+        // Matching names with regular file or bad 0644 socket mode are skipped.
+        std.sys.Fs.write(std.path.join(dir.path, "artery-regular.sock"), b"impostor")?
+        let badmode_path = std.path.join(dir.path, "viewport-badmode.sock")
+        let badmode_fd = bind_gap_msg_socket(badmode_path)
+        defer close_gap_msg_fd(badmode_fd)
+        chmod_gap_msg(badmode_path, "0644")?
+        assert artery.msg.socket.newest_socket(dir.path) is .None
+
+        // Only a private 0600 socket is eligible.
+        let good_path = std.path.join(dir.path, "artery-good.sock")
+        let good_fd = bind_gap_msg_socket(good_path)
+        defer close_gap_msg_fd(good_fd)
+        assert artery.msg.socket.newest_socket(dir.path) == .Some(good_path.clone())
+
+        // Higher mtime wins over the previous best socket.
+        let newer_path = std.path.join(dir.path, "viewport-newer.sock")
+        let newer_fd = bind_gap_msg_socket(newer_path)
+        defer close_gap_msg_fd(newer_fd)
+        let base_ts = std.time.Timestamp { ns: 1_700_000_000_000_000_000 }
+        let later_ts = std.time.Timestamp { ns: 1_700_000_100_000_000_000 }
+        std.sys.Fs.set_times(good_path, .Omit, .At { value: base_ts })?
+        std.sys.Fs.set_times(newer_path, .Omit, .At { value: later_ts })?
+        assert artery.msg.socket.newest_socket(dir.path) == .Some(newer_path)
+    }
+
+    // Fs.stat failure on a validated socket must skip that entry, not treat it as mtime 0.
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let stat_dir_res = create_runtime_dir("gap-msg-statfail")
+        let .Ok(stat_dir) = stat_dir_res else { assert false; return }
+        defer remove_gap_msg_dir_quiet(stat_dir.path)
+        let stat_path = std.path.join(stat_dir.path, "artery-statfail.sock")
+        let stat_fd = bind_gap_msg_socket(stat_path)
+        defer close_gap_msg_fd(stat_fd)
+        provide { GapMsgFailStatFs(stat_path) } {
+            assert artery.msg.socket.newest_socket(stat_dir.path) is .None
+        }
+    }
+}
+
+test "gap_msg_socket newest_socket prefers basename artery- on mtime tie even under /artery- runtime dir" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, artery.sys.ArterySys } {
+        let base_res = create_runtime_dir("gap-msg-tie")
+        let .Ok(base) = base_res else { assert false; return }
+        defer remove_gap_msg_dir_quiet(base.path)
+
+        // Directory name itself contains "/artery-" so substring checks on full paths are ambiguous.
+        let runtime_dir = std.path.join(base.path, "artery-runtime")
+        std.sys.Fs.create_dir(runtime_dir)?
+
+        let vp_path = std.path.join(runtime_dir, "viewport-wayland-1.sock")
+        let art_path = std.path.join(runtime_dir, "artery-wayland-1.sock")
+        let vp_fd = bind_gap_msg_socket(vp_path)
+        defer close_gap_msg_fd(vp_fd)
+        let art_fd = bind_gap_msg_socket(art_path)
+        defer close_gap_msg_fd(art_fd)
+
+        // Exact mtime tie; outer layer reverses readdir so viewport-* is visited before artery-*.
+        let tie_ts = std.time.Timestamp { ns: 1_700_000_000_000_000_000 }
+        std.sys.Fs.set_times(vp_path, .Omit, .At { value: tie_ts })?
+        std.sys.Fs.set_times(art_path, .Omit, .At { value: tie_ts })?
+
+        provide { GapMsgReverseListFs, artery.sys.ArterySys } {
+            assert artery.msg.socket.newest_socket(runtime_dir) == .Some(art_path)
+        }
+    }
+}
+
+test "gap_msg_socket discover enforces precedence order and refuses unusable explicit display sockets" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("gap-msg-discover")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer remove_gap_msg_dir_quiet(dir.path)
+
+        let explicit_path = std.path.join(dir.path, "custom-explicit.sock")
+        let explicit_fd = bind_gap_msg_socket(explicit_path)
+        defer close_gap_msg_fd(explicit_fd)
+        let vp_env_path = std.path.join(dir.path, "custom-viewport.sock")
+        let vp_env_fd = bind_gap_msg_socket(vp_env_path)
+        defer close_gap_msg_fd(vp_env_fd)
+        let art_disp_path = std.path.join(dir.path, "artery-wayland-9.sock")
+        let art_disp_fd = bind_gap_msg_socket(art_disp_path)
+        let vp_disp_path = std.path.join(dir.path, "viewport-wayland-9.sock")
+        let vp_disp_fd = bind_gap_msg_socket(vp_disp_path)
+        defer close_gap_msg_fd(vp_disp_fd)
+        let fallback_path = std.path.join(dir.path, "artery-fallback.sock")
+        let fallback_fd = bind_gap_msg_socket(fallback_path)
+        defer close_gap_msg_fd(fallback_fd)
+
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", dir.path)
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-9")
+        std.sys.Env.Test.set("VIEWPORT_SOCKET", vp_env_path)
+        std.sys.Env.Test.set("ARTERY_SOCKET", explicit_path)
+
+        // 1. ARTERY_SOCKET beats everything.
+        expect_discovered_named(artery.msg.socket.discover(), explicit_path)
+
+        // 2. VIEWPORT_SOCKET beats WAYLAND_DISPLAY-derived names and newest_socket.
+        std.sys.Env.Test.unset("ARTERY_SOCKET")
+        expect_discovered_named(artery.msg.socket.discover(), vp_env_path)
+
+        // Empty explicit variables are treated as unset.
+        std.sys.Env.Test.set("ARTERY_SOCKET", "")
+        std.sys.Env.Test.set("VIEWPORT_SOCKET", "")
+        expect_discovered_named(artery.msg.socket.discover(), art_disp_path)
+
+        // Explicit env var pointing to an invalid socket fails closed (no silent fallback).
+        std.sys.Env.Test.set("ARTERY_SOCKET", std.path.join(dir.path, "missing-explicit.sock"))
+        assert artery.msg.socket.discover() is .Err(_)
+        std.sys.Env.Test.unset("ARTERY_SOCKET")
+        std.sys.Env.Test.set("VIEWPORT_SOCKET", std.path.join(dir.path, "missing-vp.sock"))
+        assert artery.msg.socket.discover() is .Err(_)
+        std.sys.Env.Test.unset("VIEWPORT_SOCKET")
+
+        // 3. artery-$WAYLAND_DISPLAY.sock preferred over viewport-$WAYLAND_DISPLAY.sock; then 4/5.
+        close_gap_msg_fd(art_disp_fd)
+        cleanup_socket(art_disp_path)
+        expect_discovered_named(artery.msg.socket.discover(), vp_disp_path)
+
+        // Missing WAYLAND_DISPLAY socket (neither exists on disk) falls back to newest_socket.
+        cleanup_socket(vp_disp_path)
+        let newest = artery.msg.socket.newest_socket(dir.path) ?? ""
+        assert !newest.is_empty()
+        expect_discovered_newest(artery.msg.socket.discover(), newest)
+
+        // Unusable explicit WAYLAND_DISPLAY socket present on disk must NOT fall back to newest_socket.
+        std.sys.Fs.write(art_disp_path, b"regular file impostor")?
+        defer cleanup_socket(art_disp_path)
+        assert artery.msg.socket.discover() is .Err(_)
+
+        // No XDG_RUNTIME_DIR and no explicit socket fails with no /tmp fallback.
+        std.sys.Env.Test.unset("XDG_RUNTIME_DIR")
+        std.sys.Env.Test.unset("WAYLAND_DISPLAY")
+        assert artery.msg.socket.discover() is .Err(_)
+    }
+}
+
+test "gap_msg_socket discover rejects WAYLAND_DISPLAY traversal even to a valid outside socket" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, artery.sys.ArterySys } {
+        let base_res = create_runtime_dir("gap-msg-traversal")
+        let .Ok(base) = base_res else { assert false; return }
+        defer remove_gap_msg_dir_quiet(base.path)
+
+        let runtime_dir = std.path.join(base.path, "runtime")
+        let artery_subdir = std.path.join(runtime_dir, "artery-x")
+        std.sys.Fs.make_dir_all(artery_subdir)?
+
+        // Resolves to `<base>/evil.sock` via `<runtime>/artery-x/../../evil.sock`.
+        let outside_sock = std.path.join(base.path, "evil.sock")
+        let outside_fd = bind_gap_msg_socket(outside_sock)
+        defer close_gap_msg_fd(outside_fd)
+        assert artery.msg.socket.validate_socket(outside_sock) is .Ok(())
+
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", runtime_dir)
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "x/../../evil")
+        let traversal = artery.msg.socket.discover()
+        assert traversal is .Err(_)
+        if traversal is .Err(e) { assert e.contains("WAYLAND_DISPLAY") }
+
+        // Other slash / dot-dot / backslash-style dot components are rejected as well.
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "../evil")
+        assert artery.msg.socket.discover() is .Err(_)
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland..evil")
+        assert artery.msg.socket.discover() is .Err(_)
+
+        // Sanity: a safe single-component display name is accepted.
+        let safe_path = std.path.join(runtime_dir, "artery-wayland-4.sock")
+        let safe_fd = bind_gap_msg_socket(safe_path)
+        defer close_gap_msg_fd(safe_fd)
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-4")
+        expect_discovered_named(artery.msg.socket.discover(), safe_path)
+    }
+}
+
+test "gap_msg_socket authenticate_peer rejects bad fds and accepts same-process socketpair" {
+    provide { artery.sys.ArterySys } {
+        assert artery.msg.socket.authenticate_peer(-1) is .Err(_)
+
+        let pair_res = artery.sys.create_socketpair()
+        let .Ok(pair) = pair_res else { assert false; return }
+        close_gap_msg_fd(pair.b)
+        let closed_res = artery.msg.socket.authenticate_peer(pair.a)
+        // pair.a itself is still open; peer credentials on one end still refer to our process.
+        assert closed_res is .Ok(())
+        close_gap_msg_fd(pair.a)
+
+        // Pipe endpoint has no SO_PEERCRED and must fail authentication.
+        let pipe_res = artery.sys.create_pipe()
+        let .Ok(pipe_pair) = pipe_res else { assert false; return }
+        assert artery.msg.socket.authenticate_peer(pipe_pair.a) is .Err(_)
+        close_gap_msg_fd(pipe_pair.a)
+        close_gap_msg_fd(pipe_pair.b)
+
+        // Live bidirectional same-process socketpair authenticates via SO_PEERCRED and /proc exe.
+        let live_res = artery.sys.create_socketpair()
+        let .Ok(live) = live_res else { assert false; return }
+        defer close_gap_msg_fd(live.a)
+        defer close_gap_msg_fd(live.b)
+        assert artery.msg.socket.authenticate_peer(live.a) is .Ok(())
+        assert artery.msg.socket.authenticate_peer(live.b) is .Ok(())
+    }
+}
