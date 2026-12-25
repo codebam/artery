@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -822,9 +823,10 @@ typedef struct MemStream {
 
 static size_t mem_read(void *ptr, size_t size, size_t nmemb, void *ds) {
     MemStream *ms = (MemStream *)ds;
-    if (size == 0 || nmemb == 0) return 0;
-    size_t total = size * nmemb;
+    if (size == 0 || nmemb == 0 || ms->pos >= ms->len) return 0;
     size_t rem = ms->len - ms->pos;
+    if (nmemb > SIZE_MAX / size) nmemb = rem / size;
+    size_t total = size * nmemb;
     if (total > rem) total = (rem / size) * size;
     if (total > 0) {
         memcpy(ptr, ms->data + ms->pos, total);
@@ -835,12 +837,23 @@ static size_t mem_read(void *ptr, size_t size, size_t nmemb, void *ds) {
 
 static int mem_seek(void *ds, int64_t offset, int whence) {
     MemStream *ms = (MemStream *)ds;
-    int64_t target = 0;
-    if (whence == SEEK_SET) target = offset;
-    else if (whence == SEEK_CUR) target = (int64_t)ms->pos + offset;
-    else if (whence == SEEK_END) target = (int64_t)ms->len + offset;
+    uint64_t base = 0;
+    if (whence == SEEK_SET) base = 0;
+    else if (whence == SEEK_CUR) base = (uint64_t)ms->pos;
+    else if (whence == SEEK_END) base = (uint64_t)ms->len;
     else return -1;
-    if (target < 0 || (uint64_t)target > (uint64_t)ms->len) return -1;
+    if (base > (uint64_t)ms->len) return -1;
+    uint64_t target = 0;
+    if (offset >= 0) {
+        uint64_t uoff = (uint64_t)offset;
+        if (uoff > (uint64_t)ms->len - base) return -1;
+        target = base + uoff;
+    } else {
+        uint64_t back = 0u - (uint64_t)offset;
+        if (back > base) return -1;
+        target = base - back;
+    }
+    if (target > (uint64_t)ms->len || target > (uint64_t)SIZE_MAX) return -1;
     ms->pos = (size_t)target;
     return 0;
 }
@@ -892,6 +905,8 @@ static int ensure_vorbisfile(void) {
     void *p_read = dlsym(g_vf.handle, "ov_read_float");
     void *p_clear = dlsym(g_vf.handle, "ov_clear");
     if (!p_open || !p_info || !p_read || !p_clear) {
+        dlclose(g_vf.handle);
+        g_vf.handle = NULL;
         g_vf.failed = 1;
         pthread_mutex_unlock(&g_vf_lock);
         return 0;
@@ -920,7 +935,7 @@ int32_t artery_pw_decode_vorbis(
     if (!ensure_vorbisfile()) return -2;
 
     // OggVorbis_File is ~840 bytes on x86_64; allocate generous opaque storage.
-    uint8_t vf_storage[2048];
+    _Alignas(max_align_t) uint8_t vf_storage[2048];
     memset(vf_storage, 0, sizeof(vf_storage));
     MemStream ms = { encoded, encoded_len, 0 };
     OvCallbacks cb = { mem_read, mem_seek, mem_close, mem_tell };
@@ -928,14 +943,20 @@ int32_t artery_pw_decode_vorbis(
         return -1;
     }
     OvInfo *info = g_vf.ov_info(vf_storage, -1);
-    if (!info || info->channels <= 0 || info->rate <= 0) {
+    if (!info || info->channels <= 0 || info->channels > 16 ||
+        info->rate <= 0 || (uint64_t)info->rate > (uint64_t)UINT32_MAX) {
         g_vf.ov_clear(vf_storage);
         return -1;
     }
     uint32_t ch = (uint32_t)info->channels;
     uint32_t rate = (uint32_t)info->rate;
+    if (ch == 0u || max_samples == 0u) {
+        g_vf.ov_clear(vf_storage);
+        return -1;
+    }
 
-    size_t cap = 16384;
+    size_t limit = (size_t)max_samples;
+    size_t cap = limit < 16384u ? limit : 16384u;
     size_t len = 0;
     float *pcm = (float *)malloc(cap * sizeof(float));
     if (!pcm) {
@@ -947,20 +968,42 @@ int32_t artery_pw_decode_vorbis(
         float **ch_bufs = NULL;
         long frames = g_vf.ov_read_float(vf_storage, &ch_bufs, 4096, &bitstream);
         if (frames == 0) break;
-        if (frames < 0) {
+        if (frames < 0 || !ch_bufs) {
+            free(pcm);
+            g_vf.ov_clear(vf_storage);
+            return -1;
+        }
+        // Re-query info for the reported bitstream: chained links may change ch/rate.
+        OvInfo *cur = g_vf.ov_info(vf_storage, bitstream);
+        if (!cur || cur->channels <= 0 || cur->channels > 16 ||
+            (uint32_t)cur->channels != ch || cur->rate <= 0 ||
+            (uint64_t)cur->rate != (uint64_t)rate ||
+            (uint64_t)frames > (uint64_t)SIZE_MAX / (uint64_t)ch) {
             free(pcm);
             g_vf.ov_clear(vf_storage);
             return -1;
         }
         size_t add = (size_t)frames * (size_t)ch;
-        if (len + add > (size_t)max_samples) {
+        if (len > limit || add > limit - len) {
             free(pcm);
             g_vf.ov_clear(vf_storage);
             return -1;
         }
-        if (len + add > cap) {
-            size_t new_cap = cap * 2;
-            while (new_cap < len + add) new_cap *= 2;
+        size_t needed = len + add;
+        if (needed > cap) {
+            size_t new_cap = cap;
+            while (new_cap < needed) {
+                if (new_cap > limit / 2u) {
+                    new_cap = limit;
+                    break;
+                }
+                new_cap *= 2u;
+            }
+            if (new_cap < needed || new_cap > SIZE_MAX / sizeof(float)) {
+                free(pcm);
+                g_vf.ov_clear(vf_storage);
+                return -1;
+            }
             float *grown = (float *)realloc(pcm, new_cap * sizeof(float));
             if (!grown) {
                 free(pcm);
@@ -977,7 +1020,7 @@ int32_t artery_pw_decode_vorbis(
         }
     }
     g_vf.ov_clear(vf_storage);
-    if (len == 0) {
+    if (len == 0 || len > UINT32_MAX) {
         free(pcm);
         return -1;
     }
