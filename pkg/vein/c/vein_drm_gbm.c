@@ -1120,6 +1120,15 @@ int32_t vein_drm_atomic_modeset_commit(
     uint32_t p_plane_cw = find_prop_id(ctx->fd, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
     uint32_t p_plane_ch = find_prop_id(ctx->fd, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
 
+    if (p_conn_crtc == 0u || p_crtc_active == 0u || p_crtc_mode == 0u ||
+        p_plane_fb == 0u || p_plane_crtc == 0u ||
+        p_plane_sx == 0u || p_plane_sy == 0u || p_plane_sw == 0u || p_plane_sh == 0u ||
+        p_plane_cx == 0u || p_plane_cy == 0u || p_plane_cw == 0u || p_plane_ch == 0u) {
+        drmModeDestroyPropertyBlob(ctx->fd, mode_blob);
+        drmModeAtomicFree(req);
+        return -ENOTSUP;
+    }
+
     drmModeAtomicAddProperty(req, connector_id, p_conn_crtc, crtc_id);
     drmModeAtomicAddProperty(req, crtc_id, p_crtc_active, 1u);
     drmModeAtomicAddProperty(req, crtc_id, p_crtc_mode, mode_blob);
@@ -1572,6 +1581,13 @@ static CursorBuf *ensure_crtc_cursor(VeinDrmCtx *ctx, uint32_t crtc_id, int *out
     return cb;
 }
 
+static int32_t cursor_pos_minus_hot(int32_t pos, int32_t hot) {
+    int64_t d = (int64_t)pos - (int64_t)hot;
+    if (d < (int64_t)INT32_MIN) return INT32_MIN;
+    if (d > (int64_t)INT32_MAX) return INT32_MAX;
+    return (int32_t)d;
+}
+
 int32_t vein_drm_set_cursor_image(
     uint64_t drm_id,
     uint32_t crtc_id,
@@ -1583,6 +1599,7 @@ int32_t vein_drm_set_cursor_image(
 ) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || ctx->fd < 0 || crtc_id == 0u) return -EINVAL;
+    if (bgra && width != 0u && height != 0u && (size_t)width > SIZE_MAX / 4u) return -EINVAL;
     CursorBuf *cb = ensure_crtc_cursor(ctx, crtc_id, NULL);
     if (!cb) return -ENODEV;
 
@@ -1594,6 +1611,7 @@ int32_t vein_drm_set_cursor_image(
     } else {
         uint32_t cw = width < cb->w ? width : cb->w;
         uint32_t ch = height < cb->h ? height : cb->h;
+        if ((size_t)cw > SIZE_MAX / 4u || (size_t)width > SIZE_MAX / 4u) return -EINVAL;
         size_t copy_bytes = (size_t)cw * 4u;
         size_t src_stride = (size_t)width * 4u;
         for (uint32_t y = 0; y < ch; y++) {
@@ -1621,7 +1639,9 @@ int32_t vein_drm_set_cursor_image(
     }
     cursor_crtc_mark_set(ctx, crtc_id);
     if (cb->has_pos) {
-        (void)drmModeMoveCursor(ctx->fd, crtc_id, cb->last_x - cb->hot_x, cb->last_y - cb->hot_y);
+        (void)drmModeMoveCursor(ctx->fd, crtc_id,
+            cursor_pos_minus_hot(cb->last_x, cb->hot_x),
+            cursor_pos_minus_hot(cb->last_y, cb->hot_y));
     }
     return 0;
 }
@@ -1643,8 +1663,8 @@ int32_t vein_drm_move_cursor(uint64_t drm_id, uint32_t crtc_id, int32_t x, int32
     cb->last_x = x;
     cb->last_y = y;
     cb->has_pos = 1;
-    int32_t mx = x - cb->hot_x;
-    int32_t my = y - cb->hot_y;
+    int32_t mx = cursor_pos_minus_hot(x, cb->hot_x);
+    int32_t my = cursor_pos_minus_hot(y, cb->hot_y);
     if (!cursor_crtc_is_set(ctx, crtc_id)) {
         int rc = drmModeSetCursor2(ctx->fd, crtc_id, cb->handle, cb->w, cb->h, cb->hot_x, cb->hot_y);
         if (rc != 0) {
@@ -2197,7 +2217,41 @@ uint64_t vein_gbm_bo_create(
     memset(out_export, 0, sizeof(*out_export));
     for (uint32_t i = 0; i < VEIN_MAX_DMABUF_PLANES; i++) out_export->fds[i] = -1;
 
+    int nplanes = gbm_bo_get_plane_count(bo);
+    if (nplanes < 1 || nplanes > (int)VEIN_MAX_DMABUF_PLANES) {
+        gbm_bo_destroy(bo);
+        return 0u;
+    }
+
+    for (int i = 0; i < nplanes; i++) {
+        int fd = gbm_bo_get_fd_for_plane(bo, i);
+        uint32_t stride = gbm_bo_get_stride_for_plane(bo, i);
+        if (fd >= 0) {
+            int fflags = fcntl(fd, F_GETFD);
+            if (fflags < 0 || fcntl(fd, F_SETFD, fflags | FD_CLOEXEC) != 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+        if (fd < 0 || stride == 0u) {
+            if (fd >= 0) close(fd);
+            for (int j = 0; j < i; j++) {
+                if (out_export->fds[j] >= 0) close(out_export->fds[j]);
+                out_export->fds[j] = -1;
+            }
+            gbm_bo_destroy(bo);
+            memset(out_export, 0, sizeof(*out_export));
+            for (uint32_t j = 0; j < VEIN_MAX_DMABUF_PLANES; j++) out_export->fds[j] = -1;
+            return 0u;
+        }
+        out_export->fds[i] = (int32_t)fd;
+        out_export->strides[i] = stride;
+        out_export->offsets[i] = gbm_bo_get_offset(bo, i);
+    }
+
+    if (ctx->next_bo_id == 0u) ctx->next_bo_id = 1u;
     uint64_t handle = ctx->next_bo_id++;
+    if (ctx->next_bo_id == 0u) ctx->next_bo_id = 1u;
     ctx->bos[slot].id = handle;
     ctx->bos[slot].bo = bo;
 
@@ -2206,15 +2260,7 @@ uint64_t vein_gbm_bo_create(
     out_export->height = gbm_bo_get_height(bo);
     out_export->format = gbm_bo_get_format(bo);
     out_export->modifier = gbm_bo_get_modifier(bo);
-    int nplanes = gbm_bo_get_plane_count(bo);
-    if (nplanes < 0) nplanes = 0;
-    if (nplanes > (int)VEIN_MAX_DMABUF_PLANES) nplanes = (int)VEIN_MAX_DMABUF_PLANES;
     out_export->num_planes = (uint32_t)nplanes;
-    for (int i = 0; i < nplanes; i++) {
-        out_export->fds[i] = (int32_t)gbm_bo_get_fd_for_plane(bo, i);
-        out_export->strides[i] = gbm_bo_get_stride_for_plane(bo, i);
-        out_export->offsets[i] = gbm_bo_get_offset(bo, i);
-    }
     return handle;
 }
 
@@ -2279,6 +2325,7 @@ void vein_drm_syncobj_destroy(uint64_t drm_id, uint32_t handle) {
 int32_t vein_drm_syncobj_wait(uint64_t drm_id, uint32_t handle, uint64_t point, int64_t timeout_ms) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || ctx->fd < 0 || handle == 0u) return -1;
+    if (timeout_ms < 0) return -EINVAL;
     struct timespec ts;
     memset(&ts, 0, sizeof(ts));
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -2306,8 +2353,8 @@ int32_t vein_drm_syncobj_wait(uint64_t drm_id, uint32_t handle, uint64_t point, 
         NULL
     );
     if (rc == 0) return 0;
-    if (errno == ETIME) return 1;
-    return -1;
+    if (rc == -ETIME || errno == ETIME) return 1;
+    return -(errno ? errno : EIO);
 }
 
 int32_t vein_drm_syncobj_wait_poll(uint64_t drm_id, uint32_t handle, uint64_t point) {
