@@ -797,3 +797,188 @@ test "event_all_48_variants_round_trip_no_nulls" {
     }
     assert seen.len() == 48
 }
+
+// ---------------------------------------------------------------------------
+// Security hardening regressions: HTML breakout, URL controls/port 0,
+// non-finite bezier, CssGaps overflow/sign, and Secret invariants.
+// ---------------------------------------------------------------------------
+
+test "js_string_literal_escapes_lt_against_script_breakout" {
+    let lit: str = string_literal("</script><script>alert(1)</script><!--")
+    assert !lit.contains("<")
+    assert !lit.contains("</script>")
+    assert lit.contains("\\u003c/script>")
+    assert lit == "\"\\u003c/script>\\u003cscript>alert(1)\\u003c/script>\\u003c!--\""
+
+    let d: str = dispatch("</script><script>alert(1)</script>")
+    assert !d.contains("<")
+    assert !d.contains("</script>")
+
+    let script: str = bridge_script("tok</script>", "", "", "")
+    assert !script.contains("tok</script>")
+    assert script.contains("\"tok\\u003c/script>\"")
+}
+
+test "js_local_shell_url_rejects_ascii_controls_and_port_zero" {
+    let port_zero: [str; 6] = [
+        "http://localhost:0/",
+        "http://localhost:00/",
+        "https://127.0.0.1:0/shell",
+        "http://[::1]:0",
+        "https://[::1]:000/",
+        "file://localhost:0/shell/index.html",
+    ]
+    for i in 0..6 {
+        assert !is_local_shell_url(port_zero[i])
+        assert !shell_url_allowed(port_zero[i])
+        assert !shell_url_allowed_with(port_zero[i], false)
+    }
+
+    let controls: [str; 10] = [
+        "\thttp://localhost:8080/",
+        "\nhttp://localhost:8080/",
+        "http://localhost:8080/\n",
+        "http://localhost:8080/\r\n",
+        "http://local\u{1}host:8080/",
+        "http://localhost:8080/\u{0}",
+        "http://localhost:8080/\u{7f}",
+        "http://localhost:\t8080/",
+        "file:///tmp/\u{1f}shell.html",
+        "file://localhost/\u{0b}index.html",
+    ]
+    for i in 0..10 {
+        assert !is_local_shell_url(controls[i])
+    }
+
+    assert is_local_shell_url("http://localhost:1/")
+    assert is_local_shell_url("http://localhost:65535/")
+    assert is_local_shell_url("http://localhost/")
+}
+
+priv fn decode_motion_bezier_ok(raw: str) -> bool {
+    let res: Result<Motion, std.json.Bad> = try {
+        .Ok(std.json.decode<Motion>(raw)?)
+    } catch {
+        b => .Err(b)
+    }
+    res is .Ok(_)
+}
+
+priv fn decode_motion_category_bezier_ok(raw: str) -> bool {
+    let res: Result<MotionCategory, std.json.Bad> = try {
+        .Ok(std.json.decode<MotionCategory>(raw)?)
+    } catch {
+        b => .Err(b)
+    }
+    res is .Ok(_)
+}
+
+test "read_opt_bezier_rejects_nan_and_infinity" {
+    let good: Motion = std.json.decode<Motion>(r#"{"bezier":[0.25,0.1,0.25,1.0]}"#)?
+    assert good.bezier == .Some([0.25, 0.1, 0.25, 1.0])
+
+    let bad: [str; 5] = [
+        r#"{"bezier":[0.25,1e400,0.25,1.0]}"#,
+        r#"{"bezier":[-1e400,0,1,1]}"#,
+        r#"{"bezier":[0,0,1e999,1]}"#,
+        r#"{"bezier":[0,NaN,1,1]}"#,
+        r#"{"bezier":[Infinity,0,1,1]}"#,
+    ]
+    for i in 0..5 {
+        assert !decode_motion_bezier_ok(bad[i])
+        assert !decode_motion_category_bezier_ok(bad[i])
+    }
+    assert decode_motion_bezier_ok(r#"{"bezier":null}"#)
+    assert decode_motion_category_bezier_ok(r#"{"windows":{"bezier":[0.1,0.2,0.3,0.4]}}"#)
+}
+
+priv fn css_gaps_raw_ok(raw: str) -> bool {
+    let res: Result<CssGaps, str> = try {
+        .Ok(std.json.decode<CssGaps>(raw)?)
+    } catch {
+        b => .Err(b.format())
+    }
+    if res is .Err(_) { return false }
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        .Ok(std.json.Value.parse(raw)?)
+    } catch {
+        b => .Err(b)
+    }
+    match parsed {
+        .Ok(v) => CssGaps.from_json_value(v) is .Ok(_),
+        .Err(_) => false,
+    }
+}
+
+test "css_gaps_rejects_overflow_wrap_and_negative_values" {
+    let bad: [str; 10] = [
+        "4294967297",
+        "2147483648",
+        "-1",
+        "9223372036854775807",
+        "[4294967297]",
+        "[1,-2]",
+        "[0,2147483648]",
+        "[9999999999999999999]",
+        r#"{"top":4294967296,"right":0,"bottom":0,"left":0}"#,
+        r#"{"top":-5,"right":0,"bottom":0,"left":0}"#,
+    ]
+    for i in 0..10 {
+        assert !css_gaps_raw_ok(bad[i])
+    }
+
+    assert CssGaps.from_json_value(std.json.Value.parse("0")?) == .Ok(CssGaps { top: 0, right: 0, bottom: 0, left: 0 })
+    assert css_gaps_raw_ok("2147483647")
+    assert css_gaps_raw_ok("[0,2147483647]")
+    assert css_gaps_raw_ok(r#"{"top":0,"right":2147483647,"bottom":1,"left":2}"#)
+}
+
+test "secret_constant_time_eq_and_exposure_invariants" {
+    assert Secret.new("s3cret") == Secret.new("s3cret")
+    assert !(Secret.new("as3cret") == Secret.new("bs3cret"))
+    assert !(Secret.new("s3cret") == Secret.new("s3creT"))
+    assert !(Secret.new("s3cretX") == Secret.new("s3cretY"))
+    assert !(Secret.new("s3cre") == Secret.new("s3cret"))
+    assert !(Secret.new("s3cret") == Secret.new("s3cre"))
+    assert Secret.new("") == Secret.new("")
+    assert !(Secret.new("") == Secret.new("x"))
+
+    let s: Secret = Secret.new("hunter2")
+    let exposed: str = s.expose()
+    assert exposed == "hunter2"
+    std.text.zeroize(mut exposed)
+    assert exposed.is_empty()
+    s.zeroize()
+    assert s.expose() == ""
+    assert s == Secret.new("")
+
+    // JSON / request serialization never exposes plaintext.
+    assert std.json.encode(Secret.new("hunter2")) == "\"<secret>\""
+    let req: Request = .SessionUnlock { generation: 4, password: Secret.new("hunter2") }
+    assert !req.to_json_line().contains("hunter2")
+    assert req.to_json_line().contains("<secret>")
+    assert !req.redacted_debug().contains("hunter2")
+    assert !"${req}".contains("hunter2")
+
+    // Decode sites own unescaped bytes directly and handle escapes correctly.
+    let decoded: Request = must_parse(r#"{"type":"session.unlock","generation":9,"password":"\u0068unter2"}"#)
+    let .SessionUnlock { generation, password } = decoded else { assert false; return }
+    assert generation == 9
+    assert password.expose() == "hunter2"
+    password.zeroize()
+    assert password.expose() == ""
+
+    // Decode failure messages never interpolate password/string payloads.
+    let err: ParseError = must_parse_err(r#"{"type":"session.unlock","generation":"s3cret-leak","password":"hunter2"}"#)
+    assert !err.message().contains("s3cret-leak")
+    assert !err.message().contains("hunter2")
+
+    let v: std.json.Value = std.json.Value.parse(r#"{"type":"session.unlock","generation":"s3cret-leak","password":"hunter2"}"#)?
+    match Request.from_json_value(v) {
+        .Err(msg) => {
+            assert !msg.contains("s3cret-leak")
+            assert !msg.contains("hunter2")
+        },
+        .Ok(_) => assert false,
+    }
+}
