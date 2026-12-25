@@ -250,6 +250,32 @@ priv fn SelectionState.find_offer_idx(s: SelectionState, offer_id: u64) -> Optio
     .None
 }
 
+priv fn sel_drag_surface_owned(surf_id: u64, client_id: u64) -> bool needs { vein.VeinSys } {
+    if surf_id == 0u64 { return true }
+    let oc = vein.VeinSys.wl_obj_client(surf_id)
+    oc == 0u64 || oc == client_id
+}
+
+priv fn SelectionState.device_client_matches(s: SelectionState, dev_obj: u64, client_id: u64) -> bool needs { vein.VeinSys } {
+    let recorded = s.device_clients.get_cloned(dev_obj) ?? 0u64
+    if recorded != 0u64 {
+        return recorded == client_id
+    }
+    let oc = vein.VeinSys.wl_obj_client(dev_obj)
+    oc == 0u64 || oc == client_id
+}
+
+priv fn SelectionState.owns_source_with_iface(s: SelectionState, src_obj: u64, client_id: u64, expected_iface: u32) -> bool needs { vein.VeinSys } {
+    if src_obj == 0u64 { return true }
+    if s.find_source_idx(src_obj) is .Some(i) {
+        return s.sources[i].client_id == client_id && s.sources[i].iface_idx == expected_iface
+    }
+    let obj_iface = vein.VeinSys.wl_obj_iface(src_obj)
+    if obj_iface != expected_iface { return false }
+    let obj_client = vein.VeinSys.wl_obj_client(src_obj)
+    obj_client != 0u64 && obj_client == client_id
+}
+
 priv fn SelectionState.source_client_id(s: SelectionState, src_obj: u64) -> u64 needs { vein.VeinSys } {
     if src_obj == 0u64 { return 0u64 }
     if s.find_source_idx(src_obj) is .Some(i) {
@@ -392,6 +418,17 @@ pub fn SelectionState.dnd_motion(
     }
     if s.dnd_target_device_id != 0u64 {
         vein.wl.post_event(s.dnd_target_device_id, vein.proto.EV_WL_DATA_DEVICE_LEAVE, [], [])
+        let prev_dev = s.dnd_target_device_id
+        let stale_ids: Vec<u64> = []
+        for o in s.offers {
+            if o.is_dnd && o.device_id == prev_dev {
+                stale_ids.push(o.obj_id)
+            }
+        }
+        for oid in stale_ids {
+            vein.wl.destroy_resource(oid)
+        }
+        s.offers.retain { o => !(o.is_dnd && o.device_id == prev_dev) }
         s.dnd_target_device_id = 0u64
     }
     s.dnd_target_surface_id = target_surface_id
@@ -1085,6 +1122,11 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
         if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION {
             let src = r.args[0].obj_id
             let serial = r.args[1].u
+            if !s.device_client_matches(r.obj_id, r.client_id)
+                || !s.owns_source_with_iface(src, r.client_id, vein.proto.IFACE_WL_DATA_SOURCE)
+            {
+                return true
+            }
             if s.session_locked {
                 s.cancel_owned_source(src, r.client_id)
                 return true
@@ -1116,6 +1158,13 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             let origin = r.args[1].obj_id
             let icon = r.args[2].obj_id
             let serial = r.args[3].u
+            if !s.device_client_matches(r.obj_id, r.client_id)
+                || !s.owns_source_with_iface(src, r.client_id, vein.proto.IFACE_WL_DATA_SOURCE)
+                || !sel_drag_surface_owned(origin, r.client_id)
+                || !sel_drag_surface_owned(icon, r.client_id)
+            {
+                return true
+            }
             if s.session_locked {
                 s.cancel_owned_source(src, r.client_id)
                 return true
@@ -1245,6 +1294,24 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
                 s.emit_dnd_action_events(oi)
             }
         } else if r.opcode == vein.proto.REQ_WL_DATA_OFFER_DESTROY {
+            if s.find_offer_idx(r.obj_id) is .Some(oi) {
+                let o = s.offers[oi]
+                if o.is_dnd && s.dnd_target_device_id != 0u64 && o.device_id == s.dnd_target_device_id {
+                    s.dnd_target_surface_id = 0u64
+                    s.dnd_target_device_id = 0u64
+                    s.dnd_offer_actions = 0u32
+                    s.dnd_preferred_action = 0u32
+                    s.dnd_selected_action = 0u32
+                    s.dnd_accepted_mime = ""
+                    if o.source_id != 0u64 {
+                        if s.find_source_idx(o.source_id) is .Some(si) {
+                            if s.sources[si].iface_idx == vein.proto.IFACE_WL_DATA_SOURCE {
+                                vein.wl.post_event(o.source_id, vein.proto.EV_WL_DATA_SOURCE_TARGET, [sel_null_str_arg()], [])
+                            }
+                        }
+                    }
+                }
+            }
             s.offers.retain { o => o.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
         }
@@ -1284,6 +1351,11 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
         if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION {
             let src = r.args[0].obj_id
             let serial = r.args[1].u
+            if !s.device_client_matches(r.obj_id, r.client_id)
+                || !s.owns_source_with_iface(src, r.client_id, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1)
+            {
+                return true
+            }
             if s.session_locked {
                 s.cancel_owned_source(src, r.client_id)
                 return true
@@ -1361,6 +1433,11 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
         if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_SET_SELECTION {
             let src = r.args[0].obj_id
             let serial = r.args[1].u
+            if !s.device_client_matches(r.obj_id, r.client_id)
+                || !s.owns_source_with_iface(src, r.client_id, vein.proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE)
+            {
+                return true
+            }
             if s.session_locked {
                 s.cancel_owned_source(src, r.client_id)
                 return true
@@ -1443,6 +1520,11 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
     if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1 {
         if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION {
             let src = r.args[0].obj_id
+            if !s.device_client_matches(r.obj_id, r.client_id)
+                || !s.owns_source_with_iface(src, r.client_id, vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1)
+            {
+                return true
+            }
             if s.session_locked {
                 if src != 0u64 {
                     s.cancel_source(src)
@@ -1461,6 +1543,11 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             s.broadcast_selection(false)
         } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
             let src = r.args[0].obj_id
+            if !s.device_client_matches(r.obj_id, r.client_id)
+                || !s.owns_source_with_iface(src, r.client_id, vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1)
+            {
+                return true
+            }
             if s.session_locked {
                 if src != 0u64 {
                     s.cancel_source(src)
@@ -1533,6 +1620,11 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
     if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1 {
         if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION {
             let src = r.args[0].obj_id
+            if !s.device_client_matches(r.obj_id, r.client_id)
+                || !s.owns_source_with_iface(src, r.client_id, vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1)
+            {
+                return true
+            }
             if s.session_locked {
                 if src != 0u64 {
                     s.cancel_source(src)
@@ -1551,6 +1643,11 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             s.broadcast_selection(false)
         } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
             let src = r.args[0].obj_id
+            if !s.device_client_matches(r.obj_id, r.client_id)
+                || !s.owns_source_with_iface(src, r.client_id, vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1)
+            {
+                return true
+            }
             if s.session_locked {
                 if src != 0u64 {
                     s.cancel_source(src)
@@ -1853,5 +1950,174 @@ test "selection broadcast gates focus and lock and receive validates offer owner
         assert sel.pending_receives[0].fd == fd_ok
         // Clean up the live fd accepted into pending_receives.
         vein.VeinSys.wl_close_fd(fd_ok)
+    }
+}
+
+priv fn sel_test_req(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, new_obj_id: u64, args: [vein.wl.RawArg]) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn sel_test_req_str(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, str_idx: u64, s: str, args: [vein.wl.RawArg]) -> vein.wl.WlEvent {
+    let payload: Vec<u8> = []
+    payload.push_str(s)
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    raw.args[str_idx].kind = vein.wl.ARG_STR
+    raw.args[str_idx].offset = 0u32
+    raw.args[str_idx].len = payload.len().to_u32()
+    vein.wl.WlEvent { raw, payload }
+}
+
+priv fn sel_test_offer(obj_id: u64, device_id: u64, client_id: u64, source_id: u64) -> DataOfferRecord {
+    DataOfferRecord {
+        obj_id,
+        device_id,
+        client_id,
+        source_id,
+        is_internal: false,
+        is_primary: false,
+        is_dnd: true,
+        dnd_actions: 0u32,
+        preferred_action: 0u32,
+        selected_action: 0u32,
+        accepted: false,
+        finished: false,
+    }
+}
+
+test "selection dnd motion leave removes departed offer and active offer destroy clears target" {
+    provide { vein.VeinSys } {
+        let s = SelectionState.new()
+        // Client 1 source + device, client 2 device 22, client 3 device 33
+        assert s.handle_event(sel_test_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+        assert s.handle_event(sel_test_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 11u64, [vein.wl.RawArg.obj(1u64)]))
+        assert s.handle_event(sel_test_req(2u64, 20u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 22u64, [vein.wl.RawArg.obj(2u64)]))
+        assert s.handle_event(sel_test_req(3u64, 30u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 33u64, [vein.wl.RawArg.obj(3u64)]))
+
+        s.note_user_serial(50u32)
+        s.send_selection_to_client(1u64)
+        assert s.handle_event(sel_test_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            vein.wl.RawArg.obj(101u64), vein.wl.RawArg.obj(12u64), vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(50u32),
+        ]))
+        assert s.dnd_active
+
+        s.dnd_motion(40u64, 2u64, 1.0, 2.0, 100u32, 51u32)
+        assert s.dnd_target_device_id == 22u64
+        s.offers.push(sel_test_offer(201u64, 22u64, 2u64, 101u64))
+        assert s.handle_event(sel_test_req_str(2u64, 201u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_ACCEPT, 1u64, "text/plain", [
+            vein.wl.RawArg.uint(51u32), vein.wl.RawArg.empty(),
+        ]))
+        assert s.dnd_accepted_mime == "text/plain"
+
+        // Move to client 3's surface: client 2's offer 201 must be invalidated/removed on LEAVE.
+        s.dnd_motion(60u64, 3u64, 3.0, 4.0, 200u32, 52u32)
+        assert s.dnd_target_device_id == 33u64
+        let found_old = false
+        for o in s.offers {
+            if o.obj_id == 201u64 { found_old = true }
+        }
+        assert !found_old
+
+        // Departed client 2 replaying accept on stale offer 201 cannot touch client 3's DnD state.
+        assert s.handle_event(sel_test_req_str(2u64, 201u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_ACCEPT, 1u64, "text/departed", [
+            vein.wl.RawArg.uint(52u32), vein.wl.RawArg.empty(),
+        ]))
+        assert s.dnd_accepted_mime == ""
+
+        // Active target's DnD offer (for device 33) destroyed -> clear target fields and post TARGET(null).
+        s.offers.push(sel_test_offer(202u64, 33u64, 3u64, 101u64))
+        s.dnd_target_surface_id = 60u64
+        assert s.handle_event(sel_test_req(3u64, 202u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_DESTROY, 0u64, []))
+        assert s.dnd_target_surface_id == 0u64
+        assert s.dnd_target_device_id == 0u64
+        assert s.dnd_accepted_mime == ""
+        let found_202 = false
+        for o in s.offers {
+            if o.obj_id == 202u64 { found_202 = true }
+        }
+        assert !found_202
+    }
+}
+
+test "selection set_selection and start_drag enforce source iface and client ownership across protocols" {
+    provide { vein.VeinSys } {
+        let s = SelectionState.new()
+        // Sources: 101 = client1 wl_data_source, 102 = client2 wl_data_source, 103 = client1 zwp primary source
+        assert s.handle_event(sel_test_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+        assert s.handle_event(sel_test_req(2u64, 20u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 102u64, []))
+        assert s.handle_event(sel_test_req(1u64, 30u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE, 103u64, []))
+        // Devices for client 1: wl 11, zwp 31, gtk 41, wlr 51, ext 61
+        assert s.handle_event(sel_test_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 11u64, [vein.wl.RawArg.obj(1u64)]))
+        assert s.handle_event(sel_test_req(1u64, 30u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE, 31u64, [vein.wl.RawArg.obj(1u64)]))
+        assert s.handle_event(sel_test_req(1u64, 40u64, vein.proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE_MANAGER, vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_GET_DEVICE, 41u64, [vein.wl.RawArg.obj(1u64)]))
+        assert s.handle_event(sel_test_req(1u64, 50u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE, 51u64, [vein.wl.RawArg.obj(1u64)]))
+        assert s.handle_event(sel_test_req(1u64, 60u64, vein.proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, vein.proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE, 61u64, [vein.wl.RawArg.obj(1u64)]))
+
+        // Cross-client wl source 102 and cross-iface zwp source 103 on wl_data_device
+        assert s.handle_event(sel_test_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(102u64), vein.wl.RawArg.uint(10u32)]))
+        assert s.clipboard_source == 0u64
+        assert s.handle_event(sel_test_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(103u64), vein.wl.RawArg.uint(10u32)]))
+        assert s.clipboard_source == 0u64
+        // Cross-client source must not be marked used or cancelled by the rejected attempt.
+        assert !s.sources[1].used
+
+        // START_DRAG cross-client source and wrong-protocol source rejected
+        assert s.handle_event(sel_test_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            vein.wl.RawArg.obj(102u64), vein.wl.RawArg.obj(12u64), vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(11u32),
+        ]))
+        assert !s.dnd_active
+        assert s.handle_event(sel_test_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            vein.wl.RawArg.obj(103u64), vein.wl.RawArg.obj(12u64), vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(12u32),
+        ]))
+        assert !s.dnd_active
+
+        // Primary selection devices must reject wl_data_source and cross-client sources
+        assert s.handle_event(sel_test_req(1u64, 31u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(101u64), vein.wl.RawArg.uint(13u32)]))
+        assert s.primary_source == 0u64
+        assert s.handle_event(sel_test_req(1u64, 41u64, vein.proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE, vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(103u64), vein.wl.RawArg.uint(14u32)]))
+        assert s.primary_source == 0u64
+
+        // Data control devices must reject cross-client sources and wrong source interfaces on both clipboard & primary
+        assert s.handle_event(sel_test_req(1u64, 51u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(102u64)]))
+        assert s.clipboard_source == 0u64
+        assert s.handle_event(sel_test_req(1u64, 51u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [vein.wl.RawArg.obj(103u64)]))
+        assert s.primary_source == 0u64
+        assert s.handle_event(sel_test_req(1u64, 61u64, vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(102u64)]))
+        assert s.clipboard_source == 0u64
+        assert s.handle_event(sel_test_req(1u64, 61u64, vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [vein.wl.RawArg.obj(101u64)]))
+        assert s.primary_source == 0u64
+
+        // Legitimate own-source selections still work (fresh unused sources per protocol)
+        assert s.handle_event(sel_test_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 104u64, []))
+        assert s.handle_event(sel_test_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 105u64, []))
+        s.note_user_serial(15u32)
+        s.note_user_serial(16u32)
+        s.send_selection_to_client(1u64)
+        assert s.handle_event(sel_test_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(104u64), vein.wl.RawArg.uint(15u32)]))
+        assert s.clipboard_source == 104u64
+        assert s.handle_event(sel_test_req(1u64, 31u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(103u64), vein.wl.RawArg.uint(16u32)]))
+        assert s.primary_source == 103u64
+        assert s.handle_event(sel_test_req(1u64, 51u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [vein.wl.RawArg.obj(105u64)]))
+        // 105 is a wl_data_source so must be refused on wlr primary selection even though owned by client 1
+        assert s.primary_source == 103u64
     }
 }
