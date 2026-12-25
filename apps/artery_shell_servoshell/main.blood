@@ -308,12 +308,16 @@ pub fn handle_bridge_request(
     if req.method == "POST" && req.path == "/send" {
         if query_value(req.query, "batch") == .Some("1") {
             let lines = body.split("\n")
-            for line in lines {
+            for raw_line in lines {
+                let line = raw_line.replace("\r", "")
                 if !line.is_empty() {
                     sent.push(line.clone())
                 }
             }
         } else {
+            if body.is_empty() || body.contains("\n") || body.contains("\r") {
+                return (BridgeResponse { status: 400, content_type: "text/plain", body: "command must be one non-empty line", keep_alive: false }, sent)
+            }
             sent.push(body.clone())
         }
         return (BridgeResponse { status: 204, content_type: "", body: "", keep_alive: req.keep_alive }, sent)
@@ -701,4 +705,62 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pro
         artery.bridge.close_fd(ipc_fd)
         0
     }
+}
+
+test "POST /send rejects empty bodies and CR/LF NDJSON injection" {
+    let log = EventLog.new()
+    let req = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: ""
+        token: .Some("secret")
+        content_length: .Some(10)
+        keep_alive: true
+    }
+
+    let (r_empty, s_empty) = handle_bridge_request(req, "", "secret", mut log)
+    assert r_empty.status == 400
+    assert s_empty.is_empty()
+
+    let (r_lf, s_lf) = handle_bridge_request(req, "{\"a\":1}\n{\"cmd\":\"evil\"}", "secret", mut log)
+    assert r_lf.status == 400
+    assert !r_lf.keep_alive
+    assert s_lf.is_empty()
+
+    let (r_cr, s_cr) = handle_bridge_request(req, "{\"a\":1}\r\n{\"cmd\":\"evil\"}", "secret", mut log)
+    assert r_cr.status == 400
+    assert s_cr.is_empty()
+
+    let (r_bare_cr, s_bare_cr) = handle_bridge_request(req, "{\"a\":\"x\ry\"}", "secret", mut log)
+    assert r_bare_cr.status == 400
+    assert s_bare_cr.is_empty()
+
+    let (r_ok, s_ok) = handle_bridge_request(req, "{\"a\":1}", "secret", mut log)
+    assert r_ok.status == 204
+    assert s_ok.len() == 1
+    assert s_ok[0] == "{\"a\":1}"
+}
+
+test "POST /send batch=1 strips CR and skips empty lines" {
+    let log = EventLog.new()
+    let req = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: "batch=1"
+        token: .Some("secret")
+        content_length: .Some(20)
+        keep_alive: true
+    }
+
+    let (resp, sent) = handle_bridge_request(req, "\r\n{\"a\":1}\r\n\n{\"b\":\"x\ry\"}\r\r\n\n", "secret", mut log)
+    assert resp.status == 204
+    assert sent.len() == 2
+    assert sent[0] == "{\"a\":1}"
+    assert sent[1] == "{\"b\":\"xy\"}"
+    assert !sent[0].contains("\r")
+    assert !sent[1].contains("\r")
+
+    let (r_blank, s_blank) = handle_bridge_request(req, "\r\n\n\r\n", "secret", mut log)
+    assert r_blank.status == 204
+    assert s_blank.is_empty()
 }
