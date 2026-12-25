@@ -41,6 +41,72 @@ int artery_gtk_available(void)
 typedef void (*ArteryGtkMessageCb)(void *user, const char *json);
 typedef int (*ArteryGtkOriginAllowedCb)(void *user, const char *uri);
 
+static bool artery_gtk_match_port_tail(const char *p)
+{
+    if (*p != ':') {
+        return false;
+    }
+    p++;
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    while (*p >= '0' && *p <= '9') {
+        p++;
+    }
+    return *p == '\0' || *p == '/' || *p == '?' || *p == '#';
+}
+
+static bool artery_gtk_match_loopback_http(const char *uri)
+{
+    static const char *const prefixes[] = {
+        "http://127.0.0.1",
+        "http://localhost",
+        "http://[::1]",
+    };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        const char *prefix = prefixes[i];
+        size_t len = strlen(prefix);
+        if (strncmp(uri, prefix, len) == 0) {
+            char next = uri[len];
+            if (next == '\0' || next == '/' || next == '?' || next == '#') {
+                return true;
+            }
+            if (next == ':' && artery_gtk_match_port_tail(uri + len)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool artery_gtk_match_file_uri(const char *uri)
+{
+    if (strncmp(uri, "file://", 7) != 0) {
+        return false;
+    }
+    const char *auth = uri + 7;
+    size_t alen = 0;
+    while (auth[alen] != '\0' && auth[alen] != '/' &&
+           auth[alen] != '?' && auth[alen] != '#') {
+        alen++;
+    }
+    if (alen == 0) {
+        return true;
+    }
+    return (alen == 9 && strncmp(auth, "localhost", 9) == 0) ||
+           (alen == 9 && strncmp(auth, "127.0.0.1", 9) == 0) ||
+           (alen == 5 && strncmp(auth, "[::1]", 5) == 0);
+}
+
+int artery_gtk_fallback_origin_allowed(const char *uri)
+{
+    if (uri == NULL) {
+        return 0;
+    }
+    return (artery_gtk_match_file_uri(uri) ||
+            artery_gtk_match_loopback_http(uri)) ? 1 : 0;
+}
+
 #ifdef ARTERY_HAS_WEBKITGTK
 
 #include <gtk/gtk.h>
@@ -126,9 +192,7 @@ static void on_uri_notify(GObject *obj, GParamSpec *pspec, gpointer user_data)
     if (s->check_origin != NULL) {
         s->origin_allowed = s->check_origin(s->user, uri) ? 1 : 0;
     } else {
-        s->origin_allowed = (strncmp(uri, "file://", 7) == 0 ||
-                             strncmp(uri, "http://127.0.0.1", 16) == 0 ||
-                             strncmp(uri, "http://localhost", 16) == 0) ? 1 : 0;
+        s->origin_allowed = artery_gtk_fallback_origin_allowed(uri);
     }
 }
 
