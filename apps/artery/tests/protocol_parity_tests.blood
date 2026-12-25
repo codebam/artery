@@ -1,0 +1,797 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Wave 3 full protocol parity & security invariant test suite:
+/// 1. Exact Wayland globals & versions parity via real socketpair `wl_registry`,
+///    including `CAP_SANDBOXED` denials and `CAP_XWAYLAND` isolation.
+/// 2. `xwayland_shell_v1` role conflict / invalid serial (0,0) / double-association /
+///    double-buffered commit staging & cleanup.
+/// 3. `zwp_xwayland_keyboard_grab_v1` lock refusal, X11 focus gating,
+///    `has_active_xw_keyboard_grab`, and close pruning.
+/// 4. `wp_pointer_warp_v1` lock/unentered/bad-serial/out-of-bounds/active-constraint
+///    refusals and valid warp with dead-seam clamping.
+/// 5. `zwp_pointer_constraints_v1` activation policy and
+///    `clamp_pointer_with_constraints` (Wayland confinement + `confine_pointer` rule).
+/// 6. Security & runtime wiring: closed/unmapped `ForeignToplevel` capture fails with
+///    `FAILURE_REASON_STOPPED`, `ext_idle_notifier_v1` v2 input-idle vs inhibited idle,
+///    `wp_alpha_modifier_v1` & `wp_tearing_control_v1` `output_wants_tearing` policy,
+///    and portal runtime hooks (`GlobalShortcuts`, `InputCapture`, `RemoteDesktop`
+///    locked refusal, `Clipboard` portal, `PrepareForSleep` -> `take_sleep_lock_pending`).
+namespace artery.tests
+
+priv fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv struct WireEvent {
+    pub obj_id: u32
+    pub opcode: u32
+    pub body: Vec<u8>
+}
+
+/// Send `wl_display.get_registry(new_id=2)` and `wl_display.sync(new_id=3)` on a raw
+/// Wayland client socketpair fd, pump the server `Display`, and parse all wire events.
+priv fn fetch_client_wire_globals(
+    d: vein.wl.Display,
+    cap_mask: u32,
+) -> (Map<str, u32>, Vec<WireEvent>) needs { vein.VeinSys, artery.sys.ArterySys } {
+    let fds: [i32; 2] = [-1i32, -1i32]
+    assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+    let server_fd = fds[0]
+    let client_fd = fds[1]
+    let cid = d.create_client_fd(server_fd, cap_mask)
+    assert cid != 0u64
+
+    // wl_display(1).get_registry(opcode=1, size=12): new_id=2
+    // wl_display(1).sync(opcode=0, size=12): new_id=3
+    let req: Vec<u8> = []
+    push_u32_le(mut req, 1u32)
+    push_u32_le(mut req, (12u32 << 16u32) | 1u32)
+    push_u32_le(mut req, 2u32)
+    push_u32_le(mut req, 1u32)
+    push_u32_le(mut req, (12u32 << 16u32) | 0u32)
+    push_u32_le(mut req, 3u32)
+    let _ = artery.sys.ArterySys.fd_write_all(client_fd, req.view_of(), req.len())
+
+    let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+    let raw: Vec<u8> = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let globals: Map<str, u32> = Map.new()
+    let all_evs: Vec<WireEvent> = []
+    let got_sync = false
+
+    for _ in 0..40 {
+        let _ = d.dispatch(0i32)
+        let _ = d.drain_events()
+        d.flush()
+        let pr = artery.sys.ArterySys.fd_poll(client_fd, 1i32, 10i32)
+        if pr > 0i32 {
+            loop {
+                let n = artery.sys.ArterySys.fd_read(client_fd, mut scratch, 4096u64)
+                if n <= 0 { break }
+                for j in 0..n.to_u64() {
+                    raw.push(scratch[j])
+                }
+            }
+        }
+        // Parse any complete frames in raw.
+        let pos: u64 = 0u64
+        while pos + 8u64 <= raw.len() {
+            let obj_id = read_u32_le(raw.view_of(), pos)
+            let word1 = read_u32_le(raw.view_of(), pos + 4u64)
+            let opcode = word1 & 0xffffu32
+            let size = (word1 >> 16u32).to_u64()
+            if size < 8u64 || pos + size > raw.len() {
+                break
+            }
+            let body = raw.view_of()[pos + 8u64..pos + size].to_vec()
+            if obj_id == 2u32 && opcode == 0u32 && body.len() >= 12u64 {
+                let slen = read_u32_le(body.view_of(), 4u64).to_u64()
+                if slen > 0u64 && 8u64 + slen <= body.len() {
+                    let sbytes = body.view_of()[8u64..8u64 + slen - 1u64]
+                    let iface_name = std.text.from_utf8_slice(sbytes) ?? ""
+                    let padded = (slen + 3u64) & (0xffffffffffffffffu64 ^ 3u64)
+                    if 8u64 + padded + 4u64 <= body.len() {
+                        let ver = read_u32_le(body.view_of(), 8u64 + padded)
+                        globals.insert(iface_name, ver)
+                    }
+                }
+            }
+            if obj_id == 3u32 && opcode == 0u32 {
+                got_sync = true
+            }
+            all_evs.push(WireEvent { obj_id, opcode, body })
+            pos += size
+        }
+        if pos > 0u64 {
+            raw = if pos < raw.len() { raw.view_of()[pos..].to_vec() } else { [] }
+        }
+        if got_sync { break }
+    }
+    let _ = artery.sys.ArterySys.fd_close(client_fd)
+    assert got_sync
+    (globals, all_evs)
+}
+
+priv fn new_test_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-parity",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn destroy_test_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery.services.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn empty_x11_wm() -> vein.xwayland.X11Wm {
+    vein.xwayland.X11Wm {
+        handle: 0u64,
+        root: 1u32,
+        wm_window: 2u32,
+        client_scale: 1i32,
+        publish_xsettings: false,
+        xsettings_serial: 0u32,
+        focus: .None,
+        keyboard_grabbed_win: 0u32,
+        auto_focus_on_map: true,
+        locked: false,
+        windows: [],
+        selection: vein.xwayland.SelectionBridgeState.new(),
+        pending_activations: [],
+        pending_parent_changes: [],
+        pending_props_changes: [],
+    }
+}
+
+priv fn mk_req_ev(
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn test_surface_commit_buf(mut rt: artery.runtime.ArteryRuntime, surf_id: u64, client_id: u64, w: i32, h: i32) {
+    let st = vein.compositor.SurfaceState.new(surf_id, client_id)
+    st.current.buffer_size = vein.util.SizeI32.new(w, h)
+    st.current.buffer_scale = 1i32
+    rt.compositor.surfaces.insert(surf_id, move st)
+    rt.lc.surface_has_committed_buf.insert(surf_id, true)
+}
+
+priv fn read_raw_wire_events(client_fd: i32, d: vein.wl.Display) -> Vec<WireEvent> needs { vein.VeinSys, artery.sys.ArterySys } {
+    d.flush()
+    let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+    let raw: Vec<u8> = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let _ = artery.sys.ArterySys.fd_poll(client_fd, 1i32, 20i32)
+    loop {
+        let n = artery.sys.ArterySys.fd_read(client_fd, mut scratch, 4096u64)
+        if n <= 0 { break }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+    }
+    let out: Vec<WireEvent> = []
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let obj_id = read_u32_le(raw.view_of(), pos)
+        let word1 = read_u32_le(raw.view_of(), pos + 4u64)
+        let opcode = word1 & 0xffffu32
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > raw.len() { break }
+        let body = raw.view_of()[pos + 8u64..pos + size].to_vec()
+        out.push(WireEvent { obj_id, opcode, body })
+        pos += size
+    }
+    out
+}
+
+priv fn has_error_event(evs: [WireEvent], expected_code: u32) -> bool {
+    for ev in evs {
+        // wl_display(1).error(opcode=0): object_id(u32), code(u32), message(str)
+        if ev.obj_id == 1u32 && ev.opcode == 0u32 && ev.body.len() >= 8u64 {
+            let code = read_u32_le(ev.body.view_of(), 4u64)
+            if code == expected_code {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "wayland globals versions parity, sandbox denials, and xwayland isolation" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let d = vein.wl.Display.create() catch { _ => { assert false; return } }
+        let _ = artery.runtime.register_globals_ex(d, true, true, true, true, true)
+        let _ = d.add_global(vein.proto.IFACE_WP_DRM_LEASE_DEVICE_V1, 1u32, 0u32, vein.wl.CAP_SANDBOXED)
+
+        let (native, _) = fetch_client_wire_globals(d, vein.wl.CAP_DEFAULT)
+        let (sandbox, _) = fetch_client_wire_globals(d, vein.wl.CAP_DEFAULT | vein.wl.CAP_SANDBOXED)
+        let (xw, _) = fetch_client_wire_globals(d, vein.wl.CAP_DEFAULT | vein.wl.CAP_XWAYLAND)
+
+        // Exact Viewport versions for native clients
+        assert native.get_cloned("wl_seat") == .Some(10u32)
+        assert native.get_cloned("xdg_wm_base") == .Some(7u32)
+        assert native.get_cloned("zxdg_decoration_manager_v1") == .Some(2u32)
+        assert native.get_cloned("wp_cursor_shape_manager_v1") == .Some(2u32)
+        assert native.get_cloned("zwp_linux_dmabuf_v1") == .Some(6u32)
+        assert native.get_cloned("wp_commit_timing_manager_v1") == .Some(1u32)
+        assert native.get_cloned("wp_fifo_manager_v1") == .Some(1u32)
+        assert native.get_cloned("wp_color_manager_v1") == .Some(3u32)
+        assert native.get_cloned("zwlr_layer_shell_v1") == .Some(5u32)
+        assert native.get_cloned("zwlr_output_manager_v1") == .Some(4u32)
+        assert native.get_cloned("zwlr_foreign_toplevel_manager_v1") == .Some(3u32)
+        assert native.get_cloned("zwlr_screencopy_manager_v1") == .Some(3u32)
+        assert native.get_cloned("zwlr_virtual_pointer_manager_v1") == .Some(2u32)
+        assert native.get_cloned("ext_idle_notifier_v1") == .Some(2u32)
+        assert native.get_cloned("wp_presentation") == .Some(2u32)
+        assert native.get_cloned("zwp_pointer_gestures_v1") == .Some(3u32)
+        assert native.get_cloned("zxdg_output_manager_v1") == .Some(3u32)
+        assert native.get_cloned("wp_drm_lease_device_v1") == .Some(1u32)
+        assert native.get_cloned("wp_pointer_warp_v1") == .Some(1u32)
+        assert native.get_cloned("wp_alpha_modifier_v1") == .Some(1u32)
+        assert native.get_cloned("wp_tearing_control_manager_v1") == .Some(1u32)
+
+        // Sandboxed clients MUST NOT see privileged globals
+        let denied: Vec<str> = [
+            "zwlr_layer_shell_v1",
+            "ext_session_lock_manager_v1",
+            "zwlr_screencopy_manager_v1",
+            "ext_image_copy_capture_manager_v1",
+            "zwlr_data_control_manager_v1",
+            "ext_data_control_manager_v1",
+            "zwp_input_method_manager_v2",
+            "zwp_virtual_keyboard_manager_v1",
+            "zwlr_virtual_pointer_manager_v1",
+            "wp_security_context_manager_v1",
+            "zwlr_output_manager_v1",
+            "zwlr_output_power_manager_v1",
+            "zwlr_gamma_control_manager_v1",
+            "ext_foreign_toplevel_list_v1",
+            "zwlr_foreign_toplevel_manager_v1",
+            "ext_workspace_manager_v1",
+            "wp_drm_lease_device_v1",
+        ]
+        for g in denied {
+            assert !sandbox.contains(g)
+        }
+
+        // XWayland-only globals MUST be invisible to native & sandboxed clients, visible to CAP_XWAYLAND
+        assert !native.contains("xwayland_shell_v1")
+        assert !native.contains("zwp_xwayland_keyboard_grab_manager_v1")
+        assert !sandbox.contains("xwayland_shell_v1")
+        assert !sandbox.contains("zwp_xwayland_keyboard_grab_manager_v1")
+        assert xw.get_cloned("xwayland_shell_v1") == .Some(1u32)
+        assert xw.get_cloned("zwp_xwayland_keyboard_grab_manager_v1") == .Some(1u32)
+
+        d.destroy()
+    }
+}
+
+test "xwayland_shell_v1 validates role, zero serial, already-associated, and commit staging" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery.services.ArteryDbusSys } {
+        let rt = new_test_runtime()?
+        let state = new_test_state()
+
+        // Client A: invalid serial (0, 0) emits INVALID_SERIAL (fatal per libwayland client).
+        let fds_a: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_a) == 0i32
+        let cid_a = rt.display.create_client_fd(fds_a[0], vein.wl.CAP_DEFAULT | vein.wl.CAP_XWAYLAND)
+        let shell_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_XWAYLAND_SHELL_V1, 1u32)
+        let xw_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_XWAYLAND_SURFACE_V1, 1u32)
+        assert rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(cid_a, shell_a, xw_a, vein.proto.IFACE_XWAYLAND_SHELL_V1, vein.proto.REQ_XWAYLAND_SHELL_V1_GET_XWAYLAND_SURFACE, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(1001u64)]),
+            10u64,
+        )
+        assert rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(cid_a, xw_a, 0u64, vein.proto.IFACE_XWAYLAND_SURFACE_V1, vein.proto.REQ_XWAYLAND_SURFACE_V1_SET_SERIAL, [vein.wl.RawArg.uint(0u32), vein.wl.RawArg.uint(0u32)]),
+            11u64,
+        )
+        assert has_error_event(read_raw_wire_events(fds_a[1], rt.display).view_of(), vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_INVALID_SERIAL)
+        let _ = artery.sys.ArterySys.fd_close(fds_a[1])
+
+        // Client B: double-buffered staging, commit promotion, and ALREADY_ASSOCIATED.
+        let fds_b: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_b) == 0i32
+        let cid_b = rt.display.create_client_fd(fds_b[0], vein.wl.CAP_DEFAULT | vein.wl.CAP_XWAYLAND)
+        let shell_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_XWAYLAND_SHELL_V1, 1u32)
+        let xw_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_XWAYLAND_SURFACE_V1, 1u32)
+        let wl_surf_b: u64 = 1002u64
+        assert rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(cid_b, shell_b, xw_b, vein.proto.IFACE_XWAYLAND_SHELL_V1, vein.proto.REQ_XWAYLAND_SHELL_V1_GET_XWAYLAND_SURFACE, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(wl_surf_b)]),
+            12u64,
+        )
+        assert rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(cid_b, xw_b, 0u64, vein.proto.IFACE_XWAYLAND_SURFACE_V1, vein.proto.REQ_XWAYLAND_SURFACE_V1_SET_SERIAL, [vein.wl.RawArg.uint(0x42u32), vein.wl.RawArg.uint(0x1u32)]),
+            13u64,
+        )
+        let full_ser = (1u64 << 32u64) | 0x42u64
+        assert rt.resolve_xw_surface_for_serial(full_ser) == 0u64
+        assert rt.commit_xwayland_surface_serial(wl_surf_b)
+        assert rt.resolve_xw_surface_for_serial(full_ser) == wl_surf_b
+        assert rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(cid_b, xw_b, 0u64, vein.proto.IFACE_XWAYLAND_SURFACE_V1, vein.proto.REQ_XWAYLAND_SURFACE_V1_SET_SERIAL, [vein.wl.RawArg.uint(0x99u32), vein.wl.RawArg.uint(0u32)]),
+            14u64,
+        )
+        assert has_error_event(read_raw_wire_events(fds_b[1], rt.display).view_of(), vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED)
+        let _ = artery.sys.ArterySys.fd_close(fds_b[1])
+
+        // Client C: duplicate get_xwayland_surface emits ERROR_ROLE.
+        let fds_c: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_c) == 0i32
+        let cid_c = rt.display.create_client_fd(fds_c[0], vein.wl.CAP_DEFAULT | vein.wl.CAP_XWAYLAND)
+        let shell_c = vein.wl.create_server_resource(cid_c, vein.proto.IFACE_XWAYLAND_SHELL_V1, 1u32)
+        let dup_obj = vein.wl.create_server_resource(cid_c, vein.proto.IFACE_XWAYLAND_SURFACE_V1, 1u32)
+        assert rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(cid_c, shell_c, dup_obj, vein.proto.IFACE_XWAYLAND_SHELL_V1, vein.proto.REQ_XWAYLAND_SHELL_V1_GET_XWAYLAND_SURFACE, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(wl_surf_b)]),
+            15u64,
+        )
+        assert has_error_event(read_raw_wire_events(fds_c[1], rt.display).view_of(), vein.proto.ENUM_XWAYLAND_SHELL_V1_ERROR_ROLE)
+        let _ = artery.sys.ArterySys.fd_close(fds_c[1])
+
+        // Cleanup on xwayland_surface_v1.destroy + window close clears serial association.
+        assert rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(cid_b, xw_b, 0u64, vein.proto.IFACE_XWAYLAND_SURFACE_V1, vein.proto.REQ_XWAYLAND_SURFACE_V1_DESTROY, []),
+            16u64,
+        )
+        rt.prune_xw_window_closed(0x200u32, wl_surf_b)
+        assert rt.resolve_xw_surface_for_serial(full_ser) == 0u64
+
+        destroy_test_runtime(move rt)
+    }
+}
+
+test "zwp_xwayland_keyboard_grab_v1 gates on lock and X11 focus and prunes on close" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery.services.ArteryDbusSys } {
+        let rt = new_test_runtime()?
+        let state = new_test_state()
+        let wm = empty_x11_wm()
+        let win = vein.xwayland.X11WindowState.new(77u32)
+        win.mapped = true
+        win.wl_surface_id = 500u64
+        wm.windows.push(move win)
+        wm.focus = .X11 { window: 77u32 }
+        rt.x11wm = .Some(move wm)
+
+        // Locked -> grab refused
+        state.lock_power.perform_lock_now()
+        assert rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(2u64, 10u64, 801u64, vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1, vein.proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(500u64), vein.wl.RawArg.obj(1u64)]),
+            10u64,
+        )
+        assert !rt.has_active_xw_keyboard_grab(500u64)
+
+        // Unlocked + X11 focused -> grab granted
+        state.lock_power.unlock()
+        assert rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(2u64, 10u64, 802u64, vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1, vein.proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(500u64), vein.wl.RawArg.obj(1u64)]),
+            11u64,
+        )
+        assert rt.has_active_xw_keyboard_grab(500u64)
+        assert !rt.has_active_xw_keyboard_grab(999u64)
+
+        // Closing the X11 window prunes its grab
+        rt.prune_xw_window_closed(77u32, 500u64)
+        assert !rt.has_active_xw_keyboard_grab(500u64)
+
+        destroy_test_runtime(move rt)
+    }
+}
+
+test "wp_pointer_warp_v1 enforces lock, enter, serial, bounds, constraint, and clamps dead seam" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery.services.ArteryDbusSys } {
+        let rt = new_test_runtime()?
+        let state = new_test_state()
+        let surf_id: u64 = 700u64
+        let ptr_obj: u64 = 701u64
+        let warp_obj: u64 = 702u64
+        let rect = artery.state.views.Rect { x: 100, y: 100, width: 800, height: 600 }
+        let _ = add_placed_view(mut state, surf_id, "app", "Warp", rect, false)
+        test_surface_commit_buf(mut rt, surf_id, 0u64, 800i32, 600i32)
+        state.input.pointer_x = 150.0
+        state.input.pointer_y = 150.0
+
+        // Unentered -> refused
+        rt.note_pointer_enter_serial(ptr_obj, 0u64, 42u32)
+        let _ = rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(0u64, warp_obj, 0u64, vein.proto.IFACE_WP_POINTER_WARP_V1, vein.proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, [vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.obj(ptr_obj), vein.wl.RawArg.fixed_raw(200 * 256), vein.wl.RawArg.fixed_raw(150 * 256), vein.wl.RawArg.uint(42u32)]),
+            10u64,
+        )
+        assert state.input.pointer_x == 150.0
+
+        // Enter surface, then test bad serial -> refused
+        rt.pointer_wl_surface = surf_id
+        rt.entered_pointers.insert(ptr_obj, surf_id)
+        let _ = rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(0u64, warp_obj, 0u64, vein.proto.IFACE_WP_POINTER_WARP_V1, vein.proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, [vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.obj(ptr_obj), vein.wl.RawArg.fixed_raw(200 * 256), vein.wl.RawArg.fixed_raw(150 * 256), vein.wl.RawArg.uint(99u32)]),
+            11u64,
+        )
+        assert state.input.pointer_x == 150.0
+
+        // Out of bounds -> refused
+        let _ = rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(0u64, warp_obj, 0u64, vein.proto.IFACE_WP_POINTER_WARP_V1, vein.proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, [vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.obj(ptr_obj), vein.wl.RawArg.fixed_raw(950 * 256), vein.wl.RawArg.fixed_raw(150 * 256), vein.wl.RawArg.uint(42u32)]),
+            12u64,
+        )
+        assert state.input.pointer_x == 150.0
+
+        // Locked session -> refused
+        state.lock_power.perform_lock_now()
+        let _ = rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(0u64, warp_obj, 0u64, vein.proto.IFACE_WP_POINTER_WARP_V1, vein.proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, [vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.obj(ptr_obj), vein.wl.RawArg.fixed_raw(200 * 256), vein.wl.RawArg.fixed_raw(150 * 256), vein.wl.RawArg.uint(42u32)]),
+            13u64,
+        )
+        assert state.input.pointer_x == 150.0
+        state.lock_power.unlock()
+
+        // Active constraint on surface -> refused
+        rt.handlers.input_ext.pointer_constraints.push(vein.handlers.PointerConstraintRecord {
+            obj_id: 750u64, client_id: 0u64, surface_id: surf_id, locked: true, lifetime: 2u32,
+            active: true, pending_region_obj_id: 0u64, has_pending_region: false, region_rects: [],
+            hint_x: 0.0, hint_y: 0.0, has_hint: false,
+        })
+        let _ = rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(0u64, warp_obj, 0u64, vein.proto.IFACE_WP_POINTER_WARP_V1, vein.proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, [vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.obj(ptr_obj), vein.wl.RawArg.fixed_raw(200 * 256), vein.wl.RawArg.fixed_raw(150 * 256), vein.wl.RawArg.uint(42u32)]),
+            14u64,
+        )
+        assert state.input.pointer_x == 150.0
+        rt.handlers.input_ext.pointer_constraints = []
+
+        // Valid warp moves to layout (100 + 200, 100 + 150) = (300, 250)
+        let _ = rt.handle_xwayland_wl_event(
+            mut state,
+            mk_req_ev(0u64, warp_obj, 0u64, vein.proto.IFACE_WP_POINTER_WARP_V1, vein.proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, [vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.obj(ptr_obj), vein.wl.RawArg.fixed_raw(200 * 256), vein.wl.RawArg.fixed_raw(150 * 256), vein.wl.RawArg.uint(42u32)]),
+            15u64,
+        )
+        assert state.input.pointer_x == 300.0
+        assert state.input.pointer_y == 250.0
+
+        destroy_test_runtime(move rt)
+    }
+}
+
+test "zwp_pointer_constraints_v1 activation policy and clamp_pointer_with_constraints" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery.services.ArteryDbusSys } {
+        let rt = new_test_runtime()?
+        let state = new_test_state()
+        let surf_id: u64 = 800u64
+        let rect = artery.state.views.Rect { x: 200, y: 150, width: 600, height: 400 }
+        let vid = add_placed_view(mut state, surf_id, "game", "FPS", rect, false)
+        test_surface_commit_buf(mut rt, surf_id, 0u64, 600i32, 400i32)
+
+        rt.handlers.input_ext.pointer_constraints.push(vein.handlers.PointerConstraintRecord {
+            obj_id: 850u64, client_id: 0u64, surface_id: surf_id, locked: false, lifetime: 2u32,
+            active: false, pending_region_obj_id: 0u64, has_pending_region: false,
+            region_rects: [vein.util.RectI32.new(50i32, 50i32, 200i32, 100i32)],
+            hint_x: 0.0, hint_y: 0.0, has_hint: false,
+        })
+
+        // Unfocused -> refused
+        rt.pointer_wl_surface = surf_id
+        state.input.pointer_x = 300.0
+        state.input.pointer_y = 220.0
+        rt.refresh_pointer_constraints(mut state)
+        assert !rt.handlers.input_ext.pointer_constraints[0].active
+
+        // Focused + pointer over surface + outside region -> refused
+        state.focused_view_id = vid
+        rt.focused_wl_surface = surf_id
+        state.input.pointer_x = 210.0
+        state.input.pointer_y = 160.0
+        rt.refresh_pointer_constraints(mut state)
+        assert !rt.handlers.input_ext.pointer_constraints[0].active
+
+        // Locked session -> refused even inside region
+        state.input.pointer_x = 300.0
+        state.input.pointer_y = 220.0
+        state.lock_power.perform_lock_now()
+        rt.refresh_pointer_constraints(mut state)
+        assert !rt.handlers.input_ext.pointer_constraints[0].active
+        state.lock_power.unlock()
+
+        // Valid: unlocked + focused + over + inside region (250..450, 200..300) -> activates!
+        rt.refresh_pointer_constraints(mut state)
+        assert rt.handlers.input_ext.pointer_constraints[0].active
+
+        // clamp_pointer_with_constraints enforces Wayland confined region
+        let (cx, cy) = rt.clamp_pointer_with_constraints(state, 900.0, 500.0)
+        assert cx == 449.0
+        assert cy == 299.0
+
+        // Overview deactivates constraint
+        rt.set_overview_active(true)
+        rt.refresh_pointer_constraints(mut state)
+        assert !rt.handlers.input_ext.pointer_constraints[0].active
+        rt.set_overview_active(false)
+
+        // Window rule `rule_confine_pointer` also clamps live pointer motion without Wayland constraint
+        rt.handlers.input_ext.pointer_constraints = []
+        if state.views.find_index(vid) is .Some(vidx) {
+            state.views.items[vidx].rule_confine_pointer = true
+        }
+        let (rx, ry) = rt.clamp_pointer_with_constraints(state, 50.0, 900.0)
+        assert rx == 200.0
+        assert ry == 549.0
+
+        destroy_test_runtime(move rt)
+    }
+}
+
+test "ForeignToplevel capture stop fails with FAILURE_REASON_STOPPED" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let d = vein.wl.Display.create() catch { _ => { assert false; return } }
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = d.create_client_fd(fds[0], vein.wl.CAP_DEFAULT)
+        let sess_obj = vein.wl.create_server_resource(cid, vein.proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        let frame_obj = vein.wl.create_server_resource(cid, vein.proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+
+        let sc = vein.handlers.ScreencopyState.new()
+        sc.sessions.push(vein.handlers.CopyCaptureSession {
+            obj_id: sess_obj, source_obj_id: 99u64, paint_cursors: false, width: 640u32, height: 480u32,
+            active_frame: frame_obj, client_id: cid, source_kind: .ForeignToplevel, target_id: 42u64,
+        })
+        sc.copy_frames.push(vein.handlers.CopyCaptureFrame {
+            obj_id: frame_obj, session_obj_id: sess_obj, buffer_id: 0u64, captured: true, damaged: false, client_id: cid,
+        })
+
+        sc.notify_toplevel_closed(42u64)
+        assert sc.sessions[0].stopped
+        assert sc.copy_frames.is_empty()
+
+        let evs = read_raw_wire_events(fds[1], d)
+        let saw_stopped_fail = false
+        let saw_sess_stopped = false
+        for ev in evs {
+            if ev.opcode == vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED && ev.body.len() >= 4u64 {
+                if read_u32_le(ev.body.view_of(), 0u64) == vein.proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED {
+                    saw_stopped_fail = true
+                }
+            }
+            if ev.opcode == vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_STOPPED {
+                saw_sess_stopped = true
+            }
+        }
+        assert saw_stopped_fail
+        assert saw_sess_stopped
+
+        let _ = artery.sys.ArterySys.fd_close(fds[1])
+        d.destroy()
+    }
+}
+
+test "ext_idle_notifier_v1 v2 input-idle ignores Wayland and D-Bus inhibitors" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let d = vein.wl.Display.create() catch { _ => { assert false; return } }
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = d.create_client_fd(fds[0], vein.wl.CAP_DEFAULT)
+        let normal_obj = vein.wl.create_server_resource(cid, vein.proto.IFACE_EXT_IDLE_NOTIFICATION_V1, 2u32)
+        let input_obj = vein.wl.create_server_resource(cid, vein.proto.IFACE_EXT_IDLE_NOTIFICATION_V1, 2u32)
+
+        let ie = vein.handlers.InputExtState.new()
+        ie.idle_notifications.push(vein.handlers.IdleNotificationRecord {
+            obj_id: normal_obj, client_id: cid, timeout_ms: 1000u32, idled: false, ignores_inhibitors: false,
+        })
+        ie.idle_notifications.push(vein.handlers.IdleNotificationRecord {
+            obj_id: input_obj, client_id: cid, timeout_ms: 1000u32, idled: false, ignores_inhibitors: true,
+        })
+
+        // Held awake by Wayland inhibitor
+        ie.tick_idle_notifications(2000u64, 0u64, true, false)
+        assert !ie.idle_notifications[0].idled
+        assert ie.idle_notifications[1].idled
+
+        // Held awake by D-Bus inhibitor
+        ie.idle_notifications[1].idled = false
+        ie.tick_idle_notifications(2000u64, 0u64, false, true)
+        assert !ie.idle_notifications[0].idled
+        assert ie.idle_notifications[1].idled
+
+        // Uninhibited -> both idle
+        ie.tick_idle_notifications(2000u64, 0u64, false, false)
+        assert ie.idle_notifications[0].idled
+        assert ie.idle_notifications[1].idled
+
+        let _ = artery.sys.ArterySys.fd_close(fds[1])
+        d.destroy()
+    }
+}
+
+test "wp_alpha_modifier_v1 and wp_tearing_control_v1 output_wants_tearing policy" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery.services.ArteryDbusSys } {
+        let rt = new_test_runtime()?
+        let state = new_test_state()
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 1u32, crtc_id: 1u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 120000i32, name: "DP-1",
+        })
+        let full = artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+        let vid = add_placed_view(mut state, 600u64, "game", "Doom", full, false)
+        let st = vein.compositor.SurfaceState.new(600u64, 1u64)
+        st.current.alpha_modifier = 0x8000_0000u32
+        st.current.tearing_control = .Async
+        rt.compositor.surfaces.insert(600u64, move st)
+        if rt.compositor.surfaces.get_view(600u64) is .Some(sv) {
+            assert sv.current.alpha_f64() < 0.51
+        } else {
+            assert false
+        }
+
+        // Sole-covering Async view -> tearing allowed
+        assert rt.output_wants_tearing(state, 0u64)
+
+        // Locked -> tearing refused
+        state.lock_power.perform_lock_now()
+        assert !rt.output_wants_tearing(state, 0u64)
+        state.lock_power.unlock()
+
+        // Covered by Top layer -> tearing refused
+        let lm = vein.desktop.LayerMap.new(1u64)
+        let ls = vein.desktop.LayerSurface.new(10u64, 11u64, 1u64, .Top, "bar")
+        ls.mapped = true
+        ls.configured_rect = vein.desktop.Rect.new(0i32, 0i32, 1920i32, 40i32)
+        lm.layers.push(move ls)
+        rt.space.layer_maps.push(move lm)
+        assert !rt.output_wants_tearing(state, 0u64)
+        rt.space.layer_maps = []
+
+        // Vsync hint -> tearing refused unless rule_tearing is set
+        if rt.compositor.surfaces.get_view(600u64) is .Some(_) {
+            let st2 = vein.compositor.SurfaceState.new(600u64, 1u64)
+            st2.current.tearing_control = .Vsync
+            rt.compositor.surfaces.insert(600u64, move st2)
+        }
+        assert !rt.output_wants_tearing(state, 0u64)
+        if state.views.find_index(vid) is .Some(vidx) {
+            state.views.items[vidx].rule_tearing = true
+        }
+        assert rt.output_wants_tearing(state, 0u64)
+
+        destroy_test_runtime(move rt)
+    }
+}
+
+test "portal runtime integration: GlobalShortcuts, InputCapture, RemoteDesktop locked refusal, Clipboard, PrepareForSleep" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
+        let rt = new_test_runtime()?
+        let state = new_test_state()
+
+        // 1. RemoteDesktop injected input dropped while locked, delivered when unlocked
+        state.input.pointer_x = 100.0
+        state.input.pointer_y = 100.0
+        state.lock_power.perform_lock_now()
+        rt.dbus_state.pending_injected_inputs.push(.PointerMotion { dx: 50.0, dy: 25.0 })
+        rt.dispatch_injected_portal_inputs(mut state, 1000u64)
+        assert state.input.pointer_x == 100.0
+        assert state.input.pointer_y == 100.0
+        assert artery.runtime_dbus.drain_portal_injected_inputs(mut rt.dbus_state).is_empty()
+
+        state.lock_power.unlock()
+        rt.dbus_state.pending_injected_inputs.push(.PointerMotion { dx: 50.0, dy: 25.0 })
+        rt.dispatch_injected_portal_inputs(mut state, 1010u64)
+        assert state.input.pointer_x == 150.0
+        assert state.input.pointer_y == 125.0
+
+        // 2. GlobalShortcuts match -> signal queued
+        rt.dbus_state.shortcuts_portal.shell_live = true
+        assert rt.dbus_state.shortcuts_portal.create_session("/sess/p1", "org.test.Sc", ":1.5") is .Ok(())
+        let req: Vec<artery.services.RequestedShortcut> = [artery.services.RequestedShortcut {
+            id: "talk", description: "Talk", trigger: "CTRL+Shift+t",
+        }]
+        assert rt.dbus_state.shortcuts_portal.bind_shortcuts("/req/p1", "/sess/p1", req.view_of()) is .Ok(.Some(_))
+        let granted: Vec<artery.services.GrantedShortcut> = [artery.services.GrantedShortcut {
+            id: "talk", description: "Talk", chord: "CTRL+Shift+t", has_command_mod: true,
+        }]
+        assert rt.dbus_state.shortcuts_portal.resolve_consent("/req/p1", granted.view_of()) is .Ok(_)
+        let sc_mods = artery.services.SC_MOD_CTRL | artery.services.SC_MOD_SHIFT
+        assert artery.runtime_dbus.try_match_global_shortcut(mut rt.dbus_state, sc_mods, 0x74u32, true, 1100u64)
+        assert rt.dbus_state.pending_shortcut_signals.len() == 1u64
+        assert rt.dbus_state.pending_shortcut_signals[0].activated
+
+        // 3. InputCapture barrier -> Activated, Ctrl+Alt+Escape -> Deactivated, lock -> Disabled
+        rt.dbus_state.input_capture.shell_live = true
+        artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
+        assert rt.dbus_state.input_capture.create_session2("/sess/icp", "org.test.Ic", ":1.6") is .Ok(_)
+        assert rt.dbus_state.input_capture.start_session("/sess/icp", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_SUCCESS
+        let .Some(caps) = rt.dbus_state.input_capture.authorize_eis("/sess/icp") else {
+            assert false
+            destroy_test_runtime(move rt)
+            return
+        }
+        let .Ok((srv, cfd)) = vein.backend.EiServer.open_receiver_socketpair(artery.runtime_dbus.ic_caps_to_ei_caps(caps), []) else {
+            assert false
+            destroy_test_runtime(move rt)
+            return
+        }
+        rt.dbus_state.ei_receivers.push(artery.runtime_dbus.EiSessionSlot { session_path: "/sess/icp", server: move srv })
+        let bar: Vec<artery.services.CaptureBarrier> = [artery.services.CaptureBarrier { id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32 }]
+        assert rt.dbus_state.input_capture.set_barriers("/sess/icp", rt.dbus_state.input_capture.zone_set, bar.view_of()) is .Ok(_)
+        assert rt.dbus_state.input_capture.enable_session("/sess/icp") is .Ok(())
+        assert !artery.runtime_dbus.check_input_capture_pointer_motion(mut rt.dbus_state, 1910.0, 500.0, 10.0, 0.0, 1000u64)
+        assert artery.runtime_dbus.check_input_capture_pointer_motion(mut rt.dbus_state, 1925.0, 500.0, 15.0, 0.0, 2000u64)
+        assert rt.dbus_state.pending_ic_signals[0].member == "Activated"
+
+        let emod = artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT
+        assert artery.runtime_dbus.check_input_capture_key(mut rt.dbus_state, emod, artery.services.KEYSYM_ESCAPE, 1u32, true, 3000u64)
+        assert rt.dbus_state.pending_ic_signals[1].member == "Deactivated"
+
+        assert rt.dbus_state.input_capture.enable_session("/sess/icp") is .Ok(())
+        artery.runtime_dbus.set_portals_locked(mut rt.dbus_state, true)
+        let saw_disabled = false
+        for sig in rt.dbus_state.pending_ic_signals {
+            if sig.member == "Disabled" { saw_disabled = true }
+        }
+        assert saw_disabled
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+
+        // 4. Clipboard portal local->remote signal
+        assert rt.dbus_state.clipboard_portal.request_clipboard("/sess/cp")
+        assert rt.dbus_state.clipboard_portal.grant_session("/sess/cp", true)
+        artery.runtime_dbus.notify_local_selection_changed(mut rt.dbus_state, ["text/plain;charset=utf-8"])
+        assert rt.dbus_state.pending_owner_signals.len() == 1u64
+        assert !rt.dbus_state.pending_owner_signals[0].session_is_owner
+
+        // 5. PrepareForSleep pending flag
+        rt.dbus_state.sleep_lock_pending = true
+        assert artery.runtime_dbus.take_sleep_lock_pending(mut rt.dbus_state)
+        assert !artery.runtime_dbus.take_sleep_lock_pending(mut rt.dbus_state)
+
+        destroy_test_runtime(move rt)
+    }
+}
