@@ -51,63 +51,6 @@ pub enum Incoming {
     Lost(u64, Lost)
 }
 
-/// Per-generation loss bitset so a replaced reader writes only to its retired slot.
-@derive(Copy, Eq, Show)
-pub struct LossSlot {
-    priv generation: u64
-    priv bits: u8
-}
-
-pub fn LossSlot.new(generation: u64) -> LossSlot {
-    LossSlot { generation, bits: 0 }
-}
-
-pub fn LossSlot.generation(s: LossSlot) -> u64 {
-    s.generation
-}
-
-pub fn LossSlot.record(mut s: LossSlot, generation: u64, loss: artery.bridge.Loss) {
-    if generation != s.generation {
-        return
-    }
-    s.bits = s.bits | loss.bits()
-}
-
-pub fn LossSlot.take(mut s: LossSlot) -> Option<artery.bridge.Loss> {
-    if s.bits == 0 {
-        return .None
-    }
-    let out = artery.bridge.Loss.from_bits(s.bits)
-    s.bits = 0
-    .Some(out)
-}
-
-pub fn LossSlot.clear(mut s: LossSlot) {
-    s.bits = 0
-}
-
-/// Episode-scoped full-queue warning gate (one warning per stall episode).
-@derive(Copy, Eq, Show)
-pub struct QueueWarnGate {
-    priv warned: bool
-}
-
-pub fn QueueWarnGate.new() -> QueueWarnGate {
-    QueueWarnGate { warned: false }
-}
-
-pub fn QueueWarnGate.warn_full(mut g: QueueWarnGate) -> bool {
-    if g.warned {
-        return false
-    }
-    g.warned = true
-    true
-}
-
-pub fn QueueWarnGate.note_drained(mut g: QueueWarnGate) {
-    g.warned = false
-}
-
 /// Exponential doubling backoff capped at `RECONNECT_CAP_MS`.
 @derive(Copy, Eq, Show)
 pub struct Backoff {
@@ -145,14 +88,6 @@ pub fn Backoff.attempts(b: Backoff) -> u32 {
     b.attempts_count
 }
 
-/// Remaining wait before `deadline_ms`, or `.None` once expired.
-pub fn time_left_ms(deadline_ms: u64, now_ms: u64) -> Option<u64> {
-    if now_ms >= deadline_ms {
-        return .None
-    }
-    .Some(deadline_ms - now_ms)
-}
-
 /// NUL-delimited incremental DevTools message reader with `64 MiB` cap and
 /// discard-until-next-NUL recovery so oversized messages never stall or OOM.
 pub struct CdpNulReader {
@@ -185,7 +120,7 @@ pub fn CdpNulReader.feed(mut r: CdpNulReader, chunk: [u8]) -> Vec<str> {
         }
         if b == 0 {
             if !r.pending.is_empty() {
-                let msg = r.pending.to_str() catch { std.Malformed { .. } => "" }
+                let msg = r.pending.to_str() ?? ""
                 if !msg.is_empty() {
                     out.push(move msg)
                 }
@@ -307,82 +242,119 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             ChromiumSys.parse_wayland_fd(cs)
         }
         let bin = chromium_binary()
-        let pid: i32 = -1
-        let write_fd: i32 = -1
-        let read_fd: i32 = -1
-        let spawn_rc = provide { std.mem.Arena } {
-            let cbin = std.ffi.CStr.from_str(bin) catch { std.Malformed { .. } => c"chromium" }
-            ChromiumSys.spawn_flat(cbin, flat.view_of(), orig_wl_fd, mut pid, mut write_fd, mut read_fd)
-        }
-        if spawn_rc != 0 || pid <= 0 {
-            std.sys.Stdio.eprintln("artery_shell_chromium: failed to spawn $bin (rc=$spawn_rc)")
-            artery.bridge.close_fd(ipc_fd)
-            artery.bridge.PrivateDir.cleanup(move profile)
-            return 1
-        }
-
-        let session = artery.bridge.CdpSession.new()
-        let actions = artery.bridge.CdpActions.new()
-        let line_reader = artery.bridge.LineReader.new()
-        let cdp_reader = CdpNulReader.new(1u64)
-
-        session.start(mut actions)
-        let running = flush_cdp_actions(mut actions, write_fd, ipc_fd)
-        let ipc_buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
         let cdp_buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+        let ipc_buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+        let line_reader = artery.bridge.LineReader.new()
+        let backoff = Backoff.new()
+        let generation: u64 = 1u64
+        let ipc_closed = false
+        let spawn_failed = false
 
-        while running {
-            let mask = ChromiumSys.poll_two(ipc_fd, read_fd, 50i32)
-            if (mask & 1i32) != 0i32 {
-                let got_n = std.ffi.CSize.from_u64(0u64)
-                let rrc = artery.bridge.read_fd_chunk(ipc_fd, mut ipc_buf, mut got_n)
-                if rrc == artery.bridge.LINE_EOF || rrc == artery.bridge.LINE_ERR {
-                    running = false
-                    break
-                }
-                let n = got_n.to_u64()
-                if n > 0u64 {
-                    let _ = line_reader.feed(ipc_buf[0..n])
-                    loop {
-                        match line_reader.next_line(false) {
-                            .Line(ln) => {
+        while !ipc_closed {
+            let pid: i32 = -1
+            let write_fd: i32 = -1
+            let read_fd: i32 = -1
+            let spawn_rc = provide { std.mem.Arena } {
+                let cbin = std.ffi.CStr.from_str(bin) catch { std.Malformed { .. } => c"chromium" }
+                ChromiumSys.spawn_flat(cbin, flat.view_of(), orig_wl_fd, mut pid, mut write_fd, mut read_fd)
+            }
+            if spawn_rc != 0 || pid <= 0 {
+                std.sys.Stdio.eprintln("artery_shell_chromium: failed to spawn $bin (rc=$spawn_rc)")
+                spawn_failed = true
+                break
+            }
+
+            let session = artery.bridge.CdpSession.new()
+            let actions = artery.bridge.CdpActions.new()
+            let cdp_reader = CdpNulReader.new(generation)
+            generation = generation + 1u64
+
+            session.start(mut actions)
+            let running = flush_cdp_actions(mut actions, write_fd, ipc_fd)
+
+            while running {
+                let mask = ChromiumSys.poll_two(ipc_fd, read_fd, 50i32)
+                if (mask & 1i32) != 0i32 {
+                    match artery.bridge.read_ipc_lines(ipc_fd, mut line_reader, mut ipc_buf) {
+                        .Closed | .Quit => {
+                            ipc_closed = true
+                            running = false
+                            break
+                        }
+                        .Lines(lines) => {
+                            for ln in lines {
                                 session.handle_compositor_event(mut actions, ln)
                             }
-                            .Eof | .Overrun => {
-                                running = false
-                                break
-                            }
-                            .Pending => break
                         }
                     }
                 }
-            }
-            if (mask & 2i32) != 0i32 {
-                let n = ChromiumSys.read_cdp(read_fd, mut cdp_buf)
-                if n == 0i64 {
+                if (mask & 2i32) != 0i32 {
+                    let n = ChromiumSys.read_cdp(read_fd, mut cdp_buf)
+                    if n == 0i64 {
+                        running = false
+                        break
+                    }
+                    if n > 0i64 {
+                        let msgs = cdp_reader.feed(cdp_buf[0..n.to_u64()])
+                        for i in 0..msgs.len() {
+                            session.handle_cdp(mut actions, msgs[i])
+                        }
+                        if cdp_reader.frame_state_lost {
+                            cdp_reader.frame_state_lost = false
+                            session.handle_stale_guard(mut actions)
+                        }
+                    }
+                }
+                if session.is_ready() && backoff.attempts() > 0 {
+                    backoff.reset()
+                }
+                if !flush_cdp_actions(mut actions, write_fd, ipc_fd) {
                     running = false
                     break
                 }
-                if n > 0i64 {
-                    let msgs = cdp_reader.feed(cdp_buf[0..n.to_u64()])
-                    for i in 0..msgs.len() {
-                        session.handle_cdp(mut actions, msgs[i])
-                    }
+                if (mask & 4i32) != 0i32 {
+                    ipc_closed = true
+                    running = false
+                    break
+                }
+                if (mask & 8i32) != 0i32 {
+                    running = false
+                    break
                 }
             }
-            if !flush_cdp_actions(mut actions, write_fd, ipc_fd) {
-                running = false
+
+            let _ = ChromiumSys.stop(pid, write_fd, read_fd, 3000i32)
+            if ipc_closed {
                 break
             }
-            if (mask & 4i32) != 0i32 || (mask & 8i32) != 0i32 {
-                running = false
-                break
+            match backoff.next_delay_ms() {
+                .Some(wait_ms) => {
+                    std.sys.Stdio.eprintln("artery_shell_chromium: browser disconnected; restarting in ${wait_ms}ms")
+                    let wait_mask = ChromiumSys.poll_two(ipc_fd, -1i32, wait_ms.to_i32())
+                    if (wait_mask & 4i32) != 0i32 {
+                        ipc_closed = true
+                        break
+                    }
+                    if (wait_mask & 1i32) != 0i32 {
+                        match artery.bridge.read_ipc_lines(ipc_fd, mut line_reader, mut ipc_buf) {
+                            .Closed | .Quit => {
+                                ipc_closed = true
+                                break
+                            }
+                            .Lines(_) => ()
+                        }
+                    }
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("artery_shell_chromium: reconnect budget exhausted")
+                    spawn_failed = true
+                    break
+                }
             }
         }
 
-        let _ = ChromiumSys.stop(pid, write_fd, read_fd, 3000i32)
         artery.bridge.close_fd(ipc_fd)
-        artery.bridge.PrivateDir.cleanup(move profile)
-        0
+        let _ = artery.bridge.PrivateDir.cleanup(move profile)
+        if spawn_failed { 1 } else { 0 }
     }
 }

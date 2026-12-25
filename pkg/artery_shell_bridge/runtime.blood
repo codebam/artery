@@ -1,0 +1,145 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Shared shell runtime helpers: window geometry flags, event type checks,
+/// outbound socket flushing, startup queries, and non-blocking IPC line reading.
+namespace artery.bridge;
+
+/// Parsed geometry options alongside `artery.bridge.Options`.
+@derive(Copy, Eq, Show)
+pub struct WindowSize {
+    pub width: u32
+    pub height: u32
+}
+
+priv fn parse_dim_flag(args: [str], name: str, default_val: u32) -> u32 {
+    let prefix = "$name="
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let raw: Option<str> = if arg.starts_with(prefix) {
+            .Some(arg[prefix.len()..arg.len()].clone())
+        } else if arg == name && i + 1 < args.len() {
+            .Some(args[i + 1].clone())
+        } else {
+            .None
+        }
+        if raw is .Some(s) {
+            let n = std.num.parse_u64(s) ?? 0u64
+            if n > 0u64 && n <= 32768u64 {
+                return n.to_u32()
+            }
+        }
+        i += 1
+    }
+    default_val
+}
+
+/// Parse `--width` / `--height` CLI flags (defaults to 1920x1080).
+pub fn parse_window_size(args: [str]) -> WindowSize {
+    WindowSize {
+        width: parse_dim_flag(args, "--width", 1920u32)
+        height: parse_dim_flag(args, "--height", 1080u32)
+    }
+}
+
+/// Whether a wire JSON line is a top-level object whose `"type"` equals `expected`.
+pub fn is_event_type(json: str, expected: str) -> bool {
+    let trimmed = json.trim()
+    if !trimmed.starts_with("{") {
+        return false
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    match (cur.opt_str("type") catch { std.json.Bad { .. } => .None }) {
+        .Some(t) => t == expected
+        _ => false
+    }
+}
+
+/// Whether a wire JSON line is the compositor's `{"type":"quit"}` instruction.
+pub fn is_quit_event(json: str) -> bool {
+    is_event_type(json, "quit")
+}
+
+/// Flush all queued outbound batches to `ipc_fd`. Returns `false` on write failure.
+pub fn flush_outbound(ipc_fd: i32, mut outbound: Outbound) -> bool needs { BridgeSys } {
+    loop {
+        match outbound.take_batch() {
+            .Some(buf) => {
+                let rc = write_fd(ipc_fd, buf.view_of())
+                if rc < 0 {
+                    return false
+                }
+            }
+            .None => return true
+        }
+    }
+}
+
+/// Queue and flush the initial `config.query` and `output.query` startup requests.
+pub fn send_startup_queries(ipc_fd: i32, mut outbound: Outbound) -> bool needs { BridgeSys } {
+    let _ = outbound.send("{\"type\":\"config.query\"}")
+    let _ = outbound.send("{\"type\":\"output.query\"}")
+    flush_outbound(ipc_fd, mut outbound)
+}
+
+/// Outcome of draining available non-blocking lines from the compositor control socket.
+@derive(Eq, Show)
+pub enum IpcRead {
+    Lines(Vec<str>)
+    Quit
+    Closed
+}
+
+/// Read all currently buffered non-blocking IPC lines from `ipc_fd` into `buf`.
+/// Returns `.Quit` if a `{"type":"quit"}` event arrives, `.Closed` on EOF/error/overrun,
+/// or `.Lines(lines)` (empty when no complete line is ready).
+pub fn read_ipc_lines(
+    ipc_fd: i32,
+    mut reader: LineReader,
+    mut buf: [u8],
+) -> IpcRead needs { BridgeSys } {
+    let lines: Vec<str> = []
+    let got_n = std.ffi.CSize.from_u64(0u64)
+    let rrc = read_fd_chunk(ipc_fd, mut buf, mut got_n)
+    if rrc == LINE_EOF || rrc == LINE_ERR || rrc == LINE_OVERRUN {
+        return .Closed
+    }
+    if rrc == LINE_OK {
+        let n = got_n.to_u64()
+        if n > 0u64 {
+            if !reader.feed(buf[0..n]) {
+                return .Closed
+            }
+            loop {
+                match reader.next_line(false) {
+                    .Line(ln) => {
+                        if is_quit_event(ln) {
+                            return .Quit
+                        }
+                        lines.push(move ln)
+                    }
+                    .Eof | .Overrun => return .Closed
+                    .Pending => break
+                }
+            }
+        }
+    }
+    .Lines(move lines)
+}
+
+/// Read available non-blocking IPC lines and flush any queued outbound messages.
+pub fn pump_ipc_lines(
+    ipc_fd: i32,
+    mut reader: LineReader,
+    mut outbound: Outbound,
+) -> IpcRead needs { BridgeSys } {
+    let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+    let res = read_ipc_lines(ipc_fd, mut reader, mut buf)
+    if res is .Lines(_) {
+        if !flush_outbound(ipc_fd, mut outbound) {
+            return .Closed
+        }
+    }
+    res
+}
