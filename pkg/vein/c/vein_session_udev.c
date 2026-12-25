@@ -467,10 +467,20 @@ uint64_t vein_udev_monitor_open(const char *subsystem) {
     }
 
     if (subsystem && subsystem[0] != '\0') {
-        udev_monitor_filter_add_match_subsystem_devtype(mon, subsystem, NULL);
+        if (udev_monitor_filter_add_match_subsystem_devtype(mon, subsystem, NULL) < 0) {
+            udev_monitor_unref(mon);
+            udev_unref(udev);
+            tables_unlock();
+            return 0u;
+        }
     } else {
-        udev_monitor_filter_add_match_subsystem_devtype(mon, "drm", NULL);
-        udev_monitor_filter_add_match_subsystem_devtype(mon, "input", NULL);
+        if (udev_monitor_filter_add_match_subsystem_devtype(mon, "drm", NULL) < 0 ||
+            udev_monitor_filter_add_match_subsystem_devtype(mon, "input", NULL) < 0) {
+            udev_monitor_unref(mon);
+            udev_unref(udev);
+            tables_unlock();
+            return 0u;
+        }
     }
 
     if (udev_monitor_enable_receiving(mon) < 0) {
@@ -483,6 +493,14 @@ uint64_t vein_udev_monitor_open(const char *subsystem) {
     int fd = udev_monitor_get_fd(mon);
     int flags = (fd >= 0) ? fcntl(fd, F_GETFL, 0) : -1;
     if (fd < 0 || flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        udev_monitor_unref(mon);
+        udev_unref(udev);
+        tables_unlock();
+        return 0u;
+    }
+
+    int fd_flags = fcntl(fd, F_GETFD, 0);
+    if (fd_flags < 0 || fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) < 0) {
         udev_monitor_unref(mon);
         udev_unref(udev);
         tables_unlock();
