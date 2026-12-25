@@ -46,6 +46,7 @@ pub struct PointerConstraintRecord {
     pub hint_x: f64
     pub hint_y: f64
     pub has_hint: bool
+    pub defunct: bool = false
 }
 
 @derive(Copy)
@@ -131,6 +132,7 @@ pub struct InputMethodRecord {
 pub struct ImPopupRecord {
     pub obj_id: u64
     pub client_id: u64
+    pub im_obj_id: u64 = 0u64
     pub surface_id: u64
     pub text_input_rect: vein.util.RectI32
 }
@@ -242,12 +244,15 @@ pub struct InputExtState {
     pub tablet_tool_infos: Vec<TabletToolInfo>
     pub tablet_tools: Vec<TabletToolRecord>
     pub tablet_cursor_surface_id: u64
+    pub tablet_cursor_client_id: u64
     pub tablet_cursor_hot_x: i32
     pub tablet_cursor_hot_y: i32
     pub tablet_cursor_serial: u32
     pub tablet_cursor_dirty: bool
+    pub tablet_proximate_tools: Set<u64> = Set.new()
     pub virtual_keyboards: Vec<u64>
     pub virtual_keyboard_clients: Map<u64, u64>
+    pub virtual_keyboard_keymaps: Set<u64> = Set.new()
     pub pending_vkb_events: Vec<VirtualKeyboardEvent>
     pub virtual_pointers: Vec<u64>
     pub virtual_pointer_clients: Map<u64, u64>
@@ -304,7 +309,19 @@ pub fn cursor_shape_name(shape: u32) -> str {
 }
 
 priv fn ie_f64_to_fixed(v: f64) -> i32 {
-    (v * 256.0).to_i32()
+    let scaled = v * 256.0
+    if scaled != scaled {
+        return 0i32
+    }
+    let min_f = std.i32.MIN.to_f64()
+    let max_f = std.i32.MAX.to_f64()
+    if scaled <= min_f {
+        return std.i32.MIN
+    }
+    if scaled >= max_f {
+        return std.i32.MAX
+    }
+    scaled.to_i32()
 }
 
 priv fn ie_clamp_01(v: f64) -> f64 {
@@ -371,6 +388,9 @@ pub fn InputExtState.commit_constraint_region(
 pub fn InputExtState.set_constraint_active(mut s: InputExtState, obj_id: u64, active: bool) needs { vein.VeinSys } {
     for i in 0..s.pointer_constraints.len() {
         if s.pointer_constraints[i].obj_id == obj_id {
+            if s.pointer_constraints[i].defunct {
+                return
+            }
             if s.pointer_constraints[i].active == active {
                 return
             }
@@ -389,6 +409,9 @@ pub fn InputExtState.set_constraint_active(mut s: InputExtState, obj_id: u64, ac
                     vein.proto.EV_ZWP_CONFINED_POINTER_V1_UNCONFINED
                 }
                 vein.wl.post_event(obj_id, ev_op, [], [])
+            }
+            if !active && s.pointer_constraints[i].lifetime == vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT {
+                s.pointer_constraints[i].defunct = true
             }
             return
         }
@@ -811,6 +834,7 @@ pub fn InputExtState.on_obj_destroy(mut s: InputExtState, obj_id: u64, iface_idx
         s.im_popups.retain { p => p.surface_id != obj_id }
         if s.tablet_cursor_surface_id == obj_id {
             s.tablet_cursor_surface_id = 0u64
+            s.tablet_cursor_client_id = 0u64
         }
         for i in 0..s.text_input_records.len() {
             if s.text_input_records[i].focused_surface_id == obj_id {
@@ -851,6 +875,7 @@ pub fn InputExtState.on_obj_destroy(mut s: InputExtState, obj_id: u64, iface_idx
     } else if iface_idx == vein.proto.IFACE_ZWP_INPUT_METHOD_V2 {
         s.input_methods.retain { id => id != obj_id }
         s.input_method_records.retain { im => im.obj_id != obj_id }
+        s.im_popups.retain { p => p.im_obj_id != obj_id }
         if s.active_input_method == obj_id {
             s.active_input_method = if s.input_methods.len() > 0u64 { s.input_methods[0] } else { 0u64 }
         }
@@ -867,8 +892,10 @@ pub fn InputExtState.on_obj_destroy(mut s: InputExtState, obj_id: u64, iface_idx
         s.tablet_objs.retain { tobj => tobj.obj_id != obj_id }
     } else if iface_idx == vein.proto.IFACE_ZWP_TABLET_TOOL_V2 {
         s.tablet_tools.retain { t => t.obj_id != obj_id }
+        let _ = s.tablet_proximate_tools.remove(obj_id)
     } else if iface_idx == vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1 {
         let had = s.virtual_keyboards.contains(obj_id)
+        let _ = s.virtual_keyboard_keymaps.remove(obj_id)
         s.virtual_keyboards.retain { id => id != obj_id }
         let _ = s.virtual_keyboard_clients.remove(obj_id)
         if had {
@@ -931,6 +958,7 @@ pub fn InputExtState.on_client_disconnect(mut s: InputExtState, client_id: u64) 
     s.idle_notifications.retain { n => !ie_matches_client(n.client_id, n.obj_id, client_id) }
 
     // 9. text_inputs + text_input_records
+    let old_active_ti = s.active_text_input
     let removed_ti: Vec<u64> = []
     let keep_tir: Vec<TextInputRecord> = []
     for ti in move std.mem.take(mut s.text_input_records) {
@@ -948,6 +976,10 @@ pub fn InputExtState.on_client_disconnect(mut s: InputExtState, client_id: u64) 
     if s.ti_focused_client_id == client_id {
         s.ti_focused_surface_id = 0u64
         s.ti_focused_client_id = 0u64
+        s.ti_cursor_rect = vein.util.RectI32.empty()
+    }
+    if old_active_ti != 0u64 && old_active_ti != s.active_text_input {
+        s.ti_cursor_rect = vein.util.RectI32.empty()
     }
     s.recompute_osk_wanted()
 
@@ -975,6 +1007,13 @@ pub fn InputExtState.on_client_disconnect(mut s: InputExtState, client_id: u64) 
     s.im_popups.retain { p => !ie_matches_client(p.client_id, p.obj_id, client_id) }
 
     // 12-14. tablet_seats, tablet_objs, tablet_tools
+    for i in 0..s.tablet_tools.len() {
+        let t_obj = s.tablet_tools[i].obj_id
+        let t_cid = s.tablet_tools[i].client_id
+        if ie_matches_client(t_cid, t_obj, client_id) {
+            let _ = s.tablet_proximate_tools.remove(t_obj)
+        }
+    }
     s.tablet_seats.retain { ts => !ie_matches_client(ts.client_id, ts.obj_id, client_id) }
     s.tablet_objs.retain { tobj => !ie_matches_client(tobj.client_id, tobj.obj_id, client_id) }
     s.tablet_tools.retain { t => !ie_matches_client(t.client_id, t.obj_id, client_id) }
@@ -985,6 +1024,7 @@ pub fn InputExtState.on_client_disconnect(mut s: InputExtState, client_id: u64) 
         let rec_cid = s.virtual_keyboard_clients.get_cloned(vkb) ?? 0u64
         if ie_matches_client(rec_cid, vkb, client_id) {
             let _ = s.virtual_keyboard_clients.remove(vkb)
+            let _ = s.virtual_keyboard_keymaps.remove(vkb)
             s.pending_vkb_events.push(VirtualKeyboardEvent.Destroy { vkb_obj_id: vkb })
         } else {
             keep_vkb.push(vkb)
@@ -1021,25 +1061,51 @@ pub fn InputExtState.on_client_disconnect(mut s: InputExtState, client_id: u64) 
         }
     }
     s.xw_grabs = move keep_xg
+
+    // 19. cursor shape / tablet cursor state owned by the disconnecting client
+    if s.cursor_shape_client_id == client_id {
+        s.cursor_shape_client_id = 0u64
+    }
+    if s.tablet_cursor_shape_client_id == client_id {
+        s.tablet_cursor_shape_client_id = 0u64
+    }
+    if s.tablet_cursor_client_id == client_id
+        || (s.tablet_cursor_surface_id != 0u64 && vein.VeinSys.wl_obj_client(s.tablet_cursor_surface_id) == client_id) {
+        s.tablet_cursor_surface_id = 0u64
+        s.tablet_cursor_client_id = 0u64
+    }
 }
 
 pub fn InputExtState.send_tablet_proximity_in(
-    s: InputExtState,
+    mut s: InputExtState,
     client_id: u64,
     serial: u32,
     tablet_device_id: u64,
     surface_id: u64,
 ) needs { vein.VeinSys } {
-    for t in s.tablet_tools {
-        if client_id == 0u64 || t.client_id == client_id {
+    for i in 0..s.tablet_tools.len() {
+        let t_obj = s.tablet_tools[i].obj_id
+        let t_cid = s.tablet_tools[i].client_id
+        let t_seat = s.tablet_tools[i].tablet_seat_obj_id
+        if client_id == 0u64 || t_cid == client_id {
+            let seat_wl_id: u64 = 0u64
+            for ts in s.tablet_seats {
+                if ts.obj_id == t_seat {
+                    seat_wl_id = ts.seat_obj_id
+                    break
+                }
+            }
             let tablet_obj: u64 = 0u64
             for tobj in s.tablet_objs {
-                if tobj.client_id == t.client_id && tobj.device_id == tablet_device_id {
-                    tablet_obj = tobj.obj_id
+                if tobj.client_id == t_cid && tobj.device_id == tablet_device_id {
+                    if tobj.seat_obj_id == t_seat || (seat_wl_id != 0u64 && tobj.seat_obj_id == seat_wl_id) {
+                        tablet_obj = tobj.obj_id
+                    }
                 }
             }
             if tablet_obj != 0u64 {
-                vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_PROXIMITY_IN, [
+                let _ = s.tablet_proximate_tools.insert(t_obj)
+                vein.wl.post_event(t_obj, vein.proto.EV_ZWP_TABLET_TOOL_V2_PROXIMITY_IN, [
                     vein.wl.RawArg.uint(serial),
                     vein.wl.RawArg.obj(tablet_obj),
                     vein.wl.RawArg.obj(surface_id),
@@ -1049,10 +1115,13 @@ pub fn InputExtState.send_tablet_proximity_in(
     }
 }
 
-pub fn InputExtState.send_tablet_proximity_out(s: InputExtState, client_id: u64) needs { vein.VeinSys } {
-    for t in s.tablet_tools {
-        if client_id == 0u64 || t.client_id == client_id {
-            vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_PROXIMITY_OUT, [], [])
+pub fn InputExtState.send_tablet_proximity_out(mut s: InputExtState, client_id: u64) needs { vein.VeinSys } {
+    for i in 0..s.tablet_tools.len() {
+        let t_obj = s.tablet_tools[i].obj_id
+        let t_cid = s.tablet_tools[i].client_id
+        if client_id == 0u64 || t_cid == client_id {
+            let _ = s.tablet_proximate_tools.remove(t_obj)
+            vein.wl.post_event(t_obj, vein.proto.EV_ZWP_TABLET_TOOL_V2_PROXIMITY_OUT, [], [])
         }
     }
 }
@@ -1112,7 +1181,7 @@ pub fn InputExtState.send_tablet_motion(
     let fx = ie_f64_to_fixed(x)
     let fy = ie_f64_to_fixed(y)
     for t in s.tablet_tools {
-        if client_id == 0u64 || t.client_id == client_id {
+        if (client_id == 0u64 || t.client_id == client_id) && s.tablet_proximate_tools.contains(t.obj_id) {
             vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_MOTION, [
                 vein.wl.RawArg.fixed_raw(fx),
                 vein.wl.RawArg.fixed_raw(fy),
@@ -1132,7 +1201,7 @@ pub fn InputExtState.send_tablet_tip(
     time_ms: u32,
 ) needs { vein.VeinSys } {
     for t in s.tablet_tools {
-        if client_id == 0u64 || t.client_id == client_id {
+        if (client_id == 0u64 || t.client_id == client_id) && s.tablet_proximate_tools.contains(t.obj_id) {
             if down {
                 vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_DOWN, [
                     vein.wl.RawArg.uint(serial),
@@ -1161,7 +1230,7 @@ pub fn InputExtState.send_tablet_button(
         vein.proto.ENUM_ZWP_TABLET_TOOL_V2_BUTTON_STATE_RELEASED
     }
     for t in s.tablet_tools {
-        if client_id == 0u64 || t.client_id == client_id {
+        if (client_id == 0u64 || t.client_id == client_id) && s.tablet_proximate_tools.contains(t.obj_id) {
             vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_BUTTON, [
                 vein.wl.RawArg.uint(serial),
                 vein.wl.RawArg.uint(button),
@@ -1195,7 +1264,7 @@ pub fn InputExtState.send_relative_motion(
         } else if s.relative_pointer_clients.get_cloned(rp) is .Some(cid) {
             cid == client_id
         } else {
-            false
+            ie_matches_client(0u64, rp, client_id)
         }
         if send {
             vein.wl.post_event(rp, vein.proto.EV_ZWP_RELATIVE_POINTER_V1_RELATIVE_MOTION, [
@@ -1496,7 +1565,43 @@ pub fn InputExtState.handle_event(
             || r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER {
             let surf_id = r.args[1].obj_id
             let reg_id = r.args[3].obj_id
+            let lifetime = r.args[4].u
             let locked = r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER
+            if lifetime != vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT
+                && lifetime != vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "invalid pointer constraint lifetime",
+                )
+                return true
+            }
+            if surf_id == 0u64 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "null constraint surface",
+                )
+                return true
+            }
+            let surf_cid = vein.VeinSys.wl_obj_client(surf_id)
+            if surf_cid != 0u64 && surf_cid != r.client_id {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "constraint surface belongs to another client",
+                )
+                return true
+            }
+            let surf_iface = vein.VeinSys.wl_obj_iface(surf_id)
+            if surf_iface != 0xFFFF_FFFFu32 && surf_iface != vein.proto.IFACE_WL_SURFACE {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "constraint target is not a wl_surface",
+                )
+                return true
+            }
             for pc in s.pointer_constraints {
                 if pc.surface_id == surf_id {
                     vein.wl.post_error(
@@ -1512,7 +1617,7 @@ pub fn InputExtState.handle_event(
                 client_id: r.client_id,
                 surface_id: surf_id,
                 locked,
-                lifetime: r.args[4].u,
+                lifetime,
                 active: false,
                 pending_region_obj_id: reg_id,
                 has_pending_region: reg_id != 0u64,
@@ -1520,6 +1625,7 @@ pub fn InputExtState.handle_event(
                 hint_x: 0.0,
                 hint_y: 0.0,
                 has_hint: false,
+                defunct: false,
             })
         } else if r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
@@ -1669,6 +1775,7 @@ pub fn InputExtState.handle_event(
         if r.opcode == vein.proto.REQ_ZWP_TABLET_TOOL_V2_SET_CURSOR {
             s.tablet_cursor_serial = r.args[0].u
             s.tablet_cursor_surface_id = r.args[1].obj_id
+            s.tablet_cursor_client_id = r.client_id
             s.tablet_cursor_hot_x = r.args[2].i
             s.tablet_cursor_hot_y = r.args[3].i
             s.tablet_cursor_dirty = true
@@ -1744,10 +1851,26 @@ pub fn InputExtState.handle_event(
             s.ti_pending.has_disable = true
             s.ti_pending.has_enable = false
         } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT {
+            let text = ev.arg_str(0u64)
+            let cursor_i = r.args[1].i
+            let anchor_i = r.args[2].i
+            let tlen = text.len()
+            if tlen > 4000u64
+                || cursor_i < 0i32
+                || anchor_i < 0i32
+                || cursor_i.to_u64() > tlen
+                || anchor_i.to_u64() > tlen {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "invalid surrounding text",
+                )
+                return true
+            }
             s.ti_pending.has_surrounding = true
-            s.ti_pending.surrounding_text = ev.arg_str(0u64)
-            s.ti_pending.surrounding_cursor = std.num.max(r.args[1].i.to_i64(), 0i64).to_u32()
-            s.ti_pending.surrounding_anchor = std.num.max(r.args[2].i.to_i64(), 0i64).to_u32()
+            s.ti_pending.surrounding_text = text
+            s.ti_pending.surrounding_cursor = cursor_i.to_u32()
+            s.ti_pending.surrounding_anchor = anchor_i.to_u32()
         } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_TEXT_CHANGE_CAUSE {
             s.ti_pending.has_change_cause = true
             s.ti_pending.change_cause = r.args[0].u
@@ -1756,6 +1879,14 @@ pub fn InputExtState.handle_event(
             s.ti_pending.content_hint = r.args[0].u
             s.ti_pending.content_purpose = r.args[1].u
         } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE {
+            if r.args[2].i < 0i32 || r.args[3].i < 0i32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "negative cursor rectangle size",
+                )
+                return true
+            }
             s.ti_pending.has_cursor_rect = true
             s.ti_pending.cursor_rect = vein.util.RectI32.new(
                 r.args[0].i,
@@ -1789,19 +1920,28 @@ pub fn InputExtState.handle_event(
                         s.text_input_records[i].cursor_rect = cr
                     }
                 }
+                let popup_im = if s.active_input_method != 0u64 {
+                    s.active_input_method
+                } else if s.input_methods.len() > 0u64 {
+                    s.input_methods[0]
+                } else {
+                    0u64
+                }
                 for popup in mut s.im_popups {
-                    popup.text_input_rect = cr
-                    vein.wl.post_event(
-                        popup.obj_id,
-                        vein.proto.EV_ZWP_INPUT_POPUP_SURFACE_V2_TEXT_INPUT_RECTANGLE,
-                        [
-                            vein.wl.RawArg.int(cr.x),
-                            vein.wl.RawArg.int(cr.y),
-                            vein.wl.RawArg.int(cr.w),
-                            vein.wl.RawArg.int(cr.h),
-                        ],
-                        [],
-                    )
+                    if popup_im != 0u64 && popup.im_obj_id == popup_im {
+                        popup.text_input_rect = cr
+                        vein.wl.post_event(
+                            popup.obj_id,
+                            vein.proto.EV_ZWP_INPUT_POPUP_SURFACE_V2_TEXT_INPUT_RECTANGLE,
+                            [
+                                vein.wl.RawArg.int(cr.x),
+                                vein.wl.RawArg.int(cr.y),
+                                vein.wl.RawArg.int(cr.w),
+                                vein.wl.RawArg.int(cr.h),
+                            ],
+                            [],
+                        )
+                    }
                 }
             }
             // Compositor-as-IM fallback: osk_wanted stays true whenever focused surface's
@@ -1953,11 +2093,49 @@ pub fn InputExtState.handle_event(
             }
             s.im_pending = PendingInputMethodState.empty()
         } else if r.opcode == vein.proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE {
+            let surf_id = r.args[1].obj_id
+            if surf_id == 0u64 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "null input popup surface",
+                )
+                return true
+            }
+            let surf_cid = vein.VeinSys.wl_obj_client(surf_id)
+            if surf_cid != 0u64 && surf_cid != r.client_id {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "input popup surface belongs to another client",
+                )
+                return true
+            }
+            let surf_iface = vein.VeinSys.wl_obj_iface(surf_id)
+            if surf_iface != 0xFFFF_FFFFu32 && surf_iface != vein.proto.IFACE_WL_SURFACE {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "input popup target is not a wl_surface",
+                )
+                return true
+            }
+            for existing in s.im_popups {
+                if existing.surface_id == surf_id {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                        "surface already has input_popup role",
+                    )
+                    return true
+                }
+            }
             let cr = s.ti_cursor_rect
             s.im_popups.push(ImPopupRecord {
                 obj_id: r.new_obj_id,
                 client_id: r.client_id,
-                surface_id: r.args[1].obj_id,
+                im_obj_id: r.obj_id,
+                surface_id: surf_id,
                 text_input_rect: cr,
             })
             vein.wl.post_event(
@@ -2014,13 +2192,46 @@ pub fn InputExtState.handle_event(
 
     if r.iface_idx == vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1 {
         if r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP {
+            let format = r.args[0].u
+            let fd = r.args[1].fd
+            let size = r.args[2].u
+            if format != vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+                && format != vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "invalid virtual keyboard keymap format",
+                )
+                return true
+            }
+            if format == vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && size == 0u32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "virtual keyboard keymap size must be non-zero",
+                )
+                return true
+            }
+            if format == vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP {
+                let _ = s.virtual_keyboard_keymaps.remove(r.obj_id)
+            } else {
+                let _ = s.virtual_keyboard_keymaps.insert(r.obj_id)
+            }
             s.pending_vkb_events.push(VirtualKeyboardEvent.Keymap {
                 vkb_obj_id: r.obj_id,
-                format: r.args[0].u,
-                fd: r.args[1].fd,
-                size: r.args[2].u,
+                format,
+                fd,
+                size,
             })
         } else if r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY {
+            if !s.virtual_keyboard_keymaps.contains(r.obj_id) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWP_VIRTUAL_KEYBOARD_V1_ERROR_NO_KEYMAP,
+                    "virtual keyboard has no keymap",
+                )
+                return true
+            }
             s.pending_vkb_events.push(VirtualKeyboardEvent.Key {
                 vkb_obj_id: r.obj_id,
                 time_ms: r.args[0].u,
@@ -2028,6 +2239,14 @@ pub fn InputExtState.handle_event(
                 state: r.args[2].u,
             })
         } else if r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS {
+            if !s.virtual_keyboard_keymaps.contains(r.obj_id) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWP_VIRTUAL_KEYBOARD_V1_ERROR_NO_KEYMAP,
+                    "virtual keyboard has no keymap",
+                )
+                return true
+            }
             s.pending_vkb_events.push(VirtualKeyboardEvent.Modifiers {
                 vkb_obj_id: r.obj_id,
                 depressed: r.args[0].u,
@@ -2036,6 +2255,7 @@ pub fn InputExtState.handle_event(
                 group: r.args[3].u,
             })
         } else if r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_DESTROY {
+            let _ = s.virtual_keyboard_keymaps.remove(r.obj_id)
             s.pending_vkb_events.push(VirtualKeyboardEvent.Destroy { vkb_obj_id: r.obj_id })
             s.virtual_keyboards.retain { id => id != r.obj_id }
             let _ = s.virtual_keyboard_clients.remove(r.obj_id)
@@ -2071,22 +2291,41 @@ pub fn InputExtState.handle_event(
                 dy: r.args[2].fixed_raw.to_f64() / 256.0,
             })
         } else if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE {
+            let x_extent = r.args[3].u
+            let y_extent = r.args[4].u
+            if x_extent == 0u32 || y_extent == 0u32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "invalid virtual pointer motion_absolute extent",
+                )
+                return true
+            }
             s.pending_vptr_events.push(VirtualPointerEvent.MotionAbsolute {
                 vptr_obj_id: r.obj_id,
                 output_obj_id: out_id,
                 time_ms: r.args[0].u,
                 x: r.args[1].u,
                 y: r.args[2].u,
-                x_extent: r.args[3].u,
-                y_extent: r.args[4].u,
+                x_extent,
+                y_extent,
             })
         } else if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_BUTTON {
+            let button_state = r.args[2].u
+            if button_state > 1u32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "invalid virtual pointer button state",
+                )
+                return true
+            }
             s.pending_vptr_events.push(VirtualPointerEvent.Button {
                 vptr_obj_id: r.obj_id,
                 output_obj_id: out_id,
                 time_ms: r.args[0].u,
                 button: r.args[1].u,
-                state: r.args[2].u,
+                state: button_state,
             })
         } else if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS {
             let axis = r.args[1].u
@@ -2245,4 +2484,505 @@ pub fn InputExtState.handle_event(
     }
 
     false
+}
+
+priv fn ie_test_mk_req(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    new_obj_id: u64,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn ie_test_mk_req_str(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    new_obj_id: u64,
+    str_idx: u64,
+    s: str,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let payload: Vec<u8> = []
+    payload.push_str(s)
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    raw.args[str_idx].kind = vein.wl.ARG_STR
+    raw.args[str_idx].offset = 0u32
+    raw.args[str_idx].len = payload.len().to_u32()
+    vein.wl.WlEvent { raw, payload }
+}
+
+test "pointer_constraints validates lifetime, surface ownership, and marks oneshot defunct" {
+    provide { vein.VeinSys } {
+        let ie = InputExtState.new()
+        let space = vein.desktop.Space.new()
+
+        // Invalid lifetime rejected
+        assert ie.handle_event(ie_test_mk_req(1u64, 10u64, vein.proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, 101u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(100u64),
+            vein.wl.RawArg.obj(11u64),
+            vein.wl.RawArg.obj(0u64),
+            vein.wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.pointer_constraints.is_empty()
+
+        // Null surface rejected even with valid lifetime
+        assert ie.handle_event(ie_test_mk_req(1u64, 10u64, vein.proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, 101u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(0u64),
+            vein.wl.RawArg.obj(11u64),
+            vein.wl.RawArg.obj(0u64),
+            vein.wl.RawArg.uint(vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT),
+        ]), space)
+        assert ie.pointer_constraints.is_empty()
+
+        // Valid oneshot constraint
+        assert ie.handle_event(ie_test_mk_req(1u64, 10u64, vein.proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, 101u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(100u64),
+            vein.wl.RawArg.obj(11u64),
+            vein.wl.RawArg.obj(0u64),
+            vein.wl.RawArg.uint(vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT),
+        ]), space)
+        assert ie.pointer_constraints.len() == 1u64
+        ie.set_constraint_active(101u64, true)
+        assert ie.pointer_constraints[0].active
+        assert !ie.pointer_constraints[0].defunct
+        ie.set_constraint_active(101u64, false)
+        assert !ie.pointer_constraints[0].active
+        assert ie.pointer_constraints[0].defunct
+        // Oneshot constraint must not reactivate after deactivation
+        ie.set_constraint_active(101u64, true)
+        assert !ie.pointer_constraints[0].active
+
+        // Persistent constraint remains reactivatable
+        assert ie.handle_event(ie_test_mk_req(1u64, 10u64, vein.proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER, 102u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(200u64),
+            vein.wl.RawArg.obj(11u64),
+            vein.wl.RawArg.obj(0u64),
+            vein.wl.RawArg.uint(vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+        ]), space)
+        assert ie.pointer_constraints.len() == 2u64
+        ie.set_constraint_active(102u64, true)
+        assert ie.pointer_constraints[1].active
+        ie.set_constraint_active(102u64, false)
+        assert !ie.pointer_constraints[1].active
+        assert !ie.pointer_constraints[1].defunct
+        ie.set_constraint_active(102u64, true)
+        assert ie.pointer_constraints[1].active
+    }
+}
+
+test "text_input_v3 surrounding text and cursor rect validation plus IM popup scoping" {
+    provide { vein.VeinSys } {
+        let ie = InputExtState.new()
+        let space = vein.desktop.Space.new()
+
+        // Create text input 401 on seat 10 for client 1
+        assert ie.handle_event(ie_test_mk_req(1u64, 40u64, vein.proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, vein.proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, 401u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(10u64),
+        ]), space)
+
+        // Valid surrounding text
+        assert ie.handle_event(ie_test_mk_req_str(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, 0u64, 0u64, "hello", [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.int(5i32),
+            vein.wl.RawArg.int(2i32),
+        ]), space)
+        assert ie.ti_pending.has_surrounding
+        assert ie.ti_pending.surrounding_cursor == 5u32
+        assert ie.ti_pending.surrounding_anchor == 2u32
+        assert ie.handle_event(ie_test_mk_req(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert !ie.ti_pending.has_surrounding
+
+        // cursor beyond text length rejected
+        assert ie.handle_event(ie_test_mk_req_str(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, 0u64, 0u64, "hi", [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.int(3i32),
+            vein.wl.RawArg.int(0i32),
+        ]), space)
+        assert !ie.ti_pending.has_surrounding
+
+        // negative anchor rejected
+        assert ie.handle_event(ie_test_mk_req_str(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, 0u64, 0u64, "hi", [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.int(0i32),
+            vein.wl.RawArg.int(-1i32),
+        ]), space)
+        assert !ie.ti_pending.has_surrounding
+
+        // > 4000 bytes rejected, exactly 4000 accepted
+        let big = std.bytes.Bytes.new()
+        for _ in 0..4001u64 {
+            big.push_byte(0x61u8)
+        }
+        let big4001 = big.to_str() ?? ""
+        assert big4001.len() == 4001u64
+        assert ie.handle_event(ie_test_mk_req_str(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, 0u64, 0u64, big4001, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.int(0i32),
+            vein.wl.RawArg.int(0i32),
+        ]), space)
+        assert !ie.ti_pending.has_surrounding
+        let big4000 = big4001[0u64..4000u64].clone()
+        assert ie.handle_event(ie_test_mk_req_str(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, 0u64, 0u64, big4000, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.int(4000i32),
+            vein.wl.RawArg.int(4000i32),
+        ]), space)
+        assert ie.ti_pending.has_surrounding
+        assert ie.ti_pending.surrounding_cursor == 4000u32
+        assert ie.handle_event(ie_test_mk_req(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert !ie.ti_pending.has_surrounding
+
+        // Negative cursor rect dimensions rejected
+        assert ie.handle_event(ie_test_mk_req(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE, 0u64, [
+            vein.wl.RawArg.int(10i32),
+            vein.wl.RawArg.int(20i32),
+            vein.wl.RawArg.int(-1i32),
+            vein.wl.RawArg.int(30i32),
+        ]), space)
+        assert !ie.ti_pending.has_cursor_rect
+        assert ie.handle_event(ie_test_mk_req(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE, 0u64, [
+            vein.wl.RawArg.int(10i32),
+            vein.wl.RawArg.int(20i32),
+            vein.wl.RawArg.int(30i32),
+            vein.wl.RawArg.int(-2i32),
+        ]), space)
+        assert !ie.ti_pending.has_cursor_rect
+
+        // Valid cursor rect committed
+        assert ie.handle_event(ie_test_mk_req(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE, 0u64, [
+            vein.wl.RawArg.int(10i32),
+            vein.wl.RawArg.int(20i32),
+            vein.wl.RawArg.int(100i32),
+            vein.wl.RawArg.int(30i32),
+        ]), space)
+        assert ie.handle_event(ie_test_mk_req(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert ie.ti_cursor_rect.x == 10i32
+
+        // Two IMs on distinct seats; active IM remains 411
+        assert ie.handle_event(ie_test_mk_req(2u64, 41u64, vein.proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2, vein.proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD, 411u64, [
+            vein.wl.RawArg.obj(10u64),
+            vein.wl.RawArg.empty(),
+        ]), space)
+        assert ie.handle_event(ie_test_mk_req(3u64, 41u64, vein.proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2, vein.proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD, 412u64, [
+            vein.wl.RawArg.obj(11u64),
+            vein.wl.RawArg.empty(),
+        ]), space)
+        assert ie.active_input_method == 411u64
+
+        // Popups owned by each IM; duplicate surface rejected
+        assert ie.handle_event(ie_test_mk_req(2u64, 411u64, vein.proto.IFACE_ZWP_INPUT_METHOD_V2, vein.proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE, 421u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(900u64),
+        ]), space)
+        assert ie.handle_event(ie_test_mk_req(3u64, 412u64, vein.proto.IFACE_ZWP_INPUT_METHOD_V2, vein.proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE, 422u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(901u64),
+        ]), space)
+        assert ie.im_popups.len() == 2u64
+        assert ie.im_popups[0].im_obj_id == 411u64
+        assert ie.im_popups[1].im_obj_id == 412u64
+        assert ie.handle_event(ie_test_mk_req(2u64, 411u64, vein.proto.IFACE_ZWP_INPUT_METHOD_V2, vein.proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE, 423u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(900u64),
+        ]), space)
+        assert ie.im_popups.len() == 2u64
+
+        // Cursor rect commit updates only the active IM's popup
+        assert ie.handle_event(ie_test_mk_req(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE, 0u64, [
+            vein.wl.RawArg.int(50i32),
+            vein.wl.RawArg.int(60i32),
+            vein.wl.RawArg.int(2i32),
+            vein.wl.RawArg.int(18i32),
+        ]), space)
+        assert ie.handle_event(ie_test_mk_req(1u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert ie.im_popups[0].text_input_rect.x == 50i32
+        assert ie.im_popups[0].text_input_rect.y == 60i32
+        assert ie.im_popups[1].text_input_rect.x == 10i32
+        assert ie.im_popups[1].text_input_rect.y == 20i32
+    }
+}
+
+test "virtual_keyboard keymap validation and virtual_pointer argument validation" {
+    provide { vein.VeinSys } {
+        let ie = InputExtState.new()
+        let space = vein.desktop.Space.new()
+
+        // Create virtual keyboard 501 for client 1
+        assert ie.handle_event(ie_test_mk_req(1u64, 50u64, vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1, vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, 501u64, [
+            vein.wl.RawArg.obj(10u64),
+            vein.wl.RawArg.empty(),
+        ]), space)
+
+        // KEY/MODIFIERS before keymap upload rejected
+        assert ie.handle_event(ie_test_mk_req(1u64, 501u64, vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, [
+            vein.wl.RawArg.uint(1u32),
+            vein.wl.RawArg.uint(30u32),
+            vein.wl.RawArg.uint(1u32),
+        ]), space)
+        assert ie.pending_vkb_events.is_empty()
+        assert ie.handle_event(ie_test_mk_req(1u64, 501u64, vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS, 0u64, [
+            vein.wl.RawArg.uint(1u32),
+            vein.wl.RawArg.uint(0u32),
+            vein.wl.RawArg.uint(0u32),
+            vein.wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.pending_vkb_events.is_empty()
+
+        // Invalid keymap format and zero-size XKB_V1 rejected
+        assert ie.handle_event(ie_test_mk_req(1u64, 501u64, vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+            vein.wl.RawArg.uint(2u32),
+            vein.wl.RawArg.fd(7i32),
+            vein.wl.RawArg.uint(4096u32),
+        ]), space)
+        assert ie.pending_vkb_events.is_empty()
+        assert ie.handle_event(ie_test_mk_req(1u64, 501u64, vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+            vein.wl.RawArg.uint(vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1),
+            vein.wl.RawArg.fd(7i32),
+            vein.wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.pending_vkb_events.is_empty()
+
+        // Valid keymap upload unlocks KEY/MODIFIERS
+        assert ie.handle_event(ie_test_mk_req(1u64, 501u64, vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+            vein.wl.RawArg.uint(vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1),
+            vein.wl.RawArg.fd(7i32),
+            vein.wl.RawArg.uint(4096u32),
+        ]), space)
+        assert ie.pending_vkb_events.len() == 1u64
+        assert ie.virtual_keyboard_keymaps.contains(501u64)
+        assert ie.handle_event(ie_test_mk_req(1u64, 501u64, vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, [
+            vein.wl.RawArg.uint(100u32),
+            vein.wl.RawArg.uint(30u32),
+            vein.wl.RawArg.uint(1u32),
+        ]), space)
+        assert ie.handle_event(ie_test_mk_req(1u64, 501u64, vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS, 0u64, [
+            vein.wl.RawArg.uint(1u32),
+            vein.wl.RawArg.uint(2u32),
+            vein.wl.RawArg.uint(4u32),
+            vein.wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.pending_vkb_events.len() == 3u64
+
+        // NO_KEYMAP clears keymap requirement for subsequent KEY
+        assert ie.handle_event(ie_test_mk_req(1u64, 501u64, vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+            vein.wl.RawArg.uint(vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP),
+            vein.wl.RawArg.fd(8i32),
+            vein.wl.RawArg.uint(0u32),
+        ]), space)
+        assert !ie.virtual_keyboard_keymaps.contains(501u64)
+        assert ie.pending_vkb_events.len() == 4u64
+        assert ie.handle_event(ie_test_mk_req(1u64, 501u64, vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, [
+            vein.wl.RawArg.uint(101u32),
+            vein.wl.RawArg.uint(31u32),
+            vein.wl.RawArg.uint(1u32),
+        ]), space)
+        assert ie.pending_vkb_events.len() == 4u64
+        let vkbs = ie.drain_vkb_events()
+        assert vkbs.len() == 4u64
+        assert vkbs[0] is VirtualKeyboardEvent.Keymap { vkb_obj_id: 501u64, format: 1u32, size: 4096u32, .. }
+        assert vkbs[1] is VirtualKeyboardEvent.Key { vkb_obj_id: 501u64, keycode: 30u32, .. }
+        assert vkbs[2] is VirtualKeyboardEvent.Modifiers { vkb_obj_id: 501u64, depressed: 1u32, .. }
+        assert vkbs[3] is VirtualKeyboardEvent.Keymap { vkb_obj_id: 501u64, format: 0u32, size: 0u32, .. }
+
+        // Virtual pointer argument validation
+        assert ie.handle_event(ie_test_mk_req(2u64, 60u64, vein.proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1, vein.proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER, 601u64, [
+            vein.wl.RawArg.obj(10u64),
+            vein.wl.RawArg.empty(),
+        ]), space)
+        assert ie.handle_event(ie_test_mk_req(2u64, 601u64, vein.proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE, 0u64, [
+            vein.wl.RawArg.uint(1u32),
+            vein.wl.RawArg.uint(100u32),
+            vein.wl.RawArg.uint(200u32),
+            vein.wl.RawArg.uint(0u32),
+            vein.wl.RawArg.uint(1080u32),
+        ]), space)
+        assert ie.pending_vptr_events.is_empty()
+        assert ie.handle_event(ie_test_mk_req(2u64, 601u64, vein.proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE, 0u64, [
+            vein.wl.RawArg.uint(1u32),
+            vein.wl.RawArg.uint(100u32),
+            vein.wl.RawArg.uint(200u32),
+            vein.wl.RawArg.uint(1920u32),
+            vein.wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.pending_vptr_events.is_empty()
+        assert ie.handle_event(ie_test_mk_req(2u64, 601u64, vein.proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE, 0u64, [
+            vein.wl.RawArg.uint(1u32),
+            vein.wl.RawArg.uint(100u32),
+            vein.wl.RawArg.uint(200u32),
+            vein.wl.RawArg.uint(1920u32),
+            vein.wl.RawArg.uint(1080u32),
+        ]), space)
+        assert ie.pending_vptr_events.len() == 1u64
+        assert ie.handle_event(ie_test_mk_req(2u64, 601u64, vein.proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_BUTTON, 0u64, [
+            vein.wl.RawArg.uint(2u32),
+            vein.wl.RawArg.uint(272u32),
+            vein.wl.RawArg.uint(2u32),
+        ]), space)
+        assert ie.pending_vptr_events.len() == 1u64
+        assert ie.handle_event(ie_test_mk_req(2u64, 601u64, vein.proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_BUTTON, 0u64, [
+            vein.wl.RawArg.uint(2u32),
+            vein.wl.RawArg.uint(272u32),
+            vein.wl.RawArg.uint(1u32),
+        ]), space)
+        let vptrs = ie.drain_vptr_events()
+        assert vptrs.len() == 2u64
+        assert vptrs[0] is VirtualPointerEvent.MotionAbsolute { vptr_obj_id: 601u64, x_extent: 1920u32, y_extent: 1080u32, .. }
+        assert vptrs[1] is VirtualPointerEvent.Button { vptr_obj_id: 601u64, button: 272u32, state: 1u32, .. }
+    }
+}
+
+test "tablet_v2 proximity seat matching and motion tip button gating" {
+    provide { vein.VeinSys } {
+        let ie = InputExtState.new()
+        let dev_id = 1u64
+
+        // Two tablet seats on the same client, distinct wl_seats
+        ie.tablet_seats.push(TabletSeatRecord { obj_id: 201u64, client_id: 1u64, seat_obj_id: 10u64 })
+        ie.tablet_seats.push(TabletSeatRecord { obj_id: 202u64, client_id: 1u64, seat_obj_id: 11u64 })
+        ie.tablet_seats.push(TabletSeatRecord { obj_id: 203u64, client_id: 2u64, seat_obj_id: 12u64 })
+        ie.tablet_objs.push(TabletObjRecord { obj_id: 301u64, client_id: 1u64, seat_obj_id: 201u64, device_id: dev_id })
+        ie.tablet_objs.push(TabletObjRecord { obj_id: 302u64, client_id: 1u64, seat_obj_id: 202u64, device_id: dev_id })
+        ie.tablet_objs.push(TabletObjRecord { obj_id: 303u64, client_id: 2u64, seat_obj_id: 202u64, device_id: 2u64 })
+        ie.tablet_tools.push(TabletToolRecord { obj_id: 401u64, client_id: 1u64, tablet_seat_obj_id: 201u64, tool_serial: 1u64, tool_id: 1u64, tool_type: vein.proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN })
+        ie.tablet_tools.push(TabletToolRecord { obj_id: 402u64, client_id: 1u64, tablet_seat_obj_id: 202u64, tool_serial: 1u64, tool_id: 1u64, tool_type: vein.proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN })
+        ie.tablet_tools.push(TabletToolRecord { obj_id: 403u64, client_id: 2u64, tablet_seat_obj_id: 202u64, tool_serial: 1u64, tool_id: 1u64, tool_type: vein.proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN })
+        ie.tablet_tools.push(TabletToolRecord { obj_id: 404u64, client_id: 2u64, tablet_seat_obj_id: 203u64, tool_serial: 1u64, tool_id: 1u64, tool_type: vein.proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN })
+
+        // Motion/tip/button before proximity_in do not enter proximity state
+        ie.send_tablet_motion(1u64, 10.0, 20.0, 1u32)
+        ie.send_tablet_tip(1u64, true, 1u32, 1u32)
+        ie.send_tablet_button(1u64, 1u32, 272u32, true, 1u32)
+        assert !ie.tablet_proximate_tools.contains(401u64)
+        assert !ie.tablet_proximate_tools.contains(402u64)
+
+        // Client 1 device 1 matches tablet objects on both of client 1's seats
+        ie.send_tablet_proximity_in(1u64, 7u32, dev_id, 77u64)
+        assert ie.tablet_proximate_tools.contains(401u64)
+        assert ie.tablet_proximate_tools.contains(402u64)
+        ie.send_tablet_proximity_out(1u64)
+        assert !ie.tablet_proximate_tools.contains(401u64)
+        assert !ie.tablet_proximate_tools.contains(402u64)
+
+        // Client 2 device 2 has a tablet object only on tablet_seat 202:
+        // tool 403 (seat 202) matches, tool 404 (seat 203) must not match
+        ie.send_tablet_proximity_in(2u64, 8u32, 2u64, 77u64)
+        assert ie.tablet_proximate_tools.contains(403u64)
+        assert !ie.tablet_proximate_tools.contains(404u64)
+
+        // Destroying tool clears proximity tracking
+        ie.on_obj_destroy(403u64, vein.proto.IFACE_ZWP_TABLET_TOOL_V2)
+        assert !ie.tablet_proximate_tools.contains(403u64)
+    }
+}
+
+test "InputExtState disconnect resets cursor state and fixed clamp handles NaN" {
+    provide { vein.VeinSys } {
+        let ie = InputExtState.new()
+        let space = vein.desktop.Space.new()
+
+        // Cursor shape owned by client 7
+        assert ie.handle_event(ie_test_mk_req(7u64, 50u64, vein.proto.IFACE_WP_CURSOR_SHAPE_MANAGER_V1, vein.proto.REQ_WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, 51u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.handle_event(ie_test_mk_req(7u64, 51u64, vein.proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, vein.proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [
+            vein.wl.RawArg.uint(1u32),
+            vein.wl.RawArg.uint(vein.proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER),
+        ]), space)
+        assert ie.cursor_shape_client_id == 7u64
+
+        // Tablet cursor shape owned by client 8
+        assert ie.handle_event(ie_test_mk_req(8u64, 52u64, vein.proto.IFACE_WP_CURSOR_SHAPE_MANAGER_V1, vein.proto.REQ_WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2, 53u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(20u64),
+        ]), space)
+        assert ie.handle_event(ie_test_mk_req(8u64, 53u64, vein.proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, vein.proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [
+            vein.wl.RawArg.uint(1u32),
+            vein.wl.RawArg.uint(vein.proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT),
+        ]), space)
+        assert ie.tablet_cursor_shape_client_id == 8u64
+
+        // Tablet cursor surface owned by client 9
+        assert ie.handle_event(ie_test_mk_req(9u64, 60u64, vein.proto.IFACE_ZWP_TABLET_TOOL_V2, vein.proto.REQ_ZWP_TABLET_TOOL_V2_SET_CURSOR, 0u64, [
+            vein.wl.RawArg.uint(5u32),
+            vein.wl.RawArg.obj(77u64),
+            vein.wl.RawArg.int(2i32),
+            vein.wl.RawArg.int(3i32),
+        ]), space)
+        assert ie.tablet_cursor_surface_id == 77u64
+        assert ie.tablet_cursor_client_id == 9u64
+
+        // Text input cursor rect owned by client 10
+        assert ie.handle_event(ie_test_mk_req(10u64, 40u64, vein.proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, vein.proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, 401u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.handle_event(ie_test_mk_req(10u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE, 0u64, [
+            vein.wl.RawArg.int(1i32),
+            vein.wl.RawArg.int(2i32),
+            vein.wl.RawArg.int(3i32),
+            vein.wl.RawArg.int(4i32),
+        ]), space)
+        assert ie.handle_event(ie_test_mk_req(10u64, 401u64, vein.proto.IFACE_ZWP_TEXT_INPUT_V3, vein.proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert ie.ti_cursor_rect.x == 1i32
+
+        // Unrelated client disconnect leaves all state intact
+        ie.on_client_disconnect(99u64)
+        assert ie.cursor_shape_client_id == 7u64
+        assert ie.tablet_cursor_shape_client_id == 8u64
+        assert ie.tablet_cursor_surface_id == 77u64
+        assert ie.ti_cursor_rect.x == 1i32
+
+        ie.on_client_disconnect(7u64)
+        assert ie.cursor_shape_client_id == 0u64
+        assert ie.tablet_cursor_shape_client_id == 8u64
+        ie.on_client_disconnect(8u64)
+        assert ie.tablet_cursor_shape_client_id == 0u64
+        assert ie.tablet_cursor_surface_id == 77u64
+        ie.on_client_disconnect(9u64)
+        assert ie.tablet_cursor_surface_id == 0u64
+        assert ie.tablet_cursor_client_id == 0u64
+        ie.on_client_disconnect(10u64)
+        assert ie.ti_cursor_rect.x == 0i32
+        assert ie.ti_cursor_rect.y == 0i32
+        assert ie.ti_cursor_rect.w == 0i32
+        assert ie.ti_cursor_rect.h == 0i32
+
+        // wl_fixed conversion clamps NaN and overflow
+        assert ie_f64_to_fixed(std.f64.NAN) == 0i32
+        assert ie_f64_to_fixed(1.0e30) == std.i32.MAX
+        assert ie_f64_to_fixed(-1.0e30) == std.i32.MIN
+        assert ie_f64_to_fixed(1.5) == 384i32
+    }
 }
