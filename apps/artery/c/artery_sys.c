@@ -13,9 +13,11 @@
 #include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -1856,34 +1858,77 @@ void artery_sys_fill_bg(uint8_t *dst, size_t dst_len, uint8_t b, uint8_t g, uint
 
 /* ---- Status bar telemetry & PipeWire volume control ---- */
 
-static int run_cmd_capture_timeout(const char *const argv[], char *out, size_t cap, int timeout_ms) {
+static pthread_mutex_t g_sample_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int spawn_capture_stdout(const char *const argv[], int *out_read_fd, pid_t *out_pid) {
     int fds[2] = { -1, -1 };
-    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+    if (pipe2(fds, O_CLOEXEC) != 0) {
         return -errno;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        int err = errno;
-        close(fds[0]);
-        close(fds[1]);
-        return -err;
-    }
-    if (pid == 0) {
-        sigset_t empty_mask;
-        sigemptyset(&empty_mask);
-        sigprocmask(SIG_SETMASK, &empty_mask, NULL);
-        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
+    if (fds[1] <= 2) {
+        int hi = fcntl(fds[1], F_DUPFD_CLOEXEC, 3);
+        if (hi < 0) {
+            int err = errno;
+            close(fds[0]);
+            close(fds[1]);
+            return -err;
         }
-        dup2(fds[1], STDOUT_FILENO);
+        close(fds[1]);
+        fds[1] = hi;
+    }
+    int rflags = fcntl(fds[0], F_GETFL, 0);
+    if (rflags >= 0) {
+        (void)fcntl(fds[0], F_SETFL, rflags | O_NONBLOCK);
+    }
+
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
         close(fds[0]);
         close(fds[1]);
-        execvp(argv[0], (char *const *)argv);
-        _exit(127);
+        return -ENOMEM;
     }
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        close(fds[0]);
+        close(fds[1]);
+        return -ENOMEM;
+    }
+
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+    if (rc == 0) rc = posix_spawnattr_setsigmask(&attr, &empty_mask);
+    if (rc == 0) rc = posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    if (rc == 0) rc = posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    if (rc == 0 && fds[0] != STDOUT_FILENO && fds[0] != STDERR_FILENO) {
+        rc = posix_spawn_file_actions_addclose(&fa, fds[0]);
+    }
+    if (rc == 0) rc = posix_spawn_file_actions_addclose(&fa, fds[1]);
+
+    pid_t pid = -1;
+    if (rc == 0) {
+        rc = posix_spawnp(&pid, argv[0], &fa, &attr, (char *const *)argv, environ);
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
     close(fds[1]);
+    if (rc != 0 || pid <= 0) {
+        close(fds[0]);
+        return rc > 0 ? -rc : -EIO;
+    }
+    *out_read_fd = fds[0];
+    *out_pid = pid;
+    return 0;
+}
+
+static int run_cmd_capture_timeout(const char *const argv[], char *out, size_t cap, int timeout_ms) {
+    int read_fd = -1;
+    pid_t pid = -1;
+    int rc = spawn_capture_stdout(argv, &read_fd, &pid);
+    if (rc != 0) {
+        return rc;
+    }
 
     size_t pos = 0;
     if (out && cap > 0) out[0] = '\0';
@@ -1896,7 +1941,7 @@ static int run_cmd_capture_timeout(const char *const argv[], char *out, size_t c
         }
         int rem_ms = (int)((deadline_ns - now_ns) / 1000000ULL);
         if (rem_ms < 1) rem_ms = 1;
-        struct pollfd pfd = { .fd = fds[0], .events = POLLIN, .revents = 0 };
+        struct pollfd pfd = { .fd = read_fd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1, rem_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
@@ -1908,7 +1953,7 @@ static int run_cmd_capture_timeout(const char *const argv[], char *out, size_t c
         }
         if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
             char tmp[256];
-            ssize_t n = read(fds[0], tmp, sizeof(tmp));
+            ssize_t n = read(read_fd, tmp, sizeof(tmp));
             if (n > 0) {
                 if (out && cap > 1 && pos < cap - 1) {
                     size_t take = (size_t)n;
@@ -1925,7 +1970,7 @@ static int run_cmd_capture_timeout(const char *const argv[], char *out, size_t c
             break;
         }
     }
-    close(fds[0]);
+    close(read_fd);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
@@ -2080,7 +2125,7 @@ static void sample_net_rates(double *out_rx, double *out_tx) {
     s_has_prev = 1;
 }
 
-int32_t artery_sys_sample_status(uint8_t *out_buf, size_t out_cap) {
+static int32_t sample_status_impl(uint8_t *out_buf, size_t out_cap) {
     if (!out_buf || out_cap < 32) return -EINVAL;
 
     double cpu = sample_cpu_pct();
@@ -2185,6 +2230,14 @@ int32_t artery_sys_sample_status(uint8_t *out_buf, size_t out_cap) {
     return (int32_t)pos;
 }
 
+int32_t artery_sys_sample_status(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap < 32) return -EINVAL;
+    pthread_mutex_lock(&g_sample_mu);
+    int32_t rc = sample_status_impl(out_buf, out_cap);
+    pthread_mutex_unlock(&g_sample_mu);
+    return rc;
+}
+
 int32_t artery_sys_set_volume(const char *target, int32_t delta_pct, int32_t mute_toggle) {
     if (!target) return -EINVAL;
     const char *node = NULL;
@@ -2208,4 +2261,230 @@ int32_t artery_sys_set_volume(const char *target, int32_t delta_pct, int32_t mut
         return run_cmd_capture_timeout(argv, NULL, 0, 500);
     }
     return 0;
+}
+
+/* ---- Non-blocking serialized status & volume worker thread ---- */
+
+#define ARTERY_STATUS_JSON_CAP 4096u
+#define ARTERY_VOLUME_QUEUE_CAP 16u
+
+typedef struct {
+    char target[16];
+    int32_t delta_pct;
+    int32_t mute_toggle;
+} ArteryVolumeJob;
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int started;
+    int wake_fd;
+    int sample_pending;
+    ArteryVolumeJob vol_q[ARTERY_VOLUME_QUEUE_CAP];
+    size_t vol_head;
+    size_t vol_count;
+    int has_result;
+    size_t res_len;
+    char res_json[ARTERY_STATUS_JSON_CAP];
+    int has_cached;
+    size_t cached_len;
+    char cached_json[ARTERY_STATUS_JSON_CAP];
+} ArteryStatusAsyncState;
+
+static ArteryStatusAsyncState g_status_async = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .cv = PTHREAD_COND_INITIALIZER,
+    .started = 0,
+    .wake_fd = -1,
+    .sample_pending = 0,
+    .vol_head = 0,
+    .vol_count = 0,
+    .has_result = 0,
+    .res_len = 0,
+    .has_cached = 0,
+    .cached_len = 0,
+};
+
+static void *artery_status_worker_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_status_async.mu);
+        while (g_status_async.vol_count == 0 && !g_status_async.sample_pending) {
+            pthread_cond_wait(&g_status_async.cv, &g_status_async.mu);
+        }
+
+        if (g_status_async.vol_count > 0) {
+            ArteryVolumeJob job = g_status_async.vol_q[g_status_async.vol_head];
+            g_status_async.vol_head = (g_status_async.vol_head + 1u) % ARTERY_VOLUME_QUEUE_CAP;
+            g_status_async.vol_count -= 1u;
+            pthread_mutex_unlock(&g_status_async.mu);
+
+            (void)artery_sys_set_volume(job.target, job.delta_pct, job.mute_toggle);
+            continue;
+        }
+
+        g_status_async.sample_pending = 0;
+        pthread_mutex_unlock(&g_status_async.mu);
+
+        uint8_t buf[ARTERY_STATUS_JSON_CAP];
+        int32_t n = artery_sys_sample_status(buf, sizeof(buf));
+        if (n > 0 && (size_t)n <= ARTERY_STATUS_JSON_CAP) {
+            pthread_mutex_lock(&g_status_async.mu);
+            memcpy(g_status_async.res_json, buf, (size_t)n);
+            g_status_async.res_len = (size_t)n;
+            g_status_async.has_result = 1;
+            memcpy(g_status_async.cached_json, buf, (size_t)n);
+            g_status_async.cached_len = (size_t)n;
+            g_status_async.has_cached = 1;
+            if (g_status_async.wake_fd >= 0) {
+                uint64_t one = 1u;
+                ssize_t wr = write(g_status_async.wake_fd, &one, sizeof(one));
+                (void)wr;
+            }
+            pthread_mutex_unlock(&g_status_async.mu);
+        }
+    }
+    return NULL;
+}
+
+static int ensure_status_worker_locked(void) {
+    if (g_status_async.started) {
+        return 0;
+    }
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int trc = pthread_create(&tid, &attr, artery_status_worker_main, NULL);
+    pthread_attr_destroy(&attr);
+    if (trc != 0) {
+        return -trc;
+    }
+    g_status_async.started = 1;
+    return 0;
+}
+
+int32_t artery_sys_status_async_wake_fd(void) {
+    pthread_mutex_lock(&g_status_async.mu);
+    if (g_status_async.wake_fd < 0) {
+        int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (efd < 0) {
+            int err = errno;
+            pthread_mutex_unlock(&g_status_async.mu);
+            return -err;
+        }
+        g_status_async.wake_fd = efd;
+        if (g_status_async.has_result) {
+            uint64_t one = 1u;
+            ssize_t wr = write(efd, &one, sizeof(one));
+            (void)wr;
+        }
+    }
+    int32_t fd = (int32_t)g_status_async.wake_fd;
+    pthread_mutex_unlock(&g_status_async.mu);
+    return fd;
+}
+
+int32_t artery_sys_status_async_request(void) {
+    pthread_mutex_lock(&g_status_async.mu);
+    int rc = ensure_status_worker_locked();
+    if (rc != 0) {
+        pthread_mutex_unlock(&g_status_async.mu);
+        return rc;
+    }
+    g_status_async.sample_pending = 1;
+    pthread_cond_signal(&g_status_async.cv);
+    pthread_mutex_unlock(&g_status_async.mu);
+    return 0;
+}
+
+int32_t artery_sys_status_async_set_volume(
+    const char *target,
+    int32_t delta_pct,
+    int32_t mute_toggle
+) {
+    if (!target) return -EINVAL;
+    if (strcmp(target, "sink") != 0
+        && strcmp(target, "source") != 0
+        && strcmp(target, "mic") != 0) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&g_status_async.mu);
+    int rc = ensure_status_worker_locked();
+    if (rc != 0) {
+        pthread_mutex_unlock(&g_status_async.mu);
+        return rc;
+    }
+    if (g_status_async.vol_count > 0 && mute_toggle == 0) {
+        size_t tail = (g_status_async.vol_head + g_status_async.vol_count - 1u) % ARTERY_VOLUME_QUEUE_CAP;
+        if (g_status_async.vol_q[tail].mute_toggle == 0
+            && strcmp(g_status_async.vol_q[tail].target, target) == 0) {
+            int64_t sum = (int64_t)g_status_async.vol_q[tail].delta_pct + (int64_t)delta_pct;
+            if (sum > 100) sum = 100;
+            if (sum < -100) sum = -100;
+            g_status_async.vol_q[tail].delta_pct = (int32_t)sum;
+            g_status_async.sample_pending = 1;
+            pthread_cond_signal(&g_status_async.cv);
+            pthread_mutex_unlock(&g_status_async.mu);
+            return 0;
+        }
+    }
+    if (g_status_async.vol_count >= ARTERY_VOLUME_QUEUE_CAP) {
+        g_status_async.vol_head = (g_status_async.vol_head + 1u) % ARTERY_VOLUME_QUEUE_CAP;
+        g_status_async.vol_count -= 1u;
+    }
+    size_t idx = (g_status_async.vol_head + g_status_async.vol_count) % ARTERY_VOLUME_QUEUE_CAP;
+    snprintf(g_status_async.vol_q[idx].target, sizeof(g_status_async.vol_q[idx].target), "%s", target);
+    g_status_async.vol_q[idx].delta_pct = delta_pct;
+    g_status_async.vol_q[idx].mute_toggle = mute_toggle;
+    g_status_async.vol_count += 1u;
+    g_status_async.sample_pending = 1;
+    pthread_cond_signal(&g_status_async.cv);
+    pthread_mutex_unlock(&g_status_async.mu);
+    return 0;
+}
+
+int32_t artery_sys_status_async_poll(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0) return -EINVAL;
+    pthread_mutex_lock(&g_status_async.mu);
+    if (!g_status_async.has_result) {
+        if (g_status_async.wake_fd >= 0) {
+            uint64_t v = 0;
+            ssize_t rd = read(g_status_async.wake_fd, &v, sizeof(v));
+            (void)rd;
+        }
+        pthread_mutex_unlock(&g_status_async.mu);
+        return 0;
+    }
+    size_t n = g_status_async.res_len;
+    if (n > out_cap) {
+        pthread_mutex_unlock(&g_status_async.mu);
+        return -ENOSPC;
+    }
+    memcpy(out_buf, g_status_async.res_json, n);
+    g_status_async.has_result = 0;
+    if (g_status_async.wake_fd >= 0) {
+        uint64_t v = 0;
+        ssize_t rd = read(g_status_async.wake_fd, &v, sizeof(v));
+        (void)rd;
+    }
+    pthread_mutex_unlock(&g_status_async.mu);
+    return (int32_t)n;
+}
+
+int32_t artery_sys_status_async_cached(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0) return -EINVAL;
+    pthread_mutex_lock(&g_status_async.mu);
+    if (!g_status_async.has_cached) {
+        pthread_mutex_unlock(&g_status_async.mu);
+        return 0;
+    }
+    size_t n = g_status_async.cached_len;
+    if (n > out_cap) {
+        pthread_mutex_unlock(&g_status_async.mu);
+        return -ENOSPC;
+    }
+    memcpy(out_buf, g_status_async.cached_json, n);
+    pthread_mutex_unlock(&g_status_async.mu);
+    return (int32_t)n;
 }

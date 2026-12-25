@@ -337,6 +337,31 @@ int32_t artery_sys_sample_status(uint8_t *out_buf, size_t out_cap);
  * target: "sink" or "source"/"mic". Returns 0 on success or -errno. */
 int32_t artery_sys_set_volume(const char *target, int32_t delta_pct, int32_t mute_toggle);
 
+/* Return (creating lazily) an EFD_NONBLOCK|EFD_CLOEXEC eventfd signaled whenever the
+ * background status worker publishes a new status.update snapshot. Returns fd >= 0 or -errno. */
+int32_t artery_sys_status_async_wake_fd(void);
+
+/* Queue a non-blocking telemetry sample on the background status worker thread.
+ * Returns 0 on success or -errno. Never blocks on /proc, statvfs, or wpctl. */
+int32_t artery_sys_status_async_request(void);
+
+/* Queue a non-blocking PipeWire volume/mute adjustment followed immediately by a fresh
+ * telemetry sample on the serialized background status worker thread.
+ * Returns 0 on success or -errno (e.g. -EINVAL for unknown target). */
+int32_t artery_sys_status_async_set_volume(
+    const char *target,
+    int32_t delta_pct,
+    int32_t mute_toggle
+);
+
+/* Non-blocking poll for a newly completed status.update JSON snapshot from the background
+ * worker (drains the wake eventfd). Returns bytes written (>0), 0 if none ready, or -errno. */
+int32_t artery_sys_status_async_poll(uint8_t *out_buf, size_t out_cap);
+
+/* Non-blocking copy of the most recently completed status.update JSON snapshot, if any.
+ * Returns bytes written (>0), 0 if no sample has completed yet, or -errno. */
+int32_t artery_sys_status_async_cached(uint8_t *out_buf, size_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif
