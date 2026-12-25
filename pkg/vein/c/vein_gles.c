@@ -7,6 +7,7 @@
 #include <GLES2/gl2ext.h>
 #include <GLES3/gl3.h>
 #include <drm_fourcc.h>
+#include <fcntl.h>
 #include <gbm.h>
 #include <math.h>
 #include <stdio.h>
@@ -1593,21 +1594,36 @@ int32_t vein_gles_export_dmabuf(uint64_t ctx_id, uint64_t fbo_id, int32_t *out_f
 
     int fourcc = 0, num_planes = 0;
     EGLuint64KHR mod = DRM_FORMAT_MOD_INVALID;
-    if (!c->p_eglExportDMABUFImageQueryMESA(c->dpy, img, &fourcc, &num_planes, &mod) || num_planes < 1) {
+    if (!c->p_eglExportDMABUFImageQueryMESA(c->dpy, img, &fourcc, &num_planes, &mod) ||
+        num_planes < 1 || num_planes > 4) {
         c->p_eglDestroyImageKHR(c->dpy, img);
         return -1;
     }
 
-    int fd = -1;
-    EGLint stride = 0, offset = 0;
-    if (!c->p_eglExportDMABUFImageMESA(c->dpy, img, &fd, &stride, &offset) || fd < 0) {
+    // Pass full 4-plane arrays so multi-plane exports cannot overflow the stack.
+    // The caller API returns a single plane, so reject multi-plane images after
+    // closing every plane fd that EGL opened for us.
+    int fds[4] = { -1, -1, -1, -1 };
+    EGLint strides[4] = { 0, 0, 0, 0 }, offsets[4] = { 0, 0, 0, 0 };
+    EGLBoolean exported = c->p_eglExportDMABUFImageMESA(c->dpy, img, fds, strides, offsets);
+    if (!exported || num_planes != 1 || fds[0] < 0 || strides[0] < 0) {
+        for (int i = 0; i < num_planes; i++) {
+            if (fds[i] >= 0) close(fds[i]);
+        }
+        c->p_eglDestroyImageKHR(c->dpy, img);
+        return -1;
+    }
+
+    int fd_flags = fcntl(fds[0], F_GETFD);
+    if (fd_flags < 0 || fcntl(fds[0], F_SETFD, fd_flags | FD_CLOEXEC) != 0) {
+        close(fds[0]);
         c->p_eglDestroyImageKHR(c->dpy, img);
         return -1;
     }
 
     c->p_eglDestroyImageKHR(c->dpy, img);
-    *out_fd = fd;
-    *out_stride = (uint32_t)stride;
+    *out_fd = fds[0];
+    *out_stride = (uint32_t)strides[0];
     *out_fourcc = (uint32_t)fourcc;
     *out_modifier = (uint64_t)mod;
     return 0;
