@@ -84,6 +84,10 @@ pub const EI_TCH_REQ_DOWN: u32 = 1u32
 pub const EI_TCH_REQ_MOTION: u32 = 2u32
 pub const EI_TCH_REQ_UP: u32 = 3u32
 
+// Receive-side DoS bounds for EiServer framing and buffering.
+pub const MAX_EI_RECV_BUF: u64 = 1048576u64
+pub const MAX_EI_FRAME_LEN: u32 = 65536u32
+
 /// Output region advertised on `ei_device.region` (unsigned EI coordinates).
 pub struct EiRegion {
     pub x: u32 = 0u32
@@ -175,13 +179,17 @@ pub fn ei_read_f32(data: [u8], off: u64) -> Option<f32> {
 }
 
 pub fn ei_read_str(data: [u8], off: u64) -> Option<(str, u64)> {
+    if off > data.len() || data.len() - off < 4u64 { return .None }
     if ei_read_u32(data, off) is .Some(slen) {
         let len = slen.to_u64()
+        if len == 0u64 { return .None }
         let start = off + 4u64
-        if start + len > data.len() || len == 0u64 { return .None }
+        if start > data.len() || len > data.len() - start { return .None }
         let pad = (4u64 - (len % 4u64)) % 4u64
-        let text_len = if data[start + len - 1u64] == 0u8 { len - 1u64 } else { len }
-        let text = std.text.from_utf8_slice(data[start..(start + text_len)]) ?? ""
+        if len + pad > data.len() - start { return .None }
+        if data[start + len - 1u64] != 0u8 { return .None }
+        let text_len = len - 1u64
+        let text = try { std.text.from_utf8_slice(data[start..(start + text_len)])? } catch { std.Malformed { .. } => return .None }
         .Some((text, start + len + pad))
     } else {
         .None
@@ -198,13 +206,33 @@ pub fn ei_build_msg(object_id: u64, opcode: u32, payload: [u8]) -> Vec<u8> {
     out
 }
 
-pub fn ei_parse_header(data: [u8], off: u64) -> Option<EiHeader> {
-    if off + 16u64 > data.len() { return .None }
-    let oid = ei_read_u64(data, off) ?? 0u64
+// Distinguishes an incomplete (partial) frame from a malformed wire header.
+@derive(Copy, Show)
+pub enum EiFrameParse {
+    Header(EiHeader)
+    Incomplete
+    InvalidFrame
+}
+
+pub fn ei_parse_frame(data: [u8], off: u64) -> EiFrameParse {
+    if off > data.len() || data.len() - off < 16u64 { return .Incomplete }
     let len = ei_read_u32(data, off + 8u64) ?? 0u32
+    if len < 16u32 || (len % 4u32) != 0u32 || len > MAX_EI_FRAME_LEN {
+        return .InvalidFrame
+    }
+    let mlen = len.to_u64()
+    if mlen > data.len() - off { return .Incomplete }
+    let oid = ei_read_u64(data, off) ?? 0u64
     let op = ei_read_u32(data, off + 12u64) ?? 0u32
-    if len < 16u32 || off + len.to_u64() > data.len() { return .None }
-    .Some(EiHeader { object_id: oid, length: len, opcode: op })
+    .Header(EiHeader { object_id: oid, length: len, opcode: op })
+}
+
+pub fn ei_parse_header(data: [u8], off: u64) -> Option<EiHeader> {
+    if ei_parse_frame(data, off) is .Header(h) {
+        .Some(h)
+    } else {
+        .None
+    }
 }
 
 pub struct EiServer {
@@ -227,6 +255,7 @@ pub struct EiServer {
     pub scroll_id: u64
     pub touch_id: u64
     pub emulating: bool
+    pub disconnected: bool = false
     pub last_serial: u32
     pub regions: Vec<EiRegion> = []
     pub pending_keymap_fd: i32 = -1i32
@@ -258,6 +287,7 @@ pub fn EiServer.new_in_memory(granted_devices: u32) -> EiServer {
         scroll_id: 8u64,
         touch_id: 9u64,
         emulating: false,
+        disconnected: false,
         last_serial: 0u32,
         regions: [],
         pending_keymap_fd: -1i32,
@@ -607,6 +637,7 @@ priv fn EiServer.emit_device_interfaces(mut s: EiServer, caps: u32) {
 }
 
 pub fn EiServer.handle_message(mut s: EiServer, hdr: EiHeader, payload: [u8]) {
+    if s.disconnected { return }
     if hdr.object_id == EI_OBJ_HANDSHAKE {
         if hdr.opcode == EI_HS_REQ_HANDSHAKE_VERSION {
             s.client_version = ei_read_u32(payload, 0u64) ?? 1u32
@@ -622,6 +653,8 @@ pub fn EiServer.handle_message(mut s: EiServer, hdr: EiHeader, payload: [u8]) {
         } else if hdr.opcode == EI_HS_REQ_CONTEXT_TYPE {
             let req_ct = ei_read_u32(payload, 0u64) ?? EI_CTX_TYPE_SENDER
             if s.expected_context_type != 0u32 && req_ct != s.expected_context_type {
+                s.disconnected = true
+                s.emulating = false
                 s.events.push(.Disconnected)
             } else {
                 s.context_type = req_ct
@@ -633,8 +666,10 @@ pub fn EiServer.handle_message(mut s: EiServer, hdr: EiHeader, payload: [u8]) {
         } else if hdr.opcode == EI_HS_REQ_INTERFACE_VERSION {
             // Accepted within server version caps.
         } else if hdr.opcode == EI_HS_REQ_FINISH {
-            s.handshake_done = true
-            s.emit_connection_and_seat()
+            if !s.handshake_done {
+                s.handshake_done = true
+                s.emit_connection_and_seat()
+            }
         }
     } else if hdr.object_id == s.connection_id {
         if hdr.opcode == EI_CONN_REQ_SYNC {
@@ -644,6 +679,8 @@ pub fn EiServer.handle_message(mut s: EiServer, hdr: EiHeader, payload: [u8]) {
             ei_push_u64(mut p, cb_id)
             s.queue_msg(s.connection_id, EI_CONN_EV_PING, p.view_of())
         } else if hdr.opcode == EI_CONN_REQ_DISCONNECT {
+            s.disconnected = true
+            s.emulating = false
             s.events.push(.Disconnected)
         }
     } else if hdr.object_id == s.seat_id {
@@ -651,72 +688,88 @@ pub fn EiServer.handle_message(mut s: EiServer, hdr: EiHeader, payload: [u8]) {
             s.bound_caps = 0u32
             s.emulating = false
         } else if hdr.opcode == EI_SEAT_REQ_BIND {
-            let requested = (ei_read_u64(payload, 0u64) ?? 0u64).to_u32()
-            // Strictly intersect with granted_devices.
-            let allowed = requested & s.granted_devices
-            s.bound_caps = allowed
-            if allowed != 0u32 {
-                s.emit_device_interfaces(allowed)
+            if s.handshake_done && payload.len() >= 8u64 && s.bound_caps == 0u32 {
+                let requested = (ei_read_u64(payload, 0u64) ?? 0u64).to_u32()
+                // Strictly intersect with granted_devices.
+                let allowed = requested & s.granted_devices
+                s.bound_caps = allowed
+                if allowed != 0u32 {
+                    s.emit_device_interfaces(allowed)
+                }
             }
         }
     } else if hdr.object_id == s.device_id {
         if hdr.opcode == EI_DEV_REQ_RELEASE {
             s.emulating = false
         } else if hdr.opcode == EI_DEV_REQ_START_EMULATING {
-            let seq = ei_read_u32(payload, 4u64) ?? 0u32
-            s.emulating = true
-            s.events.push(EiInputEvent.StartEmulating { sequence: seq })
+            if payload.len() >= 8u64 {
+                let seq = ei_read_u32(payload, 4u64) ?? 0u32
+                s.emulating = true
+                s.events.push(EiInputEvent.StartEmulating { sequence: seq })
+            }
         } else if hdr.opcode == EI_DEV_REQ_STOP_EMULATING {
             s.emulating = false
             s.events.push(.StopEmulating)
         } else if hdr.opcode == EI_DEV_REQ_FRAME {
-            let serial = ei_read_u32(payload, 0u64) ?? 0u32
-            let ts = ei_read_u64(payload, 4u64) ?? 0u64
-            s.last_serial = serial
-            s.events.push(EiInputEvent.Frame { serial, timestamp_usec: ts })
+            if payload.len() >= 12u64 {
+                let serial = ei_read_u32(payload, 0u64) ?? 0u32
+                let ts = ei_read_u64(payload, 4u64) ?? 0u64
+                s.last_serial = serial
+                s.events.push(EiInputEvent.Frame { serial, timestamp_usec: ts })
+            }
         }
-    } else if hdr.object_id == s.ptr_id && (s.bound_caps & EI_CAP_POINTER) != 0u32 {
-        if hdr.opcode == EI_PTR_REQ_MOTION_REL {
+    } else if s.emulating && hdr.object_id == s.ptr_id && (s.bound_caps & EI_CAP_POINTER) != 0u32 {
+        if hdr.opcode == EI_PTR_REQ_MOTION_REL && payload.len() >= 8u64 {
             let dx = ei_read_f32(payload, 0u64) ?? 0.0f32
             let dy = ei_read_f32(payload, 4u64) ?? 0.0f32
-            s.events.push(EiInputEvent.PointerMotion { dx, dy })
+            if !dx.is_nan() && !dx.is_infinite() && !dy.is_nan() && !dy.is_infinite() {
+                s.events.push(EiInputEvent.PointerMotion { dx, dy })
+            }
         }
-    } else if hdr.object_id == s.ptr_abs_id && (s.bound_caps & EI_CAP_POINTER_ABS) != 0u32 {
-        if hdr.opcode == EI_PTR_ABS_REQ_MOTION_ABS {
+    } else if s.emulating && hdr.object_id == s.ptr_abs_id && (s.bound_caps & EI_CAP_POINTER_ABS) != 0u32 {
+        if hdr.opcode == EI_PTR_ABS_REQ_MOTION_ABS && payload.len() >= 8u64 {
             let x = ei_read_f32(payload, 0u64) ?? 0.0f32
             let y = ei_read_f32(payload, 4u64) ?? 0.0f32
-            s.events.push(EiInputEvent.PointerAbs { x, y })
+            if !x.is_nan() && !x.is_infinite() && !y.is_nan() && !y.is_infinite() {
+                s.events.push(EiInputEvent.PointerAbs { x, y })
+            }
         }
-    } else if hdr.object_id == s.btn_id && (s.bound_caps & EI_CAP_BUTTON) != 0u32 {
-        if hdr.opcode == EI_BTN_REQ_BUTTON {
+    } else if s.emulating && hdr.object_id == s.btn_id && (s.bound_caps & EI_CAP_BUTTON) != 0u32 {
+        if hdr.opcode == EI_BTN_REQ_BUTTON && payload.len() >= 8u64 {
             let code = ei_read_u32(payload, 0u64) ?? 0u32
             let state = ei_read_u32(payload, 4u64) ?? 0u32
             s.events.push(EiInputEvent.Button { code, pressed: state != 0u32 })
         }
-    } else if hdr.object_id == s.scroll_id && (s.bound_caps & EI_CAP_SCROLL) != 0u32 {
-        if hdr.opcode == EI_SCR_REQ_SCROLL {
+    } else if s.emulating && hdr.object_id == s.scroll_id && (s.bound_caps & EI_CAP_SCROLL) != 0u32 {
+        if hdr.opcode == EI_SCR_REQ_SCROLL && payload.len() >= 8u64 {
             let dx = ei_read_f32(payload, 0u64) ?? 0.0f32
             let dy = ei_read_f32(payload, 4u64) ?? 0.0f32
-            s.events.push(EiInputEvent.Scroll { dx, dy })
+            if !dx.is_nan() && !dx.is_infinite() && !dy.is_nan() && !dy.is_infinite() {
+                s.events.push(EiInputEvent.Scroll { dx, dy })
+            }
         }
-    } else if hdr.object_id == s.kbd_id && (s.bound_caps & EI_CAP_KEYBOARD) != 0u32 {
-        if hdr.opcode == EI_KBD_REQ_KEY {
+    } else if s.emulating && hdr.object_id == s.kbd_id && (s.bound_caps & EI_CAP_KEYBOARD) != 0u32 {
+        if hdr.opcode == EI_KBD_REQ_KEY && payload.len() >= 8u64 {
             let keycode = ei_read_u32(payload, 0u64) ?? 0u32
             let state = ei_read_u32(payload, 4u64) ?? 0u32
             s.events.push(EiInputEvent.Key { keycode, pressed: state != 0u32 })
         }
-    } else if hdr.object_id == s.touch_id && (s.bound_caps & EI_CAP_TOUCHSCREEN) != 0u32 {
-        if hdr.opcode == EI_TCH_REQ_DOWN {
+    } else if s.emulating && hdr.object_id == s.touch_id && (s.bound_caps & EI_CAP_TOUCHSCREEN) != 0u32 {
+        if hdr.opcode == EI_TCH_REQ_DOWN && payload.len() >= 12u64 {
             let tid = ei_read_u32(payload, 0u64) ?? 0u32
             let x = ei_read_f32(payload, 4u64) ?? 0.0f32
             let y = ei_read_f32(payload, 8u64) ?? 0.0f32
-            s.events.push(EiInputEvent.TouchDown { touch_id: tid, x, y })
-        } else if hdr.opcode == EI_TCH_REQ_MOTION {
+            if !x.is_nan() && !x.is_infinite() && !y.is_nan() && !y.is_infinite() {
+                s.events.push(EiInputEvent.TouchDown { touch_id: tid, x, y })
+            }
+        } else if hdr.opcode == EI_TCH_REQ_MOTION && payload.len() >= 12u64 {
             let tid = ei_read_u32(payload, 0u64) ?? 0u32
             let x = ei_read_f32(payload, 4u64) ?? 0.0f32
             let y = ei_read_f32(payload, 8u64) ?? 0.0f32
-            s.events.push(EiInputEvent.TouchMotion { touch_id: tid, x, y })
-        } else if hdr.opcode == EI_TCH_REQ_UP {
+            if !x.is_nan() && !x.is_infinite() && !y.is_nan() && !y.is_infinite() {
+                s.events.push(EiInputEvent.TouchMotion { touch_id: tid, x, y })
+            }
+        } else if hdr.opcode == EI_TCH_REQ_UP && payload.len() >= 4u64 {
             let tid = ei_read_u32(payload, 0u64) ?? 0u32
             s.events.push(EiInputEvent.TouchUp { touch_id: tid })
         }
@@ -724,22 +777,42 @@ pub fn EiServer.handle_message(mut s: EiServer, hdr: EiHeader, payload: [u8]) {
 }
 
 pub fn EiServer.feed_bytes(mut s: EiServer, chunk: [u8]) {
+    if s.disconnected { return }
+    if chunk.len() > MAX_EI_RECV_BUF || s.recv_buf.len() > MAX_EI_RECV_BUF - chunk.len() {
+        s.recv_buf.clear()
+        s.events.push(.Disconnected)
+        return
+    }
     for b in chunk { s.recv_buf.push(b) }
     let consumed: u64 = 0u64
     loop {
         let view = s.recv_buf.view_of()[consumed..s.recv_buf.len()]
-        if ei_parse_header(view, 0u64) is .Some(hdr) {
-            let mlen = hdr.length.to_u64()
-            let payload = view[16..mlen]
-            s.handle_message(hdr, payload)
-            consumed += mlen
-        } else {
-            break
+        match ei_parse_frame(view, 0u64) {
+            .Header(hdr) => {
+                let mlen = hdr.length.to_u64()
+                let payload = view[16..mlen]
+                s.handle_message(hdr, payload)
+                consumed += mlen
+                if s.disconnected {
+                    s.recv_buf.clear()
+                    return
+                }
+            }
+            .Incomplete => break
+            .InvalidFrame => {
+                s.recv_buf.clear()
+                s.events.push(.Disconnected)
+                return
+            }
         }
     }
     if consumed > 0u64 {
         let rest = s.recv_buf.view_of()[consumed..s.recv_buf.len()].to_vec()
         s.recv_buf = move rest
+    }
+    if s.recv_buf.len() > MAX_EI_RECV_BUF {
+        s.recv_buf.clear()
+        s.events.push(.Disconnected)
     }
 }
 
@@ -774,4 +847,266 @@ pub fn EiServer.take_outbound(mut s: EiServer) -> Vec<u8> {
     let out = move s.out_buf
     s.out_buf = []
     out
+}
+
+test "ei_read_str enforces padding bounds, NUL termination, and UTF-8" {
+    // Valid "abc" (len_with_nul = 4, pad = 0)
+    let ok: Vec<u8> = [4u8, 0u8, 0u8, 0u8, 0x61u8, 0x62u8, 0x63u8, 0u8]
+    assert ei_read_str(ok.view_of(), 0u64) is .Some(("abc", 8u64))
+
+    // Valid "a" (len = 2, pad = 2), truncated padding must fail
+    let short_pad: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 0x61u8, 0u8, 0u8]
+    assert ei_read_str(short_pad.view_of(), 0u64) is .None
+    let full_pad: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 0x61u8, 0u8, 0u8, 0u8]
+    assert ei_read_str(full_pad.view_of(), 0u64) is .Some(("a", 8u64))
+
+    // Missing NUL terminator must fail instead of returning raw bytes
+    let no_nul: Vec<u8> = [4u8, 0u8, 0u8, 0u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8]
+    assert ei_read_str(no_nul.view_of(), 0u64) is .None
+
+    // Invalid UTF-8 and zero length and out-of-bounds offset must fail
+    let bad_utf8: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 0xFFu8, 0u8, 0u8, 0u8]
+    assert ei_read_str(bad_utf8.view_of(), 0u64) is .None
+    let zero_len: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    assert ei_read_str(zero_len.view_of(), 0u64) is .None
+    assert ei_read_str(ok.view_of(), 100u64) is .None
+}
+
+test "ei_parse_frame distinguishes Incomplete from InvalidFrame" {
+    let partial: Vec<u8> = [0u8, 0u8, 0u8]
+    assert ei_parse_frame(partial.view_of(), 0u64) is .Incomplete
+
+    // length < 16 and unaligned length and length > MAX_EI_FRAME_LEN are InvalidFrame
+    let bad_short: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+    assert ei_parse_frame(bad_short.view_of(), 0u64) is .InvalidFrame
+    let bad_align: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 18u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+    assert ei_parse_frame(bad_align.view_of(), 0u64) is .InvalidFrame
+    let huge_len = MAX_EI_FRAME_LEN + 4u32
+    let oversized: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, (huge_len & 0xFFu32).to_u8(), 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+    assert ei_parse_frame(oversized.view_of(), 0u64) is .InvalidFrame
+
+    // Well-formed header whose payload has not fully arrived is Incomplete
+    let partial_payload: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+    assert ei_parse_frame(partial_payload.view_of(), 0u64) is .Incomplete
+}
+
+test "EiServer.feed_bytes disconnects and clears recv_buf on malformed or oversized input" {
+    let srv = EiServer.new_in_memory(EI_CAP_KEYBOARD)
+    // Malformed header length < 16 followed by valid bytes must not parse or stall
+    let bad: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    srv.feed_bytes(bad.view_of())
+    assert srv.recv_buf.len() == 0u64
+    let evs = srv.take_events()
+    assert evs.len() == 1u64
+    assert match evs[0] { .Disconnected => true, _ => false }
+
+    // Unaligned length (20 + 3 = 23) is also malformed
+    let unaligned: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 23u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    srv.feed_bytes(unaligned.view_of())
+    assert srv.recv_buf.len() == 0u64
+    assert srv.take_events().len() == 1u64
+
+    // Valid incomplete frame stays buffered until the remainder arrives
+    let p_nm: Vec<u8> = []
+    ei_push_str(mut p_nm, "split-client")
+    let msg = ei_build_msg(EI_OBJ_HANDSHAKE, EI_HS_REQ_NAME, p_nm.view_of())
+    srv.feed_bytes(msg.view_of()[0..10])
+    assert srv.recv_buf.len() == 10u64
+    assert srv.take_events().len() == 0u64
+    srv.feed_bytes(msg.view_of()[10..msg.len()])
+    assert srv.recv_buf.len() == 0u64
+    assert srv.client_name == "split-client"
+
+    // A single chunk exceeding MAX_EI_RECV_BUF is rejected without buffering
+    let big = std.Vec.filled(MAX_EI_RECV_BUF + 1u64, 0u8)
+    srv.feed_bytes(big.view_of())
+    assert srv.recv_buf.len() == 0u64
+    assert srv.take_events().len() == 1u64
+
+    // Accumulating partial data past MAX_EI_RECV_BUF also disconnects and clears
+    let big_hdr: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    srv.feed_bytes(big_hdr.view_of())
+    assert srv.recv_buf.len() == 16u64
+    let tail = std.Vec.filled(MAX_EI_RECV_BUF - 8u64, 0u8)
+    srv.feed_bytes(tail.view_of())
+    assert srv.recv_buf.len() == 0u64
+    assert srv.take_events().len() == 1u64
+}
+
+test "EIS disconnect halt stops trailing chunk messages and later feeds" {
+    // Context-type mismatch in receiver context must latch disconnect and ignore trailing frames.
+    let s1 = EiServer.new_receiver_in_memory(EI_CAP_KEYBOARD, [])
+    let p_bad_ct: Vec<u8> = []
+    ei_push_u32(mut p_bad_ct, EI_CTX_TYPE_SENDER)
+    let m_bad_ct = ei_build_msg(EI_OBJ_HANDSHAKE, EI_HS_REQ_CONTEXT_TYPE, p_bad_ct.view_of())
+    let m_fin = ei_build_msg(EI_OBJ_HANDSHAKE, EI_HS_REQ_FINISH, [])
+    let p_nm: Vec<u8> = []
+    ei_push_str(mut p_nm, "trailing-name")
+    let m_nm = ei_build_msg(EI_OBJ_HANDSHAKE, EI_HS_REQ_NAME, p_nm.view_of())
+    let chunk1: Vec<u8> = []
+    for b in m_bad_ct { chunk1.push(b) }
+    for b in m_fin { chunk1.push(b) }
+    for b in m_nm { chunk1.push(b) }
+    s1.feed_bytes(chunk1.view_of())
+    assert s1.disconnected
+    assert !s1.handshake_done
+    assert s1.client_name.is_empty()
+    assert s1.out_buf.len() == 0u64
+    assert s1.take_events().len() == 1u64
+
+    // Subsequent feeds and direct handle_message calls are no-ops once disconnected.
+    s1.feed_bytes(m_fin.view_of())
+    s1.handle_message(EiHeader { object_id: EI_OBJ_HANDSHAKE, length: 16u32, opcode: EI_HS_REQ_FINISH }, [])
+    assert s1.out_buf.len() == 0u64
+    assert s1.take_events().len() == 0u64
+
+    // EI_CONN_REQ_DISCONNECT must also halt trailing messages in the same chunk.
+    let s2 = EiServer.new_in_memory(EI_CAP_KEYBOARD)
+    s2.feed_bytes(m_fin.view_of())
+    assert s2.handshake_done
+    assert s2.take_outbound().len() > 0u64
+    let m_disc = ei_build_msg(s2.connection_id, EI_CONN_REQ_DISCONNECT, [])
+    let p_sync: Vec<u8> = []
+    ei_push_u64(mut p_sync, 77u64)
+    let m_sync = ei_build_msg(s2.connection_id, EI_CONN_REQ_SYNC, p_sync.view_of())
+    let chunk2: Vec<u8> = []
+    for b in m_disc { chunk2.push(b) }
+    for b in m_sync { chunk2.push(b) }
+    for b in m_fin { chunk2.push(b) }
+    s2.feed_bytes(chunk2.view_of())
+    assert s2.disconnected
+    assert s2.out_buf.len() == 0u64
+    let evs2 = s2.take_events()
+    assert evs2.len() == 1u64
+    assert match evs2[0] { .Disconnected => true, _ => false }
+    s2.feed_bytes(m_sync.view_of())
+    assert s2.out_buf.len() == 0u64
+    assert s2.take_events().len() == 0u64
+}
+
+test "EIS single finish and bind gate handshake, length, and re-emission" {
+    let granted = EI_CAP_KEYBOARD | EI_CAP_POINTER
+    let srv = EiServer.new_in_memory(granted)
+    let p_bind_all: Vec<u8> = []
+    ei_push_u64(mut p_bind_all, granted.to_u64())
+    let m_bind_all = ei_build_msg(srv.seat_id, EI_SEAT_REQ_BIND, p_bind_all.view_of())
+
+    // BIND before handshake finish is ignored.
+    srv.feed_bytes(m_bind_all.view_of())
+    assert srv.bound_caps == 0u32
+    assert srv.out_buf.len() == 0u64
+
+    let m_fin = ei_build_msg(EI_OBJ_HANDSHAKE, EI_HS_REQ_FINISH, [])
+    srv.feed_bytes(m_fin.view_of())
+    assert srv.handshake_done
+    assert srv.take_outbound().len() > 0u64
+
+    // Duplicate FINISH does not re-emit connection/seat globals.
+    srv.feed_bytes(m_fin.view_of())
+    assert srv.out_buf.len() == 0u64
+
+    // Truncated BIND (< 8 bytes) is ignored.
+    let p_short_bind: Vec<u8> = []
+    ei_push_u32(mut p_short_bind, EI_CAP_KEYBOARD)
+    srv.feed_bytes(ei_build_msg(srv.seat_id, EI_SEAT_REQ_BIND, p_short_bind.view_of()).view_of())
+    assert srv.bound_caps == 0u32
+    assert srv.out_buf.len() == 0u64
+
+    // First valid BIND emits device interfaces; duplicate BIND does not re-emit or overwrite.
+    srv.feed_bytes(m_bind_all.view_of())
+    assert srv.bound_caps == granted
+    assert srv.take_outbound().len() > 0u64
+    let p_rebind: Vec<u8> = []
+    ei_push_u64(mut p_rebind, EI_CAP_KEYBOARD.to_u64())
+    srv.feed_bytes(ei_build_msg(srv.seat_id, EI_SEAT_REQ_BIND, p_rebind.view_of()).view_of())
+    assert srv.out_buf.len() == 0u64
+    assert srv.bound_caps == granted
+
+    // Explicit release clears binding so a fresh bind is permitted once.
+    srv.feed_bytes(ei_build_msg(srv.seat_id, EI_SEAT_REQ_RELEASE, []).view_of())
+    assert srv.bound_caps == 0u32
+    srv.feed_bytes(ei_build_msg(srv.seat_id, EI_SEAT_REQ_BIND, p_rebind.view_of()).view_of())
+    assert srv.bound_caps == EI_CAP_KEYBOARD
+    assert srv.take_outbound().len() > 0u64
+}
+
+test "EIS input handlers drop pre-emulating, truncated, and non-finite events" {
+    let granted = EI_CAP_POINTER | EI_CAP_POINTER_ABS | EI_CAP_BUTTON | EI_CAP_SCROLL | EI_CAP_KEYBOARD | EI_CAP_TOUCHSCREEN
+    let srv = EiServer.new_in_memory(granted)
+    srv.handle_message(EiHeader { object_id: EI_OBJ_HANDSHAKE, length: 16u32, opcode: EI_HS_REQ_FINISH }, [])
+    let p_bind: Vec<u8> = []
+    ei_push_u64(mut p_bind, granted.to_u64())
+    srv.handle_message(EiHeader { object_id: srv.seat_id, length: 24u32, opcode: EI_SEAT_REQ_BIND }, p_bind.view_of())
+    srv.take_outbound()
+
+    let p_mot: Vec<u8> = []
+    ei_push_f32(mut p_mot, 1.5f32)
+    ei_push_f32(mut p_mot, -2.0f32)
+    srv.handle_message(EiHeader { object_id: srv.ptr_id, length: 24u32, opcode: EI_PTR_REQ_MOTION_REL }, p_mot.view_of())
+    assert srv.take_events().len() == 0u64
+
+    // Truncated START_EMULATING and FRAME are ignored.
+    let p_4: Vec<u8> = [1u8, 0u8, 0u8, 0u8]
+    srv.handle_message(EiHeader { object_id: srv.device_id, length: 20u32, opcode: EI_DEV_REQ_START_EMULATING }, p_4.view_of())
+    assert !srv.emulating
+    assert srv.take_events().len() == 0u64
+
+    let p_start: Vec<u8> = []
+    ei_push_u32(mut p_start, 1u32)
+    ei_push_u32(mut p_start, 9u32)
+    srv.handle_message(EiHeader { object_id: srv.device_id, length: 24u32, opcode: EI_DEV_REQ_START_EMULATING }, p_start.view_of())
+    assert srv.emulating
+    assert srv.take_events().len() == 1u64
+
+    let p_3: Vec<u8> = [0u8, 0u8, 0u8]
+    let p_7: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8]
+    let p_11: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    srv.handle_message(EiHeader { object_id: srv.device_id, length: 27u32, opcode: EI_DEV_REQ_FRAME }, p_11.view_of())
+    srv.handle_message(EiHeader { object_id: srv.ptr_id, length: 23u32, opcode: EI_PTR_REQ_MOTION_REL }, p_7.view_of())
+    srv.handle_message(EiHeader { object_id: srv.ptr_abs_id, length: 23u32, opcode: EI_PTR_ABS_REQ_MOTION_ABS }, p_7.view_of())
+    srv.handle_message(EiHeader { object_id: srv.btn_id, length: 23u32, opcode: EI_BTN_REQ_BUTTON }, p_7.view_of())
+    srv.handle_message(EiHeader { object_id: srv.scroll_id, length: 23u32, opcode: EI_SCR_REQ_SCROLL }, p_7.view_of())
+    srv.handle_message(EiHeader { object_id: srv.kbd_id, length: 23u32, opcode: EI_KBD_REQ_KEY }, p_7.view_of())
+    srv.handle_message(EiHeader { object_id: srv.touch_id, length: 27u32, opcode: EI_TCH_REQ_DOWN }, p_11.view_of())
+    srv.handle_message(EiHeader { object_id: srv.touch_id, length: 27u32, opcode: EI_TCH_REQ_MOTION }, p_11.view_of())
+    srv.handle_message(EiHeader { object_id: srv.touch_id, length: 19u32, opcode: EI_TCH_REQ_UP }, p_3.view_of())
+    assert srv.take_events().len() == 0u64
+    assert srv.last_serial == 0u32
+
+    // NaN, +Inf, -Inf floats are rejected on every float-bearing input event.
+    let nan_u32 = 0x7FC00000u32
+    let inf_u32 = 0x7F800000u32
+    let ninf_u32 = 0xFF800000u32
+    let p_bad_mot: Vec<u8> = []
+    ei_push_u32(mut p_bad_mot, nan_u32)
+    ei_push_f32(mut p_bad_mot, 1.0f32)
+    srv.handle_message(EiHeader { object_id: srv.ptr_id, length: 24u32, opcode: EI_PTR_REQ_MOTION_REL }, p_bad_mot.view_of())
+    let p_bad_mot2: Vec<u8> = []
+    ei_push_f32(mut p_bad_mot2, 1.0f32)
+    ei_push_u32(mut p_bad_mot2, inf_u32)
+    srv.handle_message(EiHeader { object_id: srv.ptr_id, length: 24u32, opcode: EI_PTR_REQ_MOTION_REL }, p_bad_mot2.view_of())
+    let p_bad_abs: Vec<u8> = []
+    ei_push_u32(mut p_bad_abs, ninf_u32)
+    ei_push_f32(mut p_bad_abs, 0.5f32)
+    srv.handle_message(EiHeader { object_id: srv.ptr_abs_id, length: 24u32, opcode: EI_PTR_ABS_REQ_MOTION_ABS }, p_bad_abs.view_of())
+    let p_bad_scr: Vec<u8> = []
+    ei_push_f32(mut p_bad_scr, 0.5f32)
+    ei_push_u32(mut p_bad_scr, nan_u32)
+    srv.handle_message(EiHeader { object_id: srv.scroll_id, length: 24u32, opcode: EI_SCR_REQ_SCROLL }, p_bad_scr.view_of())
+    let p_bad_down: Vec<u8> = []
+    ei_push_u32(mut p_bad_down, 3u32)
+    ei_push_u32(mut p_bad_down, inf_u32)
+    ei_push_f32(mut p_bad_down, 10.0f32)
+    srv.handle_message(EiHeader { object_id: srv.touch_id, length: 28u32, opcode: EI_TCH_REQ_DOWN }, p_bad_down.view_of())
+    let p_bad_move: Vec<u8> = []
+    ei_push_u32(mut p_bad_move, 3u32)
+    ei_push_f32(mut p_bad_move, 10.0f32)
+    ei_push_u32(mut p_bad_move, ninf_u32)
+    srv.handle_message(EiHeader { object_id: srv.touch_id, length: 28u32, opcode: EI_TCH_REQ_MOTION }, p_bad_move.view_of())
+    assert srv.take_events().len() == 0u64
+
+    // Finite, full-length input while emulating is still delivered.
+    srv.handle_message(EiHeader { object_id: srv.ptr_id, length: 24u32, opcode: EI_PTR_REQ_MOTION_REL }, p_mot.view_of())
+    srv.handle_message(EiHeader { object_id: srv.touch_id, length: 20u32, opcode: EI_TCH_REQ_UP }, p_4.view_of())
+    assert srv.take_events().len() == 2u64
 }
