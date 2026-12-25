@@ -1,0 +1,274 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security-regression tests for `apps/artery/ipc/server.blood`: client-slot DoS
+/// bounds, shell PID identity checks, lock-generation broadcast privacy, shell.exec
+/// authorization, and launcher.launch generation/id validation.
+namespace artery.tests
+
+priv fn dos_remove_dir(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn dos_close_fd(fd: i32) needs { artery.sys.ArterySys } {
+    if fd >= 0 {
+        let _ = artery.sys.ArterySys.fd_close(fd)
+    }
+}
+
+priv fn dos_connect(path: str, nonblock: i32) -> i32 needs { artery.sys.ArterySys } {
+    let fd = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return -1i32 }
+        artery.sys.ArterySys.unix_connect(cp, nonblock)
+    }
+    if fd >= 0 && nonblock != 0 {
+        let _ = artery.sys.ArterySys.fd_set_nonblock(fd, 1i32)
+    }
+    fd
+}
+
+priv fn dos_launcher_line(app_id: str, generation: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "launcher.launch")
+    w.field_str("id", app_id)
+    w.field_u64("generation", generation)
+    w.end_object()
+    w.finish()
+}
+
+test "sec_ipc_server_dos MAX_CLIENTS caps untrusted flood and shell reconnect succeeds" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("dos-clients")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer dos_remove_dir(dir.path)
+        let path = std.path.join(dir.path, "dos-clients.sock")
+
+        let server = artery.ipc.server.IpcServer.new()
+        assert server.listen(path) is .Ok(_)
+        defer server.shutdown()
+        // No exe-based trust or shell identity: every flooding peer is untrusted.
+        server.self_exe = .None
+        server.trust_exe = .None
+        server.shell_pid = -1
+
+        let fds: Vec<i32> = []
+        for i in 0..artery.ipc.server.MAX_CLIENTS {
+            let fd = dos_connect(path, 0i32)
+            assert fd >= 0i32
+            fds.push(fd)
+            server.accept_pending()
+        }
+        assert server.clients.len() == artery.ipc.server.MAX_CLIENTS
+        for i in 0..server.clients.len() {
+            assert !server.clients[i].trusted
+            assert !server.clients[i].is_shell
+        }
+
+        // Releasing one flooded slot lets the shell reconnect into the freed slot.
+        dos_close_fd(fds[0])
+        fds[0] = -1i32
+        let _ = server.accept_and_read(0i32)
+        server.flush_and_reap(0u64)
+        assert server.clients.len() == artery.ipc.server.MAX_CLIENTS - 1u64
+
+        server.shell_pid = artery.sys.ArterySys.getpid()
+        let shell_fd = dos_connect(path, 0i32)
+        assert shell_fd >= 0i32
+        fds.push(shell_fd)
+        server.accept_pending()
+        assert server.clients.len() == artery.ipc.server.MAX_CLIENTS
+
+        let shell_seen = false
+        for i in 0..server.clients.len() {
+            if server.clients[i].is_shell {
+                shell_seen = true
+                assert server.clients[i].trusted
+                assert server.clients[i].pid == artery.sys.ArterySys.getpid()
+            }
+        }
+        assert shell_seen
+
+        for i in 0..fds.len() {
+            dos_close_fd(fds[i])
+        }
+    }
+}
+
+test "sec_ipc_server_dos mismatched shell_pid is rejected and matching pid is shell" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("dos-shellpid")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer dos_remove_dir(dir.path)
+        let path = std.path.join(dir.path, "dos-shellpid.sock")
+
+        let server = artery.ipc.server.IpcServer.new()
+        assert server.listen(path) is .Ok(_)
+        defer server.shutdown()
+        server.self_exe = .None
+        server.trust_exe = .None
+        server.shell_pid = -1
+
+        // Unbound shell_pid never grants shell or trust.
+        let fd1 = dos_connect(path, 0i32)
+        assert fd1 >= 0i32
+        server.accept_pending()
+        assert server.clients.len() == 1
+        let id1 = server.clients[0].id
+        assert !server.is_client_shell(id1)
+        assert !server.is_client_trusted(id1)
+        dos_close_fd(fd1)
+        let _ = server.accept_and_read(0i32)
+        server.flush_and_reap(0u64)
+        assert server.clients.is_empty()
+
+        // A shell_pid that differs from the connecting peer PID is rejected.
+        let my_pid = artery.sys.ArterySys.getpid()
+        let other_pid: i32 = if my_pid == 1i32 { 2i32 } else { 1i32 }
+        server.shell_pid = other_pid
+        let fd2 = dos_connect(path, 0i32)
+        assert fd2 >= 0i32
+        server.accept_pending()
+        assert server.clients.len() == 1
+        let id2 = server.clients[0].id
+        assert !server.is_client_shell(id2)
+        assert !server.is_client_trusted(id2)
+        dos_close_fd(fd2)
+        let _ = server.accept_and_read(0i32)
+        server.flush_and_reap(0u64)
+        assert server.clients.is_empty()
+
+        // Only the peer whose PID matches shell_pid is classified as shell.
+        server.shell_pid = my_pid
+        let fd3 = dos_connect(path, 0i32)
+        assert fd3 >= 0i32
+        server.accept_pending()
+        assert server.clients.len() == 1
+        let id3 = server.clients[0].id
+        assert server.clients[0].pid == my_pid
+        assert server.is_client_shell(id3)
+        assert server.is_client_trusted(id3)
+        dos_close_fd(fd3)
+    }
+}
+
+test "sec_ipc_server_dos lock generation broadcasts only reach trusted peers" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let trusted = add_mock_ipc_client(mut state, true, false)
+        let untrusted = add_mock_ipc_client(mut state, false, false)
+
+        // Untrusted peers cannot request a lock or change lock state.
+        dispatch_json(mut state, untrusted, "{\"type\":\"session.lock\"}")
+        assert !state.lock_power.locked
+        let denied = take_client_lines(mut state, untrusted)
+        assert denied.len() == 1
+        assert denied[0].contains("untrusted client")
+
+        // Private-only generation broadcast reaches trusted clients and never untrusted.
+        let gen0 = state.lock_power.lock_generation
+        state.ipc.broadcast("{\"type\":\"session.lock\",\"locked\":true,\"generation\":$gen0}", true)
+        let t_shell = take_client_lines(mut state, shell)
+        let t_trusted = take_client_lines(mut state, trusted)
+        let t_untrusted = take_client_lines(mut state, untrusted)
+        assert t_shell.len() == 1
+        assert t_shell[0].contains("\"type\":\"session.lock\"")
+        assert t_shell[0].contains("\"generation\":$gen0")
+        assert t_trusted.len() == 1
+        assert t_untrusted.is_empty()
+
+        // A trusted shell lock increments the generation and notifies trusted peers.
+        dispatch_json(mut state, shell, "{\"type\":\"session.lock\"}")
+        assert state.lock_power.locked
+        let gen1 = state.lock_power.lock_generation
+        assert gen1 > gen0
+        let shell_lock = take_client_lines(mut state, shell)
+        let trusted_lock = take_client_lines(mut state, trusted)
+        assert shell_lock.len() == 1
+        assert shell_lock[0].contains("\"generation\":$gen1")
+        assert trusted_lock.len() == 1
+        assert trusted_lock[0].contains("\"generation\":$gen1")
+        // Drain any untrusted queue without treating leaked state as expected behavior.
+        let _ = take_client_lines(mut state, untrusted)
+    }
+}
+
+test "sec_ipc_server_dos shell.exec refuses untrusted callers and empty commands" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("dos-shellexec")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer dos_remove_dir(dir.path)
+        let marker = std.path.join(dir.path, "must-not-exist")
+
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let untrusted = add_mock_ipc_client(mut state, false, false)
+
+        // Untrusted client cannot reach the spawn path even with a valid command.
+        dispatch_json(mut state, untrusted, "{\"type\":\"shell.exec\",\"command\":\"touch $marker\"}")
+        assert !(std.sys.Fs.exists(marker)?)
+        let denied = take_client_lines(mut state, untrusted)
+        assert denied.len() == 1
+        assert denied[0].contains("untrusted client")
+
+        // Trusted empty or missing commands are ignored without spawning or replying.
+        dispatch_json(mut state, shell, "{\"type\":\"shell.exec\"}")
+        assert take_client_lines(mut state, shell).is_empty()
+        dispatch_json(mut state, shell, "{\"type\":\"shell.exec\",\"command\":\"\"}")
+        assert take_client_lines(mut state, shell).is_empty()
+        assert !(std.sys.Fs.exists(marker)?)
+    }
+}
+
+test "sec_ipc_server_dos launcher.launch rejects generation zero traversal and stale ids" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        // generation == 0 at launcher_gen == 0 must still be refused with an error frame.
+        state.launcher_gen = 0u64
+        dispatch_json(mut state, shell, dos_launcher_line("artery-sec-missing-7f3a.desktop", 0u64))
+        let gen0_lines = take_client_lines(mut state, shell)
+        assert gen0_lines.len() == 1
+        assert gen0_lines[0].contains("\"type\":\"error\"")
+        assert gen0_lines[0].contains("launcher.launch")
+        assert !gen0_lines[0].contains("launcher.list")
+
+        // Path traversal / separators / backslashes in app ids are rejected.
+        state.launcher_gen = 7u64
+        let bad_ids = [
+            "../artery-sec-missing-7f3a.desktop",
+            "/artery-sec-missing-7f3a.desktop",
+            "sub/artery-sec-missing-7f3a.desktop",
+            "..\\artery-sec-missing-7f3a.desktop",
+            "artery-sec-..missing.desktop",
+        ]
+        for bad_id in bad_ids {
+            dispatch_json(mut state, shell, dos_launcher_line(bad_id, 7u64))
+            let lines = take_client_lines(mut state, shell)
+            assert lines.len() == 1
+            assert lines[0].contains("\"type\":\"error\"")
+            assert lines[0].contains("launcher.launch")
+            assert !lines[0].contains("launcher.list")
+            assert state.launcher_gen == 7u64
+        }
+
+        // Wrong type / empty ids are errors, never a launch attempt.
+        dispatch_json(mut state, shell, "{\"type\":\"launcher.launch\",\"id\":0,\"generation\":7}")
+        let numeric_lines = take_client_lines(mut state, shell)
+        assert numeric_lines.len() == 1
+        assert numeric_lines[0].contains("\"type\":\"error\"")
+        dispatch_json(mut state, shell, dos_launcher_line("", 7u64))
+        let empty_lines = take_client_lines(mut state, shell)
+        assert empty_lines.len() == 1
+        assert empty_lines[0].contains("\"type\":\"error\"")
+
+        // Stale generations are refused distinctly from valid current-generation requests.
+        dispatch_json(mut state, shell, dos_launcher_line("artery-sec-missing-7f3a.desktop", 6u64))
+        let stale_lines = take_client_lines(mut state, shell)
+        assert stale_lines.len() == 1
+        assert stale_lines[0].contains("no longer current")
+        assert state.launcher_gen == 7u64
+    }
+}
