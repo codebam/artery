@@ -257,6 +257,7 @@ pub struct IncrOutTransfer {
     pub typ: u32
     pub bytes: Vec<u8>
     pub offset: u64
+    pub sel: u32 = 0u32
 }
 
 pub struct SelectionBridgeState {
@@ -286,6 +287,7 @@ pub struct SelectionBridgeState {
     pub incr_out_type: u32
     pub incr_out_bytes: Vec<u8>
     pub incr_out_offset: u64
+    pub incr_out_sel: u32 = 0u32
     pub incr_in_extra: Vec<IncrInTransfer> = []
     pub incr_out_extra: Vec<IncrOutTransfer> = []
 }
@@ -318,6 +320,7 @@ pub fn SelectionBridgeState.new() -> SelectionBridgeState {
         incr_out_type: 0u32,
         incr_out_bytes: [],
         incr_out_offset: 0u64,
+        incr_out_sel: 0u32,
         incr_in_extra: [],
         incr_out_extra: [],
     }
@@ -558,6 +561,7 @@ pub fn X11Wm.on_disconnect(mut wm: X11Wm) {
     wm.selection.incr_out_type = 0u32
     wm.selection.incr_out_bytes = []
     wm.selection.incr_out_offset = 0u64
+    wm.selection.incr_out_sel = 0u32
     wm.selection.incr_out_extra = []
 }
 
@@ -905,6 +909,16 @@ priv fn X11Wm.promote_or_clear_incr_in(mut wm: X11Wm) {
     }
 }
 
+// Removes an incoming INCR transfer slot on completion or abort, promoting the
+// next concurrent extra transfer into the primary slot when one is waiting.
+priv fn X11Wm.clear_incr_in_transfer(mut wm: X11Wm, prop_atom: u32, is_primary_slot: bool) {
+    if is_primary_slot {
+        wm.promote_or_clear_incr_in()
+    } else {
+        wm.selection.incr_in_extra.retain { t => t.prop != prop_atom }
+    }
+}
+
 priv fn X11Wm.promote_or_clear_incr_out(mut wm: X11Wm) {
     wm.selection.incr_out_active = false
     wm.selection.incr_out_win = 0u32
@@ -912,6 +926,7 @@ priv fn X11Wm.promote_or_clear_incr_out(mut wm: X11Wm) {
     wm.selection.incr_out_type = 0u32
     wm.selection.incr_out_bytes = []
     wm.selection.incr_out_offset = 0u64
+    wm.selection.incr_out_sel = 0u32
     if !wm.selection.incr_out_extra.is_empty() {
         let nxt = wm.selection.incr_out_extra[0].clone()
         wm.selection.incr_out_extra.retain { t => t.win != nxt.win || t.prop != nxt.prop }
@@ -921,6 +936,7 @@ priv fn X11Wm.promote_or_clear_incr_out(mut wm: X11Wm) {
         wm.selection.incr_out_type = nxt.typ
         wm.selection.incr_out_bytes = move nxt.bytes
         wm.selection.incr_out_offset = nxt.offset
+        wm.selection.incr_out_sel = nxt.sel
     }
 }
 
@@ -950,10 +966,15 @@ pub fn X11Wm.start_incr_in(mut wm: X11Wm, is_primary: bool, prop_atom: u32) {
 }
 
 pub fn X11Wm.start_incr_out(mut wm: X11Wm, req_win: u32, prop: u32, typ: u32, data: [u8]) -> bool {
+    wm.start_incr_out_for(0u32, req_win, prop, typ, data)
+}
+
+pub fn X11Wm.start_incr_out_for(mut wm: X11Wm, sel_atom: u32, req_win: u32, prop: u32, typ: u32, data: [u8]) -> bool {
     if wm.selection.incr_out_active && wm.selection.incr_out_win == req_win && wm.selection.incr_out_prop == prop {
         wm.selection.incr_out_type = typ
         wm.selection.incr_out_bytes = data.to_vec()
         wm.selection.incr_out_offset = 0u64
+        wm.selection.incr_out_sel = sel_atom
         return true
     }
     for i in 0..wm.selection.incr_out_extra.len() {
@@ -961,6 +982,7 @@ pub fn X11Wm.start_incr_out(mut wm: X11Wm, req_win: u32, prop: u32, typ: u32, da
             wm.selection.incr_out_extra[i].typ = typ
             wm.selection.incr_out_extra[i].bytes = data.to_vec()
             wm.selection.incr_out_extra[i].offset = 0u64
+            wm.selection.incr_out_extra[i].sel = sel_atom
             return true
         }
     }
@@ -971,6 +993,7 @@ pub fn X11Wm.start_incr_out(mut wm: X11Wm, req_win: u32, prop: u32, typ: u32, da
         wm.selection.incr_out_type = typ
         wm.selection.incr_out_bytes = data.to_vec()
         wm.selection.incr_out_offset = 0u64
+        wm.selection.incr_out_sel = sel_atom
         return true
     }
     if wm.selection.incr_out_extra.len() < MAX_INCR_EXTRA_TRANSFERS {
@@ -980,6 +1003,7 @@ pub fn X11Wm.start_incr_out(mut wm: X11Wm, req_win: u32, prop: u32, typ: u32, da
             typ: typ,
             bytes: data.to_vec(),
             offset: 0u64,
+            sel: sel_atom,
         })
         return true
     }
@@ -994,6 +1018,35 @@ priv fn X11Wm.remove_incr_out_for_window(mut wm: X11Wm, win: u32) {
     }
 }
 
+// ICCCM INCR abort: publish a zero-length property so the requestor stops
+// waiting for further chunks of an aborted transfer.
+priv fn X11Wm.abort_incr_out_slot(mut wm: X11Wm, win: u32, prop: u32, typ: u32) needs { VeinXwaylandSys } {
+    if win != 0u32 && prop != 0u32 {
+        let empty: [u8; 0] = []
+        let _ = VeinXwaylandSys.wm_change_property_bytes(wm.handle, win, prop, typ, empty, std.ffi.CSize.from_u64(0u64))
+    }
+}
+
+// Aborts and drops outgoing INCR transfers serving the selection that was just
+// cleared from us (primary slot + concurrent extra slots). Slots with an unknown
+// selection (sel_atom == 0) are aborted as well.
+priv fn X11Wm.abort_incr_out_for_selection(mut wm: X11Wm, sel_atom: u32) needs { VeinXwaylandSys } {
+    let existing = wm.selection.incr_out_extra.clone()
+    let keep: Vec<IncrOutTransfer> = []
+    for t in move existing {
+        if t.sel == sel_atom || t.sel == 0u32 {
+            wm.abort_incr_out_slot(t.win, t.prop, t.typ)
+        } else {
+            keep.push(move t)
+        }
+    }
+    wm.selection.incr_out_extra = move keep
+    if wm.selection.incr_out_active && (wm.selection.incr_out_sel == sel_atom || wm.selection.incr_out_sel == 0u32) {
+        wm.abort_incr_out_slot(wm.selection.incr_out_win, wm.selection.incr_out_prop, wm.selection.incr_out_type)
+        wm.promote_or_clear_incr_out()
+    }
+}
+
 priv fn X11Wm.read_selection_property(mut wm: X11Wm, sel_atom: u32, prop_atom: u32) needs { VeinXwaylandSys } {
     if wm.locked {
         return
@@ -1001,54 +1054,74 @@ priv fn X11Wm.read_selection_property(mut wm: X11Wm, sel_atom: u32, prop_atom: u
     let prim_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_PRIMARY)
     let is_primary = sel_atom == prim_atom
     let incr_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_INCR)
-    let data: Vec<u8> = []
-    let first_read = true
-    let remaining: u32 = 0u32
-    while first_read || remaining > 0u32 {
-        let buf: Vec<u8> = std.Vec.filled(INCR_CHUNK_BYTES, 0u8)
-        let ptype: u32 = 0u32
-        let pfmt: u32 = 0u32
-        let pafter: u32 = 0u32
-        // delete_prop=1 only deletes in X11 once bytes_after==0, so multi-chunk reads
-        // advance through successive chunks while leaving the tail intact.
-        let n = VeinXwaylandSys.wm_get_property_bytes(
-            wm.handle,
-            wm.wm_window,
-            prop_atom,
-            1i32,
-            mut ptype,
-            mut pfmt,
-            mut pafter,
-            mut buf.slice_mut(0u64, INCR_CHUNK_BYTES),
-            std.ffi.CSize.from_u64(INCR_CHUNK_BYTES),
-        )
-        if n < 0i32 {
-            return
-        }
-        if first_read && ptype == incr_atom {
-            wm.start_incr_in(is_primary, prop_atom)
-            return
-        }
-        first_read = false
-        remaining = pafter
-        if n == 0i32 {
-            // Zero-length read (either empty property or truncated multi-chunk tail):
-            // never commit partial data.
-            return
-        }
-        let un = n.to_u64()
-        if !incr_chunk_fits_limit(data.len(), un) {
-            // Abort oversized non-INCR transfer instead of returning truncated bytes.
-            return
-        }
-        for i in 0..un {
-            data.push(buf[i])
-        }
-    }
-    if data.is_empty() {
+    let buf: Vec<u8> = std.Vec.filled(INCR_CHUNK_BYTES, 0u8)
+    let ptype: u32 = 0u32
+    let pfmt: u32 = 0u32
+    let pafter: u32 = 0u32
+    // delete_prop=1 only deletes the property when bytes_after==0, so a large
+    // property survives this probe and can be re-read in full below.
+    let n = VeinXwaylandSys.wm_get_property_bytes(
+        wm.handle,
+        wm.wm_window,
+        prop_atom,
+        1i32,
+        mut ptype,
+        mut pfmt,
+        mut pafter,
+        mut buf.slice_mut(0u64, INCR_CHUNK_BYTES),
+        std.ffi.CSize.from_u64(INCR_CHUNK_BYTES),
+    )
+    if n < 0i32 {
         return
     }
-    wm.finish_x11_selection_read(is_primary, move data)
+    if ptype == incr_atom {
+        wm.start_incr_in(is_primary, prop_atom)
+        return
+    }
+    let first_len = n.to_u64()
+    let total = first_len + pafter.to_u64()
+    if total > SEL_MAX_BYTES {
+        // Oversized property: remove it (the probe did not delete it because
+        // bytes_after > 0) and abort instead of returning truncated bytes.
+        if pafter > 0u32 {
+            let _ = VeinXwaylandSys.wm_delete_property(wm.handle, wm.wm_window, prop_atom)
+        }
+        return
+    }
+    if pafter == 0u32 {
+        // Whole property fit in the first read and was deleted by the X server.
+        if first_len == 0u64 {
+            return
+        }
+        let data: Vec<u8> = []
+        for i in 0..first_len {
+            data.push(buf[i])
+        }
+        wm.finish_x11_selection_read(is_primary, move data)
+        return
+    }
+    // bytes_after > 0: re-read the full property with an exact-sized buffer
+    // (the C shim has no offset parameter). With out_cap == total, bytes_after
+    // becomes zero and delete_prop=1 deletes the property.
+    let full: Vec<u8> = std.Vec.filled(total, 0u8)
+    let ftype: u32 = 0u32
+    let ffmt: u32 = 0u32
+    let fafter: u32 = 0u32
+    let fn_len = VeinXwaylandSys.wm_get_property_bytes(
+        wm.handle,
+        wm.wm_window,
+        prop_atom,
+        1i32,
+        mut ftype,
+        mut ffmt,
+        mut fafter,
+        mut full.slice_mut(0u64, total),
+        std.ffi.CSize.from_u64(total),
+    )
+    if fn_len <= 0i32 || fafter != 0u32 || fn_len.to_u64() != total {
+        return
+    }
+    wm.finish_x11_selection_read(is_primary, move full)
 }
 
 priv fn X11Wm.handle_selection_request(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSys } {
@@ -1104,7 +1177,7 @@ priv fn X11Wm.handle_selection_request(mut wm: X11Wm, ev: RawX11Event) needs { V
     if data.len() > INCR_CHUNK_BYTES {
         // ICCCM INCR outgoing transfer; track concurrent requestors independently
         // instead of clobbering an in-flight transfer's single global slot.
-        if !wm.start_incr_out(req_win, prop, target, data) {
+        if !wm.start_incr_out_for(sel, req_win, prop, target, data) {
             let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, sel, target, 0u32, time)
             return
         }
@@ -1307,41 +1380,71 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
                     mut cbuf.slice_mut(0u64, INCR_CHUNK_BYTES),
                     std.ffi.CSize.from_u64(INCR_CHUNK_BYTES),
                 )
-                if n == 0i32 {
+                if n == 0i32 && pafter == 0u32 {
                     // Zero-length chunk terminates ICCCM INCR transfer normally.
                     let done = if is_prim_in { wm.selection.incr_in_buf.clone() } else { wm.selection.incr_in_extra[extra_in_idx].buf.clone() }
                     let isp = if is_prim_in { wm.selection.incr_in_is_primary } else { wm.selection.incr_in_extra[extra_in_idx].is_primary }
-                    if is_prim_in {
-                        wm.promote_or_clear_incr_in()
-                    } else {
-                        wm.selection.incr_in_extra.retain { t => t.prop != ev.atom }
-                    }
+                    wm.clear_incr_in_transfer(ev.atom, is_prim_in)
                     if !wm.locked {
                         wm.finish_x11_selection_read(isp, move done)
                     }
-                } else if n < 0i32 {
-                    // Property read failed: abort transfer without publishing partial data.
-                    if is_prim_in {
-                        wm.promote_or_clear_incr_in()
-                    } else {
-                        wm.selection.incr_in_extra.retain { t => t.prop != ev.atom }
-                    }
+                } else if n <= 0i32 {
+                    // Property read failed (or zero bytes with a non-zero
+                    // bytes_after): abort without publishing partial data.
+                    wm.clear_incr_in_transfer(ev.atom, is_prim_in)
                 } else {
                     let un = n.to_u64()
+                    let chunk_len = un + pafter.to_u64()
                     let cur_len = if is_prim_in { wm.selection.incr_in_buf.len() } else { wm.selection.incr_in_extra[extra_in_idx].buf.len() }
-                    if !incr_chunk_fits_limit(cur_len, un) {
+                    if !incr_chunk_fits_limit(cur_len, chunk_len) {
                         // Abort oversized INCR transfer rather than silently dropping tail bytes.
-                        if is_prim_in {
-                            wm.promote_or_clear_incr_in()
-                        } else {
-                            wm.selection.incr_in_extra.retain { t => t.prop != ev.atom }
-                        }
+                        wm.clear_incr_in_transfer(ev.atom, is_prim_in)
                     } else {
-                        for i in 0..un {
-                            if is_prim_in {
-                                wm.selection.incr_in_buf.push(cbuf[i])
+                        // Capture the whole chunk. A chunk larger than
+                        // INCR_CHUNK_BYTES leaves bytes_after > 0 on the probe
+                        // (and is not deleted yet); re-read it with an exact
+                        // buffer so no bytes are dropped and delete_prop=1
+                        // deletes it once bytes_after reaches zero.
+                        let chunk: Vec<u8> = []
+                        let chunk_ok = true
+                        if pafter > 0u32 {
+                            let full: Vec<u8> = std.Vec.filled(chunk_len, 0u8)
+                            let ftype: u32 = 0u32
+                            let ffmt: u32 = 0u32
+                            let fafter: u32 = 0u32
+                            let fn_len = VeinXwaylandSys.wm_get_property_bytes(
+                                wm.handle,
+                                wm.wm_window,
+                                ev.atom,
+                                1i32,
+                                mut ftype,
+                                mut ffmt,
+                                mut fafter,
+                                mut full.slice_mut(0u64, chunk_len),
+                                std.ffi.CSize.from_u64(chunk_len),
+                            )
+                            if fn_len <= 0i32 || fafter != 0u32 || fn_len.to_u64() != chunk_len {
+                                chunk_ok = false
                             } else {
-                                wm.selection.incr_in_extra[extra_in_idx].buf.push(cbuf[i])
+                                for i in 0..chunk_len {
+                                    chunk.push(full[i])
+                                }
+                            }
+                        } else {
+                            for i in 0..un {
+                                chunk.push(cbuf[i])
+                            }
+                        }
+                        if !chunk_ok {
+                            wm.clear_incr_in_transfer(ev.atom, is_prim_in)
+                        } else {
+                            let clen = chunk.len()
+                            for i in 0..clen {
+                                if is_prim_in {
+                                    wm.selection.incr_in_buf.push(chunk[i])
+                                } else {
+                                    wm.selection.incr_in_extra[extra_in_idx].buf.push(chunk[i])
+                                }
                             }
                         }
                     }
@@ -1562,10 +1665,22 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
     } else if ev.kind == X11_EV_SELECTION_CLEAR {
         let clip = VeinXwaylandSys.wm_atom(wm.handle, ATOM_CLIPBOARD)
         let prim = VeinXwaylandSys.wm_atom(wm.handle, ATOM_PRIMARY)
-        if ev.atom == clip {
+        // With no live connection (handle == 0, e.g. unit tests) atoms are not
+        // interned; accept the raw atom index constants as a fallback.
+        let is_clip = ev.atom == clip || (wm.handle == 0u64 && ev.atom == ATOM_CLIPBOARD)
+        let is_prim = ev.atom == prim || (wm.handle == 0u64 && ev.atom == ATOM_PRIMARY)
+        if is_clip {
             wm.selection.x11_owns_clipboard = true
-        } else if ev.atom == prim {
+            // Another X11 client now owns CLIPBOARD: drop the stale Wayland
+            // source data/mimes and abort in-flight outgoing INCR transfers.
+            wm.selection.pending_wl_data_bytes = []
+            wm.selection.wayland_clipboard_mimes = []
+            wm.abort_incr_out_for_selection(ev.atom)
+        } else if is_prim {
             wm.selection.x11_owns_primary = true
+            wm.selection.pending_wl_primary_bytes = []
+            wm.selection.wayland_primary_mimes = []
+            wm.abort_incr_out_for_selection(ev.atom)
         }
     } else if ev.kind == X11_EV_XFIXES_SEL_NOTIFY {
         if wm.locked {
