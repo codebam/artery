@@ -12,6 +12,8 @@ pub const MAX_PENDING_IN: u64 = 1_048_576
 pub const STUCK_TIMEOUT_MS: u64 = 5_000
 /// Maximum decoded `session.save` state payload retained in `state.saved_session` (1 MiB).
 pub const MAX_SESSION_SAVE_BYTES: u64 = 1_048_576
+/// Maximum accepted `bind.add` chord length in bytes.
+pub const MAX_BIND_CHORD_LEN: u64 = 128
 
 /// Connected IPC client tracked by the compositor control socket server.
 pub struct IpcClient {
@@ -499,15 +501,50 @@ priv fn password_secret_from_json_string(field_raw: [u8]) -> Option<artery_ipc.S
 }
 
 priv fn validate_bind_chord(chord: str) -> bool {
-    let t = chord.trim()
-    if t.is_empty() || t.contains(" ") {
+    if chord.is_empty() || chord.len() > MAX_BIND_CHORD_LEN {
         return false
+    }
+    // Chords are printable key names joined with '+'. Reject every ASCII control byte
+    // (NUL/TAB/LF/CR/DEL) plus spaces so raw line/framing bytes cannot enter bindings.
+    for i in 0..chord.len() {
+        let b = chord.byte(i)
+        if b <= 0x20 || b == 0x7f {
+            return false
+        }
     }
     true
 }
 
 priv fn valid_volume_target(t: str) -> bool {
     t == "sink" || t == "source" || t == "mic"
+}
+
+/// Clamp a wide i64 to non-negative i32 range before narrowing (repeat rates/delays).
+priv fn clamp_nonneg_i32(v: i64) -> i32 {
+    std.num.clamp(v, 0i64, 2_147_483_647i64).to_i32()
+}
+
+/// Clamp a wide i64 into full i32 range before narrowing (volume deltas).
+priv fn clamp_i64_to_i32(v: i64) -> i32 {
+    std.num.clamp(v, -2_147_483_648i64, 2_147_483_647i64).to_i32()
+}
+
+/// Cursor warp coordinates must both be finite (`NaN`, `+Inf`, `-Inf` refused).
+priv fn cursor_coords_invalid(x: f64, y: f64) -> bool {
+    !x.is_finite() || !y.is_finite()
+}
+
+/// Clamp a finite pointer acceleration to `[-1.0, 1.0]`; non-finite is refused.
+priv fn clamped_accel_speed(v: f64) -> Option<f64> {
+    if !v.is_finite() {
+        return .None
+    }
+    .Some(if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v })
+}
+
+/// Scroll factor must be finite and strictly positive.
+priv fn valid_scroll_factor(v: f64) -> Option<f64> {
+    if v.is_finite() && v > 0.0 { .Some(v) } else { .None }
 }
 
 /// Dispatch one framed JSON request through trust/lock gates and `apply/*`.
@@ -626,7 +663,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     } else if req_type == "cursor.warp" {
         let rx = try { (cur.field("x")?).as_f64()? } catch { std.json.Bad { .. } => { state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"cursor.warp\",\"message\":\"cursor.warp: missing x\"}"); state.dispatch_client = 0; return } }
         let ry = try { (cur.field("y")?).as_f64()? } catch { std.json.Bad { .. } => { state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"cursor.warp\",\"message\":\"cursor.warp: missing y\"}"); state.dispatch_client = 0; return } }
-        if rx.is_nan() || ry.is_nan() {
+        if cursor_coords_invalid(rx, ry) {
             state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"cursor.warp\",\"message\":\"cursor.warp: invalid coordinates\"}")
         } else {
             let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
@@ -637,8 +674,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     } else if req_type == "input.config" {
         if (try { Option<InputConfigReq>.Some(cur.decode<InputConfigReq>()?) } catch { std.json.Bad { .. } => .None }) is .Some(req) {
             if req.accel_speed is .Some(v) {
-                if !v.is_nan() {
-                    let clamped = if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v }
+                if clamped_accel_speed(v) is .Some(clamped) {
                     state.input_config.accel_speed = .Some(clamped)
                 }
             }
@@ -651,17 +687,17 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             if req.click_method is .Some(s) { state.input_config.click_method = .Some(s) }
             if req.middle_emulation is .Some(b) { state.input_config.middle_emulation = .Some(b) }
             if req.scroll_factor is .Some(v) {
-                if !v.is_nan() && v > 0.0 {
-                    state.input_config.scroll_factor = .Some(v)
+                if valid_scroll_factor(v) is .Some(sf) {
+                    state.input_config.scroll_factor = .Some(sf)
                 }
             }
             if req.repeat_rate is .Some(v) {
-                let rr = v.to_i32()
+                let rr = clamp_nonneg_i32(v)
                 state.input_config.repeat_rate = .Some(rr)
                 state.config.keyboard.repeat_rate = .Some(rr)
             }
             if req.repeat_delay is .Some(v) {
-                let rd = v.to_i32()
+                let rd = clamp_nonneg_i32(v)
                 state.input_config.repeat_delay = .Some(rd)
                 state.config.keyboard.repeat_delay = .Some(rd)
             }
@@ -776,9 +812,12 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         if !valid_volume_target(tgt) {
             send_err(mut state, client_id, "status.volume", "status.volume: no such target $tgt")
         } else {
-            let delta = (cur.opt_i64("delta") catch { std.json.Bad { .. } => .None }) ?? 0i64
+            // Clamp wide i64 deltas before narrowing so large values cannot silently wrap.
+            let delta = clamp_i64_to_i32(
+                (cur.opt_i64("delta") catch { std.json.Bad { .. } => .None }) ?? 0i64
+            )
             let mute = (cur.opt_bool("mute") catch { std.json.Bad { .. } => .None }) ?? false
-            let _ = artery.sys.status_async_set_volume(tgt, delta.to_i32(), mute)
+            let _ = artery.sys.status_async_set_volume(tgt, delta, mute)
         }
     } else if req_type == "launcher.query" {
         state.launcher_gen += 1u64
@@ -1749,5 +1788,176 @@ test "control_socket accept_and_read fd_poll wakes on listen client and HUP with
         srv.flush_and_reap(0)
         assert srv.clients.is_empty()
         srv.shutdown()
+    }
+}
+
+test "control_socket cursor.warp rejects non-finite coordinates" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, false)
+
+        assert !cursor_coords_invalid(123.5, 45.25)
+        assert cursor_coords_invalid(std.f64.INFINITY, 10.0)
+        assert cursor_coords_invalid(10.0, std.f64.NEG_INFINITY)
+        assert cursor_coords_invalid(std.f64.NAN, 10.0)
+        assert cursor_coords_invalid(10.0, std.f64.NAN)
+        assert cursor_coords_invalid(std.f64.NEG_INFINITY, std.f64.INFINITY)
+
+        // Overflowing JSON exponents decode as invalid/non-finite and are refused.
+        dispatch_line(mut state, 1, "{\"type\":\"cursor.warp\",\"x\":1e400,\"y\":10}")
+        dispatch_line(mut state, 1, "{\"type\":\"cursor.warp\",\"x\":10,\"y\":-1e400}")
+        dispatch_line(mut state, 1, "{\"type\":\"cursor.warp\",\"x\":-1e400,\"y\":1e400}")
+        let lines = take_test_ipc_lines(mut state, 1)
+        assert lines.len() == 3
+        assert lines[0].contains("\"error\"")
+        assert lines[1].contains("\"error\"")
+        assert lines[2].contains("\"error\"")
+        assert state.input.pointer_x == 0.0
+        assert state.input.pointer_y == 0.0
+
+        // Finite coordinates still move the pointer normally.
+        dispatch_line(mut state, 1, "{\"type\":\"cursor.warp\",\"x\":123.5,\"y\":45.25}")
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        assert state.input.pointer_x == 123.5
+        assert state.input.pointer_y == 45.25
+    }
+}
+
+test "control_socket input.config rejects non-finite floats and clamps integer fields" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+
+        // +Inf / -Inf / NaN must not overwrite existing finite settings.
+        assert clamped_accel_speed(std.f64.INFINITY).is_none()
+        assert clamped_accel_speed(std.f64.NEG_INFINITY).is_none()
+        assert clamped_accel_speed(std.f64.NAN).is_none()
+        assert (clamped_accel_speed(0.25) ?? -99.0) == 0.25
+        assert (clamped_accel_speed(5.0) ?? -99.0) == 1.0
+        assert (clamped_accel_speed(-5.0) ?? -99.0) == -1.0
+        assert valid_scroll_factor(std.f64.INFINITY).is_none()
+        assert valid_scroll_factor(std.f64.NEG_INFINITY).is_none()
+        assert valid_scroll_factor(std.f64.NAN).is_none()
+        assert valid_scroll_factor(0.0).is_none()
+        assert valid_scroll_factor(-1.0).is_none()
+        assert (valid_scroll_factor(2.5) ?? -99.0) == 2.5
+
+        state.input_config.accel_speed = .Some(0.25)
+        state.input_config.scroll_factor = .Some(1.5)
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"accel_speed\":1e400,\"scroll_factor\":1e400}")
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"accel_speed\":-1e400,\"scroll_factor\":-1e400}")
+        assert (state.input_config.accel_speed ?? -99.0) == 0.25
+        assert (state.input_config.scroll_factor ?? -99.0) == 1.5
+
+        // Finite values still clamp/store normally; non-positive scroll_factor stays ignored.
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"accel_speed\":5.0,\"scroll_factor\":2.5}")
+        assert (state.input_config.accel_speed ?? -99.0) == 1.0
+        assert (state.input_config.scroll_factor ?? -99.0) == 2.5
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"scroll_factor\":0.0}")
+        assert (state.input_config.scroll_factor ?? -99.0) == 2.5
+
+        // Wide i64 repeat_rate/repeat_delay clamp to [0, i32::MAX] instead of wrapping.
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"repeat_rate\":4294967296,\"repeat_delay\":-5}")
+        assert (state.input_config.repeat_rate ?? -1) == 2_147_483_647
+        assert (state.config.keyboard.repeat_rate ?? -1) == 2_147_483_647
+        assert (state.input_config.repeat_delay ?? -1) == 0
+        assert (state.config.keyboard.repeat_delay ?? -1) == 0
+
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"repeat_rate\":-1,\"repeat_delay\":2147483648}")
+        assert (state.input_config.repeat_rate ?? -1) == 0
+        assert (state.config.keyboard.repeat_rate ?? -1) == 0
+        assert (state.input_config.repeat_delay ?? -1) == 2_147_483_647
+        assert (state.config.keyboard.repeat_delay ?? -1) == 2_147_483_647
+
+        assert clamp_nonneg_i32(9_223_372_036_854_775_807i64) == 2_147_483_647
+        assert clamp_nonneg_i32(-9_223_372_036_854_775_808i64) == 0
+    }
+}
+
+test "control_socket bind.add rejects control characters tabs newlines and oversized chords" {
+    provide { artery.sys.ArterySys } {
+        assert validate_bind_chord("Mod4+Shift+Return")
+        assert !validate_bind_chord("")
+        assert !validate_bind_chord("Mod4+Return ")
+        assert !validate_bind_chord(" Mod4+Return")
+        assert !validate_bind_chord("Mod4+ Ret")
+        assert !validate_bind_chord("Mod4+\tReturn")
+        assert !validate_bind_chord("Mod4+\nReturn")
+        assert !validate_bind_chord("Mod4+\rReturn")
+        let oversized = std.text.repeat("A", MAX_BIND_CHORD_LEN + 1)
+        assert !validate_bind_chord(oversized)
+        let max_chord = std.text.repeat("A", MAX_BIND_CHORD_LEN)
+        assert validate_bind_chord(max_chord)
+
+        let del = std.bytes.Bytes.new()
+        del.push_str("Mod4+")
+        del.push_byte(0x7f)
+        del.push_str("Return")
+        assert !validate_bind_chord(del.to_str()?)
+
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        let before = state.config.binds.len()
+
+        let wt = std.json.Writer.new()
+        wt.begin_object()
+        wt.field_str("type", "bind.add")
+        wt.field_str("chord", "Mod4+\tReturn")
+        wt.field_str("action", "exec foot")
+        wt.end_object()
+        dispatch_line(mut state, 1, wt.finish())
+        let tlines = take_test_ipc_lines(mut state, 1)
+        assert tlines.len() == 1
+        assert tlines[0].contains("invalid chord")
+        assert state.config.binds.len() == before
+
+        let wn = std.json.Writer.new()
+        wn.begin_object()
+        wn.field_str("type", "bind.add")
+        wn.field_str("chord", "Mod4+\nReturn")
+        wn.field_str("action", "exec foot")
+        wn.end_object()
+        dispatch_line(mut state, 1, wn.finish())
+        let nlines = take_test_ipc_lines(mut state, 1)
+        assert nlines.len() == 1
+        assert nlines[0].contains("invalid chord")
+        assert state.config.binds.len() == before
+
+        let wo = std.json.Writer.new()
+        wo.begin_object()
+        wo.field_str("type", "bind.add")
+        wo.field_str("chord", oversized)
+        wo.field_str("action", "exec foot")
+        wo.end_object()
+        dispatch_line(mut state, 1, wo.finish())
+        let olines = take_test_ipc_lines(mut state, 1)
+        assert olines.len() == 1
+        assert olines[0].contains("invalid chord")
+        assert state.config.binds.len() == before
+
+        // Valid chord still registers/replaces.
+        dispatch_line(mut state, 1, "{\"type\":\"bind.add\",\"chord\":\"Mod4+Shift+Return\",\"action\":\"exec foot\"}")
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        assert state.config.binds.len() == before + 1
+    }
+}
+
+test "control_socket status.volume clamps wide delta before narrowing" {
+    provide { artery.sys.ArterySys } {
+        assert clamp_i64_to_i32(9_223_372_036_854_775_807i64) == 2_147_483_647
+        assert clamp_i64_to_i32(-9_223_372_036_854_775_808i64) == -2_147_483_648
+        assert clamp_i64_to_i32(4_294_967_296i64) == 2_147_483_647
+        assert clamp_i64_to_i32(-4_294_967_296i64) == -2_147_483_648
+        assert clamp_i64_to_i32(42) == 42
+        assert clamp_i64_to_i32(-42) == -42
+        assert clamp_i64_to_i32(0) == 0
+
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        // In-range deltas still reach the handler cleanly.
+        dispatch_line(mut state, 1, "{\"type\":\"status.volume\",\"target\":\"sink\",\"delta\":42}")
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        dispatch_line(mut state, 1, "{\"type\":\"status.volume\",\"target\":\"sink\",\"delta\":-42}")
+        assert take_test_ipc_lines(mut state, 1).is_empty()
     }
 }
