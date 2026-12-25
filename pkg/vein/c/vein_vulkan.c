@@ -804,7 +804,7 @@ static int get_or_create_ycbcr_entry(
 
 static void vk_clear_lut_ctx(VkCtx *c) {
     if (!c) return;
-    if (c->has_lut) {
+    if (c->lut_view || c->lut_image || c->lut_mem || c->has_lut) {
         if (c->dev) vkDeviceWaitIdle(c->dev);
         if (c->lut_view) vkDestroyImageView(c->dev, c->lut_view, NULL);
         if (c->lut_image) vkDestroyImage(c->dev, c->lut_image, NULL);
@@ -1969,7 +1969,11 @@ static void copy_shm_rows_to_staging(uint8_t *dst, const uint8_t *pixels, uint32
 
 uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc) {
     VkCtx *c = get_vk(ctx_id);
-    if (!c || !pixels || width == 0u || height == 0u || stride < width * 4u) return 0u;
+    if (!c || !pixels || width == 0u || height == 0u) return 0u;
+    VkDeviceSize row_bytes = (VkDeviceSize)width * 4u;
+    if ((VkDeviceSize)stride < row_bytes) return 0u;
+    if ((VkDeviceSize)height > (VkDeviceSize)UINT64_MAX / row_bytes) return 0u;
+    VkDeviceSize total = row_bytes * (VkDeviceSize)height;
     VkFormat fmt = fourcc_to_vk(fourcc);
     if (fmt == VK_FORMAT_UNDEFINED || fourcc_is_yuv(fourcc)) return 0u;
 
@@ -1979,7 +1983,6 @@ uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t wid
     }
     if (idx >= MAX_VK_TEXS) return 0u;
 
-    VkDeviceSize total = (VkDeviceSize)width * (VkDeviceSize)height * 4u;
     if (ensure_upload_buf(c, total) != 0) return 0u;
     copy_shm_rows_to_staging((uint8_t *)c->up_mapped, pixels, width, height, stride, fourcc);
 
@@ -1995,6 +1998,7 @@ uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t wid
     }
     t->mem_count = 1;
 
+    int submit_ok = 0;
     if (run_oneshot_begin(c) == 0) {
         VkImageMemoryBarrier bar;
         memset(&bar, 0, sizeof(bar));
@@ -2024,7 +2028,15 @@ uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t wid
         bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
-        run_oneshot_end(c);
+        if (run_oneshot_end(c) == 0) submit_ok = 1;
+    }
+    if (!submit_ok) {
+        vkDeviceWaitIdle(c->dev);
+        if (t->view) { vkDestroyImageView(c->dev, t->view, NULL); t->view = VK_NULL_HANDLE; }
+        if (t->image) { vkDestroyImage(c->dev, t->image, NULL); t->image = VK_NULL_HANDLE; }
+        if (t->mem[0]) { vkFreeMemory(c->dev, t->mem[0], NULL); t->mem[0] = VK_NULL_HANDLE; }
+        t->mem_count = 0;
+        return 0u;
     }
 
     t->width = width;
@@ -2040,10 +2052,14 @@ uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t wid
 int32_t vein_vk_update_shm(uint64_t ctx_id, uint64_t tex_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc) {
     VkCtx *c = get_vk(ctx_id);
     VkTexSlot *t = get_tex(c, tex_id);
-    if (!c || !t || !pixels || width == 0u || height == 0u || stride < width * 4u) return -1;
+    if (!c || !t || !pixels || width == 0u || height == 0u) return -1;
+    VkDeviceSize row_bytes = (VkDeviceSize)width * 4u;
+    if ((VkDeviceSize)stride < row_bytes) return -1;
+    if ((VkDeviceSize)height > (VkDeviceSize)UINT64_MAX / row_bytes) return -1;
+    VkDeviceSize total = row_bytes * (VkDeviceSize)height;
     if (t->width != width || t->height != height || t->fourcc != fourcc || t->ycbcr_idx >= 0) return -1;
 
-    VkDeviceSize total = (VkDeviceSize)width * (VkDeviceSize)height * 4u;
+    vk_wait_all_frames(c);
     if (ensure_upload_buf(c, total) != 0) return -1;
     copy_shm_rows_to_staging((uint8_t *)c->up_mapped, pixels, width, height, stride, fourcc);
 
@@ -2077,7 +2093,7 @@ int32_t vein_vk_update_shm(uint64_t ctx_id, uint64_t tex_id, const uint8_t *pixe
     bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
-    run_oneshot_end(c);
+    if (run_oneshot_end(c) != 0) return -1;
     return 0;
 }
 
@@ -2516,8 +2532,7 @@ int32_t vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_dat
     mai.memoryTypeIndex = mt;
     if (mt == UINT32_MAX || vkAllocateMemory(c->dev, &mai, NULL, &c->lut_mem) != VK_SUCCESS ||
         vkBindImageMemory(c->dev, c->lut_image, c->lut_mem, 0) != VK_SUCCESS) {
-        vkDestroyImage(c->dev, c->lut_image, NULL);
-        c->lut_image = VK_NULL_HANDLE;
+        vein_vk_clear_lut(ctx_id);
         vkFreeMemory(c->dev, sm, NULL);
         vkDestroyBuffer(c->dev, sb, NULL);
         return -1;
@@ -2539,6 +2554,7 @@ int32_t vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_dat
         return -1;
     }
 
+    int submit_ok = 0;
     if (run_oneshot_begin(c) == 0) {
         VkImageMemoryBarrier bar;
         memset(&bar, 0, sizeof(bar));
@@ -2568,7 +2584,13 @@ int32_t vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_dat
         bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
-        run_oneshot_end(c);
+        if (run_oneshot_end(c) == 0) submit_ok = 1;
+    }
+    if (!submit_ok) {
+        vein_vk_clear_lut(ctx_id);
+        vkFreeMemory(c->dev, sm, NULL);
+        vkDestroyBuffer(c->dev, sb, NULL);
+        return -1;
     }
 
     vkFreeMemory(c->dev, sm, NULL);
@@ -3154,10 +3176,18 @@ static int32_t vein_vk_read_pixels_impl(
     VkCtx *c = get_vk(ctx_id);
     VkTargetSlot *t = get_target(c, target_id);
     if (!c || !t || !out_buf || w <= 0 || h <= 0) return -1;
-    if (x < 0 || y < 0 || x + w > t->width || y + h > t->height) return -1;
-    size_t needed = (size_t)w * (size_t)h * 4u;
+    if (x < 0 || y < 0) return -1;
+    int64_t x64 = (int64_t)x;
+    int64_t y64 = (int64_t)y;
+    int64_t w64 = (int64_t)w;
+    int64_t h64 = (int64_t)h;
+    if (x64 + w64 > (int64_t)t->width || y64 + h64 > (int64_t)t->height) return -1;
+    uint64_t pixel_count = (uint64_t)w * (uint64_t)h;
+    if (pixel_count > (uint64_t)INT32_MAX / 4u) return -1;
+    size_t needed = (size_t)(pixel_count * 4u);
     if (out_cap < needed) return -1;
 
+    vk_wait_all_frames(c);
     if (ensure_readback_buf(c, (VkDeviceSize)needed) != 0) return -1;
 
     VkImageLayout orig_layout = t->current_layout;
@@ -3221,7 +3251,7 @@ static int32_t vein_vk_read_pixels_impl(
         1, &bbar,
         1, &bar
     );
-    run_oneshot_end(c);
+    if (run_oneshot_end(c) != 0) return -1;
 
     if (!c->rb_coherent) {
         VkMappedMemoryRange rng;
