@@ -128,7 +128,7 @@ pub fn BackgroundEffectState.commit_surface(
     mut s: BackgroundEffectState,
     surf_id: u64,
     regions: Map<u64, vein.compositor.WlRegion>,
-) {
+) needs { vein.VeinSys } {
     let changed = false
     for i in 0..s.effects.len() {
         if s.effects[i].surface_id != surf_id || s.effects[i].inert { continue }
@@ -137,6 +137,16 @@ pub fn BackgroundEffectState.commit_surface(
         let rid = s.effects[i].pending_region_obj_id
         changed = true
         if rid == 0u64 {
+            s.effects[i].blur_region_id = 0u64
+            s.effects[i].committed_region = .None
+            s.effects[i].region_ops = 0u64
+            s.effects[i].rect_count = 0u64
+            s.effects[i].active = false
+            break
+        }
+        // Reject binding a live wl_region owned by a different client.
+        let reg_client = vein.VeinSys.wl_obj_client(rid)
+        if reg_client != 0u64 && reg_client != s.effects[i].client_id {
             s.effects[i].blur_region_id = 0u64
             s.effects[i].committed_region = .None
             s.effects[i].region_ops = 0u64
@@ -264,7 +274,17 @@ pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein
 
     if r.iface_idx == vein.proto.IFACE_EXT_BACKGROUND_EFFECT_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT {
+            if r.arg_count < 2u32 { return true }
             let surf_id = r.args[1].obj_id
+            let surf_client = vein.VeinSys.wl_obj_client(surf_id)
+            if surf_client != 0u64 && surf_client != r.client_id {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "surface is owned by another client",
+                )
+                return true
+            }
             for e in s.effects {
                 if !e.inert && e.surface_id == surf_id {
                     vein.wl.post_error(
@@ -306,6 +326,7 @@ pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein
 
     if r.iface_idx == vein.proto.IFACE_EXT_BACKGROUND_EFFECT_SURFACE_V1 {
         if r.opcode == vein.proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION {
+            if r.arg_count < 1u32 { return true }
             let region_id = r.args[0].obj_id
             for i in 0..s.effects.len() {
                 if s.effects[i].obj_id == r.obj_id {
@@ -349,4 +370,211 @@ pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein
     }
 
     false
+}
+
+priv fn bgt_mk_req(
+    iface_idx: u32,
+    opcode: u32,
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.version = 1u32
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn bgt_get_effect(client_id: u64, obj_id: u64, new_obj_id: u64, surf_id: u64) -> vein.wl.WlEvent {
+    bgt_mk_req(
+        vein.proto.IFACE_EXT_BACKGROUND_EFFECT_MANAGER_V1,
+        vein.proto.REQ_EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT,
+        client_id,
+        obj_id,
+        new_obj_id,
+        [vein.wl.RawArg.obj(0u64), vein.wl.RawArg.obj(surf_id)],
+    )
+}
+
+priv fn bgt_set_region(client_id: u64, obj_id: u64, region_id: u64) -> vein.wl.WlEvent {
+    bgt_mk_req(
+        vein.proto.IFACE_EXT_BACKGROUND_EFFECT_SURFACE_V1,
+        vein.proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION,
+        client_id,
+        obj_id,
+        0u64,
+        [vein.wl.RawArg.obj(region_id)],
+    )
+}
+
+test "bg effect manager validates arg_count, surface ownership, and reuses surface after destroy" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys } {
+        let bg = BackgroundEffectState.new()
+
+        // Short GET_BACKGROUND_EFFECT (arg_count = 1) must not read stale args[1].
+        let mut_ev = bgt_get_effect(1u64, 10u64, 50u64, 4242u64)
+        mut_ev.raw.arg_count = 1u32
+        assert bg.handle_event(mut_ev)
+        assert bg.effects.is_empty()
+
+        // Valid request for surface 4242, then surface destroyed (entry becomes inert).
+        assert bg.handle_event(bgt_get_effect(1u64, 10u64, 51u64, 4242u64))
+        assert bg.effects.len() == 1u64
+        bg.on_obj_destroy(4242u64)
+        assert bg.effects[0].inert
+
+        // Reusing the surface_id after destroy must succeed without BACKGROUND_EFFECT_EXISTS.
+        assert bg.handle_event(bgt_get_effect(1u64, 10u64, 52u64, 4242u64))
+        assert bg.count_live_effects() == 1u64
+        assert bg.effects[0].obj_id == 52u64
+        assert !bg.effects[0].inert
+
+        // Foreign wl_surface ownership check using live Wayland handles.
+        let disp_id = vein.VeinSys.wl_display_create()
+        assert disp_id != 0u64
+        let fd_a: i32 = -1i32
+        let fd_b: i32 = -1i32
+        let fd_c: i32 = -1i32
+        let fd_d: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut fd_a, mut fd_b) == 0i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut fd_c, mut fd_d) == 0i32
+        let cid_a = vein.VeinSys.wl_client_create_fd(disp_id, fd_a, vein.wl.CAP_DEFAULT)
+        let cid_b = vein.VeinSys.wl_client_create_fd(disp_id, fd_c, vein.wl.CAP_DEFAULT)
+        assert cid_a != 0u64 && cid_b != 0u64
+        let surf_b = vein.VeinSys.wl_resource_create_server(cid_b, vein.proto.IFACE_WL_SURFACE, 4u32)
+        assert surf_b != 0u64
+        assert vein.VeinSys.wl_obj_client(surf_b) == cid_b
+
+        let bg2 = BackgroundEffectState.new()
+        // Client A cannot create a background effect on client B's live wl_surface.
+        assert bg2.handle_event(bgt_get_effect(cid_a, 60u64, 61u64, surf_b))
+        assert bg2.effects.is_empty()
+
+        // Owner client B can create it.
+        assert bg2.handle_event(bgt_get_effect(cid_b, 60u64, 62u64, surf_b))
+        assert bg2.effects.len() == 1u64
+        assert bg2.effects[0].client_id == cid_b
+
+        vein.VeinSys.wl_resource_destroy(surf_b)
+        vein.VeinSys.wl_client_destroy(cid_a)
+        vein.VeinSys.wl_client_destroy(cid_b)
+        vein.VeinSys.wl_close_fd(fd_b)
+        vein.VeinSys.wl_close_fd(fd_d)
+        vein.VeinSys.wl_display_destroy(disp_id)
+    }
+}
+
+test "bg effect surface requests guard arg_count and reject foreign client_id mutation or destroy" {
+    provide { vein.VeinSys } {
+        let bg = BackgroundEffectState.new()
+        assert bg.handle_event(bgt_get_effect(1u64, 10u64, 50u64, 100u64))
+        assert bg.effects.len() == 1u64
+
+        // Short SET_BLUR_REGION (arg_count = 0) must not read stale args[0].
+        let short_ev = bgt_set_region(1u64, 50u64, 77u64)
+        short_ev.raw.arg_count = 0u32
+        assert bg.handle_event(short_ev)
+        assert !bg.effects[0].has_pending_blur
+        assert bg.effects[0].pending_region_obj_id == 0u64
+
+        // Foreign client cannot stage blur on or destroy client 1's effect.
+        assert bg.handle_event(bgt_set_region(2u64, 50u64, 77u64))
+        assert !bg.effects[0].has_pending_blur
+        assert bg.handle_event(bgt_mk_req(
+            vein.proto.IFACE_EXT_BACKGROUND_EFFECT_SURFACE_V1,
+            vein.proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY,
+            2u64,
+            50u64,
+            0u64,
+            [],
+        ))
+        assert bg.effects.len() == 1u64
+
+        // Owner client can stage and destroy.
+        assert bg.handle_event(bgt_set_region(1u64, 50u64, 77u64))
+        assert bg.effects[0].has_pending_blur
+        assert bg.effects[0].pending_region_obj_id == 77u64
+        assert bg.handle_event(bgt_mk_req(
+            vein.proto.IFACE_EXT_BACKGROUND_EFFECT_SURFACE_V1,
+            vein.proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY,
+            1u64,
+            50u64,
+            0u64,
+            [],
+        ))
+        assert bg.effects.is_empty()
+    }
+}
+
+test "bg effect commit_surface rejects region owned by a foreign client" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys } {
+        let disp_id = vein.VeinSys.wl_display_create()
+        assert disp_id != 0u64
+        let fd_a: i32 = -1i32
+        let fd_b: i32 = -1i32
+        let fd_c: i32 = -1i32
+        let fd_d: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut fd_a, mut fd_b) == 0i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut fd_c, mut fd_d) == 0i32
+        let cid_a = vein.VeinSys.wl_client_create_fd(disp_id, fd_a, vein.wl.CAP_DEFAULT)
+        let cid_b = vein.VeinSys.wl_client_create_fd(disp_id, fd_c, vein.wl.CAP_DEFAULT)
+        assert cid_a != 0u64 && cid_b != 0u64
+        let reg_a = vein.VeinSys.wl_resource_create_server(cid_a, vein.proto.IFACE_WL_REGION, 1u32)
+        let reg_b = vein.VeinSys.wl_resource_create_server(cid_b, vein.proto.IFACE_WL_REGION, 1u32)
+        assert reg_a != 0u64 && reg_b != 0u64
+        assert vein.VeinSys.wl_obj_client(reg_a) == cid_a
+        assert vein.VeinSys.wl_obj_client(reg_b) == cid_b
+
+        let regions: Map<u64, vein.compositor.WlRegion> = Map.new()
+        let ra = vein.compositor.WlRegion.new()
+        ra.add(0i32, 0i32, 32i32, 32i32)
+        regions.insert(reg_a, move ra)
+        let rb = vein.compositor.WlRegion.new()
+        rb.add(0i32, 0i32, 64i32, 64i32)
+        regions.insert(reg_b, move rb)
+
+        let bg = BackgroundEffectState.new()
+        assert bg.handle_event(bgt_get_effect(cid_a, 10u64, 50u64, 700u64))
+
+        // A foreign region handle must never bind at commit even if staged.
+        bg.effects[0].pending_region_obj_id = reg_b
+        bg.effects[0].has_pending_blur = true
+        bg.commit_surface(700u64, regions)
+        assert !bg.effects[0].active
+        assert bg.effects[0].blur_region_id == 0u64
+        assert bg.effects[0].rect_count == 0u64
+
+        // Owner's own region handle commits normally.
+        assert bg.handle_event(bgt_set_region(cid_a, 50u64, reg_a))
+        bg.commit_surface(700u64, regions)
+        assert bg.effects[0].active
+        assert bg.effects[0].blur_region_id == reg_a
+
+        // Synthetic region ids (wl_obj_client == 0) still resolve through regions map.
+        let synthetic = vein.compositor.WlRegion.new()
+        synthetic.add(0i32, 0i32, 16i32, 16i32)
+        regions.insert(888u64, move synthetic)
+        assert bg.handle_event(bgt_set_region(cid_a, 50u64, 888u64))
+        bg.commit_surface(700u64, regions)
+        assert bg.effects[0].active
+        assert bg.effects[0].blur_region_id == 888u64
+
+        vein.VeinSys.wl_resource_destroy(reg_a)
+        vein.VeinSys.wl_resource_destroy(reg_b)
+        vein.VeinSys.wl_client_destroy(cid_a)
+        vein.VeinSys.wl_client_destroy(cid_b)
+        vein.VeinSys.wl_close_fd(fd_b)
+        vein.VeinSys.wl_close_fd(fd_d)
+        vein.VeinSys.wl_display_destroy(disp_id)
+    }
 }
