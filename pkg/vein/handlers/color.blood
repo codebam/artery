@@ -51,6 +51,10 @@ pub struct ParametricCreator {
     pub used: bool
     pub client_id: u64 = 0u64
     pub has_luminances: bool = false
+    pub has_max_cll: bool = false
+    pub max_cll: u32 = 0u32
+    pub has_max_fall: bool = false
+    pub max_fall: u32 = 0u32
 }
 
 pub struct ColorSurfaceState {
@@ -72,6 +76,7 @@ pub struct ColorOutputState {
     pub obj_id: u64
     pub output_id: u64
     pub client_id: u64 = 0u64
+    pub wl_output_obj_id: u64 = 0u64
 }
 
 @derive(Copy)
@@ -449,6 +454,22 @@ pub fn luminances_are_valid(min_lum_0001: u32, max_lum: u32, ref_white: u32) -> 
     max_lum.to_f64() > min_cdm2 && ref_white.to_f64() > min_cdm2
 }
 
+/// CTA-861-H MaxCLL / MaxFALL are 16-bit unsigned luminance values in cd/m² (1..=65535).
+pub fn max_light_level_is_valid(v: u32) -> bool {
+    v >= 1u32 && v <= 65535u32
+}
+
+/// Close any file descriptors carried by an unhandled/refused request so they cannot leak.
+priv fn close_color_request_fds(r: vein.wl.RawEvent) needs { vein.VeinSys } {
+    let n = if r.arg_count > 8u32 { 8u64 } else { r.arg_count.to_u64() }
+    for i in 0..n {
+        let fd = r.args[i].fd
+        if fd >= 0i32 {
+            vein.VeinSys.wl_close_fd(fd)
+        }
+    }
+}
+
 // Pure check: whether a creator request should be refused with unsupported_feature
 pub fn creator_request_refused(opcode: u32) -> bool {
     opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES
@@ -700,7 +721,7 @@ pub fn ColorState.validate_surface_commit(mut s: ColorState, surface_id: u64, bu
 }
 
 pub fn ColorState.on_obj_destroy(mut s: ColorState, obj_id: u64) {
-    s.outputs.retain { o => o.obj_id != obj_id }
+    s.outputs.retain { o => o.obj_id != obj_id && o.output_id != obj_id && o.wl_output_obj_id != obj_id }
     s.feedback_surfaces.retain { fb => fb.obj_id != obj_id }
     s.descriptions.retain { d => d.obj_id != obj_id }
     s.creators.retain { c => c.obj_id != obj_id }
@@ -841,6 +862,14 @@ priv fn ColorState.make_output_desc(mut s: ColorState, obj_id: u64, client_id: u
 
 pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool needs { vein.VeinSys } {
     let r = ev.raw
+    if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
+        s.on_client_disconnect(r.client_id)
+        return false
+    }
+    if r.kind == vein.wl.EV_OBJ_DESTROY {
+        s.on_obj_destroy(r.obj_id)
+        return false
+    }
     if r.kind == vein.wl.EV_GLOBAL_BIND {
         if r.iface_idx == vein.proto.IFACE_WP_COLOR_MANAGER_V1 {
             ColorState.advertise_manager(r.obj_id)
@@ -857,6 +886,7 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
 
     if r.iface_idx == vein.proto.IFACE_WP_COLOR_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_ICC_CREATOR {
+            close_color_request_fds(r)
             s.record_error(
                 r.obj_id,
                 vein.proto.ENUM_WP_COLOR_MANAGER_V1_ERROR_UNSUPPORTED_FEATURE,
@@ -896,6 +926,16 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 ColorState.emit_ready(r.new_obj_id, id)
             }
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_WINDOWS_BT2100 {
+            let ver = vein.VeinSys.wl_obj_version(r.obj_id)
+            let eff_ver = if ver > 0u32 { ver } else { r.version }
+            if eff_ver < 3u32 {
+                s.record_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WP_COLOR_MANAGER_V1_ERROR_UNSUPPORTED_FEATURE,
+                    "create_windows_bt2100 requires wp_color_manager_v1 version 3",
+                )
+                return true
+            }
             let sync_id = vein.VeinSys.wl_obj_color_id(r.new_obj_id)
             let id = if sync_id != 0u32 && sync_id != 0xffffffffu32 { sync_id } else { s.alloc_identity() }
             s.descriptions.push(ImageDescription {
@@ -924,7 +964,7 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_OUTPUT {
             let resolved_oid = vein.VeinSys.wl_obj_output_id(r.args[1].obj_id)
             let oid = if resolved_oid != 0u64 { resolved_oid } else { r.args[1].obj_id }
-            s.outputs.push(ColorOutputState { obj_id: r.new_obj_id, output_id: oid, client_id: r.client_id })
+            s.outputs.push(ColorOutputState { obj_id: r.new_obj_id, output_id: oid, client_id: r.client_id, wl_output_obj_id: r.args[1].obj_id })
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE_FEEDBACK {
             let surf_id = r.args[1].obj_id
             s.feedback_surfaces.push(ColorFeedbackSurfaceState {
@@ -974,11 +1014,6 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
             )
             return true
         }
-        if r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_CLL
-            || r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_FALL
-        {
-            return true
-        }
         for i in 0..s.creators.len() {
             if s.creators[i].obj_id != r.obj_id { continue }
             if r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_NAMED {
@@ -1023,9 +1058,37 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 s.creators[i].max_lum = max_l
                 s.creators[i].ref_white = ref_w
                 s.creators[i].has_luminances = true
+            } else if r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_CLL {
+                if s.creators[i].has_max_cll {
+                    s.record_error(r.obj_id, vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_ALREADY_SET, "max_cll already set")
+                    return true
+                }
+                let cll = r.args[0].u
+                if !max_light_level_is_valid(cll) || (s.creators[i].has_max_fall && s.creators[i].max_fall > cll) {
+                    s.record_error(r.obj_id, vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_LUMINANCE, "invalid max_cll value")
+                    return true
+                }
+                s.creators[i].max_cll = cll
+                s.creators[i].has_max_cll = true
+            } else if r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_MAX_FALL {
+                if s.creators[i].has_max_fall {
+                    s.record_error(r.obj_id, vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_ALREADY_SET, "max_fall already set")
+                    return true
+                }
+                let fall = r.args[0].u
+                if !max_light_level_is_valid(fall) || (s.creators[i].has_max_cll && fall > s.creators[i].max_cll) {
+                    s.record_error(r.obj_id, vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_LUMINANCE, "invalid max_fall value")
+                    return true
+                }
+                s.creators[i].max_fall = fall
+                s.creators[i].has_max_fall = true
             } else if r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_CREATE {
                 if !s.creators[i].has_tf || !s.creators[i].has_primaries {
                     s.record_error(r.obj_id, vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INCOMPLETE_SET, "missing tf or primaries")
+                    return true
+                }
+                if s.creators[i].has_max_cll && s.creators[i].has_max_fall && s.creators[i].max_fall > s.creators[i].max_cll {
+                    s.record_error(r.obj_id, vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_LUMINANCE, "max_fall exceeds max_cll")
                     return true
                 }
                 let sync_id = vein.VeinSys.wl_obj_color_id(r.new_obj_id)
@@ -1254,7 +1317,7 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 }
                 let found_desc: Option<ImageDescription> = .None
                 for d in s.descriptions {
-                    if d.obj_id == desc_id && d.ready {
+                    if d.obj_id == desc_id && d.client_id == r.client_id && d.ready {
                         found_desc = .Some(d)
                         break
                     }
