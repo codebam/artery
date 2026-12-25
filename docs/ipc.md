@@ -120,7 +120,7 @@ of what was asked.
 | `shortcuts.pick.done` | `id` — answered or abandoned; take the dialogue down |
 | `ai.usage` | `usage[]` with `provider`, optional `primary`, `secondary`, `remaining`, `primary_seconds`, `secondary_seconds`, `primary_reset`, `secondary_reset` — the normalised result of polling each configured AI provider's usage API; failed providers are omitted. Private (see `Event::is_private`); only the shell and the compositor binary receive it |
 | `ai.auth` | `provider`, `state` (`pending`, `complete` or `error`), optional `url`, `code`, `message` — progress of an interactive provider OAuth login (`ai.login`); `pending` carries the one-time device code (`url` and `code`), `complete`/`error` finish it. Private for the same reason as `ai.usage` |
-| `shell.reload` | — throw the page away and load it again, ignoring the HTTP cache. Sent to out-of-process shell processes on reload (the in-process engine is reloaded directly); a shell that forwards events ignores unknown types. See `reload_shells` in `shell_watch.rs` |
+| `shell.reload` | — throw the page away and load it again, ignoring the HTTP cache. Broadcast on reload (the `reload` action and the `--watch-shell` file watcher); a shell that forwards events ignores unknown types. See `ShellLifecycle.poll_watch_changed` in `apps/artery/state/shell_lifecycle.blood` and `ArteryRuntime.poll_shell_watch` in `apps/artery/runtime.blood` |
 | `extensions.list` | `extensions[]` of `{id,name,slot,script,style?,revision,version?,description?,options?}` — the active user shell extensions discovered on disk, with asset paths validated and resolved to cache-busted `file://` URLs. Replayed on `view.query` and sent in answer to `extensions.query`. See [User shell extensions](shell-extensions.md) |
 | `extensions.changed` | `extensions[]` (full authoritative list), optional `changed[]` (IDs added or modified) and optional `removed[]` (IDs removed or disabled) — broadcast when watched extension directories change on disk, on `extensions.reload`, or when `config.extensions` changes the active set |
 | `error` | `context`, `message` |
@@ -349,8 +349,12 @@ that started mid-lock can find out. Reads, the session's own lock lifecycle
 (`session.lock`, `session.lock.query`, `session.lock.drawn`, `session.unlock`)
 and the panel setters are still answered, so a lock screen can draw itself and
 offer its own bar. The allow list and the reason for each family live beside
-the gate in `apps/artery/ipc/gates.blood` (called from `dispatch_line` in `apps/artery/ipc/server.blood`), and a test walks every `Request` variant so a new one
-is classified before it can inherit the hole.
+the gate in `apps/artery/ipc/gates.blood` (called from `dispatch_line` in
+`apps/artery/ipc/server.blood`, with typed `Request` helpers in
+`pkg/artery_ipc/request.blood` and config dispatch in `apps/artery/apply/config.blood`).
+Tests in `apps/artery/tests/control_socket_tests.blood` and
+`pkg/artery_ipc/ipc_tests.blood` exercise the locked and untrusted gates, and a
+test walks every `Request` variant so a new verb cannot silently inherit the hole.
 
 The compositor does trust a reconnection of its own binary: that is how
 `viewport msg` works without a token. The check is the executable path, so any
@@ -635,8 +639,9 @@ The saved `extensions` policy is the effective one (`enabled`, `hot_reload`,
 `enable`, `disable`), never `dirs`: the file's own scan directories stand,
 so a runtime disable survives the restart instead of silently reverting.
 See `docs/configuration.md` for the file and the ordering, and
-`apps/artery/config/settings.blood` (`SettingsOverlay`) and `apps/artery/apply/config.blood`
-(`config.save`) for the Blood implementation.
+`apps/artery/config/settings.blood` (`SettingsOverlay` fields and overlay
+reasoning) and `apps/artery/apply/config.blood` (`config.save`) for the Blood
+implementation.
 
 ### Drawing in front of the windows
 
@@ -821,9 +826,14 @@ worth leaving on when diagnosing the shell.
 `VIEWPORT_LOG=trace` is the expensive tier: every placement, clip and scale, which during
 an animation is one line per window per frame. That is formatted I/O inside the
 layout path and a log that grows by megabytes a minute, so it is separate. Pass
-it when chasing a geometry bug and not otherwise. (There are no `--debug` or
-`--trace` flags; `OPTIONS` in `apps/artery/main.blood` has neither, and an
-unknown `--*` flag is only warned about and ignored.)
+it when chasing a geometry bug and not otherwise. The compositor also has
+`--debug` and `--trace` flags: `OPTIONS` in `apps/artery/main.blood:13-42` lists
+both and `parse_launch_options` sets `opts.log_level` from them
+(`apps/artery/main.blood:195-196`). An unknown option is refused by
+`parse_launch_options` (`unknown option: ...`, `apps/artery/main.blood:120`)
+and `run_compositor` prints it to stderr and exits 2; the catch-all `_ => {}`
+arm at `apps/artery/main.blood:199` silently ignores any option in `OPTIONS`
+that has no specific match arm.
 
 ### Overview
 
@@ -838,9 +848,10 @@ slow when it wasn't. `view.layout` carries the window's real size plus a
 `scale`, and the compositor scales the buffers the client already produced.
 
 The scale is a transform on the render element rather than a property written
-into the client's surface: `render.rs` wraps the cropped window element in
-Smithay's `RescaleRenderElement` about the window's own corner, rebuilt from
-the frame's data every frame. A client commit therefore cannot undo it — the
+into the client's surface: `apps/artery/state/render_frame.blood` emits a
+`.WindowSurface` draw element carrying the clipped `rect` and `v.scale` each
+frame, and the renderer scales the client's surface about its own corner.
+A client commit therefore cannot undo it — the
 commit replaces the buffer the element draws and the transform applies to
 whatever is there — and a window painting through subsurfaces scales with its
 toplevel, because the element is the whole surface tree.
@@ -848,7 +859,8 @@ toplevel, because the element is the whole surface tree.
 Crop and scale are composed in that order, crop first, because the shell sends
 the clip in the window's own unscaled coordinates: that is the only space the
 client's buffer means anything in. A hit test inverts the same transform with
-`unscale_about` in `state.rs`, so a click on a miniature is asked about the
+`unscale_about` in `apps/artery/state/mod.blood` (defined in
+`apps/artery/state/capture.blood`), so a click on a miniature is asked about the
 point the client would have been at full size.
 
 The stored scale is also cleared on every window when the overview closes
