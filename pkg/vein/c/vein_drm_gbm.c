@@ -800,17 +800,25 @@ int32_t vein_drm_set_gamma_lut(uint64_t drm_id, uint32_t crtc_id, const uint16_t
     if (!ctx || (!rgb && lut_size > 0u)) return -EINVAL;
     uint32_t prop = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "GAMMA_LUT");
     if (prop == 0u) return -ENOTSUP;
+    // Reject lut_size values whose byte size or interleaved RGB index would
+    // overflow uint32_t (blob size) or size_t (calloc).
+    if ((uint64_t)lut_size > (uint64_t)(SIZE_MAX / sizeof(struct drm_color_lut)) ||
+        (uint64_t)lut_size * sizeof(struct drm_color_lut) > (uint64_t)UINT32_MAX ||
+        (uint64_t)lut_size * 3u > (uint64_t)UINT32_MAX) {
+        return -EINVAL;
+    }
 
     uint32_t blob_id = 0u;
     if (lut_size > 0u) {
         struct drm_color_lut *lut = (struct drm_color_lut *)calloc(lut_size, sizeof(struct drm_color_lut));
         if (!lut) return -ENOMEM;
         for (uint32_t i = 0; i < lut_size; i++) {
-            lut[i].red = rgb[i * 3u + 0u];
-            lut[i].green = rgb[i * 3u + 1u];
-            lut[i].blue = rgb[i * 3u + 2u];
+            size_t base = (size_t)i * 3u;
+            lut[i].red = rgb[base + 0u];
+            lut[i].green = rgb[base + 1u];
+            lut[i].blue = rgb[base + 2u];
         }
-        int brc = drmModeCreatePropertyBlob(ctx->fd, lut, lut_size * sizeof(struct drm_color_lut), &blob_id);
+        int brc = drmModeCreatePropertyBlob(ctx->fd, lut, (uint32_t)((uint64_t)lut_size * sizeof(struct drm_color_lut)), &blob_id);
         free(lut);
         if (brc != 0) return -errno;
     }
@@ -837,7 +845,7 @@ int32_t vein_drm_set_ctm(uint64_t drm_id, uint32_t crtc_id, const int64_t *matri
     for (int i = 0; i < 9; i++) {
         // S31.32 sign-magnitude format
         int64_t v = matrix9[i];
-        if (v < 0) ctm.matrix[i] = ((uint64_t)(-v)) | (1ull << 63);
+        if (v < 0) ctm.matrix[i] = ((uint64_t)0u - (uint64_t)v) | (1ull << 63);
         else ctm.matrix[i] = (uint64_t)v;
     }
     uint32_t blob_id = 0u;
@@ -1088,7 +1096,8 @@ int32_t vein_drm_present_dumb_region(
     uint32_t out_h
 ) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
-    if (!ctx || ctx->fd < 0 || !bgra || out_w == 0 || out_h == 0 || fb_stride < fb_width * 4u) {
+    if (!ctx || ctx->fd < 0 || !bgra || out_w == 0 || out_h == 0 ||
+        (uint64_t)fb_stride < (uint64_t)fb_width * 4u) {
         return -EINVAL;
     }
 
@@ -1132,16 +1141,16 @@ int32_t vein_drm_present_dumb_region(
     uint32_t next = slot->cur_buf ^ 1u;
     DumbBuf *dst = &slot->bufs[next];
     uint32_t copy_w = out_w;
-    if (src_x >= fb_width) {
+    if ((uint64_t)src_x >= (uint64_t)fb_width) {
         copy_w = 0u;
-    } else if (src_x + copy_w > fb_width) {
+    } else if ((uint64_t)src_x + (uint64_t)copy_w > (uint64_t)fb_width) {
         copy_w = fb_width - src_x;
     }
     size_t copy_bytes = (size_t)copy_w * 4u;
     for (uint32_t y = 0; y < out_h; y++) {
         uint8_t *dst_row = dst->map + (size_t)y * dst->pitch;
-        if (copy_bytes > 0 && src_y + y < fb_height) {
-            const uint8_t *src_row = bgra + (size_t)(src_y + y) * fb_stride + (size_t)src_x * 4u;
+        if (copy_bytes > 0 && (uint64_t)src_y + (uint64_t)y < (uint64_t)fb_height) {
+            const uint8_t *src_row = bgra + (size_t)((uint64_t)src_y + (uint64_t)y) * fb_stride + (size_t)src_x * 4u;
             memcpy(dst_row, src_row, copy_bytes);
             if (copy_bytes < dst->pitch) {
                 memset(dst_row + copy_bytes, 0, dst->pitch - copy_bytes);
@@ -2001,7 +2010,17 @@ int32_t vein_drm_syncobj_wait(uint64_t drm_id, uint32_t handle, uint64_t point, 
     memset(&ts, 0, sizeof(ts));
     clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
-    int64_t deadline = timeout_ms > 0 ? (now_ns + timeout_ms * 1000000LL) : 0LL;
+    int64_t deadline = 0LL;
+    if (timeout_ms > 0) {
+        // Clamp timeout_ms before scaling to ns and saturate the addition
+        // against INT64_MAX so huge timeouts mean "effectively infinite".
+        int64_t max_ms = now_ns < 0 ? INT64_MAX / 1000000LL : (INT64_MAX - now_ns) / 1000000LL;
+        if (timeout_ms > max_ms) {
+            deadline = INT64_MAX;
+        } else {
+            deadline = now_ns + timeout_ms * 1000000LL;
+        }
+    }
     uint32_t h = handle;
     uint64_t p = point;
     int rc = drmSyncobjTimelineWait(
