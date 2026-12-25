@@ -30,6 +30,10 @@ for arg in "$@"; do
         *) [ "${want_layout:-}" = 1 ] && layout=$arg; want_layout= ;;
     esac
 done
+if [ "${want_layout:-}" = 1 ]; then
+    echo "--layout requires a value: expected tiling, scrolling, solar, matrix or canvas." >&2
+    exit 2
+fi
 case "${layout:-tiling}" in
     tiling | scrolling | solar | matrix | canvas) ;;
     *)
@@ -127,10 +131,15 @@ echo "If neither works, --exit-after 120 makes it stop on its own," >&2
 echo "or run ./scripts/quit.sh from another TTY." >&2
 
 # Passed through unchanged if the caller supplied their own backend flag.
-case " $* " in
-    *" --drm "* | *" --headless "*) set -- "$@" ;;
-    *) set -- --drm "$@" ;;
-esac
+has_backend_flag=
+for arg in "$@"; do
+    case "$arg" in
+        --drm | --headless) has_backend_flag=1 ;;
+    esac
+done
+if [ -z "$has_backend_flag" ]; then
+    set -- --drm "$@"
+fi
 
 # Not exec: exit with the compositor's status (PIPESTATUS[0]) even if tee
 # fails, rather than pipefail surfacing tee's failure as the run's result.
