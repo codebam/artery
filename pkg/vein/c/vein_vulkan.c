@@ -57,6 +57,7 @@ typedef struct {
     uint32_t fourcc;
     uint32_t gen;
     uint8_t in_use;
+    uint8_t pending_destroy;
     uint8_t fmt_idx;
     uint8_t is_scanout;
 } VkTargetSlot;
@@ -74,6 +75,7 @@ typedef struct {
     int32_t ycbcr_idx; // -1 for standard RGB
     uint32_t gen;
     uint8_t in_use;
+    uint8_t pending_destroy;
 } VkTexSlot;
 
 #define VK_FRAME_SLOTS 4u
@@ -1064,10 +1066,93 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
     return vk_mk_h(c->gen, slot);
 }
 
+static void vk_wait_all_frames(VkCtx *c) {
+    if (!c || !c->dev) return;
+    for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
+        if (c->frame_pending[i] && c->frame_fences[i]) {
+            vkWaitForFences(c->dev, 1, &c->frame_fences[i], VK_TRUE, UINT64_MAX);
+            c->frame_pending[i] = 0;
+        }
+    }
+}
+
+static void vk_free_texture_slot(VkCtx *c, VkTexSlot *t) {
+    if (!c || !t || !t->in_use) return;
+    if (c->dev != VK_NULL_HANDLE) {
+        if (t->cached_ds && c->tex_desc_pool) {
+            vkFreeDescriptorSets(c->dev, c->tex_desc_pool, 1, &t->cached_ds);
+        }
+        if (t->view) vkDestroyImageView(c->dev, t->view, NULL);
+        if (t->image) vkDestroyImage(c->dev, t->image, NULL);
+        for (uint32_t m = 0; m < t->mem_count; m++) {
+            if (t->mem[m]) vkFreeMemory(c->dev, t->mem[m], NULL);
+        }
+    }
+    t->image = VK_NULL_HANDLE;
+    t->view = VK_NULL_HANDLE;
+    for (uint32_t m = 0; m < VEIN_VK_MAX_PLANES; m++) {
+        t->mem[m] = VK_NULL_HANDLE;
+    }
+    t->mem_count = 0;
+    t->cached_ds = VK_NULL_HANDLE;
+    t->pending_destroy = 0;
+    t->in_use = 0;
+}
+
+static void vk_free_target_slot(VkCtx *c, VkTargetSlot *t) {
+    if (!c || !t || !t->in_use) return;
+    if (c->dev != VK_NULL_HANDLE) {
+        if (t->fb) vkDestroyFramebuffer(c->dev, t->fb, NULL);
+        if (t->capture_view) vkDestroyImageView(c->dev, t->capture_view, NULL);
+        if (t->capture_image) vkDestroyImage(c->dev, t->capture_image, NULL);
+        if (t->capture_mem) vkFreeMemory(c->dev, t->capture_mem, NULL);
+        if (t->view) vkDestroyImageView(c->dev, t->view, NULL);
+        if (t->image) vkDestroyImage(c->dev, t->image, NULL);
+        if (t->mem) vkFreeMemory(c->dev, t->mem, NULL);
+    }
+    if (t->gbm_bo) { gbm_bo_destroy(t->gbm_bo); t->gbm_bo = NULL; }
+    t->image = VK_NULL_HANDLE;
+    t->mem = VK_NULL_HANDLE;
+    t->view = VK_NULL_HANDLE;
+    t->capture_image = VK_NULL_HANDLE;
+    t->capture_mem = VK_NULL_HANDLE;
+    t->capture_view = VK_NULL_HANDLE;
+    t->fb = VK_NULL_HANDLE;
+    t->pending_destroy = 0;
+    t->in_use = 0;
+}
+
+static void vk_flush_deferred_destroy(VkCtx *c) {
+    if (!c || c->in_frame || c->dev == VK_NULL_HANDLE) return;
+    int any = 0;
+    for (uint32_t i = 0; i < MAX_VK_TEXS && !any; i++) {
+        if (c->texs[i].in_use && c->texs[i].pending_destroy) any = 1;
+    }
+    for (uint32_t i = 0; i < MAX_VK_TARGETS && !any; i++) {
+        if (c->targets[i].in_use && c->targets[i].pending_destroy) any = 1;
+    }
+    if (!any) return;
+    vk_wait_all_frames(c);
+    vkDeviceWaitIdle(c->dev);
+    for (uint32_t i = 0; i < MAX_VK_TEXS; i++) {
+        if (c->texs[i].in_use && c->texs[i].pending_destroy) {
+            vk_free_texture_slot(c, &c->texs[i]);
+        }
+    }
+    for (uint32_t i = 0; i < MAX_VK_TARGETS; i++) {
+        if (c->targets[i].in_use && c->targets[i].pending_destroy) {
+            vk_free_target_slot(c, &c->targets[i]);
+        }
+    }
+}
+
 void vein_vk_destroy(uint64_t ctx_id) {
     VkCtx *c = get_vk(ctx_id);
     if (!c) return;
-    vkDeviceWaitIdle(c->dev);
+    if (c->dev != VK_NULL_HANDLE) {
+        vkDeviceWaitIdle(c->dev);
+    }
+    c->in_frame = 0;
 
     vein_vk_clear_lut(ctx_id);
 
@@ -1089,28 +1174,10 @@ void vein_vk_destroy(uint64_t ctx_id) {
     c->up_cap = 0;
 
     for (uint32_t i = 0; i < MAX_VK_TEXS; i++) {
-        if (c->texs[i].in_use) {
-            if (c->texs[i].view) vkDestroyImageView(c->dev, c->texs[i].view, NULL);
-            if (c->texs[i].image) vkDestroyImage(c->dev, c->texs[i].image, NULL);
-            for (uint32_t m = 0; m < c->texs[i].mem_count; m++) {
-                if (c->texs[i].mem[m]) vkFreeMemory(c->dev, c->texs[i].mem[m], NULL);
-            }
-            c->texs[i].in_use = 0;
-        }
+        vk_free_texture_slot(c, &c->texs[i]);
     }
     for (uint32_t i = 0; i < MAX_VK_TARGETS; i++) {
-        VkTargetSlot *t = &c->targets[i];
-        if (t->in_use) {
-            if (t->fb) vkDestroyFramebuffer(c->dev, t->fb, NULL);
-            if (t->capture_view) vkDestroyImageView(c->dev, t->capture_view, NULL);
-            if (t->capture_image) vkDestroyImage(c->dev, t->capture_image, NULL);
-            if (t->capture_mem) vkFreeMemory(c->dev, t->capture_mem, NULL);
-            if (t->view) vkDestroyImageView(c->dev, t->view, NULL);
-            if (t->image) vkDestroyImage(c->dev, t->image, NULL);
-            if (t->mem) vkFreeMemory(c->dev, t->mem, NULL);
-            if (t->gbm_bo) { gbm_bo_destroy(t->gbm_bo); t->gbm_bo = NULL; }
-            t->in_use = 0;
-        }
+        vk_free_target_slot(c, &c->targets[i]);
     }
     for (uint32_t i = 0; i < MAX_VK_YCBCR; i++) {
         VkYcbcrEntry *e = &c->ycbcr_cache[i];
@@ -1763,28 +1830,20 @@ int32_t vein_vk_query_dmabuf_formats(
 
 void vein_vk_destroy_target(uint64_t ctx_id, uint64_t target_id) {
     VkCtx *c = get_vk(ctx_id);
+    if (!c) return;
     VkTargetSlot *t = get_target(c, target_id);
-    if (!c || !t) return;
-    vkDeviceWaitIdle(c->dev);
-    if (t->fb) vkDestroyFramebuffer(c->dev, t->fb, NULL);
-    if (t->capture_view) vkDestroyImageView(c->dev, t->capture_view, NULL);
-    if (t->capture_image) vkDestroyImage(c->dev, t->capture_image, NULL);
-    if (t->capture_mem) vkFreeMemory(c->dev, t->capture_mem, NULL);
-    if (t->view) vkDestroyImageView(c->dev, t->view, NULL);
-    if (t->image) vkDestroyImage(c->dev, t->image, NULL);
-    if (t->mem) vkFreeMemory(c->dev, t->mem, NULL);
-    if (t->gbm_bo) { gbm_bo_destroy(t->gbm_bo); t->gbm_bo = NULL; }
-    t->in_use = 0;
-}
-
-static void vk_wait_all_frames(VkCtx *c) {
-    if (!c || !c->dev) return;
-    for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
-        if (c->frame_pending[i] && c->frame_fences[i]) {
-            vkWaitForFences(c->dev, 1, &c->frame_fences[i], VK_TRUE, UINT64_MAX);
-            c->frame_pending[i] = 0;
-        }
+    if (!t) return;
+    if (c->in_frame) {
+        // May already be recorded into c->frame_cmds[c->active_frame_slot] (and
+        // still in use by end_frame's layout barrier); defer until after submit/wait.
+        t->pending_destroy = 1;
+        return;
     }
+    if (c->dev != VK_NULL_HANDLE) {
+        vkDeviceWaitIdle(c->dev);
+    }
+    vk_flush_deferred_destroy(c);
+    vk_free_target_slot(c, t);
 }
 
 static int run_oneshot_begin(VkCtx *c) {
@@ -2377,28 +2436,23 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
 
 void vein_vk_destroy_texture(uint64_t ctx_id, uint64_t tex_id) {
     VkCtx *c = get_vk(ctx_id);
+    if (!c) return;
     VkTexSlot *t = get_tex(c, tex_id);
-    if (!c || !t) return;
+    if (!t) return;
     if (c->in_frame) {
-        vkDeviceWaitIdle(c->dev);
-    } else {
-        vk_wait_all_frames(c);
+        // Already recorded commands may reference image/view/cached_ds; keep the
+        // handles (and slot lookup) alive until after submit/wait.
+        t->pending_destroy = 1;
+        return;
     }
-    if (t->cached_ds && c->tex_desc_pool) {
-        vkFreeDescriptorSets(c->dev, c->tex_desc_pool, 1, &t->cached_ds);
-        t->cached_ds = VK_NULL_HANDLE;
-    }
-    if (t->view) vkDestroyImageView(c->dev, t->view, NULL);
-    if (t->image) vkDestroyImage(c->dev, t->image, NULL);
-    for (uint32_t m = 0; m < t->mem_count; m++) {
-        if (t->mem[m]) vkFreeMemory(c->dev, t->mem[m], NULL);
-    }
-    t->in_use = 0;
+    vk_wait_all_frames(c);
+    vk_flush_deferred_destroy(c);
+    vk_free_texture_slot(c, t);
 }
 
 int32_t vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_data, size_t float_count) {
     VkCtx *c = get_vk(ctx_id);
-    if (!c || !rgba_data || size < 2u || size > 65u) return -1;
+    if (!c || c->in_frame || !rgba_data || size < 2u || size > 65u) return -1;
     size_t samples = (size_t)size * (size_t)size * (size_t)size;
     if (float_count < samples * 4u) return -1;
 
@@ -2516,18 +2570,23 @@ int32_t vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_dat
 
 void vein_vk_clear_lut(uint64_t ctx_id) {
     VkCtx *c = get_vk(ctx_id);
-    if (!c) return;
-    if (c->has_lut) {
+    if (!c || !c->has_lut) return;
+    if (c->in_frame) {
+        // LUT view may be referenced by descriptors recorded in the open command
+        // buffer; reject the clear so active frame descriptors stay valid.
+        return;
+    }
+    if (c->dev != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(c->dev);
         if (c->lut_view) vkDestroyImageView(c->dev, c->lut_view, NULL);
         if (c->lut_image) vkDestroyImage(c->dev, c->lut_image, NULL);
         if (c->lut_mem) vkFreeMemory(c->dev, c->lut_mem, NULL);
-        c->lut_view = VK_NULL_HANDLE;
-        c->lut_image = VK_NULL_HANDLE;
-        c->lut_mem = VK_NULL_HANDLE;
-        c->lut_size = 0;
-        c->has_lut = 0;
     }
+    c->lut_view = VK_NULL_HANDLE;
+    c->lut_image = VK_NULL_HANDLE;
+    c->lut_mem = VK_NULL_HANDLE;
+    c->lut_size = 0;
+    c->has_lut = 0;
 }
 
 int32_t vein_vk_has_lut(uint64_t ctx_id) {
@@ -2557,6 +2616,9 @@ int32_t vein_vk_begin_frame(uint64_t ctx_id, uint64_t target_id, float r, float 
     VkCtx *c = get_vk(ctx_id);
     VkTargetSlot *t = get_target(c, target_id);
     if (!c || !t || c->in_frame) return -1;
+    vk_flush_deferred_destroy(c);
+    t = get_target(c, target_id);
+    if (!t) return -1;
 
     uint32_t s = c->frame_cursor;
     c->frame_cursor = (s + 1u) % VK_FRAME_SLOTS;
@@ -2994,6 +3056,7 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
         }
     }
     vkWaitForFences(c->dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    vk_flush_deferred_destroy(c);
     if (wait_sem) vkDestroySemaphore(c->dev, wait_sem, NULL);
     if (sig_sem) vkDestroySemaphore(c->dev, sig_sem, NULL);
     return rc;
