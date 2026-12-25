@@ -18,11 +18,11 @@
 #define VEIN_MAX_SEATS     16u
 #define VEIN_MAX_UDEV_MONS 16u
 
-// Handle layout: low 8 bits hold the 1-based slot id (1..16), upper bits hold
-// a per-slot generation counter. The generation changes on every reuse of a
-// slot, so a stale handle from a closed seat/monitor can never alias a newly
+// Handle layout: low 32 bits hold the 1-based slot id (1..16), upper 32 bits
+// hold a per-slot generation counter. The generation changes on every reuse of
+// a slot, so a stale handle from a closed seat/monitor can never alias a newly
 // opened one in the same slot.
-#define VEIN_HANDLE_SLOT_MASK 0xFFu
+#define VEIN_HANDLE_SLOT_MASK 0xFFFFFFFFu
 
 typedef struct {
     struct libseat *seat;
@@ -40,9 +40,9 @@ typedef struct {
 } VeinUdevMonCtx;
 
 static VeinSeatCtx *g_seats[VEIN_MAX_SEATS];
-static uint64_t g_seat_gen[VEIN_MAX_SEATS];
+static uint32_t g_seat_gen[VEIN_MAX_SEATS];
 static VeinUdevMonCtx *g_udev_mons[VEIN_MAX_UDEV_MONS];
-static uint64_t g_udev_mon_gen[VEIN_MAX_UDEV_MONS];
+static uint32_t g_udev_mon_gen[VEIN_MAX_UDEV_MONS];
 
 // Recursive because libseat callbacks (enable/disable) can fire while a
 // handle-holding operation (open/dispatch/close) is in progress on the same
@@ -70,14 +70,14 @@ static void tables_unlock(void) {
     (void)pthread_mutex_unlock(&g_tables_mu);
 }
 
-static uint64_t next_handle_gen(uint64_t cur) {
-    uint64_t gen = cur + 1u;
+static uint32_t next_handle_gen(uint32_t cur) {
+    uint32_t gen = cur + 1u;
     if (gen == 0u) gen = 1u;
     return gen;
 }
 
-static uint64_t make_handle(uint32_t slot, uint64_t gen) {
-    return (gen << 8) | (uint64_t)(slot + 1u);
+static uint64_t make_handle(uint32_t slot, uint32_t gen) {
+    return ((uint64_t)gen << 32) | (uint64_t)(slot + 1u);
 }
 
 static void copy_str_z(uint8_t *dst, size_t cap, const char *src) {
@@ -129,20 +129,20 @@ static struct libseat_seat_listener g_seat_listener = {
 };
 
 static VeinSeatCtx *seat_lookup_locked(uint64_t seat_id) {
-    uint64_t slot_id = seat_id & VEIN_HANDLE_SLOT_MASK;
-    uint64_t gen = seat_id >> 8;
+    uint64_t slot_id = seat_id & (uint64_t)VEIN_HANDLE_SLOT_MASK;
+    uint64_t gen = seat_id >> 32;
     if (slot_id == 0u || slot_id > VEIN_MAX_SEATS || gen == 0u) return NULL;
     uint32_t slot = (uint32_t)(slot_id - 1u);
-    if (g_seat_gen[slot] != gen) return NULL;
+    if ((uint64_t)g_seat_gen[slot] != gen) return NULL;
     return g_seats[slot];
 }
 
 static VeinUdevMonCtx *udev_mon_lookup_locked(uint64_t mon_id) {
-    uint64_t slot_id = mon_id & VEIN_HANDLE_SLOT_MASK;
-    uint64_t gen = mon_id >> 8;
+    uint64_t slot_id = mon_id & (uint64_t)VEIN_HANDLE_SLOT_MASK;
+    uint64_t gen = mon_id >> 32;
     if (slot_id == 0u || slot_id > VEIN_MAX_UDEV_MONS || gen == 0u) return NULL;
     uint32_t slot = (uint32_t)(slot_id - 1u);
-    if (g_udev_mon_gen[slot] != gen) return NULL;
+    if ((uint64_t)g_udev_mon_gen[slot] != gen) return NULL;
     return g_udev_mons[slot];
 }
 
@@ -173,7 +173,7 @@ uint64_t vein_seat_open(void) {
         return 0u;
     }
     ctx->seat = seat;
-    uint64_t gen = next_handle_gen(g_seat_gen[slot]);
+    uint32_t gen = next_handle_gen(g_seat_gen[slot]);
     g_seat_gen[slot] = gen;
     g_seats[slot] = ctx;
     uint64_t handle = make_handle(slot, gen);
@@ -189,7 +189,7 @@ void vein_seat_close(uint64_t seat_id) {
         tables_unlock();
         return;
     }
-    uint32_t slot = (uint32_t)((seat_id & VEIN_HANDLE_SLOT_MASK) - 1u);
+    uint32_t slot = (uint32_t)((seat_id & (uint64_t)VEIN_HANDLE_SLOT_MASK) - 1u);
     g_seats[slot] = NULL;
     if (ctx->seat) {
         libseat_close_seat(ctx->seat);
@@ -499,7 +499,7 @@ uint64_t vein_udev_monitor_open(const char *subsystem) {
     ctx->udev = udev;
     ctx->mon = mon;
     ctx->fd = (int32_t)fd;
-    uint64_t gen = next_handle_gen(g_udev_mon_gen[slot]);
+    uint32_t gen = next_handle_gen(g_udev_mon_gen[slot]);
     g_udev_mon_gen[slot] = gen;
     g_udev_mons[slot] = ctx;
     uint64_t handle = make_handle(slot, gen);
@@ -515,7 +515,7 @@ void vein_udev_monitor_close(uint64_t mon_id) {
         tables_unlock();
         return;
     }
-    uint32_t slot = (uint32_t)((mon_id & VEIN_HANDLE_SLOT_MASK) - 1u);
+    uint32_t slot = (uint32_t)((mon_id & (uint64_t)VEIN_HANDLE_SLOT_MASK) - 1u);
     g_udev_mons[slot] = NULL;
     if (ctx->mon) udev_monitor_unref(ctx->mon);
     if (ctx->udev) udev_unref(ctx->udev);
