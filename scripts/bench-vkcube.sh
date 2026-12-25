@@ -159,6 +159,19 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# --output and --mode are written verbatim into sway and niri config files.
+# Restrict them to strict allowlists up front so quotes, whitespace, braces,
+# semicolons, or newlines cannot inject extra config directives (and before
+# any output directory or compositor config is created).
+if [ -n "$output" ] && ! [[ "$output" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    printf '%s\n' "--output must match ^[A-Za-z0-9._-]+\$ (rejected unsafe value)" >&2
+    exit 2
+fi
+if [ -n "$mode" ] && ! [[ "$mode" =~ ^[0-9]+x[0-9]+(@[0-9]+(\.[0-9]+)?(Hz)?)?$ ]]; then
+    printf '%s\n' "--mode must match ^[0-9]+x[0-9]+(@[0-9]+(\.[0-9]+)?(Hz)?)?\$ (rejected unsafe value)" >&2
+    exit 2
+fi
+
 # A second monitor needs two of them, and nested there is only ever one: both
 # compositors open a single window on the host, so `--second` there would place
 # every client on the same output and report it as though two screens had been
@@ -401,6 +414,7 @@ comp_display=""
 comp_kind=""
 comp_log=""
 sway_sock=""
+sway_sock_dir=""
 comp_exe=""
 comp_started=0
 sampler_pid=""
@@ -609,8 +623,8 @@ start_sway() {
     comp_kind=sway
     comp_log=$outdir/sway.log
     : >"$comp_log"
-    sway_sock=$runtime/bench-sway.sock
-    rm -f "$sway_sock"
+    sway_sock_dir=$(mktemp -d "$runtime/bench-sway.XXXXXX")
+    sway_sock=$sway_sock_dir/sway.sock
 
     # A config of our own, so the comparison is against sway's compositing and
     # not against whatever bar and wallpaper this machine's dotfiles start.
@@ -889,7 +903,15 @@ stop_compositor() {
     [ -n "$outdir" ] && rm -f "$outdir/.gpu-samples" "$outdir/.geometry" \
         "$outdir/.stamp" "$outdir/.outputs.json" "$outdir/.workspaces.json" \
         "$outdir/.measure-row" 2>/dev/null || true
-    [ -n "$comp_pid" ] || return 0
+    if [ -z "$comp_pid" ]; then
+        if [ -n "$sway_sock_dir" ]; then
+            rm -f -- "$sway_sock_dir/sway.sock"
+            rmdir -- "$sway_sock_dir" 2>/dev/null || true
+            sway_sock_dir=""
+            sway_sock=""
+        fi
+        return 0
+    fi
     if [ "$comp_kind" = viewport ]; then
         python3 - "$runtime/viewport-$comp_display.sock" <<'PY' || true
 import socket, sys
@@ -917,6 +939,12 @@ PY
     sleep 0.5
     kill -0 "$comp_pid" 2>/dev/null && kill -KILL "$comp_pid" 2>/dev/null || true
     comp_pid=""
+    if [ -n "$sway_sock_dir" ]; then
+        rm -f -- "$sway_sock_dir/sway.sock"
+        rmdir -- "$sway_sock_dir" 2>/dev/null || true
+        sway_sock_dir=""
+        sway_sock=""
+    fi
     sweep_orphans
     comp_exe=""
     comp_started=0
