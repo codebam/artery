@@ -297,8 +297,148 @@ pub fn fill_rect_alpha(
     )
 }
 
-/// Composite a foreign-toplevel capture buffer INCLUDING any child `xdg_popup`
-/// surfaces and their `ext-background-effect-v1` backdrop blur regions.
+/// Blend a surface and its child subsurfaces recursively into `out` (with alpha_modifier).
+priv fn blend_capture_surface_tree(
+    rt: artery.runtime.ArteryRuntime,
+    mut out: Vec<u8>,
+    iw: i32,
+    ih: i32,
+    surf_id: u64,
+    dst_x: i32,
+    dst_y: i32,
+    src_x: i32,
+    src_y: i32,
+    max_w: i32,
+    max_h: i32,
+    parent_alpha: f32,
+    depth: i32,
+) needs { artery.sys.ArterySys } {
+    if surf_id == 0u64 || depth > 8i32 || parent_alpha <= 0.0f32 {
+        return
+    }
+    let scale_i = 1i32
+    let surf_alpha = 1.0f32
+    let vp_src: Option<vein.util.RectF64> = .None
+    let vp_dst: Option<vein.util.SizeI32> = .None
+    if rt.compositor.surfaces.get_cloned(surf_id) is .Some(s) {
+        if s.current.buffer_scale > 1i32 { scale_i = s.current.buffer_scale }
+        let af = s.current.alpha_f64().to_f32()
+        surf_alpha = if af < 0.0f32 { 0.0f32 } else if af > 1.0f32 { 1.0f32 } else { af }
+        vp_src = s.current.viewport_src
+        vp_dst = s.current.viewport_dst
+    }
+    let eff_alpha = parent_alpha * surf_alpha
+    let alpha_u8 = (eff_alpha * 255.0f32).to_u8()
+    if alpha_u8 == 0u8 {
+        return
+    }
+    if rt.single_pixel_surfaces.get_cloned(surf_id) is .Some((sr, sg, sb, sa)) {
+        let dw = if vp_dst is .Some(vd) { vd.w } else if max_w > 0i32 { max_w } else { 1i32 }
+        let dh = if vp_dst is .Some(vd) { vd.h } else if max_h > 0i32 { max_h } else { 1i32 }
+        let ea = ((sa.to_u32() * alpha_u8.to_u32() + 127u32) / 255u32).to_u8()
+        fill_rect_alpha(mut out, iw, ih, dst_x, dst_y, dw, dh, sb, sg, sr, ea)
+    } else if rt.find_surface_pixels(surf_id) is .Some(pi) {
+        let sp = rt.surface_pixels[pi]
+        let sw = sp.width.to_i32()
+        let sh = sp.height.to_i32()
+        let eff_sx = src_x * scale_i
+        let eff_sy = src_y * scale_i
+        let eff_sw = sw - eff_sx
+        let eff_sh = sh - eff_sy
+        let eff_dw = (sw / scale_i) - src_x
+        let eff_dh = (sh / scale_i) - src_y
+        if vp_src is .Some(vs) {
+            eff_sx = vs.x.to_i32() + src_x * scale_i
+            eff_sy = vs.y.to_i32() + src_y * scale_i
+            eff_sw = vs.w.to_i32()
+            eff_sh = vs.h.to_i32()
+        }
+        if vp_dst is .Some(vd) {
+            eff_dw = vd.w
+            eff_dh = vd.h
+        } else if max_w > 0i32 && max_h > 0i32 {
+            if eff_dw > max_w {
+                eff_sw = (eff_sw.to_i64() * max_w.to_i64() / eff_dw.to_i64()).to_i32()
+                eff_dw = max_w
+            }
+            if eff_dh > max_h {
+                eff_sh = (eff_sh.to_i64() * max_h.to_i64() / eff_dh.to_i64()).to_i32()
+                eff_dh = max_h
+            }
+        }
+        if eff_dw > 0i32 && eff_dh > 0i32 && eff_sw > 0i32 && eff_sh > 0i32 {
+            blend_surface_scaled(
+                mut out, iw, ih, sp.pixels.view_of(), sw, sh, sp.stride, sp.format,
+                dst_x, dst_y, eff_dw, eff_dh, eff_sx, eff_sy, eff_sw, eff_sh, alpha_u8
+            )
+        }
+    }
+    if rt.compositor.subcompositor.children_of.get_cloned(surf_id) is .Some(children) {
+        for ci in 0..children.len() {
+            let cid = children[ci]
+            let ox: i32 = 0i32
+            let oy: i32 = 0i32
+            if rt.compositor.subcompositor.nodes.get_cloned(cid) is .Some(node) {
+                ox = node.pos_x
+                oy = node.pos_y
+            }
+            blend_capture_surface_tree(
+                rt, mut out, iw, ih, cid,
+                dst_x + ox - src_x, dst_y + oy - src_y,
+                0i32, 0i32, 0i32, 0i32,
+                eff_alpha, depth + 1i32
+            )
+        }
+    }
+}
+
+priv fn composite_nested_popups_for_capture(
+    rt: artery.runtime.ArteryRuntime,
+    mut out: Vec<u8>,
+    iw: i32,
+    ih: i32,
+    parent_xdg: u64,
+    off_x: i32,
+    off_y: i32,
+    depth: i32,
+) needs { artery.sys.ArterySys } {
+    if parent_xdg == 0u64 || depth > 8i32 {
+        return
+    }
+    for pop_i in 0..rt.space.popups.popups.len() {
+        let pop = rt.space.popups.popups[pop_i]
+        if !pop.mapped || pop.parent_surface_id != parent_xdg {
+            continue
+        }
+        let px = off_x + pop.geometry.x
+        let py = off_y + pop.geometry.y
+        let pw = pop.geometry.width
+        let ph = pop.geometry.height
+        let blur_rects = rt.handlers.bg_effect.effective_blur_rects(pop.surface_id, pw, ph)
+        for bi in 0..blur_rects.len() {
+            let br = blur_rects[bi]
+            apply_box_blur_rgba(
+                mut out, iw, ih, px, py,
+                px + br.x, py + br.y, px + br.x + br.w, py + br.y + br.h, .None
+            )
+        }
+        blend_capture_surface_tree(rt, mut out, iw, ih, pop.surface_id, px, py, 0i32, 0i32, pw, ph, 1.0f32, 0i32)
+        // Recurse into nested child popups whose parent_surface_id matches this popup's xdg_surface.
+        let child_xdg: u64 = 0u64
+        for xsi in 0..rt.handlers.xdg.surfaces.len() {
+            if rt.handlers.xdg.surfaces[xsi].surface_id == pop.surface_id {
+                child_xdg = rt.handlers.xdg.surfaces[xsi].obj_id
+                break
+            }
+        }
+        if child_xdg != 0u64 {
+            composite_nested_popups_for_capture(rt, mut out, iw, ih, child_xdg, px, py, depth + 1i32)
+        }
+    }
+}
+
+/// Composite a foreign-toplevel capture buffer INCLUDING child subsurfaces,
+/// nested `xdg_popup` surfaces, and committed `ext-background-effect-v1` backdrop blur.
 pub fn composite_window_capture_with_popups(
     rt: artery.runtime.ArteryRuntime,
     target_win_id: u64,
@@ -308,11 +448,11 @@ pub fn composite_window_capture_with_popups(
     gw: u32,
     gh: u32,
 ) -> Option<Vec<u8>> needs { artery.sys.ArterySys } {
-    let pi = match rt.find_surface_pixels(base_surf_id) {
-        .Some(i) => i
-        .None => return .None,
+    let has_base = rt.find_surface_pixels(base_surf_id).is_some()
+        || rt.single_pixel_surfaces.get_cloned(base_surf_id).is_some()
+    if !has_base {
+        return .None
     }
-    let sp = rt.surface_pixels[pi]
     let iw = gw.to_i32()
     let ih = gh.to_i32()
     let total = gw.to_u64() * gh.to_u64() * 4u64
@@ -320,20 +460,7 @@ pub fn composite_window_capture_with_popups(
     let bi: u64 = 3u64
     while bi < total { out[bi] = 0xffu8; bi += 4u64 }
 
-    blend_surface_onto(
-        mut out,
-        iw,
-        ih,
-        sp.pixels.view_of(),
-        iw,
-        ih,
-        sp.stride,
-        sp.format,
-        0i32,
-        0i32,
-        gx,
-        gy,
-    )
+    blend_capture_surface_tree(rt, mut out, iw, ih, base_surf_id, 0i32, 0i32, gx, gy, iw, ih, 1.0f32, 0i32)
 
     // Find the parent xdg_surface object id for this window.
     let parent_xdg: u64 = 0u64
@@ -344,61 +471,7 @@ pub fn composite_window_capture_with_popups(
         }
     }
     if parent_xdg != 0u64 {
-        for pop_i in 0..rt.space.popups.popups.len() {
-            let pop = rt.space.popups.popups[pop_i]
-            if !pop.mapped || pop.parent_surface_id != parent_xdg {
-                continue
-            }
-            let px = pop.geometry.x
-            let py = pop.geometry.y
-            let pw = pop.geometry.width
-            let ph = pop.geometry.height
-
-            // Apply backdrop blur under popup's ext-background-effect-v1 region BEFORE blending.
-            let blur_obj_id: u64 = 0u64
-            for be in rt.handlers.bg_effect.effects {
-                if be.surface_id == pop.surface_id && be.active {
-                    blur_obj_id = be.obj_id
-                    break
-                }
-            }
-            if blur_obj_id != 0u64 {
-                if rt.bg_blur_regions.get_view(blur_obj_id) is .Some(reg) {
-                    let b = reg.bounds()
-                    apply_box_blur_rgba(
-                        mut out,
-                        iw,
-                        ih,
-                        px,
-                        py,
-                        px + b.x,
-                        py + b.y,
-                        px + b.x + b.w,
-                        py + b.y + b.h,
-                        .Some(reg.clone_region()),
-                    )
-                }
-            }
-            if rt.find_surface_pixels(pop.surface_id) is .Some(ppi) {
-                let psp = rt.surface_pixels[ppi]
-                let cw = if pw > 0i32 { std.num.min(pw, psp.width.to_i32()) } else { psp.width.to_i32() }
-                let ch = if ph > 0i32 { std.num.min(ph, psp.height.to_i32()) } else { psp.height.to_i32() }
-                blend_surface_onto(
-                    mut out,
-                    iw,
-                    ih,
-                    psp.pixels.view_of(),
-                    cw,
-                    ch,
-                    psp.stride,
-                    psp.format,
-                    px,
-                    py,
-                    0i32,
-                    0i32,
-                )
-            }
-        }
+        composite_nested_popups_for_capture(rt, mut out, iw, ih, parent_xdg, 0i32, 0i32, 0i32)
     }
     .Some(out)
 }
@@ -661,7 +734,7 @@ pub fn sync_lock_keyboard_focus(
     }
 }
 
-/// Returns true if surface already has an xdg / layer role (for `ext-session-lock-v1` role check).
+/// Returns true if surface already has an xdg / layer / subsurface role (for `ext-session-lock-v1` role check).
 pub fn surface_has_non_lock_role(rt: artery.runtime.ArteryRuntime, surface_id: u64) -> bool {
     for xs in rt.handlers.xdg.surfaces {
         if xs.surface_id == surface_id && xs.has_role {
@@ -672,6 +745,9 @@ pub fn surface_has_non_lock_role(rt: artery.runtime.ArteryRuntime, surface_id: u
         if ls.surface_id == surface_id {
             return true
         }
+    }
+    if rt.compositor.subcompositor.nodes.contains(surface_id) {
+        return true
     }
     false
 }
@@ -766,30 +842,12 @@ pub fn tick_lock_idle_and_heal(
         }
     }
 
-    // 4. Wayland zwp_idle_inhibit_v1 + ext_idle_notifier_v1.
+    // 4. Wayland zwp_idle_inhibit_v1 + D-Bus inhibitor + ext_idle_notifier_v1 (v2 input-idle ignores inhibitors).
     if lc.last_activity_ms == 0u64 {
         lc.last_activity_ms = now_ms
     }
-    let inhibited = input_ext.is_idle_inhibited(space)
-    let idle_ms = if inhibited {
-        0u64
-    } else if now_ms > lc.last_activity_ms {
-        now_ms - lc.last_activity_ms
-    } else {
-        0u64
-    }
-    for i in 0..input_ext.idle_notifications.len() {
-        let n = input_ext.idle_notifications[i]
-        if !inhibited && idle_ms >= n.timeout_ms.to_u64() {
-            if !n.idled {
-                input_ext.idle_notifications[i].idled = true
-                vein.wl.post_event(n.obj_id, vein.proto.EV_EXT_IDLE_NOTIFICATION_V1_IDLED, [], [])
-            }
-        } else if n.idled {
-            input_ext.idle_notifications[i].idled = false
-            vein.wl.post_event(n.obj_id, vein.proto.EV_EXT_IDLE_NOTIFICATION_V1_RESUMED, [], [])
-        }
-    }
+    let wl_inhibited = input_ext.is_idle_inhibited(space)
+    input_ext.tick_idle_notifications(now_ms, lc.last_activity_ms, wl_inhibited, state.input.idle.inhibited)
 
     // 5. Heal views left at opacity 0 after grace period (`tests/see-through.test.sh`).
     for i in 0..state.views.items.len() {

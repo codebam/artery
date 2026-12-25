@@ -29,6 +29,9 @@ pub struct XwSurfaceSerial {
     pub xw_surf_obj: u64
     pub wl_surface_id: u64
     pub serial: u64
+    pub pending_serial: u64 = 0
+    pub associated: bool = false
+    pub client_id: u64 = 0
 }
 
 pub struct XWaylandBridgeState {
@@ -40,15 +43,18 @@ pub struct XWaylandBridgeState {
     pub has_no_focus_rule: bool = false
     pub xw_surfaces: Vec<XwSurfaceSerial> = []
     pub surface_by_serial: Map<u64, u64> = Map.new()
+    pub xw_surface_role_ids: Set<u64> = Set.new()
     pub ft_handles_by_xwin: Map<u32, Vec<u64>> = Map.new()
     pub locked_pointer_obj: u64 = 0
     pub locked_pointer_surface: u64 = 0
     pub locked_pointer_active: bool = false
     pub locked_pointer_lifetime: u32 = 1
+    pub active_lock_client_id: u64 = 0
     pub confined_pointer_obj: u64 = 0
     pub confined_pointer_surface: u64 = 0
     pub confined_pointer_active: bool = false
     pub confined_pointer_lifetime: u32 = 1
+    pub defunct_oneshot_constraints: Set<u64> = Set.new()
     pub cursor_pos_dirty: bool = false
     pub locked_hint_x: f64 = 0.0
     pub locked_hint_y: f64 = 0.0
@@ -56,6 +62,10 @@ pub struct XWaylandBridgeState {
     pub last_pointer_surface: u64 = 0
     pub last_pointer_x: f64 = 0.0
     pub last_pointer_y: f64 = 0.0
+    pub pointer_enter_serial: u32 = 0
+    pub last_ptr_enter_serial_by_ptr: Map<u64, u32> = Map.new()
+    pub last_ptr_enter_serial_by_client: Map<u64, u32> = Map.new()
+    pub overview_active: bool = false
     pub last_kbd_surface: u64 = 0
     pub last_focused_view_id: u32 = 0
     pub wl_clip_bytes: Vec<u8> = []
@@ -189,15 +199,22 @@ pub fn ArteryRuntime.send_wl_output_info_scaled(rt: ArteryRuntime, obj_id: u64) 
         return
     }
     let target_oid = vein.VeinSys.wl_obj_output_id(obj_id)
-    let o = rt.space.outputs[0]
+    let found_idx: Option<u64> = .None
     if target_oid != 0u64 {
         for oi in 0..rt.space.outputs.len() {
             if rt.space.outputs[oi].id == target_oid {
-                o = rt.space.outputs[oi]
+                found_idx = .Some(oi)
                 break
             }
         }
+        if found_idx.is_none() {
+            return
+        }
+    } else {
+        found_idx = .Some(0u64)
     }
+    let .Some(oi) = found_idx else { return }
+    let o = rt.space.outputs[oi]
     let m = o.physical_mode()
     let sc = rt.client_scale_for_obj(obj_id)
     let mw = m.width * sc
@@ -253,16 +270,46 @@ pub fn ArteryRuntime.send_xdg_output_info_scaled(rt: ArteryRuntime, obj_id: u64)
     if rt.space.outputs.len() == 0u64 {
         return
     }
-    let target_oid = vein.VeinSys.wl_obj_output_id(obj_id)
-    let o = rt.space.outputs[0]
+    let wl_out_obj: u64 = 0u64
+    for xi in 0..rt.xdg_outputs.len() {
+        if rt.xdg_outputs[xi].0 == obj_id {
+            wl_out_obj = rt.xdg_outputs[xi].1
+            break
+        }
+    }
+    let target_oid: u64 = if wl_out_obj != 0u64 {
+        let oid = vein.VeinSys.wl_obj_output_id(wl_out_obj)
+        if oid != 0u64 {
+            oid
+        } else {
+            let mapped: u64 = 0u64
+            for pair in rt.wl_outputs {
+                if pair.0 == wl_out_obj && pair.1 != 0u64 {
+                    mapped = pair.1
+                    break
+                }
+            }
+            mapped
+        }
+    } else {
+        vein.VeinSys.wl_obj_output_id(obj_id)
+    }
+    let found_idx: Option<u64> = .None
     if target_oid != 0u64 {
         for oi in 0..rt.space.outputs.len() {
             if rt.space.outputs[oi].id == target_oid {
-                o = rt.space.outputs[oi]
+                found_idx = .Some(oi)
                 break
             }
         }
+        if found_idx.is_none() {
+            return
+        }
+    } else {
+        found_idx = .Some(0u64)
     }
+    let .Some(oi) = found_idx else { return }
+    let o = rt.space.outputs[oi]
     let (lw, lh) = o.logical_size()
     let sc = rt.client_scale_for_obj(obj_id)
     let ver = vein.VeinSys.wl_obj_version(obj_id)
@@ -278,16 +325,8 @@ pub fn ArteryRuntime.send_xdg_output_info_scaled(rt: ArteryRuntime, obj_id: u64)
     }
     if ver < 3u32 {
         vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_DONE, [], [])
-    } else {
-        for xi in 0..rt.xdg_outputs.len() {
-            if rt.xdg_outputs[xi].0 == obj_id {
-                let wl_out_obj = rt.xdg_outputs[xi].1
-                if wl_out_obj != 0u64 && vein.VeinSys.wl_obj_version(wl_out_obj) >= 2u32 {
-                    vein.wl.post_event(wl_out_obj, vein.proto.EV_WL_OUTPUT_DONE, [], [])
-                }
-                break
-            }
-        }
+    } else if wl_out_obj != 0u64 && vein.VeinSys.wl_obj_version(wl_out_obj) >= 2u32 {
+        vein.wl.post_event(wl_out_obj, vein.proto.EV_WL_OUTPUT_DONE, [], [])
     }
 }
 
@@ -322,6 +361,41 @@ priv fn ArteryRuntime.send_wl_kbd_focus(mut rt: ArteryRuntime, surf_id: u64) nee
     rt.xw.last_kbd_surface = surf_id
 }
 
+pub fn ArteryRuntime.note_pointer_enter_serial(mut rt: ArteryRuntime, ptr_obj: u64, client_id: u64, serial: u32) {
+    if serial == 0u32 {
+        return
+    }
+    rt.xw.pointer_enter_serial = serial
+    if ptr_obj != 0u64 {
+        rt.xw.last_ptr_enter_serial_by_ptr.insert(ptr_obj, serial)
+    }
+    if client_id != 0u64 {
+        rt.xw.last_ptr_enter_serial_by_client.insert(client_id, serial)
+    }
+}
+
+pub fn ArteryRuntime.clear_pointer_enter_serial(mut rt: ArteryRuntime, ptr_obj: u64, client_id: u64) {
+    if ptr_obj != 0u64 {
+        rt.xw.last_ptr_enter_serial_by_ptr.insert(ptr_obj, 0u32)
+    }
+    if client_id != 0u64 {
+        rt.xw.last_ptr_enter_serial_by_client.insert(client_id, 0u32)
+    }
+    rt.xw.pointer_enter_serial = 0u32
+}
+
+pub fn ArteryRuntime.set_overview_active(mut rt: ArteryRuntime, active: bool) {
+    rt.xw.overview_active = active
+}
+
+priv fn ArteryRuntime.is_overview_active(rt: ArteryRuntime, _state: artery.state.ArteryState) -> bool {
+    rt.xw.overview_active
+}
+
+priv fn ArteryRuntime.is_session_locked(rt: ArteryRuntime, state: artery.state.ArteryState) -> bool {
+    state.lock_power.locked || rt.handlers.session_lock.locked
+}
+
 priv fn ArteryRuntime.send_wl_ptr_enter_motion(mut rt: ArteryRuntime, surf_id: u64, local_x: f64, local_y: f64, now_ms: u64) needs { vein.VeinSys } {
     if rt.xw.locked_pointer_active {
         // Locked pointer: never synthesize absolute motion/leave/enter!
@@ -337,9 +411,13 @@ priv fn ArteryRuntime.send_wl_ptr_enter_motion(mut rt: ArteryRuntime, surf_id: u
         if prev != surf_id {
             if prev != 0u64 && vein.VeinSys.wl_obj_client(prev) == pc {
                 vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(prev)], [])
+                let _ = rt.entered_pointers.remove(ptr)
+                rt.clear_pointer_enter_serial(ptr, pc)
             }
             if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
                 vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_ENTER, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
+                rt.entered_pointers.insert(ptr, surf_id)
+                rt.note_pointer_enter_serial(ptr, pc, serial)
             }
         } else if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
             vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_MOTION, [vein.wl.RawArg.uint(now_ms.to_u32()), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
@@ -349,6 +427,7 @@ priv fn ArteryRuntime.send_wl_ptr_enter_motion(mut rt: ArteryRuntime, surf_id: u
         }
     }
     rt.xw.last_pointer_surface = surf_id
+    rt.pointer_wl_surface = surf_id
     rt.xw.last_pointer_x = local_x
     rt.xw.last_pointer_y = local_y
 }
@@ -672,13 +751,1274 @@ priv fn ArteryRuntime.answer_offer_receive(rt: ArteryRuntime, offer_obj: u64, fd
     true
 }
 
-/// Intercept XWayland, output-scale, selection, pointer-constraint, and keyboard-grab Wayland events.
+priv fn xw_surface_client_id(rt: ArteryRuntime, surf_id: u64) -> u64 {
+    if surf_id == 0u64 {
+        return 0u64
+    }
+    if rt.compositor.surfaces.get_view(surf_id) is .Some(s) {
+        return s.client_id
+    }
+    0u64
+}
+
+priv fn xw_surface_xdg_geometry_origin(rt: ArteryRuntime, surf_id: u64) -> (f64, f64) {
+    if surf_id == 0u64 {
+        return (0.0, 0.0)
+    }
+    for xsi in 0..rt.handlers.xdg.surfaces.len() {
+        let xs = rt.handlers.xdg.surfaces[xsi]
+        if xs.surface_id == surf_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
+            let gx = if xs.geometry.x > 0i32 { xs.geometry.x.to_f64() } else { 0.0 }
+            let gy = if xs.geometry.y > 0i32 { xs.geometry.y.to_f64() } else { 0.0 }
+            return (gx, gy)
+        }
+    }
+    (0.0, 0.0)
+}
+
+priv fn xw_popup_screen_rect(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    pop: vein.desktop.Popup,
+) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    let acc_x = pop.geometry.x
+    let acc_y = pop.geometry.y
+    let cur_xdg = pop.parent_surface_id
+    let depth: i32 = 0i32
+    while cur_xdg != 0u64 && depth < 16i32 {
+        let stepped = false
+        for pi in 0..rt.handlers.xdg.popups.len() {
+            if rt.handlers.xdg.popups[pi].xdg_surface_id == cur_xdg {
+                let parent_pid = rt.handlers.xdg.popups[pi].popup_id
+                for sp in 0..rt.space.popups.popups.len() {
+                    if rt.space.popups.popups[sp].id == parent_pid {
+                        acc_x += rt.space.popups.popups[sp].geometry.x
+                        acc_y += rt.space.popups.popups[sp].geometry.y
+                        break
+                    }
+                }
+                cur_xdg = rt.handlers.xdg.popups[pi].parent_xdg_surface_id
+                stepped = true
+                break
+            }
+        }
+        if !stepped {
+            break
+        }
+        depth += 1i32
+    }
+    let px_off: i32 = 0i32
+    let py_off: i32 = 0i32
+    let found_root = false
+    if cur_xdg != 0u64 {
+        for si in 0..rt.handlers.xdg.surfaces.len() {
+            if rt.handlers.xdg.surfaces[si].obj_id == cur_xdg {
+                let psurf = rt.handlers.xdg.surfaces[si].surface_id
+                for vi in 0..state.views.items.len() {
+                    let v = state.views.items[vi]
+                    if v.surface_id == psurf {
+                        if !v.mapped || !v.visible || v.minimized {
+                            return .None
+                        }
+                        px_off = v.box_rect.x
+                        py_off = v.box_rect.y
+                        found_root = true
+                        break
+                    }
+                }
+                if !found_root {
+                    for lmi in 0..rt.space.layer_maps.len() {
+                        for li in 0..rt.space.layer_maps[lmi].layers.len() {
+                            let ls = rt.space.layer_maps[lmi].layers[li]
+                            if ls.surface_id == psurf && ls.mapped {
+                                px_off = ls.configured_rect.x
+                                py_off = ls.configured_rect.y
+                                found_root = true
+                                break
+                            }
+                        }
+                        if found_root { break }
+                    }
+                }
+                break
+            }
+        }
+    }
+    let pgx: i32 = 0i32
+    let pgy: i32 = 0i32
+    let pw = pop.geometry.width
+    let ph = pop.geometry.height
+    for xsi in 0..rt.handlers.xdg.surfaces.len() {
+        let xs = rt.handlers.xdg.surfaces[xsi]
+        if xs.surface_id == pop.surface_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
+            pgx = if xs.geometry.x > 0i32 { xs.geometry.x } else { 0i32 }
+            pgy = if xs.geometry.y > 0i32 { xs.geometry.y } else { 0i32 }
+            if pw <= 0i32 { pw = xs.geometry.width }
+            if ph <= 0i32 { ph = xs.geometry.height }
+            break
+        }
+    }
+    if pw <= 0i32 || ph <= 0i32 {
+        if rt.dmabuf_surface_dims.get_cloned(pop.surface_id) is .Some((dw, dh)) {
+            if pw <= 0i32 { pw = dw.to_i32() }
+            if ph <= 0i32 { ph = dh.to_i32() }
+        } else {
+            for pi in 0..rt.surface_pixels.len() {
+                if rt.surface_pixels[pi].surface_id == pop.surface_id {
+                    if pw <= 0i32 { pw = rt.surface_pixels[pi].width.to_i32() }
+                    if ph <= 0i32 { ph = rt.surface_pixels[pi].height.to_i32() }
+                    break
+                }
+            }
+        }
+    }
+    .Some((px_off + acc_x, py_off + acc_y, pgx, pgy, pw, ph))
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    !v.is_nan() && !v.is_infinite()
+}
+
+priv fn transform_swaps_axes(t: vein.util.Transform) -> bool {
+    match t {
+        .Rot90 | .Rot270 | .Flipped90 | .Flipped270 => true,
+        .Normal | .Rot180 | .Flipped | .Flipped180 => false,
+    }
+}
+
+/// Remove a single `xwayland_surface_v1` entry and its `surface_by_serial` mapping.
+priv fn ArteryRuntime.remove_xw_surface_obj(mut rt: ArteryRuntime, xw_surf_obj: u64) {
+    let keep: Vec<XwSurfaceSerial> = []
+    let drop_sers: Vec<u64> = []
+    let drop_wl_ids: Vec<u64> = []
+    for i in 0..rt.xw.xw_surfaces.len() {
+        let entry = rt.xw.xw_surfaces[i]
+        if entry.xw_surf_obj == xw_surf_obj {
+            if entry.serial != 0u64 {
+                drop_sers.push(entry.serial)
+            }
+            if entry.pending_serial != 0u64 {
+                drop_sers.push(entry.pending_serial)
+            }
+            drop_wl_ids.push(entry.wl_surface_id)
+        } else {
+            keep.push(entry)
+        }
+    }
+    rt.xw.xw_surfaces = move keep
+    for si in 0..drop_sers.len() {
+        let ser = drop_sers[si]
+        if rt.xw.surface_by_serial.lookup(ser) is .Some(mapped) {
+            if drop_wl_ids.contains(mapped) {
+                let _ = rt.xw.surface_by_serial.remove(ser)
+            }
+        }
+    }
+    for wi in 0..drop_wl_ids.len() {
+        let wsid = drop_wl_ids[wi]
+        let still_used = false
+        for s in rt.xw.xw_surfaces {
+            if s.wl_surface_id == wsid {
+                still_used = true
+                break
+            }
+        }
+        if !still_used {
+            let _ = rt.xw.xw_surface_role_ids.remove(wsid)
+        }
+    }
+}
+
+/// Remove all `xwayland_surface_v1` entries associated with a destroyed `wl_surface`.
+priv fn ArteryRuntime.remove_xw_surfaces_for_wl_surface(mut rt: ArteryRuntime, wl_surf_id: u64) {
+    let drop_objs: Vec<u64> = []
+    for s in rt.xw.xw_surfaces {
+        if s.wl_surface_id == wl_surf_id {
+            drop_objs.push(s.xw_surf_obj)
+        }
+    }
+    for oid in drop_objs {
+        rt.remove_xw_surface_obj(oid)
+    }
+    let _ = rt.xw.xw_surface_role_ids.remove(wl_surf_id)
+}
+
+/// Check whether `surf_id` already owns a non-XWayland Wayland surface role.
+priv fn ArteryRuntime.surface_has_non_xw_role(rt: ArteryRuntime, surf_id: u64) -> bool {
+    if surf_id == 0u64 {
+        return false
+    }
+    for xs in rt.handlers.xdg.surfaces {
+        if xs.surface_id == surf_id {
+            return true
+        }
+    }
+    for ls in rt.handlers.layer.surfaces {
+        if ls.surface_id == surf_id {
+            return true
+        }
+    }
+    if rt.handlers.session_lock.is_any_lock_surface_id(surf_id) {
+        return true
+    }
+    if rt.compositor.subcompositor.is_subsurface(surf_id) {
+        return true
+    }
+    if rt.compositor.surfaces.get_view(surf_id) is .Some(surf) {
+        if surf.role != 0u32 && !rt.xw.xw_surface_role_ids.contains(surf_id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Check whether `wl_surface` has already been committed or mapped.
+priv fn ArteryRuntime.surface_already_committed_or_mapped(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    surf_id: u64,
+    ser: u64
+) -> bool {
+    if (rt.lc.surface_has_committed_buf.get_cloned(surf_id) ?? false) {
+        return true
+    }
+    if rt.compositor.surfaces.get_view(surf_id) is .Some(surf) {
+        if surf.commit_seq > 0u64 {
+            return true
+        }
+    }
+    for vi in 0..state.views.items.len() {
+        if state.views.items[vi].surface_id == surf_id && state.views.items[vi].mapped {
+            return true
+        }
+    }
+    if rt.x11wm is .Some(wm) {
+        for wi in 0..wm.windows.len() {
+            let xw = wm.windows[wi]
+            if xw.mapped && (xw.wl_surface_id == surf_id || (ser != 0u64 && xw.wl_surface_serial == ser)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Resolve a committed `xwayland_surface_v1` serial to its `wl_surface` id.
+pub fn ArteryRuntime.resolve_xw_surface_for_serial(rt: ArteryRuntime, ser: u64) -> u64 {
+    if ser == 0u64 {
+        return 0u64
+    }
+    if rt.xw.surface_by_serial.lookup(ser) is .Some(sid) {
+        return sid
+    }
+    for s in rt.xw.xw_surfaces {
+        if s.serial == ser && s.associated {
+            return s.wl_surface_id
+        }
+    }
+    0u64
+}
+
+/// Double-buffered `xwayland_surface_v1.set_serial` commit hook for `wl_surface.commit`.
+/// Promotes staged `pending_serial` into `surface_by_serial` and pairs any waiting X11 window.
+pub fn ArteryRuntime.commit_xwayland_surface_serial(mut rt: ArteryRuntime, surf_id: u64) -> bool needs { vein.VeinSys } {
+    let promoted_ser: u64 = 0u64
+    for i in 0..rt.xw.xw_surfaces.len() {
+        if rt.xw.xw_surfaces[i].wl_surface_id == surf_id && rt.xw.xw_surfaces[i].pending_serial != 0u64 {
+            let ser = rt.xw.xw_surfaces[i].pending_serial
+            rt.xw.xw_surfaces[i].serial = ser
+            rt.xw.xw_surfaces[i].pending_serial = 0u64
+            rt.xw.xw_surfaces[i].associated = true
+            rt.xw.surface_by_serial.insert(ser, surf_id)
+            promoted_ser = ser
+            break
+        }
+    }
+    if promoted_ser == 0u64 {
+        return false
+    }
+    if rt.x11wm.is_some() {
+        let taken = rt.x11wm.clone()
+        rt.x11wm = .None
+        if taken is .Some(wm_in) {
+            let wm = wm_in.clone()
+            for wi in 0..wm.windows.len() {
+                if wm.windows[wi].wl_surface_serial == promoted_ser && wm.windows[wi].wl_surface_id == 0u64 {
+                    wm.windows[wi].wl_surface_id = surf_id
+                }
+            }
+            rt.x11wm = .Some(move wm)
+        }
+    }
+    true
+}
+
+/// Return true if a live XWayland keyboard grab currently targets `surface_id`.
+pub fn ArteryRuntime.has_active_xw_keyboard_grab(rt: ArteryRuntime, surface_id: u64) -> bool {
+    if surface_id == 0u64 {
+        return false
+    }
+    let found = false
+    for g in rt.handlers.input_ext.xw_grabs {
+        if g.surface_id == surface_id {
+            found = true
+            break
+        }
+    }
+    if !found {
+        return false
+    }
+    if rt.x11wm is .Some(wm) {
+        for wi in 0..wm.windows.len() {
+            if !wm.windows[wi].mapped {
+                continue
+            }
+            let wsurf = if wm.windows[wi].wl_surface_serial != 0u64 {
+                rt.resolve_xw_surface_for_serial(wm.windows[wi].wl_surface_serial)
+            } else {
+                0u64
+            }
+            if wsurf == 0u64 {
+                wsurf = wm.windows[wi].wl_surface_id
+            }
+            if wsurf == surface_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Remove any XWayland keyboard grabs targeting `surface_id`.
+pub fn ArteryRuntime.prune_xw_keyboard_grabs_for_surface(mut rt: ArteryRuntime, surface_id: u64) {
+    if surface_id == 0u64 {
+        return
+    }
+    let keep: Vec<vein.handlers.XwKeyboardGrabRecord> = []
+    for g in move std.mem.take(mut rt.handlers.input_ext.xw_grabs) {
+        if g.surface_id == surface_id {
+            let _ = rt.handlers.input_ext.xw_grab_clients.remove(g.obj_id)
+        } else {
+            keep.push(move g)
+        }
+    }
+    rt.handlers.input_ext.xw_grabs = move keep
+}
+
+/// Remove XWayland keyboard grabs whose X11 window is no longer mapped/live.
+pub fn ArteryRuntime.prune_stale_xw_keyboard_grabs(mut rt: ArteryRuntime) {
+    if rt.handlers.input_ext.xw_grabs.is_empty() {
+        return
+    }
+    let live_surfs: Set<u64> = Set.new()
+    if rt.x11wm is .Some(wm) {
+        for wi in 0..wm.windows.len() {
+            if !wm.windows[wi].mapped {
+                continue
+            }
+            if wm.windows[wi].wl_surface_id != 0u64 {
+                let _ = live_surfs.insert(wm.windows[wi].wl_surface_id)
+            }
+            if wm.windows[wi].wl_surface_serial != 0u64 {
+                let resolved = rt.resolve_xw_surface_for_serial(wm.windows[wi].wl_surface_serial)
+                if resolved != 0u64 {
+                    let _ = live_surfs.insert(resolved)
+                }
+            }
+        }
+    }
+    let keep: Vec<vein.handlers.XwKeyboardGrabRecord> = []
+    for g in move std.mem.take(mut rt.handlers.input_ext.xw_grabs) {
+        if live_surfs.contains(g.surface_id) {
+            keep.push(move g)
+        } else {
+            let _ = rt.handlers.input_ext.xw_grab_clients.remove(g.obj_id)
+        }
+    }
+    rt.handlers.input_ext.xw_grabs = move keep
+}
+
+/// Clean up foreign-toplevel snapshots/handles and stale keyboard grabs when an X11 window closes.
+pub fn ArteryRuntime.prune_xw_window_closed(mut rt: ArteryRuntime, x11_win: u32, surface_id: u64) needs { vein.VeinSys } {
+    let win_id = 0x1000_0000u64 + x11_win.to_u64()
+    let _ = rt.xw.ft_handles_by_xwin.remove(x11_win)
+    vein.VeinSys.wl_remove_toplevel_snap(rt.display.handle, win_id)
+    rt.handlers.foreign_toplevel.notify_window_closed(win_id)
+    rt.space.remove_window(win_id)
+    if surface_id != 0u64 {
+        rt.prune_xw_keyboard_grabs_for_surface(surface_id)
+    }
+}
+
+/// Resolve owning root surface by walking subsurfaces and xdg_popups.
+priv fn ArteryRuntime.owning_root_surface(rt: ArteryRuntime, surf_id: u64) -> u64 {
+    if surf_id == 0u64 {
+        return 0u64
+    }
+    let cur = surf_id
+    let depth: u64 = 0u64
+    while depth < 64u64 {
+        if rt.compositor.subcompositor.nodes.get_view(cur) is .Some(node) {
+            if node.parent_id == 0u64 || node.parent_id == cur {
+                break
+            }
+            cur = node.parent_id
+            depth += 1u64
+        } else {
+            break
+        }
+    }
+    let pdepth: u64 = 0u64
+    while pdepth < 16u64 {
+        let cur_xdg: u64 = 0u64
+        for xsi in 0..rt.handlers.xdg.surfaces.len() {
+            if rt.handlers.xdg.surfaces[xsi].surface_id == cur {
+                cur_xdg = rt.handlers.xdg.surfaces[xsi].obj_id
+                break
+            }
+        }
+        if cur_xdg == 0u64 {
+            break
+        }
+        let parent_xdg: u64 = 0u64
+        let parent_layer: u64 = 0u64
+        let is_popup = false
+        for pi in 0..rt.handlers.xdg.popups.len() {
+            if rt.handlers.xdg.popups[pi].xdg_surface_id == cur_xdg {
+                parent_xdg = rt.handlers.xdg.popups[pi].parent_xdg_surface_id
+                parent_layer = rt.handlers.xdg.popups[pi].parent_layer_surface_id
+                is_popup = true
+                break
+            }
+        }
+        if !is_popup {
+            break
+        }
+        let next_surf: u64 = 0u64
+        if parent_xdg != 0u64 {
+            for xsi in 0..rt.handlers.xdg.surfaces.len() {
+                if rt.handlers.xdg.surfaces[xsi].obj_id == parent_xdg {
+                    next_surf = rt.handlers.xdg.surfaces[xsi].surface_id
+                    break
+                }
+            }
+        } else if parent_layer != 0u64 {
+            for lsi in 0..rt.handlers.layer.surfaces.len() {
+                if rt.handlers.layer.surfaces[lsi].obj_id == parent_layer {
+                    next_surf = rt.handlers.layer.surfaces[lsi].surface_id
+                    break
+                }
+            }
+        }
+        if next_surf == 0u64 || next_surf == cur {
+            break
+        }
+        cur = next_surf
+        pdepth += 1u64
+    }
+    cur
+}
+
+/// Return true if `surf_id` or its owning root holds an active pointer lock or confinement.
+priv fn ArteryRuntime.is_surface_or_root_constrained_active(rt: ArteryRuntime, surf_id: u64) -> bool {
+    let root = rt.owning_root_surface(surf_id)
+    for pc in rt.handlers.input_ext.pointer_constraints {
+        if pc.active && (pc.surface_id == surf_id || (root != 0u64 && pc.surface_id == root)) {
+            return true
+        }
+    }
+    if rt.xw.locked_pointer_active && rt.xw.locked_pointer_surface != 0u64 {
+        if rt.xw.locked_pointer_surface == surf_id || (root != 0u64 && rt.xw.locked_pointer_surface == root) {
+            return true
+        }
+    }
+    if rt.xw.confined_pointer_active && rt.xw.confined_pointer_surface != 0u64 {
+        if rt.xw.confined_pointer_surface == surf_id || (root != 0u64 && rt.xw.confined_pointer_surface == root) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return committed surface-local logical dimensions `(w, h)` for `surf_id`, or `.None` if unknown.
+priv fn ArteryRuntime.committed_surface_size(rt: ArteryRuntime, surf_id: u64) -> Option<(i32, i32)> {
+    if surf_id == 0u64 {
+        return .None
+    }
+    let bscale: i32 = 1i32
+    let swap = false
+    if rt.compositor.surfaces.get_view(surf_id) is .Some(surf) {
+        if surf.current.viewport_dst is .Some(dst) {
+            if dst.w > 0i32 && dst.h > 0i32 {
+                return .Some((dst.w, dst.h))
+            }
+        }
+        if surf.current.buffer_scale > 1i32 {
+            bscale = surf.current.buffer_scale
+        }
+        swap = transform_swaps_axes(surf.current.buffer_transform)
+        if surf.current.buffer_size.w > 0i32 && surf.current.buffer_size.h > 0i32 {
+            let bw = if swap { surf.current.buffer_size.h } else { surf.current.buffer_size.w }
+            let bh = if swap { surf.current.buffer_size.w } else { surf.current.buffer_size.h }
+            let lw = bw / bscale
+            let lh = bh / bscale
+            if lw > 0i32 && lh > 0i32 {
+                return .Some((lw, lh))
+            }
+        }
+    }
+    for pi in 0..rt.surface_pixels.len() {
+        let sp = rt.surface_pixels[pi]
+        if sp.surface_id == surf_id && sp.width > 0u32 && sp.height > 0u32 {
+            let bw = if swap { sp.height.to_i32() } else { sp.width.to_i32() }
+            let bh = if swap { sp.width.to_i32() } else { sp.height.to_i32() }
+            let lw = bw / bscale
+            let lh = bh / bscale
+            if lw > 0i32 && lh > 0i32 {
+                return .Some((lw, lh))
+            }
+        }
+    }
+    if rt.dmabuf_surface_dims.get_cloned(surf_id) is .Some((dw, dh)) {
+        if dw > 0u32 && dh > 0u32 {
+            let bw = if swap { dh.to_i32() } else { dw.to_i32() }
+            let bh = if swap { dw.to_i32() } else { dh.to_i32() }
+            let lw = bw / bscale
+            let lh = bh / bscale
+            if lw > 0i32 && lh > 0i32 {
+                return .Some((lw, lh))
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve `(screen_origin_x, screen_origin_y, scale)` for surface-local coordinates on `surf_id`.
+priv fn ArteryRuntime.surface_layout_placement(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    surf_id: u64
+) -> Option<(f64, f64, f64)> {
+    if surf_id == 0u64 {
+        return .None
+    }
+    let sub_x: f64 = 0.0
+    let sub_y: f64 = 0.0
+    let cur = surf_id
+    let depth: u64 = 0u64
+    while depth < 64u64 {
+        if rt.compositor.subcompositor.nodes.get_view(cur) is .Some(node) {
+            if node.parent_id == 0u64 || node.parent_id == cur {
+                break
+            }
+            sub_x += node.pos_x.to_f64()
+            sub_y += node.pos_y.to_f64()
+            cur = node.parent_id
+            depth += 1u64
+        } else {
+            break
+        }
+    }
+
+    // Check XWayland override-redirect window.
+    if rt.x11wm is .Some(wm) {
+        for wi in 0..wm.windows.len() {
+            let xw = wm.windows[wi]
+            if !xw.mapped || !xw.override_redirect {
+                continue
+            }
+            let xsurf = if xw.wl_surface_serial != 0u64 {
+                rt.resolve_xw_surface_for_serial(xw.wl_surface_serial)
+            } else {
+                0u64
+            }
+            if xsurf == 0u64 {
+                xsurf = xw.wl_surface_id
+            }
+            if xsurf == cur {
+                let xw_scale: f64 = if rt.xw.client_scale > 1i32 {
+                    1.0 / rt.xw.client_scale.to_f64()
+                } else {
+                    1.0
+                }
+                return .Some((xw.x.to_f64() + sub_x * xw_scale, xw.y.to_f64() + sub_y * xw_scale, xw_scale))
+            }
+        }
+    }
+
+    // Check mapped xdg_popup.
+    for pop in rt.space.popups.popups {
+        if pop.mapped && pop.surface_id == cur {
+            if xw_popup_screen_rect(rt, state, pop) is .Some((px0, py0, pgx, pgy, _pw, _ph)) {
+                let ox = (px0 - pgx).to_f64() + sub_x
+                let oy = (py0 - pgy).to_f64() + sub_y
+                return .Some((ox, oy, 1.0))
+            }
+            return .None
+        }
+    }
+
+    // Check mapped view (Wayland or X11).
+    for vi in 0..state.views.items.len() {
+        let v = state.views.items[vi]
+        if v.surface_id == cur && v.mapped && v.visible && !v.minimized {
+            let scale: f64 = if is_finite_f64(v.scale) && v.scale > 0.0 { v.scale } else { 1.0 }
+            if v.is_x11 && rt.xw.client_scale > 1i32 {
+                scale = scale / rt.xw.client_scale.to_f64()
+            }
+            let (gx, gy) = xw_surface_xdg_geometry_origin(rt, cur)
+            let ox = v.box_rect.x.to_f64() - gx * scale + sub_x * scale
+            let oy = v.box_rect.y.to_f64() - gy * scale + sub_y * scale
+            return .Some((ox, oy, scale))
+        }
+    }
+
+    // Check mapped layer surface.
+    for lmi in 0..rt.space.layer_maps.len() {
+        for ls in rt.space.layer_maps[lmi].layers {
+            if ls.surface_id == cur && ls.mapped {
+                return .Some((ls.configured_rect.x.to_f64() + sub_x, ls.configured_rect.y.to_f64() + sub_y, 1.0))
+            }
+        }
+    }
+
+    .None
+}
+
+/// Clamp a layout coordinate `(tx, ty)` onto the output layout (matching Viewport `cursor::clamp`),
+/// preventing dead seams between multi-monitor outputs.
+priv fn ArteryRuntime.clamp_to_outputs(rt: ArteryRuntime, from_x: f64, from_y: f64, tx: f64, ty: f64) -> (f64, f64) {
+    let rects: Vec<vein.desktop.Rect> = []
+    for o in rt.space.outputs {
+        if !o.enabled {
+            continue
+        }
+        let (lw, lh) = o.logical_size()
+        if lw > 0i32 && lh > 0i32 {
+            rects.push(vein.desktop.Rect.new(o.x, o.y, lw, lh))
+        }
+    }
+    if rects.is_empty() {
+        for o in rt.drm_outputs {
+            if o.width > 0u32 && o.height > 0u32 {
+                rects.push(vein.desktop.Rect.new(o.x.to_i32(), o.y.to_i32(), o.width.to_i32(), o.height.to_i32()))
+            }
+        }
+    }
+    if rects.is_empty() {
+        if rt.fb_width > 0u32 && rt.fb_height > 0u32 {
+            rects.push(vein.desktop.Rect.new(0i32, 0i32, rt.fb_width.to_i32(), rt.fb_height.to_i32()))
+        } else {
+            return (tx, ty)
+        }
+    }
+    let origin = rects[0]
+    let found_origin = false
+    for r in rects {
+        let rx0 = r.x.to_f64()
+        let ry0 = r.y.to_f64()
+        let rx1 = (r.x.to_i64() + r.width.to_i64()).to_f64()
+        let ry1 = (r.y.to_i64() + r.height.to_i64()).to_f64()
+        if tx >= rx0 && tx < rx1 && ty >= ry0 && ty < ry1 {
+            return (tx, ty)
+        }
+        if !found_origin && from_x >= rx0 && from_x < rx1 && from_y >= ry0 && from_y < ry1 {
+            origin = r
+            found_origin = true
+        }
+    }
+    let min_x = origin.x.to_f64()
+    let min_y = origin.y.to_f64()
+    let max_x = (origin.x.to_i64() + origin.width.to_i64()).to_f64() - 1.0
+    let max_y = (origin.y.to_i64() + origin.height.to_i64()).to_f64() - 1.0
+    let cx = if max_x >= min_x {
+        if tx.is_nan() { min_x } else if tx < min_x { min_x } else if tx > max_x { max_x } else { tx }
+    } else {
+        min_x
+    }
+    let cy = if max_y >= min_y {
+        if ty.is_nan() { min_y } else if ty < min_y { min_y } else if ty > max_y { max_y } else { ty }
+    } else {
+        min_y
+    }
+    (cx, cy)
+}
+
+/// Hit-test the topmost surface at global coordinates `(px, py)` (matching `runtime.blood`).
+priv fn ArteryRuntime.surface_under_point(rt: ArteryRuntime, state: artery.state.ArteryState, px: f64, py: f64) -> u64 {
+    if rt.handlers.session_lock.is_external_locked() {
+        for ls in rt.handlers.session_lock.surfaces {
+            if ls.acked && ls.has_buffer && !ls.stale {
+                return ls.surface_id
+            }
+        }
+        return 0u64
+    }
+    if rt.is_builtin_locked(state) {
+        return rt.shell_surface_id
+    }
+    for lmi in 0..rt.space.layer_maps.len() {
+        for ls in rt.space.layer_maps[lmi].layers {
+            let has_buf = rt.lc.surface_has_committed_buf.get_cloned(ls.surface_id) ?? false
+            if ls.mapped && has_buf && (ls.level == .Overlay || ls.level == .Top) {
+                let rx = ls.configured_rect.x.to_f64()
+                let ry = ls.configured_rect.y.to_f64()
+                let rw = ls.configured_rect.width.to_f64()
+                let rh = ls.configured_rect.height.to_f64()
+                if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                    return ls.surface_id
+                }
+            }
+        }
+    }
+    if rt.shell_surface_id != 0u64 {
+        for ov in state.overlays {
+            if ov.passthrough {
+                continue
+            }
+            let rx = ov.rect.x.to_f64()
+            let ry = ov.rect.y.to_f64()
+            let rw = ov.rect.width.to_f64()
+            let rh = ov.rect.height.to_f64()
+            if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                return rt.shell_surface_id
+            }
+        }
+    }
+    if rt.x11wm is .Some(wm) {
+        let xwi = wm.windows.len()
+        while xwi > 0u64 {
+            xwi -= 1u64
+            let xw = wm.windows[xwi]
+            if !xw.mapped || !xw.override_redirect {
+                continue
+            }
+            let xsurf = if xw.wl_surface_serial != 0u64 {
+                rt.resolve_xw_surface_for_serial(xw.wl_surface_serial)
+            } else {
+                0u64
+            }
+            if xsurf == 0u64 {
+                xsurf = xw.wl_surface_id
+            }
+            if xsurf == 0u64 {
+                continue
+            }
+            let rx = xw.x.to_f64()
+            let ry = xw.y.to_f64()
+            let rw = xw.width.to_f64()
+            let rh = xw.height.to_f64()
+            if rw > 0.0 && rh > 0.0 && px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                return xsurf
+            }
+        }
+    }
+    let ppi = rt.space.popups.popups.len()
+    while ppi > 0u64 {
+        ppi -= 1u64
+        let pop = rt.space.popups.popups[ppi]
+        if !pop.mapped {
+            continue
+        }
+        let has_buf = rt.lc.surface_has_committed_buf.get_cloned(pop.surface_id) ?? false
+        if !has_buf {
+            continue
+        }
+        if xw_popup_screen_rect(rt, state, pop) is .Some((px0, py0, _pgx, _pgy, pw, ph)) {
+            let rx = px0.to_f64()
+            let ry = py0.to_f64()
+            let rw = pw.to_f64()
+            let rh = ph.to_f64()
+            if rw > 0.0 && rh > 0.0 && px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                return pop.surface_id
+            }
+        }
+    }
+    let si = state.stack_order.len()
+    while si > 0u64 {
+        si -= 1u64
+        let vid = state.stack_order[si]
+        if state.views.find_index(vid) is .Some(vidx) {
+            let v = state.views.items[vidx]
+            if v.mapped && v.visible && !v.minimized {
+                let hit_x0 = v.box_rect.x.to_f64()
+                let hit_y0 = v.box_rect.y.to_f64()
+                let hit_x1 = hit_x0 + v.box_rect.width.to_f64()
+                let hit_y1 = hit_y0 + v.box_rect.height.to_f64()
+                if v.clip is .Some(cr) {
+                    if cr.width <= 0i32 || cr.height <= 0i32 {
+                        continue
+                    }
+                    hit_x0 = std.num.max(hit_x0, cr.x.to_f64())
+                    hit_y0 = std.num.max(hit_y0, cr.y.to_f64())
+                    hit_x1 = std.num.min(hit_x1, (cr.x.to_i64() + cr.width.to_i64()).to_f64())
+                    hit_y1 = std.num.min(hit_y1, (cr.y.to_i64() + cr.height.to_i64()).to_f64())
+                    if hit_x1 <= hit_x0 || hit_y1 <= hit_y0 {
+                        continue
+                    }
+                }
+                if px >= hit_x0 && px < hit_x1 && py >= hit_y0 && py < hit_y1 {
+                    return v.surface_id
+                }
+            }
+        }
+    }
+    0u64
+}
+
+/// Immediately sync DRM hardware cursor position to `state.input.pointer_x/y`.
+pub fn ArteryRuntime.sync_hw_cursor_pos(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let cx = state.input.pointer_x
+    let cy = state.input.pointer_y
+    rt.xw.cursor_pos_dirty = false
+    let hw_ok = false
+    let last_err: i32 = 0i32
+    if rt.drm is .Some(d) {
+        let px_i = cx.to_i32()
+        let py_i = cy.to_i32()
+        for oi in 0..rt.drm_outputs.len() {
+            let o = rt.drm_outputs[oi]
+            let ox = o.x.to_i32()
+            let oy = o.y.to_i32()
+            let ow = o.width.to_i32()
+            let oh = o.height.to_i32()
+            let on_out = o.dpms_on && !state.input.cursor.idle_hidden && px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
+            let rc = d.move_cursor(o.crtc_id, px_i - ox, py_i - oy, on_out)
+            if rc == 0i32 && on_out {
+                hw_ok = true
+            } else if rc != 0i32 && on_out {
+                last_err = rc
+            }
+        }
+        rt.hw_cursor_ok = hw_ok
+        if !hw_ok && !rt.hw_cursor_warned {
+            rt.hw_cursor_warned = true
+            artery.sys.log_err("drm: hw cursor unavailable (rc=$last_err), using software cursor")
+        }
+    }
+}
+
+priv fn ArteryRuntime.warp_serial_valid(rt: ArteryRuntime, ptr_obj: u64, client_id: u64, enter_serial: u32) -> bool {
+    if enter_serial == 0u32 {
+        return false
+    }
+    if ptr_obj != 0u64 {
+        if rt.xw.last_ptr_enter_serial_by_ptr.get_cloned(ptr_obj) is .Some(expected) {
+            return expected != 0u32 && enter_serial == expected
+        }
+    }
+    if client_id != 0u64 {
+        if rt.xw.last_ptr_enter_serial_by_client.get_cloned(client_id) is .Some(expected) {
+            return expected != 0u32 && enter_serial == expected
+        }
+    }
+    if rt.xw.pointer_enter_serial != 0u32 {
+        return enter_serial == rt.xw.pointer_enter_serial
+    }
+    true
+}
+
+/// Resolve and bounds-check a surface-local cursor hint into clamped output layout coordinates.
+priv fn ArteryRuntime.hint_target(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    surf_id: u64,
+    hx: f64,
+    hy: f64,
+    from_x: f64,
+    from_y: f64
+) -> Option<(f64, f64)> {
+    if rt.is_session_locked(state) || !is_finite_f64(hx) || !is_finite_f64(hy) {
+        return .None
+    }
+    let .Some((sw, sh)) = rt.committed_surface_size(surf_id) else {
+        return .None
+    }
+    if sw <= 0i32 || sh <= 0i32 || hx < 0.0 || hy < 0.0 || hx >= sw.to_f64() || hy >= sh.to_f64() {
+        return .None
+    }
+    let .Some((ox, oy, scale)) = rt.surface_layout_placement(state, surf_id) else {
+        return .None
+    }
+    let tx = ox + hx * scale
+    let ty = oy + hy * scale
+    .Some(rt.clamp_to_outputs(from_x, from_y, tx, ty))
+}
+
+/// Evaluate Viewport's full pointer constraint activation policy.
+priv fn ArteryRuntime.may_activate_constraint(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    rec: vein.handlers.PointerConstraintRecord
+) -> bool {
+    if rt.is_session_locked(state) || rt.is_overview_active(state) {
+        return false
+    }
+    if rec.surface_id == 0u64 {
+        return false
+    }
+    if rt.xw.defunct_oneshot_constraints.contains(rec.obj_id) {
+        return false
+    }
+    // Only a mapped, visible view may hold capture (never layer surfaces or the shell page).
+    let owning_root = rt.owning_root_surface(rec.surface_id)
+    if owning_root == 0u64 || owning_root == rt.shell_surface_id {
+        return false
+    }
+    let view_id: u32 = 0u32
+    for v in state.views.items {
+        if v.surface_id == owning_root && v.mapped && v.visible && !v.minimized {
+            view_id = v.id
+            break
+        }
+    }
+    if view_id == 0u32 {
+        return false
+    }
+    let focused = if rt.focused_wl_surface != 0u64 {
+        rt.owning_root_surface(rt.focused_wl_surface) == owning_root
+    } else {
+        state.focused_view_id != 0u32 && state.focused_view_id == view_id
+    }
+    if !focused {
+        return false
+    }
+    if rt.pointer_wl_surface != rec.surface_id {
+        return false
+    }
+    let .Some((ox, oy, scale)) = rt.surface_layout_placement(state, rec.surface_id) else {
+        return false
+    }
+    let lx = (state.input.pointer_x - ox) / scale
+    let ly = (state.input.pointer_y - oy) / scale
+    vein.handlers.point_in_constraint_region(rec, lx, ly)
+}
+
+/// Apply double-buffered `set_region` updates for pointer constraints on `surf_id` during `wl_surface.commit`.
+pub fn ArteryRuntime.commit_pointer_constraint_regions(mut rt: ArteryRuntime, surf_id: u64) {
+    if rt.handlers.input_ext.pending_constraint_region_obj(surf_id) is .Some(reg_obj_id) {
+        if reg_obj_id == 0u64 {
+            rt.handlers.input_ext.commit_constraint_region(surf_id, [])
+        } else if rt.compositor.regions.get_view(reg_obj_id) is .Some(reg) {
+            let rects = reg.rects.clone()
+            rt.handlers.input_ext.commit_constraint_region(surf_id, rects)
+        } else {
+            rt.handlers.input_ext.commit_constraint_region(surf_id, [])
+        }
+    }
+}
+
+priv fn ArteryRuntime.sync_xw_constraint_mirror_inactive(mut rt: ArteryRuntime, obj_id: u64, locked: bool, lifetime: u32) {
+    let is_persistent = lifetime == vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT
+    if !is_persistent {
+        let _ = rt.xw.defunct_oneshot_constraints.insert(obj_id)
+    }
+    if locked && rt.xw.locked_pointer_obj == obj_id {
+        rt.xw.locked_pointer_active = false
+        rt.xw.has_locked_hint = false
+        if !is_persistent {
+            rt.xw.locked_pointer_obj = 0u64
+            rt.xw.locked_pointer_surface = 0u64
+            rt.xw.active_lock_client_id = 0u64
+        }
+    } else if !locked && rt.xw.confined_pointer_obj == obj_id {
+        rt.xw.confined_pointer_active = false
+        if !is_persistent {
+            rt.xw.confined_pointer_obj = 0u64
+            rt.xw.confined_pointer_surface = 0u64
+        }
+    }
+}
+
+priv fn ArteryRuntime.apply_hint_if_active_lock(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    obj_id: u64,
+    surf_id: u64,
+    had_hint: bool,
+    hx: f64,
+    hy: f64
+) {
+    if !had_hint {
+        return
+    }
+    if rt.hint_target(state, surf_id, hx, hy, state.input.pointer_x, state.input.pointer_y) is .Some((tx, ty)) {
+        state.input.pointer_x = tx
+        state.input.pointer_y = ty
+        rt.xw.last_pointer_x = hx
+        rt.xw.last_pointer_y = hy
+        rt.xw.cursor_pos_dirty = true
+        state.needs_render = true
+    }
+    let _ = obj_id
+}
+
+priv fn ArteryRuntime.deactivate_constraint(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    obj_id: u64,
+    apply_hint: bool
+) needs { vein.VeinSys } {
+    let found = false
+    let locked = false
+    let active = false
+    let lifetime: u32 = 1u32
+    let surf_id: u64 = 0u64
+    let had_hint = false
+    let hx: f64 = 0.0
+    let hy: f64 = 0.0
+    for i in 0..rt.handlers.input_ext.pointer_constraints.len() {
+        let pc = rt.handlers.input_ext.pointer_constraints[i]
+        if pc.obj_id == obj_id {
+            found = true
+            locked = pc.locked
+            active = pc.active
+            lifetime = pc.lifetime
+            surf_id = pc.surface_id
+            had_hint = pc.has_hint
+            hx = pc.hint_x
+            hy = pc.hint_y
+            rt.handlers.input_ext.pointer_constraints[i].has_hint = false
+            break
+        }
+    }
+    if !found {
+        return
+    }
+    if !had_hint && locked && rt.xw.locked_pointer_obj == obj_id && rt.xw.has_locked_hint {
+        had_hint = true
+        hx = rt.xw.locked_hint_x
+        hy = rt.xw.locked_hint_y
+    }
+    if apply_hint && locked && active && had_hint {
+        rt.apply_hint_if_active_lock(mut state, obj_id, surf_id, true, hx, hy)
+    }
+    rt.handlers.input_ext.set_constraint_active(obj_id, false)
+    rt.sync_xw_constraint_mirror_inactive(obj_id, locked, lifetime)
+}
+
+/// Re-evaluate active and persistent pointer constraints after focus, motion, lock, or unlock changes.
+pub fn ArteryRuntime.refresh_pointer_constraints(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState
+) needs { vein.VeinSys } {
+    let dirty = false
+    let active_objs: Vec<u64> = []
+    let candidate_objs: Vec<u64> = []
+    for pc in rt.handlers.input_ext.pointer_constraints {
+        if pc.active {
+            active_objs.push(pc.obj_id)
+        } else if !rt.xw.defunct_oneshot_constraints.contains(pc.obj_id) {
+            candidate_objs.push(pc.obj_id)
+        }
+    }
+    for obj_id in active_objs {
+        let still_ok = false
+        let found = false
+        for pc in rt.handlers.input_ext.pointer_constraints {
+            if pc.obj_id == obj_id {
+                found = true
+                if !rt.is_session_locked(state) && !rt.is_overview_active(state) {
+                    let owning_root = rt.owning_root_surface(pc.surface_id)
+                    let view_id: u32 = 0u32
+                    for v in state.views.items {
+                        if v.surface_id == owning_root && v.mapped && v.visible && !v.minimized {
+                            view_id = v.id
+                            break
+                        }
+                    }
+                    let focused = view_id != 0u32 && (if rt.focused_wl_surface != 0u64 {
+                        rt.owning_root_surface(rt.focused_wl_surface) == owning_root
+                    } else {
+                        state.focused_view_id != 0u32 && state.focused_view_id == view_id
+                    })
+                    if focused && rt.pointer_wl_surface == pc.surface_id {
+                        still_ok = true
+                    }
+                }
+                break
+            }
+        }
+        if found && !still_ok {
+            rt.deactivate_constraint(mut state, obj_id, true)
+            dirty = true
+        }
+    }
+    let has_active = false
+    for pc in rt.handlers.input_ext.pointer_constraints {
+        if pc.active {
+            has_active = true
+            break
+        }
+    }
+    if !has_active {
+        for obj_id in candidate_objs {
+            let allow = false
+            let locked = false
+            let surf_id: u64 = 0u64
+            let lifetime: u32 = 1u32
+            let cid: u64 = 0u64
+            let had_hint = false
+            let hx: f64 = 0.0
+            let hy: f64 = 0.0
+            for pc in rt.handlers.input_ext.pointer_constraints {
+                if pc.obj_id == obj_id {
+                    locked = pc.locked
+                    surf_id = pc.surface_id
+                    lifetime = pc.lifetime
+                    cid = pc.client_id
+                    had_hint = pc.has_hint
+                    hx = pc.hint_x
+                    hy = pc.hint_y
+                    allow = rt.may_activate_constraint(state, pc)
+                    break
+                }
+            }
+            if allow {
+                rt.handlers.input_ext.set_constraint_active(obj_id, true)
+                if locked {
+                    rt.xw.locked_pointer_obj = obj_id
+                    rt.xw.locked_pointer_surface = surf_id
+                    rt.xw.locked_pointer_active = true
+                    rt.xw.locked_pointer_lifetime = lifetime
+                    rt.xw.active_lock_client_id = cid
+                    if had_hint {
+                        rt.apply_hint_if_active_lock(mut state, obj_id, surf_id, true, hx, hy)
+                    }
+                } else {
+                    rt.xw.confined_pointer_obj = obj_id
+                    rt.xw.confined_pointer_surface = surf_id
+                    rt.xw.confined_pointer_active = true
+                    rt.xw.confined_pointer_lifetime = lifetime
+                }
+                dirty = true
+                break
+            }
+        }
+    }
+    if dirty {
+        rt.display.flush()
+    }
+}
+
+priv fn snap_point_to_rects(rects: [vein.util.RectI32], ox: f64, oy: f64, scale: f64, px: f64, py: f64) -> (f64, f64) {
+    if rects.is_empty() {
+        return (px, py)
+    }
+    let best_d: f64 = -1.0
+    let best_x = px
+    let best_y = py
+    for rect in rects {
+        if rect.w <= 0i32 || rect.h <= 0i32 {
+            continue
+        }
+        let min_x = ox + rect.x.to_f64() * scale
+        let min_y = oy + rect.y.to_f64() * scale
+        let right_i = rect.x.to_i64() + rect.w.to_i64()
+        let bottom_i = rect.y.to_i64() + rect.h.to_i64()
+        let max_x = ox + right_i.to_f64() * scale - 1.0
+        let max_y = oy + bottom_i.to_f64() * scale - 1.0
+        if px >= min_x && px < ox + right_i.to_f64() * scale && py >= min_y && py < oy + bottom_i.to_f64() * scale {
+            return (px, py)
+        }
+        let clamped_x = if max_x >= min_x {
+            if px < min_x { min_x } else if px > max_x { max_x } else { px }
+        } else {
+            min_x
+        }
+        let clamped_y = if max_y >= min_y {
+            if py < min_y { min_y } else if py > max_y { max_y } else { py }
+        } else {
+            min_y
+        }
+        let dx = clamped_x - px
+        let dy = clamped_y - py
+        let d2 = dx * dx + dy * dy
+        if best_d < 0.0 || d2 < best_d {
+            best_d = d2
+            best_x = clamped_x
+            best_y = clamped_y
+        }
+    }
+    (best_x, best_y)
+}
+
+/// Clamp live pointer motion using both `state.input.constraints` (window rule) and any active
+/// Wayland `zwp_confined_pointer_v1` constraint region.
+pub fn ArteryRuntime.clamp_pointer_with_constraints(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    nx: f64,
+    ny: f64
+) -> (f64, f64) {
+    let cx = nx
+    let cy = ny
+    if rt.is_session_locked(state) || rt.is_overview_active(state) {
+        if !rt.space.outputs.is_empty() || !rt.drm_outputs.is_empty() {
+            return rt.clamp_to_outputs(state.input.pointer_x, state.input.pointer_y, cx, cy)
+        }
+        return (cx, cy)
+    }
+    let (scx, scy) = state.input.constraints.clamp_pointer(cx, cy)
+    cx = scx
+    cy = scy
+    let shell_focused = rt.shell_surface_id != 0u64 && rt.focused_wl_surface == rt.shell_surface_id
+    if !shell_focused && rt.interactive_grab_kind == 0u32 && state.focused_view_id > 0u32 {
+        if state.views.find_index(state.focused_view_id) is .Some(fidx) {
+            let fv = state.views.items[fidx]
+            if fv.rule_confine_pointer && fv.mapped && fv.visible && !fv.minimized && fv.box_rect.width > 0i32 && fv.box_rect.height > 0i32 {
+                let min_x = fv.box_rect.x.to_f64()
+                let min_y = fv.box_rect.y.to_f64()
+                let max_x = (fv.box_rect.x.to_i64() + fv.box_rect.width.to_i64()).to_f64() - 1.0
+                let max_y = (fv.box_rect.y.to_i64() + fv.box_rect.height.to_i64()).to_f64() - 1.0
+                cx = if cx < min_x { min_x } else if cx > max_x { max_x } else { cx }
+                cy = if cy < min_y { min_y } else if cy > max_y { max_y } else { cy }
+            }
+        }
+    }
+    for pc in rt.handlers.input_ext.pointer_constraints {
+        if !pc.locked && pc.active && pc.surface_id != 0u64 {
+            if rt.surface_layout_placement(state, pc.surface_id) is .Some((ox, oy, scale)) {
+                if !pc.region_rects.is_empty() {
+                    let (rx, ry) = snap_point_to_rects(pc.region_rects.view_of(), ox, oy, scale, cx, cy)
+                    cx = rx
+                    cy = ry
+                } else if rt.committed_surface_size(pc.surface_id) is .Some((sw, sh)) {
+                    let surf_rect = vein.util.RectI32.new(0i32, 0i32, sw, sh)
+                    let (rx, ry) = snap_point_to_rects([surf_rect], ox, oy, scale, cx, cy)
+                    cx = rx
+                    cy = ry
+                } else {
+                    let root = rt.owning_root_surface(pc.surface_id)
+                    for v in state.views.items {
+                        if v.surface_id == root && v.mapped && v.visible && !v.minimized && v.box_rect.width > 0i32 && v.box_rect.height > 0i32 {
+                            let min_x = v.box_rect.x.to_f64()
+                            let min_y = v.box_rect.y.to_f64()
+                            let max_x = (v.box_rect.x.to_i64() + v.box_rect.width.to_i64()).to_f64() - 1.0
+                            let max_y = (v.box_rect.y.to_i64() + v.box_rect.height.to_i64()).to_f64() - 1.0
+                            cx = if cx < min_x { min_x } else if cx > max_x { max_x } else { cx }
+                            cy = if cy < min_y { min_y } else if cy > max_y { max_y } else { cy }
+                            break
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
+    if !rt.space.outputs.is_empty() || !rt.drm_outputs.is_empty() {
+        return rt.clamp_to_outputs(state.input.pointer_x, state.input.pointer_y, cx, cy)
+    }
+    (cx, cy)
+}
+
+/// Intercept XWayland, output-scale, selection, pointer-constraint, pointer-warp, and keyboard-grab Wayland events.
 pub fn ArteryRuntime.handle_xwayland_wl_event(
     mut rt: ArteryRuntime,
     mut state: artery.state.ArteryState,
     ev: vein.wl.WlEvent,
     now_ms: u64
-) -> bool needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     let r = ev.raw
 
     if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
@@ -686,13 +2026,103 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         rt.xw.wlr_dc_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
         rt.xw.ext_dc_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
         rt.xw.zwp_prim_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
+        rt.xw.gtk_prim_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
         rt.xw.clip_offers.retain { o => vein.VeinSys.wl_obj_client(o.obj_id) != r.client_id && vein.VeinSys.wl_obj_client(o.obj_id) != 0u64 }
+        // Clean up xwayland_surface_v1 entries & serial mappings for disconnected client.
+        let dead_xw_objs: Vec<u64> = []
+        for s in rt.xw.xw_surfaces {
+            if s.client_id == r.client_id || vein.VeinSys.wl_obj_client(s.xw_surf_obj) == r.client_id {
+                dead_xw_objs.push(s.xw_surf_obj)
+            }
+        }
+        for oid in dead_xw_objs {
+            rt.remove_xw_surface_obj(oid)
+        }
+        // Clean up stale XWayland keyboard grabs for disconnected client.
+        let keep_xg: Vec<vein.handlers.XwKeyboardGrabRecord> = []
+        for g in move std.mem.take(mut rt.handlers.input_ext.xw_grabs) {
+            let rec_cid = rt.handlers.input_ext.xw_grab_clients.get_cloned(g.obj_id) ?? 0u64
+            if rec_cid == r.client_id || vein.VeinSys.wl_obj_client(g.obj_id) == r.client_id {
+                let _ = rt.handlers.input_ext.xw_grab_clients.remove(g.obj_id)
+            } else {
+                keep_xg.push(move g)
+            }
+        }
+        rt.handlers.input_ext.xw_grabs = move keep_xg
+        // Clean up pointer enter serial tracking and cached surfaces for disconnected client.
+        let _ = rt.xw.last_ptr_enter_serial_by_client.remove(r.client_id)
+        for p in rt.wl_pointers {
+            if rt.ptr_clients.get_cloned(p) == .Some(r.client_id) || vein.VeinSys.wl_obj_client(p) == r.client_id {
+                let _ = rt.xw.last_ptr_enter_serial_by_ptr.remove(p)
+            }
+        }
+        rt.xdg_outputs.retain { pair => vein.VeinSys.wl_obj_client(pair.0) != r.client_id && vein.VeinSys.wl_obj_client(pair.0) != 0u64 }
+        if rt.xw.last_pointer_surface != 0u64 && vein.VeinSys.wl_obj_client(rt.xw.last_pointer_surface) == r.client_id {
+            rt.xw.last_pointer_surface = 0u64
+        }
+        if rt.xw.last_kbd_surface != 0u64 && vein.VeinSys.wl_obj_client(rt.xw.last_kbd_surface) == r.client_id {
+            rt.xw.last_kbd_surface = 0u64
+        }
+        if rt.xw.active_lock_client_id == r.client_id
+            || (rt.xw.locked_pointer_surface != 0u64 && vein.VeinSys.wl_obj_client(rt.xw.locked_pointer_surface) == r.client_id) {
+            let _ = rt.xw.defunct_oneshot_constraints.remove(rt.xw.locked_pointer_obj)
+            rt.xw.locked_pointer_active = false
+            rt.xw.locked_pointer_obj = 0u64
+            rt.xw.locked_pointer_surface = 0u64
+            rt.xw.has_locked_hint = false
+            rt.xw.active_lock_client_id = 0u64
+        }
+        if rt.xw.confined_pointer_surface != 0u64 && vein.VeinSys.wl_obj_client(rt.xw.confined_pointer_surface) == r.client_id {
+            let _ = rt.xw.defunct_oneshot_constraints.remove(rt.xw.confined_pointer_obj)
+            rt.xw.confined_pointer_active = false
+            rt.xw.confined_pointer_obj = 0u64
+            rt.xw.confined_pointer_surface = 0u64
+        }
+        return false
+    }
+
+    if r.kind == vein.wl.EV_OBJ_DESTROY {
+        if r.iface_idx == vein.proto.IFACE_XWAYLAND_SURFACE_V1 {
+            rt.remove_xw_surface_obj(r.obj_id)
+        } else if r.iface_idx == vein.proto.IFACE_WL_SURFACE {
+            rt.remove_xw_surfaces_for_wl_surface(r.obj_id)
+            rt.prune_xw_keyboard_grabs_for_surface(r.obj_id)
+            if rt.xw.last_pointer_surface == r.obj_id {
+                rt.xw.last_pointer_surface = 0u64
+            }
+            if rt.xw.last_kbd_surface == r.obj_id {
+                rt.xw.last_kbd_surface = 0u64
+            }
+        } else if r.iface_idx == vein.proto.IFACE_WL_POINTER {
+            let _ = rt.xw.last_ptr_enter_serial_by_ptr.remove(r.obj_id)
+        } else if r.iface_idx == vein.proto.IFACE_ZXDG_OUTPUT_V1 {
+            rt.xdg_outputs.retain { pair => pair.0 != r.obj_id }
+        } else if r.iface_idx == vein.proto.IFACE_ZWP_LOCKED_POINTER_V1 {
+            let _ = rt.xw.defunct_oneshot_constraints.remove(r.obj_id)
+            if rt.xw.locked_pointer_obj == r.obj_id {
+                rt.xw.locked_pointer_active = false
+                rt.xw.locked_pointer_obj = 0u64
+                rt.xw.locked_pointer_surface = 0u64
+                rt.xw.has_locked_hint = false
+                rt.xw.active_lock_client_id = 0u64
+            }
+        } else if r.iface_idx == vein.proto.IFACE_ZWP_CONFINED_POINTER_V1 {
+            let _ = rt.xw.defunct_oneshot_constraints.remove(r.obj_id)
+            if rt.xw.confined_pointer_obj == r.obj_id {
+                rt.xw.confined_pointer_active = false
+                rt.xw.confined_pointer_obj = 0u64
+                rt.xw.confined_pointer_surface = 0u64
+            }
+        }
         return false
     }
 
     if r.kind == vein.wl.EV_GLOBAL_BIND {
         if r.iface_idx == vein.proto.IFACE_WL_OUTPUT {
-            rt.wl_outputs.push((r.obj_id, 1u64))
+            let oid = vein.VeinSys.wl_obj_output_id(r.obj_id)
+            let store_oid = if oid != 0u64 { oid } else { 1u64 }
+            rt.wl_output_clients.insert(r.obj_id, r.client_id)
+            rt.wl_outputs.push((r.obj_id, store_oid))
             rt.send_wl_output_info_scaled(r.obj_id)
             return true
         }
@@ -711,13 +2141,33 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         return true
     }
 
-    // XWayland shell surface serial association
+    // XWayland shell surface role validation & double-buffered serial association
     if r.iface_idx == vein.proto.IFACE_XWAYLAND_SHELL_V1 {
         if r.opcode == vein.proto.REQ_XWAYLAND_SHELL_V1_GET_XWAYLAND_SURFACE && r.new_obj_id != 0u64 {
+            let wl_surf_id = r.args[1].obj_id
+            let has_existing_xw = false
+            for s in rt.xw.xw_surfaces {
+                if s.wl_surface_id == wl_surf_id {
+                    has_existing_xw = true
+                    break
+                }
+            }
+            if has_existing_xw || rt.surface_has_non_xw_role(wl_surf_id) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_XWAYLAND_SHELL_V1_ERROR_ROLE,
+                    "wl_surface already has a role or xwayland_surface_v1"
+                )
+                return true
+            }
+            let _ = rt.xw.xw_surface_role_ids.insert(wl_surf_id)
             rt.xw.xw_surfaces.push(XwSurfaceSerial {
                 xw_surf_obj: r.new_obj_id,
-                wl_surface_id: r.args[1].obj_id,
+                wl_surface_id: wl_surf_id,
                 serial: 0u64,
+                pending_serial: 0u64,
+                associated: false,
+                client_id: r.client_id,
             })
         } else if r.opcode == vein.proto.REQ_XWAYLAND_SHELL_V1_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
@@ -726,31 +2176,63 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
     }
     if r.iface_idx == vein.proto.IFACE_XWAYLAND_SURFACE_V1 {
         if r.opcode == vein.proto.REQ_XWAYLAND_SURFACE_V1_SET_SERIAL {
-            let ser = (r.args[1].u.to_u64() << 32) | r.args[0].u.to_u64()
+            let lo = r.args[0].u
+            let hi = r.args[1].u
+            if lo == 0u32 && hi == 0u32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_INVALID_SERIAL,
+                    "xwayland_surface_v1 serial must be non-zero"
+                )
+                return true
+            }
+            let ser = (hi.to_u64() << 32u64) | lo.to_u64()
+            let promote_surf: u64 = 0u64
             for i in 0..rt.xw.xw_surfaces.len() {
                 if rt.xw.xw_surfaces[i].xw_surf_obj == r.obj_id {
-                    rt.xw.xw_surfaces[i].serial = ser
-                    rt.xw.surface_by_serial.insert(ser, rt.xw.xw_surfaces[i].wl_surface_id)
+                    if rt.xw.xw_surfaces[i].associated || rt.xw.xw_surfaces[i].serial != 0u64 {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED,
+                            "xwayland_surface_v1 already associated with a serial"
+                        )
+                        return true
+                    }
+                    rt.xw.xw_surfaces[i].pending_serial = ser
+                    let wsid = rt.xw.xw_surfaces[i].wl_surface_id
+                    if rt.surface_already_committed_or_mapped(state, wsid, ser) {
+                        promote_surf = wsid
+                    }
                     break
                 }
             }
+            if promote_surf != 0u64 {
+                let _ = rt.commit_xwayland_surface_serial(promote_surf)
+            }
         } else if r.opcode == vein.proto.REQ_XWAYLAND_SURFACE_V1_DESTROY {
-            rt.xw.xw_surfaces.retain { s => s.xw_surf_obj != r.obj_id }
+            rt.remove_xw_surface_obj(r.obj_id)
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
     }
 
-    // Focus-gated zwp_xwayland_keyboard_grab_v1
+    // Focus-gated & lock-gated zwp_xwayland_keyboard_grab_v1
     if r.iface_idx == vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD {
+            if rt.is_session_locked(state) {
+                return true
+            }
             let surf_id = r.args[1].obj_id
             let allow = false
             if rt.x11wm is .Some(wm) {
                 if wm.focus is .X11 { window } {
                     for wi in 0..wm.windows.len() {
+                        if !wm.windows[wi].mapped {
+                            continue
+                        }
                         let wsurf = if wm.windows[wi].wl_surface_serial != 0u64 {
-                            rt.xw.surface_by_serial.lookup(wm.windows[wi].wl_surface_serial) ?? wm.windows[wi].wl_surface_id
+                            let resolved = rt.resolve_xw_surface_for_serial(wm.windows[wi].wl_surface_serial)
+                            if resolved != 0u64 { resolved } else { wm.windows[wi].wl_surface_id }
                         } else {
                             wm.windows[wi].wl_surface_id
                         }
@@ -759,13 +2241,11 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
                             break
                         }
                     }
-                    if !allow && rt.xw.last_kbd_surface == surf_id {
-                        allow = true
-                    }
                 }
             }
-            if allow {
+            if allow && r.new_obj_id != 0u64 {
                 rt.handlers.input_ext.xw_grabs.push(vein.handlers.XwKeyboardGrabRecord { obj_id: r.new_obj_id, surface_id: surf_id })
+                rt.handlers.input_ext.xw_grab_clients.insert(r.new_obj_id, r.client_id)
                 rt.send_wl_kbd_focus(surf_id)
             }
         } else if r.opcode == vein.proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_DESTROY {
@@ -774,11 +2254,12 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         return true
     }
 
-    // Pointer lock & confinement (games, SDL, XWayland XGrabPointer, xwayland-warp-hint)
+    // Pointer lock & confinement (Viewport policy parity)
     if r.iface_idx == vein.proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1 {
         if r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER
             || r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER {
             let surf_id = r.args[1].obj_id
+            let reg_id = r.args[3].obj_id
             let locked = r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER
             let lifetime = r.args[4].u
             let already = false
@@ -793,82 +2274,48 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
                 rt.display.flush()
                 return true
             }
-            artery.sys.log_err("pointer: a client asked for a ${if locked { "pointer lock" } else { "pointer confinement" }} (surface $surf_id)")
-            if rt.xw.locked_pointer_active && rt.xw.locked_pointer_obj != 0u64 && rt.xw.locked_pointer_obj != r.new_obj_id {
-                vein.wl.post_event(rt.xw.locked_pointer_obj, vein.proto.EV_ZWP_LOCKED_POINTER_V1_UNLOCKED, [], [])
-                rt.xw.locked_pointer_active = false
+            // Resolve initial activation region passed at creation time (later set_region stays double-buffered).
+            if reg_id != 0u64 {
+                rt.commit_pointer_constraint_regions(surf_id)
             }
-            if rt.xw.confined_pointer_active && rt.xw.confined_pointer_obj != 0u64 && rt.xw.confined_pointer_obj != r.new_obj_id {
-                vein.wl.post_event(rt.xw.confined_pointer_obj, vein.proto.EV_ZWP_CONFINED_POINTER_V1_UNCONFINED, [], [])
-                rt.xw.confined_pointer_active = false
-            }
-            if surf_id != 0u64 {
-                if rt.pointer_wl_surface != surf_id {
-                    if rt.pointer_wl_surface != 0u64 {
-                        let old_surf = rt.pointer_wl_surface
-                        let ser_l = rt.next_wl_serial
-                        rt.next_wl_serial += 1u32
-                        for pi in 0..rt.wl_pointers.len() {
-                            let p = rt.wl_pointers[pi]
-                            if rt.entered_pointers.get_cloned(p) == .Some(old_surf) {
-                                vein.wl.post_event(p, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.obj(old_surf)], [])
-                                vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
-                                let _ = rt.entered_pointers.remove(p)
-                            }
-                        }
-                    }
-                    rt.pointer_wl_surface = surf_id
-                }
-                let lx: f64 = 0.0
-                let ly: f64 = 0.0
-                for vi in 0..state.views.items.len() {
-                    let cv = state.views.items[vi]
-                    if cv.surface_id == surf_id && cv.box_rect.width > 0i32 && cv.box_rect.height > 0i32 {
-                        let rx = cv.box_rect.x.to_f64()
-                        let ry = cv.box_rect.y.to_f64()
-                        let rw = cv.box_rect.width.to_f64()
-                        let rh = cv.box_rect.height.to_f64()
-                        let raw_lx = state.input.pointer_x - rx
-                        let raw_ly = state.input.pointer_y - ry
-                        lx = if raw_lx < 0.0 { 0.0 } else if raw_lx >= rw { rw - 1.0 } else { raw_lx }
-                        ly = if raw_ly < 0.0 { 0.0 } else if raw_ly >= rh { rh - 1.0 } else { raw_ly }
-                        break
-                    }
-                }
-                let pcid = vein.VeinSys.wl_obj_client(surf_id)
-                let fx = (lx * 256.0).to_i32()
-                let fy = (ly * 256.0).to_i32()
-                if pcid != 0u64 {
-                    for pi in 0..rt.wl_pointers.len() {
-                        let p = rt.wl_pointers[pi]
-                        if rt.ptr_clients.get_cloned(p) == .Some(pcid) && rt.entered_pointers.get_cloned(p) != .Some(surf_id) {
-                            let ser_e = rt.next_wl_serial
-                            rt.next_wl_serial += 1u32
-                            vein.wl.post_event(
-                                p,
-                                vein.proto.EV_WL_POINTER_ENTER,
-                                [vein.wl.RawArg.uint(ser_e), vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)],
-                                []
-                            )
-                            vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
-                            rt.entered_pointers.insert(p, surf_id)
-                        }
-                    }
+            let allow = false
+            for pc in rt.handlers.input_ext.pointer_constraints {
+                if pc.obj_id == r.new_obj_id {
+                    allow = rt.may_activate_constraint(state, pc)
+                    break
                 }
             }
+            let kind = if locked { "lock" } else { "confine" }
+            let over_s = if rt.pointer_wl_surface == surf_id { "over" } else { "not over" }
+            let res_s = if allow { "allowed" } else { "refused" }
+            artery.sys.log_err("pointer: a client asked for a $kind, and the cursor is $over_s it; activation $res_s")
+            if !allow {
+                rt.display.flush()
+                return true
+            }
+            // Deactivate any previously active different constraint cleanly via input_ext state machine.
+            let prev_active: Vec<u64> = []
+            for pc in rt.handlers.input_ext.pointer_constraints {
+                if pc.active && pc.obj_id != r.new_obj_id {
+                    prev_active.push(pc.obj_id)
+                }
+            }
+            for pid in prev_active {
+                rt.deactivate_constraint(mut state, pid, false)
+            }
+            rt.handlers.input_ext.set_constraint_active(r.new_obj_id, true)
             if locked {
                 rt.xw.locked_pointer_obj = r.new_obj_id
                 rt.xw.locked_pointer_surface = surf_id
                 rt.xw.locked_pointer_active = true
                 rt.xw.locked_pointer_lifetime = lifetime
+                rt.xw.active_lock_client_id = r.client_id
                 rt.xw.has_locked_hint = false
-                vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWP_LOCKED_POINTER_V1_LOCKED, [], [])
             } else {
                 rt.xw.confined_pointer_obj = r.new_obj_id
                 rt.xw.confined_pointer_surface = surf_id
                 rt.xw.confined_pointer_active = true
                 rt.xw.confined_pointer_lifetime = lifetime
-                vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWP_CONFINED_POINTER_V1_CONFINED, [], [])
             }
             rt.display.flush()
             return true
@@ -876,46 +2323,99 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         return false
     }
     if r.iface_idx == vein.proto.IFACE_WP_POINTER_WARP_V1 {
+        if r.opcode == vein.proto.REQ_WP_POINTER_WARP_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+            return true
+        }
         if r.opcode == vein.proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER {
+            if r.arg_count < 5u32 {
+                return true
+            }
+            if rt.is_session_locked(state) || rt.is_overview_active(state) {
+                return true
+            }
             let surf_id = r.args[0].obj_id
-            let wx = r.args[2].fixed_raw.to_f64() / 256.0
-            let wy = r.args[3].fixed_raw.to_f64() / 256.0
-            for vi in 0..state.views.items.len() {
-                let cv = state.views.items[vi]
-                if cv.surface_id == surf_id && cv.mapped && cv.visible && !cv.minimized {
-                    let gx = cv.box_rect.x.to_f64() + wx
-                    let gy = cv.box_rect.y.to_f64() + wy
-                    let max_x = rt.fb_width.to_f64() - 1.0
-                    let max_y = rt.fb_height.to_f64() - 1.0
-                    state.input.pointer_x = if gx < 0.0 { 0.0 } else if gx > max_x { max_x } else { gx }
-                    state.input.pointer_y = if gy < 0.0 { 0.0 } else if gy > max_y { max_y } else { gy }
-                    rt.xw.cursor_pos_dirty = true
-                    if !rt.xw.locked_pointer_active {
-                        let pcid = vein.VeinSys.wl_obj_client(surf_id)
-                        let fx = r.args[2].fixed_raw
-                        let fy = r.args[3].fixed_raw
-                        for pi in 0..rt.wl_pointers.len() {
-                            let p = rt.wl_pointers[pi]
-                            if pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(pcid) && rt.entered_pointers.get_cloned(p) == .Some(surf_id) {
-                                vein.wl.post_event(
-                                    p,
-                                    vein.proto.EV_WL_POINTER_MOTION,
-                                    [vein.wl.RawArg.uint(now_ms.to_u32()), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)],
-                                    []
-                                )
-                                vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
-                            }
-                        }
-                        rt.display.flush()
+            let ptr_obj = r.args[1].obj_id
+            let raw_fx = r.args[2].fixed_raw
+            let raw_fy = r.args[3].fixed_raw
+            let enter_serial = r.args[4].u
+            if surf_id == 0u64 || rt.pointer_wl_surface != surf_id {
+                return true
+            }
+            let pcid = vein.VeinSys.wl_obj_client(surf_id)
+            if pcid != 0u64 && r.client_id != 0u64 && pcid != r.client_id {
+                return true
+            }
+            if ptr_obj != 0u64 {
+                if rt.entered_pointers.get_cloned(ptr_obj) is .Some(entered) {
+                    if entered != surf_id {
+                        return true
                     }
-                    break
                 }
             }
+            if !rt.warp_serial_valid(ptr_obj, r.client_id, enter_serial) {
+                return true
+            }
+            if rt.is_surface_or_root_constrained_active(surf_id) {
+                return true
+            }
+            let wx = raw_fx.to_f64() / 256.0
+            let wy = raw_fy.to_f64() / 256.0
+            if !is_finite_f64(wx) || !is_finite_f64(wy) {
+                return true
+            }
+            let .Some((sw, sh)) = rt.committed_surface_size(surf_id) else {
+                return true
+            }
+            if sw <= 0i32 || sh <= 0i32 || wx < 0.0 || wy < 0.0 || wx >= sw.to_f64() || wy >= sh.to_f64() {
+                return true
+            }
+            let .Some((ox, oy, scale)) = rt.surface_layout_placement(state, surf_id) else {
+                return true
+            }
+            let raw_gx = ox + wx * scale
+            let raw_gy = oy + wy * scale
+            let (gx, gy) = rt.clamp_to_outputs(state.input.pointer_x, state.input.pointer_y, raw_gx, raw_gy)
+            let hit = rt.surface_under_point(state, gx, gy)
+            let root = rt.owning_root_surface(surf_id)
+            let unoccluded = hit == surf_id || (rt.compositor.subcompositor.is_subsurface(surf_id) && hit == root)
+            if !unoccluded {
+                return true
+            }
+            state.input.pointer_x = gx
+            state.input.pointer_y = gy
+            rt.xw.last_pointer_x = wx
+            rt.xw.last_pointer_y = wy
+            rt.xw.cursor_pos_dirty = true
+            state.needs_render = true
+            rt.sync_hw_cursor_pos(state)
+            let sent = false
+            for p in rt.wl_pointers {
+                let is_target = (ptr_obj != 0u64 && p == ptr_obj)
+                    || (pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(pcid) && rt.entered_pointers.get_cloned(p) == .Some(surf_id))
+                if is_target {
+                    vein.wl.post_event(
+                        p,
+                        vein.proto.EV_WL_POINTER_MOTION,
+                        [vein.wl.RawArg.uint(now_ms.to_u32()), vein.wl.RawArg.fixed_raw(raw_fx), vein.wl.RawArg.fixed_raw(raw_fy)],
+                        []
+                    )
+                    if vein.VeinSys.wl_obj_version(p) >= 5u32 {
+                        vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    }
+                    sent = true
+                }
+            }
+            if sent {
+                rt.display.flush()
+            }
+            return true
         }
-        return false
+        return true
     }
     if r.iface_idx == vein.proto.IFACE_ZWP_CONFINED_POINTER_V1 {
         if r.opcode == vein.proto.REQ_ZWP_CONFINED_POINTER_V1_DESTROY {
+            let _ = rt.xw.defunct_oneshot_constraints.remove(r.obj_id)
             if rt.xw.confined_pointer_obj == r.obj_id {
                 rt.xw.confined_pointer_active = false
                 rt.xw.confined_pointer_obj = 0u64
@@ -923,45 +2423,88 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
             }
             return false
         }
+        // Let input_ext stage SET_REGION double-buffered until wl_surface.commit.
         return false
     }
     if r.iface_idx == vein.proto.IFACE_ZWP_LOCKED_POINTER_V1 {
         if r.opcode == vein.proto.REQ_ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT {
+            let active_lock_idx: Option<u64> = .None
+            let surf_id: u64 = 0u64
+            for i in 0..rt.handlers.input_ext.pointer_constraints.len() {
+                let pc = rt.handlers.input_ext.pointer_constraints[i]
+                if pc.obj_id == r.obj_id && pc.locked && pc.active {
+                    active_lock_idx = .Some(i)
+                    surf_id = pc.surface_id
+                    break
+                }
+            }
+            let .Some(li) = active_lock_idx else {
+                return true
+            }
             let hx = r.args[0].fixed_raw.to_f64() / 256.0
             let hy = r.args[1].fixed_raw.to_f64() / 256.0
-            rt.xw.locked_hint_x = hx
-            rt.xw.locked_hint_y = hy
-            rt.xw.has_locked_hint = true
+            if rt.hint_target(state, surf_id, hx, hy, state.input.pointer_x, state.input.pointer_y) is .Some((tx, ty)) {
+                rt.handlers.input_ext.pointer_constraints[li].hint_x = hx
+                rt.handlers.input_ext.pointer_constraints[li].hint_y = hy
+                rt.handlers.input_ext.pointer_constraints[li].has_hint = true
+                if rt.xw.locked_pointer_obj == r.obj_id {
+                    rt.xw.locked_hint_x = hx
+                    rt.xw.locked_hint_y = hy
+                    rt.xw.has_locked_hint = true
+                }
+                // Pin silently without emitting wl_pointer.motion.
+                state.input.pointer_x = tx
+                state.input.pointer_y = ty
+                rt.xw.last_pointer_x = hx
+                rt.xw.last_pointer_y = hy
+                rt.xw.cursor_pos_dirty = true
+                state.needs_render = true
+            }
             return true
         }
         if r.opcode == vein.proto.REQ_ZWP_LOCKED_POINTER_V1_DESTROY {
-            let had_hint = rt.xw.has_locked_hint
-            let hx = rt.xw.locked_hint_x
-            let hy = rt.xw.locked_hint_y
-            let surf = rt.xw.locked_pointer_surface
+            let had_hint = false
+            let hx: f64 = 0.0
+            let hy: f64 = 0.0
+            let surf: u64 = 0u64
+            let was_active_lock = false
+            for pc in rt.handlers.input_ext.pointer_constraints {
+                if pc.obj_id == r.obj_id {
+                    surf = pc.surface_id
+                    was_active_lock = pc.locked && pc.active
+                    if pc.has_hint {
+                        had_hint = true
+                        hx = pc.hint_x
+                        hy = pc.hint_y
+                    }
+                    break
+                }
+            }
+            if !had_hint && rt.xw.locked_pointer_obj == r.obj_id && rt.xw.has_locked_hint {
+                had_hint = true
+                hx = rt.xw.locked_hint_x
+                hy = rt.xw.locked_hint_y
+                if surf == 0u64 {
+                    surf = rt.xw.locked_pointer_surface
+                }
+                if rt.xw.locked_pointer_active {
+                    was_active_lock = true
+                }
+            }
+            let _ = rt.xw.defunct_oneshot_constraints.remove(r.obj_id)
             if rt.xw.locked_pointer_obj == r.obj_id {
                 rt.xw.locked_pointer_active = false
                 rt.xw.locked_pointer_obj = 0u64
                 rt.xw.locked_pointer_surface = 0u64
                 rt.xw.has_locked_hint = false
+                rt.xw.active_lock_client_id = 0u64
             }
-            // Restore pointer silently to surface-local hint (no synthetic motion!).
-            if had_hint {
-                for vi in 0..state.views.items.len() {
-                    if state.views.items[vi].surface_id == surf {
-                        let gx = state.views.items[vi].box_rect.x.to_f64() + hx
-                        let gy = state.views.items[vi].box_rect.y.to_f64() + hy
-                        state.input.pointer_x = gx
-                        state.input.pointer_y = gy
-                        rt.xw.last_pointer_x = hx
-                        rt.xw.last_pointer_y = hy
-                        rt.xw.cursor_pos_dirty = true
-                        break
-                    }
-                }
+            if was_active_lock && had_hint {
+                rt.apply_hint_if_active_lock(mut state, r.obj_id, surf, true, hx, hy)
             }
             return false
         }
+        // Let input_ext stage SET_REGION double-buffered until wl_surface.commit.
         return false
     }
 
@@ -1134,6 +2677,7 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
             }
             if v.is_x11 && v.x11_win != 0u32 && v.surface_id != 0u64 {
                 rt.send_wl_kbd_focus(v.surface_id)
+                rt.focused_wl_surface = v.surface_id
             }
         }
         return
@@ -1147,23 +2691,24 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
         let dx = px - old_x
         let dy = py - old_y
         if rt.xw.locked_pointer_active {
-            // Forward relative motion to Xwayland's warp emulator while locked.
-            for ri in 0..rt.handlers.input_ext.relative_pointers.len() {
-                let rp = rt.handlers.input_ext.relative_pointers[ri]
-                let ut_hi = (now_ms / 1000u64).to_u32()
-                let ut_lo = ((now_ms % 1000u64) * 1000u64).to_u32()
-                let fx = (dx * 256.0).to_i32()
-                let fy = (dy * 256.0).to_i32()
-                vein.wl.post_event(rp, vein.proto.EV_ZWP_RELATIVE_POINTER_V1_RELATIVE_MOTION, [
-                    vein.wl.RawArg.uint(ut_hi),
-                    vein.wl.RawArg.uint(ut_lo),
-                    vein.wl.RawArg.fixed_raw(fx),
-                    vein.wl.RawArg.fixed_raw(fy),
-                    vein.wl.RawArg.fixed_raw(fx),
-                    vein.wl.RawArg.fixed_raw(fy),
-                ], [])
+            // Forward relative motion only to the locked/focused client (never broadcast).
+            let fsurf = if rt.xw.locked_pointer_surface != 0u64 {
+                rt.xw.locked_pointer_surface
+            } else {
+                rt.focused_wl_surface
             }
-            rt.display.flush()
+            let fcid = xw_surface_client_id(rt, fsurf)
+            if fcid != 0u64 {
+                let time_us = now_ms * 1000u64
+                rt.handlers.input_ext.send_relative_motion(fcid, time_us, dx, dy, dx, dy)
+                for pi in 0..rt.wl_pointers.len() {
+                    let p = rt.wl_pointers[pi]
+                    if rt.ptr_clients.get_cloned(p) == .Some(fcid) && vein.VeinSys.wl_obj_version(p) >= 5u32 {
+                        vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    }
+                }
+                rt.display.flush()
+            }
             return
         }
         // Hit-test topmost mapped view under pointer.
@@ -1310,8 +2855,15 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
     }
 }
 
-/// Drain X11 selection changes (XFixes + SelectionNotify + INCR) into Wayland offers.
+/// Drain X11 selection changes (XFixes + SelectionNotify + INCR), prune stale keyboard grabs,
+/// and sync closed/re-parented/updated X11 foreign-toplevel handles.
 pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    let parent_changes: Vec<(u32, u32)> = []
+    let props_changes: Vec<u32> = []
+    let props_windows: Vec<vein.xwayland.X11WindowState> = []
+    let dead_xwins: Vec<u32> = []
+    let focus_win: u32 = 0u32
+
     if rt.x11wm is .Some(wm_in) {
         let clip_changed = wm_in.selection.x11_clipboard_changed
         let clip_cleared = wm_in.selection.x11_clipboard_cleared
@@ -1321,8 +2873,13 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.Vei
         let prim_cleared = wm_in.selection.x11_primary_cleared
         let prim_bytes = wm_in.selection.x11_primary_bytes.clone()
         let prim_mimes = wm_in.selection.x11_primary_mimes.clone()
+        let had_parents = !wm_in.pending_parent_changes.is_empty()
+        let had_props = !wm_in.pending_props_changes.is_empty()
+        if wm_in.focus is .X11 { window } {
+            focus_win = window
+        }
 
-        if clip_changed || clip_cleared || prim_changed || prim_cleared {
+        if clip_changed || clip_cleared || prim_changed || prim_cleared || had_parents || had_props {
             let taken = rt.x11wm.clone()
             rt.x11wm = .None
             if taken is .Some(wmc) {
@@ -1331,6 +2888,20 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.Vei
                 wm.selection.x11_clipboard_cleared = false
                 wm.selection.x11_primary_changed = false
                 wm.selection.x11_primary_cleared = false
+                parent_changes = std.mem.take(mut wm.pending_parent_changes)
+                props_changes = std.mem.take(mut wm.pending_props_changes)
+                let seen_props: Set<u32> = Set.new()
+                for pwin in props_changes {
+                    if !seen_props.insert(pwin) {
+                        continue
+                    }
+                    for xw in wm.windows {
+                        if xw.x11_win == pwin {
+                            props_windows.push(xw.clone())
+                            break
+                        }
+                    }
+                }
                 rt.x11wm = .Some(move wm)
             }
             if clip_changed {
@@ -1352,51 +2923,98 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.Vei
                 rt.broadcast_wl_offer(true, [], true, true)
             }
         }
+        // Detect any tracked X11 window that has been unmapped or destroyed.
+        if rt.x11wm is .Some(wm_chk) {
+            for xid in rt.xw.ft_handles_by_xwin.keys_view() {
+                let live = false
+                for xw in wm_chk.windows {
+                    if xw.x11_win == xid && xw.mapped {
+                        live = true
+                        break
+                    }
+                }
+                if !live {
+                    dead_xwins.push(xid)
+                }
+            }
+        }
+    } else {
+        for xid in rt.xw.ft_handles_by_xwin.keys_view() {
+            dead_xwins.push(xid)
+        }
     }
+
+    for xid in dead_xwins {
+        rt.prune_xw_window_closed(xid, 0u64)
+    }
+    for pair in parent_changes {
+        let child_wid = 0x1000_0000u64 + pair.0.to_u64()
+        let parent_wid: u64 = if pair.1 != 0u32 && pair.1 != pair.0 {
+            0x1000_0000u64 + pair.1.to_u64()
+        } else {
+            0u64
+        }
+        rt.handlers.foreign_toplevel.sync_window_parent(child_wid, parent_wid)
+    }
+    for xw in props_windows {
+        if xw.mapped && !xw.override_redirect {
+            let resolved = if xw.wl_surface_serial != 0u64 {
+                rt.resolve_xw_surface_for_serial(xw.wl_surface_serial)
+            } else {
+                0u64
+            }
+            let xw_sync = xw.clone()
+            if resolved != 0u64 {
+                xw_sync.wl_surface_id = resolved
+            }
+            rt.sync_ft_handle_for_x11(xw_sync, focus_win == xw.x11_win)
+        }
+    }
+    rt.prune_stale_xw_keyboard_grabs()
 }
 
 pub fn ArteryRuntime.sync_ft_handle_for_x11(mut rt: ArteryRuntime, xw: vein.xwayland.X11WindowState, is_focused: bool) needs { vein.VeinSys } {
-    let win = vein.desktop.Window.new_x11(0x1000_0000u64 + xw.x11_win.to_u64(), xw.x11_win, xw.x, xw.y, xw.width, xw.height)
-    win.surface_id = xw.wl_surface_id
+    let win_id = 0x1000_0000u64 + xw.x11_win.to_u64()
+    if !xw.mapped {
+        let surf = if xw.wl_surface_serial != 0u64 {
+            let resolved = rt.resolve_xw_surface_for_serial(xw.wl_surface_serial)
+            if resolved != 0u64 { resolved } else { xw.wl_surface_id }
+        } else {
+            xw.wl_surface_id
+        }
+        rt.prune_xw_window_closed(xw.x11_win, surf)
+        rt.display.flush()
+        return
+    }
+
+    let win = vein.desktop.Window.new_x11(win_id, xw.x11_win, xw.x, xw.y, xw.width, xw.height)
+    win.surface_id = if xw.wl_surface_serial != 0u64 {
+        let resolved = rt.resolve_xw_surface_for_serial(xw.wl_surface_serial)
+        if resolved != 0u64 { resolved } else { xw.wl_surface_id }
+    } else {
+        xw.wl_surface_id
+    }
     win.title = xw.title.clone()
     win.app_id = xw.app_id.clone()
-    win.mapped = xw.mapped
+    win.mapped = true
     win.fullscreen = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
     win.maximized = (xw.state_flags & (vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ)) != 0u32
     win.minimized = (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32
     win.activated = is_focused && !win.minimized
-
-    let existing_opt = rt.xw.ft_handles_by_xwin.get_cloned(xw.x11_win)
-    let handles: Vec<u64> = existing_opt ?? []
-    // Ensure every currently bound wlr_foreign_toplevel_manager has a handle for this X11 window.
-    for mi in 0..rt.handlers.foreign_toplevel.wlr_managers.len() {
-        let mgr = rt.handlers.foreign_toplevel.wlr_managers[mi]
-        let cid = vein.VeinSys.wl_obj_client(mgr)
-        let already = false
-        for hi in 0..handles.len() {
-            if vein.VeinSys.wl_obj_client(handles[hi]) == cid {
-                already = true
-                break
-            }
-        }
-        if !already {
-            let h = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, 3u32)
-            if h != 0u64 {
-                vein.wl.post_event(mgr, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_TOPLEVEL, [vein.wl.RawArg.obj(h)], [])
-                handles.push(h)
-                rt.handlers.foreign_toplevel.handles.push(vein.handlers.ForeignToplevelHandle { obj_id: h, window_id: win.id, is_ext: false })
-            }
-        }
+    win.parent_id = if xw.transient_for != 0u32 && xw.transient_for != xw.x11_win {
+        0x1000_0000u64 + xw.transient_for.to_u64()
+    } else {
+        0u64
     }
-    for hi in 0..handles.len() {
-        vein.handlers.ForeignToplevelState.sync_window_to_handle(handles[hi], false, win)
-    }
-    rt.xw.ft_handles_by_xwin.insert(xw.x11_win, move handles)
 
-    // Keep space.windows synced too so late-binding watchers see X11 windows!
+    let was_tracked = rt.xw.ft_handles_by_xwin.contains(xw.x11_win)
+    let prev_parent_id: u64 = 0u64
+    // Keep space.windows synced so late-binding watchers see X11 windows and parent links.
     let found_sw = false
     for si in 0..rt.space.windows.len() {
         if rt.space.windows[si].id == win.id {
+            prev_parent_id = rt.space.windows[si].parent_id
+            rt.space.windows[si].surface_id = win.surface_id
             rt.space.windows[si].title = win.title.clone()
             rt.space.windows[si].app_id = win.app_id.clone()
             rt.space.windows[si].mapped = win.mapped
@@ -1404,158 +3022,37 @@ pub fn ArteryRuntime.sync_ft_handle_for_x11(mut rt: ArteryRuntime, xw: vein.xway
             rt.space.windows[si].maximized = win.maximized
             rt.space.windows[si].minimized = win.minimized
             rt.space.windows[si].activated = win.activated
+            rt.space.windows[si].parent_id = win.parent_id
             found_sw = true
             break
         }
     }
     if !found_sw {
-        rt.space.windows.push(move win)
+        rt.space.windows.push(win.clone())
     }
+
+    // Use ForeignToplevelState so both ext_foreign_toplevel_list_v1 and
+    // zwlr_foreign_toplevel_management_v1 maintain tracked handle_records (enabling parent events).
+    if was_tracked {
+        rt.handlers.foreign_toplevel.notify_window_changed(win)
+    }
+    rt.handlers.foreign_toplevel.notify_window_mapped(win)
+    if prev_parent_id != win.parent_id {
+        rt.handlers.foreign_toplevel.sync_window_parent(win.id, win.parent_id)
+    }
+
+    provide { std.mem.Arena } {
+        let ca = std.ffi.CStr.from_str(win.app_id) catch { std.Malformed { .. } => c"" }
+        let ct = std.ffi.CStr.from_str(win.title) catch { std.Malformed { .. } => c"" }
+        vein.VeinSys.wl_upsert_toplevel_snap(rt.display.handle, win.id, ca, ct)
+    }
+
+    let handles: Vec<u64> = []
+    for h in rt.handlers.foreign_toplevel.handles {
+        if h.window_id == win.id && !h.is_ext {
+            handles.push(h.obj_id)
+        }
+    }
+    rt.xw.ft_handles_by_xwin.insert(xw.x11_win, move handles)
     rt.display.flush()
-}
-
-/// Initialize D-Bus RemoteDesktop portal frontend/backend watch when session bus is connected.
-pub fn ArteryRuntime.init_dbus_portal(mut rt: ArteryRuntime) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys } {
-    if rt.xw.dbus_portal_inited {
-        return
-    }
-    if rt.dbus_session is .Some(dc) {
-        rt.xw.dbus_portal_inited = true
-        let _ = provide { std.mem.Arena } {
-            let _ = dc.request_name("org.freedesktop.impl.portal.desktop.viewport", artery.services.name_flags()) catch { std.Malformed { .. } => 0i32 }
-            let _ = dc.add_match("type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'") catch { std.Malformed { .. } => false }
-            let _ = dc.add_match("type='method_call',path='/org/freedesktop/portal/desktop'") catch { std.Malformed { .. } => false }
-            let enc = artery.services.TlvEncoder.new()
-            enc.push_str(artery.services.PORTAL_FRONTEND_NAME)
-            let rep_opt = try {
-                Option<artery.services.DbusMessage>.Some(dc.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", enc, 500i32)?)
-            } catch {
-                _ => Option<artery.services.DbusMessage>.None
-            }
-            if rep_opt is .Some(rep) {
-                if rep.kind == artery.services.EVENT_REPLY {
-                    let dec = artery.services.TlvDecoder.new(rep.body.clone())
-                    let owner = dec.read_str() catch { std.Malformed { .. } => "" }
-                    if !owner.is_empty() {
-                        rt.xw.portal_frontend_seen = true
-                        rt.xw.remote_desktop.frontend_owner = owner.clone()
-                        artery.sys.log_err("the portal frontend is now $owner")
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Handle a single org.freedesktop.impl.portal.RemoteDesktop method call (fail-closed when headless).
-pub fn handle_remote_desktop_call(
-    dc: artery.services.DbusConn,
-    msg: artery.services.DbusMessage,
-) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena } {
-    if msg.member == "CreateSession" {
-        let enc = artery.services.TlvEncoder.new()
-        enc.push_u32(artery.services.PORTAL_RESPONSE_SUCCESS)
-        enc.push_empty_array("{sv}")
-        let _ = dc.send_reply(msg.sender, msg.serial, enc) catch { std.Malformed { .. } => false }
-    } else if msg.member == "SelectDevices" {
-        let wanted: u32 = 3u32
-        let dec = artery.services.TlvDecoder.new(msg.body.clone())
-        let _req = dec.read_str() catch { std.Malformed { .. } => "" }
-        let _sess = dec.read_str() catch { std.Malformed { .. } => "" }
-        let _app = dec.read_str() catch { std.Malformed { .. } => "" }
-        if (try { Option<(str, u32)>.Some(dec.enter_array()?) } catch { std.Malformed { .. } => Option<(str, u32)>.None }) is .Some(arr_info) {
-            for _ in 0..arr_info.1 {
-                let ok_d = try { dec.enter_dict()?; true } catch { std.Malformed { .. } => false }
-                if !ok_d { break }
-                let k = dec.read_str() catch { std.Malformed { .. } => "" }
-                let _sig = dec.enter_variant() catch { std.Malformed { .. } => "" }
-                if k == "types" {
-                    wanted = dec.read_u32() catch { std.Malformed { .. } => wanted }
-                } else {
-                    break
-                }
-            }
-        }
-        artery.sys.log_err("remote desktop: select devices $wanted")
-        let offered = artery.services.shape_grant(wanted, false)
-        if wanted == (artery.services.DEVICE_KEYBOARD | artery.services.DEVICE_POINTER)
-            && offered == artery.services.DEVICE_POINTER {
-            artery.sys.log_err("asked for the keyboard, mouse and is being offered the mouse")
-        }
-        let enc = artery.services.TlvEncoder.new()
-        enc.push_u32(artery.services.PORTAL_RESPONSE_SUCCESS)
-        enc.push_empty_array("{sv}")
-        let _ = dc.send_reply(msg.sender, msg.serial, enc) catch { std.Malformed { .. } => false }
-    } else if msg.member == "Start" {
-        artery.sys.log_err("no desktop page is drawing, so refusing")
-        let enc = artery.services.TlvEncoder.new()
-        enc.push_u32(artery.services.PORTAL_RESPONSE_FAILED)
-        enc.push_empty_array("{sv}")
-        let _ = dc.send_reply(msg.sender, msg.serial, enc) catch { std.Malformed { .. } => false }
-    } else {
-        let _ = dc.send_error(msg.sender, msg.serial, "org.freedesktop.DBus.Error.AccessDenied", "refused") catch { std.Malformed { .. } => false }
-    }
-}
-
-/// Poll D-Bus session events for RemoteDesktop portal requests (fail-closed when headless!).
-pub fn ArteryRuntime.poll_dbus_portal(mut rt: ArteryRuntime) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys } {
-    if rt.dbus_session is .Some(dc) {
-        let _ = dc.dispatch(0i32)
-        loop {
-            let msg_opt = dc.poll_event()
-            let msg = match msg_opt {
-                .Some(m) => m
-                .None => break,
-            }
-            if msg.kind == artery.services.EVENT_SIGNAL && msg.member == "NameOwnerChanged" {
-                let dec = artery.services.TlvDecoder.new(msg.body.clone())
-                let name = dec.read_str() catch { std.Malformed { .. } => "" }
-                let _old = dec.read_str() catch { std.Malformed { .. } => "" }
-                let new_owner = dec.read_str() catch { std.Malformed { .. } => "" }
-                if name == artery.services.PORTAL_FRONTEND_NAME && !new_owner.is_empty() {
-                    rt.xw.portal_frontend_seen = true
-                    rt.xw.remote_desktop.frontend_owner = new_owner.clone()
-                    artery.sys.log_err("the portal frontend is now $new_owner")
-                }
-                continue
-            }
-            if msg.kind != artery.services.EVENT_METHOD_CALL {
-                continue
-            }
-            if msg.iface == "org.freedesktop.DBus.Properties" {
-                let dec = artery.services.TlvDecoder.new(msg.body.clone())
-                let iface = dec.read_str() catch { std.Malformed { .. } => "" }
-                if msg.member == "Get" {
-                    let prop = dec.read_str() catch { std.Malformed { .. } => "" }
-                    let enc = artery.services.TlvEncoder.new()
-                    if iface == artery.services.REMOTE_DESKTOP_IFACE && prop == "AvailableDeviceTypes" {
-                        enc.push_variant_u32(artery.services.ALL_DEVICES)
-                    } else if prop == "version" {
-                        enc.push_variant_u32(if iface == artery.services.SCREENCAST_IFACE { 4u32 } else { 2u32 })
-                    } else if iface == artery.services.SCREENCAST_IFACE && prop == "AvailableSourceTypes" {
-                        enc.push_variant_u32(3u32)
-                    } else if iface == artery.services.SCREENCAST_IFACE && prop == "AvailableCursorModes" {
-                        enc.push_variant_u32(7u32)
-                    } else {
-                        enc.push_variant_u32(0u32)
-                    }
-                    let _ = provide { std.mem.Arena } {
-                        let _ = dc.send_reply(msg.sender, msg.serial, enc) catch { std.Malformed { .. } => false }
-                    }
-                } else {
-                    let enc = artery.services.TlvEncoder.new()
-                    enc.push_empty_array("{sv}")
-                    let _ = provide { std.mem.Arena } {
-                        let _ = dc.send_reply(msg.sender, msg.serial, enc) catch { std.Malformed { .. } => false }
-                    }
-                }
-                continue
-            }
-            if msg.iface == artery.services.REMOTE_DESKTOP_IFACE {
-                let _ = provide { std.mem.Arena } {
-                    handle_remote_desktop_call(dc, msg)
-                }
-            }
-        }
-    }
 }

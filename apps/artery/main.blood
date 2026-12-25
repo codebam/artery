@@ -404,6 +404,14 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     // Connect session D-Bus when DBUS_SESSION_BUS_ADDRESS is set (fail-soft).
     rt.try_connect_dbus()
     artery.runtime_dbus.on_dbus_connected(mut rt, mut state, cfg_path.clone())
+    let sys_fd = artery.runtime_dbus.system_bus_fd(rt.dbus_state)
+    if sys_fd >= 0i32 {
+        rt.sys_bus_tok = rt.event_loop.register_fd(sys_fd, vein.loop.MASK_IN) catch { _ => 0u64 }
+    }
+    rt.sync_ei_loop_fds()
+    artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
+    rt.sync_portal_cursor_from_config(state)
+    rt.last_portals_locked = state.lock_power.locked || rt.handlers.session_lock.locked
 
     // Launch out-of-process shell (explicit VIEWPORT_SHELL_BIN or sibling artery-shell-<backend>).
     if !opts.no_shell && state.shell.backend != .None {
@@ -471,6 +479,13 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
 
         let wake_retrying = rt.drm_wake_retry_until_ms > now_ms && rt.has_dirty_awake_drm_output()
+        let commit_dl_ms: Option<i32> = if rt.compositor.blockers.next_deadline_ns() is .Some(dl_ns) {
+            let delta_ns = if dl_ns > now_ns { dl_ns - now_ns } else { 0u64 }
+            let dms = (delta_ns + 999_999u64) / 1_000_000u64
+            .Some(if dms > 250u64 { 250i32 } else { dms.to_i32() })
+        } else {
+            .None
+        }
         let poll_ms: i32 = if (state.needs_render && !wake_retrying)
             || !rt.pending_frame_cbs.is_empty() && !rt.all_drm_outputs_blanked()
             || !rt.fifo_deferred.is_empty() && !rt.all_drm_outputs_blanked()
@@ -488,6 +503,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         } else {
             250i32
         }
+        if commit_dl_ms is .Some(cms) {
+            if cms < poll_ms { poll_ms = cms }
+        }
         let loop_events = rt.event_loop.poll(poll_ms) catch {
             _ => []
         }
@@ -499,6 +517,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         let woke_shell_watch = false
         let woke_ipc = false
         let woke_status = false
+        let woke_timer = false
         for i in 0..loop_events.len() {
             let lev = loop_events[i]
             if lev.kind is .Signal {
@@ -508,17 +527,29 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                     break
                 }
             }
+            if lev.kind is .Timer { woke_timer = true }
             if lev.token == rt.xwayland_tok && rt.xwayland_tok != 0u64 { woke_x11 = true }
-            if lev.token == rt.dbus_tok && rt.dbus_tok != 0u64 { woke_dbus = true }
+            if (lev.token == rt.dbus_tok && rt.dbus_tok != 0u64) || (lev.token == rt.sys_bus_tok && rt.sys_bus_tok != 0u64) { woke_dbus = true }
+            for efi in 0..rt.ei_loop_fds.len() {
+                if lev.token == rt.ei_loop_fds[efi].1 {
+                    woke_dbus = true
+                    break
+                }
+            }
             if lev.token == rt.udev_tok && rt.udev_tok != 0u64 { woke_udev = true }
             if lev.token == rt.drm_tok && rt.drm_tok != 0u64 { woke_drm = true }
             if (lev.token == rt.input_tok && rt.input_tok != 0u64) || (lev.token == rt.seat_tok && rt.seat_tok != 0u64) { woke_input = true }
             if lev.token == rt.shell_watch_tok && rt.shell_watch_tok != 0u64 { woke_shell_watch = true }
             if lev.token == rt.ipc_tok && rt.ipc_tok != 0u64 { woke_ipc = true }
             if lev.token == rt.status_tok && rt.status_tok != 0u64 { woke_status = true }
+            let _ = rt.handle_security_context_event(lev.token, lev.events_mask)
         }
         if state.quit_requested {
             break
+        }
+        if woke_timer || rt.compositor.blockers.next_deadline_ns().is_some() {
+            rt.release_time_barriers(mut state, now_ns)
+            rt.sync_commit_timer(now_ns)
         }
 
         // Poll nested host window or DRM/libseat/libinput events.
@@ -534,6 +565,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
         // Dispatch Wayland display events + screencopy readback.
         rt.dispatch_wayland_events(mut state, now_ns)
+        if !rt.handlers.output_mgmt.pending_lease_requests.is_empty() || !rt.handlers.output_mgmt.revoked_lessees.is_empty() {
+            rt.sync_drm_leases()
+        }
         // On DRM, real vblanks flush frame callbacks in poll_drm_flips at exact panel cadence (240Hz/120Hz);
         // keep a 33ms fallback for unmapped/idle clients on DRM, or 16ms for nested/headless.
         // Pause frame callbacks while every DRM output is DPMS-off so the Chromium shell and animated
@@ -584,6 +618,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                         rt.x11wm = .Some(move wm)
                     }
                 }
+                rt.refresh_pointer_constraints(mut state)
             }
             if pair.1.contains("\"view.focus\"") {
                 if state.focused_view_id > 0u32 {
@@ -594,6 +629,21 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                         }
                     }
                 }
+                rt.refresh_pointer_constraints(mut state)
+            }
+            if pair.1.contains("\"shell.overview\"") {
+                if pair.1.contains("\"active\":true") || pair.1.contains("\"open\":true") {
+                    rt.set_overview_active(true)
+                } else if pair.1.contains("\"active\":false") || pair.1.contains("\"open\":false") {
+                    rt.set_overview_active(false)
+                }
+                rt.refresh_pointer_constraints(mut state)
+            }
+            if pair.1.contains("\"output.") {
+                artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
+            }
+            if pair.1.contains("\"config.") {
+                rt.sync_portal_cursor_from_config(state)
             }
             if pair.1.contains("\"launcher.launch\"") {
                 rt.shell_overlay_open = false
@@ -728,6 +778,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                             }
                         }
                     }
+                    rt.refresh_pointer_constraints(mut state)
                     rt.mark_all_outputs_dirty()
                     state.needs_render = true
                 } else {
@@ -770,10 +821,51 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         if woke_dbus || aux_due || !pending.is_empty() {
             artery.runtime_dbus.poll_dbus(mut rt, mut state, now_ms)
         }
+        artery.runtime_dbus.poll_ei_servers(mut rt.dbus_state, now_ms)
+        rt.sync_ei_loop_fds()
+        rt.dispatch_injected_portal_inputs(mut state, now_ms)
+        if artery.runtime_dbus.take_sleep_lock_pending(mut rt.dbus_state) {
+            state.lock_power.lock_before_sleep()
+            let _ = state.capture.reap_on_lock()
+            state.input.release_grabs()
+            rt.handlers.screencopy.reap_all_on_lock()
+            if state.lock_power.lock_owned_by_shell {
+                let gen = state.lock_power.lock_generation
+                state.lock_power.lock_broadcast_generation = gen
+                state.ipc.broadcast("{\"locked\":true,\"generation\":$gen,\"can_unlock\":true,\"can_authenticate\":true,\"type\":\"session.lock\"}", false)
+                if rt.shell_surface_id != 0u64 {
+                    rt.focus_wl_surface(rt.shell_surface_id)
+                }
+            }
+            artery.runtime_dbus.set_portals_locked(mut rt.dbus_state, true)
+            rt.last_portals_locked = true
+            rt.refresh_pointer_constraints(mut state)
+            artery.runtime_dbus.release_sleep_inhibitor(mut rt.dbus_state)
+            rt.mark_all_outputs_dirty()
+            state.needs_render = true
+        }
+        rt.apply_remote_portal_selection()
+        rt.drain_portal_clipboard_reads()
+        let locked_portal_now = state.lock_power.locked || rt.handlers.session_lock.locked
+        if locked_portal_now != rt.last_portals_locked {
+            rt.last_portals_locked = locked_portal_now
+            artery.runtime_dbus.set_portals_locked(mut rt.dbus_state, locked_portal_now)
+            rt.refresh_pointer_constraints(mut state)
+        }
+        if !rt.dbus_state.pending_ic_signals.is_empty()
+            || !rt.dbus_state.pending_shortcut_signals.is_empty()
+            || !rt.dbus_state.pending_setting_signals.is_empty()
+            || !rt.dbus_state.pending_owner_signals.is_empty()
+        {
+            if rt.dbus_session is .Some(dc) {
+                artery.runtime_dbus.flush_queued_portal_signals(mut rt.dbus_state, dc)
+            }
+        }
 
         // Poll --watch-config / --watch-shell live reloads on watch wakeup or periodic fallback.
         if woke_shell_watch || aux_due {
             artery.runtime_dbus.poll_config_watch(mut rt, mut state)
+            rt.sync_portal_cursor_from_config(state)
             rt.poll_shell_watch(mut state, now_ms)
             artery.runtime_lock_clip.poll_config_watch(mut rt.lc, mut state, now_ms)
         }
@@ -797,6 +889,46 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         if now_ms >= last_housekeeping_ms + 16u64 {
             last_housekeeping_ms = now_ms
             state.tick_housekeeping(now_ms)
+            // Tick idle dim/blank/lock timers so idle policies actually execute.
+            match state.input.idle.tick(now_ms) {
+                .Blank => {
+                    state.lock_power.outputs_blanked = true
+                    rt.mark_all_outputs_dirty()
+                    state.needs_render = true
+                }
+                .Lock => {
+                    state.lock_power.request_lock(now_ms)
+                    let _ = state.capture.reap_on_lock()
+                    state.input.release_grabs()
+                    rt.handlers.screencopy.reap_all_on_lock()
+                    artery.runtime_dbus.set_portals_locked(mut rt.dbus_state, state.lock_power.locked || rt.handlers.session_lock.locked)
+                    rt.last_portals_locked = state.lock_power.locked || rt.handlers.session_lock.locked
+                    rt.refresh_pointer_constraints(mut state)
+                    rt.mark_all_outputs_dirty()
+                    state.needs_render = true
+                }
+                .None => {}
+            }
+            // Tick ANR watchdog and send xdg_wm_base.ping to stalling clients.
+            let anr_locked = state.lock_power.locked || rt.handlers.session_lock.locked
+            let anr_pings = state.input.anr.tick(state.views.items.view_of(), anr_locked, now_ms)
+            for ai in 0..anr_pings.len() {
+                let p_vid = anr_pings[ai]
+                if state.views.find_index(p_vid) is .Some(vidx) {
+                    let psurf = state.views.items[vidx].surface_id
+                    if psurf != 0u64 {
+                        let pcid = vein.VeinSys.wl_obj_client(psurf)
+                        if pcid != 0u64 {
+                            let _ = rt.handlers.xdg.send_ping_for_client(pcid)
+                        }
+                    }
+                }
+            }
+            rt.sync_outputs_scale(state)
+            if !rt.handlers.input_ext.idle_notifications.is_empty() {
+                let wl_inh = rt.handlers.input_ext.is_idle_inhibited(rt.space)
+                rt.handlers.input_ext.tick_idle_notifications(now_ms, rt.lc.last_activity_ms, wl_inh, state.input.idle.inhibited)
+            }
             if state.shell_respawn_pending {
                 state.shell_respawn_pending = false
                 if !rt.shell_bin.is_empty() {
@@ -899,6 +1031,16 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
     }
 
+    let sys_fd_end = artery.runtime_dbus.system_bus_fd(rt.dbus_state)
+    if sys_fd_end >= 0i32 && rt.sys_bus_tok != 0u64 {
+        let _ = rt.event_loop.del_fd(sys_fd_end) catch { _ => () }
+        rt.sys_bus_tok = 0u64
+    }
+    for entry in rt.ei_loop_fds {
+        let _ = rt.event_loop.del_fd(entry.0) catch { _ => () }
+    }
+    rt.ei_loop_fds = []
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
     rt.shutdown(mut state)
     0
 }
