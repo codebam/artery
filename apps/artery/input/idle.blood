@@ -17,6 +17,10 @@ pub struct IdleState {
     pub dim_floor: f64 = 0.0
     pub current_dim: f64 = 1.0
     pub last_activity_ms: u64 = 0
+    /// True once `last_activity_ms` has been anchored (by `notify_activity`, including a
+    /// legitimate timestamp of `0`, or by the first `tick`). A separate flag is required
+    /// because `last_activity_ms == 0` is a valid monotonic timestamp.
+    pub activity_initialized: bool = false
     pub blanked_for_idle: bool = false
     pub locked_for_idle: bool = false
     pub inhibited: bool = false
@@ -29,6 +33,7 @@ pub fn IdleState.new() -> IdleState {
 
 pub fn IdleState.notify_activity(mut r#self: IdleState, now_ms: u64) {
     r#self.last_activity_ms = now_ms
+    r#self.activity_initialized = true
     r#self.blanked_for_idle = false
     r#self.locked_for_idle = false
     r#self.current_dim = 1.0
@@ -56,16 +61,26 @@ pub fn IdleState.remove_inhibitor(mut r#self: IdleState, id: u64) {
 /// 1.0 until `dim_after_ms`, linear ramp down to `dim_floor` by `blank_after_ms` (or `dim_after_ms + 60s`),
 /// holding at `dim_floor` afterwards.
 pub fn IdleState.dim_level(r#self: IdleState, now_ms: u64) -> f64 {
-    if r#self.inhibited || r#self.dim_after_ms == 0u64 || r#self.last_activity_ms == 0u64 {
+    if r#self.inhibited || r#self.dim_after_ms == 0u64 || !r#self.activity_initialized {
         return 1.0
     }
     let elapsed = if now_ms > r#self.last_activity_ms { now_ms - r#self.last_activity_ms } else { 0u64 }
     if elapsed <= r#self.dim_after_ms {
         return 1.0
     }
-    let floor = if r#self.dim_floor < 0.0 { 0.0 } else if r#self.dim_floor > 1.0 { 1.0 } else { r#self.dim_floor }
+    // Sanitize NaN to 0.0 so an invalid floor can never poison `current_dim` (all comparison
+    // operators are false for NaN, which would otherwise slip past the range clamp).
+    let floor = if r#self.dim_floor.is_nan() || r#self.dim_floor < 0.0 {
+        0.0
+    } else if r#self.dim_floor > 1.0 {
+        1.0
+    } else {
+        r#self.dim_floor
+    }
     let end_ms = if r#self.blank_after_ms > r#self.dim_after_ms {
         r#self.blank_after_ms
+    } else if r#self.dim_after_ms > std.u64.MAX - 60_000u64 {
+        std.u64.MAX
     } else {
         r#self.dim_after_ms + 60_000u64
     }
@@ -78,21 +93,34 @@ pub fn IdleState.dim_level(r#self: IdleState, now_ms: u64) -> f64 {
 }
 
 pub fn IdleState.tick(mut r#self: IdleState, now_ms: u64) -> IdleAction {
-    if r#self.last_activity_ms == 0u64 {
+    if !r#self.activity_initialized {
         r#self.last_activity_ms = now_ms
+        r#self.activity_initialized = true
         return .None
     }
     if r#self.inhibited {
+        // Keep the activity anchor fresh while inhibited so releasing the inhibitor does not
+        // immediately count the entire inhibited interval as idle time.
+        r#self.last_activity_ms = now_ms
         r#self.current_dim = 1.0
         return .None
     }
     r#self.current_dim = r#self.dim_level(now_ms)
     let elapsed = if now_ms > r#self.last_activity_ms { now_ms - r#self.last_activity_ms } else { 0 }
-    if r#self.lock_after_ms > 0 && !r#self.locked_for_idle && elapsed >= r#self.lock_after_ms {
+    let blank_due = r#self.blank_after_ms > 0u64 && !r#self.blanked_for_idle && elapsed >= r#self.blank_after_ms
+    let lock_due = r#self.lock_after_ms > 0u64 && !r#self.locked_for_idle && elapsed >= r#self.lock_after_ms
+    // When the lock deadline is at or before the blank deadline and both fire on the same
+    // tick, blank first so `.Blank` is never skipped ahead of `.Lock`.
+    let blank_before_lock = r#self.lock_after_ms > 0u64 && r#self.lock_after_ms <= r#self.blank_after_ms
+    if blank_due && (blank_before_lock || !lock_due) {
+        r#self.blanked_for_idle = true
+        return .Blank
+    }
+    if lock_due {
         r#self.locked_for_idle = true
         return .Lock
     }
-    if r#self.blank_after_ms > 0 && !r#self.blanked_for_idle && elapsed >= r#self.blank_after_ms {
+    if blank_due {
         r#self.blanked_for_idle = true
         return .Blank
     }
