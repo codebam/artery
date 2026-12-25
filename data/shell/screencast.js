@@ -16,9 +16,8 @@
  * It draws only. The highlight moves and the choice is made in the compositor,
  * which sends the whole list again each time — the shell is a page the
  * compositor composites and it receives no input of its own, so a chooser that
- * handled its own keys would handle none. That is the same split the overview
- * runs on: the shell decides what it looks like, the compositor decides what
- * the keyboard does.
+ * handled its own keys would handle none: the shell decides what it looks
+ * like, the compositor decides what the keyboard does.
  *
  * One of the ordered scripts that make up the shell; see index.html for the
  * load order and shell.md for what the whole is meant to do.

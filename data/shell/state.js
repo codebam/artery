@@ -286,7 +286,7 @@ let logoHeld = false;
  * the window entirely and there is nothing to keep in step by hand. */
 const views = new Map();
 // id -> { el, viewport, title, app_id, tag, box, naturalWidth, naturalHeight,
-//         floating, special, specialOutput, specialHidden, overview }
+//         floating, special, specialOutput, specialHidden }
 const workspaces = new Map(); // number -> scrolling strip root (horizontal split of columns)
 /* Bumped whenever the tree changes shape. A column drag captures the value it
  * started with and stops if it no longer matches. */
@@ -728,29 +728,6 @@ let liveGesture = null;
  * class that turns the columns' transitions off has to be re-applied from
  * state rather than left on the element the mousedown happened to be on. */
 let columnDragWorkspace = null;
-/* The overview: every workspace at once, scaled down. Windows are drawn shrunk
- * by the compositor rather than resized, so no client is asked to relayout
- * itself into a thumbnail — which many would refuse anyway, having a minimum
- * size larger than one. */
-let overviewActive = false;
-/* What the overview does to a window — the scale it is drawn at, so
- * reportGeometry can undo it, and the thumbnail bounding it, so the clip comes
- * from that rather than from the whole output — lives on the window's own
- * record as `view.overview`, set by renderOverview and cleared by
- * clearOverviewState(). It was two Maps keyed by view id, which worked but had
- * to be kept in step with the view list by hand at three separate sites. */
-
-/* Thumbnails by workspace, so a drag can find what it was released over. This
- * one stays a Map: it is keyed by workspace, not by window, so there is no view
- * record for it to live on. */
-const overviewThumbs = new Map(); // workspace -> thumbnail element
-
-/* Forget every window's overview state. Called when the overview closes and at
- * the top of each relayout that rebuilds it. */
-function clearOverviewState() {
-  for (const view of views.values()) view.overview = null;
-  overviewThumbs.clear();
-}
 
 const outputsEl = document.getElementById('outputs');
 
