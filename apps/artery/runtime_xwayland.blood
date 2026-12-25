@@ -26,6 +26,13 @@ pub struct PendingSourceRead {
     pub started_ms: u64
 }
 
+pub struct PendingOfferWrite {
+    pub fd: i32
+    pub data: Vec<u8>
+    pub off: u64
+    pub last_progress_ms: u64
+}
+
 @derive(Copy)
 pub struct XwSurfaceSerial {
     pub xw_surf_obj: u64
@@ -81,6 +88,7 @@ pub struct XWaylandBridgeState {
     pub next_clip_id: u64 = 1
     pub clip_offers: Vec<ClipOfferRecord> = []
     pub pending_reads: Vec<PendingSourceRead> = []
+    pub pending_writes: Vec<PendingOfferWrite> = []
     pub pending_wl_clip_src: u64 = 0
     pub pending_wl_clip_is_wlr: bool = false
     pub pending_wl_clip_is_ext: bool = false
@@ -679,11 +687,11 @@ pub fn ArteryRuntime.poll_xw_pending_reads(mut rt: ArteryRuntime, now_ms: u64) n
     if rt.xw.pending_reads.is_empty() {
         return
     }
+    let pending = std.mem.take(mut rt.xw.pending_reads)
     let keep: Vec<PendingSourceRead> = []
     let finished: Vec<PendingSourceRead> = []
     let scratch: [u8; 4096] = [0; 4096]
-    for i in 0..rt.xw.pending_reads.len() {
-        let pr = rt.xw.pending_reads[i].clone()
+    for pr in move pending {
         let done = false
         loop {
             let n = artery.sys.ArterySys.fd_read(pr.fd, mut scratch, 4096u64)
@@ -712,14 +720,69 @@ pub fn ArteryRuntime.poll_xw_pending_reads(mut rt: ArteryRuntime, now_ms: u64) n
             keep.push(move pr)
         }
     }
-    rt.xw.pending_reads = keep
-    for i in 0..finished.len() {
-        let f = finished[i].clone()
+    rt.xw.pending_reads = move keep
+    for f in move finished {
         rt.publish_clipboard_bytes(f.is_primary, f.mimes, f.buf, false)
     }
 }
 
-priv fn ArteryRuntime.answer_offer_receive(rt: ArteryRuntime, offer_obj: u64, fd: i32) -> bool needs { vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+/// Flush bytes left over from non-blocking offer receives. Drains at most one
+/// pipe capacity per client per tick; stalled clients are reaped after 2s
+/// without forward progress.
+pub fn ArteryRuntime.poll_xw_pending_writes(mut rt: ArteryRuntime, now_ms: u64) needs { vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    if rt.xw.pending_writes.is_empty() {
+        return
+    }
+    let pending = std.mem.take(mut rt.xw.pending_writes)
+    let keep: Vec<PendingOfferWrite> = []
+    for pw in move pending {
+        let off = pw.off
+        let last_progress_ms = pw.last_progress_ms
+        let closed = false
+        let progressed = false
+        while !closed && off < pw.data.len() {
+            let chunk = pw.data[off..]
+            let n = artery.sys.ArterySys.fd_write(pw.fd, chunk, chunk.len())
+            if n > 0 {
+                off += n.to_u64()
+                progressed = true
+            } else if n == -11i64 {
+                // EAGAIN: pipe is full, retry on a later tick.
+                break
+            } else {
+                // Broken pipe or other write error: give up on this client.
+                closed = true
+            }
+        }
+        if off >= pw.data.len() {
+            closed = true
+        }
+        if progressed && !closed {
+            last_progress_ms = now_ms
+        }
+        if !closed && now_ms > last_progress_ms && (now_ms - last_progress_ms) > 2000u64 {
+            closed = true
+        }
+        if closed {
+            vein.xwayland.VeinXwaylandSys.close_fd(pw.fd)
+        } else {
+            keep.push(PendingOfferWrite {
+                fd: pw.fd,
+                data: move pw.data,
+                off,
+                last_progress_ms,
+            })
+        }
+    }
+    rt.xw.pending_writes = move keep
+}
+
+priv fn ArteryRuntime.answer_offer_receive(
+    mut rt: ArteryRuntime,
+    offer_obj: u64,
+    fd: i32,
+    now_ms: u64,
+) -> bool needs { vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     let found = false
     let is_primary = false
     for i in 0..rt.xw.clip_offers.len() {
@@ -733,19 +796,43 @@ priv fn ArteryRuntime.answer_offer_receive(rt: ArteryRuntime, offer_obj: u64, fd
         // Offer belongs to SelectionState (Wayland-to-Wayland copy/paste) — leave fd untouched!
         return false
     }
-    let data = if is_primary { rt.xw.wl_primary_bytes.view_of() } else { rt.xw.wl_clip_bytes.view_of() }
-    if data.len() > 0u64 {
-        let off: u64 = 0u64
-        while off < data.len() {
-            let chunk = data[off..]
-            let n = artery.sys.ArterySys.fd_write(fd, chunk, chunk.len())
-            if n <= 0 {
-                break
-            }
+    let data = if is_primary { rt.xw.wl_primary_bytes.clone() } else { rt.xw.wl_clip_bytes.clone() }
+    if data.is_empty() {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+        return true
+    }
+    // Never block the main loop on a client that stops draining its receive pipe.
+    if artery.sys.ArterySys.fd_set_nonblock(fd, 1i32) != 0i32 {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+        return true
+    }
+    let off: u64 = 0u64
+    let last_err: i64 = 0i64
+    while off < data.len() {
+        let chunk = data[off..]
+        let n = artery.sys.ArterySys.fd_write(fd, chunk, chunk.len())
+        if n > 0 {
             off += n.to_u64()
+        } else {
+            last_err = n
+            break
         }
     }
-    vein.xwayland.VeinXwaylandSys.close_fd(fd)
+    if off >= data.len() {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+        return true
+    }
+    if last_err == -11i64 {
+        // EAGAIN: pipe is full; queue the remainder for asynchronous flush.
+        rt.xw.pending_writes.push(PendingOfferWrite {
+            fd,
+            data,
+            off,
+            last_progress_ms: now_ms,
+        })
+    } else {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+    }
     true
 }
 
@@ -2547,16 +2634,16 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
     // Receive from our compositor-owned clipboard/primary offers (X11-bridged or internal);
     // return false for SelectionState offers so Wayland-to-Wayland paste reaches the source client.
     if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_OFFER_V1 && r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_OFFER_V1_RECEIVE {
-        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd, now_ms)
     }
     if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_OFFER_V1 && r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_OFFER_V1_RECEIVE {
-        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd, now_ms)
     }
     if r.iface_idx == vein.proto.IFACE_WL_DATA_OFFER && r.opcode == vein.proto.REQ_WL_DATA_OFFER_RECEIVE {
-        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd, now_ms)
     }
     if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1 && r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE {
-        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd, now_ms)
     }
 
     // Handle set_selection / set_primary_selection from Wayland clients (bridge into X11 when XWayland is up).
