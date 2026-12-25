@@ -55,19 +55,7 @@ function serialiseSession() {
     workspace_homes: Object.fromEntries(workspaceHomes),
     workspace_state: Object.fromEntries(workspaceRuntime),
     notification_dnd: notificationDndManual,
-    /* Where everything sits on the canvas's planes, and where each plane is
-       being looked at from. Written whatever the layout is, so that switching
-       away from the canvas and restarting does not lose the arrangement — the
-       tree survives a layout switch for the same reason, and the plane is as
-       much a layout as the tree is. Empty until something has run the canvas,
-       and skipped entirely when it is, so the file gains nothing for a desktop
-       that never uses it. */
-    canvas: serialiseCanvas(),
   };
-  if (saved.canvas.places.length === 0
-    && Object.keys(saved.canvas.viewports).length === 0) {
-    delete saved.canvas;
-  }
 
   for (const [n, root] of workspaces) {
     const tree = serialiseNode(root);
@@ -132,8 +120,8 @@ const MAX_SAVE_FRAME_BYTES = (1 << 20) - (4 << 10);
  * budget. A nest of any shape holds depth <= nodes - 1, because every level
  * on the path to a leaf is a node — so the deepest tree the budget allows
  * is 9999 levels, and `MAX_SESSION_DEPTH = MAX_SESSION_NODES - 1` is
- * exactly that bound. It has to be: spiral and bsp build a right-leaning
- * nest whose depth is N-1 for N windows (dynamic.js `nest`), so an
+ * exactly that bound. It has to be: a chain of N windows can form a nest
+ * whose depth is N-1, so an
  * independent depth cap of 64 truncated every such workspace past 64
  * windows on restore, silently losing the tail. The node budget alone is
  * what keeps the walk finite — a chain deeper than the budget spends it
@@ -387,37 +375,6 @@ function sanitizeFloatingSlot(slot) {
   const pseudo = safePseudoDimensions(slot.pseudotile);
   if (pseudo) clean.pseudotile = pseudo;
   return clean;
-}
-
-/* The canvas's saved places and viewports, with the same suspicion applied.
- * restoreCanvas already rejects some of this, but a finite check here is what
- * keeps a wild number from becoming a world coordinate that is multiplied by
- * zoom and turned back into window geometry. */
-function sanitizeCanvasState(saved) {
-  if (!saved || typeof saved !== 'object') return { places: [], viewports: {} };
-  const inCanvasBounds = (value) =>
-    Number.isFinite(value) && Math.abs(value) <= MAX_CANVAS_COORD;
-  const places = (Array.isArray(saved.places) ? saved.places : [])
-    .slice(0, MAX_SESSION_NODES)
-    .filter((slot) => slot && typeof slot === 'object'
-      && typeof slot.app === 'string' && slot.app
-      && inCanvasBounds(slot.x) && inCanvasBounds(slot.y)
-      && inCanvasBounds(slot.width) && slot.width > 0
-      && inCanvasBounds(slot.height) && slot.height > 0)
-    .map((slot) => ({
-      app: slot.app,
-      workspace: Number(slot.workspace),
-      x: slot.x, y: slot.y, width: slot.width, height: slot.height,
-    }));
-  const viewports = {};
-  forEachSessionEntry(saved.viewports, (workspace, viewport) => {
-    if (!viewport || typeof viewport !== 'object'
-        || !inCanvasBounds(viewport.x) || !inCanvasBounds(viewport.y)) return;
-    viewports[workspace] = {
-      x: viewport.x, y: viewport.y, zoom: viewport.zoom,
-    };
-  });
-  return { places, viewports };
 }
 
 /* The bytes the socket will count for this frame. A title or application name
@@ -699,14 +656,8 @@ function restoreSessionImpl(text) {
     if (ensureWorkspace(workspace) === null || !state || typeof state !== 'object') return;
     const restored = {};
     if (LAYOUT_MODES.includes(state.layout)) restored.layout = state.layout;
-    if (TILING_MODES.includes(state.tiling_mode)) restored.tiling_mode = state.tiling_mode;
     if (Object.keys(restored).length > 0) workspaceRuntime.set(workspace, restored);
   });
-  /* And the canvas's planes, whose places wait to be claimed by the windows as
-     they are replayed exactly as the floating rects above do. A file written
-     before this existed has no `canvas` key and restores nothing, which is the
-     same as never having run the layout. */
-  restoreCanvas(sanitizeCanvasState(saved.canvas));
 
   forEachSessionEntry(saved.outputs, (name, state) => {
     if (!state || typeof state !== 'object') return;
@@ -727,7 +678,7 @@ function restoreSessionImpl(text) {
 
   /* Nothing is showing yet — every leaf is a slot — but the workspace
      assignment and the shape are in place for the windows to arrive into. */
-  if (slotsPending > 0 || floatSlots.length > 0 || canvasSlots.length > 0) {
+  if (slotsPending > 0 || floatSlots.length > 0) {
     setTimeout(dropUnclaimedSlots, SLOT_TIMEOUT_MS);
   }
   relayoutAll();
@@ -736,10 +687,6 @@ function restoreSessionImpl(text) {
 /* Give up on slots nothing came back for. */
 function dropUnclaimedSlots() {
   floatSlots = [];
-  /* And the places on the canvas's planes, for the same reason: a window
-     opened an hour after the restart should be put where a new window goes,
-     not handed the rect of something that closed during it. */
-  dropCanvasSlots();
   if (slotsPending === 0) return;
   slotsPending = 0;
 
@@ -887,12 +834,6 @@ function moveViewToWorkspace(id, n) {
     maximized.delete(from);
     maximized.set(n, id);
   }
-
-  /* And on the canvas, where the window has a place, that place has to be
-     rewritten for the plane it is arriving on: the two planes share no origin,
-     so the same numbers name a different spot. See canvasCarry — it is a no-op
-     in every other layout. */
-  canvasCarry(id, from, n);
 
   treeGeneration++;
   return true;
