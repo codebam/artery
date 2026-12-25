@@ -1,0 +1,584 @@
+namespace vein
+
+// Cross-client selection source ownership, interface confusion, drag origin/icon
+// ownership, data-control invalidation source clearing, empty selection NULL
+// clear, and clipboard_changed / internal MIME cleanup regression tests.
+
+priv fn selown_mk_req(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, new_obj_id: u64, args: [wl.RawArg]) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn selown_u32_le(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() + b[i + 1u64].to_u32() * 256u32 + b[i + 2u64].to_u32() * 65536u32 + b[i + 3u64].to_u32() * 16777216u32
+}
+
+// Flush display and read pending client-socket messages (non-blocking via poll).
+// Returns (saw NULL selection event, saw non-NULL selection event) for sel_opcode.
+priv fn selown_read_selection_events(disp: wl.Display, fd: i32, sel_opcode: u32) -> (bool, bool) needs { VeinSys, std.os.Libc } {
+    disp.flush()
+    let buf: Vec<u8> = std.Vec.filled(16384u64, 0u8)
+    let total = 0u64
+    let round = 0u64
+    while round < 8u64 {
+        if total >= 16384u64 { break }
+        let pr = std.os.term_poll(fd, std.os.POLLIN, 50i32)
+        if pr <= 0i32 { break }
+        let f = std.os.from_raw(fd)
+        let n = f.read(mut buf.slice_mut(total, 16384u64)) ?? 0u64
+        let raw_again = std.os.into_raw(move f)
+        assert raw_again == fd
+        if n == 0u64 { break }
+        total = total + n
+        round = round + 1u64
+    }
+    let v = buf.view_of()
+    let saw_null = false
+    let saw_nonnull = false
+    let pos = 0u64
+    while pos + 12u64 <= total {
+        let sz = v[pos + 6u64].to_u32() + v[pos + 7u64].to_u32() * 256u32
+        if sz < 8u32 { break }
+        if sz == 12u32 {
+            let op = v[pos + 4u64].to_u32() + v[pos + 5u64].to_u32() * 256u32
+            if op == sel_opcode {
+                if selown_u32_le(v, pos + 8u64) == 0u32 {
+                    saw_null = true
+                } else {
+                    saw_nonnull = true
+                }
+            }
+        }
+        pos = pos + sz.to_u64()
+    }
+    (saw_null, saw_nonnull)
+}
+
+priv fn selown_drain_socket(disp: wl.Display, fd: i32) needs { VeinSys, std.os.Libc } {
+    let (_, _) = selown_read_selection_events(disp, fd, 0xFFFFFFFFu32)
+}
+
+priv fn selown_src_used(s: handlers.SelectionState, src_id: u64) -> bool {
+    for src in s.sources {
+        if src.obj_id == src_id {
+            return src.used
+        }
+    }
+    false
+}
+
+priv fn selown_reg_source(mut s: handlers.SelectionState, cid: u64, mgr_obj: u64, src_id: u64, mgr_iface: u32, create_op: u32) needs { VeinSys } {
+    let _ = s.handle_event(selown_mk_req(cid, mgr_obj, mgr_iface, create_op, src_id, []))
+}
+
+priv fn selown_reg_device(mut s: handlers.SelectionState, cid: u64, mgr_obj: u64, dev_id: u64, mgr_iface: u32, get_op: u32) needs { VeinSys } {
+    let _ = s.handle_event(selown_mk_req(cid, mgr_obj, mgr_iface, get_op, dev_id, [wl.RawArg.obj(1u64)]))
+}
+
+// Create a real source resource of the given interface owned by cid AND register
+// it in SelectionState.sources so record-level and wl_resource-level ownership and
+// interface checks agree.
+priv fn selown_live_source(mut s: handlers.SelectionState, cid: u64, src_iface: u32, src_ver: u32, mgr_iface: u32, create_op: u32) -> u64 needs { VeinSys } {
+    let src = VeinSys.wl_resource_create_server(cid, src_iface, src_ver)
+    assert src != 0u64
+    assert VeinSys.wl_obj_client(src) == cid
+    assert VeinSys.wl_obj_iface(src) == src_iface
+    selown_reg_source(mut s, cid, 10u64, src, mgr_iface, create_op)
+    src
+}
+
+priv fn selown_live_device(mut s: handlers.SelectionState, cid: u64, dev_iface: u32, dev_ver: u32, mgr_iface: u32, get_op: u32) -> u64 needs { VeinSys } {
+    let dev = VeinSys.wl_resource_create_server(cid, dev_iface, dev_ver)
+    assert dev != 0u64
+    assert VeinSys.wl_obj_client(dev) == cid
+    selown_reg_device(mut s, cid, 10u64, dev, mgr_iface, get_op)
+    dev
+}
+
+priv fn selown_mk_client(disp: wl.Display) -> (u64, i32) needs { VeinSys, vein.loop.VeinLoopSys } {
+    let srv_fd = -1i32
+    let cli_fd = -1i32
+    assert vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd) == 0i32
+    let cid = disp.create_client_fd(srv_fd, wl.CAP_DEFAULT)
+    assert cid != 0u64
+    (cid, cli_fd)
+}
+
+test "selection ownership cross-client clipboard source rejected on wl zwlr ext" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = wl.Display.create()?
+        let (cidA, fdA) = selown_mk_client(disp)
+        let (cidB, fdB) = selown_mk_client(disp)
+        let sel = handlers.SelectionState.new()
+        sel.note_user_serial(100u32)
+
+        // 1. wl_data_device: client B sets its own baseline, then tries to steal A's source.
+        let devWlB = selown_live_device(mut sel, cidB, proto.IFACE_WL_DATA_DEVICE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE)
+        let srcWlB = selown_live_source(mut sel, cidB, proto.IFACE_WL_DATA_SOURCE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE)
+        let srcWlA = selown_live_source(mut sel, cidA, proto.IFACE_WL_DATA_SOURCE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE)
+        sel.send_selection_to_client(cidB)
+        sel.note_user_serial(101u32)
+        assert sel.handle_event(selown_mk_req(cidB, devWlB, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(srcWlB), wl.RawArg.uint(101u32),
+        ]))
+        assert sel.clipboard_source == srcWlB // positive control: valid setup works
+        sel.note_user_serial(102u32)
+        assert sel.handle_event(selown_mk_req(cidB, devWlB, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(srcWlA), wl.RawArg.uint(102u32),
+        ]))
+        assert sel.clipboard_source == srcWlB
+        assert !selown_src_used(sel, srcWlA)
+
+        // 2. zwlr_data_control_device_v1.set_selection cross-client source rejected.
+        let devZwB = selown_live_device(mut sel, cidB, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 2u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE)
+        let srcZwB = selown_live_source(mut sel, cidB, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        let srcZwA = selown_live_source(mut sel, cidA, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        sel.send_selection_to_client(cidB)
+        assert sel.handle_event(selown_mk_req(cidB, devZwB, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(srcZwB)]))
+        assert sel.clipboard_source == srcZwB
+        assert sel.handle_event(selown_mk_req(cidB, devZwB, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(srcZwA)]))
+        assert sel.clipboard_source == srcZwB
+        assert !selown_src_used(sel, srcZwA)
+
+        // 3. ext_data_control_device_v1.set_selection cross-client source rejected.
+        let devExB = selown_live_device(mut sel, cidB, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE)
+        let srcExB = selown_live_source(mut sel, cidB, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        let srcExA = selown_live_source(mut sel, cidA, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        sel.send_selection_to_client(cidB)
+        assert sel.handle_event(selown_mk_req(cidB, devExB, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(srcExB)]))
+        assert sel.clipboard_source == srcExB
+        assert sel.handle_event(selown_mk_req(cidB, devExB, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(srcExA)]))
+        assert sel.clipboard_source == srcExB
+        assert !selown_src_used(sel, srcExA)
+
+        // 4. Positive control: the legitimate owner CAN set its own fresh source.
+        let devWlA = selown_live_device(mut sel, cidA, proto.IFACE_WL_DATA_DEVICE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE)
+        let srcWlA2 = selown_live_source(mut sel, cidA, proto.IFACE_WL_DATA_SOURCE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE)
+        sel.send_selection_to_client(cidA)
+        sel.note_user_serial(103u32)
+        assert sel.handle_event(selown_mk_req(cidA, devWlA, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(srcWlA2), wl.RawArg.uint(103u32),
+        ]))
+        assert sel.clipboard_source == srcWlA2
+
+        disp.destroy()
+        VeinSys.wl_close_fd(fdA)
+        VeinSys.wl_close_fd(fdB)
+    }
+}
+
+test "selection ownership cross-client primary source rejected on zwp gtk zwlr ext" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = wl.Display.create()?
+        let (cidA, fdA) = selown_mk_client(disp)
+        let (cidB, fdB) = selown_mk_client(disp)
+        let sel = handlers.SelectionState.new()
+
+        // 1. zwp_primary_selection_device_v1
+        let devZpB = selown_live_device(mut sel, cidB, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, 1u32, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE)
+        let srcZpB = selown_live_source(mut sel, cidB, proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1, 1u32, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE)
+        let srcZpA = selown_live_source(mut sel, cidA, proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1, 1u32, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE)
+        sel.send_selection_to_client(cidB)
+        sel.note_user_serial(200u32)
+        assert sel.handle_event(selown_mk_req(cidB, devZpB, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(srcZpB), wl.RawArg.uint(200u32),
+        ]))
+        assert sel.primary_source == srcZpB
+        sel.note_user_serial(201u32)
+        assert sel.handle_event(selown_mk_req(cidB, devZpB, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(srcZpA), wl.RawArg.uint(201u32),
+        ]))
+        assert sel.primary_source == srcZpB
+        assert !selown_src_used(sel, srcZpA)
+
+        // 2. gtk_primary_selection_device
+        let devGpB = selown_live_device(mut sel, cidB, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE, 1u32, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE_MANAGER, proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_GET_DEVICE)
+        let srcGpB = selown_live_source(mut sel, cidB, proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE, 1u32, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE_MANAGER, proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_CREATE_SOURCE)
+        let srcGpA = selown_live_source(mut sel, cidA, proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE, 1u32, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE_MANAGER, proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_CREATE_SOURCE)
+        sel.send_selection_to_client(cidB)
+        sel.note_user_serial(202u32)
+        assert sel.handle_event(selown_mk_req(cidB, devGpB, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE, proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(srcGpB), wl.RawArg.uint(202u32),
+        ]))
+        assert sel.primary_source == srcGpB
+        sel.note_user_serial(203u32)
+        assert sel.handle_event(selown_mk_req(cidB, devGpB, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE, proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(srcGpA), wl.RawArg.uint(203u32),
+        ]))
+        assert sel.primary_source == srcGpB
+        assert !selown_src_used(sel, srcGpA)
+
+        // 3. zwlr_data_control_device_v1.set_primary_selection
+        let devZwB = selown_live_device(mut sel, cidB, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 2u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE)
+        let srcZwB = selown_live_source(mut sel, cidB, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        let srcZwA = selown_live_source(mut sel, cidA, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        sel.send_selection_to_client(cidB)
+        assert sel.handle_event(selown_mk_req(cidB, devZwB, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(srcZwB)]))
+        assert sel.primary_source == srcZwB
+        assert sel.handle_event(selown_mk_req(cidB, devZwB, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(srcZwA)]))
+        assert sel.primary_source == srcZwB
+        assert !selown_src_used(sel, srcZwA)
+
+        // 4. ext_data_control_device_v1.set_primary_selection
+        let devExB = selown_live_device(mut sel, cidB, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE)
+        let srcExB = selown_live_source(mut sel, cidB, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        let srcExA = selown_live_source(mut sel, cidA, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        sel.send_selection_to_client(cidB)
+        assert sel.handle_event(selown_mk_req(cidB, devExB, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(srcExB)]))
+        assert sel.primary_source == srcExB
+        assert sel.handle_event(selown_mk_req(cidB, devExB, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(srcExA)]))
+        assert sel.primary_source == srcExB
+        assert !selown_src_used(sel, srcExA)
+
+        disp.destroy()
+        VeinSys.wl_close_fd(fdA)
+        VeinSys.wl_close_fd(fdB)
+    }
+}
+
+test "selection ownership interface mismatch source rejected even for owning client" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = wl.Display.create()?
+        let (cidA, fdA) = selown_mk_client(disp)
+        let sel = handlers.SelectionState.new()
+        sel.send_selection_to_client(cidA)
+        sel.note_user_serial(300u32)
+
+        let devWl = selown_live_device(mut sel, cidA, proto.IFACE_WL_DATA_DEVICE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE)
+        let devZp = selown_live_device(mut sel, cidA, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, 1u32, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE)
+        let devGp = selown_live_device(mut sel, cidA, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE, 1u32, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE_MANAGER, proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_GET_DEVICE)
+        let devZw = selown_live_device(mut sel, cidA, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 2u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE)
+        let devEx = selown_live_device(mut sel, cidA, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE)
+
+        // Sources of various protocols owned by the SAME client A.
+        let srcWl = selown_live_source(mut sel, cidA, proto.IFACE_WL_DATA_SOURCE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE)
+        let srcZp = selown_live_source(mut sel, cidA, proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1, 1u32, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE)
+        let srcGp = selown_live_source(mut sel, cidA, proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE, 1u32, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE_MANAGER, proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_CREATE_SOURCE)
+        let srcZw = selown_live_source(mut sel, cidA, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        let srcEx = selown_live_source(mut sel, cidA, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        let surfA = VeinSys.wl_resource_create_server(cidA, proto.IFACE_WL_SURFACE, 1u32)
+        assert surfA != 0u64 && VeinSys.wl_obj_iface(surfA) == proto.IFACE_WL_SURFACE
+
+        // wl_data_device.set_selection rejects zwlr source, surface, zwp source, gtk source.
+        let wrongWl1 = selown_live_source(mut sel, cidA, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        assert sel.handle_event(selown_mk_req(cidA, devWl, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(wrongWl1), wl.RawArg.uint(300u32)]))
+        assert sel.clipboard_source == 0u64
+        assert !selown_src_used(sel, wrongWl1)
+        assert sel.handle_event(selown_mk_req(cidA, devWl, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(surfA), wl.RawArg.uint(300u32)]))
+        assert sel.clipboard_source == 0u64
+        let wrongWl2 = selown_live_source(mut sel, cidA, proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1, 1u32, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE)
+        sel.note_user_serial(301u32)
+        assert sel.handle_event(selown_mk_req(cidA, devWl, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(wrongWl2), wl.RawArg.uint(301u32)]))
+        assert sel.clipboard_source == 0u64
+        assert !selown_src_used(sel, wrongWl2)
+
+        // wl_data_device.start_drag rejects wrong source interface.
+        let wrongDrag = selown_live_source(mut sel, cidA, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        sel.note_user_serial(302u32)
+        assert sel.handle_event(selown_mk_req(cidA, devWl, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(wrongDrag), wl.RawArg.obj(surfA), wl.RawArg.obj(0u64), wl.RawArg.uint(302u32),
+        ]))
+        assert !sel.dnd_active
+        assert sel.dnd_source_id == 0u64
+
+        // zwp_primary rejects wl_data_source and gtk source.
+        assert sel.handle_event(selown_mk_req(cidA, devZp, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(srcWl), wl.RawArg.uint(300u32)]))
+        assert sel.primary_source == 0u64
+        assert sel.handle_event(selown_mk_req(cidA, devZp, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(srcGp), wl.RawArg.uint(300u32)]))
+        assert sel.primary_source == 0u64
+
+        // gtk_primary rejects zwp source.
+        assert sel.handle_event(selown_mk_req(cidA, devGp, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE, proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(srcZp), wl.RawArg.uint(300u32)]))
+        assert sel.primary_source == 0u64
+
+        // zwlr set_selection rejects wl_data_source; set_primary_selection rejects ext source.
+        assert sel.handle_event(selown_mk_req(cidA, devZw, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(srcWl)]))
+        assert sel.clipboard_source == 0u64
+        assert sel.handle_event(selown_mk_req(cidA, devZw, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(srcEx)]))
+        assert sel.primary_source == 0u64
+
+        // ext set_selection rejects zwlr source; set_primary_selection rejects wl_data_source.
+        assert sel.handle_event(selown_mk_req(cidA, devEx, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(srcZw)]))
+        assert sel.clipboard_source == 0u64
+        assert sel.handle_event(selown_mk_req(cidA, devEx, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(srcWl)]))
+        assert sel.primary_source == 0u64
+
+        // Positive controls: matching interfaces ARE accepted for each device.
+        let okWl = selown_live_source(mut sel, cidA, proto.IFACE_WL_DATA_SOURCE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE)
+        sel.note_user_serial(303u32)
+        assert sel.handle_event(selown_mk_req(cidA, devWl, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(okWl), wl.RawArg.uint(303u32)]))
+        assert sel.clipboard_source == okWl
+
+        let okZp = selown_live_source(mut sel, cidA, proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1, 1u32, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE)
+        sel.note_user_serial(304u32)
+        assert sel.handle_event(selown_mk_req(cidA, devZp, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(okZp), wl.RawArg.uint(304u32)]))
+        assert sel.primary_source == okZp
+
+        let okGp = selown_live_source(mut sel, cidA, proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE, 1u32, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE_MANAGER, proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_CREATE_SOURCE)
+        sel.note_user_serial(305u32)
+        assert sel.handle_event(selown_mk_req(cidA, devGp, proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE, proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(okGp), wl.RawArg.uint(305u32)]))
+        assert sel.primary_source == okGp
+
+        let okZw = selown_live_source(mut sel, cidA, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        assert sel.handle_event(selown_mk_req(cidA, devZw, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(okZw)]))
+        assert sel.clipboard_source == okZw
+
+        let okEx = selown_live_source(mut sel, cidA, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        assert sel.handle_event(selown_mk_req(cidA, devEx, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(okEx)]))
+        assert sel.clipboard_source == okEx
+
+        disp.destroy()
+        VeinSys.wl_close_fd(fdA)
+    }
+}
+
+test "selection ownership start_drag rejects foreign source origin and icon" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = wl.Display.create()?
+        let (cidA, fdA) = selown_mk_client(disp)
+        let (cidB, fdB) = selown_mk_client(disp)
+        let sel = handlers.SelectionState.new()
+
+        let devA = selown_live_device(mut sel, cidA, proto.IFACE_WL_DATA_DEVICE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE)
+        let surfA = VeinSys.wl_resource_create_server(cidA, proto.IFACE_WL_SURFACE, 1u32)
+        let surfB = VeinSys.wl_resource_create_server(cidB, proto.IFACE_WL_SURFACE, 1u32)
+        assert surfA != 0u64 && surfB != 0u64
+        assert VeinSys.wl_obj_client(surfA) == cidA
+        assert VeinSys.wl_obj_client(surfB) == cidB
+
+        sel.send_selection_to_client(cidA)
+
+        // 1. Foreign origin surface (owned by B) refuses drag even for A's own fresh source.
+        let src1 = selown_live_source(mut sel, cidA, proto.IFACE_WL_DATA_SOURCE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE)
+        sel.note_user_serial(400u32)
+        assert sel.handle_event(selown_mk_req(cidA, devA, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(src1), wl.RawArg.obj(surfB), wl.RawArg.obj(0u64), wl.RawArg.uint(400u32),
+        ]))
+        assert !sel.dnd_active
+        assert sel.dnd_source_id != src1
+
+        // 2. Foreign icon surface (owned by B) refuses drag even with A's own origin.
+        let src2 = selown_live_source(mut sel, cidA, proto.IFACE_WL_DATA_SOURCE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE)
+        sel.note_user_serial(401u32)
+        assert sel.handle_event(selown_mk_req(cidA, devA, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(src2), wl.RawArg.obj(surfA), wl.RawArg.obj(surfB), wl.RawArg.uint(401u32),
+        ]))
+        assert !sel.dnd_active
+        assert sel.dnd_source_id != src2
+
+        // 3. Foreign drag source (owned by B) on A's origin/icon refuses drag.
+        let srcForeign = selown_live_source(mut sel, cidB, proto.IFACE_WL_DATA_SOURCE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE)
+        sel.note_user_serial(402u32)
+        assert sel.handle_event(selown_mk_req(cidA, devA, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(srcForeign), wl.RawArg.obj(surfA), wl.RawArg.obj(0u64), wl.RawArg.uint(402u32),
+        ]))
+        assert !sel.dnd_active
+        assert sel.dnd_source_id != srcForeign
+
+        // Positive control: own source + own origin + own icon drag starts normally.
+        let srcOk = selown_live_source(mut sel, cidA, proto.IFACE_WL_DATA_SOURCE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE)
+        sel.note_user_serial(403u32)
+        assert sel.handle_event(selown_mk_req(cidA, devA, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(srcOk), wl.RawArg.obj(surfA), wl.RawArg.obj(surfA), wl.RawArg.uint(403u32),
+        ]))
+        assert sel.dnd_active
+        assert sel.dnd_source_id == srcOk
+        assert sel.dnd_origin_surface_id == surfA
+        assert sel.dnd_icon_surface_id == surfA
+
+        disp.destroy()
+        VeinSys.wl_close_fd(fdA)
+        VeinSys.wl_close_fd(fdB)
+    }
+}
+
+test "selection ownership invalidate_data_control_client clears its sources only" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = wl.Display.create()?
+        let (cidA, fdA) = selown_mk_client(disp)
+        let (cidB, fdB) = selown_mk_client(disp)
+        let (cidE, fdE) = selown_mk_client(disp)
+
+        // 1. zwlr: invalidating A clears A's clipboard source, keeps B's primary source and devices.
+        let sel1 = handlers.SelectionState.new()
+        let devWA = selown_live_device(mut sel1, cidA, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 2u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE)
+        let devWB = selown_live_device(mut sel1, cidB, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 2u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE)
+        let srcA = selown_live_source(mut sel1, cidA, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        let srcBPrim = selown_live_source(mut sel1, cidB, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        sel1.send_selection_to_client(cidA)
+        assert sel1.handle_event(selown_mk_req(cidA, devWA, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(srcA)]))
+        assert sel1.clipboard_source == srcA
+        sel1.send_selection_to_client(cidB)
+        assert sel1.handle_event(selown_mk_req(cidB, devWB, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(srcBPrim)]))
+        assert sel1.primary_source == srcBPrim
+
+        sel1.invalidate_data_control_client(cidA)
+        assert sel1.clipboard_source == 0u64
+        assert sel1.primary_source == srcBPrim
+        assert !sel1.wlr_control_devices.contains(devWA)
+        assert sel1.wlr_control_devices.contains(devWB)
+        assert sel1.device_clients.get_cloned(devWA) is .None
+
+        // 2. zwlr: invalidating A when A holds BOTH clipboard and primary clears both.
+        let sel2 = handlers.SelectionState.new()
+        let devWA2 = selown_live_device(mut sel2, cidA, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 2u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE)
+        let srcA2 = selown_live_source(mut sel2, cidA, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        let srcA2Prim = selown_live_source(mut sel2, cidA, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        assert sel2.handle_event(selown_mk_req(cidA, devWA2, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(srcA2)]))
+        assert sel2.handle_event(selown_mk_req(cidA, devWA2, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(srcA2Prim)]))
+        assert sel2.clipboard_source == srcA2 && sel2.primary_source == srcA2Prim
+        sel2.invalidate_data_control_client(cidA)
+        assert sel2.clipboard_source == 0u64
+        assert sel2.primary_source == 0u64
+
+        // 3. ext: invalidating E clears E's ext clipboard and primary sources and devices.
+        let sel3 = handlers.SelectionState.new()
+        let devEA = selown_live_device(mut sel3, cidE, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE)
+        let srcEC = selown_live_source(mut sel3, cidE, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        let srcEP = selown_live_source(mut sel3, cidE, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, 1u32, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE)
+        assert sel3.handle_event(selown_mk_req(cidE, devEA, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(srcEC)]))
+        assert sel3.handle_event(selown_mk_req(cidE, devEA, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(srcEP)]))
+        assert sel3.clipboard_source == srcEC && sel3.primary_source == srcEP
+        sel3.invalidate_data_control_client(cidE)
+        assert sel3.clipboard_source == 0u64
+        assert sel3.primary_source == 0u64
+        assert sel3.ext_control_devices.is_empty()
+        assert sel3.device_clients.get_cloned(devEA) is .None
+
+        disp.destroy()
+        VeinSys.wl_close_fd(fdA)
+        VeinSys.wl_close_fd(fdB)
+        VeinSys.wl_close_fd(fdE)
+    }
+}
+
+test "selection ownership send_selection_to_client sends NULL clear on empty clipboard" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = wl.Display.create()?
+        let (cid, cli_fd) = selown_mk_client(disp)
+        let sel = handlers.SelectionState.new()
+        let dev = selown_live_device(mut sel, cid, proto.IFACE_WL_DATA_DEVICE, 3u32, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE)
+        assert sel.wl_devices.contains(dev)
+
+        // Positive control: when an internal clipboard exists, send_selection_to_client
+        // delivers a non-NULL selection offer on the wire.
+        sel.set_internal_clipboard(["text/plain"])
+        selown_drain_socket(disp, cli_fd)
+        sel.send_selection_to_client(cid)
+        let (_, saw_nonnull) = selown_read_selection_events(disp, cli_fd, proto.EV_WL_DATA_DEVICE_SELECTION)
+        assert saw_nonnull
+
+        // Empty selection: clear state and drain broadcast events, then explicitly
+        // re-send selection to the newly focused client -> must emit selection(NULL).
+        sel.clear_clipboard()
+        assert sel.clipboard_source == 0u64 && !sel.clipboard_internal
+        selown_drain_socket(disp, cli_fd)
+        sel.send_selection_to_client(cid)
+        let (saw_null, _) = selown_read_selection_events(disp, cli_fd, proto.EV_WL_DATA_DEVICE_SELECTION)
+        assert saw_null
+
+        disp.destroy()
+        VeinSys.wl_close_fd(cli_fd)
+    }
+}
+
+test "selection ownership set_selection NULL sets clipboard_changed and clears internal mimes" {
+    provide { VeinSys } {
+        let sel = handlers.SelectionState.new()
+
+        // 1. wl_data_device: external clipboard -> set_selection(NULL).
+        assert sel.handle_event(selown_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+        sel.note_user_serial(500u32)
+        assert sel.handle_event(selown_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(101u64), wl.RawArg.uint(500u32),
+        ]))
+        assert sel.clipboard_source == 101u64 && sel.clipboard_changed
+        sel.clipboard_changed = false
+        sel.note_user_serial(501u32)
+        assert sel.handle_event(selown_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(0u64), wl.RawArg.uint(501u32),
+        ]))
+        assert sel.clipboard_source == 0u64
+        assert sel.clipboard_changed
+
+        // 2. wl_data_device: internal clipboard -> set_selection(NULL) drops internal mimes.
+        sel.set_internal_clipboard(["text/plain", "text/html"])
+        assert sel.clipboard_internal && !sel.clipboard_internal_mimes.is_empty()
+        sel.clipboard_changed = false
+        sel.note_user_serial(502u32)
+        assert sel.handle_event(selown_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(0u64), wl.RawArg.uint(502u32),
+        ]))
+        assert sel.clipboard_source == 0u64
+        assert !sel.clipboard_internal
+        assert sel.clipboard_internal_mimes.is_empty()
+        assert sel.clipboard_changed
+
+        // 3. zwlr_data_control_device_v1.set_selection(NULL).
+        let sel_zw = handlers.SelectionState.new()
+        assert sel_zw.handle_event(selown_mk_req(2u64, 20u64, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE, 201u64, []))
+        assert sel_zw.handle_event(selown_mk_req(2u64, 21u64, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(201u64)]))
+        assert sel_zw.clipboard_source == 201u64
+        sel_zw.set_internal_clipboard(["text/plain"])
+        assert sel_zw.clipboard_internal
+        sel_zw.clipboard_changed = false
+        assert sel_zw.handle_event(selown_mk_req(2u64, 21u64, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(0u64)]))
+        assert sel_zw.clipboard_source == 0u64
+        assert !sel_zw.clipboard_internal
+        assert sel_zw.clipboard_internal_mimes.is_empty()
+        assert sel_zw.clipboard_changed
+
+        // 4. ext_data_control_device_v1.set_selection(NULL).
+        let sel_ex = handlers.SelectionState.new()
+        assert sel_ex.handle_event(selown_mk_req(3u64, 30u64, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE, 301u64, []))
+        assert sel_ex.handle_event(selown_mk_req(3u64, 31u64, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(301u64)]))
+        assert sel_ex.clipboard_source == 301u64
+        sel_ex.set_internal_clipboard(["text/plain"])
+        assert sel_ex.clipboard_internal
+        sel_ex.clipboard_changed = false
+        assert sel_ex.handle_event(selown_mk_req(3u64, 31u64, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(0u64)]))
+        assert sel_ex.clipboard_source == 0u64
+        assert !sel_ex.clipboard_internal
+        assert sel_ex.clipboard_internal_mimes.is_empty()
+        assert sel_ex.clipboard_changed
+    }
+}
+
+test "selection ownership client disconnect sets clipboard_changed and clears internal mimes" {
+    provide { VeinSys } {
+        let sel = handlers.SelectionState.new()
+
+        // Client 7 owns clipboard via wl_data_source and primary via zwlr source.
+        assert sel.handle_event(selown_mk_req(7u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 701u64, []))
+        sel.note_user_serial(600u32)
+        assert sel.handle_event(selown_mk_req(7u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(701u64), wl.RawArg.uint(600u32),
+        ]))
+        assert sel.handle_event(selown_mk_req(7u64, 20u64, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE, 702u64, []))
+        assert sel.handle_event(selown_mk_req(7u64, 21u64, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(702u64)]))
+        assert sel.clipboard_source == 701u64
+        assert sel.primary_source == 702u64
+
+        // Stale internal mimes left from earlier internal selections, flag cleared by consumer.
+        sel.clipboard_internal_mimes = ["text/plain"]
+        sel.primary_internal_mimes = ["text/plain"]
+        sel.clipboard_changed = false
+
+        sel.on_client_disconnect(7u64)
+        assert sel.clipboard_source == 0u64
+        assert sel.primary_source == 0u64
+        assert sel.clipboard_changed
+        assert sel.clipboard_internal_mimes.is_empty()
+        assert sel.primary_internal_mimes.is_empty()
+    }
+}
