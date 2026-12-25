@@ -1,0 +1,505 @@
+namespace vein
+
+priv fn ieq_req(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, new_obj_id: u64, args: [wl.RawArg]) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn ieq_req_str(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, s: str, tail_args: [wl.RawArg]) -> wl.WlEvent {
+    let payload: Vec<u8> = []
+    payload.push_str(s)
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.arg_count = (1u64 + tail_args.len()).to_u32()
+    raw.args[0].kind = wl.ARG_STR
+    raw.args[0].offset = 0u32
+    raw.args[0].len = payload.len().to_u32()
+    for i in 0..tail_args.len() {
+        raw.args[i + 1u64] = tail_args[i]
+    }
+    wl.WlEvent { raw, payload }
+}
+
+priv fn ieq_open_client(d: wl.Display) -> (u64, i32) needs { VeinSys, vein.backend.VeinBackendSys } {
+    let fd0 = -1i32
+    let fd1 = -1i32
+    assert vein.backend.VeinBackendSys.seat_socketpair_unix(mut fd0, mut fd1) == 0i32
+    let cid = d.create_client_fd(fd0, wl.CAP_DEFAULT)
+    assert cid != 0u64
+    (cid, fd1)
+}
+
+priv fn ieq_memfd() -> i32 needs { VeinSys } {
+    let b: [u8; 4] = [0x78u8, 0x6bu8, 0x6du8, 0u8]
+    VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+}
+
+priv fn ieq_fd_open(fd: i32) -> bool needs { vein.loop.VeinLoopSys } {
+    if fd < 0i32 { return false }
+    let b: [u8; 1] = [0x41u8]
+    vein.loop.VeinLoopSys.test_memfd_write(fd, 0u64, b, std.ffi.CSize.from_u64(1u64)) == 1i32
+}
+
+priv fn ieq_mk_vkb(mut s: handlers.InputExtState, client_id: u64, seat_id: u64, vkb_id: u64, space: desktop.Space) needs { VeinSys } {
+    assert s.handle_event(ieq_req(client_id, seat_id, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, vkb_id, [
+        wl.RawArg.obj(10u64),
+        wl.RawArg.empty(),
+    ]), space)
+}
+
+priv fn ieq_send_keymap(mut s: handlers.InputExtState, client_id: u64, vkb_id: u64, fd: i32, space: desktop.Space) needs { VeinSys } {
+    assert s.handle_event(ieq_req(client_id, vkb_id, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+        wl.RawArg.uint(proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1),
+        wl.RawArg.fd(fd),
+        wl.RawArg.uint(4u32),
+    ]), space)
+}
+
+test "virtual_keyboard unconsumed keymap FDs closed on disconnect and on_obj_destroy without double close" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let cid1 = 101u64
+        let cid2 = 102u64
+
+        ieq_mk_vkb(mut ie, cid1, 10u64, 501u64, space)
+        ieq_mk_vkb(mut ie, cid2, 11u64, 502u64, space)
+        ieq_mk_vkb(mut ie, cid1, 10u64, 503u64, space)
+
+        let fd1 = ieq_memfd()
+        let fd1b = ieq_memfd()
+        let fd2 = ieq_memfd()
+        let fd3 = ieq_memfd()
+        assert fd1 >= 0i32 && fd1b >= 0i32 && fd2 >= 0i32 && fd3 >= 0i32
+
+        ieq_send_keymap(mut ie, cid1, 501u64, fd1, space)
+        ieq_send_keymap(mut ie, cid1, 501u64, fd1b, space)
+        ieq_send_keymap(mut ie, cid2, 502u64, fd2, space)
+        ieq_send_keymap(mut ie, cid1, 503u64, fd3, space)
+        assert ie.pending_vkb_events.len() == 4u64
+
+        ie.on_client_disconnect(cid1)
+
+        // Client 1's unconsumed keymap FDs are all closed immediately; client 2's untouched.
+        assert !ieq_fd_open(fd1)
+        assert !ieq_fd_open(fd1b)
+        assert !ieq_fd_open(fd3)
+        assert ieq_fd_open(fd2)
+        assert ie.virtual_keyboards.len() == 1u64 && ie.virtual_keyboards[0] == 502u64
+        assert !ie.vkb_has_keymap.contains(501u64) && !ie.vkb_has_keymap.contains(503u64)
+
+        // Drained queue never hands back already-closed FDs (no double-close in runtime).
+        let evs = ie.drain_vkb_events()
+        for ev in evs {
+            match ev {
+                .Keymap { fd, .. } => assert fd == fd2,
+                .Destroy { vkb_obj_id } => assert vkb_obj_id == 501u64 || vkb_obj_id == 503u64,
+                _ => assert false,
+            }
+        }
+        // Idempotent second disconnect does not touch other client's FD.
+        ie.on_client_disconnect(cid1)
+        assert ieq_fd_open(fd2)
+
+        // Ownership handoff: once drained, FD belongs to caller. Closing it and reusing the
+        // descriptor number for a new memfd must NOT cause on_obj_destroy to close the new FD.
+        ieq_mk_vkb(mut ie, cid2, 11u64, 511u64, space)
+        let fd_owned = ieq_memfd()
+        ieq_send_keymap(mut ie, cid2, 511u64, fd_owned, space)
+        let drained = ie.drain_vkb_events()
+        assert drained.len() == 1u64
+        VeinSys.wl_close_fd(fd_owned)
+        let fd_reused = ieq_memfd()
+        assert ieq_fd_open(fd_reused)
+        ie.on_obj_destroy(511u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1)
+        assert ieq_fd_open(fd_reused)
+        VeinSys.wl_close_fd(fd_reused)
+        assert ie.drain_vkb_events().len() == 1u64
+
+        // Unconsumed keymap in on_obj_destroy path IS closed and removed, Destroy queued once.
+        ieq_mk_vkb(mut ie, cid2, 11u64, 512u64, space)
+        let fd_obj = ieq_memfd()
+        ieq_send_keymap(mut ie, cid2, 512u64, fd_obj, space)
+        ie.on_obj_destroy(512u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1)
+        ie.on_obj_destroy(512u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1)
+        assert !ieq_fd_open(fd_obj)
+        let evs2 = ie.drain_vkb_events()
+        assert evs2.len() == 1u64
+        assert evs2[0] is handlers.VirtualKeyboardEvent.Destroy { vkb_obj_id: 512u64 }
+
+        VeinSys.wl_close_fd(fd2)
+    }
+}
+
+test "virtual_keyboard keymap-first gate and virtual_pointer motion_absolute extent check" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        ieq_mk_vkb(mut ie, 1u64, 10u64, 601u64, space)
+
+        // Key and modifiers before any keymap must be rejected.
+        assert ie.handle_event(ieq_req(1u64, 601u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, [
+            wl.RawArg.uint(1u32), wl.RawArg.uint(30u32), wl.RawArg.uint(1u32),
+        ]), space)
+        assert ie.handle_event(ieq_req(1u64, 601u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS, 0u64, [
+            wl.RawArg.uint(0u32), wl.RawArg.uint(0u32), wl.RawArg.uint(0u32), wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.pending_vkb_events.is_empty()
+
+        ieq_send_keymap(mut ie, 1u64, 601u64, -1i32, space)
+        assert ie.handle_event(ieq_req(1u64, 601u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, [
+            wl.RawArg.uint(1u32), wl.RawArg.uint(30u32), wl.RawArg.uint(1u32),
+        ]), space)
+        assert ie.handle_event(ieq_req(1u64, 601u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS, 0u64, [
+            wl.RawArg.uint(0u32), wl.RawArg.uint(0u32), wl.RawArg.uint(0u32), wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.pending_vkb_events.len() == 3u64
+
+        // Explicit DESTROY keeps ordered pre-destroy events and does not duplicate Destroy
+        // when a follow-up EV_OBJ_DESTROY notification arrives.
+        assert ie.handle_event(ieq_req(1u64, 601u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_DESTROY, 0u64, []), space)
+        assert ie.pending_vkb_events.len() == 4u64
+        ie.on_obj_destroy(601u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1)
+        assert ie.pending_vkb_events.len() == 4u64
+        assert !(ie.vkb_has_keymap.get_cloned(601u64) ?? false)
+        let _ = ie.drain_vkb_events()
+
+        // After destroy, keymap tracking is reset for a reused object id.
+        ieq_mk_vkb(mut ie, 1u64, 10u64, 601u64, space)
+        assert ie.handle_event(ieq_req(1u64, 601u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, [
+            wl.RawArg.uint(2u32), wl.RawArg.uint(30u32), wl.RawArg.uint(1u32),
+        ]), space)
+        assert ie.pending_vkb_events.is_empty()
+
+        // motion_absolute with zero x_extent or y_extent is rejected; non-zero accepted.
+        assert ie.handle_event(ieq_req(2u64, 70u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER, 602u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+        for zero_idx in 0..2u64 {
+            let xe = if zero_idx == 0u64 { 0u32 } else { 1920u32 }
+            let ye = if zero_idx == 0u64 { 1080u32 } else { 0u32 }
+            assert ie.handle_event(ieq_req(2u64, 602u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE, 0u64, [
+                wl.RawArg.uint(5u32), wl.RawArg.uint(10u32), wl.RawArg.uint(20u32),
+                wl.RawArg.uint(xe), wl.RawArg.uint(ye),
+            ]), space)
+        }
+        assert ie.pending_vptr_events.is_empty()
+        assert ie.handle_event(ieq_req(2u64, 602u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE, 0u64, [
+            wl.RawArg.uint(5u32), wl.RawArg.uint(10u32), wl.RawArg.uint(20u32),
+            wl.RawArg.uint(1920u32), wl.RawArg.uint(1080u32),
+        ]), space)
+        assert ie.pending_vptr_events.len() == 1u64
+    }
+}
+
+test "virtual_keyboard and virtual_pointer pending queues are strictly bounded and close evicted FDs" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        ieq_mk_vkb(mut ie, 1u64, 10u64, 701u64, space)
+
+        let total_vkb = handlers.MAX_PENDING_VKB_EVENTS + 32u64
+        let all_fds: Vec<i32> = []
+        for i in 0..total_vkb {
+            let fd = ieq_memfd()
+            assert fd >= 0i32
+            all_fds.push(fd)
+            ieq_send_keymap(mut ie, 1u64, 701u64, fd, space)
+        }
+        assert ie.pending_vkb_events.len() == handlers.MAX_PENDING_VKB_EVENTS
+
+        // Conservation: every FD is either still open inside the queue OR closed by eviction.
+        let live_queued: Vec<i32> = []
+        for ev in ie.pending_vkb_events {
+            match ev {
+                .Keymap { fd, .. } => live_queued.push(fd),
+                _ => (),
+            }
+        }
+        assert live_queued.len() == handlers.MAX_PENDING_VKB_EVENTS
+        for fd in all_fds {
+            assert ieq_fd_open(fd) == live_queued.contains(fd)
+        }
+        let drained = ie.drain_vkb_events()
+        for fd in live_queued {
+            assert ieq_fd_open(fd)
+            VeinSys.wl_close_fd(fd)
+        }
+        assert drained.len() == handlers.MAX_PENDING_VKB_EVENTS
+        assert ie.pending_vkb_events.is_empty()
+
+        // Pointer queue bound (no FDs, pure memory bound).
+        let total_vptr = handlers.MAX_PENDING_VPTR_EVENTS + 64u64
+        for i in 0..total_vptr {
+            assert ie.handle_event(ieq_req(1u64, 702u64, proto.IFACE_ZWLR_VIRTUAL_POINTER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_FRAME, 0u64, []), space)
+        }
+        assert ie.pending_vptr_events.len() == handlers.MAX_PENDING_VPTR_EVENTS
+        assert ie.drain_vptr_events().len() == handlers.MAX_PENDING_VPTR_EVENTS
+    }
+}
+
+test "virtual_pointer create_virtual_pointer_with_output and ext_idle_notifier get_input_idle_notification enforce v2" {
+    provide { VeinSys, vein.backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid, cli_fd) = ieq_open_client(d)
+        let mgr_v1 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1, 1u32)
+        let mgr_v2 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1, 2u32)
+        let idle_v1 = VeinSys.wl_resource_create_server(cid, proto.IFACE_EXT_IDLE_NOTIFIER_V1, 1u32)
+        let idle_v2 = VeinSys.wl_resource_create_server(cid, proto.IFACE_EXT_IDLE_NOTIFIER_V1, 2u32)
+        assert mgr_v1 != 0u64 && mgr_v2 != 0u64 && idle_v1 != 0u64 && idle_v2 != 0u64
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        assert ie.handle_event(ieq_req(cid, mgr_v1, proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER_WITH_OUTPUT, 8001u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.obj(777u64), wl.RawArg.empty(),
+        ]), space)
+        assert ie.virtual_pointers.is_empty()
+
+        assert ie.handle_event(ieq_req(cid, mgr_v2, proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1, proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER_WITH_OUTPUT, 8002u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.obj(777u64), wl.RawArg.empty(),
+        ]), space)
+        assert ie.virtual_pointers.len() == 1u64 && ie.virtual_pointers[0] == 8002u64
+        assert (ie.virtual_pointer_outputs.get_cloned(8002u64) ?? 0u64) == 777u64
+
+        assert ie.handle_event(ieq_req(cid, idle_v1, proto.IFACE_EXT_IDLE_NOTIFIER_V1, proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_INPUT_IDLE_NOTIFICATION, 8101u64, [
+            wl.RawArg.empty(), wl.RawArg.uint(1000u32), wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.idle_notifications.is_empty()
+
+        // v1 get_idle_notification still works on v1 notifier (not over-gated).
+        assert ie.handle_event(ieq_req(cid, idle_v1, proto.IFACE_EXT_IDLE_NOTIFIER_V1, proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_IDLE_NOTIFICATION, 8102u64, [
+            wl.RawArg.empty(), wl.RawArg.uint(1000u32), wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.idle_notifications.len() == 1u64 && !ie.idle_notifications[0].ignores_inhibitors
+
+        assert ie.handle_event(ieq_req(cid, idle_v2, proto.IFACE_EXT_IDLE_NOTIFIER_V1, proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_INPUT_IDLE_NOTIFICATION, 8103u64, [
+            wl.RawArg.empty(), wl.RawArg.uint(1000u32), wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.idle_notifications.len() == 2u64 && ie.idle_notifications[1].ignores_inhibitors
+
+        vein.backend.VeinBackendSys.seat_fd_close(cli_fd)
+        d.destroy()
+    }
+}
+
+test "tablet_v2 tablet_seat destroy cascades tablet_objs and tablet_tools on both destroy paths" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let cid = 55u64
+
+        assert ie.handle_event(ieq_req(cid, 60u64, proto.IFACE_ZWP_TABLET_MANAGER_V2, proto.REQ_ZWP_TABLET_MANAGER_V2_GET_TABLET_SEAT, 801u64, [
+            wl.RawArg.empty(), wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.handle_event(ieq_req(cid, 61u64, proto.IFACE_ZWP_TABLET_MANAGER_V2, proto.REQ_ZWP_TABLET_MANAGER_V2_GET_TABLET_SEAT, 802u64, [
+            wl.RawArg.empty(), wl.RawArg.obj(11u64),
+        ]), space)
+
+        ie.tablet_objs.push(handlers.TabletObjRecord { obj_id: 811u64, client_id: cid, seat_obj_id: 801u64, device_id: 1u64 })
+        ie.tablet_objs.push(handlers.TabletObjRecord { obj_id: 812u64, client_id: cid, seat_obj_id: 801u64, device_id: 2u64 })
+        ie.tablet_objs.push(handlers.TabletObjRecord { obj_id: 821u64, client_id: cid, seat_obj_id: 802u64, device_id: 1u64 })
+        ie.tablet_tools.push(handlers.TabletToolRecord { obj_id: 831u64, client_id: cid, tablet_seat_obj_id: 801u64, tool_serial: 1u64, tool_id: 1u64, tool_type: 0x140u32 })
+        ie.tablet_tools.push(handlers.TabletToolRecord { obj_id: 832u64, client_id: cid, tablet_seat_obj_id: 802u64, tool_serial: 2u64, tool_id: 2u64, tool_type: 0x140u32 })
+
+        // 1. Explicit request destroy.
+        assert ie.handle_event(ieq_req(cid, 801u64, proto.IFACE_ZWP_TABLET_SEAT_V2, proto.REQ_ZWP_TABLET_SEAT_V2_DESTROY, 0u64, []), space)
+        assert ie.tablet_seats.len() == 1u64 && ie.tablet_seats[0].obj_id == 802u64
+        assert ie.tablet_objs.len() == 1u64 && ie.tablet_objs[0].obj_id == 821u64
+        assert ie.tablet_tools.len() == 1u64 && ie.tablet_tools[0].obj_id == 832u64
+
+        // 2. EV_OBJ_DESTROY path for second seat.
+        let raw = wl.RawEvent.zero()
+        raw.kind = wl.EV_OBJ_DESTROY
+        raw.client_id = cid
+        raw.obj_id = 802u64
+        raw.iface_idx = proto.IFACE_ZWP_TABLET_SEAT_V2
+        assert !ie.handle_event(wl.WlEvent { raw, payload: [] }, space)
+        assert ie.tablet_seats.is_empty()
+        assert ie.tablet_objs.is_empty()
+        assert ie.tablet_tools.is_empty()
+    }
+}
+
+test "input_method_v2 IM destroy and on_obj_destroy clear owned keyboard grab only" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let cid = 77u64
+
+        assert ie.handle_event(ieq_req(cid, 90u64, proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2, proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD, 901u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+        assert ie.handle_event(ieq_req(cid, 91u64, proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2, proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD, 902u64, [
+            wl.RawArg.obj(11u64), wl.RawArg.empty(),
+        ]), space)
+
+        // Activate both IMs and grab keyboard on IM 901.
+        for i in 0..ie.input_method_records.len() {
+            ie.input_method_records[i].active = true
+        }
+        assert ie.handle_event(ieq_req(cid, 901u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_GRAB_KEYBOARD, 903u64, [wl.RawArg.empty()]), space)
+        assert ie.im_keyboard_grab_obj_id == 903u64
+
+        // Destroying a DIFFERENT IM must not clear 901's grab.
+        assert ie.handle_event(ieq_req(cid, 902u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_DESTROY, 0u64, []), space)
+        assert ie.im_keyboard_grab_obj_id == 903u64
+
+        // Destroying the OWNING IM via request clears grab tracking.
+        assert ie.handle_event(ieq_req(cid, 901u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_DESTROY, 0u64, []), space)
+        assert ie.im_keyboard_grab_obj_id == 0u64
+        assert ie.im_keyboard_grab_client_id == 0u64
+
+        // Owning IM destroyed via on_obj_destroy clears grab tracking too.
+        assert ie.handle_event(ieq_req(cid, 90u64, proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2, proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD, 911u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+        for i in 0..ie.input_method_records.len() {
+            ie.input_method_records[i].active = true
+        }
+        assert ie.handle_event(ieq_req(cid, 911u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_GRAB_KEYBOARD, 912u64, [wl.RawArg.empty()]), space)
+        assert ie.im_keyboard_grab_obj_id == 912u64
+        ie.on_obj_destroy(911u64, proto.IFACE_ZWP_INPUT_METHOD_V2)
+        assert ie.im_keyboard_grab_obj_id == 0u64
+        assert ie.im_keyboard_grab_client_id == 0u64
+    }
+}
+
+test "InputExtState tablet pressure and distance NaN clamp safely without trapping" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        ie.tablet_tools.push(handlers.TabletToolRecord {
+            obj_id: 1201u64,
+            client_id: 1u64,
+            tablet_seat_obj_id: 10u64,
+            tool_serial: 1u64,
+            tool_id: 1u64,
+            tool_type: 0x140u32,
+        })
+        let z: f64 = 0.0
+        let nan = z / z
+        assert nan.is_nan()
+        // Previously NaN fell through comparisons and hit .to_u64() unchecked.
+        ie.send_tablet_pressure(0u64, nan)
+        ie.send_tablet_distance(0u64, nan)
+        ie.send_tablet_pressure(0u64, -5.0)
+        ie.send_tablet_distance(0u64, 5.0)
+        assert ie.tablet_tools.len() == 1u64
+    }
+}
+
+test "text_input_v3 set_surrounding_text enforces 4000 byte spec limit" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let cid = 33u64
+        assert ie.handle_event(ieq_req(cid, 30u64, proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, 1301u64, [
+            wl.RawArg.empty(), wl.RawArg.obj(10u64),
+        ]), space)
+        let pos = 0u64
+
+        let ok_parts: Vec<str> = []
+        for i in 0..400u64 {
+            ok_parts.push("0123456789")
+        }
+        let s_ok = std.text.join(ok_parts, "")
+        assert s_ok.len() == 4000u64
+
+        assert ie.handle_event(ieq_req_str(cid, 1301u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, s_ok, [
+            wl.RawArg.int(100i32), wl.RawArg.int(200i32),
+        ]), space)
+        assert ie.text_input_records[pos].pending.has_surrounding
+        assert ie.text_input_records[pos].pending.surrounding_text.len() == 4000u64
+        assert ie.text_input_records[pos].pending.surrounding_cursor == 100u32
+
+        ie.text_input_records[pos].pending = handlers.PendingTextInputState.empty()
+
+        let over_parts: Vec<str> = []
+        for i in 0..401u64 {
+            over_parts.push("0123456789")
+        }
+        let s_over = std.text.join(over_parts, "")
+        assert s_over.len() == 4010u64
+
+        assert ie.handle_event(ieq_req_str(cid, 1301u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, s_over, [
+            wl.RawArg.uint(1u32), wl.RawArg.uint(1u32),
+        ]), space)
+        assert !ie.text_input_records[pos].pending.has_surrounding
+
+        // Multi-byte UTF-8: limit is bytes (2000 2-byte chars = 4000 bytes OK, 2001 = 4002 rejected).
+        let mb_ok: Vec<str> = []
+        for i in 0..2000u64 {
+            mb_ok.push("é")
+        }
+        let s_mb_ok = std.text.join(mb_ok, "")
+        assert s_mb_ok.len() == 4000u64
+        assert ie.handle_event(ieq_req_str(cid, 1301u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, s_mb_ok, [
+            wl.RawArg.uint(0u32), wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.text_input_records[pos].pending.has_surrounding
+
+        ie.text_input_records[pos].pending = handlers.PendingTextInputState.empty()
+        let mb_over: Vec<str> = []
+        for i in 0..2001u64 {
+            mb_over.push("é")
+        }
+        let s_mb_over = std.text.join(mb_over, "")
+        assert s_mb_over.len() == 4002u64
+        assert ie.handle_event(ieq_req_str(cid, 1301u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, s_mb_over, [
+            wl.RawArg.uint(0u32), wl.RawArg.uint(0u32),
+        ]), space)
+        assert !ie.text_input_records[pos].pending.has_surrounding
+    }
+}
+
+test "virtual_keyboard|tablet_v2|ext_idle_notifier|InputExtState cross-area lifecycle gate" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let cid = 404u64
+
+        // virtual_keyboard lifecycle with real keymap FD cleanup on disconnect.
+        ieq_mk_vkb(mut ie, cid, 10u64, 1401u64, space)
+        let fd = ieq_memfd()
+        assert ieq_fd_open(fd)
+        ieq_send_keymap(mut ie, cid, 1401u64, fd, space)
+        assert (ie.vkb_has_keymap.get_cloned(1401u64) ?? false)
+        assert ie.handle_event(ieq_req(cid, 1401u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, [
+            wl.RawArg.uint(10u32), wl.RawArg.uint(30u32), wl.RawArg.uint(1u32),
+        ]), space)
+        ie.on_client_disconnect(cid)
+        assert !ieq_fd_open(fd)
+        assert ie.virtual_keyboards.is_empty()
+        assert ie.pending_vkb_events.len() <= handlers.MAX_PENDING_VKB_EVENTS
+
+        // tablet_v2 cascade on disconnect of seat's tablet/tool records.
+        assert ie.handle_event(ieq_req(cid, 40u64, proto.IFACE_ZWP_TABLET_MANAGER_V2, proto.REQ_ZWP_TABLET_MANAGER_V2_GET_TABLET_SEAT, 1402u64, [
+            wl.RawArg.empty(), wl.RawArg.obj(10u64),
+        ]), space)
+        ie.tablet_objs.push(handlers.TabletObjRecord { obj_id: 1411u64, client_id: cid, seat_obj_id: 1402u64, device_id: 1u64 })
+        ie.tablet_tools.push(handlers.TabletToolRecord { obj_id: 1412u64, client_id: cid, tablet_seat_obj_id: 1402u64, tool_serial: 1u64, tool_id: 1u64, tool_type: 0x140u32 })
+        ie.on_obj_destroy(1402u64, proto.IFACE_ZWP_TABLET_SEAT_V2)
+        assert ie.tablet_seats.is_empty() && ie.tablet_objs.is_empty() && ie.tablet_tools.is_empty()
+
+        // ext_idle_notifier input idle request on unbacked test object id queues notification.
+        assert ie.handle_event(ieq_req(cid, 1403u64, proto.IFACE_EXT_IDLE_NOTIFIER_V1, proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_INPUT_IDLE_NOTIFICATION, 1404u64, [
+            wl.RawArg.empty(), wl.RawArg.uint(250u32), wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.idle_notifications.len() == 1u64 && ie.idle_notifications[0].ignores_inhibitors
+        assert ie.pending_vptr_events.len() <= handlers.MAX_PENDING_VPTR_EVENTS
+    }
+}
