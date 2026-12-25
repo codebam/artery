@@ -5,7 +5,7 @@
 # A log on its own rarely settles anything: the same line means different things
 # on different hardware, with a different renderer, or against a different
 # build. This gathers the log together with the facts needed to read it — which
-# commit, which wlroots, which GPU, what the config actually said — into a
+# commit, which build, which GPU, what the config actually said — into a
 # single file to hand over.
 #
 #   ./scripts/collect-report.sh              # newest log it can find
@@ -29,11 +29,18 @@ find_log() {
 		return
 	fi
 	local candidates=()
-	[ -d "${VIEWPORT_LOGDIR:-$HOME/viewport-logs}" ] &&
+	# Artery paths first; the legacy viewport names remain as fallbacks.
+	local logdir
+	for logdir in "${ARTERY_LOGDIR:-$HOME/artery-logs}" \
+		"${VIEWPORT_LOGDIR:-$HOME/viewport-logs}"; do
+		[ -d "$logdir" ] || continue
 		while IFS= read -r line; do candidates+=("$line"); done < <(
-			find "${VIEWPORT_LOGDIR:-$HOME/viewport-logs}" -name '*.log' \
+			find "$logdir" -name '*.log' \
 				-printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-
 		)
+	done
+	[ -f "$HOME/artery.log" ] && candidates+=("$HOME/artery.log")
+	[ -f "$HOME/artery.log.1" ] && candidates+=("$HOME/artery.log.1")
 	[ -f "$HOME/viewport.log" ] && candidates+=("$HOME/viewport.log")
 	[ -f "$HOME/viewport.log.1" ] && candidates+=("$HOME/viewport.log.1")
 	[ ${#candidates[@]} -gt 0 ] && printf '%s\n' "${candidates[0]}"
@@ -293,19 +300,18 @@ chmod 600 "$out" 2>/dev/null || true
 		printf 'subject: %s\n' "$(git -C "$repo" log -1 --pretty=%s)"
 	fi
 	# The installed copy may be a different build from the checkout, and which
-	# one was running is usually the first thing worth knowing. Cargo puts
-	# binaries under target/ (release before debug) — there is no build/
-	# tree any more — and an explicit CARGO_TARGET_DIR may point at a
-	# shared target directory outside this checkout.
-	command -v viewport >/dev/null && printf 'installed: %s\n' "$(command -v viewport)"
-	candidates=()
-	case ${CARGO_TARGET_DIR:-} in
-		/*) candidates+=("$CARGO_TARGET_DIR/release/viewport" \
-			"$CARGO_TARGET_DIR/debug/viewport") ;;
-	esac
-	[ "${CARGO_TARGET_DIR:-}" = "$repo/target" ] ||
-		candidates+=("$repo/target/release/viewport" \
-			"$repo/target/debug/viewport")
+	# one was running is usually the first thing worth knowing. Prefer the
+	# Artery binary and fall back to the legacy viewport name; nix builds land
+	# under result/bin and local builds under build/artery.
+	for name in artery viewport; do
+		installed=$(command -v "$name" 2>/dev/null || true)
+		if [ -n "$installed" ]; then
+			printf 'installed: %s\n' "$installed"
+			break
+		fi
+	done
+	candidates=("$repo/result/bin/artery" "$repo/result/bin/viewport" \
+		"$repo/build/artery")
 	for candidate in "${candidates[@]}"; do
 		[ -x "$candidate" ] || continue
 		printf 'checkout build: %s (%s)\n' "$candidate" \
@@ -335,7 +341,10 @@ chmod 600 "$out" 2>/dev/null || true
 	done
 
 	section "config"
-	config=${XDG_CONFIG_HOME:-$HOME/.config}/viewport/config.json
+	config=${XDG_CONFIG_HOME:-$HOME/.config}/artery/config.json
+	if [ ! -r "$config" ]; then
+		config=${XDG_CONFIG_HOME:-$HOME/.config}/viewport/config.json
+	fi
 	if [ -r "$config" ]; then
 		printf 'from %s (secret values redacted)\n' "$config"
 		redact_config "$config"
@@ -349,9 +358,9 @@ chmod 600 "$out" 2>/dev/null || true
 	# sent a report describing the wrong session.
 	if [ -n "$log" ] && [ -r "$log" ]; then
 		case $log in
-			*viewport-logs/*) printf 'source: the container script\n' ;;
-			*viewport.log.1) printf 'source: start.sh, the run before the last one\n' ;;
-			*viewport.log)   printf 'source: start.sh\n' ;;
+			*artery-logs/*|*viewport-logs/*) printf 'source: the container script\n' ;;
+			*artery.log.1|*viewport.log.1) printf 'source: start.sh, the run before the last one\n' ;;
+			*artery.log|*viewport.log)   printf 'source: start.sh\n' ;;
 		esac
 		printf 'from %s (%s lines)\n\n' "$log" "$(wc -l < "$log")"
 		# The whole thing when it is small, otherwise the ends: a failure shows
@@ -365,8 +374,8 @@ chmod 600 "$out" 2>/dev/null || true
 			tail -260 "$log"
 		fi
 	else
-		printf 'no log found. start.sh writes ~/viewport.log; the container\n'
-		printf 'script writes into ~/viewport-logs. Pass a path to use another.\n'
+		printf 'no log found. start.sh writes ~/artery.log; the container\n'
+		printf 'script writes into ~/artery-logs. Pass a path to use another.\n'
 	fi
 } > "$out" 2>&1
 chmod 600 "$out" 2>/dev/null || true
