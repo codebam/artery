@@ -1,0 +1,128 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security regression tests for Desktop Entry Exec= field-code handling,
+/// control-byte/quote validation, parsed field length caps, and rank limits.
+namespace artery.tests
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..n { b.push_str(s) }
+    b.to_str() ?? ""
+}
+
+test "launcher exec_strip_field_codes drops i c k and unescapes percent percent" {
+    let t1 = artery.services.exec_strip_field_codes("/usr/bin/app %i %c %k %f %F %u %U %d %D %n %N %v %m")
+    assert t1.len() == 1
+    assert t1[0] == "/usr/bin/app"
+
+    let t2 = artery.services.exec_strip_field_codes("/usr/bin/app %% %%f 100%% \"%i\"")
+    assert t2.len() == 4
+    assert t2[0] == "/usr/bin/app"
+    assert t2[1] == "%"
+    assert t2[2] == "%f"
+    assert t2[3] == "100%"
+
+    let t3 = artery.services.exec_strip_field_codes("\"/bin/echo\" \"a\\\"b\" \"c\\$$d\" \"e\\\\f\" \"g\\nh\"")
+    assert t3.len() == 5
+    assert t3[0] == "/bin/echo"
+    assert t3[1] == "a\"b"
+    assert t3[2] == "c$$d"
+    assert t3[3] == "e\\f"
+    assert t3[4] == "g\\nh"
+}
+
+test "launcher parse_desktop_entry rejects unclosed quotes and control bytes" {
+    let unclosed_dq = "[Desktop Entry]\nType=Application\nName=Test\nExec=/bin/echo \"hello\n"
+    assert artery.services.parse_desktop_entry(unclosed_dq, []) is .None
+
+    let unclosed_sq = "[Desktop Entry]\nType=Application\nName=Test\nExec=/bin/echo 'hello\n"
+    assert artery.services.parse_desktop_entry(unclosed_sq, []) is .None
+
+    // \n escape in Exec must not become a raw newline before tokenization.
+    let escaped_nl = "[Desktop Entry]\nType=Application\nName=Test\nExec=/bin/echo foo\\nbar\n"
+    let parsed_nl = artery.services.parse_desktop_entry(escaped_nl, [])
+    assert parsed_nl is .Some(_)
+    if parsed_nl is .Some(app) {
+        assert !app.exec.contains("\n")
+    }
+
+    // Name with \n or \t escape decodes to a control byte and must be rejected.
+    let bad_name_nl = "[Desktop Entry]\nType=Application\nName=Bad\\nName\nExec=/bin/true\n"
+    assert artery.services.parse_desktop_entry(bad_name_nl, []) is .None
+
+    let bad_app_id_tab = "[Desktop Entry]\nType=Application\nName=Test\nExec=/bin/true\nStartupWMClass=foo\\tbar\n"
+    assert artery.services.parse_desktop_entry(bad_app_id_tab, []) is .None
+
+    // Raw NUL, BEL, and DEL bytes rejected in Exec, Name, and app_id.
+    let raw_exec = std.bytes.Bytes.new()
+    raw_exec.push_str("[Desktop Entry]\nType=Application\nName=Test\nExec=/bin/echo a")
+    raw_exec.push_byte(0u8)
+    raw_exec.push_str("b\n")
+    assert artery.services.parse_desktop_entry(raw_exec.to_str() ?? "", []) is .None
+
+    let raw_name = std.bytes.Bytes.new()
+    raw_name.push_str("[Desktop Entry]\nType=Application\nName=Te")
+    raw_name.push_byte(7u8)
+    raw_name.push_str("st\nExec=/bin/true\n")
+    assert artery.services.parse_desktop_entry(raw_name.to_str() ?? "", []) is .None
+
+    let raw_wm = std.bytes.Bytes.new()
+    raw_wm.push_str("[Desktop Entry]\nType=Application\nName=Test\nExec=/bin/true\nStartupWMClass=cl")
+    raw_wm.push_byte(0x7fu8)
+    raw_wm.push_str("s\n")
+    assert artery.services.parse_desktop_entry(raw_wm.to_str() ?? "", []) is .None
+}
+
+test "launcher parse_desktop_entry caps parsed field lengths" {
+    let long_name = repeat_str("A", artery.services.MAX_DESKTOP_NAME_LEN + 1)
+    let name_entry = "[Desktop Entry]\nType=Application\nName=${long_name}\nExec=/bin/true\n"
+    assert artery.services.parse_desktop_entry(name_entry, []) is .None
+
+    let exact_name = repeat_str("A", artery.services.MAX_DESKTOP_NAME_LEN)
+    let exact_entry = "[Desktop Entry]\nType=Application\nName=${exact_name}\nExec=/bin/true\n"
+    assert artery.services.parse_desktop_entry(exact_entry, []) is .Some(_)
+
+    let long_exec = repeat_str("/bin/true ", 2000)
+    let exec_entry = "[Desktop Entry]\nType=Application\nName=Test\nExec=${long_exec}\n"
+    assert long_exec.len() > artery.services.MAX_DESKTOP_EXEC_LEN
+    assert artery.services.parse_desktop_entry(exec_entry, []) is .None
+
+    let long_icon = repeat_str("i", artery.services.MAX_DESKTOP_ICON_LEN + 1)
+    let icon_entry = "[Desktop Entry]\nType=Application\nName=Test\nExec=/bin/true\nIcon=${long_icon}\n"
+    assert artery.services.parse_desktop_entry(icon_entry, []) is .None
+
+    let long_cats = repeat_str("Cat;", artery.services.MAX_DESKTOP_LIST_LEN / 4 + 2)
+    let cat_entry = "[Desktop Entry]\nType=Application\nName=Test\nExec=/bin/true\nCategories=${long_cats}\n"
+    assert long_cats.len() > artery.services.MAX_DESKTOP_LIST_LEN
+    assert artery.services.parse_desktop_entry(cat_entry, []) is .None
+
+    let long_keys = repeat_str("kw;", artery.services.MAX_DESKTOP_LIST_LEN / 3 + 2)
+    let kw_entry = "[Desktop Entry]\nType=Application\nName=Test\nExec=/bin/true\nKeywords=${long_keys}\n"
+    assert long_keys.len() > artery.services.MAX_DESKTOP_LIST_LEN
+    assert artery.services.parse_desktop_entry(kw_entry, []) is .None
+}
+
+test "launcher rank_apps enforces non-zero default limit when limit is zero" {
+    let apps: Vec<artery.services.DesktopApp> = []
+    for i in 0..250u64 {
+        apps.push(artery.services.DesktopApp {
+            name: "Example App",
+            exec: "'/bin/true'",
+            icon: "",
+            detail: "",
+            app_id: "example",
+            terminal: false,
+        })
+    }
+    let empty_q = artery.services.rank_apps("", apps.view_of(), 0)
+    assert empty_q.len() == artery.services.DEFAULT_RANK_LIMIT
+    assert artery.services.DEFAULT_RANK_LIMIT > 0
+
+    let query_q = artery.services.rank_apps("example", apps.view_of(), 0)
+    assert query_q.len() == artery.services.DEFAULT_RANK_LIMIT
+
+    let explicit_q = artery.services.rank_apps("", apps.view_of(), 7)
+    assert explicit_q.len() == 7
+
+    let small_apps = apps.view_of()[0..3]
+    assert artery.services.rank_apps("", small_apps, 0).len() == 3
+}
