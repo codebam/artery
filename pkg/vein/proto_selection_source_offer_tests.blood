@@ -1,0 +1,550 @@
+namespace vein
+
+priv fn srcoff_mk_req(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, new_obj_id: u64, args: [wl.RawArg]) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn srcoff_mk_offer_req(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, mime: str) -> wl.WlEvent {
+    let payload: Vec<u8> = []
+    payload.push_str(mime)
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = 0u64
+    raw.arg_count = 1u32
+    raw.args[0].kind = wl.ARG_STR
+    raw.args[0].offset = 0u32
+    raw.args[0].len = payload.len().to_u32()
+    wl.WlEvent { raw, payload }
+}
+
+priv fn srcoff_src_idx(s: handlers.SelectionState, src_id: u64) -> Option<u64> {
+    for i in 0..s.sources.len() {
+        if s.sources[i].obj_id == src_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn srcoff_mimes_len(s: handlers.SelectionState, src_id: u64) -> u64 {
+    for i in 0..s.sources.len() {
+        if s.sources[i].obj_id == src_id {
+            return s.sources[i].mimes.len()
+        }
+    }
+    0u64
+}
+
+priv fn srcoff_has_mime(s: handlers.SelectionState, src_id: u64, mime: str) -> bool {
+    for i in 0..s.sources.len() {
+        if s.sources[i].obj_id == src_id {
+            for j in 0..s.sources[i].mimes.len() {
+                if s.sources[i].mimes[j] == mime {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn srcoff_is_used(s: handlers.SelectionState, src_id: u64) -> bool {
+    for i in 0..s.sources.len() {
+        if s.sources[i].obj_id == src_id {
+            return s.sources[i].used
+        }
+    }
+    false
+}
+
+priv fn srcoff_actions(s: handlers.SelectionState, src_id: u64) -> u32 {
+    for i in 0..s.sources.len() {
+        if s.sources[i].obj_id == src_id {
+            return s.sources[i].dnd_actions
+        }
+    }
+    0u32
+}
+
+priv fn srcoff_has_offer(s: handlers.SelectionState, dev_id: u64, is_primary: bool) -> bool {
+    for o in s.offers {
+        if o.device_id == dev_id && o.is_primary == is_primary {
+            return true
+        }
+    }
+    false
+}
+
+priv fn srcoff_u32_le(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() + b[i + 1u64].to_u32() * 256u32 + b[i + 2u64].to_u32() * 65536u32 + b[i + 3u64].to_u32() * 16777216u32
+}
+
+// Flush and read non-blocking on client socket to extract a wl_display.error code (object 1, opcode 0).
+priv fn srcoff_read_wl_error(disp: wl.Display, fd: i32) -> Option<u32> needs { VeinSys, std.os.Libc } {
+    disp.flush()
+    let pr = std.os.term_poll(fd, std.os.POLLIN, 50i32)
+    if pr <= 0i32 { return .None }
+    let buf: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    let f = std.os.from_raw(fd)
+    let n = f.read(mut buf.slice_mut(0u64, 4096u64)) catch { _ => 0u64 }
+    let raw_again = std.os.into_raw(move f)
+    assert raw_again == fd
+    let pos = 0u64
+    while pos + 16u64 <= n {
+        let obj = srcoff_u32_le(buf.view_of(), pos)
+        let op = buf[pos + 4u64].to_u32() + buf[pos + 5u64].to_u32() * 256u32
+        let sz = buf[pos + 6u64].to_u32() + buf[pos + 7u64].to_u32() * 256u32
+        if sz < 8u32 { break }
+        if obj == 1u32 && op == 0u32 {
+            // wl_display.error args: (object_id u32 @+8, code u32 @+12, message str @+16)
+            return .Some(srcoff_u32_le(buf.view_of(), pos + 12u64))
+        }
+        pos = pos + sz.to_u64()
+    }
+    .None
+}
+
+priv fn srcoff_new_wl_source(mut sel: handlers.SelectionState, cid: u64, mgr: u64, src_id: u64) needs { VeinSys } {
+    let _ = sel.handle_event(srcoff_mk_req(cid, mgr, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, src_id, []))
+}
+
+priv fn srcoff_new_wlr_source(mut sel: handlers.SelectionState, cid: u64, mgr: u64, src_id: u64) needs { VeinSys } {
+    let _ = sel.handle_event(srcoff_mk_req(cid, mgr, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE, src_id, []))
+}
+
+priv fn srcoff_new_ext_source(mut sel: handlers.SelectionState, cid: u64, mgr: u64, src_id: u64) needs { VeinSys } {
+    let _ = sel.handle_event(srcoff_mk_req(cid, mgr, proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE, src_id, []))
+}
+
+priv fn srcoff_new_zwp_source(mut sel: handlers.SelectionState, cid: u64, mgr: u64, src_id: u64) needs { VeinSys } {
+    let _ = sel.handle_event(srcoff_mk_req(cid, mgr, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE, src_id, []))
+}
+
+test "selection source offer wl set_actions invalid action mask and after used" {
+    provide { VeinSys } {
+        let sel = handlers.SelectionState.new()
+        let copy = proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+        let mov = proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+        let ask = proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK
+
+        srcoff_new_wl_source(mut sel, 1u64, 10u64, 101u64)
+        assert sel.handle_event(srcoff_mk_req(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [wl.RawArg.uint(copy | mov)]))
+        assert srcoff_actions(sel, 101u64) == (copy | mov)
+
+        // INVALID_ACTION_MASK: bits outside COPY|MOVE|ASK are rejected and do not mutate dnd_actions.
+        assert sel.handle_event(srcoff_mk_req(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [wl.RawArg.uint(8u32)]))
+        assert srcoff_actions(sel, 101u64) == (copy | mov)
+        assert sel.handle_event(srcoff_mk_req(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [wl.RawArg.uint(copy | 16u32)]))
+        assert srcoff_actions(sel, 101u64) == (copy | mov)
+        assert sel.handle_event(srcoff_mk_req(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [wl.RawArg.uint(0x8000_0000u32)]))
+        assert srcoff_actions(sel, 101u64) == (copy | mov)
+
+        // Valid full mask before use is accepted.
+        assert sel.handle_event(srcoff_mk_req(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [wl.RawArg.uint(copy | mov | ask)]))
+        assert srcoff_actions(sel, 101u64) == (copy | mov | ask)
+
+        // Mark source used via wl_data_device.set_selection (unregistered device id, noted serial).
+        sel.note_user_serial(50u32)
+        assert sel.handle_event(srcoff_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(101u64),
+            wl.RawArg.uint(50u32),
+        ]))
+        assert sel.clipboard_source == 101u64
+        assert srcoff_is_used(sel, 101u64)
+
+        // set_actions after source has been used must be ignored (protocol: invalid_source / refuse).
+        assert sel.handle_event(srcoff_mk_req(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [wl.RawArg.uint(mov)]))
+        assert srcoff_actions(sel, 101u64) == (copy | mov | ask)
+
+        // A fresh unused source still accepts set_actions (even with 0/NONE mask).
+        srcoff_new_wl_source(mut sel, 1u64, 10u64, 102u64)
+        assert sel.handle_event(srcoff_mk_req(1u64, 102u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [wl.RawArg.uint(0u32)]))
+        assert srcoff_actions(sel, 102u64) == 0u32
+        assert sel.handle_event(srcoff_mk_req(1u64, 102u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [wl.RawArg.uint(mov)]))
+        assert srcoff_actions(sel, 102u64) == mov
+    }
+}
+
+test "selection source offer INVALID_ACTION_MASK posts protocol error on live wl_data_source" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = wl.Display.create()?
+        let srv_fd = -1i32
+        let cli_fd = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd) == 0i32
+        let cid = disp.create_client_fd(srv_fd, wl.CAP_DEFAULT)
+        assert cid != 0u64
+
+        let src_res = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_DATA_SOURCE, 1u32)
+        assert src_res != 0u64
+        assert VeinSys.wl_obj_version(src_res) == 1u32
+
+        let sel = handlers.SelectionState.new()
+        srcoff_new_wl_source(mut sel, cid, 10u64, src_res)
+        // Valid set_actions does NOT disconnect the live client.
+        assert sel.handle_event(srcoff_mk_req(cid, src_res, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [wl.RawArg.uint(1u32)]))
+        assert srcoff_actions(sel, src_res) == 1u32
+        assert wl.client_creds(cid).is_some()
+
+        // Invalid mask posts WL_DATA_SOURCE_ERROR.INVALID_ACTION_MASK -> fatal protocol error destroys client.
+        assert sel.handle_event(srcoff_mk_req(cid, src_res, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [wl.RawArg.uint(8u32)]))
+        assert srcoff_read_wl_error(disp, cli_fd) is .Some(proto.ENUM_WL_DATA_SOURCE_ERROR_INVALID_ACTION_MASK)
+        assert srcoff_actions(sel, src_res) == 1u32
+
+        disp.destroy()
+        vein.VeinSys.wl_close_fd(cli_fd)
+    }
+}
+
+test "selection source offer zwlr and ext INVALID_OFFER after used on clipboard and primary" {
+    provide { VeinSys } {
+        let sel = handlers.SelectionState.new()
+        let wlr_mgr = 50u64
+        let ext_mgr = 60u64
+        let wlr_dev = 51u64
+        let ext_dev = 61u64
+
+        // zwlr_data_control_source_v1: offer after set_selection is refused (INVALID_OFFER).
+        srcoff_new_wlr_source(mut sel, 1u64, wlr_mgr, 1001u64)
+        assert sel.handle_event(srcoff_mk_offer_req(1u64, 1001u64, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER, "text/plain"))
+        assert srcoff_mimes_len(sel, 1001u64) == 1u64
+        assert sel.handle_event(srcoff_mk_req(1u64, wlr_dev, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(1001u64)]))
+        assert sel.clipboard_source == 1001u64
+        assert srcoff_is_used(sel, 1001u64)
+        assert sel.handle_event(srcoff_mk_offer_req(1u64, 1001u64, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER, "text/html"))
+        assert srcoff_mimes_len(sel, 1001u64) == 1u64
+        assert !srcoff_has_mime(sel, 1001u64, "text/html")
+
+        // zwlr source used via set_primary_selection: subsequent offer refused too.
+        srcoff_new_wlr_source(mut sel, 1u64, wlr_mgr, 1002u64)
+        assert sel.handle_event(srcoff_mk_offer_req(1u64, 1002u64, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER, "text/plain"))
+        assert sel.handle_event(srcoff_mk_req(1u64, wlr_dev, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(1002u64)]))
+        assert sel.primary_source == 1002u64
+        assert srcoff_is_used(sel, 1002u64)
+        assert sel.handle_event(srcoff_mk_offer_req(1u64, 1002u64, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER, "text/html"))
+        assert srcoff_mimes_len(sel, 1002u64) == 1u64
+        assert !srcoff_has_mime(sel, 1002u64, "text/html")
+
+        // ext_data_control_source_v1: offer after set_selection refused.
+        srcoff_new_ext_source(mut sel, 1u64, ext_mgr, 2001u64)
+        assert sel.handle_event(srcoff_mk_offer_req(1u64, 2001u64, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER, "text/plain"))
+        assert srcoff_mimes_len(sel, 2001u64) == 1u64
+        assert sel.handle_event(srcoff_mk_req(1u64, ext_dev, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(2001u64)]))
+        assert sel.clipboard_source == 2001u64
+        assert srcoff_is_used(sel, 2001u64)
+        assert sel.handle_event(srcoff_mk_offer_req(1u64, 2001u64, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER, "text/html"))
+        assert srcoff_mimes_len(sel, 2001u64) == 1u64
+        assert !srcoff_has_mime(sel, 2001u64, "text/html")
+
+        // ext source used via set_primary_selection: subsequent offer refused too.
+        srcoff_new_ext_source(mut sel, 1u64, ext_mgr, 2002u64)
+        assert sel.handle_event(srcoff_mk_offer_req(1u64, 2002u64, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER, "text/plain"))
+        assert sel.handle_event(srcoff_mk_req(1u64, ext_dev, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(2002u64)]))
+        assert sel.primary_source == 2002u64
+        assert srcoff_is_used(sel, 2002u64)
+        assert sel.handle_event(srcoff_mk_offer_req(1u64, 2002u64, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER, "text/html"))
+        assert srcoff_mimes_len(sel, 2002u64) == 1u64
+        assert !srcoff_has_mime(sel, 2002u64, "text/html")
+    }
+}
+
+test "selection source offer INVALID_OFFER after used posts protocol error on live zwlr and ext sources" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        // zwlr live source
+        let d1 = wl.Display.create()?
+        let s1 = -1i32
+        let c1 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut s1, mut c1) == 0i32
+        let cid1 = d1.create_client_fd(s1, wl.CAP_DEFAULT)
+        assert cid1 != 0u64
+        let src1 = VeinSys.wl_resource_create_server(cid1, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32)
+        assert src1 != 0u64
+        let sel1 = handlers.SelectionState.new()
+        srcoff_new_wlr_source(mut sel1, cid1, 10u64, src1)
+        assert sel1.handle_event(srcoff_mk_offer_req(cid1, src1, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER, "text/plain"))
+        assert srcoff_mimes_len(sel1, src1) == 1u64
+        assert sel1.handle_event(srcoff_mk_req(cid1, 11u64, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(src1)]))
+        assert srcoff_is_used(sel1, src1)
+        assert sel1.handle_event(srcoff_mk_offer_req(cid1, src1, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER, "text/html"))
+        assert srcoff_mimes_len(sel1, src1) == 1u64
+        assert srcoff_read_wl_error(d1, c1) is .Some(proto.ENUM_ZWLR_DATA_CONTROL_SOURCE_V1_ERROR_INVALID_OFFER)
+        d1.destroy()
+        vein.VeinSys.wl_close_fd(c1)
+
+        // ext live source
+        let d2 = wl.Display.create()?
+        let s2 = -1i32
+        let c2 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut s2, mut c2) == 0i32
+        let cid2 = d2.create_client_fd(s2, wl.CAP_DEFAULT)
+        assert cid2 != 0u64
+        let src2 = VeinSys.wl_resource_create_server(cid2, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, 1u32)
+        assert src2 != 0u64
+        let sel2 = handlers.SelectionState.new()
+        srcoff_new_ext_source(mut sel2, cid2, 20u64, src2)
+        assert sel2.handle_event(srcoff_mk_offer_req(cid2, src2, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER, "text/plain"))
+        assert srcoff_mimes_len(sel2, src2) == 1u64
+        assert sel2.handle_event(srcoff_mk_req(cid2, 21u64, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(src2)]))
+        assert srcoff_is_used(sel2, src2)
+        assert sel2.handle_event(srcoff_mk_offer_req(cid2, src2, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER, "text/html"))
+        assert srcoff_mimes_len(sel2, src2) == 1u64
+        assert srcoff_read_wl_error(d2, c2) is .Some(proto.ENUM_EXT_DATA_CONTROL_SOURCE_V1_ERROR_INVALID_OFFER)
+        d2.destroy()
+        vein.VeinSys.wl_close_fd(c2)
+    }
+}
+
+test "selection source offer USED_SOURCE posts protocol error on live wl and data-control sources" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        // wl_data_source live USED_SOURCE on set_selection reuse
+        let d1 = wl.Display.create()?
+        let s1 = -1i32
+        let c1 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut s1, mut c1) == 0i32
+        let cid1 = d1.create_client_fd(s1, wl.CAP_DEFAULT)
+        assert cid1 != 0u64
+        let src1 = VeinSys.wl_resource_create_server(cid1, proto.IFACE_WL_DATA_SOURCE, 3u32)
+        let dev1 = VeinSys.wl_resource_create_server(cid1, proto.IFACE_WL_DATA_DEVICE, 3u32)
+        assert src1 != 0u64 && dev1 != 0u64
+        let sel1 = handlers.SelectionState.new()
+        srcoff_new_wl_source(mut sel1, cid1, 10u64, src1)
+        sel1.note_user_serial(50u32)
+        assert sel1.handle_event(srcoff_mk_req(cid1, dev1, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(src1), wl.RawArg.uint(50u32)]))
+        assert sel1.clipboard_source == src1
+        assert wl.client_creds(cid1).is_some()
+        assert sel1.handle_event(srcoff_mk_req(cid1, dev1, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(src1), wl.RawArg.uint(50u32)]))
+        assert srcoff_read_wl_error(d1, c1) is .Some(proto.ENUM_WL_DATA_DEVICE_ERROR_USED_SOURCE)
+        d1.destroy()
+        vein.VeinSys.wl_close_fd(c1)
+
+        // zwlr_data_control_source_v1 live USED_SOURCE on set_selection reuse
+        let d2 = wl.Display.create()?
+        let s2 = -1i32
+        let c2 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut s2, mut c2) == 0i32
+        let cid2 = d2.create_client_fd(s2, wl.CAP_DEFAULT)
+        assert cid2 != 0u64
+        let src2 = VeinSys.wl_resource_create_server(cid2, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, 1u32)
+        let dev2 = VeinSys.wl_resource_create_server(cid2, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 1u32)
+        assert src2 != 0u64 && dev2 != 0u64
+        let sel2 = handlers.SelectionState.new()
+        srcoff_new_wlr_source(mut sel2, cid2, 20u64, src2)
+        assert sel2.handle_event(srcoff_mk_req(cid2, dev2, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(src2)]))
+        assert sel2.clipboard_source == src2
+        assert sel2.handle_event(srcoff_mk_req(cid2, dev2, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(src2)]))
+        assert srcoff_read_wl_error(d2, c2) is .Some(proto.ENUM_ZWLR_DATA_CONTROL_DEVICE_V1_ERROR_USED_SOURCE)
+        d2.destroy()
+        vein.VeinSys.wl_close_fd(c2)
+
+        // ext_data_control_source_v1 live USED_SOURCE on set_primary_selection reuse
+        let d3 = wl.Display.create()?
+        let s3 = -1i32
+        let c3 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut s3, mut c3) == 0i32
+        let cid3 = d3.create_client_fd(s3, wl.CAP_DEFAULT)
+        assert cid3 != 0u64
+        let src3 = VeinSys.wl_resource_create_server(cid3, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, 1u32)
+        let dev3 = VeinSys.wl_resource_create_server(cid3, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, 1u32)
+        assert src3 != 0u64 && dev3 != 0u64
+        let sel3 = handlers.SelectionState.new()
+        srcoff_new_ext_source(mut sel3, cid3, 30u64, src3)
+        assert sel3.handle_event(srcoff_mk_req(cid3, dev3, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(src3)]))
+        assert sel3.primary_source == src3
+        assert sel3.handle_event(srcoff_mk_req(cid3, dev3, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(src3)]))
+        assert srcoff_read_wl_error(d3, c3) is .Some(proto.ENUM_EXT_DATA_CONTROL_DEVICE_V1_ERROR_USED_SOURCE)
+        d3.destroy()
+        vein.VeinSys.wl_close_fd(c3)
+    }
+}
+
+test "selection source offer add_mime dedup and count cap across protocols" {
+    provide { VeinSys } {
+        let sel = handlers.SelectionState.new()
+
+        // wl_data_source dedup
+        srcoff_new_wl_source(mut sel, 1u64, 10u64, 101u64)
+        for m in ["text/plain", "text/plain", "text/html", "text/html", "text/plain"] {
+            assert sel.handle_event(srcoff_mk_offer_req(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_OFFER, m))
+        }
+        assert srcoff_mimes_len(sel, 101u64) == 2u64
+        assert srcoff_has_mime(sel, 101u64, "text/plain")
+        assert srcoff_has_mime(sel, 101u64, "text/html")
+
+        // zwlr_data_control_source_v1 dedup
+        srcoff_new_wlr_source(mut sel, 1u64, 20u64, 201u64)
+        for m in ["text/plain", "text/plain", "image/png"] {
+            assert sel.handle_event(srcoff_mk_offer_req(1u64, 201u64, proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER, m))
+        }
+        assert srcoff_mimes_len(sel, 201u64) == 2u64
+
+        // ext_data_control_source_v1 dedup
+        srcoff_new_ext_source(mut sel, 1u64, 30u64, 301u64)
+        for m in ["text/plain", "text/plain", "image/png"] {
+            assert sel.handle_event(srcoff_mk_offer_req(1u64, 301u64, proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER, m))
+        }
+        assert srcoff_mimes_len(sel, 301u64) == 2u64
+
+        // Per-source MIME count cap: flooding thousands of unique MIME types must stay bounded.
+        srcoff_new_wl_source(mut sel, 2u64, 10u64, 102u64)
+        let flood_n: u64 = 4096u64
+        for i in 0..flood_n {
+            let m = "application/x-flood-${i}"
+            assert sel.handle_event(srcoff_mk_offer_req(2u64, 102u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_OFFER, m))
+        }
+        let capped = srcoff_mimes_len(sel, 102u64)
+        assert capped >= 4u64
+        assert capped < flood_n
+
+        // Every stored MIME at the cap is still unique (dedup invariant holds under flood).
+        let seen = Set.new<str>()
+        for i in 0..capped {
+            // Retrieve via source record at index of 102
+            for si in 0..sel.sources.len() {
+                if sel.sources[si].obj_id == 102u64 {
+                    assert seen.insert(sel.sources[si].mimes[i].clone())
+                }
+            }
+        }
+        assert seen.len() == capped
+    }
+}
+
+test "selection source offer USED_SOURCE across wl zwlr ext and primary protocols" {
+    provide { VeinSys } {
+        let sel = handlers.SelectionState.new()
+        sel.note_user_serial(50u32)
+
+        // 1. wl_data_source: reuse on set_selection refused (USED_SOURCE), previous clipboard untouched.
+        srcoff_new_wl_source(mut sel, 1u64, 10u64, 101u64)
+        srcoff_new_wl_source(mut sel, 1u64, 10u64, 102u64)
+        assert sel.handle_event(srcoff_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(101u64), wl.RawArg.uint(50u32)]))
+        assert sel.clipboard_source == 101u64
+        assert sel.handle_event(srcoff_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(102u64), wl.RawArg.uint(50u32)]))
+        assert sel.clipboard_source == 102u64
+        assert sel.handle_event(srcoff_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(101u64), wl.RawArg.uint(50u32)]))
+        assert sel.clipboard_source == 102u64
+
+        // 2. wl_data_source: reuse after DnD on set_selection/start_drag refused.
+        srcoff_new_wl_source(mut sel, 1u64, 10u64, 103u64)
+        assert sel.handle_event(srcoff_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(103u64), wl.RawArg.obj(0u64), wl.RawArg.obj(0u64), wl.RawArg.uint(50u32),
+        ]))
+        assert sel.dnd_active && sel.dnd_source_id == 103u64
+        assert srcoff_is_used(sel, 103u64)
+        // Reusing 103 in another start_drag is refused and leaves active drag on 103 unchanged.
+        assert sel.handle_event(srcoff_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(103u64), wl.RawArg.obj(0u64), wl.RawArg.obj(0u64), wl.RawArg.uint(50u32),
+        ]))
+        assert sel.dnd_active && sel.dnd_source_id == 103u64
+        sel.dnd_cancel()
+        assert !sel.dnd_active
+        // Reusing 103 on set_selection after drag cancel is still refused.
+        assert sel.handle_event(srcoff_mk_req(1u64, 11u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [wl.RawArg.obj(103u64), wl.RawArg.uint(50u32)]))
+        assert sel.clipboard_source == 102u64
+
+        // 3. zwlr_data_control_source_v1: reuse on set_selection and cross-request reuse refused.
+        srcoff_new_wlr_source(mut sel, 1u64, 20u64, 201u64)
+        srcoff_new_wlr_source(mut sel, 1u64, 20u64, 202u64)
+        let wlr_dev = 21u64
+        assert sel.handle_event(srcoff_mk_req(1u64, wlr_dev, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(201u64)]))
+        assert sel.clipboard_source == 201u64
+        assert sel.handle_event(srcoff_mk_req(1u64, wlr_dev, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(202u64)]))
+        assert sel.clipboard_source == 202u64
+        assert sel.handle_event(srcoff_mk_req(1u64, wlr_dev, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(201u64)]))
+        assert sel.clipboard_source == 202u64
+        assert sel.handle_event(srcoff_mk_req(1u64, wlr_dev, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(201u64)]))
+        assert sel.primary_source == 0u64
+
+        // 4. ext_data_control_source_v1: reuse on set_primary_selection and set_selection refused.
+        srcoff_new_ext_source(mut sel, 1u64, 30u64, 301u64)
+        srcoff_new_ext_source(mut sel, 1u64, 30u64, 302u64)
+        let ext_dev = 31u64
+        assert sel.handle_event(srcoff_mk_req(1u64, ext_dev, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(301u64)]))
+        assert sel.primary_source == 301u64
+        assert sel.handle_event(srcoff_mk_req(1u64, ext_dev, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(301u64)]))
+        assert sel.clipboard_source == 202u64
+        assert sel.handle_event(srcoff_mk_req(1u64, ext_dev, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(302u64)]))
+        assert sel.primary_source == 302u64
+        assert sel.handle_event(srcoff_mk_req(1u64, ext_dev, proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(301u64)]))
+        assert sel.primary_source == 302u64
+
+        // 5. zwp_primary_selection_source_v1 reuse refused.
+        srcoff_new_zwp_source(mut sel, 1u64, 40u64, 401u64)
+        assert sel.handle_event(srcoff_mk_req(1u64, 41u64, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(401u64), wl.RawArg.uint(50u32)]))
+        assert sel.primary_source == 401u64
+        srcoff_new_zwp_source(mut sel, 1u64, 40u64, 402u64)
+        assert sel.handle_event(srcoff_mk_req(1u64, 41u64, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(402u64), wl.RawArg.uint(50u32)]))
+        assert sel.primary_source == 402u64
+        assert sel.handle_event(srcoff_mk_req(1u64, 41u64, proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [wl.RawArg.obj(401u64), wl.RawArg.uint(50u32)]))
+        assert sel.primary_source == 402u64
+    }
+}
+
+test "selection source offer zwlr_data_control_device_v1 v1 vs v2 primary selection gating" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp = wl.Display.create()?
+        let srv_fd = -1i32
+        let cli_fd = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd) == 0i32
+        let cid = disp.create_client_fd(srv_fd, wl.CAP_DEFAULT)
+        assert cid != 0u64
+
+        // Real zwlr_data_control_device_v1 resources at bound versions 1 and 2.
+        let dev_v1 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 1u32)
+        let dev_v2 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 2u32)
+        let dev_v2b = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 2u32)
+        assert dev_v1 != 0u64 && dev_v2 != 0u64 && dev_v2b != 0u64
+        assert VeinSys.wl_obj_version(dev_v1) == 1u32
+        assert VeinSys.wl_obj_version(dev_v2) == 2u32
+        assert VeinSys.wl_obj_version(dev_v2b) == 2u32
+
+        // A) set_primary_selection request is gated to v2+.
+        let sel_a = handlers.SelectionState.new()
+        srcoff_new_wlr_source(mut sel_a, cid, 10u64, 1001u64)
+        srcoff_new_wlr_source(mut sel_a, cid, 10u64, 1002u64)
+        assert sel_a.handle_event(srcoff_mk_req(cid, dev_v1, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(1001u64)]))
+        assert sel_a.primary_source != 1001u64
+        assert !srcoff_is_used(sel_a, 1001u64)
+        assert sel_a.handle_event(srcoff_mk_req(cid, dev_v2, proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [wl.RawArg.obj(1002u64)]))
+        assert sel_a.primary_source == 1002u64
+        assert srcoff_is_used(sel_a, 1002u64)
+
+        // B) get_data_device and broadcast_selection(true) emit primary offers only to v2+ devices.
+        let sel_b = handlers.SelectionState.new()
+        sel_b.primary_internal = true
+        sel_b.primary_internal_mimes = ["text/plain"]
+        sel_b.clipboard_internal = true
+        sel_b.clipboard_internal_mimes = ["text/plain"]
+
+        // Register dev_v1 and dev_v2b via get_data_device (manager obj id is 10).
+        assert sel_b.handle_event(srcoff_mk_req(cid, 10u64, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE, dev_v1, [wl.RawArg.obj(cid)]))
+        assert sel_b.handle_event(srcoff_mk_req(cid, 10u64, proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE, dev_v2b, [wl.RawArg.obj(cid)]))
+        sel_b.broadcast_selection(true)
+        sel_b.broadcast_selection(false)
+
+        // v1 device must never receive a primary selection offer, while clipboard offers still work.
+        assert !srcoff_has_offer(sel_b, dev_v1, true)
+        assert srcoff_has_offer(sel_b, dev_v1, false)
+        // v2 device receives both primary and clipboard offers.
+        assert srcoff_has_offer(sel_b, dev_v2b, true)
+        assert srcoff_has_offer(sel_b, dev_v2b, false)
+
+        disp.destroy()
+        vein.VeinSys.wl_close_fd(cli_fd)
+    }
+}
