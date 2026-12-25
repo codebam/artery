@@ -404,7 +404,7 @@ pub fn EiServer.send_stop_emulating(mut s: EiServer) {
 }
 
 pub fn EiServer.send_pointer_motion(mut s: EiServer, dx: f64, dy: f64) {
-    if s.context_type != EI_CTX_TYPE_RECEIVER || (s.granted_devices & EI_CAP_POINTER) == 0u32 {
+    if s.context_type != EI_CTX_TYPE_RECEIVER || (s.bound_caps & EI_CAP_POINTER) == 0u32 {
         return
     }
     let p: Vec<u8> = []
@@ -414,7 +414,7 @@ pub fn EiServer.send_pointer_motion(mut s: EiServer, dx: f64, dy: f64) {
 }
 
 pub fn EiServer.send_button(mut s: EiServer, button: u32, pressed: bool) {
-    if s.context_type != EI_CTX_TYPE_RECEIVER || (s.granted_devices & EI_CAP_BUTTON) == 0u32 {
+    if s.context_type != EI_CTX_TYPE_RECEIVER || (s.bound_caps & EI_CAP_BUTTON) == 0u32 {
         return
     }
     let p: Vec<u8> = []
@@ -424,7 +424,7 @@ pub fn EiServer.send_button(mut s: EiServer, button: u32, pressed: bool) {
 }
 
 pub fn EiServer.send_scroll(mut s: EiServer, dx: f64, dy: f64) {
-    if s.context_type != EI_CTX_TYPE_RECEIVER || (s.granted_devices & EI_CAP_SCROLL) == 0u32 {
+    if s.context_type != EI_CTX_TYPE_RECEIVER || (s.bound_caps & EI_CAP_SCROLL) == 0u32 {
         return
     }
     let p: Vec<u8> = []
@@ -434,7 +434,7 @@ pub fn EiServer.send_scroll(mut s: EiServer, dx: f64, dy: f64) {
 }
 
 pub fn EiServer.send_scroll_discrete(mut s: EiServer, dx120: i32, dy120: i32) {
-    if s.context_type != EI_CTX_TYPE_RECEIVER || (s.granted_devices & EI_CAP_SCROLL) == 0u32 {
+    if s.context_type != EI_CTX_TYPE_RECEIVER || (s.bound_caps & EI_CAP_SCROLL) == 0u32 {
         return
     }
     let p: Vec<u8> = []
@@ -444,7 +444,7 @@ pub fn EiServer.send_scroll_discrete(mut s: EiServer, dx120: i32, dy120: i32) {
 }
 
 pub fn EiServer.send_keyboard_key(mut s: EiServer, keycode: u32, pressed: bool) {
-    if s.context_type != EI_CTX_TYPE_RECEIVER || (s.granted_devices & EI_CAP_KEYBOARD) == 0u32 {
+    if s.context_type != EI_CTX_TYPE_RECEIVER || (s.bound_caps & EI_CAP_KEYBOARD) == 0u32 {
         return
     }
     let p: Vec<u8> = []
@@ -454,9 +454,14 @@ pub fn EiServer.send_keyboard_key(mut s: EiServer, keycode: u32, pressed: bool) 
 }
 
 /// Queue `ei_keyboard.keymap` (type=xkb, size) and record `keymap_fd` for SCM_RIGHTS delivery.
+/// Rejects overlapping sends while a keymap FD is still awaiting flush so the first FD is never
+/// overwritten or detached from its keymap message.
 /// Caller retains ownership of `keymap_fd` unless created by `send_keyboard_keymap_bytes`.
 pub fn EiServer.send_keyboard_keymap(mut s: EiServer, keymap_fd: i32, size: u32) {
     if (s.granted_devices & EI_CAP_KEYBOARD) == 0u32 || keymap_fd < 0i32 || size == 0u32 {
+        return
+    }
+    if s.pending_keymap_fd >= 0i32 {
         return
     }
     s.pending_keymap_fd = keymap_fd
@@ -474,6 +479,9 @@ pub fn EiServer.send_keyboard_keymap_bytes(mut s: EiServer, keymap_bytes: [u8]) 
     }
     if keymap_bytes.len() == 0u64 {
         return .Err("empty keymap")
+    }
+    if s.pending_keymap_fd >= 0i32 {
+        return .Err("keymap send already pending flush")
     }
     let fd = VeinBackendSys.xkb_create_test_memfd(
         keymap_bytes,
@@ -632,7 +640,8 @@ priv fn EiServer.emit_device_interfaces(mut s: EiServer, caps: u32) {
     }
     s.queue_msg(s.device_id, EI_DEV_EV_DONE, [])
     let r_p: Vec<u8> = []
-    ei_push_u32(mut r_p, 1u32)
+    let resumed_serial = s.next_serial()
+    ei_push_u32(mut r_p, resumed_serial)
     s.queue_msg(s.device_id, EI_DEV_EV_RESUMED, r_p.view_of())
 }
 
@@ -747,6 +756,11 @@ pub fn EiServer.handle_message(mut s: EiServer, hdr: EiHeader, payload: [u8]) {
             if !dx.is_nan() && !dx.is_infinite() && !dy.is_nan() && !dy.is_infinite() {
                 s.events.push(EiInputEvent.Scroll { dx, dy })
             }
+        } else if hdr.opcode == EI_SCR_REQ_SCROLL_DISCRETE && payload.len() >= 8u64 {
+            // Map discrete 120ths-of-notch scroll onto Scroll so downstream consumers share one path.
+            let dx120 = (ei_read_u32(payload, 0u64) ?? 0u32).to_i32()
+            let dy120 = (ei_read_u32(payload, 4u64) ?? 0u32).to_i32()
+            s.events.push(EiInputEvent.Scroll { dx: dx120.to_f32(), dy: dy120.to_f32() })
         }
     } else if s.emulating && hdr.object_id == s.kbd_id && (s.bound_caps & EI_CAP_KEYBOARD) != 0u32 {
         if hdr.opcode == EI_KBD_REQ_KEY && payload.len() >= 8u64 {
@@ -818,8 +832,19 @@ pub fn EiServer.feed_bytes(mut s: EiServer, chunk: [u8]) {
 
 pub fn EiServer.flush_outbound(mut s: EiServer) -> i32 needs { VeinBackendSys } {
     if s.server_fd < 0i32 || s.out_buf.len() == 0u64 { return 0i32 }
-    let n = VeinBackendSys.seat_fd_write(s.server_fd, s.out_buf.view_of(), std.ffi.CSize.from_u64(s.out_buf.len()))
+    let attach_fd = s.pending_keymap_fd
+    let n = VeinBackendSys.seat_fd_write_with_fd(
+        s.server_fd,
+        s.out_buf.view_of(),
+        std.ffi.CSize.from_u64(s.out_buf.len()),
+        attach_fd,
+    )
     if n > 0i32 {
+        if attach_fd >= 0i32 {
+            // FD was attached to this successful send; never attach it a second time.
+            s.pending_keymap_fd = -1i32
+            s.pending_keymap_size = 0u32
+        }
         let sent = std.num.min(n.to_u64(), s.out_buf.len())
         s.out_buf = s.out_buf.view_of()[sent..s.out_buf.len()].to_vec()
     }
@@ -844,6 +869,10 @@ pub fn EiServer.take_events(mut s: EiServer) -> Vec<EiInputEvent> {
 }
 
 pub fn EiServer.take_outbound(mut s: EiServer) -> Vec<u8> {
+    // Manual drain bypasses socket flush; drop any queued FD association so it cannot
+    // attach to unrelated bytes queued later.
+    s.pending_keymap_fd = -1i32
+    s.pending_keymap_size = 0u32
     let out = move s.out_buf
     s.out_buf = []
     out
@@ -1038,6 +1067,8 @@ test "EIS input handlers drop pre-emulating, truncated, and non-finite events" {
     ei_push_u64(mut p_bind, granted.to_u64())
     srv.handle_message(EiHeader { object_id: srv.seat_id, length: 24u32, opcode: EI_SEAT_REQ_BIND }, p_bind.view_of())
     srv.take_outbound()
+    // BIND emits RESUMED via next_serial(), advancing last_serial from 0.
+    let serial_after_bind = srv.last_serial
 
     let p_mot: Vec<u8> = []
     ei_push_f32(mut p_mot, 1.5f32)
@@ -1071,7 +1102,7 @@ test "EIS input handlers drop pre-emulating, truncated, and non-finite events" {
     srv.handle_message(EiHeader { object_id: srv.touch_id, length: 27u32, opcode: EI_TCH_REQ_MOTION }, p_11.view_of())
     srv.handle_message(EiHeader { object_id: srv.touch_id, length: 19u32, opcode: EI_TCH_REQ_UP }, p_3.view_of())
     assert srv.take_events().len() == 0u64
-    assert srv.last_serial == 0u32
+    assert srv.last_serial == serial_after_bind
 
     // NaN, +Inf, -Inf floats are rejected on every float-bearing input event.
     let nan_u32 = 0x7FC00000u32
@@ -1109,4 +1140,168 @@ test "EIS input handlers drop pre-emulating, truncated, and non-finite events" {
     srv.handle_message(EiHeader { object_id: srv.ptr_id, length: 24u32, opcode: EI_PTR_REQ_MOTION_REL }, p_mot.view_of())
     srv.handle_message(EiHeader { object_id: srv.touch_id, length: 20u32, opcode: EI_TCH_REQ_UP }, p_4.view_of())
     assert srv.take_events().len() == 2u64
+}
+
+test "EIS keymap flush rejects overlapping sends and attaches pending fd once" {
+    provide { VeinBackendSys } {
+        // Failed/unattached flush must keep pending_keymap_fd intact.
+        let mem_srv = EiServer.new_in_memory(EI_CAP_KEYBOARD)
+        mem_srv.send_keyboard_keymap(4242i32, 128u32)
+        assert mem_srv.pending_keymap_fd == 4242i32
+        assert mem_srv.flush_outbound() == 0i32
+        assert mem_srv.pending_keymap_fd == 4242i32
+        mem_srv.close()
+
+        let regions: Vec<EiRegion> = []
+        let open_res = EiServer.open_receiver_socketpair(EI_CAP_KEYBOARD, regions)
+        assert open_res is .Ok(_)
+        let .Ok((srv, client_fd)) = open_res else { return }
+        assert client_fd >= 0i32
+
+        let km1 = std.bytes.of_str("xkb_keymap { first }")
+        let first_res = srv.send_keyboard_keymap_bytes(km1.view_of())
+        assert first_res is .Ok(_)
+        let .Ok(fd1) = first_res else {
+            srv.close()
+            VeinBackendSys.seat_fd_close(client_fd)
+            return
+        }
+        assert srv.pending_keymap_fd == fd1
+        let queued_after_first = srv.out_buf.len()
+        assert queued_after_first > 0u64
+
+        // Second overlapping send must be rejected without overwriting pending FD or queuing a second keymap msg.
+        srv.send_keyboard_keymap(9999i32, 64u32)
+        assert srv.pending_keymap_fd == fd1
+        assert srv.pending_keymap_size == km1.len().to_u32()
+        assert srv.out_buf.len() == queued_after_first
+        let km2 = std.bytes.of_str("xkb_keymap { second }")
+        assert srv.send_keyboard_keymap_bytes(km2.view_of()) is .Err(_)
+        assert srv.pending_keymap_fd == fd1
+        assert srv.out_buf.len() == queued_after_first
+
+        // Successful flush attaches FD once and clears pending state.
+        assert srv.flush_outbound() > 0i32
+        assert srv.pending_keymap_fd == -1i32
+        assert srv.pending_keymap_size == 0u32
+        assert srv.out_buf.len() == 0u64
+
+        let scratch: Vec<u8> = std.Vec.filled(8192u64, 0u8)
+        let rn = VeinBackendSys.seat_fd_read(
+            client_fd,
+            mut scratch.slice_mut(0u64, 8192u64),
+            std.ffi.CSize.from_u64(8192u64),
+        )
+        assert rn > 0i32
+        let wire = scratch.view_of()[0..rn.to_u64()]
+        let kbd_id = srv.kbd_id
+        let off: u64 = 0u64
+        let saw_keymap = false
+        loop {
+            let .Some(h) = ei_parse_header(wire, off) else { break }
+            if h.object_id == kbd_id && h.opcode == EI_KBD_EV_KEYMAP {
+                let sz = ei_read_u32(wire, off + 20u64) ?? 0u32
+                saw_keymap = sz == km1.len().to_u32()
+            }
+            off += h.length.to_u64()
+        }
+        assert saw_keymap
+
+        // A later keymap can be queued and flushed once the previous one has drained.
+        assert srv.send_keyboard_keymap_bytes(km2.view_of()) is .Ok(_)
+        assert srv.pending_keymap_fd >= 0i32
+        assert srv.flush_outbound() > 0i32
+        assert srv.pending_keymap_fd == -1i32
+
+        srv.close()
+        VeinBackendSys.seat_fd_close(client_fd)
+    }
+}
+
+test "EIS discrete scroll dispatch, resumed serial, and bound_caps emitter gating" {
+    let caps = EI_CAP_POINTER | EI_CAP_BUTTON | EI_CAP_SCROLL | EI_CAP_KEYBOARD
+    let srv = EiServer.new_receiver_in_memory(caps, [])
+
+    // Granted but unbound: receiver emitters must be no-ops.
+    assert srv.bound_caps == 0u32
+    srv.send_pointer_motion(1.0, 2.0)
+    srv.send_button(272u32, true)
+    srv.send_scroll(0.0, 1.0)
+    srv.send_scroll_discrete(0i32, 120i32)
+    srv.send_keyboard_key(30u32, true)
+    assert srv.out_buf.len() == 0u64
+
+    // Bind only SCROLL: only scroll emitters become active, and RESUMED uses next_serial().
+    srv.handle_message(EiHeader { object_id: EI_OBJ_HANDSHAKE, length: 16u32, opcode: EI_HS_REQ_FINISH }, [])
+    let p_bind_scr: Vec<u8> = []
+    ei_push_u64(mut p_bind_scr, EI_CAP_SCROLL.to_u64())
+    srv.handle_message(
+        EiHeader { object_id: srv.seat_id, length: 24u32, opcode: EI_SEAT_REQ_BIND },
+        p_bind_scr.view_of(),
+    )
+    assert srv.bound_caps == EI_CAP_SCROLL
+    let bind_wire = srv.take_outbound()
+    let off: u64 = 0u64
+    let saw_resumed = false
+    loop {
+        let .Some(h) = ei_parse_header(bind_wire.view_of(), off) else { break }
+        if h.object_id == srv.device_id && h.opcode == EI_DEV_EV_RESUMED {
+            let serial = ei_read_u32(bind_wire.view_of(), off + 16u64) ?? 0u32
+            saw_resumed = serial != 0u32 && serial == srv.last_serial
+        }
+        off += h.length.to_u64()
+    }
+    assert saw_resumed
+    assert srv.last_serial != 0u32
+
+    srv.send_pointer_motion(1.0, 2.0)
+    srv.send_button(272u32, true)
+    srv.send_keyboard_key(30u32, true)
+    assert srv.out_buf.len() == 0u64
+    srv.send_scroll(0.0, 3.0)
+    srv.send_scroll_discrete(0i32, -120i32)
+    assert srv.out_buf.len() > 0u64
+    srv.take_outbound()
+
+    // EI_SCR_REQ_SCROLL_DISCRETE decoding via handle_message and feed_bytes.
+    srv.emulating = true
+    let p_disc: Vec<u8> = []
+    ei_push_i32(mut p_disc, -120i32)
+    ei_push_i32(mut p_disc, 240i32)
+    srv.handle_message(
+        EiHeader { object_id: srv.scroll_id, length: 24u32, opcode: EI_SCR_REQ_SCROLL_DISCRETE },
+        p_disc.view_of(),
+    )
+    let evs = srv.take_events()
+    assert evs.len() == 1u64
+    assert match evs[0] { .Scroll { dx, dy } => dx == -120.0f32 && dy == 240.0f32, _ => false }
+
+    srv.feed_bytes(ei_build_msg(srv.scroll_id, EI_SCR_REQ_SCROLL_DISCRETE, p_disc.view_of()).view_of())
+    let evs2 = srv.take_events()
+    assert evs2.len() == 1u64
+    assert match evs2[0] { .Scroll { dx, dy } => dx == -120.0f32 && dy == 240.0f32, _ => false }
+
+    // Truncated (<8 bytes) or non-emulating discrete scroll is dropped.
+    let p_short: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    srv.handle_message(
+        EiHeader { object_id: srv.scroll_id, length: 23u32, opcode: EI_SCR_REQ_SCROLL_DISCRETE },
+        p_short.view_of(),
+    )
+    assert srv.take_events().len() == 0u64
+    srv.emulating = false
+    srv.handle_message(
+        EiHeader { object_id: srv.scroll_id, length: 24u32, opcode: EI_SCR_REQ_SCROLL_DISCRETE },
+        p_disc.view_of(),
+    )
+    assert srv.take_events().len() == 0u64
+
+    // Releasing the seat clears bound_caps and silences all receiver emitters again.
+    srv.handle_message(EiHeader { object_id: srv.seat_id, length: 16u32, opcode: EI_SEAT_REQ_RELEASE }, [])
+    assert srv.bound_caps == 0u32
+    srv.send_pointer_motion(1.0, 2.0)
+    srv.send_button(272u32, true)
+    srv.send_scroll(0.0, 1.0)
+    srv.send_scroll_discrete(0i32, 120i32)
+    srv.send_keyboard_key(30u32, true)
+    assert srv.out_buf.len() == 0u64
 }
