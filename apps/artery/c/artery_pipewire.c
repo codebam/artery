@@ -634,6 +634,9 @@ ArteryPwAudio *artery_pw_audio_open(
     int32_t sample_format
 ) {
     if (rate == 0 || channels == 0 || channels > 16) return NULL;
+    if (sample_format != ARTERY_PW_AUDIO_F32LE && sample_format != ARTERY_PW_AUDIO_S16LE) {
+        return NULL;
+    }
     artery_pw_init();
 
     ArteryPwAudio *a = (ArteryPwAudio *)calloc(1, sizeof(ArteryPwAudio));
@@ -705,6 +708,16 @@ ArteryPwAudio *artery_pw_audio_open(
     info.channels = channels;
     const struct spa_pod *params[1];
     params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info);
+    if (!params[0]) {
+        pw_stream_destroy(a->stream);
+        pw_core_disconnect(a->core);
+        pw_context_destroy(a->ctx);
+        pw_thread_loop_unlock(a->loop);
+        pw_thread_loop_destroy(a->loop);
+        free(a->ring);
+        free(a);
+        return NULL;
+    }
 
     enum pw_stream_flags flags = (enum pw_stream_flags)(
         PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS
@@ -729,9 +742,13 @@ ArteryPwAudio *artery_pw_audio_open(
 
 int32_t artery_pw_audio_write(ArteryPwAudio *a, const uint8_t *pcm, size_t len) {
     if (!a || !a->loop || !pcm) return -1;
+    if (a->stride == 0) return -EINVAL;
+    if (len == 0) return 0;
+    if ((len % a->stride) != 0) return -EINVAL;
     pw_thread_loop_lock(a->loop);
     size_t free_space = a->ring_cap - a->avail;
     size_t take = len < free_space ? len : free_space;
+    take = (take / a->stride) * a->stride;
     size_t written = 0;
     while (written < take) {
         size_t chunk = a->ring_cap - a->wpos;
