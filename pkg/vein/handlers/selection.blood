@@ -39,6 +39,7 @@ pub struct DeviceRecord {
 }
 
 pub struct PendingReceive {
+    pub client_id: u64
     pub source_id: u64
     pub is_internal: bool
     pub is_primary: bool
@@ -50,6 +51,8 @@ pub struct PendingReceive {
 pub struct SelectionState {
     pub last_input_serial: u32
     pub recent_user_serials: Vec<u32>
+    pub keyboard_focus_client_id: u64
+    pub pointer_focus_client_id: u64
     pub session_locked: bool
     pub xw_client_id: u64
     pub clipboard_source: u64
@@ -147,9 +150,16 @@ priv fn is_single_dnd_action(action: u32) -> bool {
         || action == vein.proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK
 }
 
+// Wrap-aware 32-bit serial arithmetic: `serial` is newer than `reference` iff the
+// modular forward distance is in (0, 2^31).
+priv fn serial_is_newer(serial: u32, reference: u32) -> bool {
+    let diff = (serial.to_u64() + 4294967296u64 - reference.to_u64()) % 4294967296u64
+    diff > 0u64 && diff < 2147483648u64
+}
+
 pub fn SelectionState.note_user_serial(mut s: SelectionState, serial: u32) {
     if serial == 0u32 { return }
-    if serial > s.last_input_serial {
+    if s.last_input_serial == 0u32 || serial_is_newer(serial, s.last_input_serial) {
         s.last_input_serial = serial
     }
     if s.recent_user_serials.contains(serial) {
@@ -166,9 +176,59 @@ pub fn SelectionState.note_user_serial(mut s: SelectionState, serial: u32) {
 }
 
 pub fn SelectionState.is_valid_user_serial(s: SelectionState, serial: u32) -> bool {
+    // Note: 0 is retained as a non-failing sentinel for legacy direct helper callers;
+    // every protocol request handler rejects serial == 0u32 before calling this.
     if serial == 0u32 { return true }
-    if s.recent_user_serials.is_empty() { return true }
+    // Fail closed until the compositor has observed real user input serials.
+    if s.recent_user_serials.is_empty() { return false }
     s.recent_user_serials.contains(serial)
+}
+
+// Protocol serial gate for set_selection / start_drag. Real socket requests always
+// arrive on devices registered in `device_clients` (created via get_data_device /
+// get_device) and must present a non-zero serial from recent compositor user input.
+// Only unregistered in-process object ids with an empty ring (synthetic unit tests
+// before any input serial is minted) fall back to wrap-safe forward progress.
+priv fn SelectionState.check_request_serial(s: SelectionState, dev_obj: u64, serial: u32) -> bool {
+    if serial == 0u32 { return false }
+    if s.is_valid_user_serial(serial) { return true }
+    if s.recent_user_serials.is_empty() && !s.device_clients.contains(dev_obj) {
+        return serial_is_newer(serial, s.last_input_serial)
+    }
+    false
+}
+
+pub fn SelectionState.note_keyboard_focus_client(mut s: SelectionState, client_id: u64) {
+    s.keyboard_focus_client_id = client_id
+}
+
+pub fn SelectionState.note_pointer_focus_client(mut s: SelectionState, client_id: u64) {
+    s.pointer_focus_client_id = client_id
+}
+
+priv fn SelectionState.has_selection_focus(s: SelectionState, client_id: u64) -> bool {
+    client_id != 0u64 && s.keyboard_focus_client_id == client_id
+}
+
+priv fn SelectionState.has_drag_focus(s: SelectionState, client_id: u64) -> bool {
+    client_id != 0u64 && (s.keyboard_focus_client_id == client_id || s.pointer_focus_client_id == client_id)
+}
+
+priv fn SelectionState.source_owned_by(s: SelectionState, src_obj: u64, client_id: u64) -> bool needs { vein.VeinSys } {
+    if src_obj == 0u64 { return true }
+    if client_id == 0u64 { return false }
+    if s.find_source_idx(src_obj) is .Some(i) {
+        let cid = s.sources[i].client_id
+        return cid == 0u64 || cid == client_id
+    }
+    let oc = vein.VeinSys.wl_obj_client(src_obj)
+    oc == 0u64 || oc == client_id
+}
+
+priv fn SelectionState.cancel_owned_source(s: SelectionState, src_obj: u64, client_id: u64) needs { vein.VeinSys } {
+    if src_obj != 0u64 && s.source_owned_by(src_obj, client_id) {
+        s.cancel_source(src_obj)
+    }
 }
 
 priv fn SelectionState.find_wl_device_for_client(s: SelectionState, client_id: u64) -> u64 needs { vein.VeinSys } {
@@ -278,8 +338,11 @@ pub fn SelectionState.start_touch_drag(
             s.sources[i].used = true
         }
     }
-    if serial > s.last_input_serial {
+    if serial_is_newer(serial, s.last_input_serial) || s.last_input_serial == 0u32 {
         s.last_input_serial = serial
+    }
+    if s.dnd_active {
+        s.dnd_cancel()
     }
     let src_cid = s.source_client_id(src_id)
     let origin_cid = if origin_surface_id != 0u64 { vein.VeinSys.wl_obj_client(origin_surface_id) } else { 0u64 }
@@ -418,6 +481,11 @@ priv fn SelectionState.find_source_idx(s: SelectionState, src_obj: u64) -> Optio
 priv fn SelectionState.add_mime(mut s: SelectionState, src_obj: u64, client_id: u64, iface_idx: u32, mime: str) {
     for i in 0..s.sources.len() {
         if s.sources[i].obj_id == src_obj {
+            // Offering new MIME types after a source has been used for a selection or
+            // drag is a protocol violation; also refuse cross-client mutation.
+            if s.sources[i].used || s.sources[i].client_id != client_id {
+                return
+            }
             s.sources[i].mimes.push(mime.clone())
             return
         }
@@ -515,6 +583,8 @@ priv fn SelectionState.send_offer_to_device(
     dev_kind: u32,
     is_primary: bool,
 ) needs { vein.VeinSys } {
+    // Never expose clipboard/primary contents to any client while the session is locked.
+    if s.session_locked { return }
     let cid = s.device_clients.get_cloned(dev_id) ?? vein.VeinSys.wl_obj_client(dev_id)
     if cid == 0u64 { return }
     let (has_sel, src_id, is_internal, mimes) = s.current_mimes(is_primary)
@@ -592,6 +662,10 @@ priv fn SelectionState.send_offer_to_device(
 
 pub fn SelectionState.send_selection_to_client(mut s: SelectionState, client_id: u64) needs { vein.VeinSys } {
     if client_id == 0u64 { return }
+    // Called by the compositor when keyboard focus moves to a client's surface.
+    s.keyboard_focus_client_id = client_id
+    s.prune_unfocused_offers(false)
+    s.prune_unfocused_offers(true)
     if s.clipboard_internal || s.clipboard_source != 0u64 {
         let wl = s.wl_devices.clone()
         for d in wl {
@@ -619,19 +693,66 @@ pub fn SelectionState.send_selection_to_client(mut s: SelectionState, client_id:
     }
 }
 
-pub fn SelectionState.broadcast_selection(mut s: SelectionState, is_primary: bool) needs { vein.VeinSys } {
+// Drop stale non-dnd selection offers held by unfocused regular (non-data-control)
+// clients so background clients cannot paste offers received before focus moved.
+priv fn SelectionState.prune_unfocused_offers(mut s: SelectionState, is_primary: bool) {
+    let focus_cid = s.keyboard_focus_client_id
+    let focused_devs: Vec<u64> = []
+    let regular_devs: Vec<u64> = []
     if is_primary {
+        for d in s.zwp_primary_devices { regular_devs.push(d) }
+        for d in s.gtk_primary_devices { regular_devs.push(d) }
+    } else {
+        for d in s.wl_devices { regular_devs.push(d) }
+    }
+    for d in regular_devs {
+        let cid = s.device_clients.get_cloned(d) ?? 0u64
+        if focus_cid != 0u64 && cid == focus_cid {
+            focused_devs.push(d)
+        }
+    }
+    let kept: Vec<DataOfferRecord> = []
+    for o in s.offers {
+        if o.is_dnd || o.is_primary != is_primary {
+            kept.push(o)
+        } else if !regular_devs.contains(o.device_id) || focused_devs.contains(o.device_id) {
+            kept.push(o)
+        }
+    }
+    s.offers = move kept
+}
+
+pub fn SelectionState.broadcast_selection(mut s: SelectionState, is_primary: bool) needs { vein.VeinSys } {
+    // While locked, never send new offers (in particular never leak clipboard or
+    // primary selection contents to background data-control listeners).
+    if s.session_locked { return }
+    let focus_cid = s.keyboard_focus_client_id
+    if is_primary {
+        s.prune_unfocused_offers(true)
         let zp = s.zwp_primary_devices.clone()
-        for d in zp { s.send_offer_to_device(d, 1u32, true) }
+        for d in zp {
+            if focus_cid != 0u64 && (s.device_clients.get_cloned(d) ?? 0u64) == focus_cid {
+                s.send_offer_to_device(d, 1u32, true)
+            }
+        }
         let gp = s.gtk_primary_devices.clone()
-        for d in gp { s.send_offer_to_device(d, 2u32, true) }
+        for d in gp {
+            if focus_cid != 0u64 && (s.device_clients.get_cloned(d) ?? 0u64) == focus_cid {
+                s.send_offer_to_device(d, 2u32, true)
+            }
+        }
         let wd = s.wlr_control_devices.clone()
         for d in wd { s.send_offer_to_device(d, 3u32, true) }
         let ed = s.ext_control_devices.clone()
         for d in ed { s.send_offer_to_device(d, 4u32, true) }
     } else {
+        s.prune_unfocused_offers(false)
         let wl = s.wl_devices.clone()
-        for d in wl { s.send_offer_to_device(d, 0u32, false) }
+        for d in wl {
+            if focus_cid != 0u64 && (s.device_clients.get_cloned(d) ?? 0u64) == focus_cid {
+                s.send_offer_to_device(d, 0u32, false)
+            }
+        }
         let wd = s.wlr_control_devices.clone()
         for d in wd { s.send_offer_to_device(d, 3u32, false) }
         let ed = s.ext_control_devices.clone()
@@ -718,6 +839,12 @@ pub fn SelectionState.invalidate_all_data_control(mut s: SelectionState) needs {
 
 pub fn SelectionState.on_client_disconnect(mut s: SelectionState, client_id: u64) needs { vein.VeinSys } {
     let removed_devices: Vec<u64> = []
+    if s.keyboard_focus_client_id == client_id {
+        s.keyboard_focus_client_id = 0u64
+    }
+    if s.pointer_focus_client_id == client_id {
+        s.pointer_focus_client_id = 0u64
+    }
 
     let keep_wl: Vec<u64> = []
     for d in s.wl_devices {
@@ -825,14 +952,21 @@ pub fn SelectionState.on_client_disconnect(mut s: SelectionState, client_id: u64
     }
 }
 
-priv fn SelectionState.enqueue_receive(mut s: SelectionState, offer_id: u64, mime: str, fd: i32) needs { vein.VeinSys } {
-    if s.session_locked {
-        vein.VeinSys.wl_close_fd(fd)
+priv fn SelectionState.enqueue_receive(mut s: SelectionState, client_id: u64, offer_id: u64, mime: str, fd: i32) needs { vein.VeinSys } {
+    if s.session_locked || fd < 0i32 || offer_id == 0u64 || client_id == 0u64 {
+        if fd >= 0i32 { vein.VeinSys.wl_close_fd(fd) }
         return
     }
     for o in s.offers {
         if o.obj_id == offer_id {
+            // Offer must belong to the requesting client. Reject mismatches by
+            // closing fd instead of queuing an unbound PendingReceive.
+            if o.client_id != client_id {
+                vein.VeinSys.wl_close_fd(fd)
+                return
+            }
             s.pending_receives.push(PendingReceive {
+                client_id: client_id,
                 source_id: o.source_id,
                 is_internal: o.is_internal,
                 is_primary: o.is_primary,
@@ -842,13 +976,8 @@ priv fn SelectionState.enqueue_receive(mut s: SelectionState, offer_id: u64, mim
             return
         }
     }
-    s.pending_receives.push(PendingReceive {
-        source_id: 0u64,
-        is_internal: false,
-        is_primary: false,
-        mime: mime.clone(),
-        fd,
-    })
+    // Unknown/stale offer: close the passed fd rather than leaking a bogus receive.
+    vein.VeinSys.wl_close_fd(fd)
 }
 
 priv fn SelectionState.emit_dnd_action_events(mut s: SelectionState, offer_idx: u64) needs { vein.VeinSys } {
@@ -957,15 +1086,22 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             let src = r.args[0].obj_id
             let serial = r.args[1].u
             if s.session_locked {
-                if src != 0u64 {
-                    s.cancel_source(src)
-                }
+                s.cancel_owned_source(src, r.client_id)
+                return true
+            }
+            let is_reg = s.device_clients.contains(r.obj_id)
+            if is_reg && (s.device_clients.get_cloned(r.obj_id) ?? 0u64) != r.client_id {
+                return true
+            }
+            if !s.source_owned_by(src, r.client_id) { return true }
+            if !s.check_request_serial(r.obj_id, serial) || (is_reg && !s.has_selection_focus(r.client_id)) {
+                s.cancel_owned_source(src, r.client_id)
                 return true
             }
             if !s.check_and_mark_source_used(src, r.obj_id, vein.proto.ENUM_WL_DATA_DEVICE_ERROR_USED_SOURCE, true) {
                 return true
             }
-            if serial > s.last_input_serial {
+            if serial_is_newer(serial, s.last_input_serial) {
                 s.last_input_serial = serial
             }
             if s.clipboard_source != 0u64 && s.clipboard_source != src {
@@ -981,37 +1117,54 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             let icon = r.args[2].obj_id
             let serial = r.args[3].u
             if s.session_locked {
-                if src != 0u64 {
-                    s.cancel_source(src)
-                }
+                s.cancel_owned_source(src, r.client_id)
+                return true
+            }
+            let is_reg = s.device_clients.contains(r.obj_id)
+            if is_reg && (s.device_clients.get_cloned(r.obj_id) ?? 0u64) != r.client_id {
+                return true
+            }
+            if !s.source_owned_by(src, r.client_id) { return true }
+            let origin_cid = if origin != 0u64 { vein.VeinSys.wl_obj_client(origin) } else { 0u64 }
+            if origin_cid != 0u64 && origin_cid != r.client_id {
+                s.cancel_owned_source(src, r.client_id)
+                return true
+            }
+            if !s.check_request_serial(r.obj_id, serial) || (is_reg && !s.has_drag_focus(r.client_id)) {
+                // Rejected stale/forged drag: cancel the offered source and leave any
+                // existing active drag untouched.
+                s.cancel_owned_source(src, r.client_id)
                 return true
             }
             if !s.check_and_mark_source_used(src, r.obj_id, vein.proto.ENUM_WL_DATA_DEVICE_ERROR_USED_SOURCE, true) {
                 return true
             }
-            if s.last_input_serial == 0u32 || serial >= s.last_input_serial {
-                s.last_input_serial = serial
-                let origin_cid = if origin != 0u64 { vein.VeinSys.wl_obj_client(origin) } else { 0u64 }
-                s.active_dnd_source = src
-                s.active_dnd_origin = origin
-                s.dnd_active = true
-                s.dnd_is_touch = false
-                s.dnd_touch_slot = -1i32
-                s.dnd_source_id = src
-                s.dnd_source_client_id = r.client_id
-                s.dnd_origin_surface_id = origin
-                s.dnd_origin_client_id = if origin_cid != 0u64 { origin_cid } else { r.client_id }
-                s.dnd_icon_surface_id = icon
-                s.dnd_target_surface_id = 0u64
-                s.dnd_target_device_id = 0u64
-                s.dnd_serial = serial
-                s.dnd_offer_actions = 0u32
-                s.dnd_preferred_action = 0u32
-                s.dnd_selected_action = 0u32
-                s.dnd_accepted_mime = ""
-                s.dnd_drop_performed = false
-                s.dnd_finished = false
+            // Cancel any existing active drag cleanly before replacing DnD state.
+            if s.dnd_active {
+                s.dnd_cancel()
             }
+            if s.last_input_serial == 0u32 || serial_is_newer(serial, s.last_input_serial) {
+                s.last_input_serial = serial
+            }
+            s.active_dnd_source = src
+            s.active_dnd_origin = origin
+            s.dnd_active = true
+            s.dnd_is_touch = false
+            s.dnd_touch_slot = -1i32
+            s.dnd_source_id = src
+            s.dnd_source_client_id = r.client_id
+            s.dnd_origin_surface_id = origin
+            s.dnd_origin_client_id = if origin_cid != 0u64 { origin_cid } else { r.client_id }
+            s.dnd_icon_surface_id = icon
+            s.dnd_target_surface_id = 0u64
+            s.dnd_target_device_id = 0u64
+            s.dnd_serial = serial
+            s.dnd_offer_actions = 0u32
+            s.dnd_preferred_action = 0u32
+            s.dnd_selected_action = 0u32
+            s.dnd_accepted_mime = ""
+            s.dnd_drop_performed = false
+            s.dnd_finished = false
         } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_RELEASE {
             s.wl_devices.retain { d => d != r.obj_id }
             let _ = s.device_clients.remove(r.obj_id)
@@ -1045,7 +1198,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
                 }
             }
         } else if r.opcode == vein.proto.REQ_WL_DATA_OFFER_RECEIVE {
-            s.enqueue_receive(r.obj_id, ev.arg_str(0u64), r.args[1].fd)
+            s.enqueue_receive(r.client_id, r.obj_id, ev.arg_str(0u64), r.args[1].fd)
         } else if r.opcode == vein.proto.REQ_WL_DATA_OFFER_FINISH {
             if s.find_offer_idx(r.obj_id) is .Some(oi) {
                 if !s.offers[oi].is_dnd {
@@ -1132,21 +1285,22 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             let src = r.args[0].obj_id
             let serial = r.args[1].u
             if s.session_locked {
-                if src != 0u64 {
-                    s.cancel_source(src)
-                }
+                s.cancel_owned_source(src, r.client_id)
                 return true
             }
-            if serial != 0u32 && !s.is_valid_user_serial(serial) {
-                if src != 0u64 {
-                    s.cancel_source(src)
-                }
+            let is_reg = s.device_clients.contains(r.obj_id)
+            if is_reg && (s.device_clients.get_cloned(r.obj_id) ?? 0u64) != r.client_id {
+                return true
+            }
+            if !s.source_owned_by(src, r.client_id) { return true }
+            if !s.check_request_serial(r.obj_id, serial) || (is_reg && !s.has_selection_focus(r.client_id)) {
+                s.cancel_owned_source(src, r.client_id)
                 return true
             }
             if !s.check_and_mark_source_used(src, r.obj_id, 0u32, false) {
                 return true
             }
-            if s.recent_user_serials.is_empty() && serial > s.last_input_serial {
+            if serial_is_newer(serial, s.last_input_serial) {
                 s.last_input_serial = serial
             }
             if s.primary_source != 0u64 && s.primary_source != src {
@@ -1166,7 +1320,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1 {
         if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE {
-            s.enqueue_receive(r.obj_id, ev.arg_str(0u64), r.args[1].fd)
+            s.enqueue_receive(r.client_id, r.obj_id, ev.arg_str(0u64), r.args[1].fd)
         } else if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_OFFER_V1_DESTROY {
             s.offers.retain { o => o.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
@@ -1208,21 +1362,22 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             let src = r.args[0].obj_id
             let serial = r.args[1].u
             if s.session_locked {
-                if src != 0u64 {
-                    s.cancel_source(src)
-                }
+                s.cancel_owned_source(src, r.client_id)
                 return true
             }
-            if serial != 0u32 && !s.is_valid_user_serial(serial) {
-                if src != 0u64 {
-                    s.cancel_source(src)
-                }
+            let is_reg = s.device_clients.contains(r.obj_id)
+            if is_reg && (s.device_clients.get_cloned(r.obj_id) ?? 0u64) != r.client_id {
+                return true
+            }
+            if !s.source_owned_by(src, r.client_id) { return true }
+            if !s.check_request_serial(r.obj_id, serial) || (is_reg && !s.has_selection_focus(r.client_id)) {
+                s.cancel_owned_source(src, r.client_id)
                 return true
             }
             if !s.check_and_mark_source_used(src, r.obj_id, 0u32, false) {
                 return true
             }
-            if s.recent_user_serials.is_empty() && serial > s.last_input_serial {
+            if serial_is_newer(serial, s.last_input_serial) {
                 s.last_input_serial = serial
             }
             if s.primary_source != 0u64 && s.primary_source != src {
@@ -1242,7 +1397,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_GTK_PRIMARY_SELECTION_OFFER {
         if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_OFFER_RECEIVE {
-            s.enqueue_receive(r.obj_id, ev.arg_str(0u64), r.args[1].fd)
+            s.enqueue_receive(r.client_id, r.obj_id, ev.arg_str(0u64), r.args[1].fd)
         } else if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_OFFER_DESTROY {
             s.offers.retain { o => o.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
@@ -1332,7 +1487,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_OFFER_V1 {
         if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_OFFER_V1_RECEIVE {
-            s.enqueue_receive(r.obj_id, ev.arg_str(0u64), r.args[1].fd)
+            s.enqueue_receive(r.client_id, r.obj_id, ev.arg_str(0u64), r.args[1].fd)
         } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_OFFER_V1_DESTROY {
             s.offers.retain { o => o.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
@@ -1422,7 +1577,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_OFFER_V1 {
         if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_OFFER_V1_RECEIVE {
-            s.enqueue_receive(r.obj_id, ev.arg_str(0u64), r.args[1].fd)
+            s.enqueue_receive(r.client_id, r.obj_id, ev.arg_str(0u64), r.args[1].fd)
         } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_OFFER_V1_DESTROY {
             s.offers.retain { o => o.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
@@ -1431,4 +1586,272 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
     }
 
     false
+}
+
+// --- Security regression tests ---
+
+priv fn sel_sec_req(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, new_obj_id: u64, args: [vein.wl.RawArg]) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn sel_sec_req_str(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, s: str, args: [vein.wl.RawArg]) -> vein.wl.WlEvent {
+    let payload: Vec<u8> = []
+    payload.push_str(s)
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    raw.args[0].kind = vein.wl.ARG_STR
+    raw.args[0].offset = 0u32
+    raw.args[0].len = payload.len().to_u32()
+    vein.wl.WlEvent { raw, payload }
+}
+
+priv fn sel_sec_has_offer(s: SelectionState, offer_id: u64) -> bool {
+    for o in s.offers {
+        if o.obj_id == offer_id { return true }
+    }
+    false
+}
+
+priv fn sel_sec_src_used(s: SelectionState, src_id: u64) -> bool {
+    for src in s.sources {
+        if src.obj_id == src_id { return src.used }
+    }
+    false
+}
+
+priv fn sel_sec_src_mimes(s: SelectionState, src_id: u64) -> u64 {
+    for src in s.sources {
+        if src.obj_id == src_id { return src.mimes.len() }
+    }
+    0u64
+}
+
+priv fn sel_sec_offer(obj_id: u64, dev_id: u64, cid: u64, src_id: u64, is_primary: bool, is_dnd: bool) -> DataOfferRecord {
+    DataOfferRecord {
+        obj_id: obj_id,
+        device_id: dev_id,
+        client_id: cid,
+        source_id: src_id,
+        is_internal: false,
+        is_primary: is_primary,
+        is_dnd: is_dnd,
+        dnd_actions: 0u32,
+        preferred_action: 0u32,
+        selected_action: 0u32,
+        accepted: false,
+        finished: false,
+    }
+}
+
+test "selection serial validation fails closed on empty ring and handles u32 wraparound" {
+    provide { vein.VeinSys } {
+        let sel = SelectionState.new()
+        assert !sel.is_valid_user_serial(10u32)
+        sel.note_user_serial(0u32)
+        assert sel.last_input_serial == 0u32
+        assert !sel.is_valid_user_serial(77u32)
+
+        sel.note_user_serial(4294967290u32)
+        assert sel.last_input_serial == 4294967290u32
+        assert sel.is_valid_user_serial(4294967290u32)
+        assert !sel.is_valid_user_serial(4294967200u32)
+
+        // Wrap past u32::MAX back to small values must still advance last_input_serial.
+        sel.note_user_serial(5u32)
+        assert sel.last_input_serial == 5u32
+        assert sel.is_valid_user_serial(5u32)
+        assert sel.is_valid_user_serial(4294967290u32)
+
+        // Raw `>` would jump back near MAX here; wrap-aware comparison must not regress.
+        sel.note_user_serial(4294967294u32)
+        assert sel.last_input_serial == 5u32
+    }
+}
+
+test "selection set_selection enforces serials, keyboard focus, and post-used offer refusal" {
+    provide { vein.VeinSys } {
+        let sel = SelectionState.new()
+        assert sel.handle_event(sel_sec_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+        assert sel.handle_event(sel_sec_req_str(1u64, 101u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_OFFER, "text/plain", [vein.wl.RawArg.empty()]))
+        assert sel.handle_event(sel_sec_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 110u64, [vein.wl.RawArg.obj(1u64)]))
+        assert sel.handle_event(sel_sec_req(2u64, 20u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 220u64, [vein.wl.RawArg.obj(2u64)]))
+
+        sel.note_user_serial(100u32)
+        // Serial 0 rejected on real registered devices and never marks source used.
+        assert sel.handle_event(sel_sec_req(1u64, 110u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(101u64), vein.wl.RawArg.uint(0u32)]))
+        assert sel.clipboard_source == 0u64
+        assert !sel_sec_src_used(sel, 101u64)
+
+        // u32::MAX serial attack cannot poison last_input_serial or claim selection.
+        assert sel.handle_event(sel_sec_req(1u64, 110u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(101u64), vein.wl.RawArg.uint(0xFFFF_FFFFu32)]))
+        assert sel.clipboard_source == 0u64
+        assert sel.last_input_serial == 100u32
+        assert !sel_sec_src_used(sel, 101u64)
+
+        // Even a valid user serial is refused while client 1 lacks keyboard focus.
+        assert sel.handle_event(sel_sec_req(1u64, 110u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(101u64), vein.wl.RawArg.uint(100u32)]))
+        assert sel.clipboard_source == 0u64
+        assert !sel_sec_src_used(sel, 101u64)
+
+        // Focus client 1 via the compositor focus hook and set selection with serial 100.
+        sel.send_selection_to_client(1u64)
+        assert sel.keyboard_focus_client_id == 1u64
+        assert sel.handle_event(sel_sec_req(1u64, 110u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(101u64), vein.wl.RawArg.uint(100u32)]))
+        assert sel.clipboard_source == 101u64
+        assert sel_sec_src_used(sel, 101u64)
+        assert sel.last_input_serial == 100u32
+
+        // Item 7: adding MIME types after source used is refused.
+        assert sel.handle_event(sel_sec_req_str(1u64, 101u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_OFFER, "text/html", [vein.wl.RawArg.empty()]))
+        assert sel_sec_src_mimes(sel, 101u64) == 1u64
+
+        // Unfocused client 2 cannot hijack clipboard even with a valid fresh serial.
+        assert sel.handle_event(sel_sec_req(2u64, 20u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 102u64, []))
+        sel.note_user_serial(101u32)
+        assert sel.handle_event(sel_sec_req(2u64, 220u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(102u64), vein.wl.RawArg.uint(101u32)]))
+        assert sel.clipboard_source == 101u64
+        assert !sel_sec_src_used(sel, 102u64)
+
+        // Client 1 cannot send requests through client 2's data device object.
+        assert sel.handle_event(sel_sec_req(1u64, 220u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(101u32)]))
+        assert sel.clipboard_source == 101u64
+
+        // Primary selection: focus + non-zero serial enforced on registered device.
+        assert sel.handle_event(sel_sec_req(2u64, 30u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE, 301u64, []))
+        assert sel.handle_event(sel_sec_req(2u64, 30u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE, 310u64, [vein.wl.RawArg.obj(2u64)]))
+        sel.send_selection_to_client(2u64)
+        assert sel.keyboard_focus_client_id == 2u64
+        assert sel.handle_event(sel_sec_req(2u64, 310u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(301u64), vein.wl.RawArg.uint(0u32)]))
+        assert sel.primary_source == 0u64
+        assert sel.handle_event(sel_sec_req(2u64, 310u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(301u64), vein.wl.RawArg.uint(101u32)]))
+        assert sel.primary_source == 301u64
+    }
+}
+
+test "selection start_drag rejects stale serial, keeps active drag, cancels old drag on valid start" {
+    provide { vein.VeinSys } {
+        let sel = SelectionState.new()
+        assert sel.handle_event(sel_sec_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 110u64, [vein.wl.RawArg.obj(1u64)]))
+        assert sel.handle_event(sel_sec_req(2u64, 20u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 220u64, [vein.wl.RawArg.obj(2u64)]))
+        for sid in [101u64, 102u64, 103u64] {
+            assert sel.handle_event(sel_sec_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, sid, []))
+        }
+        assert sel.handle_event(sel_sec_req(2u64, 20u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 104u64, []))
+
+        sel.send_selection_to_client(1u64)
+        sel.note_user_serial(50u32)
+        sel.note_user_serial(60u32)
+
+        // Valid drag from focused client 1 starts.
+        assert sel.handle_event(sel_sec_req(1u64, 110u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            vein.wl.RawArg.obj(101u64), vein.wl.RawArg.obj(555u64), vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(50u32),
+        ]))
+        assert sel.dnd_active
+        assert sel.dnd_source_id == 101u64
+
+        // Forged u32::MAX drag serial refused, source 102 cancelled (not marked used), active drag intact.
+        assert sel.handle_event(sel_sec_req(1u64, 110u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            vein.wl.RawArg.obj(102u64), vein.wl.RawArg.obj(555u64), vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(0xFFFF_FFFFu32),
+        ]))
+        assert sel.dnd_active && sel.dnd_source_id == 101u64
+        assert sel.last_input_serial == 60u32
+        assert !sel_sec_src_used(sel, 102u64)
+
+        // Stale/unrecorded serial 9999 refused without clobbering current drag.
+        assert sel.handle_event(sel_sec_req(1u64, 110u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            vein.wl.RawArg.obj(102u64), vein.wl.RawArg.obj(555u64), vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(9999u32),
+        ]))
+        assert sel.dnd_active && sel.dnd_source_id == 101u64
+        assert !sel_sec_src_used(sel, 102u64)
+
+        // Unfocused client 2 with a recent serial cannot hijack drag state.
+        assert sel.handle_event(sel_sec_req(2u64, 220u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            vein.wl.RawArg.obj(104u64), vein.wl.RawArg.obj(777u64), vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(60u32),
+        ]))
+        assert sel.dnd_active && sel.dnd_source_id == 101u64
+        assert !sel_sec_src_used(sel, 104u64)
+
+        // Valid new drag cancels previous active drag before taking over DnD state.
+        assert sel.handle_event(sel_sec_req(1u64, 110u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            vein.wl.RawArg.obj(103u64), vein.wl.RawArg.obj(555u64), vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(60u32),
+        ]))
+        assert sel.dnd_active && sel.dnd_source_id == 103u64
+        assert sel_sec_src_used(sel, 103u64)
+    }
+}
+
+test "selection broadcast gates focus and lock and receive validates offer ownership" {
+    provide { vein.VeinSys } {
+        let sel = SelectionState.new()
+        assert sel.handle_event(sel_sec_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 110u64, [vein.wl.RawArg.obj(1u64)]))
+        assert sel.handle_event(sel_sec_req(2u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 120u64, [vein.wl.RawArg.obj(1u64)]))
+        assert sel.handle_event(sel_sec_req(5u64, 50u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE, 130u64, [vein.wl.RawArg.obj(5u64)]))
+
+        sel.set_internal_clipboard(["text/plain"])
+        sel.offers.push(sel_sec_offer(201u64, 110u64, 1u64, 900u64, false, false))
+        sel.offers.push(sel_sec_offer(202u64, 120u64, 2u64, 900u64, false, false))
+        sel.offers.push(sel_sec_offer(203u64, 130u64, 5u64, 900u64, false, false))
+
+        // Unfocused client 2's stale clipboard offer is pruned; focused client 1 and
+        // unlocked data-control offers remain. While locked, broadcast sends nothing new.
+        sel.note_keyboard_focus_client(1u64)
+        sel.broadcast_selection(false)
+        assert sel_sec_has_offer(sel, 201u64)
+        assert !sel_sec_has_offer(sel, 202u64)
+        assert sel_sec_has_offer(sel, 203u64)
+
+        sel.session_locked = true
+        let locked_offer_count = sel.offers.len()
+        sel.broadcast_selection(false)
+        sel.broadcast_selection(true)
+        assert sel.offers.len() == locked_offer_count
+
+        // Cross-client or missing-offer receive closes fd and never queues PendingReceive.
+        sel.session_locked = false
+        let sample: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        let fd_wrong = vein.VeinSys.wl_create_memfd_with_bytes(sample, std.ffi.CSize.from_u64(4u64))
+        assert fd_wrong >= 0i32
+        assert sel.handle_event(sel_sec_req_str(2u64, 201u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_RECEIVE, "text/plain", [
+            vein.wl.RawArg.empty(), vein.wl.RawArg.fd(fd_wrong),
+        ]))
+        assert sel.pending_receives.is_empty()
+
+        let fd_missing = vein.VeinSys.wl_create_memfd_with_bytes(sample, std.ffi.CSize.from_u64(4u64))
+        assert fd_missing >= 0i32
+        assert sel.handle_event(sel_sec_req_str(1u64, 999u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_RECEIVE, "text/plain", [
+            vein.wl.RawArg.empty(), vein.wl.RawArg.fd(fd_missing),
+        ]))
+        assert sel.pending_receives.is_empty()
+
+        let fd_ok = vein.VeinSys.wl_create_memfd_with_bytes(sample, std.ffi.CSize.from_u64(4u64))
+        assert fd_ok >= 0i32
+        assert sel.handle_event(sel_sec_req_str(1u64, 201u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_RECEIVE, "text/plain", [
+            vein.wl.RawArg.empty(), vein.wl.RawArg.fd(fd_ok),
+        ]))
+        assert sel.pending_receives.len() == 1u64
+        assert sel.pending_receives[0].source_id == 900u64
+        assert sel.pending_receives[0].client_id == 1u64
+        assert sel.pending_receives[0].fd == fd_ok
+        // Clean up the live fd accepted into pending_receives.
+        vein.VeinSys.wl_close_fd(fd_ok)
+    }
 }
