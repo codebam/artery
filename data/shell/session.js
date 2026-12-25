@@ -506,7 +506,7 @@ function reviveNode(root, budget = { nodes: 0 }) {
    * becomes the result. An empty split joins nothing: a split with no
    * children is a tree nothing can walk, it has no leaf to focus, so a
    * hand-edited or truncated session file that contains one crashed the
-   * scrolling layout's firstOf/gestureSettle. */
+   * scrolling layout's firstOf. */
   const attach = (todo, revived) => {
     if (!todo) {
       /* An empty root earns no workspace: the caller leaves the workspace
@@ -964,73 +964,6 @@ function setOverview(active) {
   /* The compositor routes input to the shell while this is up: the windows on
      screen are miniatures, and a click on one means "go there". */
   send({ type: 'shell.overview', active });
-  relayoutAll();
-}
-
-/* Move the strip under the fingers. Live input supplies a cumulative screen
- * distance and the legacy command supplies one delta; the shell owns limits. */
-function gestureScroll(dx, capturedWorkspace = null, startOffset = null) {
-  if (!Number.isFinite(dx)) return;
-  if (startOffset !== null && !Number.isFinite(startOffset)) return;
-  const output = capturedWorkspace === null
-    ? outputs.get(activeOutputName())
-    : outputs.get(hostOfWorkspace(capturedWorkspace));
-  if (!output) return;
-  const workspace = capturedWorkspace ?? output.workspace;
-  if (capturedWorkspace === null && layoutModeOf(workspace) !== 'scrolling') return;
-
-  gestureWorkspace = workspace;
-  const at = startOffset ?? (scrollOffsets.get(workspace) ?? 0);
-  /* Clamped in renderStrip against the real strip length, which is only known
-     once the columns have been measured. */
-  scrollOffsets.set(workspace, Math.max(0, at + dx));
-  gestureRelayout();
-}
-
-/* The gesture ended. Focus whichever column the strip was left on, so the
- * ordinary follow logic agrees with where the user put it — otherwise the next
- * relayout would scroll back to wherever focus happened to be. */
-function gestureSettle() {
-  const workspace = gestureWorkspace;
-  gestureWorkspace = null;
-  if (workspace === null) return;
-
-  const root = workspaceRoot(workspace);
-  const columns = root.children.filter(hasLayoutView);
-  if (columns.length === 0) return;
-  const area = windowsContentAreaOf(workspace);
-  if (!area) return;
-
-  const contentWidth = Math.max(0, area.right - area.left);
-  const gap = gapPx(workspace);
-  const scroll = scrollOffsets.get(workspace) ?? 0;
-  const centre = scroll + contentWidth / 2;
-
-  /* Whichever live column contains (or sits nearest to, when `centre` lands on
-     the divider gap between two columns) the middle of the content area,
-     measured with the exact column widths and gaps `renderStrip` builds. */
-  let offset = 0;
-  let landed = columns[columns.length - 1];
-  for (let i = 0; i < columns.length; i++) {
-    const column = columns[i];
-    const width = Math.max(1,
-      Math.round((contentWidth + gap) * (column.width ?? COLUMN_WIDTHS[1]) - gap));
-    const cutoff = i + 1 < columns.length
-      ? offset + width + gap / 2
-      : Infinity;
-    if (centre < cutoff) {
-      landed = column;
-      break;
-    }
-    offset += width + gap;
-  }
-
-  /* An empty column has no leaf to focus. Reviving prunes those, but a tree
-     can still be emptied by a live command between renders. */
-  const first = landed.type === 'leaf' ? null : [...walk(landed)][0];
-  if (landed.type !== 'leaf' && !first) return;
-  const id = landed.type === 'leaf' ? landed.id : first[0].id;
-  send({ type: 'view.focus', id });
   relayoutAll();
 }
 

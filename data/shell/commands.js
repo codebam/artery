@@ -388,15 +388,6 @@ function handleShellCommand(command, args) {
       cycleWindowHeight();
       break;
 
-    /* Touchpad. The compositor keeps three-finger swipes for itself and sends
-       them here; everything else goes to the focused client. */
-    case 'gesture.scroll':
-      if (Number.isFinite(Number(arg))) gestureScroll(Number(arg));
-      break;
-    case 'gesture.settle':
-      gestureSettle();
-      endGesture();
-      break;
     case 'layout.overview':
       setOverview(!overviewActive);
       break;
@@ -461,77 +452,6 @@ function handleShellCommand(command, args) {
     default:
       console.warn('unknown shell command:', command, args);
   }
-}
-
-/* Live gesture ownership was declared before begin and stays on this record
- * until end, even if focus, output or layout changes under the fingers. */
-function handleLiveGesture(message) {
-  if (message.type === 'gesture.begin') {
-    /* A backend interruption can lose an end event. Restore the old sequence
-     * before accepting the next begin rather than applying new deltas to its
-     * frozen workspace. */
-    if (liveGesture !== null) cancelLiveGesture();
-    if (message.kind === 'swipe' && message.fingers === 3) {
-      const output = outputs.get(activeOutputName());
-      if (!output || layoutModeOf(output.workspace) !== 'scrolling') return;
-      liveGesture = {
-        kind: 'swipe', workspace: output.workspace,
-        start: scrollOffsets.get(output.workspace) ?? 0,
-      };
-      gestureWorkspace = output.workspace;
-      gestureRelayout();
-    } else if (message.kind === 'pinch' && message.fingers === 2) {
-      const pinch = canvasPinchBegin();
-      if (pinch) {
-        liveGesture = { kind: 'pinch', pinch };
-        gestureRelayout();
-      }
-    }
-    return;
-  }
-
-  if (liveGesture === null || message.kind !== liveGesture.kind) return;
-  if (message.type === 'gesture.update') {
-    if (liveGesture.kind === 'swipe') {
-      const dx = Number(message.dx);
-      if (Number.isFinite(dx)) {
-        gestureScroll(-dx, liveGesture.workspace, liveGesture.start);
-      }
-    } else {
-      canvasPinchUpdate(liveGesture.pinch, Number(message.scale));
-    }
-    return;
-  }
-
-  if (message.type !== 'gesture.end') return;
-  const gesture = liveGesture;
-  liveGesture = null;
-  if (gesture.kind === 'swipe') {
-    if (message.cancelled) {
-      scrollOffsets.set(gesture.workspace, gesture.start);
-      gestureWorkspace = null;
-      endGesture(true);
-    } else {
-      gestureSettle();
-      endGesture();
-    }
-  } else {
-    if (message.cancelled) canvasPinchCancel(gesture.pinch);
-    endGesture(message.cancelled);
-  }
-}
-
-function cancelLiveGesture() {
-  const gesture = liveGesture;
-  liveGesture = null;
-  if (!gesture) return;
-  if (gesture.kind === 'swipe') {
-    scrollOffsets.set(gesture.workspace, gesture.start);
-    gestureWorkspace = null;
-  } else {
-    canvasPinchCancel(gesture.pinch);
-  }
-  endGesture(true);
 }
 
 /* ------------------------------------------------------------------------
@@ -890,26 +810,6 @@ function sanitizeInbound(message) {
       const args = message.args.filter((arg) => typeof arg === 'string'
         || typeof arg === 'number' || typeof arg === 'boolean');
       return args.length === message.args.length ? { ...message, args } : null;
-    }
-
-    case 'gesture.begin': {
-      if (typeof message.kind !== 'string') return null;
-      if (message.fingers === undefined) return message;
-      /* A finger count is a count: snapped, never rounded onto a gesture the
-         page would then run. */
-      return Number.isInteger(message.fingers) && message.fingers >= 0
-        && message.fingers <= 10 ? message : null;
-    }
-
-    case 'gesture.update': {
-      const out = { ...message };
-      for (const field of ['dx', 'dy', 'scale']) {
-        if (out[field] === undefined) continue;
-        const amount = inboundRatio(out[field], -MAX_INBOUND_PX, MAX_INBOUND_PX);
-        if (amount === null) return null;
-        out[field] = amount;
-      }
-      return out;
     }
 
     case 'mpris.update':
@@ -1886,12 +1786,6 @@ function dispatchViewport(message) {
          every one of them costs a timer reset. */
       saveSession();
       notifyShellExtensionsState();
-      break;
-
-    case 'gesture.begin':
-    case 'gesture.update':
-    case 'gesture.end':
-      handleLiveGesture(message);
       break;
 
     case 'extensions.list':
