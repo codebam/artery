@@ -67,6 +67,33 @@ priv fn forge_restore_vendor(move raw_tlv: Vec<u8>, new_vendor: str) -> Result<V
     .Ok(out.buf.view_of().to_vec())
 }
 
+priv fn write_token_temp_new(tmp: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    // O_EXCL via CreateNew: never follow or clobber a pre-existing/planted sibling symlink.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, 0o600u32) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let wrote = try { std.sys.Fs.write_all(fd, data)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    wrote
+}
+
+priv fn write_restore_token_atomic(save_path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    if save_path.is_empty() || save_path.contains("\0") {
+        return false
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(save_path)
+    let saved = loop (attempt: u64 = 0) {
+        if attempt >= 16 { break false }
+        let tmp = "${save_path}.tmp.${pid}.${nonce + attempt}"
+        if !write_token_temp_new(tmp, data) { continue(attempt + 1) }
+        let renamed = try { std.sys.Fs.rename(tmp, save_path)?; true } catch { std.sys.IoError { .. } => false }
+        if renamed { break true }
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        break false
+    }
+    saved
+}
+
 priv fn run_portal_frontend(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, std.sys.Stdio, std.sys.Fs } {
     let types: u32 = 1
     let persist: u32 = 2
@@ -95,6 +122,13 @@ priv fn run_portal_frontend(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSy
         }
         eprint("portal-frontend: unknown argument $a")
         return 1
+    }
+
+    if save_path is .Some(sp) {
+        if sp.is_empty() || sp.contains("\0") {
+            eprint("portal-frontend: --save path must be non-empty and contain no NUL bytes")
+            return 1
+        }
     }
 
     let conn = artery_dbus.DbusConn.open_session() catch {
@@ -256,7 +290,11 @@ priv fn run_portal_frontend(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSy
         if saved_rd is .Some(rd_bytes) {
             say("got_restore_data=yes")
             if save_path is .Some(sp) {
-                let _ = try { std.sys.Fs.write(sp, rd_bytes)? } catch { std.sys.IoError { .. } => { eprint("portal-frontend: cannot write $sp"); conn.close(); return 1 } }
+                if !write_restore_token_atomic(sp, rd_bytes.view_of()) {
+                    eprint("portal-frontend: cannot write $sp")
+                    conn.close()
+                    return 1
+                }
                 say("saved=$sp")
             }
         } else {
@@ -773,5 +811,59 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             }
         }
         code.to_u8()
+    }
+}
+
+priv fn restore_token_perm(path: str) -> u32 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    (st.mode.to_u32()) & 0o777u32
+}
+
+test "portal restore token save rejects empty and NUL paths" {
+    provide { std.sys.SystemFs } {
+        let payload: Vec<u8> = [1u8, 2u8]
+        assert !write_restore_token_atomic("", payload.view_of())
+        assert !write_restore_token_atomic("/tmp/artery-bad\0token", payload.view_of())
+        assert !(std.sys.Fs.exists("/tmp/artery-bad") ?? false)
+    }
+}
+
+test "portal restore token save writes 0600 atomically and tightens existing mode" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("/tmp/artery-portal-save")
+        let dir = "/tmp/artery-portal-save-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let target = "$dir/token.bin"
+
+        let first: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        assert write_restore_token_atomic(target, first.view_of())
+        let read_back = std.sys.Fs.read(target) ?? []
+        assert read_back == first
+        assert restore_token_perm(target) == 0o600u32
+
+        // Pre-existing permissive file must be replaced with 0600 content, not keep 0644.
+        let existing_fd = std.sys.Fs.open(target, std.sys.OpenHow.Truncate) catch {
+            std.sys.IoError { .. } => { std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => () }; assert false; return }
+        }
+        std.sys.set_file_mode(existing_fd, 0o644u32) catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.close_quiet(move existing_fd)
+        assert restore_token_perm(target) == 0o644u32
+
+        let second: Vec<u8> = [9u8, 8u8, 7u8]
+        assert write_restore_token_atomic(target, second.view_of())
+        let after = std.sys.Fs.read(target) ?? []
+        assert after == second
+        assert restore_token_perm(target) == 0o600u32
+
+        // No leftover sibling temp files remain in the directory.
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+        assert entries.len() == 1
+
+        // Missing parent directory fails cleanly and leaves no temp artifacts behind.
+        assert !write_restore_token_atomic("$dir/missing/token.bin", second.view_of())
+
+        std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => assert false }
     }
 }
