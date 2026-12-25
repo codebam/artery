@@ -536,41 +536,64 @@ static int fill_sun_addr(struct sockaddr_un *addr, const char *path) {
     return 0;
 }
 
+static pthread_mutex_t g_unix_listen_mu = PTHREAD_MUTEX_INITIALIZER;
+
 int32_t artery_sys_unix_listen(const char *path, int32_t backlog, int32_t unlink_existing) {
     struct sockaddr_un addr;
     int rc = fill_sun_addr(&addr, path);
     if (rc < 0) {
         return rc;
     }
-    if (unlink_existing) {
-        if (unlink(path) != 0 && errno != ENOENT) {
-            return -errno;
-        }
-    }
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
         return -errno;
     }
-    mode_t old_umask = umask(0177);
-    int bind_rc = bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
-    int bind_err = errno;
-    umask(old_umask);
-    if (bind_rc != 0) {
+    /* Serialize unlink+bind+chmod without touching process-wide umask: mutating
+     * umask would race with unrelated worker threads creating files. */
+    pthread_mutex_lock(&g_unix_listen_mu);
+    if (unlink_existing) {
+        if (unlink(path) != 0 && errno != ENOENT) {
+            int err = errno;
+            pthread_mutex_unlock(&g_unix_listen_mu);
+            close(fd);
+            return -err;
+        }
+    }
+    if (bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        int bind_err = errno;
+        pthread_mutex_unlock(&g_unix_listen_mu);
         close(fd);
         return -bind_err;
     }
     if (chmod(path, 0600) != 0) {
         int err = errno;
-        close(fd);
         unlink(path);
+        pthread_mutex_unlock(&g_unix_listen_mu);
+        close(fd);
         return -err;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        int err = errno;
+        unlink(path);
+        pthread_mutex_unlock(&g_unix_listen_mu);
+        close(fd);
+        return -err;
+    }
+    if (!S_ISSOCK(st.st_mode) || (st.st_mode & 0777) != 0600) {
+        unlink(path);
+        pthread_mutex_unlock(&g_unix_listen_mu);
+        close(fd);
+        return -EACCES;
     }
     if (listen(fd, backlog > 0 ? backlog : 64) != 0) {
         int err = errno;
-        close(fd);
         unlink(path);
+        pthread_mutex_unlock(&g_unix_listen_mu);
+        close(fd);
         return -err;
     }
+    pthread_mutex_unlock(&g_unix_listen_mu);
     return (int32_t)fd;
 }
 
@@ -718,12 +741,34 @@ int64_t artery_sys_fd_recv_with_fds(
     msg.msg_controllen = sizeof(u.buf);
 
     for (;;) {
+        msg.msg_controllen = sizeof(u.buf);
         ssize_t n = recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
             return -(int64_t)errno;
+        }
+        if (msg.msg_flags & MSG_CTRUNC) {
+            /* Ancillary data overflowed the control buffer: some fds were lost.
+             * Close any fds that did arrive and fail explicitly rather than
+             * returning a partial fd set. */
+            for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+                if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                    size_t data_len = cmsg->cmsg_len > CMSG_LEN(0) ? (size_t)(cmsg->cmsg_len - CMSG_LEN(0)) : 0u;
+                    size_t count = data_len / sizeof(int);
+                    const int *fds = (const int *)CMSG_DATA(cmsg);
+                    for (size_t i = 0; i < count; i++) {
+                        if (fds[i] >= 0) {
+                            close(fds[i]);
+                        }
+                    }
+                }
+            }
+            if (out_fd_count) {
+                *out_fd_count = 0u;
+            }
+            return -EOVERFLOW;
         }
         uint32_t nfds = 0u;
         for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
@@ -1184,6 +1229,11 @@ int32_t artery_sys_create_keymap_fd(const char *keymap_data, size_t len) {
             return -err;
         }
         off += (size_t)n;
+    }
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL) != 0) {
+        int err = errno;
+        close(fd);
+        return -err;
     }
     lseek(fd, 0, SEEK_SET);
     return (int32_t)fd;
