@@ -1,0 +1,1207 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Runtime scaling & lifecycle regression tests for `apps/artery/runtime.blood`:
+///   1. `sync_views` / `sync_view_configures` convergence across 256 synthetic toplevels,
+///      partial unmaps, toplevel closes, and no-op configure suppression.
+///   2. `upsert_surface_pixels` / `find_surface_pixels` across 512 real SHM surfaces driven
+///      over the Wayland wire protocol, with repeated in-place updates, removals, and
+///      re-insertion index consistency.
+///   3. `gc_retired_dmabuf_texs` surviving-set convergence under large retired/displayed maps.
+///   4. `syncobj_on_client_disconnect` dead/live timeline and release/acquire vector cleanup.
+///   5. Lifecycle invariants: single-pixel toplevel mapping, unmap/close link+view cleanup,
+///      interactive-grab release on session lock, and syncobj cleanup on client teardown.
+namespace artery.tests
+
+priv fn prs_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn prs_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn prs_push_wl_str(mut buf: Vec<u8>, s: str) {
+    let len = s.len() + 1u64
+    prs_push_u32_le(mut buf, len.to_u32())
+    for i in 0..s.len() { buf.push(s.byte(i)) }
+    buf.push(0u8)
+    let rem = len % 4u64
+    if rem != 0u64 {
+        for _ in 0..(4u64 - rem) { buf.push(0u8) }
+    }
+}
+
+priv fn prs_push_wl_bind(mut buf: Vec<u8>, reg_id: u32, global_name: u32, iface: str, version: u32, new_id: u32) {
+    let body: Vec<u8> = []
+    prs_push_u32_le(mut body, global_name)
+    prs_push_wl_str(mut body, iface)
+    prs_push_u32_le(mut body, version)
+    prs_push_u32_le(mut body, new_id)
+    prs_push_u32_le(mut buf, reg_id)
+    prs_push_u32_le(mut buf, ((8u32 + body.len().to_u32()) << 16u32) | 0u32)
+    for b in body { buf.push(b) }
+}
+
+priv fn prs_push_frame(mut buf: Vec<u8>, obj_id: u32, opcode: u32, body: [u8]) {
+    prs_push_u32_le(mut buf, obj_id)
+    prs_push_u32_le(mut buf, (((8u64 + body.len()).to_u32()) << 16u32) | opcode)
+    for b in body { buf.push(b) }
+}
+
+priv fn prs_frame_u32(mut buf: Vec<u8>, obj_id: u32, opcode: u32, val: u32) {
+    let body: Vec<u8> = []
+    prs_push_u32_le(mut body, val)
+    prs_push_frame(mut buf, obj_id, opcode, body.view_of())
+}
+
+priv fn prs_alloc_id(mut counter: u32) -> u32 {
+    let id = counter
+    counter += 1u32
+    id
+}
+
+priv fn prs_new_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "HEADLESS-1", "Artery", "Scale Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-prs-scale",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn prs_destroy_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn prs_pump_sync(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    cfd: i32,
+    stop_sync_id: u32,
+) -> Map<str, u32> needs {
+    vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+    vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs,
+} {
+    let raw: Vec<u8> = []
+    let globals: Map<str, u32> = Map.new()
+    let scratch: [u8; 8192] = [0u8; 8192]
+    let recv_fds: [i32; 32] = [-1i32; 32]
+    let recv_n: [u32; 1] = [0u32]
+    let done = false
+    let step_base = 1_000_000_000u64
+    for step in 0..100u64 {
+        rt.dispatch_wayland_events(mut state, step_base + step * 16_000_000u64)
+        rt.display.flush()
+        let pr = artery.sys.ArterySys.fd_poll(cfd, 1i32, 5i32)
+        if pr > 0i32 {
+            loop {
+                recv_n[0] = 0u32
+                let n = artery.sys.ArterySys.fd_recv_with_fds(cfd, mut scratch, 8192u64, mut recv_fds, 32u32, mut recv_n)
+                if n <= 0 { break }
+                for j in 0..n.to_u64() { raw.push(scratch[j]) }
+                for fi in 0..recv_n[0].to_u64() {
+                    if recv_fds[fi] >= 0i32 { let _ = artery.sys.ArterySys.fd_close(recv_fds[fi]) }
+                }
+            }
+        }
+        let pos: u64 = 0u64
+        while pos + 8u64 <= raw.len() {
+            let obj_id = prs_read_u32_le(raw.view_of(), pos)
+            let word1 = prs_read_u32_le(raw.view_of(), pos + 4u64)
+            let opcode = word1 & 0xffffu32
+            let size = (word1 >> 16u32).to_u64()
+            if size < 8u64 || pos + size > raw.len() { break }
+            let body = raw.view_of()[pos + 8u64..pos + size]
+            if obj_id == 2u32 && opcode == 0u32 && body.len() >= 12u64 {
+                let gname = prs_read_u32_le(body, 0u64)
+                let slen = prs_read_u32_le(body, 4u64).to_u64()
+                if slen > 0u64 && 8u64 + slen <= body.len() {
+                    let iface_name = std.text.from_utf8_slice(body[8u64..8u64 + slen - 1u64]) ?? ""
+                    globals.insert(iface_name, gname)
+                }
+            }
+            // wl_display.error means the wire exchange went wrong; fail loudly.
+            if obj_id == 1u32 && opcode == 0u32 {
+                assert false
+            }
+            if stop_sync_id != 0u32 && obj_id == stop_sync_id && opcode == 0u32 {
+                done = true
+            }
+            pos += size
+        }
+        if pos > 0u64 {
+            raw = if pos < raw.len() { raw.view_of()[pos..].to_vec() } else { [] }
+        }
+        if done { break }
+    }
+    assert done
+    globals
+}
+
+/// Bind `wl_compositor` and `wl_shm` on a fresh registry, then roundtrip sync.
+/// Caller's `next_id` must start at 4 (ids 1..3 are used for display/registry/sync).
+priv fn prs_bind_shm_client(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    cfd: i32,
+    mut next_id: u32,
+) -> Map<str, u32> needs {
+    vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+    vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs,
+} {
+    let init: Vec<u8> = []
+    prs_frame_u32(mut init, 1u32, 1u32, 2u32) // wl_display.get_registry(2)
+    prs_frame_u32(mut init, 1u32, 0u32, 3u32) // wl_display.sync(3)
+    assert artery.sys.ArterySys.fd_write_all(cfd, init.view_of(), init.len()) == 0i32
+    let globals = prs_pump_sync(mut rt, mut state, cfd, 3u32)
+    let comp_name = globals.get_cloned("wl_compositor") ?? 0u32
+    let shm_name = globals.get_cloned("wl_shm") ?? 0u32
+    assert comp_name != 0u32
+    assert shm_name != 0u32
+    let comp_id = prs_alloc_id(mut next_id)
+    let shm_id = prs_alloc_id(mut next_id)
+    let binds: Vec<u8> = []
+    prs_push_wl_bind(mut binds, 2u32, comp_name, "wl_compositor", 4u32, comp_id)
+    prs_push_wl_bind(mut binds, 2u32, shm_name, "wl_shm", 1u32, shm_id)
+    let sync2 = prs_alloc_id(mut next_id)
+    prs_frame_u32(mut binds, 1u32, 0u32, sync2)
+    assert artery.sys.ArterySys.fd_write_all(cfd, binds.view_of(), binds.len()) == 0i32
+    let _ = prs_pump_sync(mut rt, mut state, cfd, sync2)
+    globals
+}
+
+priv fn prs_tick_views(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    now_ns: u64,
+) needs {
+    vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+    vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs,
+} {
+    rt.views_dirty = true
+    rt.dispatch_wayland_events(mut state, now_ns)
+}
+
+/// Drain any pending server->client wire bytes (and close received fds) without parsing.
+priv fn prs_drain_client(cfd: i32) needs { artery.sys.ArterySys } {
+    let scratch: [u8; 8192] = [0u8; 8192]
+    let recv_fds: [i32; 32] = [-1i32; 32]
+    let recv_n: [u32; 1] = [0u32]
+    loop {
+        recv_n[0] = 0u32
+        let n = artery.sys.ArterySys.fd_recv_with_fds(cfd, mut scratch, 8192u64, mut recv_fds, 32u32, mut recv_n)
+        if n <= 0i64 { break }
+        for fi in 0..recv_n[0].to_u64() {
+            if recv_fds[fi] >= 0i32 { let _ = artery.sys.ArterySys.fd_close(recv_fds[fi]) }
+        }
+    }
+}
+
+priv fn prs_find_link_by_win(rt: artery.runtime.ArteryRuntime, win_id: u64) -> Option<u64> {
+    for li in 0u64..rt.links.len() {
+        if rt.links[li].wl_win_id == win_id {
+            return .Some(li)
+        }
+    }
+    .None
+}
+
+priv fn prs_find_tl_by_win(rt: artery.runtime.ArteryRuntime, win_id: u64) -> Option<u64> {
+    for ti in 0u64..rt.handlers.xdg.toplevels.len() {
+        if rt.handlers.xdg.toplevels[ti].window_id == win_id {
+            return .Some(ti)
+        }
+    }
+    .None
+}
+
+/// Add one synthetic mapped xdg toplevel (real Wayland server resources + compositor surface entry).
+/// Returns `(toplevel_obj, xdg_surface_obj)`.
+priv fn prs_add_synthetic_toplevel(
+    mut rt: artery.runtime.ArteryRuntime,
+    client_id: u64,
+    surf_id: u64,
+    win_id: u64,
+    app_id: str,
+    title: str,
+    w: u32,
+    h: u32,
+    add_pixels: bool,
+) -> (u64, u64) needs { vein.VeinSys } {
+    let xdg_obj = vein.wl.create_server_resource(client_id, vein.proto.IFACE_XDG_SURFACE, 4u32)
+    let tl_obj = vein.wl.create_server_resource(client_id, vein.proto.IFACE_XDG_TOPLEVEL, 4u32)
+    assert xdg_obj != 0u64
+    assert tl_obj != 0u64
+    rt.handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+        obj_id: xdg_obj,
+        surface_id: surf_id,
+        client_id,
+        wm_base_id: 0u64,
+        window_id: win_id,
+        pending_serial: 0u32,
+        acked_serial: 0u32,
+        sent_serials: [],
+        geometry: vein.desktop.Rect.new(0i32, 0i32, w.to_i32(), h.to_i32()),
+        has_role: true,
+        role_obj_id: tl_obj,
+        initial_configure_sent: true,
+    })
+    rt.handlers.xdg.toplevels.push(vein.handlers.XdgToplevelRecord {
+        obj_id: tl_obj,
+        client_id,
+        xdg_surface_id: xdg_obj,
+        surface_id: surf_id,
+        window_id: win_id,
+        title: title.clone(),
+        app_id: app_id.clone(),
+        tag: "",
+        description: "",
+        tag_dirty: false,
+        parent_toplevel_id: 0u64,
+        parent_surface_id: 0u64,
+        parent_is_foreign: false,
+        min_w: 0i32,
+        min_h: 0i32,
+        max_w: 0i32,
+        max_h: 0i32,
+        maximized: false,
+        fullscreen: false,
+        fullscreen_output_obj_id: 0u64,
+        pending_state: vein.handlers.PendingToplevelState {
+            fullscreen: false,
+            maximized: false,
+            fullscreen_output_obj_id: 0u64,
+        },
+        minimized: false,
+        modal: false,
+        pending_icon_name: "",
+        pending_icon_buffer_obj_id: 0u64,
+        pending_icon_dirty: false,
+        current_icon_name: "",
+        current_icon_buffer_obj_id: 0u64,
+        wm_capabilities_sent: false,
+    })
+    let st = vein.compositor.SurfaceState.new(surf_id, client_id)
+    rt.compositor.surfaces.insert(surf_id, move st)
+    if add_pixels {
+        rt.surface_pixels.push(artery.runtime.ShmSurfacePixels {
+            surface_id: surf_id,
+            width: w,
+            height: h,
+            stride: w * 4u32,
+            format: 0u32,
+            pixels: std.Vec.filled(16u64, 0xabu8),
+        })
+    }
+    (tl_obj, xdg_obj)
+}
+
+priv fn prs_assert_stack_order_consistent(state: artery.state.ArteryState, expected: u64) {
+    assert state.stack_order.len() == expected
+    let seen: Set<u32> = Set.new<u32>()
+    for si in 0u64..state.stack_order.len() {
+        let vid = state.stack_order[si]
+        assert !seen.contains(vid)
+        let _ = seen.insert(vid)
+        assert state.views.find_index(vid).is_some()
+    }
+    assert seen.len() == expected
+}
+
+test "sync_views converges 256 synthetic toplevels through unmap and close, sync_view_configures is idempotent" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs,
+    } {
+        let rt = prs_new_runtime()?
+        let state = new_test_state()
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], 0u32)
+        assert cid != 0u64
+        let cfd = fds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(cfd, 1i32)
+
+        let N: u64 = 256u64
+        for i in 0u64..N {
+            let w = 100u32 + (i % 50u64).to_u32()
+            let h = 80u32 + (i % 40u64).to_u32()
+            let app = "prs.scale.$i"
+            let title = "Window $i"
+            let _ = prs_add_synthetic_toplevel(
+                mut rt, cid, 700_000u64 + i, 900_000u64 + i, app, title, w, h, true
+            )
+        }
+        assert rt.handlers.xdg.toplevels.len() == N
+
+        prs_tick_views(mut rt, mut state, 1_000_000_000u64)
+        prs_drain_client(cfd)
+        assert rt.links.len() == N
+        assert state.views.items.len() == N
+        prs_assert_stack_order_consistent(state, N)
+
+        let vids_initial: Map<u64, u32> = Map.new()
+        for i in 0u64..N {
+            let sid = 700_000u64 + i
+            let wid = 900_000u64 + i
+            let app = "prs.scale.$i"
+            let w = 100u32 + (i % 50u64).to_u32()
+            let h = 80u32 + (i % 40u64).to_u32()
+            let vid_opt = state.views.id_for_surface(sid)
+            assert vid_opt.is_some()
+            let vid = vid_opt ?? 0u32
+            assert vid != 0u32
+            let vidx_opt = state.views.find_index(vid)
+            assert vidx_opt.is_some()
+            let vidx = vidx_opt ?? 0u64
+            assert vidx < state.views.items.len()
+            assert state.views.items[vidx].surface_id == sid
+            assert state.views.items[vidx].app_id == app
+            assert state.views.items[vidx].mapped
+            assert state.views.items[vidx].placed
+            assert state.views.items[vidx].box_rect.width == w.to_i32()
+            assert state.views.items[vidx].box_rect.height == h.to_i32()
+            let link_opt = prs_find_link_by_win(rt, wid)
+            assert link_opt.is_some()
+            let li = link_opt ?? 0u64
+            assert rt.links[li].view_id == vid
+            assert rt.links[li].surface_id == sid
+            assert rt.links[li].logged_map
+            assert rt.links[li].last_cfg_w == w.to_i32()
+            assert rt.links[li].last_cfg_h == h.to_i32()
+            vids_initial.insert(sid, vid)
+        }
+        assert vids_initial.len() == N
+
+        // Second identical tick must be idempotent: exact same view ids, links, stack order.
+        prs_tick_views(mut rt, mut state, 1_016_000_000u64)
+        prs_drain_client(cfd)
+        assert rt.links.len() == N
+        assert state.views.items.len() == N
+        for i in 0u64..N {
+            let sid = 700_000u64 + i
+            assert state.views.id_for_surface(sid) == vids_initial.lookup(sid)
+        }
+        prs_assert_stack_order_consistent(state, N)
+
+        // Unmap i % 4 == 0 (64 surfaces): links and views must be removed exactly.
+        let unmapped: u64 = 64u64
+        for i in 0u64..N {
+            if i % 4u64 == 0u64 {
+                let sid = 700_000u64 + i
+                rt.surface_pixels.retain { sp => sp.surface_id != sid }
+            }
+        }
+        prs_tick_views(mut rt, mut state, 1_032_000_000u64)
+        prs_drain_client(cfd)
+        assert rt.links.len() == N - unmapped
+        assert state.views.items.len() == N - unmapped
+        prs_assert_stack_order_consistent(state, N - unmapped)
+        for i in 0u64..N {
+            let sid = 700_000u64 + i
+            let wid = 900_000u64 + i
+            if i % 4u64 == 0u64 {
+                assert state.views.id_for_surface(sid).is_none()
+                assert prs_find_link_by_win(rt, wid).is_none()
+            } else {
+                assert state.views.id_for_surface(sid) == vids_initial.lookup(sid)
+                let link_opt = prs_find_link_by_win(rt, wid)
+                assert link_opt.is_some()
+                let li = link_opt ?? 0u64
+                assert rt.links[li].surface_id == sid
+            }
+        }
+
+        // Close i % 4 == 1 (64 toplevels vanish from xdg handler): surviving links/views drop to 128.
+        let kept_tls: Vec<vein.handlers.XdgToplevelRecord> = []
+        for ti in 0u64..rt.handlers.xdg.toplevels.len() {
+            let wid = rt.handlers.xdg.toplevels[ti].window_id
+            let i = wid - 900_000u64
+            if i % 4u64 != 1u64 {
+                kept_tls.push(rt.handlers.xdg.toplevels[ti].clone())
+            }
+        }
+        rt.handlers.xdg.toplevels = kept_tls
+        assert rt.handlers.xdg.toplevels.len() == 192u64
+
+        prs_tick_views(mut rt, mut state, 1_048_000_000u64)
+        prs_drain_client(cfd)
+        assert rt.links.len() == 128u64
+        assert state.views.items.len() == 128u64
+        prs_assert_stack_order_consistent(state, 128u64)
+        for i in 0u64..N {
+            let sid = 700_000u64 + i
+            let wid = 900_000u64 + i
+            let m = i % 4u64
+            if m == 0u64 || m == 1u64 {
+                assert state.views.id_for_surface(sid).is_none()
+                assert prs_find_link_by_win(rt, wid).is_none()
+            } else {
+                assert state.views.id_for_surface(sid) == vids_initial.lookup(sid)
+                let link_opt = prs_find_link_by_win(rt, wid)
+                assert link_opt.is_some()
+                let li = link_opt ?? 0u64
+                assert rt.links[li].surface_id == sid
+                assert rt.links[li].view_id == (vids_initial.lookup(sid) ?? 0u32)
+            }
+        }
+
+        // Change geometry/state on all 128 surviving views; sync_view_configures must emit once.
+        for i in 0u64..N {
+            if i % 4u64 >= 2u64 {
+                let sid = 700_000u64 + i
+                let vid = vids_initial.lookup(sid) ?? 0u32
+                let vidx = state.views.find_index(vid) ?? 0u64
+                let want_fs = i % 2u64 == 0u64
+                let want_mx = i % 4u64 == 2u64
+                state.views.items[vidx].box_rect.width += 16i32
+                state.views.items[vidx].box_rect.height += 8i32
+                state.views.items[vidx].fullscreen = want_fs
+                state.views.items[vidx].maximized = want_mx
+            }
+        }
+        rt.sync_view_configures(state)
+        prs_drain_client(cfd)
+        for i in 0u64..N {
+            if i % 4u64 >= 2u64 {
+                let wid = 900_000u64 + i
+                let w = 100u32 + (i % 50u64).to_u32() + 16u32
+                let h = 80u32 + (i % 40u64).to_u32() + 8u32
+                let want_fs = i % 2u64 == 0u64
+                let want_mx = i % 4u64 == 2u64
+                let li = prs_find_link_by_win(rt, wid) ?? 0u64
+                assert rt.links[li].last_cfg_w == w.to_i32()
+                assert rt.links[li].last_cfg_h == h.to_i32()
+                assert rt.links[li].last_wl_fullscreen == want_fs
+                assert rt.links[li].last_wl_maximized == want_mx
+                let ti = prs_find_tl_by_win(rt, wid) ?? 0u64
+                assert rt.handlers.xdg.toplevels[ti].fullscreen == want_fs
+                assert rt.handlers.xdg.toplevels[ti].maximized == want_mx
+            }
+        }
+
+        // Record configure serials; a second sync_view_configures with no state change must be a no-op.
+        let serials: Map<u64, u32> = Map.new()
+        for si in 0u64..rt.handlers.xdg.surfaces.len() {
+            let xs = rt.handlers.xdg.surfaces[si]
+            if xs.surface_id >= 700_000u64 && xs.surface_id < 700_256u64 {
+                let i = xs.surface_id - 700_000u64
+                if i % 4u64 >= 2u64 {
+                    serials.insert(xs.obj_id, xs.pending_serial)
+                }
+            }
+        }
+        assert serials.len() == 128u64
+        rt.sync_view_configures(state)
+        prs_drain_client(cfd)
+        for si in 0u64..rt.handlers.xdg.surfaces.len() {
+            let xs = rt.handlers.xdg.surfaces[si]
+            if serials.contains(xs.obj_id) {
+                assert serials.get_cloned(xs.obj_id) == .Some(xs.pending_serial)
+            }
+        }
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        prs_destroy_runtime(move rt)
+    }
+}
+
+/// Commit one full/partial SHM round on 512 real wire surfaces.
+/// mode 0: commit all 512 surfaces; mode 1: null-attach + commit i % 4 == 0; mode 2: commit only i % 4 == 0.
+priv fn prs_commit_shm_round(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    cfd: i32,
+    surf_wire: Vec<u32>,
+    mut next_id: u32,
+    round: u64,
+    mode: u32,
+) needs {
+    vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+    vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs,
+} {
+    if mode == 1u32 {
+        let batch: Vec<u8> = []
+        for i in 0u64..512u64 {
+            if i % 4u64 == 0u64 {
+                let ab: Vec<u8> = []
+                prs_push_u32_le(mut ab, 0u32)
+                prs_push_u32_le(mut ab, 0u32)
+                prs_push_u32_le(mut ab, 0u32)
+                prs_push_frame(mut batch, surf_wire[i], vein.proto.REQ_WL_SURFACE_ATTACH, ab.view_of())
+                prs_push_frame(mut batch, surf_wire[i], vein.proto.REQ_WL_SURFACE_COMMIT, [])
+            }
+        }
+        let sync_id = prs_alloc_id(mut next_id)
+        prs_frame_u32(mut batch, 1u32, 0u32, sync_id)
+        assert artery.sys.ArterySys.fd_write_all(cfd, batch.view_of(), batch.len()) == 0i32
+        let _ = prs_pump_sync(mut rt, mut state, cfd, sync_id)
+        return
+    }
+
+    let pool_size: u64 = 2_097_152u64
+    let slice_bytes: u64 = 4096u64
+    let pool_bytes: Vec<u8> = std.Vec.filled(pool_size, 0u8)
+    for i in 0u64..512u64 {
+        let include = mode == 0u32 || (mode == 2u32 && i % 4u64 == 0u64)
+        if include {
+            let marker = round * 512u64 + i
+            let off = i * slice_bytes
+            pool_bytes[off] = (marker & 0xffu64).to_u8()
+            pool_bytes[off + 1u64] = ((marker >> 8u64) & 0xffu64).to_u8()
+            pool_bytes[off + 2u64] = ((marker >> 16u64) & 0xffu64).to_u8()
+            pool_bytes[off + 3u64] = ((marker >> 24u64) & 0xffu64).to_u8()
+        }
+    }
+    let pool_fd = vein.VeinSys.wl_create_memfd_with_bytes(pool_bytes.view_of(), std.ffi.CSize.from_u64(pool_size))
+    assert pool_fd >= 0i32
+    let pool_id = prs_alloc_id(mut next_id)
+    let pool_req: Vec<u8> = []
+    let pb: Vec<u8> = []
+    prs_push_u32_le(mut pb, pool_id)
+    prs_push_u32_le(mut pb, pool_size.to_u32())
+    prs_push_frame(mut pool_req, 5u32, vein.proto.REQ_WL_SHM_CREATE_POOL, pb.view_of())
+    assert artery.sys.ArterySys.fd_send_with_fd(cfd, pool_req.view_of(), pool_req.len(), pool_fd) == 0i32
+    let _ = artery.sys.ArterySys.fd_close(pool_fd)
+
+    let batch: Vec<u8> = []
+    let buf_ids: Vec<u32> = std.Vec.filled(512u64, 0u32)
+    for i in 0u64..512u64 {
+        let include = mode == 0u32 || (mode == 2u32 && i % 4u64 == 0u64)
+        if include {
+            let bid = prs_alloc_id(mut next_id)
+            buf_ids[i] = bid
+            let w = 4u32 + (i % 32u64).to_u32()
+            let h = 4u32 + (i / 32u64).to_u32()
+            let stride = w * 4u32
+            let fmt = if i % 2u64 == 0u64 { 0u32 } else { 1u32 }
+            let cb: Vec<u8> = []
+            prs_push_u32_le(mut cb, bid)
+            prs_push_u32_le(mut cb, (i * slice_bytes).to_u32())
+            prs_push_u32_le(mut cb, w)
+            prs_push_u32_le(mut cb, h)
+            prs_push_u32_le(mut cb, stride)
+            prs_push_u32_le(mut cb, fmt)
+            prs_push_frame(mut batch, pool_id, vein.proto.REQ_WL_SHM_POOL_CREATE_BUFFER, cb.view_of())
+        }
+    }
+    prs_push_frame(mut batch, pool_id, vein.proto.REQ_WL_SHM_POOL_DESTROY, [])
+    for i in 0u64..512u64 {
+        let include = mode == 0u32 || (mode == 2u32 && i % 4u64 == 0u64)
+        if include {
+            let ab: Vec<u8> = []
+            prs_push_u32_le(mut ab, buf_ids[i])
+            prs_push_u32_le(mut ab, 0u32)
+            prs_push_u32_le(mut ab, 0u32)
+            prs_push_frame(mut batch, surf_wire[i], vein.proto.REQ_WL_SURFACE_ATTACH, ab.view_of())
+            prs_push_frame(mut batch, surf_wire[i], vein.proto.REQ_WL_SURFACE_COMMIT, [])
+        }
+    }
+    let sync_id = prs_alloc_id(mut next_id)
+    prs_frame_u32(mut batch, 1u32, 0u32, sync_id)
+    assert artery.sys.ArterySys.fd_write_all(cfd, batch.view_of(), batch.len()) == 0i32
+    let _ = prs_pump_sync(mut rt, mut state, cfd, sync_id)
+}
+
+priv fn prs_verify_pixels_all(rt: artery.runtime.ArteryRuntime, round: u64) {
+    assert rt.surface_pixels.len() == 512u64
+    let seen: Set<u64> = Set.new<u64>()
+    for pi in 0u64..rt.surface_pixels.len() {
+        let sp = rt.surface_pixels[pi]
+        assert sp.pixels.len() >= 4u64
+        let marker = prs_read_u32_le(sp.pixels.view_of(), 0u64).to_u64()
+        assert marker / 512u64 == round
+        let i = marker % 512u64
+        let ew = 4u32 + (i % 32u64).to_u32()
+        let eh = 4u32 + (i / 32u64).to_u32()
+        let want_fmt = if i % 2u64 == 0u64 { 0u32 } else { 1u32 }
+        assert sp.width == ew
+        assert sp.height == eh
+        assert sp.stride == ew * 4u32
+        assert sp.pixels.len() == (ew * 4u32 * eh).to_u64()
+        assert sp.format == want_fmt
+        let sid = sp.surface_id
+        let found = rt.find_surface_pixels(sid)
+        assert found.is_some()
+        let idx = found ?? 0u64
+        assert idx == pi
+        assert rt.surface_pixels[idx].surface_id == sid
+        assert !seen.contains(i)
+        let _ = seen.insert(i)
+    }
+    assert seen.len() == 512u64
+    for i in 0u64..512u64 {
+        assert seen.contains(i)
+    }
+    assert rt.find_surface_pixels(0u64).is_none()
+    for i in 0u64..512u64 {
+        assert rt.find_surface_pixels(0xdead_0000_0000_0000u64 + i).is_none()
+    }
+}
+
+test "surface_pixels handles 512 SHM surface upserts, in-place updates, removals, and re-insertion" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs,
+    } {
+        let rt = prs_new_runtime()?
+        rt.compositor.shm.init(rt.display.handle)?
+        let _ = artery.runtime.register_globals(rt.display, false, false, false)
+        let state = new_test_state()
+
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], 0u32)
+        assert cid != 0u64
+        let cfd = fds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(cfd, 1i32)
+
+        let next_id: u32 = 4u32
+        let _ = prs_bind_shm_client(mut rt, mut state, cfd, mut next_id)
+        assert next_id == 7u32
+
+        // Create 512 wl_surfaces (wl_compositor id 4) in one dense-id batch.
+        let surf_wire: Vec<u32> = []
+        let creates: Vec<u8> = []
+        for _ in 0u64..512u64 {
+            let sw = prs_alloc_id(mut next_id)
+            surf_wire.push(sw)
+            prs_frame_u32(mut creates, 4u32, vein.proto.REQ_WL_COMPOSITOR_CREATE_SURFACE, sw)
+        }
+        let c_sync = prs_alloc_id(mut next_id)
+        prs_frame_u32(mut creates, 1u32, 0u32, c_sync)
+        assert artery.sys.ArterySys.fd_write_all(cfd, creates.view_of(), creates.len()) == 0i32
+        let _ = prs_pump_sync(mut rt, mut state, cfd, c_sync)
+        assert rt.compositor.surfaces.len() == 512u64
+
+        // Round 0: initial commit on all 512 surfaces.
+        prs_commit_shm_round(mut rt, mut state, cfd, surf_wire, mut next_id, 0u64, 0u32)
+        prs_verify_pixels_all(rt, 0u64)
+
+        // Capture exact surface_id -> round-0 marker mapping for later hit/miss index checks.
+        let sid_marker: Map<u64, u64> = Map.new()
+        for pi in 0u64..rt.surface_pixels.len() {
+            let sp = rt.surface_pixels[pi]
+            let marker = prs_read_u32_le(sp.pixels.view_of(), 0u64).to_u64()
+            sid_marker.insert(sp.surface_id, marker)
+        }
+        assert sid_marker.len() == 512u64
+
+        // Rounds 1..3: repeated in-place updates must never grow the pixel vector.
+        for round in 1u64..4u64 {
+            prs_commit_shm_round(mut rt, mut state, cfd, surf_wire, mut next_id, round, 0u32)
+            prs_verify_pixels_all(rt, round)
+        }
+
+        // Null-attach i % 4 == 0 (128 surfaces): removed exactly; survivors keep updated entries.
+        prs_commit_shm_round(mut rt, mut state, cfd, surf_wire, mut next_id, 3u64, 1u32)
+        assert rt.surface_pixels.len() == 384u64
+        let seen_surv: Set<u64> = Set.new<u64>()
+        for pi in 0u64..rt.surface_pixels.len() {
+            let sp = rt.surface_pixels[pi]
+            let marker = prs_read_u32_le(sp.pixels.view_of(), 0u64).to_u64()
+            assert marker / 512u64 == 3u64
+            let i = marker % 512u64
+            assert i % 4u64 != 0u64
+            let ew = 4u32 + (i % 32u64).to_u32()
+            let eh = 4u32 + (i / 32u64).to_u32()
+            assert sp.width == ew
+            assert sp.height == eh
+            assert sp.stride == ew * 4u32
+            assert sp.pixels.len() == (ew * 4u32 * eh).to_u64()
+            let sid = sp.surface_id
+            let found = rt.find_surface_pixels(sid)
+            assert found.is_some()
+            let idx = found ?? 0u64
+            assert idx == pi
+            assert rt.surface_pixels[idx].surface_id == sid
+            assert !seen_surv.contains(sid)
+            let _ = seen_surv.insert(sid)
+        }
+        assert seen_surv.len() == 384u64
+
+        // Every original surface id either misses (removed) or hits the exact updated entry.
+        for sid in sid_marker.keys_view() {
+            let m0 = sid_marker.get_cloned(sid) ?? 0u64
+            let i0 = m0 % 512u64
+            let found = rt.find_surface_pixels(sid)
+            if i0 % 4u64 == 0u64 {
+                assert found.is_none()
+            } else {
+                assert found.is_some()
+                let idx = found ?? 0u64
+                assert rt.surface_pixels[idx].surface_id == sid
+                let marker = prs_read_u32_le(rt.surface_pixels[idx].pixels.view_of(), 0u64).to_u64()
+                assert marker == 3u64 * 512u64 + i0
+            }
+        }
+
+        // Round 4: re-upsert only the 128 removed surfaces; index must grow back to 512 with no duplicates.
+        prs_commit_shm_round(mut rt, mut state, cfd, surf_wire, mut next_id, 4u64, 2u32)
+        assert rt.surface_pixels.len() == 512u64
+        let seen_all: Set<u64> = Set.new<u64>()
+        for pi in 0u64..rt.surface_pixels.len() {
+            let sp = rt.surface_pixels[pi]
+            let marker = prs_read_u32_le(sp.pixels.view_of(), 0u64).to_u64()
+            let mround = marker / 512u64
+            let i = marker % 512u64
+            if i % 4u64 == 0u64 {
+                assert mround == 4u64
+            } else {
+                assert mround == 3u64
+            }
+            let ew = 4u32 + (i % 32u64).to_u32()
+            let eh = 4u32 + (i / 32u64).to_u32()
+            assert sp.width == ew
+            assert sp.height == eh
+            let sid = sp.surface_id
+            let found = rt.find_surface_pixels(sid)
+            assert found.is_some()
+            let idx = found ?? 0u64
+            assert idx == pi
+            assert rt.surface_pixels[idx].surface_id == sid
+            assert !seen_all.contains(sid)
+            let _ = seen_all.insert(sid)
+        }
+        assert seen_all.len() == 512u64
+        for sid in sid_marker.keys_view() {
+            let m0 = sid_marker.get_cloned(sid) ?? 0u64
+            let i0 = m0 % 512u64
+            let found = rt.find_surface_pixels(sid)
+            assert found.is_some()
+            let idx = found ?? 0u64
+            assert rt.surface_pixels[idx].surface_id == sid
+            let marker = prs_read_u32_le(rt.surface_pixels[idx].pixels.view_of(), 0u64).to_u64()
+            let want_marker = if i0 % 4u64 == 0u64 { 4u64 * 512u64 + i0 } else { 3u64 * 512u64 + i0 }
+            assert marker == want_marker
+        }
+
+        // Round 5: full in-place refresh converges back to one marker round across all 512 entries.
+        prs_commit_shm_round(mut rt, mut state, cfd, surf_wire, mut next_id, 5u64, 0u32)
+        prs_verify_pixels_all(rt, 5u64)
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        prs_destroy_runtime(move rt)
+    }
+}
+
+/// Destroying a server resource queues an `EV_OBJ_DESTROY` which drives `gc_retired_dmabuf_texs`
+/// through the public `dispatch_wayland_events` caller.
+priv fn prs_trigger_surface_destroy(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    client_id: u64,
+    now_ns: u64,
+) needs {
+    vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+    vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs,
+} {
+    let dummy = vein.wl.create_server_resource(client_id, vein.proto.IFACE_WL_SURFACE, 4u32)
+    assert dummy != 0u64
+    vein.wl.destroy_resource(dummy)
+    rt.dispatch_wayland_events(mut state, now_ns)
+}
+
+test "gc_retired_dmabuf_texs converges exact surviving displayed textures at scale" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs,
+    } {
+        let rt = prs_new_runtime()?
+        let state = new_test_state()
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], 0u32)
+        assert cid != 0u64
+        let cfd = fds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(cfd, 1i32)
+
+        assert rt.vk.is_none()
+        assert rt.gles.is_none()
+        assert rt.drm.is_none()
+
+        // 512 displayed dmabuf surfaces; retired list has 600 dead + 512 still-displayed texture ids.
+        let displayed: u64 = 512u64
+        let dead_retired: u64 = 600u64
+        for i in 0u64..displayed {
+            rt.dmabuf_surfaces.insert(800_000u64 + i, 50_000u64 + i)
+            rt.dmabuf_surface_dims.insert(800_000u64 + i, (64u32, 64u32))
+            rt.dmabuf_surface_opaque.insert(800_000u64 + i, false)
+        }
+        for i in 0u64..dead_retired {
+            rt.dmabuf_retired_texs.push(200_000u64 + i)
+        }
+        for i in 0u64..displayed {
+            rt.dmabuf_retired_texs.push(50_000u64 + i)
+        }
+        assert rt.dmabuf_retired_texs.len() == dead_retired + displayed
+
+        // Phase 1: GC via EV_OBJ_DESTROY keeps exactly the 512 displayed texture ids.
+        prs_trigger_surface_destroy(mut rt, mut state, cid, 1_000_000_000u64)
+        assert rt.dmabuf_retired_texs.len() == displayed
+        let seen1: Set<u64> = Set.new<u64>()
+        for i in 0u64..rt.dmabuf_retired_texs.len() {
+            let tid = rt.dmabuf_retired_texs[i]
+            assert !seen1.contains(tid)
+            let _ = seen1.insert(tid)
+        }
+        assert seen1.len() == displayed
+        for i in 0u64..displayed {
+            assert seen1.contains(50_000u64 + i)
+        }
+        for i in 0u64..dead_retired {
+            assert !seen1.contains(200_000u64 + i)
+        }
+        assert rt.dmabuf_surfaces.len() == displayed
+
+        // Phase 2: unmap half the displayed surfaces (odd i); next GC drops their retired textures too.
+        for i in 0u64..displayed {
+            if i % 2u64 == 1u64 {
+                let _ = rt.dmabuf_surfaces.remove(800_000u64 + i)
+                let _ = rt.dmabuf_surface_dims.remove(800_000u64 + i)
+                let _ = rt.dmabuf_surface_opaque.remove(800_000u64 + i)
+            }
+        }
+        assert rt.dmabuf_surfaces.len() == 256u64
+        prs_trigger_surface_destroy(mut rt, mut state, cid, 1_016_000_000u64)
+        assert rt.dmabuf_retired_texs.len() == 256u64
+        let seen2: Set<u64> = Set.new<u64>()
+        for i in 0u64..rt.dmabuf_retired_texs.len() {
+            let tid = rt.dmabuf_retired_texs[i]
+            assert !seen2.contains(tid)
+            let _ = seen2.insert(tid)
+        }
+        assert seen2.len() == 256u64
+        for i in 0u64..displayed {
+            if i % 2u64 == 0u64 {
+                assert seen2.contains(50_000u64 + i)
+            } else {
+                assert !seen2.contains(50_000u64 + i)
+            }
+        }
+
+        // Phase 3: once no surface displays any retired texture, GC drains the list to zero.
+        rt.dmabuf_surfaces.clear()
+        prs_trigger_surface_destroy(mut rt, mut state, cid, 1_032_000_000u64)
+        assert rt.dmabuf_retired_texs.is_empty()
+        // Running GC again on an already-empty list is a clean no-op.
+        prs_trigger_surface_destroy(mut rt, mut state, cid, 1_048_000_000u64)
+        assert rt.dmabuf_retired_texs.is_empty()
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        prs_destroy_runtime(move rt)
+    }
+}
+
+test "syncobj_on_client_disconnect reclaims dead timelines and pending release state at scale" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs,
+    } {
+        let rt = prs_new_runtime()?
+        let state = new_test_state()
+        let fds_d: [i32; 2] = [-1i32, -1i32]
+        let fds_l: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_d) == 0i32
+        assert artery.sys.ArterySys.socketpair(mut fds_l) == 0i32
+        let dead_cid = rt.display.create_client_fd(fds_d[0], 0u32)
+        let live_cid = rt.display.create_client_fd(fds_l[0], 0u32)
+        assert dead_cid != 0u64
+        assert live_cid != 0u64
+        assert dead_cid != live_cid
+        let dead_cfd = fds_d[1]
+        let live_cfd = fds_l[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(dead_cfd, 1i32)
+        let _ = artery.sys.ArterySys.fd_set_nonblock(live_cfd, 1i32)
+
+        let K: u64 = 200u64
+        // 256 live + 256 dead timelines (handle 0 keeps DRM destroy calls out of headless test).
+        for k in 0u64..256u64 {
+            rt.syncobj_timelines.push((1_000_000u64 + k, live_cid, 0u32, false))
+            rt.syncobj_timelines.push((2_000_000u64 + k, dead_cid, 0u32, false))
+        }
+        // 200 live-owned and 200 dead-owned surfaces with 200 live + 200 dead timelines referenced.
+        for k in 0u64..K {
+            let live_sid = 920_000u64 + k
+            let dead_sid = 910_000u64 + k
+            rt.compositor.surfaces.insert(live_sid, vein.compositor.SurfaceState.new(live_sid, live_cid))
+            rt.compositor.surfaces.insert(dead_sid, vein.compositor.SurfaceState.new(dead_sid, dead_cid))
+            // Shared timeline ids referenced by both live/dead surfaces: first K of each client.
+            let tl_live = 1_000_000u64 + k
+            let tl_dead = 2_000_000u64 + k
+            let orphan_sid = 999_000_000u64 + k
+
+            // surface_pending_acquire + syncobj_acquire_eventfds + surface_active_release + retired_syncobj_releases
+            rt.surface_pending_acquire.push((live_sid, tl_live, 10u64 + k))   // keep
+            rt.surface_pending_acquire.push((live_sid, tl_dead, 20u64 + k))   // dead timeline -> drop
+            rt.surface_pending_acquire.push((dead_sid, tl_live, 30u64 + k))   // dead surface -> drop
+            rt.surface_pending_acquire.push((orphan_sid, tl_live, 40u64 + k)) // orphan surface -> drop
+
+            rt.syncobj_acquire_eventfds.push((live_sid, tl_live, 10u64 + k, -1i32, 77u64)) // keep
+            rt.syncobj_acquire_eventfds.push((live_sid, tl_dead, 20u64 + k, -1i32, 78u64))
+            rt.syncobj_acquire_eventfds.push((dead_sid, tl_live, 30u64 + k, -1i32, 79u64))
+            rt.syncobj_acquire_eventfds.push((orphan_sid, tl_live, 40u64 + k, -1i32, 80u64))
+
+            rt.surface_active_release.push((live_sid, tl_live, 50u64 + k)) // keep
+            rt.surface_active_release.push((live_sid, tl_dead, 60u64 + k))
+            rt.surface_active_release.push((dead_sid, tl_live, 70u64 + k))
+            rt.surface_active_release.push((orphan_sid, tl_live, 80u64 + k))
+
+            rt.retired_syncobj_releases.push((live_sid, tl_live, 90u64 + k)) // keep
+            rt.retired_syncobj_releases.push((live_sid, tl_dead, 100u64 + k))
+            rt.retired_syncobj_releases.push((dead_sid, tl_live, 110u64 + k))
+            rt.retired_syncobj_releases.push((orphan_sid, tl_live, 120u64 + k))
+
+            // pending_flip_releases: (crtc, surface, timeline, point)
+            let crtc = 417u32
+            rt.pending_flip_releases.push((crtc, live_sid, tl_live, 130u64 + k)) // keep
+            rt.pending_flip_releases.push((crtc, live_sid, tl_dead, 140u64 + k))
+            rt.pending_flip_releases.push((crtc, dead_sid, tl_live, 150u64 + k))
+            rt.pending_flip_releases.push((crtc, orphan_sid, tl_live, 160u64 + k))
+
+            // Client-owned surfaces cleanup on disconnect: dead pixels/dmabuf dropped, live kept.
+            rt.surface_pixels.push(artery.runtime.ShmSurfacePixels {
+                surface_id: dead_sid,
+                width: 8u32,
+                height: 8u32,
+                stride: 32u32,
+                format: 0u32,
+                pixels: std.Vec.filled(8u64, 0x11u8),
+            })
+            rt.surface_pixels.push(artery.runtime.ShmSurfacePixels {
+                surface_id: live_sid,
+                width: 8u32,
+                height: 8u32,
+                stride: 32u32,
+                format: 0u32,
+                pixels: std.Vec.filled(8u64, 0x22u8),
+            })
+            rt.dmabuf_surfaces.insert(dead_sid, 77_000u64 + k)
+            rt.dmabuf_surfaces.insert(live_sid, 88_000u64 + k)
+        }
+
+        // Disconnect the dead client via EOF and pump dispatch loops until the disconnect is consumed.
+        let _ = artery.sys.ArterySys.fd_close(dead_cfd)
+        for step in 0u64..8u64 {
+            rt.dispatch_wayland_events(mut state, 1_000_000_000u64 + step * 16_000_000u64)
+        }
+
+        // Exact surviving timelines: only the 256 live-client timelines remain.
+        assert rt.syncobj_timelines.len() == 256u64
+        let live_tls: Set<u64> = Set.new<u64>()
+        for ti in 0u64..rt.syncobj_timelines.len() {
+            let t = rt.syncobj_timelines[ti]
+            assert t.1 == live_cid
+            assert t.0 >= 1_000_000u64 && t.0 < 1_000_256u64
+            assert !live_tls.contains(t.0)
+            let _ = live_tls.insert(t.0)
+        }
+        assert live_tls.len() == 256u64
+        for k in 0u64..K {
+            assert live_tls.contains(1_000_000u64 + k)
+        }
+
+        // Exact surviving pending acquire / eventfd / active release / retired release entries: K kept each.
+        assert rt.surface_pending_acquire.len() == K
+        for i in 0u64..rt.surface_pending_acquire.len() {
+            let e = rt.surface_pending_acquire[i]
+            assert e.0 >= 920_000u64 && e.0 < 920_000u64 + K
+            assert live_tls.contains(e.1)
+        }
+        assert rt.syncobj_acquire_eventfds.len() == K
+        for i in 0u64..rt.syncobj_acquire_eventfds.len() {
+            let e = rt.syncobj_acquire_eventfds[i]
+            assert e.0 >= 920_000u64 && e.0 < 920_000u64 + K
+            assert live_tls.contains(e.1)
+            assert e.3 == -1i32
+        }
+        assert rt.surface_active_release.len() == K
+        for i in 0u64..rt.surface_active_release.len() {
+            let e = rt.surface_active_release[i]
+            assert e.0 >= 920_000u64 && e.0 < 920_000u64 + K
+            assert live_tls.contains(e.1)
+        }
+        assert rt.retired_syncobj_releases.len() == K
+        for i in 0u64..rt.retired_syncobj_releases.len() {
+            let e = rt.retired_syncobj_releases[i]
+            assert e.0 >= 920_000u64 && e.0 < 920_000u64 + K
+            assert live_tls.contains(e.1)
+        }
+        assert rt.pending_flip_releases.len() == K
+        for i in 0u64..rt.pending_flip_releases.len() {
+            let e = rt.pending_flip_releases[i]
+            assert e.0 == 417u32
+            assert e.1 >= 920_000u64 && e.1 < 920_000u64 + K
+            assert live_tls.contains(e.2)
+        }
+
+        // Dead-client pixel/dmabuf state reclaimed; live-client state untouched.
+        assert rt.surface_pixels.len() == K
+        for pi in 0u64..rt.surface_pixels.len() {
+            let sp = rt.surface_pixels[pi]
+            assert sp.surface_id >= 920_000u64 && sp.surface_id < 920_000u64 + K
+        }
+        for k in 0u64..K {
+            assert rt.find_surface_pixels(910_000u64 + k).is_none()
+            assert rt.find_surface_pixels(920_000u64 + k).is_some()
+            assert rt.dmabuf_surfaces.get_cloned(910_000u64 + k).is_none()
+            assert rt.dmabuf_surfaces.get_cloned(920_000u64 + k) == .Some(88_000u64 + k)
+        }
+        assert rt.dmabuf_surfaces.len() == K
+
+        // Disconnecting the remaining live client drains every vector to zero (no leaks).
+        let _ = artery.sys.ArterySys.fd_close(live_cfd)
+        for step in 0u64..8u64 {
+            rt.dispatch_wayland_events(mut state, 2_000_000_000u64 + step * 16_000_000u64)
+        }
+        assert rt.syncobj_timelines.is_empty()
+        assert rt.surface_pending_acquire.is_empty()
+        assert rt.syncobj_acquire_eventfds.is_empty()
+        assert rt.surface_active_release.is_empty()
+        assert rt.retired_syncobj_releases.is_empty()
+        assert rt.pending_flip_releases.is_empty()
+        assert rt.surface_pixels.is_empty()
+        assert rt.dmabuf_surfaces.is_empty()
+    }
+}
+
+test "runtime lifecycle: single-pixel mapping, lock grab release, and unmap/close cleanup" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs,
+    } {
+        let rt = prs_new_runtime()?
+        let state = new_test_state()
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], 0u32)
+        assert cid != 0u64
+        let cfd = fds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(cfd, 1i32)
+
+        // A: single-pixel-buffer toplevel has a buffer (no SHM pixels / dmabuf) and still maps as a view.
+        let sp_surf = 730_000u64
+        let sp_win = 930_000u64
+        let (tl_sp, _) = prs_add_synthetic_toplevel(
+            mut rt, cid, sp_surf, sp_win, "single.pixel.app", "Single Pixel", 1u32, 1u32, false
+        )
+        assert tl_sp != 0u64
+        rt.single_pixel_surfaces.insert(sp_surf, (12u8, 34u8, 56u8, 255u8))
+        // A normal SHM-backed toplevel alongside it to exercise multi-view convergence.
+        let shm_surf = 730_001u64
+        let shm_win = 930_001u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid, shm_surf, shm_win, "normal.shm.app", "Normal SHM", 64u32, 48u32, true
+        )
+
+        prs_tick_views(mut rt, mut state, 1_000_000_000u64)
+        prs_drain_client(cfd)
+        assert rt.links.len() == 2u64
+        assert state.views.items.len() == 2u64
+        let sp_vid_opt = state.views.id_for_surface(sp_surf)
+        assert sp_vid_opt.is_some()
+        let sp_vid = sp_vid_opt ?? 0u32
+        assert sp_vid != 0u32
+        let sp_vidx = state.views.find_index(sp_vid) ?? 0u64
+        assert sp_vidx < state.views.items.len()
+        assert state.views.items[sp_vidx].surface_id == sp_surf
+        assert state.views.items[sp_vidx].app_id == "single.pixel.app"
+        assert state.views.items[sp_vidx].mapped
+        let sp_link = prs_find_link_by_win(rt, sp_win) ?? 0u64
+        assert rt.links[sp_link].surface_id == sp_surf
+        assert rt.links[sp_link].view_id == sp_vid
+        assert rt.links[sp_link].logged_map
+
+        // B: locking the session clears any active interactive resize/move grab and keeps an
+        // already-focused view stable across sync ticks (no focus churn while locked).
+        let shm_vid = state.views.id_for_surface(shm_surf) ?? 0u32
+        assert shm_vid != 0u32
+        state.focused_view_id = shm_vid
+        rt.interactive_grab_kind = 1u32
+        rt.interactive_grab_view_id = sp_vid
+        rt.interactive_grab_button = 272u32
+        rt.interactive_grab_edge = "bottom-right"
+        rt.handlers.session_lock.just_locked = true
+        rt.views_dirty = false
+        rt.dispatch_wayland_events(mut state, 1_016_000_000u64)
+        prs_drain_client(cfd)
+        assert rt.interactive_grab_kind == 0u32
+        assert rt.interactive_grab_view_id == 0u32
+        assert rt.interactive_grab_button == 0u32
+        assert state.lock_power.locked
+        assert !rt.handlers.session_lock.just_locked
+        assert rt.handlers.selection.session_locked
+        // A follow-up sync tick while locked must not move focus off the existing view.
+        prs_tick_views(mut rt, mut state, 1_024_000_000u64)
+        prs_drain_client(cfd)
+        assert state.focused_view_id == shm_vid
+        assert state.views.items.len() == 2u64
+        // Leave lock state clean for teardown.
+        state.lock_power.locked = false
+        rt.handlers.session_lock.locked = false
+
+        // C: seed syncobj release/acquire state for the mapped surfaces, then disconnect the client.
+        // Unmap/close must remove links and views while syncobj state is released (no leaks).
+        let live_tl_a = 88_001u64
+        let live_tl_b = 88_002u64
+        rt.surface_active_release.push((sp_surf, live_tl_a, 1u64))
+        rt.surface_active_release.push((shm_surf, live_tl_b, 2u64))
+        rt.retired_syncobj_releases.push((sp_surf, live_tl_a, 3u64))
+        rt.retired_syncobj_releases.push((shm_surf, live_tl_b, 4u64))
+        rt.surface_pending_acquire.push((sp_surf, live_tl_a, 5u64))
+        rt.surface_pending_acquire.push((shm_surf, live_tl_b, 6u64))
+        rt.syncobj_acquire_eventfds.push((sp_surf, live_tl_a, 5u64, -1i32, 0u64))
+        rt.syncobj_acquire_eventfds.push((shm_surf, live_tl_b, 6u64, -1i32, 0u64))
+        rt.pending_flip_releases.push((411u32, sp_surf, live_tl_a, 7u64))
+        rt.pending_flip_releases.push((411u32, shm_surf, live_tl_b, 8u64))
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        for step in 0u64..8u64 {
+            rt.dispatch_wayland_events(mut state, 2_000_000_000u64 + step * 16_000_000u64)
+        }
+        assert rt.handlers.xdg.toplevels.is_empty()
+        assert rt.links.is_empty()
+        assert state.views.items.is_empty()
+        assert state.stack_order.is_empty()
+        assert rt.surface_pixels.is_empty()
+        assert rt.single_pixel_surfaces.is_empty()
+        assert rt.find_surface_pixels(sp_surf).is_none()
+        assert rt.surface_active_release.is_empty()
+        assert rt.retired_syncobj_releases.is_empty()
+        assert rt.surface_pending_acquire.is_empty()
+        assert rt.syncobj_acquire_eventfds.is_empty()
+        assert rt.pending_flip_releases.is_empty()
+
+        prs_destroy_runtime(move rt)
+    }
+}
