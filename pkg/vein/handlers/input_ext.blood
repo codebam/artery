@@ -9,6 +9,9 @@ namespace vein.handlers
 // zwp_xwayland_keyboard_grab_manager_v1
 
 pub const MAX_CONSTRAINT_REGION_RECTS: u64 = 64u64
+pub const MAX_PENDING_VKB_EVENTS: u64 = 256u64
+pub const MAX_PENDING_VPTR_EVENTS: u64 = 1024u64
+pub const MAX_SURROUNDING_TEXT_BYTES: u64 = 4000u64
 
 @derive(Copy)
 pub struct IdleInhibitorRecord {
@@ -236,6 +239,7 @@ pub struct InputExtState {
     pub osk_wanted: bool
     pub im_keyboard_grab_obj_id: u64
     pub im_keyboard_grab_client_id: u64
+    pub im_keyboard_grab_im_obj_id: u64
     pub ti_focus_known: bool
     pub kbd_focus_known: bool
     pub kbd_focus_surface_id: u64
@@ -262,6 +266,7 @@ pub struct InputExtState {
     pub tablet_cursor_dirty: bool
     pub virtual_keyboards: Vec<u64>
     pub virtual_keyboard_clients: Map<u64, u64>
+    pub vkb_has_keymap: Map<u64, bool>
     pub pending_vkb_events: Vec<VirtualKeyboardEvent>
     pub virtual_pointers: Vec<u64>
     pub virtual_pointer_clients: Map<u64, u64>
@@ -322,7 +327,7 @@ priv fn ie_f64_to_fixed(v: f64) -> i32 {
 }
 
 priv fn ie_clamp_01(v: f64) -> f64 {
-    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    if v.is_nan() || v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
 }
 
 priv fn ie_floor_i32(v: f64) -> i32 {
@@ -740,6 +745,71 @@ pub fn InputExtState.send_im_grab_repeat_info(s: InputExtState, rate: i32, delay
     ], [])
 }
 
+priv fn ie_close_keymap_fd(fd: i32) needs { vein.VeinSys } {
+    if fd >= 0i32 {
+        vein.VeinSys.wl_close_fd(fd)
+    }
+}
+
+// Bounded virtual keyboard event queue. When full, evicts the newest entry and
+// immediately closes its keymap FD (if any) so raw FDs never leak on overflow.
+// Ownership of FDs for events that ARE drained transfers to the caller.
+priv fn InputExtState.push_vkb_event(mut s: InputExtState, ev: VirtualKeyboardEvent) needs { vein.VeinSys } {
+    if s.pending_vkb_events.len() >= MAX_PENDING_VKB_EVENTS {
+        let dropped = s.pending_vkb_events.pop() ?? VirtualKeyboardEvent.Destroy { vkb_obj_id: 0u64 }
+        match dropped {
+            .Keymap { fd, .. } => ie_close_keymap_fd(fd),
+            _ => (),
+        }
+    }
+    s.pending_vkb_events.push(move ev)
+}
+
+priv fn InputExtState.push_vptr_event(mut s: InputExtState, ev: VirtualPointerEvent) needs { vein.VeinSys } {
+    if s.pending_vptr_events.len() >= MAX_PENDING_VPTR_EVENTS {
+        let _ = s.pending_vptr_events.pop() ?? VirtualPointerEvent.Frame { vptr_obj_id: 0u64, output_obj_id: 0u64 }
+    }
+    s.pending_vptr_events.push(move ev)
+}
+
+// Closes and removes unconsumed Keymap events for a virtual keyboard. Only events
+// still sitting in pending_vkb_events are touched, so FDs already handed to the
+// runtime via drain_vkb_events are never closed twice.
+priv fn InputExtState.drop_vkb_keymap_events(mut s: InputExtState, vkb_obj_id: u64) needs { vein.VeinSys } {
+    let keep: Vec<VirtualKeyboardEvent> = []
+    for ev in move std.mem.take(mut s.pending_vkb_events) {
+        match ev {
+            .Keymap { vkb_obj_id: kid, fd, .. } => {
+                if kid == vkb_obj_id {
+                    ie_close_keymap_fd(fd)
+                } else {
+                    keep.push(ev)
+                }
+            },
+            _ => keep.push(ev),
+        }
+    }
+    s.pending_vkb_events = move keep
+}
+
+priv fn InputExtState.prune_tablet_seat_records(mut s: InputExtState, ts_obj_id: u64) {
+    s.tablet_seats.retain { ts => ts.obj_id != ts_obj_id }
+    s.tablet_objs.retain { tobj => tobj.seat_obj_id != ts_obj_id }
+    s.tablet_tools.retain { t => t.tablet_seat_obj_id != ts_obj_id }
+}
+
+priv fn InputExtState.clear_im_grab_for_im(mut s: InputExtState, im_obj_id: u64, im_client_id: u64) {
+    let owner_match = s.im_keyboard_grab_im_obj_id == im_obj_id
+    let fallback_match = s.im_keyboard_grab_im_obj_id == 0u64
+        && im_client_id != 0u64
+        && s.im_keyboard_grab_client_id == im_client_id
+    if s.im_keyboard_grab_obj_id != 0u64 && (owner_match || fallback_match) {
+        s.im_keyboard_grab_obj_id = 0u64
+        s.im_keyboard_grab_client_id = 0u64
+        s.im_keyboard_grab_im_obj_id = 0u64
+    }
+}
+
 pub fn InputExtState.drain_vkb_events(mut s: InputExtState) -> Vec<VirtualKeyboardEvent> {
     let out = move s.pending_vkb_events
     s.pending_vkb_events = []
@@ -926,7 +996,7 @@ pub fn InputExtState.ensure_tablet_tool(
     }
 }
 
-pub fn InputExtState.on_obj_destroy(mut s: InputExtState, obj_id: u64, iface_idx: u32) {
+pub fn InputExtState.on_obj_destroy(mut s: InputExtState, obj_id: u64, iface_idx: u32) needs { vein.VeinSys } {
     let _ = s.pointer_seats.remove(obj_id)
     let _ = s.pointer_enter_serials.remove(obj_id)
     let _ = s.constraint_seats.remove(obj_id)
@@ -992,6 +1062,13 @@ pub fn InputExtState.on_obj_destroy(mut s: InputExtState, obj_id: u64, iface_idx
         }
         s.recompute_osk_wanted()
     } else if iface_idx == vein.proto.IFACE_ZWP_INPUT_METHOD_V2 {
+        let im_client: u64 = 0u64
+        for imr in s.input_method_records {
+            if imr.obj_id == obj_id {
+                im_client = imr.client_id
+            }
+        }
+        s.clear_im_grab_for_im(obj_id, im_client)
         s.input_methods.retain { id => id != obj_id }
         s.input_method_records.retain { im => im.obj_id != obj_id }
         if s.active_input_method == obj_id {
@@ -1003,9 +1080,10 @@ pub fn InputExtState.on_obj_destroy(mut s: InputExtState, obj_id: u64, iface_idx
         if s.im_keyboard_grab_obj_id == obj_id {
             s.im_keyboard_grab_obj_id = 0u64
             s.im_keyboard_grab_client_id = 0u64
+            s.im_keyboard_grab_im_obj_id = 0u64
         }
     } else if iface_idx == vein.proto.IFACE_ZWP_TABLET_SEAT_V2 {
-        s.tablet_seats.retain { ts => ts.obj_id != obj_id }
+        s.prune_tablet_seat_records(obj_id)
     } else if iface_idx == vein.proto.IFACE_ZWP_TABLET_V2 {
         s.tablet_objs.retain { tobj => tobj.obj_id != obj_id }
     } else if iface_idx == vein.proto.IFACE_ZWP_TABLET_TOOL_V2 {
@@ -1014,8 +1092,10 @@ pub fn InputExtState.on_obj_destroy(mut s: InputExtState, obj_id: u64, iface_idx
         let had = s.virtual_keyboards.contains(obj_id)
         s.virtual_keyboards.retain { id => id != obj_id }
         let _ = s.virtual_keyboard_clients.remove(obj_id)
+        let _ = s.vkb_has_keymap.remove(obj_id)
         if had {
-            s.pending_vkb_events.push(VirtualKeyboardEvent.Destroy { vkb_obj_id: obj_id })
+            s.drop_vkb_keymap_events(obj_id)
+            s.push_vkb_event(VirtualKeyboardEvent.Destroy { vkb_obj_id: obj_id })
         }
     } else if iface_idx == vein.proto.IFACE_ZWLR_VIRTUAL_POINTER_V1 {
         let had = s.virtual_pointers.contains(obj_id)
@@ -1024,7 +1104,7 @@ pub fn InputExtState.on_obj_destroy(mut s: InputExtState, obj_id: u64, iface_idx
         let _ = s.virtual_pointer_clients.remove(obj_id)
         let _ = s.virtual_pointer_outputs.remove(obj_id)
         if had {
-            s.pending_vptr_events.push(VirtualPointerEvent.Destroy { vptr_obj_id: obj_id, output_obj_id: out_id })
+            s.push_vptr_event(VirtualPointerEvent.Destroy { vptr_obj_id: obj_id, output_obj_id: out_id })
         }
     } else if iface_idx == vein.proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1 {
         s.cursor_shape_devices.retain { d => d.obj_id != obj_id }
@@ -1117,6 +1197,7 @@ pub fn InputExtState.on_client_disconnect(mut s: InputExtState, client_id: u64) 
     if s.im_keyboard_grab_client_id == client_id {
         s.im_keyboard_grab_obj_id = 0u64
         s.im_keyboard_grab_client_id = 0u64
+        s.im_keyboard_grab_im_obj_id = 0u64
     }
 
     // 11. im_popups
@@ -1129,16 +1210,37 @@ pub fn InputExtState.on_client_disconnect(mut s: InputExtState, client_id: u64) 
 
     // 15. virtual_keyboards
     let keep_vkb: Vec<u64> = []
+    let removed_vkb: Vec<u64> = []
     for vkb in s.virtual_keyboards {
         let rec_cid = s.virtual_keyboard_clients.get_cloned(vkb) ?? 0u64
         if ie_matches_client(rec_cid, vkb, client_id) {
             let _ = s.virtual_keyboard_clients.remove(vkb)
-            s.pending_vkb_events.push(VirtualKeyboardEvent.Destroy { vkb_obj_id: vkb })
+            removed_vkb.push(vkb)
         } else {
             keep_vkb.push(vkb)
         }
     }
     s.virtual_keyboards = move keep_vkb
+    for vkb in removed_vkb {
+        let _ = s.vkb_has_keymap.remove(vkb)
+        s.drop_vkb_keymap_events(vkb)
+        s.push_vkb_event(VirtualKeyboardEvent.Destroy { vkb_obj_id: vkb })
+    }
+    // Close any remaining unconsumed keymap FDs belonging to real objects of this client.
+    let keep_ke: Vec<VirtualKeyboardEvent> = []
+    for ev in move std.mem.take(mut s.pending_vkb_events) {
+        match ev {
+            .Keymap { vkb_obj_id: kid, fd, .. } => {
+                if kid != 0u64 && vein.VeinSys.wl_obj_client(kid) == client_id {
+                    ie_close_keymap_fd(fd)
+                } else {
+                    keep_ke.push(ev)
+                }
+            },
+            _ => keep_ke.push(ev),
+        }
+    }
+    s.pending_vkb_events = move keep_ke
 
     // 16. virtual_pointers
     let keep_vptr: Vec<u64> = []
@@ -1148,7 +1250,7 @@ pub fn InputExtState.on_client_disconnect(mut s: InputExtState, client_id: u64) 
             let out_id = s.virtual_pointer_outputs.get_cloned(vptr) ?? 0u64
             let _ = s.virtual_pointer_clients.remove(vptr)
             let _ = s.virtual_pointer_outputs.remove(vptr)
-            s.pending_vptr_events.push(VirtualPointerEvent.Destroy { vptr_obj_id: vptr, output_obj_id: out_id })
+            s.push_vptr_event(VirtualPointerEvent.Destroy { vptr_obj_id: vptr, output_obj_id: out_id })
         } else {
             keep_vptr.push(vptr)
         }
@@ -1924,7 +2026,7 @@ pub fn InputExtState.handle_event(
 
     if r.iface_idx == vein.proto.IFACE_ZWP_TABLET_SEAT_V2 {
         if r.opcode == vein.proto.REQ_ZWP_TABLET_SEAT_V2_DESTROY {
-            s.tablet_seats.retain { ts => ts.obj_id != r.obj_id }
+            s.prune_tablet_seat_records(r.obj_id)
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -2052,8 +2154,17 @@ pub fn InputExtState.handle_event(
             s.text_input_records[ti_idx].pending.has_disable = true
             s.text_input_records[ti_idx].pending.has_enable = false
         } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT {
+            let text = ev.arg_str(0u64)
+            if text.len() > MAX_SURROUNDING_TEXT_BYTES {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWP_TEXT_INPUT_V3_ERROR_INVALID_ACTION,
+                    "surrounding text exceeds 4000 byte limit",
+                )
+                return true
+            }
             s.text_input_records[ti_idx].pending.has_surrounding = true
-            s.text_input_records[ti_idx].pending.surrounding_text = ev.arg_str(0u64)
+            s.text_input_records[ti_idx].pending.surrounding_text = text
             s.text_input_records[ti_idx].pending.surrounding_cursor = std.num.max(r.args[1].i.to_i64(), 0i64).to_u32()
             s.text_input_records[ti_idx].pending.surrounding_anchor = std.num.max(r.args[2].i.to_i64(), 0i64).to_u32()
         } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_TEXT_CHANGE_CAUSE {
@@ -2255,6 +2366,13 @@ pub fn InputExtState.handle_event(
             )
             return true
         } else if r.opcode == vein.proto.REQ_ZWP_INPUT_METHOD_V2_DESTROY {
+            let im_client: u64 = 0u64
+            for imr in s.input_method_records {
+                if imr.obj_id == r.obj_id {
+                    im_client = imr.client_id
+                }
+            }
+            s.clear_im_grab_for_im(r.obj_id, im_client)
             s.input_methods.retain { id => id != r.obj_id }
             s.input_method_records.retain { im => im.obj_id != r.obj_id }
             if s.active_input_method == r.obj_id {
@@ -2336,6 +2454,7 @@ pub fn InputExtState.handle_event(
             }
             s.im_keyboard_grab_obj_id = r.new_obj_id
             s.im_keyboard_grab_client_id = r.client_id
+            s.im_keyboard_grab_im_obj_id = r.obj_id
         }
         return true
     }
@@ -2353,6 +2472,7 @@ pub fn InputExtState.handle_event(
             if s.im_keyboard_grab_obj_id == r.obj_id {
                 s.im_keyboard_grab_obj_id = 0u64
                 s.im_keyboard_grab_client_id = 0u64
+                s.im_keyboard_grab_im_obj_id = 0u64
             }
             vein.wl.destroy_resource(r.obj_id)
         }
@@ -2369,21 +2489,38 @@ pub fn InputExtState.handle_event(
 
     if r.iface_idx == vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1 {
         if r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP {
-            s.pending_vkb_events.push(VirtualKeyboardEvent.Keymap {
+            s.vkb_has_keymap.insert(r.obj_id, true)
+            s.push_vkb_event(VirtualKeyboardEvent.Keymap {
                 vkb_obj_id: r.obj_id,
                 format: r.args[0].u,
                 fd: r.args[1].fd,
                 size: r.args[2].u,
             })
         } else if r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY {
-            s.pending_vkb_events.push(VirtualKeyboardEvent.Key {
+            if !(s.vkb_has_keymap.get_cloned(r.obj_id) ?? false) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWP_VIRTUAL_KEYBOARD_V1_ERROR_NO_KEYMAP,
+                    "virtual keyboard key before keymap",
+                )
+                return true
+            }
+            s.push_vkb_event(VirtualKeyboardEvent.Key {
                 vkb_obj_id: r.obj_id,
                 time_ms: r.args[0].u,
                 keycode: r.args[1].u,
                 state: r.args[2].u,
             })
         } else if r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS {
-            s.pending_vkb_events.push(VirtualKeyboardEvent.Modifiers {
+            if !(s.vkb_has_keymap.get_cloned(r.obj_id) ?? false) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWP_VIRTUAL_KEYBOARD_V1_ERROR_NO_KEYMAP,
+                    "virtual keyboard modifiers before keymap",
+                )
+                return true
+            }
+            s.push_vkb_event(VirtualKeyboardEvent.Modifiers {
                 vkb_obj_id: r.obj_id,
                 depressed: r.args[0].u,
                 latched: r.args[1].u,
@@ -2391,9 +2528,13 @@ pub fn InputExtState.handle_event(
                 group: r.args[3].u,
             })
         } else if r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_DESTROY {
-            s.pending_vkb_events.push(VirtualKeyboardEvent.Destroy { vkb_obj_id: r.obj_id })
+            // Queued pre-destroy events (keymap/key/modifiers) stay ordered ahead of
+            // Destroy so runtime drains them in order and closes keymap FDs at drain.
+            // A later EV_OBJ_DESTROY sees had == false and won't drop them early.
+            s.push_vkb_event(VirtualKeyboardEvent.Destroy { vkb_obj_id: r.obj_id })
             s.virtual_keyboards.retain { id => id != r.obj_id }
             let _ = s.virtual_keyboard_clients.remove(r.obj_id)
+            let _ = s.vkb_has_keymap.remove(r.obj_id)
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -2405,6 +2546,18 @@ pub fn InputExtState.handle_event(
             s.virtual_pointer_clients.insert(r.new_obj_id, r.client_id)
             s.virtual_pointer_outputs.insert(r.new_obj_id, 0u64)
         } else if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER_WITH_OUTPUT {
+            let ver = vein.VeinSys.wl_obj_version(r.obj_id)
+            if ver != 0u32 && ver < 2u32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "create_virtual_pointer_with_output requires version 2",
+                )
+                if r.new_obj_id != 0u64 {
+                    vein.wl.destroy_resource(r.new_obj_id)
+                }
+                return true
+            }
             let out_id = r.args[1].obj_id
             s.virtual_pointers.push(r.new_obj_id)
             s.virtual_pointer_clients.insert(r.new_obj_id, r.client_id)
@@ -2418,7 +2571,7 @@ pub fn InputExtState.handle_event(
     if r.iface_idx == vein.proto.IFACE_ZWLR_VIRTUAL_POINTER_V1 {
         let out_id = s.virtual_pointer_outputs.get_cloned(r.obj_id) ?? 0u64
         if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION {
-            s.pending_vptr_events.push(VirtualPointerEvent.Motion {
+            s.push_vptr_event(VirtualPointerEvent.Motion {
                 vptr_obj_id: r.obj_id,
                 output_obj_id: out_id,
                 time_ms: r.args[0].u,
@@ -2426,17 +2579,27 @@ pub fn InputExtState.handle_event(
                 dy: r.args[2].fixed_raw.to_f64() / 256.0,
             })
         } else if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE {
-            s.pending_vptr_events.push(VirtualPointerEvent.MotionAbsolute {
+            let x_extent = r.args[3].u
+            let y_extent = r.args[4].u
+            if x_extent == 0u32 || y_extent == 0u32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "motion_absolute extents must be non-zero",
+                )
+                return true
+            }
+            s.push_vptr_event(VirtualPointerEvent.MotionAbsolute {
                 vptr_obj_id: r.obj_id,
                 output_obj_id: out_id,
                 time_ms: r.args[0].u,
                 x: r.args[1].u,
                 y: r.args[2].u,
-                x_extent: r.args[3].u,
-                y_extent: r.args[4].u,
+                x_extent,
+                y_extent,
             })
         } else if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_BUTTON {
-            s.pending_vptr_events.push(VirtualPointerEvent.Button {
+            s.push_vptr_event(VirtualPointerEvent.Button {
                 vptr_obj_id: r.obj_id,
                 output_obj_id: out_id,
                 time_ms: r.args[0].u,
@@ -2453,7 +2616,7 @@ pub fn InputExtState.handle_event(
                 )
                 return true
             }
-            s.pending_vptr_events.push(VirtualPointerEvent.Axis {
+            s.push_vptr_event(VirtualPointerEvent.Axis {
                 vptr_obj_id: r.obj_id,
                 output_obj_id: out_id,
                 time_ms: r.args[0].u,
@@ -2470,7 +2633,7 @@ pub fn InputExtState.handle_event(
                 )
                 return true
             }
-            s.pending_vptr_events.push(VirtualPointerEvent.AxisSource {
+            s.push_vptr_event(VirtualPointerEvent.AxisSource {
                 vptr_obj_id: r.obj_id,
                 output_obj_id: out_id,
                 axis_source: src,
@@ -2485,7 +2648,7 @@ pub fn InputExtState.handle_event(
                 )
                 return true
             }
-            s.pending_vptr_events.push(VirtualPointerEvent.AxisStop {
+            s.push_vptr_event(VirtualPointerEvent.AxisStop {
                 vptr_obj_id: r.obj_id,
                 output_obj_id: out_id,
                 time_ms: r.args[0].u,
@@ -2501,7 +2664,7 @@ pub fn InputExtState.handle_event(
                 )
                 return true
             }
-            s.pending_vptr_events.push(VirtualPointerEvent.AxisDiscrete {
+            s.push_vptr_event(VirtualPointerEvent.AxisDiscrete {
                 vptr_obj_id: r.obj_id,
                 output_obj_id: out_id,
                 time_ms: r.args[0].u,
@@ -2510,12 +2673,12 @@ pub fn InputExtState.handle_event(
                 discrete: r.args[3].i,
             })
         } else if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_FRAME {
-            s.pending_vptr_events.push(VirtualPointerEvent.Frame {
+            s.push_vptr_event(VirtualPointerEvent.Frame {
                 vptr_obj_id: r.obj_id,
                 output_obj_id: out_id,
             })
         } else if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_DESTROY {
-            s.pending_vptr_events.push(VirtualPointerEvent.Destroy {
+            s.push_vptr_event(VirtualPointerEvent.Destroy {
                 vptr_obj_id: r.obj_id,
                 output_obj_id: out_id,
             })
@@ -2537,6 +2700,18 @@ pub fn InputExtState.handle_event(
                 ignores_inhibitors: false,
             })
         } else if r.opcode == vein.proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_INPUT_IDLE_NOTIFICATION {
+            let ver = vein.VeinSys.wl_obj_version(r.obj_id)
+            if ver != 0u32 && ver < 2u32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "get_input_idle_notification requires version 2",
+                )
+                if r.new_obj_id != 0u64 {
+                    vein.wl.destroy_resource(r.new_obj_id)
+                }
+                return true
+            }
             s.idle_notifications.push(IdleNotificationRecord {
                 obj_id: r.new_obj_id,
                 client_id: r.client_id,
