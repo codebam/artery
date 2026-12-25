@@ -271,10 +271,65 @@ priv fn send_err(mut state: artery.state.ArteryState, client_id: u64, context: s
     state.ipc.send_to(client_id, std.json.encode(ErrorMsg { context: context.clone(), message: message.clone() }))
 }
 
-priv fn extract_type_field(line: str) -> Option<str> {
-    let raw = std.bytes.of_str(line)
-    let cur = std.json.Cursor.new(raw.view_of())
-    cur.opt_str("type") catch { std.json.Bad { .. } => .None }
+/// Maximum envelope nesting accepted from the socket so deeply nested untrusted
+/// values are cut off before any recursive validation (`config_value_error`).
+/// Leaves two levels for the outer request object so every value accepted by
+/// `MAX_CONFIG_VALUE_DEPTH` fits inside this bound.
+const MAX_ENVELOPE_JSON_DEPTH: u64 = artery_ipc.MAX_CONFIG_VALUE_DEPTH + 2
+
+/// Desktop-entry ids emitted by `scan_desktop_apps` are bare `.desktop` file names
+/// passed verbatim into `launch_desktop_app` (`<dir>/<app_id>`); refuse path
+/// separators, traversal segments, NUL, and control characters before FFI.
+priv fn valid_desktop_app_id(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." {
+        return false
+    }
+    if id.contains("/") || id.contains("\\") || id.contains("\0") {
+        return false
+    }
+    let bytes = std.bytes.of_str(id)
+    let view_b = bytes.view_of()
+    for i in 0..view_b.len() {
+        if view_b[i] < 0x20u8 || view_b[i] == 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses `apps_json` from `scan_desktop_apps` as a single-line JSON array only.
+priv fn parse_launcher_apps(apps_json: str) -> Option<std.json.Value> {
+    if apps_json.is_empty() || apps_json.contains("\n") || apps_json.contains("\r") || apps_json.contains("\0") {
+        return .None
+    }
+    let raw = std.bytes.of_str(apps_json)
+    let v: std.json.Value = std.json.decode_value_bytes(raw.view_of(), MAX_ENVELOPE_JSON_DEPTH) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !v.is_array() {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Encodes a `launcher.list` NDJSON reply with a verified single-line `apps` array;
+/// malformed or multi-line scanner output is replaced with `[]` so one request can
+/// never inject extra NDJSON frames or break the reply's JSON shape.
+priv fn encode_launcher_list(gen: u64, apps_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "launcher.list")
+    w.field_u64("generation", gen)
+    match parse_launcher_apps(apps_json) {
+        .Some(apps_val) => w.field("apps", apps_val),
+        .None => {
+            w.key("apps")
+            w.begin_array()
+            w.end_array()
+        },
+    }
+    w.end_object()
+    w.finish()
 }
 
 priv fn validate_session_state_json(s: str) -> bool {
@@ -301,15 +356,39 @@ priv fn valid_volume_target(t: str) -> bool {
 
 /// Dispatch one framed JSON request through trust/lock gates and `apply/*`.
 pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: str) needs { artery.sys.ArterySys } {
-    let req_type = match extract_type_field(line) {
-        .Some(t) => t
-        .None => {
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"ipc\",\"message\":\"missing type\"}")
+    // Single-pass decode of exactly one JSON value; reject trailing frames/garbage.
+    let raw = std.bytes.of_str(line)
+    let val: std.json.Value = std.json.decode_value_bytes(raw.view_of(), MAX_ENVELOPE_JSON_DEPTH) catch {
+        std.json.Bad { .. } => {
+            send_err(mut state, client_id, "ipc", "missing type")
             return
         }
     }
+    if !val.is_object() {
+        send_err(mut state, client_id, "ipc", "missing type")
+        return
+    }
+    // Reject duplicate top-level keys so `type` and body fields cannot disagree
+    // between Value lookups (last wins) and downstream Cursor scans (first wins).
+    if artery_ipc.j_has_duplicate_key(val) {
+        send_err(mut state, client_id, "ipc", "duplicate key in request")
+        return
+    }
+    let req_type = match val.get_view("type") {
+        .Some(sv) => match sv {
+            .Str { value } => value.clone(),
+            _ => {
+                send_err(mut state, client_id, "ipc", "missing type")
+                return
+            },
+        },
+        .None => {
+            send_err(mut state, client_id, "ipc", "missing type")
+            return
+        },
+    }
     if req_type == "artery.msg.barrier" || req_type == "viewport.msg.barrier" {
-        state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"barrier\"}")
+        send_err(mut state, client_id, req_type, "barrier")
         return
     }
     let trusted = state.ipc.is_client_trusted(client_id)
@@ -329,19 +408,49 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     )
     match verdict {
         .RejectUntrusted => {
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"ipc\",\"message\":\"untrusted client\"}")
+            send_err(mut state, client_id, "ipc", "untrusted client")
             return
         }
         .RejectLockedInput => {
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"session locked\"}")
+            send_err(mut state, client_id, req_type, "session locked")
             return
         }
         .RejectLockedOsk => {
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"osk.key\",\"message\":\"session locked\"}")
+            send_err(mut state, client_id, "osk.key", "session locked")
             return
         }
         .DropLocked => return
         .Allow => {}
+    }
+
+    // Enforce `artery_ipc` Request validation (config byte/depth caps, array caps,
+    // explicit-null rejections, typed field shapes) on its known wire types.
+    // `launcher.launch` is validated below with a string `id` because the canonical
+    // wire id is the desktop-entry filename string from `scan_desktop_apps` /
+    // `launcher.js` (request.blood's `id: u32` is stale for that variant). Non-Request
+    // wire types handled by apply/* or runtime hooks (e.g. `config.query`) keep their
+    // own dispatchers after the single-pass object/duplicate/depth checks above.
+    if req_type != "launcher.launch" && artery_ipc.is_known_type(req_type) {
+        match artery_ipc.Request.from_json_value(val) {
+            .Ok(_) => {}
+            .Err(msg) => {
+                send_err(mut state, client_id, req_type, msg)
+                return
+            }
+        }
+    }
+    if req_type == "launcher.launch" {
+        let id_ok = match val.get_view("id") {
+            .Some(iv) => match iv {
+                .Str { value } => valid_desktop_app_id(value),
+                _ => false,
+            },
+            .None => false,
+        }
+        if !id_ok {
+            send_err(mut state, client_id, "launcher.launch", "no such application")
+            return
+        }
     }
 
     if req_type != "view.layout" {
@@ -349,9 +458,10 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     }
 
     state.dispatch_client = client_id
-    let raw = std.bytes.of_str(line)
     let cur = std.json.Cursor.new(raw.view_of())
-    if req_type.starts_with("view.") {
+    // Only route known `view.*` Request types into apply.view (its catch-all error
+    // template interpolates `$req_type` unescaped; unknown `view.*` falls to send_err).
+    if req_type.starts_with("view.") && artery_ipc.is_known_type(req_type) {
         artery.apply.view.dispatch(mut state, req_type, cur, client_id)
     } else if req_type.starts_with("output.") || req_type == "night_light" {
         artery.apply.output.dispatch(mut state, req_type, cur, client_id)
@@ -524,11 +634,11 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             artery.sys.ArterySys.scan_desktop_apps(cf, mut buf.slice_mut(0u64, 524288u64), 524288u64)
         }
         let apps_json = if n > 0i32 {
-            std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "[]"
+            std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
         } else {
-            "[]"
+            ""
         }
-        state.ipc.send_to(client_id, "{\"type\":\"launcher.list\",\"generation\":$gen,\"apps\":$apps_json}")
+        state.ipc.send_to(client_id, encode_launcher_list(gen, apps_json))
     } else if req_type == "launcher.launch" {
         let req_gen = (cur.opt_u64("generation") catch { std.json.Bad { .. } => .None }) ?? 0u64
         let app_id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? ""
@@ -618,7 +728,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     } else if req_type == "quit" {
         state.quit_requested = true
     } else {
-        state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"unknown request type\"}")
+        send_err(mut state, client_id, req_type, "unknown request type")
     }
     state.dispatch_client = 0
 }
@@ -719,5 +829,230 @@ pub fn IpcServer.shutdown(mut r#self: IpcServer) needs { artery.sys.ArterySys } 
     if r#self.socket_path is .Some(p) {
         let _ = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(p) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unlink(cp) }
         r#self.socket_path = .None
+    }
+}
+
+priv fn add_test_ipc_client(mut state: artery.state.ArteryState, id: u64, trusted: bool, is_shell: bool) {
+    state.ipc.clients.push(IpcClient {
+        id,
+        fd: -1,
+        pid: 1000 + id.to_i32(),
+        trusted,
+        is_shell,
+    })
+}
+
+priv fn take_test_ipc_lines(mut state: artery.state.ArteryState, client_id: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0..state.ipc.clients.len() {
+        if state.ipc.clients[i].id == client_id {
+            let raw = state.ipc.clients[i].tx_buf.to_str() ?? ""
+            state.ipc.clients[i].tx_buf = std.bytes.Bytes.new()
+            for p in raw.split("\n") {
+                if !p.is_empty() {
+                    lines.push(p.clone())
+                }
+            }
+            return lines
+        }
+    }
+    lines
+}
+
+test "control_socket error replies escape attacker type and target fields" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, false)
+
+        let evil = "bad\"}\n{\"type\":\"quit\""
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", evil)
+        w.end_object()
+        dispatch_line(mut state, 1, w.finish())
+        assert !state.quit_requested
+        let raw_reply = state.ipc.clients[0].tx_buf.to_str() ?? ""
+        assert raw_reply.ends_with("\n")
+        let count: u64 = 0
+        let raw_bytes = std.bytes.of_str(raw_reply)
+        for b in raw_bytes.view_of() {
+            if b == '\n' { count += 1 }
+        }
+        assert count == 1
+        let parsed = std.json.Value.parse(raw_reply.trim())?
+        assert parsed.get("context")?.as_str() == .Some(evil)
+        assert parsed.get("type")?.as_str() == .Some("error")
+        state.ipc.clients[0].tx_buf.clear()
+
+        let evil_target = "sink\"}\n{\"type\":\"quit\""
+        let wv = std.json.Writer.new()
+        wv.begin_object()
+        wv.field_str("type", "status.volume")
+        wv.field_str("target", evil_target)
+        wv.end_object()
+        dispatch_line(mut state, 1, wv.finish())
+        let vlines = take_test_ipc_lines(mut state, 1)
+        assert vlines.len() == 1
+        let vparsed = std.json.Value.parse(vlines[0])?
+        assert vparsed.get("message")?.as_str() == .Some("status.volume: no such target $evil_target")
+        assert !state.quit_requested
+
+        dispatch_line(mut state, 1, "{\"type\":\"artery.msg.barrier\"}")
+        let blines = take_test_ipc_lines(mut state, 1)
+        assert blines.len() == 1
+        let bparsed = std.json.Value.parse(blines[0])?
+        assert bparsed.get("context")?.as_str() == .Some("artery.msg.barrier")
+        assert bparsed.get("message")?.as_str() == .Some("barrier")
+        assert !state.quit_requested
+
+        // Unknown `view.*` types with hostile quotes/newlines also go through send_err,
+        // never apply.view's raw-interpolated unknown-type fallback.
+        let evil_view = "view.bad\"}\n{\"type\":\"quit\""
+        let wview = std.json.Writer.new()
+        wview.begin_object()
+        wview.field_str("type", evil_view)
+        wview.end_object()
+        dispatch_line(mut state, 1, wview.finish())
+        let vview_lines = take_test_ipc_lines(mut state, 1)
+        assert vview_lines.len() == 1
+        assert std.json.Value.parse(vview_lines[0])?.get("context")?.as_str() == .Some(evil_view)
+        assert !state.quit_requested
+    }
+}
+
+test "control_socket rejects duplicate type keys multi-frame lines and deep nesting" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, false)
+        add_test_ipc_client(mut state, 2, false, false)
+
+        // Cursor reads first "type" (view.query, read-only), Value last ("quit"): must refuse.
+        dispatch_line(mut state, 2, "{\"type\":\"view.query\",\"type\":\"quit\"}")
+        assert !state.quit_requested
+        let dlines = take_test_ipc_lines(mut state, 2)
+        assert dlines.len() == 1
+        assert std.json.Value.parse(dlines[0])?.get("message")?.as_str() == .Some("duplicate key in request")
+
+        dispatch_line(mut state, 1, "{\"type\":\"quit\"}{\"type\":\"view.query\"}")
+        dispatch_line(mut state, 1, "{\"type\":\"quit\"} trailing")
+        assert !state.quit_requested
+        let flines = take_test_ipc_lines(mut state, 1)
+        assert flines.len() == 2
+
+        let deep = std.bytes.Bytes.new()
+        let close_deep = std.bytes.Bytes.new()
+        for i in 0..40 {
+            deep.push_byte('[')
+            close_deep.push_byte(']')
+        }
+        let deep_msg = "{\"type\":\"config.theme\",\"value\":${deep.to_str()?}1${close_deep.to_str()?}}"
+        dispatch_line(mut state, 1, deep_msg)
+        assert !state.quit_requested
+        let tlines = take_test_ipc_lines(mut state, 1)
+        assert tlines.len() == 1
+
+        // Normal typed requests still dispatch after validation passes.
+        dispatch_line(mut state, 1, "{\"type\":\"config.query\"}")
+        assert take_test_ipc_lines(mut state, 1).len() == 1
+        dispatch_line(mut state, 1, "{\"type\":\"quit\"}")
+        assert state.quit_requested
+    }
+}
+
+test "control_socket enforces artery_ipc array config and explicit null caps" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        add_test_ipc_client(mut state, 2, false, false)
+
+        let many_args: Vec<str> = []
+        for i in 0..300 {
+            many_args.push("arg")
+        }
+        dispatch_line(mut state, 1, std.json.encode(ShellCommandMsg { command: "echo", args: many_args }))
+        assert take_test_ipc_lines(mut state, 2).is_empty()
+        let alines = take_test_ipc_lines(mut state, 1)
+        assert alines.len() == 1
+        assert alines[0].contains("256")
+
+        dispatch_line(mut state, 1, "{\"type\":\"clipboard.forget\",\"id\":null}")
+        assert !state.pending_clip_forget
+        let nlines = take_test_ipc_lines(mut state, 1)
+        assert nlines.len() == 1
+        assert nlines[0].contains("null")
+
+        let big_buf = std.bytes.Bytes.new()
+        for i in 0..artery_ipc.MAX_CONFIG_VALUE_BYTES {
+            big_buf.push_byte('x')
+        }
+        let big_val = big_buf.to_str()?
+        let big_msg = "{\"type\":\"config.theme\",\"value\":\"$big_val\"}"
+        dispatch_line(mut state, 1, big_msg)
+        let blines = take_test_ipc_lines(mut state, 1)
+        assert blines.len() == 1
+        assert blines[0].contains("262144")
+
+        // Valid shell.command still broadcasts exactly one well-formed frame to clients.
+        dispatch_line(mut state, 1, "{\"type\":\"shell.command\",\"command\":\"echo\",\"args\":[\"ok\"]}")
+        assert take_test_ipc_lines(mut state, 1).len() == 1
+        let obs_lines = take_test_ipc_lines(mut state, 2)
+        assert obs_lines.len() == 1
+        assert obs_lines[0].contains("\"type\":\"shell.command\"")
+    }
+}
+
+test "control_socket launcher list sanitizes apps json and launch string ids" {
+    provide { artery.sys.ArterySys } {
+        let ok_reply = encode_launcher_list(3, "[{\"id\":\"a.desktop\"}]")
+        assert !ok_reply.contains("\n")
+        let ok_val = std.json.Value.parse(ok_reply)?
+        assert ok_val.get("generation")?.as_u64() == .Some(3u64)
+        assert ok_val.get("apps")?.len() == 1
+
+        for bad_apps in [
+            "[{\"id\":\"a\"}]\n{\"type\":\"quit\"}",
+            "[{\"id\":\"a\"}]\r\n",
+            "{\"type\":\"quit\"}",
+            "[{\"id\":\"a\"}] trailing",
+            "not json",
+            "",
+        ] {
+            let out = encode_launcher_list(4, bad_apps)
+            assert !out.contains("\n")
+            assert !out.contains("\"quit\"")
+            let v = std.json.Value.parse(out)?
+            assert v.get("apps")?.is_array()
+            assert v.get("apps")?.len() == 0
+        }
+
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        state.launcher_gen = 10
+
+        // Path traversal / separators / NUL / numeric u32 mismatch are refused as unknown app.
+        for bad_line in [
+            "{\"type\":\"launcher.launch\",\"id\":\"../../evil.desktop\",\"generation\":10}",
+            "{\"type\":\"launcher.launch\",\"id\":\"a/b.desktop\",\"generation\":10}",
+            "{\"type\":\"launcher.launch\",\"id\":0,\"generation\":10}",
+            "{\"type\":\"launcher.launch\",\"id\":null,\"generation\":10}",
+            "{\"type\":\"launcher.launch\",\"generation\":10}",
+        ] {
+            dispatch_line(mut state, 1, bad_line)
+            let lines = take_test_ipc_lines(mut state, 1)
+            assert lines.len() == 1
+            assert lines[0].contains("no such application")
+        }
+
+        // Stale generation refusal remains a single valid JSON error frame.
+        dispatch_line(mut state, 1, "{\"type\":\"launcher.launch\",\"id\":\"foo.desktop\",\"generation\":9}")
+        let slines = take_test_ipc_lines(mut state, 1)
+        assert slines.len() == 1
+        assert std.json.Value.parse(slines[0])?.get("message")?.as_str() == .Some("the list 9 is no longer current")
+
+        // Canonical string id with current generation reaches launch_desktop_app cleanly.
+        dispatch_line(mut state, 1, "{\"type\":\"launcher.launch\",\"id\":\"zz-no-such-app-7f3a91c2.desktop\",\"generation\":10}")
+        let nlines = take_test_ipc_lines(mut state, 1)
+        assert nlines.len() == 1
+        assert nlines[0].contains("no such application")
     }
 }
