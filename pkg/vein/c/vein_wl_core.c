@@ -1813,13 +1813,47 @@ uint64_t vein_wl_obj_client(uint64_t obj_id) {
 // SHM support using libwayland-server wl_shm_buffer + SIGBUS guard
 static _Thread_local sigjmp_buf g_shm_jmp;
 static _Thread_local volatile sig_atomic_t g_shm_active = 0;
+static struct sigaction g_shm_prev_sa;
+static pthread_once_t g_shm_sigbus_once = PTHREAD_ONCE_INIT;
 
-static void vein_shm_sigbus_handler(int sig) {
-    (void)sig;
+static void vein_shm_chain_sigbus(int sig, siginfo_t *info, void *ucontext) {
+    if ((g_shm_prev_sa.sa_flags & SA_SIGINFO) && g_shm_prev_sa.sa_sigaction) {
+        g_shm_prev_sa.sa_sigaction(sig, info, ucontext);
+        return;
+    }
+    if (g_shm_prev_sa.sa_handler == SIG_IGN) {
+        return;
+    }
+    if (g_shm_prev_sa.sa_handler != SIG_DFL && g_shm_prev_sa.sa_handler != NULL) {
+        g_shm_prev_sa.sa_handler(sig);
+        return;
+    }
+    // Restore default disposition and deliver SIGBUS synchronously.
+    struct sigaction dfl = {0};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGBUS, &dfl, NULL);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGBUS);
+    sigprocmask(SIG_UNBLOCK, &mask, NULL);
+    raise(sig);
+}
+
+static void vein_shm_sigbus_handler(int sig, siginfo_t *info, void *ucontext) {
     if (g_shm_active) {
         g_shm_active = 0;
         siglongjmp(g_shm_jmp, 1);
     }
+    vein_shm_chain_sigbus(sig, info, ucontext);
+}
+
+static void vein_shm_sigbus_install_once(void) {
+    struct sigaction sa = {0};
+    sa.sa_sigaction = vein_shm_sigbus_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS, &sa, &g_shm_prev_sa);
 }
 
 int32_t vein_wl_shm_init(uint64_t disp_id) {
@@ -1830,7 +1864,7 @@ int32_t vein_wl_shm_init(uint64_t disp_id) {
 
 int32_t vein_wl_shm_copy_buffer(uint64_t buffer_obj_id, uint8_t *dst, size_t dst_cap, VeinShmCopyMeta *out_meta) {
     ObjSlot *os = get_obj(buffer_obj_id);
-    if (!os || !os->wl || !out_meta) return -1;
+    if (!os || !os->wl || !out_meta || !dst) return -1;
     struct wl_shm_buffer *shm = wl_shm_buffer_get(os->wl);
     if (!shm) return -2; // not an shm buffer
 
@@ -1840,7 +1874,7 @@ int32_t vein_wl_shm_copy_buffer(uint64_t buffer_obj_id, uint8_t *dst, size_t dst
     uint32_t fmt = wl_shm_buffer_get_format(shm);
     if (w <= 0 || h <= 0 || stride <= 0) return -3;
     uint64_t total = (uint64_t)stride * (uint64_t)h;
-    if (total > dst_cap) return -4;
+    if (total > (uint64_t)dst_cap || total > (uint64_t)UINT32_MAX) return -4;
 
     out_meta->width = (uint32_t)w;
     out_meta->height = (uint32_t)h;
@@ -1855,11 +1889,10 @@ int32_t vein_wl_shm_copy_buffer(uint64_t buffer_obj_id, uint8_t *dst, size_t dst
         wl_shm_buffer_end_access(shm);
         return -5;
     }
-
-    struct sigaction sa = {0}, old_sa = {0};
-    sa.sa_handler = vein_shm_sigbus_handler;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGBUS, &sa, &old_sa);
+    if (pthread_once(&g_shm_sigbus_once, vein_shm_sigbus_install_once) != 0) {
+        wl_shm_buffer_end_access(shm);
+        return -5;
+    }
 
     int faulted = 0;
     g_shm_active = 1;
@@ -1869,7 +1902,6 @@ int32_t vein_wl_shm_copy_buffer(uint64_t buffer_obj_id, uint8_t *dst, size_t dst
         faulted = 1;
     }
     g_shm_active = 0;
-    sigaction(SIGBUS, &old_sa, NULL);
     wl_shm_buffer_end_access(shm);
     return faulted ? -6 : 0;
 }
@@ -1899,30 +1931,40 @@ int32_t vein_wl_shm_write_buffer(uint64_t buffer_obj_id, const uint8_t *src, siz
         wl_shm_buffer_end_access(shm);
         return -5;
     }
-
-    struct sigaction sa = {0}, old_sa = {0};
-    sa.sa_handler = vein_shm_sigbus_handler;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGBUS, &sa, &old_sa);
+    if (pthread_once(&g_shm_sigbus_once, vein_shm_sigbus_install_once) != 0) {
+        wl_shm_buffer_end_access(shm);
+        return -5;
+    }
 
     int faulted = 0;
     g_shm_active = 1;
     if (sigsetjmp(g_shm_jmp, 1) == 0) {
         for (int32_t row = 0; row < h; row++) {
             uint8_t *dst_row = data + (size_t)row * (size_t)stride;
-            int32_t sy = reg_y + row;
-            if (sy < 0 || (uint32_t)sy >= src_h) {
+            int64_t sy = (int64_t)reg_y + (int64_t)row;
+            if (sy < 0 || sy >= (int64_t)src_h) {
                 memset(dst_row, 0, (size_t)w * 4u);
                 continue;
             }
             for (int32_t col = 0; col < w; col++) {
-                int32_t sx = reg_x + col;
+                int64_t sx = (int64_t)reg_x + (int64_t)col;
                 uint8_t *dp = dst_row + (size_t)col * 4u;
-                if (sx < 0 || (uint32_t)sx >= src_w) {
+                if (sx < 0 || sx >= (int64_t)src_w) {
                     dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0xffu;
                 } else {
-                    size_t soff = (size_t)sy * (size_t)src_stride + (size_t)sx * 4u;
-                    if (soff + 4u <= src_len) {
+                    uint64_t row_off64 = (uint64_t)sy * (uint64_t)src_stride;
+                    uint64_t col_off64 = (uint64_t)sx * 4u;
+                    size_t soff = 0u;
+                    int fits = (row_off64 <= (uint64_t)SIZE_MAX);
+                    if (fits) {
+                        size_t row_off = (size_t)row_off64;
+                        if (col_off64 > (uint64_t)(SIZE_MAX - row_off)) {
+                            fits = 0;
+                        } else {
+                            soff = row_off + (size_t)col_off64;
+                        }
+                    }
+                    if (fits && soff <= src_len && (src_len - soff) >= 4u) {
                         if (is_abgr) {
                             dp[0] = src[soff + 2];
                             dp[1] = src[soff + 1];
@@ -1944,7 +1986,6 @@ int32_t vein_wl_shm_write_buffer(uint64_t buffer_obj_id, const uint8_t *src, siz
         faulted = 1;
     }
     g_shm_active = 0;
-    sigaction(SIGBUS, &old_sa, NULL);
     wl_shm_buffer_end_access(shm);
     return faulted ? -6 : 0;
 }
