@@ -180,6 +180,7 @@ pub struct ArteryRuntime {
     pub client_gamma_lut: Map<u64, Vec<u16>> = Map.new()
     pub pending_gamma_reads: Vec<PendingGammaRead> = []
     pub touch_clients: Map<u64, u64> = Map.new()
+    pub touch_slot_targets: Map<u64, (u64, u64)> = Map.new()
     pub sec_ctx_listeners: Vec<(u64, u64, i32, i32)> = []
     pub vkb_keymaps: Map<u64, vein.backend.XkbState> = Map.new()
     pub active_vkb_keymap_obj: u64 = 0u64
@@ -853,6 +854,15 @@ pub fn ArteryRuntime.sync_portal_cursor_from_config(mut rt: ArteryRuntime, state
 }
 
 pub fn ArteryRuntime.apply_remote_portal_selection(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    // Never publish a remote clipboard selection over an active lock screen. Check the
+    // lock state tracked on runtime/portal sub-states because main.blood calls this without `state`.
+    if rt.handlers.session_lock.locked
+        || rt.last_portals_locked
+        || rt.dbus_state.rd_portal.locked
+        || rt.dbus_state.input_capture.locked
+    {
+        return
+    }
     if artery.runtime_dbus.take_pending_remote_selection(mut rt.dbus_state) is .Some((mimes, bytes)) {
         rt.lc.internal_clip_mimes = mimes.clone()
         rt.lc.internal_clip_bytes = bytes.clone()
@@ -915,6 +925,89 @@ pub fn ArteryRuntime.drain_portal_clipboard_reads(mut rt: ArteryRuntime) needs {
     }
 }
 
+priv fn touch_slot_key(slot: i32) -> u64 {
+    slot.to_u64()
+}
+
+/// Surface id allowed to receive compositor touch/tablet/axis input while locked
+/// (accepted external lock surface, or shell surface for the builtin lock screen).
+/// Returns 0 when unlocked or when no accepted lock surface is ready.
+pub fn ArteryRuntime.accepted_lock_surface_id(rt: ArteryRuntime, state: artery.state.ArteryState) -> u64 {
+    let locked_any = state.lock_power.locked || rt.handlers.session_lock.locked
+    if !locked_any {
+        return 0u64
+    }
+    if rt.handlers.session_lock.is_external_locked() {
+        for ls in rt.handlers.session_lock.surfaces {
+            if ls.acked && ls.has_buffer && !ls.stale {
+                if rt.surface_client_id(ls.surface_id) != 0u64 {
+                    return ls.surface_id
+                }
+            }
+        }
+        return 0u64
+    }
+    if rt.shell_surface_id != 0u64 && rt.surface_client_id(rt.shell_surface_id) != 0u64 {
+        return rt.shell_surface_id
+    }
+    0u64
+}
+
+priv fn ArteryRuntime.touch_surface_allowed_now(rt: ArteryRuntime, state: artery.state.ArteryState, surf_id: u64) -> bool {
+    if surf_id == 0u64 {
+        return false
+    }
+    let locked_any = state.lock_power.locked || rt.handlers.session_lock.locked
+    if !locked_any {
+        return true
+    }
+    surf_id == rt.accepted_lock_surface_id(state)
+}
+
+/// Client id that owns the active touch `slot` and may receive motion/up for it now, or 0.
+priv fn ArteryRuntime.touch_slot_client(rt: ArteryRuntime, state: artery.state.ArteryState, slot: i32) -> u64 {
+    if rt.touch_slot_targets.get_cloned(touch_slot_key(slot)) is .Some((surf_id, cid)) {
+        if cid != 0u64 && rt.surface_client_id(surf_id) == cid && rt.touch_surface_allowed_now(state, surf_id) {
+            return cid
+        }
+    }
+    0u64
+}
+
+/// Deduplicated client ids with active, currently deliverable touch slots (for frame/cancel).
+priv fn ArteryRuntime.touch_active_client_ids(rt: ArteryRuntime, state: artery.state.ArteryState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for k in rt.touch_slot_targets.keys_view() {
+        if rt.touch_slot_targets.get_cloned(k) is .Some((surf_id, cid)) {
+            if cid != 0u64
+                && !seen.contains(cid)
+                && rt.surface_client_id(surf_id) == cid
+                && rt.touch_surface_allowed_now(state, surf_id)
+            {
+                let _ = seen.insert(cid)
+                out.push(cid)
+            }
+        }
+    }
+    out
+}
+
+/// Drop all touch slot bindings owned by `client_id` (e.g. on client disconnect).
+pub fn ArteryRuntime.clear_client_touch_slots(mut rt: ArteryRuntime, client_id: u64) {
+    let dead: Vec<u64> = []
+    for k in rt.touch_slot_targets.keys_view() {
+        if rt.touch_slot_targets.get_cloned(k) is .Some((_, cid)) {
+            if cid == client_id {
+                dead.push(k)
+            }
+        }
+    }
+    for dk in dead {
+        let _ = rt.touch_slot_targets.remove(dk)
+    }
+}
+
 priv fn ArteryRuntime.dispatch_touch_down(
     mut rt: ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -925,17 +1018,28 @@ priv fn ArteryRuntime.dispatch_touch_down(
     now_ms: u64,
 ) needs { vein.VeinSys, artery.sys.ArterySys } {
     let _ = artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
-    let fsurf = if rt.focused_wl_surface != 0u64 { rt.focused_wl_surface } else { rt.shell_surface_id }
+    let locked_any = state.lock_power.locked || rt.handlers.session_lock.locked
+    let fsurf = if locked_any {
+        rt.accepted_lock_surface_id(state)
+    } else if rt.focused_wl_surface != 0u64 {
+        rt.focused_wl_surface
+    } else {
+        rt.shell_surface_id
+    }
+    let fcid = rt.surface_client_id(fsurf)
+    if fsurf == 0u64 || fcid == 0u64 {
+        return
+    }
     let tx = (abs_x * 256.0).to_i32()
     let ty = (abs_y * 256.0).to_i32()
     let ser = rt.next_wl_serial
     rt.next_wl_serial += 1u32
     rt.handlers.xdg.record_user_action_serial(ser)
     rt.handlers.selection.note_user_serial(ser)
-    let fcid = rt.surface_client_id(fsurf)
+    rt.touch_slot_targets.insert(touch_slot_key(slot), (fsurf, fcid))
     for ti in 0..rt.wl_touches.len() {
         let t_obj = rt.wl_touches[ti]
-        if fcid == 0u64 || rt.touch_clients.get_cloned(t_obj) == .Some(fcid) {
+        if rt.touch_clients.get_cloned(t_obj) == .Some(fcid) {
             vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_DOWN, [
                 vein.wl.RawArg.uint(ser), vein.wl.RawArg.uint(time_ms), vein.wl.RawArg.obj(fsurf),
                 vein.wl.RawArg.int(slot), vein.wl.RawArg.fixed_raw(tx), vein.wl.RawArg.fixed_raw(ty)
@@ -948,35 +1052,50 @@ priv fn ArteryRuntime.dispatch_touch_down(
 
 priv fn ArteryRuntime.dispatch_touch_motion(
     mut rt: ArteryRuntime,
+    state: artery.state.ArteryState,
     slot: i32,
     abs_x: f64,
     abs_y: f64,
     time_ms: u32,
 ) needs { vein.VeinSys } {
+    let target_cid = rt.touch_slot_client(state, slot)
+    if target_cid == 0u64 {
+        return
+    }
     if rt.handlers.selection.dnd_active && rt.handlers.selection.dnd_is_touch {
         let tsurf = if rt.pointer_wl_surface != 0u64 { rt.pointer_wl_surface } else { rt.focused_wl_surface }
         let tcid = rt.surface_client_id(tsurf)
-        let dser = rt.next_wl_serial
-        rt.next_wl_serial += 1u32
-        rt.handlers.selection.touch_dnd_motion(slot, tsurf, tcid, abs_x, abs_y, time_ms, dser)
+        if tcid != 0u64 && tcid == target_cid {
+            let dser = rt.next_wl_serial
+            rt.next_wl_serial += 1u32
+            rt.handlers.selection.touch_dnd_motion(slot, tsurf, tcid, abs_x, abs_y, time_ms, dser)
+        }
     }
     let tx = (abs_x * 256.0).to_i32()
     let ty = (abs_y * 256.0).to_i32()
     for ti in 0..rt.wl_touches.len() {
         let t_obj = rt.wl_touches[ti]
-        vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_MOTION, [
-            vein.wl.RawArg.uint(time_ms), vein.wl.RawArg.int(slot), vein.wl.RawArg.fixed_raw(tx), vein.wl.RawArg.fixed_raw(ty)
-        ], [])
-        vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_FRAME, [], [])
+        if rt.touch_clients.get_cloned(t_obj) == .Some(target_cid) {
+            vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_MOTION, [
+                vein.wl.RawArg.uint(time_ms), vein.wl.RawArg.int(slot), vein.wl.RawArg.fixed_raw(tx), vein.wl.RawArg.fixed_raw(ty)
+            ], [])
+            vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_FRAME, [], [])
+        }
     }
     rt.display.flush()
 }
 
 priv fn ArteryRuntime.dispatch_touch_up(
     mut rt: ArteryRuntime,
+    state: artery.state.ArteryState,
     slot: i32,
     time_ms: u32,
 ) needs { vein.VeinSys } {
+    let target_cid = rt.touch_slot_client(state, slot)
+    let _ = rt.touch_slot_targets.remove(touch_slot_key(slot))
+    if target_cid == 0u64 {
+        return
+    }
     if rt.handlers.selection.dnd_active && rt.handlers.selection.dnd_is_touch {
         rt.handlers.selection.touch_dnd_drop()
     }
@@ -984,10 +1103,12 @@ priv fn ArteryRuntime.dispatch_touch_up(
     rt.next_wl_serial += 1u32
     for ti in 0..rt.wl_touches.len() {
         let t_obj = rt.wl_touches[ti]
-        vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_UP, [
-            vein.wl.RawArg.uint(ser), vein.wl.RawArg.uint(time_ms), vein.wl.RawArg.int(slot)
-        ], [])
-        vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_FRAME, [], [])
+        if rt.touch_clients.get_cloned(t_obj) == .Some(target_cid) {
+            vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_UP, [
+                vein.wl.RawArg.uint(ser), vein.wl.RawArg.uint(time_ms), vein.wl.RawArg.int(slot)
+            ], [])
+            vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_FRAME, [], [])
+        }
     }
     rt.display.flush()
 }
@@ -1008,6 +1129,10 @@ pub fn ArteryRuntime.dispatch_injected_portal_inputs(
     }
     let tms = now_ms.to_u32()
     for ev in injected {
+        // Re-check lock state per event: a lock keybind earlier in this batch must stop the tail.
+        if state.lock_power.locked || rt.handlers.session_lock.locked {
+            break
+        }
         match ev {
             .PointerMotion { dx, dy } => {
                 let shell_focused = rt.shell_surface_id != 0u64 && rt.focused_wl_surface == rt.shell_surface_id
@@ -1064,10 +1189,10 @@ pub fn ArteryRuntime.dispatch_injected_portal_inputs(
                 rt.dispatch_touch_down(mut state, slot.to_i32(), x, y, tms, now_ms)
             }
             .TouchMotion { stream_id: _, slot, x, y } => {
-                rt.dispatch_touch_motion(slot.to_i32(), x, y, tms)
+                rt.dispatch_touch_motion(state, slot.to_i32(), x, y, tms)
             }
             .TouchUp { slot } => {
-                rt.dispatch_touch_up(slot.to_i32(), tms)
+                rt.dispatch_touch_up(state, slot.to_i32(), tms)
             }
         }
     }
@@ -1874,7 +1999,7 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
     }
     // Interactive drag-move (1), drag-resize (2), or canvas-pan (3): forward integer
     // pixel deltas to the shell (which owns floating & tiled layout rects) and settle on release.
-    if rt.interactive_grab_kind != 0u32 {
+    if rt.interactive_grab_kind != 0u32 && !(state.lock_power.locked || rt.handlers.session_lock.locked) {
         let px = state.input.pointer_x
         let py = state.input.pointer_y
         rt.interactive_grab_rem_x += px - rt.interactive_grab_last_x
@@ -2247,7 +2372,8 @@ priv fn ArteryRuntime.dispatch_pointer_button(
         // Mod4 + Left-Click (272) -> interactive move (or canvas pan on empty desktop);
         // Mod4 + Right-Click (273) -> interactive resize from nearest corner.
         let logo_held = ((rt.evdev_mods | state.input.modifiers) & artery.input.binding.MOD_LOGO) != 0u32
-        if logo_held && (button == 272u32 || button == 273u32) {
+        let locked_any_btn = state.lock_power.locked || rt.handlers.session_lock.locked
+        if logo_held && !locked_any_btn && (button == 272u32 || button == 273u32) {
             let si = state.stack_order.len()
             while si > 0 {
                 si -= 1
@@ -2650,7 +2776,11 @@ priv fn ArteryRuntime.dispatch_pointer_axis(
     if artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms) {
         rt.mark_all_outputs_dirty()
     }
-    let pcid = rt.surface_client_id(rt.pointer_wl_surface)
+    let pcid = rt.surface_client_id(if state.lock_power.locked || rt.handlers.session_lock.locked {
+        rt.accepted_lock_surface_id(state)
+    } else {
+        rt.pointer_wl_surface
+    })
     if pcid == 0u64 {
         return
     }
@@ -3262,6 +3392,228 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     .Ok(())
 }
 
+priv fn is_drm_touch_gesture_tablet_kind(kind: u32) -> bool {
+    kind >= vein.backend.IN_TOUCH_DOWN && kind <= vein.backend.IN_GESTURE_HOLD_END
+}
+
+/// Dispatch DRM/libinput gesture, touch, and tablet events with strict client targeting
+/// and session-lock isolation. Returns true when pointer motion fallback is requested.
+pub fn ArteryRuntime.dispatch_drm_touch_gesture_tablet(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    ev: vein.backend.RawInputEvent,
+    dname: str,
+    tms: u32,
+    now_ms: u64,
+    mut last_ptr_tms: u32,
+) -> bool needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    let locked_any = state.lock_power.locked || rt.handlers.session_lock.locked
+    let moved_ptr = false
+    if ev.kind == vein.backend.IN_GESTURE_SWIPE_BEGIN {
+        let pcid = rt.surface_client_id(rt.pointer_wl_surface)
+        if !locked_any && pcid != 0u64 {
+            let ser = rt.next_wl_serial
+            rt.next_wl_serial += 1u32
+            rt.handlers.input_ext.send_swipe_begin(pcid, ser, tms, rt.pointer_wl_surface, ev.slot.to_u32())
+        }
+    } else if ev.kind == vein.backend.IN_GESTURE_SWIPE_UPD {
+        let pcid = rt.surface_client_id(rt.pointer_wl_surface)
+        if !locked_any && pcid != 0u64 {
+            rt.handlers.input_ext.send_swipe_update(pcid, tms, ev.dx, ev.dy)
+        }
+    } else if ev.kind == vein.backend.IN_GESTURE_SWIPE_END {
+        let pcid = rt.surface_client_id(rt.pointer_wl_surface)
+        if !locked_any && pcid != 0u64 {
+            let ser = rt.next_wl_serial
+            rt.next_wl_serial += 1u32
+            rt.handlers.input_ext.send_swipe_end(pcid, ser, tms, ev.state != 0u32)
+        }
+    } else if ev.kind == vein.backend.IN_GESTURE_PINCH_BEGIN {
+        let pcid = rt.surface_client_id(rt.pointer_wl_surface)
+        if !locked_any && pcid != 0u64 {
+            let ser = rt.next_wl_serial
+            rt.next_wl_serial += 1u32
+            rt.handlers.input_ext.send_pinch_begin(pcid, ser, tms, rt.pointer_wl_surface, ev.slot.to_u32())
+        }
+    } else if ev.kind == vein.backend.IN_GESTURE_PINCH_UPD {
+        let pcid = rt.surface_client_id(rt.pointer_wl_surface)
+        if !locked_any && pcid != 0u64 {
+            rt.handlers.input_ext.send_pinch_update(pcid, tms, ev.dx, ev.dy, ev.unaccel_dx, ev.unaccel_dy)
+        }
+    } else if ev.kind == vein.backend.IN_GESTURE_PINCH_END {
+        let pcid = rt.surface_client_id(rt.pointer_wl_surface)
+        if !locked_any && pcid != 0u64 {
+            let ser = rt.next_wl_serial
+            rt.next_wl_serial += 1u32
+            rt.handlers.input_ext.send_pinch_end(pcid, ser, tms, ev.state != 0u32)
+        }
+    } else if ev.kind == vein.backend.IN_GESTURE_HOLD_BEGIN {
+        let pcid = rt.surface_client_id(rt.pointer_wl_surface)
+        if !locked_any && pcid != 0u64 {
+            let ser = rt.next_wl_serial
+            rt.next_wl_serial += 1u32
+            rt.handlers.input_ext.send_hold_begin(pcid, ser, tms, rt.pointer_wl_surface, ev.slot.to_u32())
+        }
+    } else if ev.kind == vein.backend.IN_GESTURE_HOLD_END {
+        let pcid = rt.surface_client_id(rt.pointer_wl_surface)
+        if !locked_any && pcid != 0u64 {
+            let ser = rt.next_wl_serial
+            rt.next_wl_serial += 1u32
+            rt.handlers.input_ext.send_hold_end(pcid, ser, tms, ev.state != 0u32)
+        }
+    } else if ev.kind == vein.backend.IN_TOUCH_DOWN {
+        rt.dispatch_touch_down(mut state, ev.slot, ev.dx * rt.fb_width.to_f64(), ev.dy * rt.fb_height.to_f64(), tms, now_ms)
+    } else if ev.kind == vein.backend.IN_TOUCH_UP {
+        rt.dispatch_touch_up(state, ev.slot, tms)
+    } else if ev.kind == vein.backend.IN_TOUCH_MOTION {
+        rt.dispatch_touch_motion(state, ev.slot, ev.dx * rt.fb_width.to_f64(), ev.dy * rt.fb_height.to_f64(), tms)
+    } else if ev.kind == vein.backend.IN_TOUCH_FRAME {
+        let fclients = rt.touch_active_client_ids(state)
+        if !fclients.is_empty() {
+            for cid in fclients {
+                for ti in 0..rt.wl_touches.len() {
+                    let t_obj = rt.wl_touches[ti]
+                    if rt.touch_clients.get_cloned(t_obj) == .Some(cid) {
+                        vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_FRAME, [], [])
+                    }
+                }
+            }
+            rt.display.flush()
+        }
+    } else if ev.kind == vein.backend.IN_TOUCH_CANCEL {
+        if rt.handlers.selection.dnd_active && rt.handlers.selection.dnd_is_touch {
+            rt.handlers.selection.touch_dnd_cancel()
+        }
+        let cclients = rt.touch_active_client_ids(state)
+        if !cclients.is_empty() {
+            for cid in cclients {
+                for ti in 0..rt.wl_touches.len() {
+                    let t_obj = rt.wl_touches[ti]
+                    if rt.touch_clients.get_cloned(t_obj) == .Some(cid) {
+                        vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_CANCEL, [], [])
+                    }
+                }
+            }
+            rt.display.flush()
+        }
+        rt.touch_slot_targets.clear()
+    } else if ev.kind == vein.backend.IN_TABLET_PROXIMITY {
+        let _ = artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
+        let target_surf = if locked_any { rt.accepted_lock_surface_id(state) } else { rt.pointer_wl_surface }
+        let pcid = rt.surface_client_id(target_surf)
+        if !rt.tablet_devices_registered.contains(ev.device_id) {
+            rt.tablet_devices_registered.push(ev.device_id)
+            let tname = if dname.is_empty() { "Tablet ${ev.device_id}" } else { dname }
+            rt.handlers.input_ext.add_tablet_device(ev.device_id.to_u64(), tname, "", 0u32, 0u32)
+        }
+        let t_ser = ev.tool_serial
+        let t_id = ev.tool_id
+        rt.tablet_tool_active_serial = t_ser
+        rt.tablet_tool_active_id = t_id
+        if !locked_any {
+            rt.handlers.input_ext.ensure_tablet_tool(t_ser, t_id, vein.proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN)
+        }
+        let abs_x = ev.dx * rt.fb_width.to_f64()
+        let abs_y = ev.dy * rt.fb_height.to_f64()
+        if !locked_any || target_surf != 0u64 {
+            state.input.pointer_x = abs_x
+            state.input.pointer_y = abs_y
+        }
+        let in_prox = ev.state != 0u32
+        rt.tablet_in_proximity = in_prox
+        let ser = rt.next_wl_serial
+        rt.next_wl_serial += 1u32
+        if pcid != 0u64 {
+            if in_prox {
+                rt.handlers.input_ext.send_tablet_proximity_in(pcid, ser, ev.device_id.to_u64(), target_surf)
+                rt.handlers.input_ext.send_tablet_motion(pcid, abs_x, abs_y, tms)
+            } else {
+                rt.handlers.input_ext.send_tablet_proximity_out(pcid)
+            }
+            rt.handlers.input_ext.send_tablet_frame(pcid, tms)
+        }
+        // Pointer fallback so clients without zwp_tablet_v2 still track the stylus.
+        let has_tablet_client = for ts in rt.handlers.input_ext.tablet_seats {
+            if pcid != 0u64 && ts.client_id == pcid { break true }
+        } else {
+            false
+        }
+        if !has_tablet_client && (!locked_any || target_surf != 0u64) {
+            moved_ptr = true
+            last_ptr_tms = tms
+        }
+    } else if ev.kind == vein.backend.IN_TABLET_AXIS {
+        let _ = artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
+        let target_surf = if locked_any { rt.accepted_lock_surface_id(state) } else { rt.pointer_wl_surface }
+        let pcid = rt.surface_client_id(target_surf)
+        if !rt.tablet_devices_registered.contains(ev.device_id) {
+            rt.tablet_devices_registered.push(ev.device_id)
+            let tname = if dname.is_empty() { "Tablet ${ev.device_id}" } else { dname }
+            rt.handlers.input_ext.add_tablet_device(ev.device_id.to_u64(), tname, "", 0u32, 0u32)
+        }
+        if !locked_any {
+            rt.handlers.input_ext.ensure_tablet_tool(ev.tool_serial, ev.tool_id, vein.proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN)
+        }
+        let abs_x = ev.dx * rt.fb_width.to_f64()
+        let abs_y = ev.dy * rt.fb_height.to_f64()
+        if !locked_any || target_surf != 0u64 {
+            state.input.pointer_x = abs_x
+            state.input.pointer_y = abs_y
+        }
+        let has_tablet_client = for ts in rt.handlers.input_ext.tablet_seats {
+            if pcid != 0u64 && ts.client_id == pcid { break true }
+        } else {
+            false
+        }
+        if pcid != 0u64 && has_tablet_client {
+            rt.handlers.input_ext.send_tablet_motion(pcid, abs_x, abs_y, tms)
+            rt.handlers.input_ext.send_tablet_pressure(pcid, ev.unaccel_dy)
+            rt.handlers.input_ext.send_tablet_distance(pcid, ev.unaccel_dx)
+            rt.handlers.input_ext.send_tablet_frame(pcid, tms)
+        } else if !locked_any || target_surf != 0u64 {
+            moved_ptr = true
+            last_ptr_tms = tms
+        }
+    } else if ev.kind == vein.backend.IN_TABLET_TIP {
+        let _ = artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
+        let target_surf = if locked_any { rt.accepted_lock_surface_id(state) } else { rt.pointer_wl_surface }
+        let pcid = rt.surface_client_id(target_surf)
+        let has_tablet_client = for ts in rt.handlers.input_ext.tablet_seats {
+            if pcid != 0u64 && ts.client_id == pcid { break true }
+        } else {
+            false
+        }
+        if pcid != 0u64 && has_tablet_client {
+            let ser = rt.next_wl_serial
+            rt.next_wl_serial += 1u32
+            rt.handlers.xdg.record_user_action_serial(ser)
+            rt.handlers.input_ext.send_tablet_tip(pcid, ev.state != 0u32, ser, tms)
+            rt.handlers.input_ext.send_tablet_frame(pcid, tms)
+        } else if !locked_any || target_surf != 0u64 {
+            rt.dispatch_pointer_button(mut state, 272u32, ev.state, tms, now_ms)
+        }
+    } else if ev.kind == vein.backend.IN_TABLET_BUTTON {
+        let _ = artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
+        let target_surf = if locked_any { rt.accepted_lock_surface_id(state) } else { rt.pointer_wl_surface }
+        let pcid = rt.surface_client_id(target_surf)
+        let has_tablet_client = for ts in rt.handlers.input_ext.tablet_seats {
+            if pcid != 0u64 && ts.client_id == pcid { break true }
+        } else {
+            false
+        }
+        if pcid != 0u64 && has_tablet_client {
+            let ser = rt.next_wl_serial
+            rt.next_wl_serial += 1u32
+            rt.handlers.xdg.record_user_action_serial(ser)
+            rt.handlers.input_ext.send_tablet_button(pcid, ser, ev.code, ev.state != 0u32, tms)
+            rt.handlers.input_ext.send_tablet_frame(pcid, tms)
+        } else if !locked_any || target_surf != 0u64 {
+            rt.dispatch_pointer_button(mut state, ev.code, ev.state, tms, now_ms)
+        }
+    }
+    moved_ptr
+}
+
 pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
     if rt.seat is .None {
         return
@@ -3476,200 +3828,14 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                     continue
                 }
                 rt.dispatch_pointer_axis(mut state, ev.kind, ev.dx, ev.dy, ev.v120_x, ev.v120_y, tms, now_ms)
-            } else if ev.kind == vein.backend.IN_GESTURE_SWIPE_BEGIN {
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                let ser = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                rt.handlers.input_ext.send_swipe_begin(pcid, ser, tms, rt.pointer_wl_surface, ev.slot.to_u32())
-            } else if ev.kind == vein.backend.IN_GESTURE_SWIPE_UPD {
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                rt.handlers.input_ext.send_swipe_update(pcid, tms, ev.dx, ev.dy)
-            } else if ev.kind == vein.backend.IN_GESTURE_SWIPE_END {
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                let ser = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                rt.handlers.input_ext.send_swipe_end(pcid, ser, tms, ev.state != 0u32)
-            } else if ev.kind == vein.backend.IN_GESTURE_PINCH_BEGIN {
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                let ser = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                rt.handlers.input_ext.send_pinch_begin(pcid, ser, tms, rt.pointer_wl_surface, ev.slot.to_u32())
-            } else if ev.kind == vein.backend.IN_GESTURE_PINCH_UPD {
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                rt.handlers.input_ext.send_pinch_update(pcid, tms, ev.dx, ev.dy, ev.unaccel_dx, ev.unaccel_dy)
-            } else if ev.kind == vein.backend.IN_GESTURE_PINCH_END {
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                let ser = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                rt.handlers.input_ext.send_pinch_end(pcid, ser, tms, ev.state != 0u32)
-            } else if ev.kind == vein.backend.IN_GESTURE_HOLD_BEGIN {
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                let ser = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                rt.handlers.input_ext.send_hold_begin(pcid, ser, tms, rt.pointer_wl_surface, ev.slot.to_u32())
-            } else if ev.kind == vein.backend.IN_GESTURE_HOLD_END {
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                let ser = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                rt.handlers.input_ext.send_hold_end(pcid, ser, tms, ev.state != 0u32)
-            } else if ev.kind == vein.backend.IN_TOUCH_DOWN {
-                let _ = artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
-                let fsurf = if rt.focused_wl_surface != 0u64 { rt.focused_wl_surface } else { rt.shell_surface_id }
-                let tx = (ev.dx * rt.fb_width.to_f64() * 256.0).to_i32()
-                let ty = (ev.dy * rt.fb_height.to_f64() * 256.0).to_i32()
-                let ser = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                rt.handlers.xdg.record_user_action_serial(ser)
-                rt.handlers.selection.note_user_serial(ser)
-                let fcid = rt.surface_client_id(fsurf)
-                for ti in 0..rt.wl_touches.len() {
-                    let t_obj = rt.wl_touches[ti]
-                    if fcid == 0u64 || rt.touch_clients.get_cloned(t_obj) == .Some(fcid) {
-                        vein.wl.post_event(t_obj, vein.proto.EV_WL_TOUCH_DOWN, [
-                            vein.wl.RawArg.uint(ser), vein.wl.RawArg.uint(tms), vein.wl.RawArg.obj(fsurf),
-                            vein.wl.RawArg.int(ev.slot), vein.wl.RawArg.fixed_raw(tx), vein.wl.RawArg.fixed_raw(ty)
-                        ], [])
-                    }
-                }
-            } else if ev.kind == vein.backend.IN_TOUCH_UP {
-                if rt.handlers.selection.dnd_active && rt.handlers.selection.dnd_is_touch {
-                    rt.handlers.selection.touch_dnd_drop()
-                }
-                let ser = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                for ti in 0..rt.wl_touches.len() {
-                    vein.wl.post_event(rt.wl_touches[ti], vein.proto.EV_WL_TOUCH_UP, [
-                        vein.wl.RawArg.uint(ser), vein.wl.RawArg.uint(tms), vein.wl.RawArg.int(ev.slot)
-                    ], [])
-                }
-            } else if ev.kind == vein.backend.IN_TOUCH_MOTION {
-                let abs_x = ev.dx * rt.fb_width.to_f64()
-                let abs_y = ev.dy * rt.fb_height.to_f64()
-                if rt.handlers.selection.dnd_active && rt.handlers.selection.dnd_is_touch {
-                    let tsurf = if rt.pointer_wl_surface != 0u64 { rt.pointer_wl_surface } else { rt.focused_wl_surface }
-                    let tcid = rt.surface_client_id(tsurf)
-                    let dser = rt.next_wl_serial
-                    rt.next_wl_serial += 1u32
-                    rt.handlers.selection.touch_dnd_motion(ev.slot, tsurf, tcid, abs_x, abs_y, tms, dser)
-                }
-                let tx = (abs_x * 256.0).to_i32()
-                let ty = (abs_y * 256.0).to_i32()
-                for ti in 0..rt.wl_touches.len() {
-                    vein.wl.post_event(rt.wl_touches[ti], vein.proto.EV_WL_TOUCH_MOTION, [
-                        vein.wl.RawArg.uint(tms), vein.wl.RawArg.int(ev.slot), vein.wl.RawArg.fixed_raw(tx), vein.wl.RawArg.fixed_raw(ty)
-                    ], [])
-                }
-            } else if ev.kind == vein.backend.IN_TOUCH_FRAME {
-                for ti in 0..rt.wl_touches.len() {
-                    vein.wl.post_event(rt.wl_touches[ti], vein.proto.EV_WL_TOUCH_FRAME, [], [])
-                }
-            } else if ev.kind == vein.backend.IN_TOUCH_CANCEL {
-                if rt.handlers.selection.dnd_active && rt.handlers.selection.dnd_is_touch {
-                    rt.handlers.selection.touch_dnd_cancel()
-                }
-                for ti in 0..rt.wl_touches.len() {
-                    vein.wl.post_event(rt.wl_touches[ti], vein.proto.EV_WL_TOUCH_CANCEL, [], [])
-                }
-            } else if ev.kind == vein.backend.IN_TABLET_PROXIMITY {
-                let _ = artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
-                if !rt.tablet_devices_registered.contains(ev.device_id) {
-                    rt.tablet_devices_registered.push(ev.device_id)
-                    let dname = li.device_name(ev.device_id)
-                    let tname = if dname.is_empty() { "Tablet ${ev.device_id}" } else { dname }
-                    rt.handlers.input_ext.add_tablet_device(ev.device_id.to_u64(), tname, "", 0u32, 0u32)
-                }
-                let t_ser = ev.tool_serial
-                let t_id = ev.tool_id
-                rt.tablet_tool_active_serial = t_ser
-                rt.tablet_tool_active_id = t_id
-                rt.handlers.input_ext.ensure_tablet_tool(t_ser, t_id, vein.proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN)
-                let abs_x = ev.dx * rt.fb_width.to_f64()
-                let abs_y = ev.dy * rt.fb_height.to_f64()
-                state.input.pointer_x = abs_x
-                state.input.pointer_y = abs_y
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                let in_prox = ev.state != 0u32
-                rt.tablet_in_proximity = in_prox
-                let ser = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                if in_prox {
-                    rt.handlers.input_ext.send_tablet_proximity_in(pcid, ser, ev.device_id.to_u64(), rt.pointer_wl_surface)
-                    rt.handlers.input_ext.send_tablet_motion(pcid, abs_x, abs_y, tms)
+            } else if is_drm_touch_gesture_tablet_kind(ev.kind) {
+                let dname = if ev.kind >= vein.backend.IN_TABLET_AXIS && ev.kind <= vein.backend.IN_TABLET_BUTTON {
+                    li.device_name(ev.device_id)
                 } else {
-                    rt.handlers.input_ext.send_tablet_proximity_out(pcid)
+                    ""
                 }
-                rt.handlers.input_ext.send_tablet_frame(pcid, tms)
-                // Pointer fallback so clients without zwp_tablet_v2 still track the stylus.
-                let has_tablet_client = for ts in rt.handlers.input_ext.tablet_seats {
-                    if ts.client_id == pcid { break true }
-                } else {
-                    false
-                }
-                if !has_tablet_client {
+                if rt.dispatch_drm_touch_gesture_tablet(mut state, ev, dname, tms, now_ms, mut last_ptr_tms) {
                     moved_ptr = true
-                    last_ptr_tms = tms
-                }
-            } else if ev.kind == vein.backend.IN_TABLET_AXIS {
-                let _ = artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
-                if !rt.tablet_devices_registered.contains(ev.device_id) {
-                    rt.tablet_devices_registered.push(ev.device_id)
-                    let dname = li.device_name(ev.device_id)
-                    let tname = if dname.is_empty() { "Tablet ${ev.device_id}" } else { dname }
-                    rt.handlers.input_ext.add_tablet_device(ev.device_id.to_u64(), tname, "", 0u32, 0u32)
-                }
-                rt.handlers.input_ext.ensure_tablet_tool(ev.tool_serial, ev.tool_id, vein.proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN)
-                let abs_x = ev.dx * rt.fb_width.to_f64()
-                let abs_y = ev.dy * rt.fb_height.to_f64()
-                state.input.pointer_x = abs_x
-                state.input.pointer_y = abs_y
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                let has_tablet_client = for ts in rt.handlers.input_ext.tablet_seats {
-                    if ts.client_id == pcid { break true }
-                } else {
-                    false
-                }
-                if has_tablet_client {
-                    rt.handlers.input_ext.send_tablet_motion(pcid, abs_x, abs_y, tms)
-                    rt.handlers.input_ext.send_tablet_pressure(pcid, ev.unaccel_dy)
-                    rt.handlers.input_ext.send_tablet_distance(pcid, ev.unaccel_dx)
-                    rt.handlers.input_ext.send_tablet_frame(pcid, tms)
-                } else {
-                    moved_ptr = true
-                    last_ptr_tms = tms
-                }
-            } else if ev.kind == vein.backend.IN_TABLET_TIP {
-                let _ = artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                let ser = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                rt.handlers.xdg.record_user_action_serial(ser)
-                let has_tablet_client = for ts in rt.handlers.input_ext.tablet_seats {
-                    if ts.client_id == pcid { break true }
-                } else {
-                    false
-                }
-                if has_tablet_client {
-                    rt.handlers.input_ext.send_tablet_tip(pcid, ev.state != 0u32, ser, tms)
-                    rt.handlers.input_ext.send_tablet_frame(pcid, tms)
-                } else {
-                    rt.dispatch_pointer_button(mut state, 272u32, ev.state, tms, now_ms)
-                }
-            } else if ev.kind == vein.backend.IN_TABLET_BUTTON {
-                let _ = artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
-                let pcid = rt.surface_client_id(rt.pointer_wl_surface)
-                let ser = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                rt.handlers.xdg.record_user_action_serial(ser)
-                let has_tablet_client = for ts in rt.handlers.input_ext.tablet_seats {
-                    if ts.client_id == pcid { break true }
-                } else {
-                    false
-                }
-                if has_tablet_client {
-                    rt.handlers.input_ext.send_tablet_button(pcid, ser, ev.code, ev.state != 0u32, tms)
-                    rt.handlers.input_ext.send_tablet_frame(pcid, tms)
-                } else {
-                    rt.dispatch_pointer_button(mut state, ev.code, ev.state, tms, now_ms)
                 }
             }
         }
@@ -7750,6 +7916,33 @@ priv fn ArteryRuntime.reject_short_wire_args(rt: ArteryRuntime, r: vein.wl.RawEv
     false
 }
 
+/// Apply `wl_pointer.set_cursor` only for the client that owns the current pointer-focus
+/// surface. Prevents unfocused background clients from replacing or hiding CRTC cursors.
+pub fn ArteryRuntime.apply_pointer_set_cursor(mut rt: ArteryRuntime, client_id: u64, csurf: u64, hx: i32, hy: i32) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys } {
+    if client_id == 0u64 || client_id != rt.surface_client_id(rt.pointer_wl_surface) {
+        return false
+    }
+    if csurf != 0u64 && rt.surface_client_id(csurf) != client_id {
+        return false
+    }
+    rt.cursor_surface_id = csurf
+    rt.cursor_hot_x = hx
+    rt.cursor_hot_y = hy
+    if rt.drm is .Some(d) {
+        if csurf == 0u64 {
+            for oi in 0..rt.drm_outputs.len() {
+                let _ = d.move_cursor(rt.drm_outputs[oi].crtc_id, 0i32, 0i32, false)
+            }
+        } else if rt.find_surface_pixels(csurf) is .Some(cpi) {
+            let csp = rt.surface_pixels[cpi]
+            for oi in 0..rt.drm_outputs.len() {
+                let _ = d.set_cursor_image(rt.drm_outputs[oi].crtc_id, csp.pixels.view_of(), csp.width, csp.height, hx, hy)
+            }
+        }
+    }
+    true
+}
+
 pub fn ArteryRuntime.dispatch_wayland_events(
     mut rt: ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -7820,6 +8013,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 if rt.touch_clients.get_cloned(k) == .Some(r.client_id) { dead_tchs.push(k) }
             }
             for dt in dead_tchs { let _ = rt.touch_clients.remove(dt) }
+            rt.clear_client_touch_slots(r.client_id)
             rt.wl_outputs.retain { pair => rt.wl_output_clients.get_cloned(pair.0) != .Some(r.client_id) }
             let dead_outs: Vec<u64> = []
             for k in rt.wl_output_clients.keys_view() {
@@ -8106,24 +8300,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             }
             if r.iface_idx == vein.proto.IFACE_WL_POINTER && r.opcode == vein.proto.REQ_WL_POINTER_SET_CURSOR {
                 if rt.reject_short_wire_args(r, 4u64) { continue }
-                let csurf = r.args[1].obj_id
-                let hx = r.args[2].i
-                let hy = r.args[3].i
-                rt.cursor_surface_id = csurf
-                rt.cursor_hot_x = hx
-                rt.cursor_hot_y = hy
-                if rt.drm is .Some(d) {
-                    if csurf == 0u64 {
-                        for oi in 0..rt.drm_outputs.len() {
-                            let _ = d.move_cursor(rt.drm_outputs[oi].crtc_id, 0i32, 0i32, false)
-                        }
-                    } else if rt.find_surface_pixels(csurf) is .Some(cpi) {
-                        let csp = rt.surface_pixels[cpi]
-                        for oi in 0..rt.drm_outputs.len() {
-                            let _ = d.set_cursor_image(rt.drm_outputs[oi].crtc_id, csp.pixels.view_of(), csp.width, csp.height, hx, hy)
-                        }
-                    }
-                }
+                let _ = rt.apply_pointer_set_cursor(r.client_id, r.args[1].obj_id, r.args[2].i, r.args[3].i)
                 continue
             }
             if r.iface_idx == vein.proto.IFACE_WL_SEAT {
@@ -11192,6 +11369,459 @@ test "push_surface_tree suppresses subsurface blur when allow_blur is false" {
         }
         assert n1 == 1u64
 
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+priv fn sec_test_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+/// Drain and parse opcodes of real Wayland wire events received on a test client socket.
+priv fn sec_test_drain_opcodes(client_fd: i32, d: vein.wl.Display) -> Vec<u32> needs { vein.VeinSys, artery.sys.ArterySys } {
+    d.flush()
+    let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+    let _ = artery.sys.ArterySys.fd_poll(client_fd, 1i32, 20i32)
+    let raw: Vec<u8> = []
+    let scratch: [u8; 8192] = [0u8; 8192]
+    loop {
+        let n = artery.sys.ArterySys.fd_read(client_fd, mut scratch, 8192u64)
+        if n <= 0i64 { break }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+    }
+    let ops: Vec<u32> = []
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let word1 = sec_test_read_u32_le(raw.view_of(), pos + 4u64)
+        let opcode = word1 & 0xffffu32
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > raw.len() { break }
+        ops.push(opcode)
+        pos += size
+    }
+    ops
+}
+
+priv fn sec_test_count_op(ops: [u32], op: u32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ops.len() {
+        if ops[i] == op { n += 1u64 }
+    }
+    n
+}
+
+priv struct SecTouchPeer {
+    client_id: u64
+    client_fd: i32
+    surf_id: u64
+    touch_id: u64
+}
+
+priv fn sec_test_add_peer(mut rt: ArteryRuntime, with_touch: bool) -> SecTouchPeer needs { vein.VeinSys, artery.sys.ArterySys } {
+    let fds: [i32; 2] = [-1i32, -1i32]
+    assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+    let cid = rt.display.create_client_fd(fds[0], vein.wl.CAP_DEFAULT)
+    assert cid != 0u64
+    let surf = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_SURFACE, 8u32)
+    assert surf != 0u64
+    rt.compositor.surfaces.insert(surf, vein.compositor.SurfaceState.new(surf, cid))
+    rt.lc.surface_has_committed_buf.insert(surf, true)
+    let touch: u64 = 0u64
+    if with_touch {
+        let t = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_TOUCH, 8u32)
+        assert t != 0u64
+        touch = t
+        rt.wl_touches.push(t)
+        rt.touch_clients.insert(t, cid)
+    }
+    SecTouchPeer { client_id: cid, client_fd: fds[1], surf_id: surf, touch_id: touch }
+}
+
+priv fn mk_sec_input_ev(kind: u32, slot: i32, dx: f64, dy: f64, st: u32) -> vein.backend.RawInputEvent {
+    vein.backend.RawInputEvent {
+        kind: kind,
+        device_id: 7u32,
+        time_usec: 100000u64,
+        code: 0u32,
+        state: st,
+        slot: slot,
+        _pad: 0u32,
+        dx: dx,
+        dy: dy,
+        unaccel_dx: 0.0,
+        unaccel_dy: 0.0,
+        v120_x: 0.0,
+        v120_y: 0.0,
+        tool_serial: 77u64,
+        tool_id: 88u64,
+    }
+}
+
+test "touch routing isolates clients by slot and drops zero-client and orphan events" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+        let rt = new_security_test_runtime()?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        let pa = sec_test_add_peer(mut rt, true)
+        let pb = sec_test_add_peer(mut rt, true)
+
+        // Zero focused/shell surface => fcid == 0 => down must be dropped, never broadcast.
+        rt.focused_wl_surface = 0u64
+        rt.shell_surface_id = 0u64
+        rt.dispatch_touch_down(mut state, 0, 10.0, 20.0, 1u32, 1u64)
+        assert rt.touch_slot_targets.is_empty()
+        assert sec_test_drain_opcodes(pa.client_fd, rt.display).is_empty()
+        assert sec_test_drain_opcodes(pb.client_fd, rt.display).is_empty()
+
+        // Touch down on client A's surface only notifies A's wl_touch and records slot ownership.
+        rt.focused_wl_surface = pa.surf_id
+        rt.dispatch_touch_down(mut state, 0, 10.0, 20.0, 2u32, 2u64)
+        let a1 = sec_test_drain_opcodes(pa.client_fd, rt.display)
+        let b1 = sec_test_drain_opcodes(pb.client_fd, rt.display)
+        assert sec_test_count_op(a1.view_of(), vein.proto.EV_WL_TOUCH_DOWN) == 1u64
+        assert sec_test_count_op(a1.view_of(), vein.proto.EV_WL_TOUCH_FRAME) == 1u64
+        assert b1.is_empty()
+        if rt.touch_slot_targets.get_cloned(0u64) is .Some((s0, c0)) {
+            assert s0 == pa.surf_id && c0 == pa.client_id
+        } else {
+            assert false
+        }
+
+        // Motion on slot 0 must only reach A, never broadcast to B.
+        rt.dispatch_touch_motion(state, 0, 15.0, 25.0, 3u32)
+        let a2 = sec_test_drain_opcodes(pa.client_fd, rt.display)
+        let b2 = sec_test_drain_opcodes(pb.client_fd, rt.display)
+        assert sec_test_count_op(a2.view_of(), vein.proto.EV_WL_TOUCH_MOTION) == 1u64
+        assert b2.is_empty()
+
+        // Second finger owned by B on slot 1 routes independently.
+        rt.focused_wl_surface = pb.surf_id
+        rt.dispatch_touch_down(mut state, 1, 30.0, 40.0, 4u32, 4u64)
+        let _ = sec_test_drain_opcodes(pa.client_fd, rt.display)
+        assert sec_test_count_op(sec_test_drain_opcodes(pb.client_fd, rt.display).view_of(), vein.proto.EV_WL_TOUCH_DOWN) == 1u64
+        rt.dispatch_touch_motion(state, 1, 33.0, 44.0, 5u32)
+        assert sec_test_drain_opcodes(pa.client_fd, rt.display).is_empty()
+        assert sec_test_count_op(sec_test_drain_opcodes(pb.client_fd, rt.display).view_of(), vein.proto.EV_WL_TOUCH_MOTION) == 1u64
+
+        // Up on slot 0 notifies only A and clears slot 0 while preserving slot 1.
+        rt.dispatch_touch_up(state, 0, 6u32)
+        assert sec_test_count_op(sec_test_drain_opcodes(pa.client_fd, rt.display).view_of(), vein.proto.EV_WL_TOUCH_UP) == 1u64
+        assert sec_test_drain_opcodes(pb.client_fd, rt.display).is_empty()
+        assert rt.touch_slot_targets.get_cloned(0u64) is .None
+        assert !rt.touch_slot_targets.is_empty()
+
+        // Orphan motion/up with no active down must not emit anything to anyone.
+        rt.dispatch_touch_motion(state, 9, 1.0, 1.0, 7u32)
+        rt.dispatch_touch_up(state, 9, 8u32)
+        assert sec_test_drain_opcodes(pa.client_fd, rt.display).is_empty()
+        assert sec_test_drain_opcodes(pb.client_fd, rt.display).is_empty()
+
+        // DRM frame/cancel only target clients with active slots; cancel clears slot map.
+        let lpf: u32 = 0u32
+        let _ = rt.dispatch_drm_touch_gesture_tablet(mut state, mk_sec_input_ev(vein.backend.IN_TOUCH_FRAME, 0, 0.0, 0.0, 0u32), "", 10u32, 10u64, mut lpf)
+        assert sec_test_drain_opcodes(pa.client_fd, rt.display).is_empty()
+        assert sec_test_count_op(sec_test_drain_opcodes(pb.client_fd, rt.display).view_of(), vein.proto.EV_WL_TOUCH_FRAME) == 1u64
+        let _ = rt.dispatch_drm_touch_gesture_tablet(mut state, mk_sec_input_ev(vein.backend.IN_TOUCH_CANCEL, 0, 0.0, 0.0, 0u32), "", 11u32, 11u64, mut lpf)
+        assert sec_test_drain_opcodes(pa.client_fd, rt.display).is_empty()
+        assert sec_test_count_op(sec_test_drain_opcodes(pb.client_fd, rt.display).view_of(), vein.proto.EV_WL_TOUCH_CANCEL) == 1u64
+        assert rt.touch_slot_targets.is_empty()
+        let _ = rt.dispatch_drm_touch_gesture_tablet(mut state, mk_sec_input_ev(vein.backend.IN_TOUCH_FRAME, 0, 0.0, 0.0, 0u32), "", 12u32, 12u64, mut lpf)
+        assert sec_test_drain_opcodes(pb.client_fd, rt.display).is_empty()
+
+        // Disconnect cleanup clears that client's slots only.
+        rt.touch_slot_targets.insert(10u64, (pa.surf_id, pa.client_id))
+        rt.touch_slot_targets.insert(11u64, (pb.surf_id, pb.client_id))
+        rt.clear_client_touch_slots(pa.client_id)
+        assert rt.touch_slot_targets.get_cloned(10u64) is .None
+        assert rt.touch_slot_targets.get_cloned(11u64) is .Some(_)
+
+        let _ = artery.sys.ArterySys.fd_close(pa.client_fd)
+        let _ = artery.sys.ArterySys.fd_close(pb.client_fd)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "DRM touch gesture and tablet lock guards and zero-pcid suppression" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+        let rt = new_security_test_runtime()?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        let pb = sec_test_add_peer(mut rt, true)
+        let pl = sec_test_add_peer(mut rt, true)
+        rt.tablet_devices_registered.push(7u32)
+
+        // Background client B owns a swipe gesture and a tablet tool.
+        let swipe_b = vein.wl.create_server_resource(pb.client_id, vein.proto.IFACE_ZWP_POINTER_GESTURE_SWIPE_V1, 3u32)
+        assert swipe_b != 0u64
+        rt.handlers.input_ext.swipe_gestures.push(vein.handlers.GestureRecord { obj_id: swipe_b, client_id: pb.client_id })
+        let tool_b = vein.wl.create_server_resource(pb.client_id, vein.proto.IFACE_ZWP_TABLET_TOOL_V2, 3u32)
+        let tool_l = vein.wl.create_server_resource(pl.client_id, vein.proto.IFACE_ZWP_TABLET_TOOL_V2, 3u32)
+        assert tool_b != 0u64 && tool_l != 0u64
+        rt.handlers.input_ext.tablet_tools.push(vein.handlers.TabletToolRecord {
+            obj_id: tool_b, client_id: pb.client_id, tablet_seat_obj_id: 100u64,
+            tool_serial: 77u64, tool_id: 88u64, tool_type: vein.proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN,
+        })
+        rt.handlers.input_ext.tablet_tools.push(vein.handlers.TabletToolRecord {
+            obj_id: tool_l, client_id: pl.client_id, tablet_seat_obj_id: 200u64,
+            tool_serial: 77u64, tool_id: 88u64, tool_type: vein.proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN,
+        })
+        rt.handlers.input_ext.tablet_seats.push(vein.handlers.TabletSeatRecord { obj_id: 100u64, client_id: pb.client_id, seat_obj_id: 1u64 })
+        rt.handlers.input_ext.tablet_seats.push(vein.handlers.TabletSeatRecord { obj_id: 200u64, client_id: pl.client_id, seat_obj_id: 1u64 })
+
+        // Unlocked gesture on B's surface reaches B (positive control).
+        rt.pointer_wl_surface = pb.surf_id
+        let lp: u32 = 0u32
+        let _ = rt.dispatch_drm_touch_gesture_tablet(mut state, mk_sec_input_ev(vein.backend.IN_GESTURE_SWIPE_BEGIN, 0, 0.0, 0.0, 0u32), "", 10u32, 10u64, mut lp)
+        assert sec_test_count_op(sec_test_drain_opcodes(pb.client_fd, rt.display).view_of(), vein.proto.EV_ZWP_POINTER_GESTURE_SWIPE_V1_BEGIN) == 1u64
+
+        // pcid == 0 (pointer_wl_surface == 0) must NOT broadcast gestures to any client.
+        rt.pointer_wl_surface = 0u64
+        let _ = rt.dispatch_drm_touch_gesture_tablet(mut state, mk_sec_input_ev(vein.backend.IN_GESTURE_SWIPE_BEGIN, 0, 0.0, 0.0, 0u32), "", 11u32, 11u64, mut lp)
+        let _ = rt.dispatch_drm_touch_gesture_tablet(mut state, mk_sec_input_ev(vein.backend.IN_GESTURE_SWIPE_UPD, 0, 1.0, 1.0, 0u32), "", 12u32, 12u64, mut lp)
+        assert sec_test_drain_opcodes(pb.client_fd, rt.display).is_empty()
+
+        // Pre-lock touch slot 1 on background B.
+        rt.focused_wl_surface = pb.surf_id
+        rt.dispatch_touch_down(mut state, 1, 20.0, 20.0, 13u32, 13u64)
+        let _ = sec_test_drain_opcodes(pb.client_fd, rt.display)
+
+        // Activate external session lock with an accepted lock surface owned by client L.
+        rt.handlers.session_lock.locked = true
+        rt.handlers.session_lock.builtin_locked = false
+        rt.handlers.session_lock.active_lock_obj = 500u64
+        rt.handlers.session_lock.active_lock_client_id = pl.client_id
+        rt.handlers.session_lock.surfaces.push(vein.handlers.LockSurfaceState {
+            obj_id: 600u64, lock_obj_id: 500u64, client_id: pl.client_id, surface_id: pl.surf_id,
+            output_id: 1u64, last_serial: 1u32, acked: true, has_buffer: true, width: 1920u32, height: 1080u32, stale: false,
+        })
+
+        // Stale pointer/keyboard focus still points at background B; gestures must be gated and tablet only to lock surface.
+        rt.pointer_wl_surface = pb.surf_id
+        let _ = rt.dispatch_drm_touch_gesture_tablet(mut state, mk_sec_input_ev(vein.backend.IN_GESTURE_SWIPE_BEGIN, 0, 0.0, 0.0, 0u32), "", 14u32, 14u64, mut lp)
+        assert sec_test_drain_opcodes(pb.client_fd, rt.display).is_empty()
+
+        // Tablet proximity out (pcid-based broadcast when pcid==0 before fix): with lock surface it goes only to L, never B.
+        let _ = rt.dispatch_drm_touch_gesture_tablet(mut state, mk_sec_input_ev(vein.backend.IN_TABLET_PROXIMITY, 0, 0.5, 0.5, 1u32), "", 15u32, 15u64, mut lp)
+        let b_tab = sec_test_drain_opcodes(pb.client_fd, rt.display)
+        let l_tab = sec_test_drain_opcodes(pl.client_fd, rt.display)
+        assert sec_test_count_op(b_tab.view_of(), vein.proto.EV_ZWP_TABLET_TOOL_V2_MOTION) == 0u64
+        assert sec_test_count_op(b_tab.view_of(), vein.proto.EV_ZWP_TABLET_TOOL_V2_FRAME) == 0u64
+        assert sec_test_count_op(l_tab.view_of(), vein.proto.EV_ZWP_TABLET_TOOL_V2_MOTION) >= 1u64
+
+        // Touch down while locked targets accepted lock surface client L only.
+        let _ = rt.dispatch_drm_touch_gesture_tablet(mut state, mk_sec_input_ev(vein.backend.IN_TOUCH_DOWN, 2, 0.25, 0.25, 0u32), "", 16u32, 16u64, mut lp)
+        assert sec_test_count_op(sec_test_drain_opcodes(pl.client_fd, rt.display).view_of(), vein.proto.EV_WL_TOUCH_DOWN) == 1u64
+        assert sec_test_drain_opcodes(pb.client_fd, rt.display).is_empty()
+        if rt.touch_slot_targets.get_cloned(2u64) is .Some((s2, c2)) {
+            assert s2 == pl.surf_id && c2 == pl.client_id
+        } else {
+            assert false
+        }
+
+        // Pre-lock slot 1 on background B must NOT receive motion while locked; up clears slot without delivery.
+        rt.dispatch_touch_motion(state, 1, 30.0, 30.0, 17u32)
+        assert sec_test_drain_opcodes(pb.client_fd, rt.display).is_empty()
+        rt.dispatch_touch_up(state, 1, 18u32)
+        assert sec_test_drain_opcodes(pb.client_fd, rt.display).is_empty()
+        assert rt.touch_slot_targets.get_cloned(1u64) is .None
+
+        // Zero pcid tablet suppression while unlocked: clear lock and pointer surface.
+        rt.handlers.session_lock.locked = false
+        rt.handlers.session_lock.surfaces.clear()
+        rt.pointer_wl_surface = 0u64
+        let _ = rt.dispatch_drm_touch_gesture_tablet(mut state, mk_sec_input_ev(vein.backend.IN_TABLET_PROXIMITY, 0, 0.4, 0.4, 0u32), "", 19u32, 19u64, mut lp)
+        assert sec_test_count_op(sec_test_drain_opcodes(pb.client_fd, rt.display).view_of(), vein.proto.EV_ZWP_TABLET_TOOL_V2_PROXIMITY_OUT) == 0u64
+
+        let _ = artery.sys.ArterySys.fd_close(pb.client_fd)
+        let _ = artery.sys.ArterySys.fd_close(pl.client_fd)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "Mod4 grabs and non-lock axis scroll are blocked while locked" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+        let rt = new_security_test_runtime()?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        let pa = sec_test_add_peer(mut rt, false)
+        let pl = sec_test_add_peer(mut rt, false)
+
+        let vid = state.views.insert(pa.surf_id, false, .None)
+        state.stack_order.push(vid)
+        if state.views.find_index(vid) is .Some(vidx) {
+            state.views.items[vidx].mapped = true
+            state.views.items[vidx].visible = true
+            state.views.items[vidx].minimized = false
+            state.views.items[vidx].box_rect.x = 0i32
+            state.views.items[vidx].box_rect.y = 0i32
+            state.views.items[vidx].box_rect.width = 800i32
+            state.views.items[vidx].box_rect.height = 600i32
+        }
+        state.input.pointer_x = 100.0
+        state.input.pointer_y = 100.0
+        state.input.modifiers = artery.input.binding.MOD_LOGO
+
+        // Unlocked Mod4+Left initiates a move grab (kind 1).
+        rt.dispatch_pointer_button(mut state, 272u32, 1u32, 10u32, 10u64)
+        assert rt.interactive_grab_kind == 1u32
+        rt.interactive_grab_kind = 0u32
+        // Unlocked Mod4+Right initiates a resize grab (kind 2).
+        rt.dispatch_pointer_button(mut state, 273u32, 1u32, 11u32, 11u64)
+        assert rt.interactive_grab_kind == 2u32
+        rt.interactive_grab_kind = 0u32
+
+        // Builtin lock blocks move/resize grabs.
+        state.lock_power.locked = true
+        rt.dispatch_pointer_button(mut state, 272u32, 1u32, 12u32, 12u64)
+        assert rt.interactive_grab_kind == 0u32
+        rt.dispatch_pointer_button(mut state, 273u32, 1u32, 13u32, 13u64)
+        assert rt.interactive_grab_kind == 0u32
+
+        // External session lock also blocks grabs (and empty-desktop pan).
+        state.lock_power.locked = false
+        rt.handlers.session_lock.locked = true
+        state.input.pointer_x = 1500.0
+        state.input.pointer_y = 900.0
+        rt.dispatch_pointer_button(mut state, 272u32, 1u32, 14u32, 14u64)
+        assert rt.interactive_grab_kind == 0u32
+        rt.handlers.session_lock.locked = false
+        state.input.modifiers = 0u32
+
+        // Axis scroll: real wl_pointer for client A and lock client L.
+        let ptr_a = vein.wl.create_server_resource(pa.client_id, vein.proto.IFACE_WL_POINTER, 8u32)
+        let ptr_l = vein.wl.create_server_resource(pl.client_id, vein.proto.IFACE_WL_POINTER, 8u32)
+        rt.wl_pointers.push(ptr_a)
+        rt.wl_pointers.push(ptr_l)
+        rt.ptr_clients.insert(ptr_a, pa.client_id)
+        rt.ptr_clients.insert(ptr_l, pl.client_id)
+        rt.pointer_wl_surface = pa.surf_id
+
+        // Unlocked axis reaches client A (positive control).
+        rt.dispatch_pointer_axis(mut state, vein.backend.IN_POINTER_AXIS_WHEEL, 0.0, 15.0, 0.0, 120.0, 20u32, 20u64)
+        assert sec_test_count_op(sec_test_drain_opcodes(pa.client_fd, rt.display).view_of(), vein.proto.EV_WL_POINTER_AXIS) >= 1u64
+
+        // Builtin lock with shell surface owned by L: stale pointer_wl_surface (A) gets no scroll; lock surface client L gets it.
+        state.lock_power.locked = true
+        rt.shell_surface_id = pl.surf_id
+        rt.dispatch_pointer_axis(mut state, vein.backend.IN_POINTER_AXIS_WHEEL, 0.0, 15.0, 0.0, 120.0, 21u32, 21u64)
+        assert sec_test_count_op(sec_test_drain_opcodes(pa.client_fd, rt.display).view_of(), vein.proto.EV_WL_POINTER_AXIS) == 0u64
+        assert sec_test_count_op(sec_test_drain_opcodes(pl.client_fd, rt.display).view_of(), vein.proto.EV_WL_POINTER_AXIS) >= 1u64
+
+        // Locked with no accepted lock surface: nobody receives axis scroll.
+        rt.shell_surface_id = 0u64
+        rt.dispatch_pointer_axis(mut state, vein.backend.IN_POINTER_AXIS_WHEEL, 0.0, 15.0, 0.0, 120.0, 22u32, 22u64)
+        assert sec_test_drain_opcodes(pa.client_fd, rt.display).is_empty()
+        assert sec_test_drain_opcodes(pl.client_fd, rt.display).is_empty()
+
+        let _ = artery.sys.ArterySys.fd_close(pa.client_fd)
+        let _ = artery.sys.ArterySys.fd_close(pl.client_fd)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "injected portal batch tail and remote clipboard selection are blocked when locked" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
+        let rt = new_security_test_runtime()?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+
+        // Mid-batch Lock keybind (KEY_L = evdev 38 -> "l") locks on event 0; tail motion/touch must be dropped.
+        state.input.bindings.push(artery.input.binding.Binding {
+            modifiers: 0u32, keysym: "l", action: artery.input.binding.Action.Lock,
+        })
+        state.input.pointer_x = 100.0
+        state.input.pointer_y = 100.0
+        rt.dbus_state.pending_injected_inputs.push(artery.runtime_dbus.PortalInjectedInput.KeyboardKeycode { keycode: 38u32, pressed: true })
+        rt.dbus_state.pending_injected_inputs.push(artery.runtime_dbus.PortalInjectedInput.PointerMotionAbsolute { stream_id: 1u32, x: 1500.0, y: 1400.0 })
+        rt.dbus_state.pending_injected_inputs.push(artery.runtime_dbus.PortalInjectedInput.TouchDown { stream_id: 1u32, slot: 0u32, x: 100.0, y: 100.0 })
+        rt.dispatch_injected_portal_inputs(mut state, 1000u64)
+        assert state.lock_power.locked
+        assert state.input.pointer_x < 1000.0
+        assert state.input.pointer_y < 1000.0
+        assert rt.touch_slot_targets.is_empty()
+
+        // Positive control: unlocked batch tail motion does execute.
+        state.lock_power.locked = false
+        state.input.bindings.clear()
+        rt.dbus_state.pending_injected_inputs.push(artery.runtime_dbus.PortalInjectedInput.PointerMotionAbsolute { stream_id: 1u32, x: 1200.0, y: 1300.0 })
+        rt.dispatch_injected_portal_inputs(mut state, 1010u64)
+        assert state.input.pointer_x > 1000.0
+        assert state.input.pointer_y > 1000.0
+
+        // Remote portal clipboard selection is skipped while locked, applied when unlocked.
+        rt.dbus_state.pending_remote_clip_mimes = ["text/plain"]
+        rt.dbus_state.pending_remote_clip_bytes = [104u8, 105u8]
+        rt.dbus_state.pending_remote_clip_ready = true
+        rt.last_portals_locked = true
+        rt.apply_remote_portal_selection()
+        assert rt.lc.internal_clip_bytes.is_empty()
+        assert rt.dbus_state.pending_remote_clip_ready
+
+        // Also gated by external session_lock.locked on handlers and portal lock state.
+        rt.last_portals_locked = false
+        rt.handlers.session_lock.locked = true
+        rt.apply_remote_portal_selection()
+        assert rt.lc.internal_clip_bytes.is_empty()
+        rt.handlers.session_lock.locked = false
+        rt.dbus_state.rd_portal.locked = true
+        rt.apply_remote_portal_selection()
+        assert rt.lc.internal_clip_bytes.is_empty()
+
+        rt.dbus_state.rd_portal.locked = false
+        rt.apply_remote_portal_selection()
+        assert rt.lc.internal_clip_bytes.is_empty()
+
+        rt.dbus_state.input_capture.locked = false
+        rt.apply_remote_portal_selection()
+        assert rt.lc.internal_clip_bytes.len() == 2u64
+        assert !rt.dbus_state.pending_remote_clip_ready
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "set_cursor requires focused pointer client and cursor surface ownership" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+        let rt = new_security_test_runtime()?
+        let pa = sec_test_add_peer(mut rt, false)
+        let pb = sec_test_add_peer(mut rt, false)
+        rt.pointer_wl_surface = pa.surf_id
+        rt.cursor_surface_id = pa.surf_id
+        rt.cursor_hot_x = 1i32
+        rt.cursor_hot_y = 2i32
+
+        // Unfocused background client cannot hide cursor or replace cursor image.
+        assert !rt.apply_pointer_set_cursor(pb.client_id, 0u64, 0i32, 0i32)
+        assert !rt.apply_pointer_set_cursor(pb.client_id, pb.surf_id, 5i32, 6i32)
+        assert !rt.apply_pointer_set_cursor(0u64, pb.surf_id, 5i32, 6i32)
+        assert rt.cursor_surface_id == pa.surf_id
+        assert rt.cursor_hot_x == 1i32 && rt.cursor_hot_y == 2i32
+
+        // Focused client cannot set another client's surface as cursor.
+        assert !rt.apply_pointer_set_cursor(pa.client_id, pb.surf_id, 7i32, 8i32)
+        assert rt.cursor_surface_id == pa.surf_id
+
+        // Focused client can set its own cursor and clear it (NULL).
+        assert rt.apply_pointer_set_cursor(pa.client_id, pa.surf_id, 7i32, 8i32)
+        assert rt.cursor_surface_id == pa.surf_id
+        assert rt.cursor_hot_x == 7i32 && rt.cursor_hot_y == 8i32
+        assert rt.apply_pointer_set_cursor(pa.client_id, 0u64, 0i32, 0i32)
+        assert rt.cursor_surface_id == 0u64
+
+        // When pointer focus moves to B, A is now rejected and B accepted.
+        rt.pointer_wl_surface = pb.surf_id
+        assert !rt.apply_pointer_set_cursor(pa.client_id, pa.surf_id, 0i32, 0i32)
+        assert rt.apply_pointer_set_cursor(pb.client_id, pb.surf_id, 3i32, 4i32)
+        assert rt.cursor_surface_id == pb.surf_id
+
+        let _ = artery.sys.ArterySys.fd_close(pa.client_fd)
+        let _ = artery.sys.ArterySys.fd_close(pb.client_fd)
         rt.event_loop.destroy()
         rt.display.destroy()
     }
