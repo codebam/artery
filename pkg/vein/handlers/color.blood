@@ -11,6 +11,8 @@ pub const MIN_LUMINANCE_0001_CDM2: u32 = 2000u32
 pub const PQ_PEAK_CDM2: u32 = 10000u32
 pub const HLG_PEAK_CDM2: u32 = 1000u32
 pub const SDR_REF_WHITE_CDM2: u32 = 80u32
+pub const COLOR_SDR_IDENTITY: u32 = 1u32
+pub const COLOR_HDR_IDENTITY: u32 = 2u32
 
 @derive(Copy, Eq, Show)
 pub enum ImageDescKind {
@@ -113,13 +115,14 @@ pub struct ColorState {
     pub surface_outputs: Map<u64, u64> = Map.new()
     pub pending_surface_unsets: Set<u64> = Set.new()
     pub pending_repr_unsets: Set<u64> = Set.new()
-    pub sdr_identity: u32 = 0u32
-    pub hdr_identity: u32 = 0u32
+    pub sdr_identity: u32 = COLOR_SDR_IDENTITY
+    pub hdr_identity: u32 = COLOR_HDR_IDENTITY
+    pub display_handle: u64 = 0u64
 }
 
 pub fn ColorState.new() -> ColorState {
     ColorState {
-        next_identity: 1u32,
+        next_identity: 3u32,
         descriptions: [],
         creators: [],
         surfaces: [],
@@ -133,29 +136,30 @@ pub fn ColorState.new() -> ColorState {
         surface_outputs: Map.new(),
         pending_surface_unsets: Set.new(),
         pending_repr_unsets: Set.new(),
-        sdr_identity: 0u32,
-        hdr_identity: 0u32,
+        sdr_identity: COLOR_SDR_IDENTITY,
+        hdr_identity: COLOR_HDR_IDENTITY,
+        display_handle: 0u64,
     }
 }
 
 priv fn ColorState.alloc_identity(mut s: ColorState) -> u32 {
-    if s.next_identity == 0u32 {
-        s.next_identity = 1u32
+    if s.next_identity < 3u32 {
+        s.next_identity = 3u32
     }
     let id = s.next_identity
-    s.next_identity = if id == 0xffffffffu32 { 1u32 } else { id + 1u32 }
+    s.next_identity = if id >= 0xfffffffeu32 { 3u32 } else { id + 1u32 }
     id
 }
 
 priv fn ColorState.ensure_desc_identity(mut s: ColorState, is_hdr: bool) -> u32 {
     if is_hdr {
         if s.hdr_identity == 0u32 {
-            s.hdr_identity = s.alloc_identity()
+            s.hdr_identity = COLOR_HDR_IDENTITY
         }
         return s.hdr_identity
     }
     if s.sdr_identity == 0u32 {
-        s.sdr_identity = s.alloc_identity()
+        s.sdr_identity = COLOR_SDR_IDENTITY
     }
     s.sdr_identity
 }
@@ -182,6 +186,9 @@ pub fn ColorState.is_output_hdr(s: ColorState, output_id: u64) -> bool {
 pub fn ColorState.set_output_hdr(mut s: ColorState, output_id: u64, enabled: bool) needs { vein.VeinSys } {
     let prev = s.output_hdr.get_cloned(output_id) ?? false
     s.output_hdr.insert(output_id, enabled)
+    if s.display_handle != 0u64 && output_id != 0u64 {
+        vein.VeinSys.wl_set_output_hdr(s.display_handle, output_id, if enabled { 1u32 } else { 0u32 })
+    }
     let id = s.ensure_desc_identity(enabled)
     s.output_desc_identity.insert(output_id, id)
     if prev != enabled {
@@ -192,6 +199,9 @@ pub fn ColorState.set_output_hdr(mut s: ColorState, output_id: u64, enabled: boo
 pub fn ColorState.set_surface_output(mut s: ColorState, surface_id: u64, output_id: u64) needs { vein.VeinSys } {
     let prev_oid = s.surface_outputs.get_cloned(surface_id) ?? 0u64
     s.surface_outputs.insert(surface_id, output_id)
+    if surface_id != 0u64 {
+        vein.VeinSys.wl_set_surface_output(surface_id, output_id)
+    }
     if prev_oid == output_id { return }
     let id = s.output_identity(output_id)
     for i in 0..s.feedback_surfaces.len() {
@@ -286,6 +296,19 @@ pub fn ColorState.surface_is_hdr(s: ColorState, surface_id: u64) -> bool {
         }
     }
     false
+}
+
+/// Returns true iff the surface's committed description matches HDR10 (BT.2020 + ST.2084 PQ)
+/// directly with no color-space conversion required.
+pub fn ColorState.surface_is_exact_hdr10(s: ColorState, surface_id: u64) -> bool {
+    let cd = s.surface_color_description(surface_id)
+    cd.transfer() == .Pq && cd.primaries() == .Bt2020
+}
+
+/// Returns true iff the surface's committed description is plain SDR sRGB (or unspecified).
+pub fn ColorState.surface_is_exact_srgb(s: ColorState, surface_id: u64) -> bool {
+    let cd = s.surface_color_description(surface_id)
+    cd.transfer() == .Srgb && cd.primaries() == .Srgb
 }
 
 /// Convert a surface's committed `wp_color_management_surface_v1` image description to `vein.render.ColorDescription`.
@@ -803,18 +826,21 @@ priv fn ColorState.emit_failed_desc(mut s: ColorState, obj_id: u64, client_id: u
         client_id,
         has_stated_luminances: false,
     })
-    let payload: Vec<u8> = []
-    let msg_arg = color_push_str(mut payload, reason)
-    vein.wl.post_event(
-        obj_id,
-        vein.proto.EV_WP_IMAGE_DESCRIPTION_V1_FAILED,
-        [vein.wl.RawArg.uint(cause), msg_arg],
-        payload.view_of(),
-    )
+    if vein.VeinSys.wl_obj_color_id(obj_id) == 0u32 {
+        let payload: Vec<u8> = []
+        let msg_arg = color_push_str(mut payload, reason)
+        vein.wl.post_event(
+            obj_id,
+            vein.proto.EV_WP_IMAGE_DESCRIPTION_V1_FAILED,
+            [vein.wl.RawArg.uint(cause), msg_arg],
+            payload.view_of(),
+        )
+    }
 }
 
 priv fn ColorState.make_output_desc(mut s: ColorState, obj_id: u64, client_id: u64, is_hdr: bool) -> u32 needs { vein.VeinSys } {
-    let id = s.ensure_desc_identity(is_hdr)
+    let sync_id = vein.VeinSys.wl_obj_color_id(obj_id)
+    let id = if sync_id != 0u32 && sync_id != 0xffffffffu32 { sync_id } else { s.ensure_desc_identity(is_hdr) }
     if is_hdr {
         s.descriptions.push(ImageDescription {
             obj_id,
@@ -849,7 +875,9 @@ priv fn ColorState.make_output_desc(mut s: ColorState, obj_id: u64, client_id: u
             has_stated_luminances: false,
         })
     }
-    ColorState.emit_ready(obj_id, id)
+    if sync_id == 0u32 {
+        ColorState.emit_ready(obj_id, id)
+    }
     id
 }
 
@@ -891,7 +919,8 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 has_luminances: false,
             })
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_WINDOWS_SCRGB {
-            let id = s.alloc_identity()
+            let sync_id = vein.VeinSys.wl_obj_color_id(r.new_obj_id)
+            let id = if sync_id != 0u32 && sync_id != 0xffffffffu32 { sync_id } else { s.alloc_identity() }
             s.descriptions.push(ImageDescription {
                 obj_id: r.new_obj_id,
                 kind: .WindowsScrgb,
@@ -905,9 +934,12 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 client_id: r.client_id,
                 has_stated_luminances: false,
             })
-            ColorState.emit_ready(r.new_obj_id, id)
+            if sync_id == 0u32 {
+                ColorState.emit_ready(r.new_obj_id, id)
+            }
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_WINDOWS_BT2100 {
-            let id = s.alloc_identity()
+            let sync_id = vein.VeinSys.wl_obj_color_id(r.new_obj_id)
+            let id = if sync_id != 0u32 && sync_id != 0xffffffffu32 { sync_id } else { s.alloc_identity() }
             s.descriptions.push(ImageDescription {
                 obj_id: r.new_obj_id,
                 kind: .WindowsBt2100,
@@ -921,7 +953,9 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 client_id: r.client_id,
                 has_stated_luminances: false,
             })
-            ColorState.emit_ready(r.new_obj_id, id)
+            if sync_id == 0u32 {
+                ColorState.emit_ready(r.new_obj_id, id)
+            }
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_IMAGE_DESCRIPTION {
             s.emit_failed_desc(
                 r.new_obj_id,
@@ -1036,7 +1070,8 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                     s.record_error(r.obj_id, vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INCOMPLETE_SET, "missing tf or primaries")
                     return true
                 }
-                let id = s.alloc_identity()
+                let sync_id = vein.VeinSys.wl_obj_color_id(r.new_obj_id)
+                let id = if sync_id != 0u32 && sync_id != 0xffffffffu32 { sync_id } else { s.alloc_identity() }
                 let has_lum = s.creators[i].has_luminances
                 let min_l = s.creators[i].min_lum_0001
                 let max_l = if has_lum {
@@ -1065,7 +1100,9 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                     has_stated_luminances: has_lum,
                 })
                 s.creators.retain { c => c.obj_id != r.obj_id }
-                ColorState.emit_ready(r.new_obj_id, id)
+                if sync_id == 0u32 {
+                    ColorState.emit_ready(r.new_obj_id, id)
+                }
                 vein.wl.destroy_resource(r.obj_id)
             }
             return true

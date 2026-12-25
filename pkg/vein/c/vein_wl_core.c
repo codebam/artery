@@ -32,6 +32,60 @@ typedef struct {
 
 #define MAX_DISPATCH_TL_SNAPS 64u
 #define MAX_OUTPUT_DESCS      16u
+#define MAX_COLOR_CREATORS    128u
+#define MAX_COLOR_DESCS       512u
+#define VEIN_MAX_DMABUF_FORMATS 512u
+#define VEIN_COLOR_SYNC_RING  256u
+
+typedef struct {
+    uint64_t obj_id;
+    uint32_t sync_id;
+} VeinColorSyncEntry;
+
+static VeinColorSyncEntry g_color_sync_ring[VEIN_COLOR_SYNC_RING];
+static uint32_t g_color_sync_head = 0u;
+
+static void color_record_sync_id(uint64_t obj_id, uint32_t sync_id) {
+    if (obj_id == 0u || sync_id == 0u) return;
+    g_color_sync_ring[g_color_sync_head % VEIN_COLOR_SYNC_RING].obj_id = obj_id;
+    g_color_sync_ring[g_color_sync_head % VEIN_COLOR_SYNC_RING].sync_id = sync_id;
+    g_color_sync_head++;
+}
+
+#define VEIN_COLOR_ID_SDR     1u
+#define VEIN_COLOR_ID_HDR     2u
+#define VEIN_COLOR_KIND_PARAM 0u
+#define VEIN_COLOR_KIND_SCRGB 1u
+#define VEIN_COLOR_KIND_BT2100 2u
+#define VEIN_COLOR_KIND_OUT_HDR 3u
+#define VEIN_COLOR_KIND_OUT_SDR 4u
+
+typedef struct {
+    uint64_t obj_id;
+    uint32_t tf_named;
+    uint32_t primaries_named;
+    uint32_t min_lum_0001;
+    uint32_t max_lum;
+    uint32_t ref_white;
+    uint8_t  has_tf;
+    uint8_t  has_primaries;
+    uint8_t  has_luminances;
+    uint8_t  in_use;
+} VeinColorCreatorSlot;
+
+typedef struct {
+    uint64_t obj_id;
+    uint32_t identity;
+    uint32_t primaries_named;
+    uint32_t tf_named;
+    uint32_t min_lum_0001;
+    uint32_t max_lum;
+    uint32_t ref_white;
+    uint8_t  kind;
+    uint8_t  ready;
+    uint8_t  has_stated_luminances;
+    uint8_t  in_use;
+} VeinColorDescSlot;
 
 typedef struct {
     uint64_t output_id;
@@ -46,6 +100,7 @@ typedef struct {
     char     name[64];
     char     desc[128];
     uint8_t  in_use;
+    uint8_t  is_hdr;
 } VeinOutputDesc;
 
 typedef struct {
@@ -75,10 +130,13 @@ typedef struct {
     uint32_t dmabuf_table_size;
     uint64_t dmabuf_main_dev;
     uint32_t dmabuf_num_formats;
-    uint16_t dmabuf_linear_indices[128];
+    uint16_t dmabuf_linear_indices[VEIN_MAX_DMABUF_FORMATS];
     uint32_t dmabuf_linear_count;
     VeinOutputDesc outputs[MAX_OUTPUT_DESCS];
     ToplevelSnap snaps[MAX_DISPATCH_TL_SNAPS];
+    uint32_t color_next_id;
+    VeinColorCreatorSlot color_creators[MAX_COLOR_CREATORS];
+    VeinColorDescSlot color_descs[MAX_COLOR_DESCS];
 } DispSlot;
 
 typedef struct {
@@ -104,6 +162,9 @@ typedef struct {
     uint8_t  suppress_destroy_ev;
     uint64_t window_id;
     uint64_t output_id;
+    uint64_t color_target_id;
+    uint32_t color_sync_id;
+    uint8_t  color_output_valid;
     uint32_t tl_state_mask;
 } ObjSlot;
 
@@ -267,10 +328,386 @@ static void on_client_created(struct wl_listener *listener, void *data) {
     find_or_register_client(disp_idx, client);
 }
 
+static void color_cleanup_obj(DispSlot *d, uint64_t oid) {
+    if (!d || oid == 0u) return;
+    for (uint32_t i = 0; i < MAX_COLOR_CREATORS; i++) {
+        if (d->color_creators[i].in_use && d->color_creators[i].obj_id == oid) {
+            d->color_creators[i].in_use = 0u;
+            d->color_creators[i].obj_id = 0u;
+        }
+    }
+    for (uint32_t i = 0; i < MAX_COLOR_DESCS; i++) {
+        if (d->color_descs[i].in_use && d->color_descs[i].obj_id == oid) {
+            d->color_descs[i].in_use = 0u;
+            d->color_descs[i].obj_id = 0u;
+        }
+    }
+}
+
+static uint32_t color_alloc_id(DispSlot *d) {
+    if (d->color_next_id < 3u) d->color_next_id = 3u;
+    uint32_t id = d->color_next_id;
+    d->color_next_id = (id >= 0xfffffffeu) ? 3u : (id + 1u);
+    return id;
+}
+
+static uint8_t color_output_is_hdr(const DispSlot *d, uint64_t output_id) {
+    if (!d) return 0u;
+    if (output_id != 0u) {
+        const VeinOutputDesc *od = find_output_desc(d, output_id);
+        return od ? od->is_hdr : 0u;
+    }
+    for (uint32_t i = 0; i < MAX_OUTPUT_DESCS; i++) {
+        if (d->outputs[i].in_use && d->outputs[i].is_hdr) return 1u;
+    }
+    return 0u;
+}
+
+static int color_tf_supported(uint32_t tf, uint32_t ver) {
+    if (tf == 5u || tf == 2u || tf == 3u || tf == 11u || tf == 13u) return 1;
+    if (ver >= 2u) return tf == 14u;
+    return (tf == 9u || tf == 10u);
+}
+
+static int color_primaries_supported(uint32_t p) {
+    return (p == 1u || p == 6u || p == 9u || p == 10u);
+}
+
+static void color_primaries_ppm(uint32_t prim, int32_t out[8]) {
+    if (prim == 6u) { // BT.2020
+        int32_t v[8] = { 708000, 292000, 170000, 797000, 131000, 46000, 312700, 329000 };
+        memcpy(out, v, sizeof(v));
+    } else if (prim == 9u) { // Display P3
+        int32_t v[8] = { 680000, 320000, 265000, 690000, 150000, 60000, 312700, 329000 };
+        memcpy(out, v, sizeof(v));
+    } else if (prim == 10u) { // Adobe RGB
+        int32_t v[8] = { 640000, 330000, 210000, 710000, 150000, 60000, 312700, 329000 };
+        memcpy(out, v, sizeof(v));
+    } else { // sRGB / BT.709
+        int32_t v[8] = { 640000, 330000, 300000, 600000, 150000, 60000, 312700, 329000 };
+        memcpy(out, v, sizeof(v));
+    }
+}
+
+static VeinColorDescSlot *color_alloc_desc(DispSlot *d, uint64_t obj_id) {
+    int free_idx = -1;
+    for (uint32_t i = 0; i < MAX_COLOR_DESCS; i++) {
+        if (d->color_descs[i].in_use && d->color_descs[i].obj_id == obj_id) {
+            return &d->color_descs[i];
+        }
+        if (!d->color_descs[i].in_use && free_idx < 0) free_idx = (int)i;
+    }
+    if (free_idx < 0) free_idx = 0;
+    memset(&d->color_descs[free_idx], 0, sizeof(VeinColorDescSlot));
+    d->color_descs[free_idx].in_use = 1u;
+    d->color_descs[free_idx].obj_id = obj_id;
+    return &d->color_descs[free_idx];
+}
+
+static VeinColorDescSlot *color_find_desc(DispSlot *d, uint64_t obj_id) {
+    for (uint32_t i = 0; i < MAX_COLOR_DESCS; i++) {
+        if (d->color_descs[i].in_use && d->color_descs[i].obj_id == obj_id) {
+            return &d->color_descs[i];
+        }
+    }
+    return NULL;
+}
+
+static VeinColorCreatorSlot *color_find_creator(DispSlot *d, uint64_t obj_id) {
+    for (uint32_t i = 0; i < MAX_COLOR_CREATORS; i++) {
+        if (d->color_creators[i].in_use && d->color_creators[i].obj_id == obj_id) {
+            return &d->color_creators[i];
+        }
+    }
+    return NULL;
+}
+
+static void color_emit_ready(struct wl_resource *res, uint32_t identity) {
+    if (!res) return;
+    if (wl_resource_get_version(res) >= 2) {
+        wl_resource_post_event(res, 2u, 0u, identity); // ready2(hi, lo)
+    } else {
+        wl_resource_post_event(res, 1u, identity); // ready(id)
+    }
+}
+
+static void color_emit_output_desc(DispSlot *d, uint64_t desc_oid, uint8_t is_hdr) {
+    ObjSlot *dos = get_obj(desc_oid);
+    if (!dos || !dos->wl) return;
+    uint32_t id = is_hdr ? VEIN_COLOR_ID_HDR : VEIN_COLOR_ID_SDR;
+    VeinColorDescSlot *slot = color_alloc_desc(d, desc_oid);
+    slot->identity = id;
+    slot->ready = 1u;
+    slot->has_stated_luminances = 0u;
+    slot->min_lum_0001 = 2000u;
+    if (is_hdr) {
+        slot->kind = VEIN_COLOR_KIND_OUT_HDR;
+        slot->primaries_named = 6u;  // BT.2020
+        slot->tf_named = 11u;        // ST2084_PQ
+        slot->max_lum = 1000u;
+        slot->ref_white = 203u;
+    } else {
+        slot->kind = VEIN_COLOR_KIND_OUT_SDR;
+        slot->primaries_named = 1u;  // sRGB
+        slot->tf_named = (wl_resource_get_version(dos->wl) >= 2) ? 14u : 9u;
+        slot->max_lum = 80u;
+        slot->ref_white = 80u;
+    }
+    dos->color_sync_id = id;
+    color_record_sync_id(desc_oid, id);
+    color_emit_ready(dos->wl, id);
+}
+
+// Synchronously emit wp_color_manager_v1 ready/failed/info replies inside
+// vein_wl_dispatcher BEFORE libwayland's synchronous wl_display.sync can
+// overtake them during wl_display_roundtrip().
+// Returns 1 if the request was completely handled in C (error or info-only)
+// and should NOT be forwarded to Blood.
+static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res,
+                               uint32_t iface_idx, uint32_t opcode, const VeinWlEvent *ev) {
+    if (iface_idx == VEIN_IFACE_wp_color_manager_v1) {
+        if (opcode == 1u && ev->new_obj_id != 0u) { // get_output(id, output)
+            ObjSlot *co = get_obj(ev->new_obj_id);
+            ObjSlot *wl_out = (ev->arg_count >= 2u) ? get_obj(ev->args[1].obj_id) : NULL;
+            if (co) {
+                if (wl_out && wl_out->iface_idx == VEIN_IFACE_wl_output) {
+                    co->output_id = wl_out->output_id;
+                    co->color_output_valid = (wl_out->output_id == 0u || find_output_desc(d, wl_out->output_id) != NULL) ? 1u : 0u;
+                } else {
+                    co->output_id = 0u;
+                    co->color_output_valid = 0u;
+                }
+            }
+            return 0;
+        }
+        if (opcode == 3u && ev->new_obj_id != 0u) { // get_surface_feedback(id, surface)
+            ObjSlot *fb = get_obj(ev->new_obj_id);
+            if (fb && ev->arg_count >= 2u) {
+                fb->color_target_id = ev->args[1].obj_id;
+            }
+            return 0;
+        }
+        if (opcode == 4u) { // create_icc_creator -> unsupported_feature
+            wl_resource_post_error(res, 0u, "icc_v2_v4 is unsupported");
+            return 1;
+        }
+        if (opcode == 5u && ev->new_obj_id != 0u) { // create_parametric_creator(obj)
+            int free_idx = -1;
+            for (uint32_t i = 0; i < MAX_COLOR_CREATORS; i++) {
+                if (!d->color_creators[i].in_use) { free_idx = (int)i; break; }
+            }
+            if (free_idx >= 0) {
+                VeinColorCreatorSlot *cr = &d->color_creators[free_idx];
+                memset(cr, 0, sizeof(*cr));
+                cr->in_use = 1u;
+                cr->obj_id = ev->new_obj_id;
+                cr->min_lum_0001 = 2000u;
+                cr->max_lum = 1000u;
+                cr->ref_white = 203u;
+            }
+            return 0;
+        }
+        if ((opcode == 6u || opcode == 8u) && ev->new_obj_id != 0u) { // create_windows_scrgb / bt2100
+            ObjSlot *dos = get_obj(ev->new_obj_id);
+            if (dos && dos->wl) {
+                uint32_t id = color_alloc_id(d);
+                VeinColorDescSlot *slot = color_alloc_desc(d, ev->new_obj_id);
+                slot->identity = id;
+                slot->ready = 1u;
+                slot->has_stated_luminances = 0u;
+                slot->min_lum_0001 = 2000u;
+                slot->max_lum = 1000u;
+                slot->ref_white = 203u;
+                if (opcode == 6u) {
+                    slot->kind = VEIN_COLOR_KIND_SCRGB;
+                    slot->primaries_named = 1u;
+                    slot->tf_named = 5u;
+                } else {
+                    slot->kind = VEIN_COLOR_KIND_BT2100;
+                    slot->primaries_named = 6u;
+                    slot->tf_named = 11u;
+                }
+                dos->color_sync_id = id;
+                color_record_sync_id(ev->new_obj_id, id);
+                color_emit_ready(dos->wl, id);
+            }
+            return 0;
+        }
+        if (opcode == 7u && ev->new_obj_id != 0u) { // get_image_description(id, ref)
+            ObjSlot *dos = get_obj(ev->new_obj_id);
+            if (dos && dos->wl) {
+                VeinColorDescSlot *slot = color_alloc_desc(d, ev->new_obj_id);
+                slot->kind = VEIN_COLOR_KIND_PARAM;
+                slot->ready = 0u;
+                dos->color_sync_id = 0xFFFFFFFFu;
+                color_record_sync_id(ev->new_obj_id, 0xFFFFFFFFu);
+                wl_resource_post_event(dos->wl, 0u, 1u, "this compositor creates no image description references");
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    if (iface_idx == VEIN_IFACE_wp_image_description_creator_params_v1) {
+        // Unsupported features: set_tf_power(2), set_primaries(4),
+        // set_mastering_display_primaries(6), set_mastering_luminance(7)
+        if (opcode == 2u || opcode == 4u || opcode == 6u || opcode == 7u) {
+            wl_resource_post_error(res, 2u, "unsupported parametric creator feature");
+            return 1;
+        }
+        if (opcode == 8u || opcode == 9u) { // set_max_cll / set_max_fall (no-op allowed)
+            return 0;
+        }
+        VeinColorCreatorSlot *cr = color_find_creator(d, ev->obj_id);
+        if (!cr) return 0;
+        if (opcode == 1u) { // set_tf_named(tf)
+            if (cr->has_tf) {
+                wl_resource_post_error(res, 1u, "tf already set");
+                return 1;
+            }
+            uint32_t tf = ev->args[0].u;
+            if (!color_tf_supported(tf, ev->version)) {
+                wl_resource_post_error(res, 3u, "unsupported transfer function");
+                return 1;
+            }
+            cr->tf_named = tf;
+            cr->has_tf = 1u;
+            return 0;
+        }
+        if (opcode == 3u) { // set_primaries_named(prim)
+            if (cr->has_primaries) {
+                wl_resource_post_error(res, 1u, "primaries already set");
+                return 1;
+            }
+            uint32_t prim = ev->args[0].u;
+            if (!color_primaries_supported(prim)) {
+                wl_resource_post_error(res, 4u, "unsupported primaries");
+                return 1;
+            }
+            cr->primaries_named = prim;
+            cr->has_primaries = 1u;
+            return 0;
+        }
+        if (opcode == 5u) { // set_luminances(min, max, ref)
+            if (cr->has_luminances) {
+                wl_resource_post_error(res, 1u, "luminances already set");
+                return 1;
+            }
+            uint32_t min_l = ev->args[0].u;
+            uint32_t max_l = ev->args[1].u;
+            uint32_t ref_w = ev->args[2].u;
+            double min_cd = (double)min_l / 10000.0;
+            if (!((double)max_l > min_cd && (double)ref_w > min_cd)) {
+                wl_resource_post_error(res, 5u, "invalid luminance range");
+                return 1;
+            }
+            cr->min_lum_0001 = min_l;
+            cr->max_lum = max_l;
+            cr->ref_white = ref_w;
+            cr->has_luminances = 1u;
+            return 0;
+        }
+        if (opcode == 0u && ev->new_obj_id != 0u) { // create(image_description)
+            if (!cr->has_tf || !cr->has_primaries) {
+                wl_resource_post_error(res, 0u, "missing tf or primaries");
+                cr->in_use = 0u;
+                return 1;
+            }
+            ObjSlot *dos = get_obj(ev->new_obj_id);
+            if (dos && dos->wl) {
+                uint32_t id = color_alloc_id(d);
+                VeinColorDescSlot *slot = color_alloc_desc(d, ev->new_obj_id);
+                slot->kind = VEIN_COLOR_KIND_PARAM;
+                slot->identity = id;
+                slot->primaries_named = cr->primaries_named;
+                slot->tf_named = cr->tf_named;
+                slot->min_lum_0001 = cr->min_lum_0001;
+                slot->max_lum = cr->has_luminances ? cr->max_lum
+                    : (cr->tf_named == 11u ? 10000u : (cr->tf_named == 13u ? 1000u : cr->ref_white));
+                slot->ref_white = cr->ref_white;
+                slot->ready = 1u;
+                slot->has_stated_luminances = cr->has_luminances;
+                dos->color_sync_id = id;
+                color_record_sync_id(ev->new_obj_id, id);
+                color_emit_ready(dos->wl, id);
+            }
+            cr->in_use = 0u;
+            return 0;
+        }
+        return 0;
+    }
+
+    if (iface_idx == VEIN_IFACE_wp_color_management_output_v1 && opcode == 1u && ev->new_obj_id != 0u) {
+        ObjSlot *dos = get_obj(ev->new_obj_id);
+        int alive = os->color_output_valid && (os->output_id == 0u || find_output_desc(d, os->output_id) != NULL);
+        if (!alive) {
+            if (dos && dos->wl) {
+                VeinColorDescSlot *slot = color_alloc_desc(d, ev->new_obj_id);
+                slot->kind = VEIN_COLOR_KIND_PARAM;
+                slot->ready = 0u;
+                dos->color_sync_id = 0xFFFFFFFFu;
+                color_record_sync_id(ev->new_obj_id, 0xFFFFFFFFu);
+                wl_resource_post_event(dos->wl, 0u, 3u, "the output no longer exists"); // CAUSE_NO_OUTPUT = 3
+            }
+            return 0;
+        }
+        uint8_t is_hdr = color_output_is_hdr(d, os->output_id);
+        color_emit_output_desc(d, ev->new_obj_id, is_hdr);
+        return 0;
+    }
+
+    if (iface_idx == VEIN_IFACE_wp_color_management_surface_feedback_v1 && (opcode == 1u || opcode == 2u) && ev->new_obj_id != 0u) {
+        ObjSlot *surf_os = get_obj(os->color_target_id);
+        if (!surf_os || !surf_os->wl) {
+            wl_resource_post_error(res, 0u, "surface feedback object is inert"); // ERROR_INERT = 0
+            return 1;
+        }
+        uint8_t is_hdr = color_output_is_hdr(d, surf_os->output_id);
+        color_emit_output_desc(d, ev->new_obj_id, is_hdr);
+        return 0;
+    }
+
+    if (iface_idx == VEIN_IFACE_wp_image_description_v1 && opcode == 1u && ev->new_obj_id != 0u) { // get_information
+        VeinColorDescSlot *desc = color_find_desc(d, ev->obj_id);
+        if (!desc) return 0;
+        if (!desc->ready) {
+            wl_resource_post_error(res, 0u, "image description not ready"); // ERROR_NOT_READY = 0
+            return 1;
+        }
+        if (desc->kind == VEIN_COLOR_KIND_SCRGB || desc->kind == VEIN_COLOR_KIND_BT2100) {
+            wl_resource_post_error(res, 1u, "no information for Windows image description"); // ERROR_NO_INFORMATION = 1
+            return 1;
+        }
+        ObjSlot *ios = get_obj(ev->new_obj_id);
+        if (ios && ios->wl) {
+            int32_t p[8];
+            color_primaries_ppm(desc->primaries_named, p);
+            wl_resource_post_event(ios->wl, 3u, desc->primaries_named); // primaries_named
+            wl_resource_post_event(ios->wl, 2u, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]); // primaries
+            wl_resource_post_event(ios->wl, 5u, desc->tf_named); // tf_named
+            int is_pq = (desc->kind == VEIN_COLOR_KIND_OUT_HDR || desc->tf_named == 11u);
+            int is_hlg = (desc->tf_named == 13u);
+            uint32_t enc_max = is_pq ? 10000u : (desc->has_stated_luminances ? desc->max_lum : (is_hlg ? 1000u : desc->ref_white));
+            uint32_t tgt_max = is_pq ? 1000u : (desc->has_stated_luminances ? desc->max_lum : (is_hlg ? 1000u : desc->ref_white));
+            wl_resource_post_event(ios->wl, 6u, desc->min_lum_0001, enc_max, desc->ref_white); // luminances
+            wl_resource_post_event(ios->wl, 7u, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]); // target_primaries
+            wl_resource_post_event(ios->wl, 8u, desc->min_lum_0001, tgt_max); // target_luminance
+            wl_resource_post_event(ios->wl, 0u); // done
+            wl_resource_destroy(ios->wl);
+        }
+        return 1;
+    }
+
+    return 0;
+}
+
 static void on_obj_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     ObjSlot *os = wl_container_of(listener, os, destroy_listener);
     uint64_t oid = make_handle(os->gen, (uint32_t)(os - g_objs));
+    if (os->disp_idx < MAX_DISPLAYS && g_disps[os->disp_idx].in_use) {
+        color_cleanup_obj(&g_disps[os->disp_idx], oid);
+    }
     if (!os->suppress_destroy_ev && os->disp_idx < MAX_DISPLAYS && g_disps[os->disp_idx].in_use && !g_disps[os->disp_idx].destroying) {
         VeinWlEvent ev = {0};
         ev.kind = VEIN_WL_EV_OBJ_DESTROY;
@@ -284,6 +721,9 @@ static void on_obj_destroy(struct wl_listener *listener, void *data) {
     os->suppress_destroy_ev = 0;
     os->window_id = 0;
     os->output_id = 0;
+    os->color_target_id = 0;
+    os->color_sync_id = 0;
+    os->color_output_valid = 0;
     os->tl_state_mask = 0;
     os->gen++;
 }
@@ -306,6 +746,9 @@ static uint64_t alloc_obj_slot(uint32_t disp_idx, uint64_t client_id, uint32_t i
             g_objs[i].suppress_destroy_ev = 0;
             g_objs[i].window_id = 0;
             g_objs[i].output_id = 0;
+            g_objs[i].color_target_id = 0;
+            g_objs[i].color_sync_id = 0;
+            g_objs[i].color_output_valid = 0;
             g_objs[i].tl_state_mask = 0;
             g_objs[i].destroy_listener.notify = on_obj_destroy;
             wl_resource_add_destroy_listener(res, &g_objs[i].destroy_listener);
@@ -345,6 +788,9 @@ static uint64_t lookup_obj_for_resource(uint32_t disp_idx, struct wl_resource *r
             g_objs[i].suppress_destroy_ev = 0;
             g_objs[i].window_id = 0;
             g_objs[i].output_id = 0;
+            g_objs[i].color_target_id = 0;
+            g_objs[i].color_sync_id = 0;
+            g_objs[i].color_output_valid = 0;
             g_objs[i].tl_state_mask = 0;
             g_objs[i].destroy_listener.notify = on_obj_destroy;
             wl_resource_add_destroy_listener(res, &g_objs[i].destroy_listener);
@@ -495,8 +941,17 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
         }
     }
 
-    push_event(d, &ev, payload, payload_len);
+    int color_handled = color_sync_dispatch(d, os, res, iface_idx, opcode, &ev);
+    if (!color_handled) {
+        push_event(d, &ev, payload, payload_len);
+    }
     free(payload);
+    if (color_handled) {
+        if (meta->is_destructor && iface_idx != VEIN_IFACE_ext_session_lock_v1) {
+            wl_resource_destroy(res);
+        }
+        return 0;
+    }
 
     // Emit zwlr_foreign_toplevel_handle_v1 state + done synchronously so a
     // client's pipelined `set_fullscreen` + `wl_display.sync` always observes
@@ -552,8 +1007,8 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
             ObjSlot *fos = get_obj(ev.new_obj_id);
             if (fos && fos->wl) {
                 uint32_t nfmt = d->dmabuf_num_formats;
-                if (nfmt > 128u) nfmt = 128u;
-                uint16_t all_idx[128];
+                if (nfmt > VEIN_MAX_DMABUF_FORMATS) nfmt = VEIN_MAX_DMABUF_FORMATS;
+                uint16_t all_idx[VEIN_MAX_DMABUF_FORMATS];
                 for (uint32_t k = 0; k < nfmt; k++) all_idx[k] = (uint16_t)k;
                 uint64_t dev = d->dmabuf_main_dev;
                 struct wl_array dev_arr;
@@ -733,9 +1188,8 @@ static void on_global_bind(struct wl_client *client, void *data, uint32_t versio
         return;
     } else if (gs->iface_idx == VEIN_IFACE_wp_color_manager_v1) {
         // Match Viewport color_management.rs supported intents, features, TFs, and primaries.
+        // Only advertise perceptual intent — Blood's set_image_description rejects non-perceptual intents.
         wl_resource_post_event(res, 0u, 0u); // perceptual
-        wl_resource_post_event(res, 0u, 1u); // relative
-        wl_resource_post_event(res, 0u, 3u); // absolute
         wl_resource_post_event(res, 1u, 1u); // parametric
         wl_resource_post_event(res, 1u, 4u); // set_luminances
         wl_resource_post_event(res, 1u, 7u); // windows_scrgb
@@ -818,6 +1272,9 @@ uint64_t vein_wl_display_create(void) {
             g_disps[i].dmabuf_main_dev = 0;
             g_disps[i].dmabuf_num_formats = 0;
             g_disps[i].dmabuf_linear_count = 0;
+            g_disps[i].color_next_id = 3u;
+            memset(g_disps[i].color_creators, 0, sizeof(g_disps[i].color_creators));
+            memset(g_disps[i].color_descs, 0, sizeof(g_disps[i].color_descs));
             g_disps[i].client_created_listener.notify = on_client_created;
             wl_display_add_client_created_listener(wl, &g_disps[i].client_created_listener);
             wl_display_set_global_filter(wl, vein_global_filter, &g_disps[i]);
@@ -989,8 +1446,8 @@ void vein_wl_set_dmabuf_feedback(uint64_t disp_id, int32_t table_fd, uint32_t ta
         d->dmabuf_table_fd = dup(table_fd);
         d->dmabuf_table_size = table_size;
         d->dmabuf_main_dev = main_dev;
-        d->dmabuf_num_formats = num_formats > 128u ? 128u : num_formats;
-        uint32_t lc = linear_count > 128u ? 128u : linear_count;
+        d->dmabuf_num_formats = num_formats > VEIN_MAX_DMABUF_FORMATS ? VEIN_MAX_DMABUF_FORMATS : num_formats;
+        uint32_t lc = linear_count > VEIN_MAX_DMABUF_FORMATS ? VEIN_MAX_DMABUF_FORMATS : linear_count;
         if (linear_indices && lc > 0u) {
             memcpy(d->dmabuf_linear_indices, linear_indices, lc * sizeof(uint16_t));
             d->dmabuf_linear_count = lc;
@@ -1036,7 +1493,12 @@ uint64_t vein_wl_add_output_global(uint64_t disp_id, uint64_t output_id,
     od->refresh_mhz = refresh_mhz;
     od->phys_w_mm = phys_w_mm;
     od->phys_h_mm = phys_h_mm;
-    if (!existed || od->scale <= 0) od->scale = 1;
+    if (!existed) {
+        od->scale = 1;
+        od->is_hdr = 0u;
+    } else if (od->scale <= 0) {
+        od->scale = 1;
+    }
     snprintf(od->name, sizeof(od->name), "%s", name ? name : "");
     snprintf(od->desc, sizeof(od->desc), "%s", desc ? desc : (name ? name : ""));
     od->in_use = 1;
@@ -1090,6 +1552,35 @@ void vein_wl_set_output_scale(uint64_t disp_id, uint64_t output_id, int32_t scal
             return;
         }
     }
+}
+
+void vein_wl_set_output_hdr(uint64_t disp_id, uint64_t output_id, uint32_t enabled) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d || output_id == 0u) return;
+    for (uint32_t i = 0; i < MAX_OUTPUT_DESCS; i++) {
+        if (d->outputs[i].in_use && d->outputs[i].output_id == output_id) {
+            d->outputs[i].is_hdr = enabled ? 1u : 0u;
+            return;
+        }
+    }
+}
+
+void vein_wl_set_surface_output(uint64_t surf_obj_id, uint64_t output_id) {
+    ObjSlot *os = get_obj(surf_obj_id);
+    if (os) os->output_id = output_id;
+}
+
+uint32_t vein_wl_obj_color_id(uint64_t obj_id) {
+    if (obj_id == 0u) return 0u;
+    ObjSlot *os = get_obj(obj_id);
+    if (os && os->color_sync_id != 0u) return os->color_sync_id;
+    for (uint32_t i = 0; i < VEIN_COLOR_SYNC_RING; i++) {
+        uint32_t idx = (g_color_sync_head - 1u - i) % VEIN_COLOR_SYNC_RING;
+        if (g_color_sync_ring[idx].obj_id == obj_id) {
+            return g_color_sync_ring[idx].sync_id;
+        }
+    }
+    return 0u;
 }
 
 uint64_t vein_wl_obj_output_id(uint64_t obj_id) {

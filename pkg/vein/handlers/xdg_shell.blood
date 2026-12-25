@@ -72,6 +72,12 @@ pub struct XdgSurfaceRecord {
     pub pending_serial: u32
     pub acked_serial: u32
     pub sent_serials: Vec<u32>
+    pub sent_serial_fullscreen: Vec<(u32, bool)> = []
+    pub acked_fullscreen: bool = false
+    pub has_acked_fullscreen: bool = false
+    pub committed_fullscreen: bool = false
+    pub has_committed_fullscreen: bool = false
+    pub fullscreen_commit_changed: bool = false
     pub geometry: vein.desktop.Rect
     pub has_role: bool
     pub role_obj_id: u64
@@ -484,6 +490,27 @@ pub fn XdgShellState.configure_toplevel(
     let serial = s.next_serial
     s.next_serial += 1u32
     s.record_surface_serial(xdg_surface_obj, serial)
+    let has_fs = false
+    for st in states {
+        if st == vein.proto.ENUM_XDG_TOPLEVEL_STATE_FULLSCREEN {
+            has_fs = true
+            break
+        }
+    }
+    for i in 0..s.surfaces.len() {
+        if s.surfaces[i].obj_id == xdg_surface_obj {
+            if s.surfaces[i].sent_serial_fullscreen.len() >= MAX_SENT_SERIALS {
+                let trimmed: Vec<(u32, bool)> = []
+                let start = s.surfaces[i].sent_serial_fullscreen.len() + 1u64 - MAX_SENT_SERIALS
+                for k in start..s.surfaces[i].sent_serial_fullscreen.len() {
+                    trimmed.push(s.surfaces[i].sent_serial_fullscreen[k])
+                }
+                s.surfaces[i].sent_serial_fullscreen = trimmed
+            }
+            s.surfaces[i].sent_serial_fullscreen.push((serial, has_fs))
+            break
+        }
+    }
     vein.wl.post_event(xdg_surface_obj, vein.proto.EV_XDG_SURFACE_CONFIGURE, [vein.wl.RawArg.uint(serial)], [])
     serial
 }
@@ -878,8 +905,26 @@ pub fn XdgShellState.validate_popup_grab(
     false
 }
 
-/// Promote double-buffered surface extension state (xdg_toplevel_icon_v1) on wl_surface.commit.
+/// Promote double-buffered surface extension state (xdg_toplevel_icon_v1 and acknowledged fullscreen) on wl_surface.commit.
 pub fn XdgShellState.commit_surface_extensions(mut s: XdgShellState, surface_id: u64) {
+    for si in 0..s.surfaces.len() {
+        if s.surfaces[si].surface_id == surface_id {
+            if s.surfaces[si].has_acked_fullscreen {
+                let next_fs = s.surfaces[si].acked_fullscreen
+                if !s.surfaces[si].has_committed_fullscreen {
+                    s.surfaces[si].has_committed_fullscreen = true
+                    s.surfaces[si].committed_fullscreen = next_fs
+                    if next_fs {
+                        s.surfaces[si].fullscreen_commit_changed = true
+                    }
+                } else if s.surfaces[si].committed_fullscreen != next_fs {
+                    s.surfaces[si].committed_fullscreen = next_fs
+                    s.surfaces[si].fullscreen_commit_changed = true
+                }
+            }
+            break
+        }
+    }
     for i in 0..s.toplevels.len() {
         if s.toplevels[i].surface_id == surface_id {
             if s.toplevels[i].pending_icon_dirty {
@@ -895,6 +940,30 @@ pub fn XdgShellState.commit_surface_extensions(mut s: XdgShellState, surface_id:
             break
         }
     }
+}
+
+/// Returns and clears the latest committed acknowledged fullscreen transition for `surface_id`, if changed.
+pub fn XdgShellState.take_fullscreen_commit_change(mut s: XdgShellState, surface_id: u64) -> Option<bool> {
+    for si in 0..s.surfaces.len() {
+        if s.surfaces[si].surface_id == surface_id {
+            if s.surfaces[si].fullscreen_commit_changed {
+                s.surfaces[si].fullscreen_commit_changed = false
+                return .Some(s.surfaces[si].committed_fullscreen)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Returns whether `surface_id` currently has a committed acknowledged fullscreen state.
+pub fn XdgShellState.surface_committed_fullscreen(s: XdgShellState, surface_id: u64) -> bool {
+    for si in 0..s.surfaces.len() {
+        if s.surfaces[si].surface_id == surface_id {
+            return s.surfaces[si].has_committed_fullscreen && s.surfaces[si].committed_fullscreen
+        }
+    }
+    false
 }
 
 priv fn XdgShellState.clear_child_parent_link(
@@ -1419,6 +1488,12 @@ pub fn XdgShellState.handle_event(
                         return true
                     }
                     s.surfaces[i].acked_serial = serial
+                    for k in 0..s.surfaces[i].sent_serial_fullscreen.len() {
+                        if s.surfaces[i].sent_serial_fullscreen[k].0 == serial {
+                            s.surfaces[i].acked_fullscreen = s.surfaces[i].sent_serial_fullscreen[k].1
+                            s.surfaces[i].has_acked_fullscreen = true
+                        }
+                    }
                 } else if r.opcode == vein.proto.REQ_XDG_SURFACE_DESTROY {
                     let role_obj = s.surfaces[i].role_obj_id
                     let has_live_role = false

@@ -410,6 +410,8 @@ int32_t vein_drm_get_fd(uint64_t drm_id) {
     return ctx->fd;
 }
 
+static uint64_t find_enum_value(int fd, uint32_t obj_id, uint32_t obj_type, const char *prop_name, const char *enum_name, int *found);
+
 int32_t vein_drm_enum_connectors(uint64_t drm_id, VeinDrmConnectorInfo *out_conns, uint32_t max_conns) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || !out_conns || max_conns == 0) return -EINVAL;
@@ -440,9 +442,24 @@ int32_t vein_drm_enum_connectors(uint64_t drm_id, VeinDrmConnectorInfo *out_conn
         }
         uint8_t *edid = NULL;
         size_t edid_len = 0u;
+        int has_edid = 0;
         if (get_prop_blob(ctx->fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR, "EDID", &edid, &edid_len) > 0) {
+            has_edid = 1;
             vein_drm_parse_edid(edid, edid_len, dst);
             free(edid);
+        }
+        // Require the connector's DRM driver to actually expose Colorspace(BT2020_RGB)
+        // and HDR_OUTPUT_METADATA (matching Viewport hdr::capable); when an EDID is present,
+        // also require the display's HDR metadata block so SDR monitors on amdgpu are not
+        // misclassified as HDR-capable.
+        int cs_bt2020_ok = 0;
+        (void)find_enum_value(ctx->fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR, "Colorspace", "BT2020_RGB", &cs_bt2020_ok);
+        uint32_t hdr_meta_prop = find_prop_id(ctx->fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR, "HDR_OUTPUT_METADATA");
+        int props_hdr_ok = (cs_bt2020_ok && hdr_meta_prop != 0u) ? 1 : 0;
+        if (!props_hdr_ok) {
+            dst->has_hdr_metadata = 0u;
+        } else if (!has_edid) {
+            dst->has_hdr_metadata = 1u;
         }
         drmModeFreeConnector(c);
     }
@@ -689,45 +706,37 @@ int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32
     if (want_hdr && (cs_prop == 0u || hdr_prop == 0u)) return -ENOTSUP;
     if (!want_hdr && cs_prop == 0u && hdr_prop == 0u) return 0;
 
+    // Drain any in-flight page flip on this connector so ALLOW_MODESET never races with
+    // a pending flip at high refresh rates (240Hz -> EBUSY).
+    FbOutSlot *slot = NULL;
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->fb_outs[i].in_use && ctx->fb_outs[i].connector_id == connector_id) {
+            slot = &ctx->fb_outs[i];
+            break;
+        }
+    }
+    if (slot && slot->flip_pending) {
+        for (int tries = 0; tries < 5 && slot->flip_pending; tries++) {
+            struct pollfd pfd;
+            pfd.fd = ctx->fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 12) > 0 && (pfd.revents & POLLIN)) {
+                vein_drm_handle_events(drm_id);
+            }
+        }
+    }
+
     drmModeAtomicReq *req = drmModeAtomicAlloc();
     if (!req) return -ENOMEM;
 
     uint32_t blob_id = 0u;
-    uint32_t crtc_id = 0u;
-    uint32_t restate_mode_blob = 0u;
-    drmModeConnector *conn = drmModeGetConnector(ctx->fd, connector_id);
-    if (conn) {
-        if (conn->encoder_id != 0u) {
-            drmModeEncoder *enc = drmModeGetEncoder(ctx->fd, conn->encoder_id);
-            if (enc) {
-                crtc_id = enc->crtc_id;
-                drmModeFreeEncoder(enc);
-            }
-        }
-        drmModeFreeConnector(conn);
-    }
-    if (crtc_id != 0u) {
-        drmModeCrtc *crtc = drmModeGetCrtc(ctx->fd, crtc_id);
-        if (crtc && crtc->mode_valid) {
-            if (drmModeCreatePropertyBlob(ctx->fd, &crtc->mode, sizeof(crtc->mode), &restate_mode_blob) == 0) {
-                uint32_t p_conn_crtc = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
-                uint32_t p_crtc_active = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE");
-                uint32_t p_crtc_mode = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID");
-                if (p_conn_crtc != 0u) drmModeAtomicAddProperty(req, connector_id, p_conn_crtc, crtc_id);
-                if (p_crtc_active != 0u) drmModeAtomicAddProperty(req, crtc_id, p_crtc_active, 1u);
-                if (p_crtc_mode != 0u) drmModeAtomicAddProperty(req, crtc_id, p_crtc_mode, restate_mode_blob);
-            }
-        }
-        if (crtc) drmModeFreeCrtc(crtc);
-    }
-
     uint64_t want_cs_val = 0u;
     int cs_found = 0;
     if (cs_prop != 0u) {
         const char *cs_name = want_hdr ? "BT2020_RGB" : "Default";
         want_cs_val = find_enum_value(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "Colorspace", cs_name, &cs_found);
         if (want_hdr && !cs_found) {
-            if (restate_mode_blob != 0u) drmModeDestroyPropertyBlob(ctx->fd, restate_mode_blob);
             drmModeAtomicFree(req);
             return -ENOTSUP;
         }
@@ -738,7 +747,6 @@ int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32
     if (hdr_prop != 0u) {
         if (want_hdr) {
             if (meta->eotf > 3u) {
-                if (restate_mode_blob != 0u) drmModeDestroyPropertyBlob(ctx->fd, restate_mode_blob);
                 drmModeAtomicFree(req);
                 return -EINVAL;
             }
@@ -752,7 +760,6 @@ int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32
             hm.hdmi_metadata_type1.max_cll = (uint16_t)meta->max_cll;
             hm.hdmi_metadata_type1.max_fall = (uint16_t)meta->max_fall;
             if (drmModeCreatePropertyBlob(ctx->fd, &hm, sizeof(hm), &blob_id) != 0 || blob_id == 0u) {
-                if (restate_mode_blob != 0u) drmModeDestroyPropertyBlob(ctx->fd, restate_mode_blob);
                 drmModeAtomicFree(req);
                 return -ENOMEM;
             }
@@ -768,16 +775,20 @@ int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32
         rc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
         err = errno;
     }
-    if (blob_id != 0u) drmModeDestroyPropertyBlob(ctx->fd, blob_id);
-    if (restate_mode_blob != 0u) drmModeDestroyPropertyBlob(ctx->fd, restate_mode_blob);
     drmModeAtomicFree(req);
     if (rc < 0) {
+        if (blob_id != 0u) drmModeDestroyPropertyBlob(ctx->fd, blob_id);
         return -(err ? err : EIO);
     }
+    uint64_t rb_cs = get_prop_val(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "Colorspace");
+    uint64_t rb_hdr = get_prop_val(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "HDR_OUTPUT_METADATA");
+    if (blob_id != 0u) drmModeDestroyPropertyBlob(ctx->fd, blob_id);
     if (want_hdr) {
-        uint64_t rb_cs = get_prop_val(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "Colorspace");
-        uint64_t rb_hdr = get_prop_val(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "HDR_OUTPUT_METADATA");
         if ((cs_found && rb_cs != want_cs_val) || rb_hdr == 0u) {
+            return -EIO;
+        }
+    } else {
+        if (hdr_prop != 0u && rb_hdr != 0u) {
             return -EIO;
         }
     }
