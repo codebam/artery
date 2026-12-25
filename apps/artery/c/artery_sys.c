@@ -610,6 +610,49 @@ static int ensure_parent_dirs_0700(const char *path) {
     return 0;
 }
 
+/* Refuse to bind in a parent directory that is not a non-symlink directory owned
+ * by our euid with exact 0700 permissions (e.g. /tmp 01777 or 0777 subdirs). */
+static int verify_parent_dir_0700(const char *path) {
+    if (!path || !path[0]) {
+        return -EINVAL;
+    }
+    const char *slash = strrchr(path, '/');
+    char *dir = NULL;
+    if (!slash) {
+        dir = (char *)malloc(2);
+        if (!dir) {
+            return -ENOMEM;
+        }
+        dir[0] = '.';
+        dir[1] = '\0';
+    } else if (slash == path) {
+        dir = (char *)malloc(2);
+        if (!dir) {
+            return -ENOMEM;
+        }
+        dir[0] = '/';
+        dir[1] = '\0';
+    } else {
+        size_t dlen = (size_t)(slash - path);
+        dir = (char *)malloc(dlen + 1);
+        if (!dir) {
+            return -ENOMEM;
+        }
+        memcpy(dir, path, dlen);
+        dir[dlen] = '\0';
+    }
+    struct stat st;
+    int rc = 0;
+    if (lstat(dir, &st) != 0) {
+        rc = -errno;
+    } else if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode) ||
+               st.st_uid != geteuid() || (st.st_mode & 0777) != 0700) {
+        rc = -EACCES;
+    }
+    free(dir);
+    return rc;
+}
+
 int32_t artery_sys_unix_listen(const char *path, int32_t backlog, int32_t unlink_existing) {
     struct sockaddr_un addr;
     int rc = fill_sun_addr(&addr, path);
@@ -617,6 +660,10 @@ int32_t artery_sys_unix_listen(const char *path, int32_t backlog, int32_t unlink
         return rc;
     }
     rc = ensure_parent_dirs_0700(path);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = verify_parent_dir_0700(path);
     if (rc != 0) {
         return rc;
     }
