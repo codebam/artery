@@ -3,7 +3,10 @@ namespace artery.ipc.server
 
 pub const MAX_CLIENTS: u64 = 64
 pub const MAX_BACKLOG: u64 = 1_048_576
-pub const HARD_BACKLOG: u64 = 67_108_864
+/// Per-client hard TX backlog ceiling (4 MiB). Slow consumers above this are disconnected.
+pub const HARD_BACKLOG: u64 = 4_194_304
+/// Aggregate TX backlog ceiling across all connected clients (64 MiB).
+pub const MAX_TOTAL_TX_BACKLOG: u64 = 67_108_864
 pub const MAX_DISPATCH_PER_READ: u64 = 32
 pub const MAX_PENDING_IN: u64 = 1_048_576
 pub const STUCK_TIMEOUT_MS: u64 = 5_000
@@ -20,6 +23,8 @@ pub struct IpcClient {
     pub is_shell: bool = false
     pub rx_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     pub tx_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Read offset into `tx_buf`: bytes before `tx_off` have already been written to `fd`.
+    pub tx_off: u64 = 0
     pub stalled_since_ms: Option<u64> = .None
     pub dead: bool = false
 }
@@ -113,13 +118,69 @@ pub fn IpcServer.is_client_shell(r#self: IpcServer, client_id: u64) -> bool {
     false
 }
 
+/// Unsent bytes remaining in a client's TX buffer (excludes the already-written prefix).
+priv fn client_tx_pending(c: IpcClient) -> u64 {
+    if c.tx_off >= c.tx_buf.len() { 0u64 } else { c.tx_buf.len() - c.tx_off }
+}
+
+/// EINTR (4) and EAGAIN/EWOULDBLOCK (11) are transient on nonblocking sockets, never fatal.
+priv fn is_retryable_io_errno(err: i64) -> bool {
+    err == 4 || err == 11
+}
+
+priv fn tx_within_per_client(pending: u64, add: u64) -> bool {
+    add <= HARD_BACKLOG && pending <= HARD_BACKLOG - add
+}
+
+priv fn tx_within_aggregate(total: u64, add: u64) -> bool {
+    add <= MAX_TOTAL_TX_BACKLOG && total <= MAX_TOTAL_TX_BACKLOG - add
+}
+
+priv fn total_pending_tx(s: IpcServer) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.clients.len() {
+        if !s.clients[i].dead {
+            total += client_tx_pending(s.clients[i])
+        }
+    }
+    total
+}
+
+/// Close and drop dead clients (without cloning live buffers) so they never hold MAX_CLIENTS slots.
+priv fn reap_dead_clients(mut s: IpcServer) needs { artery.sys.ArterySys } {
+    let has_dead = for i in 0..s.clients.len() {
+        if s.clients[i].dead { break true }
+    } else {
+        false
+    }
+    if !has_dead {
+        return
+    }
+    let old = std.mem.take(mut s.clients)
+    let alive: Vec<IpcClient> = []
+    for c in move old {
+        if c.dead {
+            if c.fd >= 0 {
+                let _ = artery.sys.ArterySys.fd_close(c.fd)
+            }
+        } else {
+            alive.push(move c)
+        }
+    }
+    s.clients = alive
+}
+
 pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.ArterySys } {
     if r#self.listen_fd < 0 {
         return
     }
+    reap_dead_clients(mut r#self)
     loop {
         if r#self.clients.len() >= MAX_CLIENTS {
-            break
+            reap_dead_clients(mut r#self)
+            if r#self.clients.len() >= MAX_CLIENTS {
+                break
+            }
         }
         let fd = artery.sys.ArterySys.unix_accept(r#self.listen_fd)
         if fd < 0 {
@@ -151,10 +212,16 @@ pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.Artery
 }
 
 pub fn IpcServer.send_to(mut r#self: IpcServer, client_id: u64, json_line: str) {
+    let line = if json_line.ends_with("\n") { json_line } else { "$json_line\n" }
+    let total = total_pending_tx(r#self)
     for i in 0..r#self.clients.len() {
         if r#self.clients[i].id == client_id && !r#self.clients[i].dead {
-            let line = if json_line.ends_with("\n") { json_line } else { "$json_line\n" }
-            if r#self.clients[i].tx_buf.len() + line.len() > HARD_BACKLOG {
+            if r#self.clients[i].tx_off >= r#self.clients[i].tx_buf.len() {
+                r#self.clients[i].tx_buf.clear()
+                r#self.clients[i].tx_off = 0
+            }
+            let pend = client_tx_pending(r#self.clients[i])
+            if !tx_within_per_client(pend, line.len()) || !tx_within_aggregate(total, line.len()) {
                 r#self.clients[i].dead = true
             } else {
                 r#self.clients[i].tx_buf.push_str(line)
@@ -166,7 +233,7 @@ pub fn IpcServer.send_to(mut r#self: IpcServer, client_id: u64, json_line: str) 
 
 pub fn IpcServer.has_pending_tx(r#self: IpcServer) -> bool {
     for i in 0..r#self.clients.len() {
-        if !r#self.clients[i].dead && !r#self.clients[i].tx_buf.is_empty() {
+        if !r#self.clients[i].dead && client_tx_pending(r#self.clients[i]) > 0 {
             return true
         }
     }
@@ -175,38 +242,69 @@ pub fn IpcServer.has_pending_tx(r#self: IpcServer) -> bool {
 
 pub fn IpcServer.broadcast(mut r#self: IpcServer, json_line: str, private_only: bool) {
     let line = if json_line.ends_with("\n") { json_line } else { "$json_line\n" }
+    let total = total_pending_tx(r#self)
     for i in 0..r#self.clients.len() {
-        if r#self.clients[i].dead {
+        if r#self.clients[i].dead || (private_only && !r#self.clients[i].trusted) {
             continue
         }
-        if private_only && !r#self.clients[i].trusted {
-            continue
+        if r#self.clients[i].tx_off >= r#self.clients[i].tx_buf.len() {
+            r#self.clients[i].tx_buf.clear()
+            r#self.clients[i].tx_off = 0
         }
-        if r#self.clients[i].tx_buf.len() + line.len() > HARD_BACKLOG {
+        let pend = client_tx_pending(r#self.clients[i])
+        if !tx_within_per_client(pend, line.len()) {
             r#self.clients[i].dead = true
-        } else {
-            r#self.clients[i].tx_buf.push_str(line)
+            total = if total >= pend { total - pend } else { 0u64 }
+            continue
         }
+        if !tx_within_aggregate(total, line.len()) {
+            // Aggregate RAM ceiling reached: never queue past it; shed severely backlogged peers.
+            if pend >= MAX_BACKLOG {
+                r#self.clients[i].dead = true
+                total = if total >= pend { total - pend } else { 0u64 }
+            }
+            continue
+        }
+        r#self.clients[i].tx_buf.push_str(line)
+        total += line.len()
     }
 }
 
 pub fn IpcServer.flush_client(mut r#self: IpcServer, idx: u64, now_ms: u64) needs { artery.sys.ArterySys } {
+    if r#self.clients[idx].tx_off >= r#self.clients[idx].tx_buf.len() {
+        r#self.clients[idx].tx_buf.clear()
+        r#self.clients[idx].tx_off = 0
+    }
     if r#self.clients[idx].tx_buf.is_empty() || r#self.clients[idx].dead {
         r#self.clients[idx].stalled_since_ms = .None
         return
     }
+    let off = r#self.clients[idx].tx_off
     let data = r#self.clients[idx].tx_buf.view_of()
-    let n = artery.sys.ArterySys.fd_write(r#self.clients[idx].fd, data, data.len())
+    let n = artery.sys.ArterySys.fd_write(r#self.clients[idx].fd, data[off..], data.len() - off)
     if n > 0 {
-        let tail = data[n.to_u64()..].to_vec()
-        r#self.clients[idx].tx_buf = std.bytes.Bytes.from_vec(move tail)
+        let new_off = off + n.to_u64()
+        r#self.clients[idx].tx_off = new_off
+        if new_off >= r#self.clients[idx].tx_buf.len() {
+            r#self.clients[idx].tx_buf.clear()
+            r#self.clients[idx].tx_off = 0
+        } else if new_off >= 65_536 && new_off * 2 >= r#self.clients[idx].tx_buf.len() {
+            // Amortized compaction: at most O(total bytes) copied over time, never O(N) per partial write.
+            let tail = r#self.clients[idx].tx_buf.view_of()[new_off..].to_vec()
+            r#self.clients[idx].tx_buf = std.bytes.Bytes.from_vec(move tail)
+            r#self.clients[idx].tx_off = 0
+        }
         r#self.clients[idx].stalled_since_ms = .None
         return
     }
     if n < 0 {
         let err = 0 - n
+        if err == 4 {
+            // EINTR: interrupted before writing; retry on the next flush without penalizing client.
+            return
+        }
         if err == 11 {
-            if r#self.clients[idx].tx_buf.len() > MAX_BACKLOG {
+            if client_tx_pending(r#self.clients[idx]) > MAX_BACKLOG {
                 match r#self.clients[idx].stalled_since_ms {
                     .Some(t0) if now_ms > t0 && (now_ms - t0) >= STUCK_TIMEOUT_MS => {
                         r#self.clients[idx].dead = true
@@ -843,14 +941,66 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     state.dispatch_client = 0
 }
 
+/// Build a snapshot of (fd, event_mask) for the listen socket and all live client sockets.
+priv fn poll_watch_list(s: IpcServer) -> Vec<(i32, i32)> {
+    let watch: Vec<(i32, i32)> = []
+    if s.listen_fd >= 0 {
+        watch.push((s.listen_fd, artery.sys.POLL_IN))
+    }
+    for i in 0..s.clients.len() {
+        if s.clients[i].dead || s.clients[i].fd < 0 {
+            continue
+        }
+        let ev = artery.sys.POLL_IN
+        if client_tx_pending(s.clients[i]) > 0 {
+            ev = ev | artery.sys.POLL_OUT
+        }
+        watch.push((s.clients[i].fd, ev))
+    }
+    watch
+}
+
+/// Wait up to `timeout_ms` using `fd_poll` across listen + client fds.
+/// A nonblocking sweep runs before each short (<=2 ms) blocking slice on a rotating fd so no
+/// socket starves and there is no blind 16 ms sleep. Returns true if any fd became ready.
+priv fn wait_for_io(s: IpcServer, timeout_ms: i32) -> bool needs { artery.sys.ArterySys } {
+    if timeout_ms <= 0 {
+        return false
+    }
+    let watch = poll_watch_list(s)
+    if watch.is_empty() {
+        return false
+    }
+    let deadline_ms = (artery.sys.ArterySys.monotonic_ns() / 1_000_000) + timeout_ms.to_u64()
+    let cursor: u64 = 0
+    loop {
+        for k in 0..watch.len() {
+            if artery.sys.ArterySys.fd_poll(watch[k].0, watch[k].1, 0) != 0 {
+                return true
+            }
+        }
+        let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+        if now_ms >= deadline_ms {
+            return false
+        }
+        let rem_ms = deadline_ms - now_ms
+        let slice_ms: i32 = if rem_ms < 2 { rem_ms.to_i32() } else { 2 }
+        let target = watch[cursor % watch.len()]
+        cursor += 1
+        if artery.sys.ArterySys.fd_poll(target.0, target.1, slice_ms) != 0 {
+            return true
+        }
+    }
+}
+
 pub fn IpcServer.accept_and_read(mut r#self: IpcServer, timeout_ms: i32) -> Vec<(u64, str)> needs { artery.sys.ArterySys } {
-    if r#self.clients.is_empty() && r#self.listen_fd >= 0 && timeout_ms > 0 {
-        let _ = artery.sys.ArterySys.fd_poll(r#self.listen_fd, artery.sys.POLL_IN, timeout_ms)
+    reap_dead_clients(mut r#self)
+    if timeout_ms > 0 {
+        let _ = wait_for_io(r#self, timeout_ms)
     }
     r#self.accept_pending()
     let scratch: [u8; 4096] = [0; 4096]
     let pending_lines: Vec<(u64, str)> = []
-    let had_io = false
 
     for i in 0..r#self.clients.len() {
         if r#self.clients[i].dead {
@@ -859,11 +1009,17 @@ pub fn IpcServer.accept_and_read(mut r#self: IpcServer, timeout_ms: i32) -> Vec<
         let n = artery.sys.ArterySys.fd_read(r#self.clients[i].fd, mut scratch, 4096)
         if n == 0 {
             r#self.clients[i].dead = true
-            had_io = true
             continue
         }
-        if n > 0 {
-            had_io = true
+        if n < 0 {
+            let err = 0 - n
+            if !is_retryable_io_errno(err) {
+                // Fatal read error (ECONNRESET/EBADF/EIO/etc.): mark dead for reap/close.
+                r#self.clients[i].dead = true
+                continue
+            }
+            // EAGAIN/EINTR: socket stays alive; still drain complete lines already in rx_buf.
+        } else {
             let un = n.to_u64()
             if r#self.clients[i].rx_buf.len() + un > MAX_PENDING_IN {
                 r#self.clients[i].dead = true
@@ -894,9 +1050,6 @@ pub fn IpcServer.accept_and_read(mut r#self: IpcServer, timeout_ms: i32) -> Vec<
             }
         }
     }
-    if !had_io && timeout_ms > 0 && pending_lines.is_empty() {
-        artery.sys.ArterySys.sleep_ms(if timeout_ms > 16 { 16 } else { timeout_ms.to_u32() })
-    }
     pending_lines
 }
 
@@ -906,15 +1059,7 @@ pub fn IpcServer.flush_and_reap(mut r#self: IpcServer, now_ms: u64) needs { arte
             r#self.flush_client(i, now_ms)
         }
     }
-    let alive: Vec<IpcClient> = []
-    for i in 0..r#self.clients.len() {
-        if r#self.clients[i].dead {
-            let _ = artery.sys.ArterySys.fd_close(r#self.clients[i].fd)
-        } else {
-            alive.push(r#self.clients[i].clone())
-        }
-    }
-    r#self.clients = alive
+    reap_dead_clients(mut r#self)
 }
 
 pub fn IpcServer.poll_once(mut r#self: IpcServer, mut state: artery.state.ArteryState, timeout_ms: i32) needs { artery.sys.ArterySys } {
@@ -1342,5 +1487,267 @@ test "control_socket clipboard forget honors optional id instead of wiping all" 
         let parsed2 = std.json.Value.parse(state.clipboard_history_json)?
         let entries2 = parsed2.get("entries")?
         assert entries2.len() == 0
+    }
+}
+
+test "control_socket flush_client uses read offset partial writes and never kills on EINTR/EAGAIN" {
+    provide { artery.sys.ArterySys } {
+        // EINTR (4) and EAGAIN (11) are retryable; EBADF (9), EIO (5), EPIPE (32), ECONNRESET (104) are fatal.
+        assert is_retryable_io_errno(4)
+        assert is_retryable_io_errno(11)
+        assert !is_retryable_io_errno(9)
+        assert !is_retryable_io_errno(5)
+        assert !is_retryable_io_errno(32)
+        assert !is_retryable_io_errno(104)
+
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[0], 1i32) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[1], 1i32) == 0i32
+
+        let server = IpcServer.new()
+        server.clients.push(IpcClient { id: 1, fd: fds[0] })
+        let payload = std.bytes.Bytes.new()
+        payload.resize(2_097_152, 'a')
+        server.clients[0].tx_buf.push_bytes(payload.view_of())
+
+        // Drain via small reads first so partial writes advance tx_off and cross compaction threshold.
+        let received = std.bytes.Bytes.new()
+        let scratch: [u8; 65536] = [0u8; 65536]
+        let rounds: u64 = 0
+        while server.has_pending_tx() && rounds < 100_000 {
+            rounds += 1
+            server.flush_client(0, 1_000 + rounds)
+            assert server.clients[0].tx_off <= server.clients[0].tx_buf.len()
+            let cap: u64 = if rounds < 400 { 64u64 } else { 65_536u64 }
+            let r = artery.sys.ArterySys.fd_read(fds[1], mut scratch, cap)
+            if r > 0 {
+                received.push_bytes(scratch[0..r.to_u64()])
+            }
+        }
+        assert !server.has_pending_tx()
+        assert !server.clients[0].dead
+        assert server.clients[0].tx_off == 0
+        assert server.clients[0].tx_buf.is_empty()
+        // Drain bytes still in flight inside the kernel socketpair buffer.
+        loop {
+            let r = artery.sys.ArterySys.fd_read(fds[1], mut scratch, 65_536u64)
+            if r <= 0 { break }
+            received.push_bytes(scratch[0..r.to_u64()])
+        }
+        assert received.len() == payload.len()
+        let rv = received.view_of()
+        let pv = payload.view_of()
+        let mismatches: u64 = 0
+        for k in 0..pv.len() {
+            if rv[k] != pv[k] { mismatches += 1 }
+        }
+        assert mismatches == 0
+        let _ = artery.sys.ArterySys.fd_close(fds[0])
+        let _ = artery.sys.ArterySys.fd_close(fds[1])
+
+        // Saturate socket send buffer to force EAGAIN on flush: client must stay alive within stall window,
+        // then be marked dead once stuck past STUCK_TIMEOUT_MS with > MAX_BACKLOG pending.
+        let sfds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut sfds) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(sfds[0], 1i32) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(sfds[1], 1i32) == 0i32
+        let s2 = IpcServer.new()
+        s2.clients.push(IpcClient { id: 1, fd: sfds[0] })
+        let big = std.bytes.Bytes.new()
+        big.resize(8_388_608, 'b')
+        s2.clients[0].tx_buf.push_bytes(big.view_of())
+        for i in 0..64 {
+            s2.flush_client(0, 5_000 + i)
+        }
+        assert !s2.clients[0].dead
+        let t0 = s2.clients[0].stalled_since_ms ?? 5_000
+        s2.flush_client(0, t0 + STUCK_TIMEOUT_MS + 1)
+        assert s2.clients[0].dead
+        s2.flush_and_reap(t0 + STUCK_TIMEOUT_MS + 2)
+        assert s2.clients.is_empty()
+        let _ = artery.sys.ArterySys.fd_close(sfds[1])
+
+        // Fatal write error (EBADF on invalid fd) marks client dead and flush_and_reap drops it.
+        let s3 = IpcServer.new()
+        s3.clients.push(IpcClient { id: 9, fd: -1 })
+        s3.send_to(9, "{\"type\":\"ok\"}")
+        s3.flush_client(0, 0)
+        assert s3.clients[0].dead
+        s3.flush_and_reap(1)
+        assert s3.clients.is_empty()
+    }
+}
+
+test "control_socket accept_and_read marks fatal read errors dead and reaps closed fds" {
+    provide { artery.sys.ArterySys } {
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[0], 1i32) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[1], 1i32) == 0i32
+
+        let server = IpcServer.new()
+        server.clients.push(IpcClient { id: 1, fd: fds[0] })
+
+        // Empty nonblocking socket -> EAGAIN -> must NOT mark dead.
+        assert server.accept_and_read(0).is_empty()
+        assert !server.clients[0].dead
+
+        // Normal framed line still works alongside a client with a fatal EBADF read error.
+        let msg = std.bytes.of_str("ping\n")
+        assert artery.sys.ArterySys.fd_write(fds[1], msg.view_of(), msg.len()) == 5i64
+        server.clients.push(IpcClient { id: 2, fd: -1 })
+        let lines = server.accept_and_read(0)
+        assert lines.len() == 1
+        assert lines[0].0 == 1
+        assert lines[0].1 == "ping"
+        assert !server.clients[0].dead
+        assert server.clients[1].dead
+
+        // EOF (read returns 0) marks the peer dead too, and reap closes remaining live fds of dead clients.
+        let _ = artery.sys.ArterySys.fd_close(fds[1])
+        assert server.accept_and_read(0).is_empty()
+        assert server.clients[0].dead
+
+        let pfd: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.pipe(mut pfd) == 0i32
+        let rfd = pfd[0]
+        let wfd = pfd[1]
+        server.clients.push(IpcClient { id: 3, fd: rfd, dead: true })
+        server.flush_and_reap(0)
+        assert server.clients.is_empty()
+        let probe: [u8; 16] = [0u8; 16]
+        assert artery.sys.ArterySys.fd_read(rfd, mut probe, 16u64) == -9i64
+        let _ = artery.sys.ArterySys.fd_close(wfd)
+    }
+}
+
+test "control_socket backlog caps bound memory and reap dead clients before MAX_CLIENTS" {
+    provide { artery.sys.ArterySys } {
+        assert HARD_BACKLOG <= 4_194_304
+        assert HARD_BACKLOG * MAX_CLIENTS <= 268_435_456
+        assert MAX_TOTAL_TX_BACKLOG <= 67_108_864
+        assert MAX_TOTAL_TX_BACKLOG < HARD_BACKLOG * MAX_CLIENTS * 4
+
+        // Overflow-safe pure cap arithmetic.
+        assert tx_within_per_client(HARD_BACKLOG - 10, 10)
+        assert !tx_within_per_client(HARD_BACKLOG - 9, 10)
+        assert !tx_within_per_client(18_446_744_073_709_551_615u64, 2)
+        assert tx_within_aggregate(MAX_TOTAL_TX_BACKLOG - 10, 10)
+        assert !tx_within_aggregate(MAX_TOTAL_TX_BACKLOG - 9, 10)
+        assert !tx_within_aggregate(18_446_744_073_709_551_615u64, 100)
+
+        // Per-client HARD_BACKLOG check uses unsent bytes (tx_buf.len() - tx_off).
+        let s = IpcServer.new()
+        s.clients.push(IpcClient { id: 1, fd: -1 })
+        s.clients[0].tx_buf.resize(HARD_BACKLOG, 'x')
+        s.send_to(1, "ab")
+        assert s.clients[0].dead
+
+        let s_off = IpcServer.new()
+        s_off.clients.push(IpcClient { id: 1, fd: -1 })
+        s_off.clients[0].tx_buf.resize(HARD_BACKLOG, 'x')
+        s_off.clients[0].tx_off = HARD_BACKLOG - 10
+        s_off.send_to(1, "hello")
+        assert !s_off.clients[0].dead
+        assert client_tx_pending(s_off.clients[0]) == 16
+        s_off.clients[0].tx_off = s_off.clients[0].tx_buf.len()
+        assert !s_off.has_pending_tx()
+        assert s_off.is_client_trusted(0)
+
+        // Aggregate ceiling refuses additional queueing without killing low-backlog clients.
+        let agg = IpcServer.new()
+        let chunk: u64 = MAX_BACKLOG - 76 // just below MAX_BACKLOG, well below HARD_BACKLOG
+        for i in 0..69u64 {
+            agg.clients.push(IpcClient { id: i + 1, fd: -1 })
+            agg.clients[i].tx_buf.resize(chunk, 'q')
+        }
+        agg.clients.push(IpcClient { id: 100, fd: -1 })
+        agg.clients[69].tx_buf.push_str("abc")
+        assert total_pending_tx(agg) > MAX_TOTAL_TX_BACKLOG
+        let before_small = agg.clients[69].tx_buf.len()
+        agg.broadcast("{\"type\":\"tick\"}", false)
+        assert agg.clients[69].tx_buf.len() == before_small
+        assert !agg.clients[69].dead
+        assert total_pending_tx(agg) == 69u64 * chunk + before_small
+        agg.clients.clear()
+
+        // MAX_CLIENTS full of dead entries: accept_pending reaps them first and accepts a live client.
+        let path = "/tmp/art-ipc-cap-${artery.sys.ArterySys.monotonic_ns()}.sock"
+        let srv = IpcServer.new()
+        let lr = srv.listen(path)
+        assert lr is .Ok(_)
+        for i in 0..MAX_CLIENTS {
+            srv.clients.push(IpcClient { id: 10_000 + i, fd: -1, dead: true })
+        }
+        assert srv.clients.len() == MAX_CLIENTS
+        let cfd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd >= 0
+        srv.accept_pending()
+        assert srv.clients.len() == 1
+        assert !srv.clients[0].dead
+        assert srv.clients[0].fd >= 0
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        srv.shutdown()
+    }
+}
+
+test "control_socket accept_and_read fd_poll wakes on listen client and HUP without 16ms sleep" {
+    provide { artery.sys.ArterySys } {
+        let path = "/tmp/art-ipc-poll-${artery.sys.ArterySys.monotonic_ns()}.sock"
+        let srv = IpcServer.new()
+        let lr = srv.listen(path)
+        assert lr is .Ok(_)
+
+        // No events: bounded timeout elapses via fd_poll, no 16ms sleep chunks needed.
+        let t0 = artery.sys.ArterySys.monotonic_ns()
+        let l0 = srv.accept_and_read(30)
+        let elapsed0 = (artery.sys.ArterySys.monotonic_ns() - t0) / 1_000_000
+        assert l0.is_empty()
+        assert elapsed0 >= 20
+        assert elapsed0 < 1_000
+
+        // Incoming connection on listen_fd wakes immediately (well under timeout).
+        let cfd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd >= 0
+        let t1 = artery.sys.ArterySys.monotonic_ns()
+        let _ = srv.accept_and_read(1_000)
+        let elapsed1 = (artery.sys.ArterySys.monotonic_ns() - t1) / 1_000_000
+        assert srv.clients.len() == 1
+        assert elapsed1 < 300
+
+        // Partial then complete lines from an already-connected client (listen_fd itself is idle).
+        let m1 = std.bytes.of_str("part")
+        assert artery.sys.ArterySys.fd_write(cfd, m1.view_of(), m1.len()) == 4i64
+        assert srv.accept_and_read(25).is_empty()
+        let m2 = std.bytes.of_str("ial\nnext\n")
+        assert artery.sys.ArterySys.fd_write(cfd, m2.view_of(), m2.len()) == 9i64
+        let lines = srv.accept_and_read(500)
+        assert lines.len() == 2
+        assert lines[0].1 == "partial"
+        assert lines[1].1 == "next"
+
+        // Pending server->client TX makes POLLOUT readiness immediate rather than burning timeout.
+        srv.send_to(srv.clients[0].id, "{\"type\":\"pong\"}")
+        assert srv.has_pending_tx()
+        let t2 = artery.sys.ArterySys.monotonic_ns()
+        let _ = srv.accept_and_read(1_000)
+        let elapsed2 = (artery.sys.ArterySys.monotonic_ns() - t2) / 1_000_000
+        assert elapsed2 < 100
+        srv.flush_and_reap(artery.sys.ArterySys.monotonic_ns() / 1_000_000)
+        assert !srv.has_pending_tx()
+        assert artery.sys.ArterySys.fd_poll(cfd, artery.sys.POLL_IN, 500) > 0
+
+        // Client close produces POLLHUP/POLLIN on client fd (listen_fd idle) -> EOF -> dead -> reaped.
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        let t3 = artery.sys.ArterySys.monotonic_ns()
+        let l3 = srv.accept_and_read(500)
+        let elapsed3 = (artery.sys.ArterySys.monotonic_ns() - t3) / 1_000_000
+        assert l3.is_empty()
+        assert elapsed3 < 300
+        assert srv.clients[0].dead
+        srv.flush_and_reap(0)
+        assert srv.clients.is_empty()
+        srv.shutdown()
     }
 }
