@@ -641,8 +641,6 @@ function removeWorkspace(n) {
   scrollOffsets.delete(n);
   fullscreens.delete(n);
   maximized.delete(n);
-  canvasViewports.delete(n);
-  canvasSlots = canvasSlots.filter((slot) => slot.workspace !== n);
   for (const output of outputs.values()) {
     if (output.previous === n) output.previous = null;
   }

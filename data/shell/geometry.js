@@ -115,17 +115,14 @@ function floatGapsOf(workspace) {
  * Wayland surface the compositor draws itself. Left unclipped, a column
  * scrolled off the left of one monitor appears on the monitor beside it.
  * In the overview a window is bounded by its thumbnail, not by the output.
- * In solar's Lagrange field it is bounded by the monitor it was parked on,
- * which is not the one showing its workspace — clipped against that, a
- * parked window would be cropped away entirely.
  *
  * A tiled window is bounded by the content box only when it does not
  * overlap it at all: parked wholly in the edge padding (a column just
  * past the content edge, which an outer gap still produces beside a
  * full-width column) it reports an empty clip and shows nothing of itself
  * in the gap. One that overlaps the content box and runs past its edge —
- * a scrolling column wider than the space left for it, a panned canvas
- * window — is bounded by the border box instead, matching the CSS
+ * a scrolling column wider than the space left for it — is bounded by the
+ * border box instead, matching the CSS
  * `overflow: hidden` that clips the shell's own painting there, so it is
  * drawn all the way to the output edge rather than stopping a gap short
  * with wallpaper showing through the transparent hole. `inset` is the
@@ -135,9 +132,7 @@ function clipAreaFor(id, view, inset = null) {
   const specialOutput = view.special
     ? outputs.get(view.specialOutput)?.windowsEl ?? null : null;
   const covering = !overviewActive && isFullscreen(id);
-  const cell = view.overview?.cell
-    ?? (covering ? null : view.solar?.cell)
-    ?? specialOutput;
+  const cell = view.overview?.cell ?? specialOutput;
   if (cell) {
     const r = measureOf(cell);
     return {
@@ -324,11 +319,10 @@ function reportGeometry(id) {
       || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
     return retractVisibleOnce(id, view, 'non-finite-rect');
   }
-  /* A layout may scale the window (overview thumbnails, solar's outer orbits,
-     the canvas plane); an entrance scales on top of that, so the two multiply.
-     The compositor is told the real client size and the product scale. */
-  const layoutScale = view.overview?.scale ?? view.solar?.scale
-    ?? view.canvas?.scale ?? 1;
+  /* Overview thumbnails scale the window; an entrance scales on top of
+     that, so the two multiply. The compositor is told the real client size
+     and the product scale. */
+  const layoutScale = view.overview?.scale ?? 1;
   const scale = layoutScale * (view.entrance?.scale ?? 1);
   if (!Number.isFinite(scale) || scale <= 0) {
     return retractVisibleOnce(id, view, 'invalid-scale');
@@ -362,14 +356,12 @@ function reportGeometry(id) {
     return retractVisibleOnce(id, view, 'zero-rect');
   }
 
-  /* Lifted: floating windows, solar's sun, the canvas's focused window, or a
-     fullscreen window covering its output. Forwarded as `floating` so the
-     compositor raises it into the upper band above tiled windows (and so a
+  /* Lifted: floating windows or a fullscreen window covering its output.
+     Forwarded as `floating` so the compositor raises it into the upper band above tiled windows (and so a
      fullscreen tiled game is not left behind floating windows). A fullscreen
      window paints no border, so it never lifts a shell frame. */
   const fullscreen = !overviewActive && isFullscreen(id);
-  const lifted = !overviewActive && (isFloating(id) || view.solar?.lift === true
-    || view.canvas?.lift === true);
+  const lifted = !overviewActive && isFloating(id);
   const area = clipAreaFor(id, view, inset);
   const clip = intersectClipRect(inset, box, scale, area);
   const frame = (!fullscreen && lifted) ? liftedFrameRect(view, area) : null;
@@ -852,20 +844,12 @@ function reducedMotion() {
  * not necessarily want a slide on every workspace change.
  *
  * Returns whether a tween was actually started, which is what lets a caller
- * that also has an opinion about this window's opacity — solar, whose tiers
- * rest well below 1 — leave a fade in progress alone rather than talking over
- * it. */
+ * leave a fade in progress alone rather than talking over it. */
 function fadeIn(id, category = 'windows_in') {
   const view = views.get(id);
   if (!view) return false;
-  /* Where the fade stops. Usually opaque, but the solar layout rests its cold
-     windows well below that — and a fade that always ended at 1 would bring
-     every one of them up bright and leave it bright until something else
-     caused a relayout, which is a window that looks focused and is not. */
-  const rawResting = typeof solarRestingOpacity === 'function'
-    ? solarRestingOpacity(id) : 1;
-  const resting = Number.isFinite(rawResting)
-    ? Math.max(0, Math.min(1, rawResting)) : 1;
+  /* Every layout rests its windows at full opacity. */
+  const resting = 1;
   /* A `workspaces` entrance is a switch's animation, and a relayout that is
      not a switch — coming back from the overview, showing a special — arrives
      the same way but has no direction and no workspace to slide. Those keep
@@ -1106,7 +1090,6 @@ function layoutContext(output = null, root = null, plan = null) {
       renderTree,
       renderStrip,
       idsOf,
-      dynamicOrder,
       isFloating,
       isFullscreen,
       isMinimized,
@@ -1125,24 +1108,10 @@ registerBuiltinLayout('scrolling', {
   clear() {},
   render({ root, output }) { return root ? renderStrip(root, output) : null; },
 });
-registerBuiltinLayout('solar', {
-  clear: clearSolarState,
-  prepare: planSolar,
-  render({ output, plan }) { return renderSolar(plan?.get(output.name) ?? [], output); },
-  content({ output, plan }) { return plan?.get(output.name)?.length ?? 0; },
-  after({ faded }) { settleSolarOpacity(faded); },
-});
-registerBuiltinLayout('matrix', {
-  clear: clearMatrixState,
-  prepare: planMatrix,
-  render({ output, plan }) { return renderMatrix(plan?.get(output.name) ?? [], output); },
-});
-registerBuiltinLayout('canvas', {
-  clear: clearCanvasState,
-  prepare: planCanvas,
-  render({ output, plan }) { return renderCanvas(plan?.get(output.name) ?? [], output); },
-  absorbsFloating: true,
-});
+/* Transitional no-ops for tiling.js and resize.js call sites that the
+ * scrolling-only follow-up removes together with those files' branches. */
+function dynamicArrangementActive() { return false; }
+function canvasResizeBy() { return false; }
 
 /* Which workspace each output was showing at the last relayout, and which way
    the one it shows now came from. An arrival animation needs to know a switch
@@ -1200,10 +1169,9 @@ function updateArrivalDirections() {
 
 /* Floating windows are positioned rather than laid out, so they are appended
  * after the tree and take their rect from their own record. Skipped during
- * overview (thumbnails place their own) and on layouts that absorb floating
- * windows (canvas places every window on its plane). */
+ * overview (thumbnails place their own). */
 function placeFloatingWindows(output, descriptor) {
-  if (overviewActive || descriptor.absorbsFloating) return;
+  if (overviewActive) return;
   for (const [id, floating, view] of floatingEntries()) {
     if (floating.workspace !== output.workspace || isMinimized(id)) continue;
     view.el.classList.add('floating');
@@ -1230,8 +1198,6 @@ function placeSpecialWindows(name, output) {
   if (overviewActive) return;
   for (const [id, floating, view] of specialEntries()) {
     if (view.specialOutput !== name || view.specialHidden) continue;
-    view.canvas = null;
-    view.el.classList.remove('plane', 'front');
     view.el.classList.add('floating');
     output.windowsEl.append(view.el);
     renderedIds.add(id);
@@ -1270,7 +1236,7 @@ function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
     output.windowsEl.classList.toggle(layoutName, layoutName === mode);
   }
   /* Everything this output draws follows the hand directly while a gesture
-     is running (canvas pan, divider resize neighbour). */
+     is running (divider resize neighbour). */
   output.windowsEl.classList.toggle('gesture', isGesturing());
   /* Smart gaps: a lone window on the workspace drops the inner gap, matching
      what edgeGapPx() computes so drawn and measured edges stay aligned. */
@@ -1286,7 +1252,7 @@ function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
   placeFloatingWindows(output, descriptor);
 
   /* Keep a maximized tiled window out of layout-specific transformed
-     containers. A scrolling strip or canvas plane would otherwise become
+     containers. A scrolling strip would otherwise become
      its containing block and maximize only inside the translated content. */
   const maximizedId = maximizedOn(output.workspace);
   if (!overviewActive && maximizedId !== null && !isFullscreen(maximizedId)
@@ -1342,8 +1308,7 @@ function syncOutputBar(name, output, fullscreenHere) {
 
 /* Reconcile per-view DOM visibility, compositor visibility retractions,
  * entrance fades, focus flare, and state classes against `renderedIds`.
- * Returns the set of view IDs on which a fade was just started so post-layout
- * opacity passes (solar) do not talk over the tween. */
+ * Returns the set of view IDs on which a fade was just started. */
 function syncViewsState(shown) {
   const faded = new Set();
 
@@ -1390,7 +1355,6 @@ function relayoutAll() {
   }
 
   syncGestureCapture();
-  arrangeAll();
 
   const modesInUse = new Set([...outputs.values()].map(
     (output) => layoutModeOf(output.workspace)));
@@ -1417,8 +1381,7 @@ function relayoutAll() {
 
   const faded = syncViewsState(shown);
 
-  /* Post-layout hooks (e.g. solar resting opacities) run after visibility and
-     entrance fades settle so resting values do not flash before a fade. */
+  /* Post-layout hooks run after visibility and entrance fades settle. */
   for (const mode of modesInUse) {
     const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('tiling');
     descriptor.after?.({ ...layoutContext(null, null, layoutPlans.get(mode) ?? null), faded });
@@ -1448,9 +1411,7 @@ function relayoutAll() {
 function syncGestureCapture() {
   const output = outputs.get(activeOutputName());
   const mode = layoutModeOf(output?.workspace ?? activeWorkspace());
-  const gestures = mode === 'scrolling'
-    ? [{ kind: 'swipe', fingers: 3 }]
-    : mode === 'canvas' ? [{ kind: 'pinch', fingers: 2 }] : [];
+  const gestures = mode === 'scrolling' ? [{ kind: 'swipe', fingers: 3 }] : [];
   const declaration = JSON.stringify(gestures);
   if (declaration === gestureCaptureDeclaration) return;
   gestureCaptureDeclaration = declaration;
