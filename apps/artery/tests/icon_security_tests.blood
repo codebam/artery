@@ -1,0 +1,85 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security regression tests for icon theme, base dir, and cover-art loading.
+namespace artery.tests
+
+test "icon safe_theme rejects NUL, control bytes, and traversal" {
+    assert artery.services.safe_theme("hicolor")
+    assert artery.services.safe_theme("Adwaita-dark")
+    assert !artery.services.safe_theme("")
+    assert !artery.services.safe_theme(".")
+    assert !artery.services.safe_theme("..")
+    assert !artery.services.safe_theme("a/b")
+    assert !artery.services.safe_theme("a\\b")
+    assert !artery.services.safe_theme("bad\x00theme")
+    assert !artery.services.safe_theme("bad\ntheme")
+    assert !artery.services.safe_theme("bad\rt")
+    assert !artery.services.safe_theme("bad\tname")
+    assert !artery.services.safe_theme("bad\x1bname")
+    assert !artery.services.safe_theme("bad\x7fname")
+}
+
+test "icon icon_bases_from ignores relative XDG paths" {
+    let bases = artery.services.icon_bases_from(
+        .Some("/home/u"),
+        .Some("relative/data"),
+        "rel1:/usr/share:./rel2:/var/lib"
+    )
+    assert bases == [
+        "/home/u/.local/share/icons",
+        "/home/u/.icons",
+        "/usr/share/icons",
+        "/usr/share/pixmaps",
+        "/var/lib/icons",
+        "/var/lib/pixmaps",
+    ]
+    let abs_dh = artery.services.icon_bases_from(
+        .Some("/home/u"),
+        .Some("/xdg/data"),
+        "/opt/share"
+    )
+    assert abs_dh == [
+        "/xdg/data/icons",
+        "/home/u/.icons",
+        "/opt/share/icons",
+        "/opt/share/pixmaps",
+    ]
+    let rel_home = artery.services.icon_bases_from(.Some("relhome"), .None, "rel")
+    assert rel_home.is_empty()
+}
+
+test "icon art_data_url rejects traversal, pseudo-fs links, and non-regular files" {
+    provide { std.sys.SystemFs } {
+        assert artery.services.art_data_url("relative.png") == .None
+        assert artery.services.art_data_url("./art.png") == .None
+        assert artery.services.art_data_url("/tmp/../etc/art.png") == .None
+        assert artery.services.art_data_url("/tmp/a/../b/art.png") == .None
+        assert artery.services.art_data_url("/tmp/bad\x00art.png") == .None
+        assert artery.services.art_data_url("/tmp/bad\nart.png") == .None
+        assert artery.services.art_data_url("/proc/version.png") == .None
+        assert artery.services.art_data_url("/sys/kernel/uevent_seqnum.png") == .None
+        assert artery.services.art_data_url("/dev/zero.png") == .None
+
+        let dir = std.path.join("/tmp", "artery-icon-art-test-${std.sys.Fs.temp_seed("icon-art").1}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => () }
+
+        let png: Vec<u8> = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]
+        let real_png = std.path.join(dir, "real.png")
+        std.sys.Fs.write(real_png, png)?
+        let loaded = artery.services.art_data_url(real_png)
+        assert loaded is .Some(u) && u.starts_with("data:image/png;base64,")
+
+        // Benign symlink to a regular file outside pseudo-filesystems still loads.
+        let ok_link = std.path.join(dir, "ok_link.png")
+        std.sys.Fs.symlink(real_png, ok_link)?
+        assert artery.services.art_data_url(ok_link) is .Some(_)
+
+        // Symlink into /proc with an image extension must be refused via resolved path.
+        let proc_link = std.path.join(dir, "proc_link.png")
+        std.sys.Fs.symlink("/proc/self/maps", proc_link)?
+        assert artery.services.art_data_url(proc_link) == .None
+
+        // Directory (non-regular metadata) must be refused before reading.
+        assert artery.services.art_data_url(dir) == .None
+    }
+}
