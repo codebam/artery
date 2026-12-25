@@ -194,39 +194,57 @@ pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.Conf
     state.needs_render = true
 }
 
-priv fn opt_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
-    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
-    let v = f.as_i64() catch { std.json.Bad { .. } => return .None }
-    .Some(v)
+@derive(Copy, std.Json)
+priv struct GapsJson {
+    pub inner: i32
+    pub outer: i32
+    pub smart: bool
 }
 
-priv fn opt_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
-    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
-    let v = f.as_bool() catch { std.json.Bad { .. } => return .None }
-    .Some(v)
+@derive(Copy, std.Json)
+priv struct BorderJson {
+    pub radius: i32
+    pub width: i32
+    pub smart: bool
 }
 
-priv fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
-    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
-    let v = f.as_str() catch { std.json.Bad { .. } => return .None }
-    .Some(v)
+@derive(std.Json)
+priv struct WallpaperExtJson {
+    pub name: str
+    pub url: str
 }
 
-priv fn opt_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
-    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
-    let v = f.as_f64() catch { std.json.Bad { .. } => return .None }
-    if v.is_nan() { .None } else { .Some(v) }
+@derive(std.Json)
+priv struct BindJson {
+    pub chord: str
+    pub action: str
 }
 
-priv fn esc_json(s: str) -> str {
-    let b = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let ch = s.byte(i)
-        if ch == '"' { b.push_str("\\\"") }
-        else if ch == '\\' { b.push_str("\\\\") }
-        else { b.push_byte(ch) }
-    }
-    b.to_str() ?? ""
+@derive(Copy, std.Json)
+priv struct SettingsPatchJson {
+    pub gaps: GapsJson
+    pub border: BorderJson
+}
+
+@derive(std.Json)
+priv struct ConfigSavedMsg {
+    @std.Json(rename: "type")
+    pub kind: str = "config.saved"
+    pub ok: bool = true
+    @std.Json(omit_empty)
+    pub path: str = ""
+}
+
+@derive(std.Json)
+priv struct ErrorMsg {
+    @std.Json(rename: "type")
+    pub kind: str = "error"
+    pub context: str
+    pub message: str
+}
+
+priv fn send_err(mut state: artery.state.ArteryState, client_id: u64, context: str, message: str) {
+    state.ipc.send_to(client_id, std.json.encode(ErrorMsg { context: context.clone(), message: message.clone() }))
 }
 
 priv fn valid_wallpaper_mode(m: str) -> bool {
@@ -272,10 +290,6 @@ priv fn compact_json_single_line(s: str) -> str {
 
 /// Format the full `config` event JSON carried by `config.query` and `view.query`.
 pub fn format_config_event(state: artery.state.ArteryState) -> str {
-    let hdr_str = if state.outputs.cm_auto_hdr { "true" } else { "false" }
-    let vrr_str = if state.outputs.adaptive_sync { "true" } else { "false" }
-    let g_smart = if state.config.gaps_smart { "true" } else { "false" }
-    let b_smart = if state.config.border_smart { "true" } else { "false" }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"type\":\"config\"")
     // Forward all user config.json fields (wallpaper_extension, wallpaper_extensions,
@@ -289,18 +303,25 @@ pub fn format_config_event(state: artery.state.ArteryState) -> str {
             out.push_str(inner)
         }
     }
-    out.push_str(",\"layout\":\"${esc_json(state.active_layout)}\",\"corner_radius\":${state.corner_radius},\"cm_auto_hdr\":$hdr_str,\"adaptive_sync\":$vrr_str")
-    out.push_str(",\"gaps\":{\"inner\":${state.config.gaps_inner},\"outer\":${state.config.gaps_outer},\"smart\":$g_smart}")
-    out.push_str(",\"border\":{\"radius\":${state.corner_radius},\"width\":${state.config.border_width},\"smart\":$b_smart}")
+    let hdr_str = if state.outputs.cm_auto_hdr { "true" } else { "false" }
+    let vrr_str = if state.outputs.adaptive_sync { "true" } else { "false" }
+    out.push_str(",\"layout\":")
+    std.json.push_str(mut out, state.active_layout)
+    out.push_str(",\"corner_radius\":${state.corner_radius},\"cm_auto_hdr\":$hdr_str,\"adaptive_sync\":$vrr_str,\"gaps\":")
+    out.push_str(std.json.encode(GapsJson { inner: state.config.gaps_inner, outer: state.config.gaps_outer, smart: state.config.gaps_smart }))
+    out.push_str(",\"border\":")
+    out.push_str(std.json.encode(BorderJson { radius: state.corner_radius, width: state.config.border_width, smart: state.config.border_smart }))
     if state.config.wallpaper is .Some(wp) {
         if !wp.is_empty() {
             let wp_url = if wp.starts_with("/") { "file://$wp" } else { wp.clone() }
-            out.push_str(",\"wallpaper\":\"${esc_json(wp_url)}\"")
+            out.push_str(",\"wallpaper\":")
+            std.json.push_str(mut out, wp_url)
         }
     }
     if state.config.wallpaper_mode is .Some(wm) {
         if !wm.is_empty() {
-            out.push_str(",\"wallpaper_mode\":\"${esc_json(wm)}\"")
+            out.push_str(",\"wallpaper_mode\":")
+            std.json.push_str(mut out, wm)
         }
     }
     if !state.config.wallpaper_extensions.is_empty() {
@@ -311,9 +332,8 @@ pub fn format_config_event(state: artery.state.ArteryState) -> str {
             }
             .None => ""
         }
-        out.push_str(",\"wallpaper_extensions\":[")
+        let exts: Vec<WallpaperExtJson> = []
         for i in 0..state.config.wallpaper_extensions.len() {
-            if i > 0 { out.push_byte(',') }
             let pair = state.config.wallpaper_extensions[i]
             let raw_p = pair.1
             let full_url = if raw_p.starts_with("file://") || raw_p.starts_with("http://") || raw_p.starts_with("https://") {
@@ -325,17 +345,19 @@ pub fn format_config_event(state: artery.state.ArteryState) -> str {
             } else {
                 raw_p.clone()
             }
-            out.push_str("{\"name\":\"${esc_json(pair.0)}\",\"url\":\"${esc_json(full_url)}\"}")
+            exts.push(WallpaperExtJson { name: pair.0.clone(), url: full_url })
         }
-        out.push_str("]")
+        out.push_str(",\"wallpaper_extensions\":")
+        out.push_str(std.json.encode(exts))
     }
-    out.push_str(",\"binds\":[")
+    let binds: Vec<BindJson> = []
     for i in 0..state.config.binds.len() {
-        if i > 0 { out.push_byte(',') }
         let pair = state.config.binds[i]
-        out.push_str("{\"chord\":\"${esc_json(pair.0)}\",\"action\":\"${esc_json(pair.1)}\"}")
+        binds.push(BindJson { chord: pair.0.clone(), action: pair.1.clone() })
     }
-    out.push_str("]}")
+    out.push_str(",\"binds\":")
+    out.push_str(std.json.encode(binds))
+    out.push_byte('}')
     out.to_str() ?? "{\"type\":\"config\"}"
 }
 
@@ -354,21 +376,21 @@ pub fn dispatch(
             let new_inner = state.config.gaps_inner
             let new_outer = state.config.gaps_outer
             let new_smart = state.config.gaps_smart
-            if opt_i64(cur, "inner") is .Some(v) {
+            if (cur.opt_i64("inner") catch { std.json.Bad { .. } => .None }) is .Some(v) {
                 if v < 0 {
-                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.gaps\",\"message\":\"config.gaps: inner must be non-negative\"}")
+                    send_err(mut state, client_id, "config.gaps", "config.gaps: inner must be non-negative")
                     return
                 }
                 new_inner = v.to_i32()
             }
-            if opt_i64(cur, "outer") is .Some(v) {
+            if (cur.opt_i64("outer") catch { std.json.Bad { .. } => .None }) is .Some(v) {
                 if v < 0 {
-                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.gaps\",\"message\":\"config.gaps: outer must be non-negative\"}")
+                    send_err(mut state, client_id, "config.gaps", "config.gaps: outer must be non-negative")
                     return
                 }
                 new_outer = v.to_i32()
             }
-            if opt_bool(cur, "smart") is .Some(b) {
+            if (cur.opt_bool("smart") catch { std.json.Bad { .. } => .None }) is .Some(b) {
                 new_smart = b
             }
             state.config.gaps_inner = new_inner
@@ -380,21 +402,21 @@ pub fn dispatch(
             let new_rad = state.corner_radius
             let new_w = state.config.border_width
             let new_smart = state.config.border_smart
-            if opt_i64(cur, "radius") is .Some(v) {
+            if (cur.opt_i64("radius") catch { std.json.Bad { .. } => .None }) is .Some(v) {
                 if v < 0 {
-                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.border\",\"message\":\"config.border: radius must be non-negative\"}")
+                    send_err(mut state, client_id, "config.border", "config.border: radius must be non-negative")
                     return
                 }
                 new_rad = v.to_i32()
             }
-            if opt_i64(cur, "width") is .Some(v) {
+            if (cur.opt_i64("width") catch { std.json.Bad { .. } => .None }) is .Some(v) {
                 if v < 0 {
-                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.border\",\"message\":\"config.border: width must be non-negative\"}")
+                    send_err(mut state, client_id, "config.border", "config.border: width must be non-negative")
                     return
                 }
                 new_w = v.to_i32()
             }
-            if opt_bool(cur, "smart") is .Some(b) {
+            if (cur.opt_bool("smart") catch { std.json.Bad { .. } => .None }) is .Some(b) {
                 new_smart = b
             }
             state.corner_radius = new_rad
@@ -406,7 +428,7 @@ pub fn dispatch(
         "config.wallpaper" => {
             let next_path = state.config.wallpaper.clone()
             let next_mode = state.config.wallpaper_mode.clone()
-            if opt_str(cur, "path") is .Some(p) {
+            if (cur.opt_str("path") catch { std.json.Bad { .. } => .None }) is .Some(p) {
                 if p.is_empty() {
                     next_path = .None
                 } else if p.starts_with("#") {
@@ -417,15 +439,15 @@ pub fn dispatch(
                         artery.sys.ArterySys.file_exists(cp) != 0
                     }
                     if !exists {
-                        state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.wallpaper\",\"message\":\"config.wallpaper: file not found: ${esc_json(p)}\"}")
+                        send_err(mut state, client_id, "config.wallpaper", "config.wallpaper: file not found: $p")
                         return
                     }
                     next_path = .Some(p)
                 }
             }
-            if opt_str(cur, "mode") is .Some(m) {
+            if (cur.opt_str("mode") catch { std.json.Bad { .. } => .None }) is .Some(m) {
                 if !valid_wallpaper_mode(m) {
-                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.wallpaper\",\"message\":\"config.wallpaper: unknown mode: ${esc_json(m)}\"}")
+                    send_err(mut state, client_id, "config.wallpaper", "config.wallpaper: unknown mode: $m")
                     return
                 }
                 next_mode = .Some(m)
@@ -437,29 +459,27 @@ pub fn dispatch(
         "config.save" => {
             let saved_path = ""
             if state.config_path is .Some(cp) {
-                let dir = std.path.parent(cp) catch { NotFound => "" }
-                if !dir.is_empty() {
-                    saved_path = std.path.join(dir, "settings.json")
-                    let g_smart = if state.config.gaps_smart { "true" } else { "false" }
-                    let b_smart = if state.config.border_smart { "true" } else { "false" }
-                    let body = "{\"gaps\":{\"inner\":${state.config.gaps_inner},\"outer\":${state.config.gaps_outer},\"smart\":$g_smart},\"border\":{\"radius\":${state.corner_radius},\"width\":${state.config.border_width},\"smart\":$b_smart}}\n"
-                    let bbytes = std.bytes.of_str(body)
-                    let _ = provide { std.mem.Arena } {
-                        let cp = std.ffi.CStr.from_str(saved_path) catch { std.Malformed { .. } => c"" }
-                        artery.sys.ArterySys.write_file(cp, bbytes.view_of(), bbytes.len())
+                if (try { Option<str>.Some(std.path.parent(cp)?) } catch { NotFound => .None }) is .Some(dir) {
+                    if !dir.is_empty() {
+                        saved_path = std.path.join(dir, "settings.json")
+                        let body = "${std.json.encode(SettingsPatchJson {
+                            gaps: GapsJson { inner: state.config.gaps_inner, outer: state.config.gaps_outer, smart: state.config.gaps_smart },
+                            border: BorderJson { radius: state.corner_radius, width: state.config.border_width, smart: state.config.border_smart },
+                        })}\n"
+                        let bbytes = std.bytes.of_str(body)
+                        let _ = provide { std.mem.Arena } {
+                            let sp = std.ffi.CStr.from_str(saved_path) catch { std.Malformed { .. } => c"" }
+                            artery.sys.ArterySys.write_file(sp, bbytes.view_of(), bbytes.len())
+                        }
                     }
                 }
             }
-            if saved_path.is_empty() {
-                state.ipc.send_to(client_id, "{\"type\":\"config.saved\",\"ok\":true}")
-            } else {
-                state.ipc.send_to(client_id, "{\"type\":\"config.saved\",\"ok\":true,\"path\":\"${esc_json(saved_path)}\"}")
-            }
+            state.ipc.send_to(client_id, std.json.encode(ConfigSavedMsg { path: saved_path }))
         }
         "config.cursor" => {
-            if opt_i64(cur, "hide_after_ms") is .Some(v) {
+            if (cur.opt_i64("hide_after_ms") catch { std.json.Bad { .. } => .None }) is .Some(v) {
                 if v < 0 {
-                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.cursor\",\"message\":\"config.cursor: hide_after_ms must be non-negative\"}")
+                    send_err(mut state, client_id, "config.cursor", "config.cursor: hide_after_ms must be non-negative")
                     return
                 }
                 state.input.cursor.hide_after_ms = v.to_u64()
@@ -468,11 +488,11 @@ pub fn dispatch(
                     state.input.cursor.idle_hidden = false
                 }
             }
-            if opt_str(cur, "theme") is .Some(t) {
+            if (cur.opt_str("theme") catch { std.json.Bad { .. } => .None }) is .Some(t) {
                 state.input.cursor.theme = t.clone()
                 state.config.cursor_theme = .Some(t)
             }
-            if opt_i64(cur, "size") is .Some(sz) {
+            if (cur.opt_i64("size") catch { std.json.Bad { .. } => .None }) is .Some(sz) {
                 if sz > 0 {
                     state.input.cursor.size = sz.to_u32()
                     state.config.cursor_size = .Some(sz.to_u32())
@@ -481,34 +501,34 @@ pub fn dispatch(
             state.needs_render = true
         }
         "config.idle" => {
-            if opt_i64(cur, "blank_after") is .Some(v) {
+            if (cur.opt_i64("blank_after") catch { std.json.Bad { .. } => .None }) is .Some(v) {
                 if v >= 0 {
                     state.input.idle.blank_after_ms = v.to_u64() * 1000u64
                     state.config.idle.blank_after = .Some(v.to_u64())
                 }
             }
-            if opt_i64(cur, "lock_after") is .Some(v) {
+            if (cur.opt_i64("lock_after") catch { std.json.Bad { .. } => .None }) is .Some(v) {
                 if v >= 0 {
                     state.input.idle.lock_after_ms = v.to_u64() * 1000u64
                     state.lock_power.lock_enabled = v > 0
                     state.config.idle.lock_after = .Some(v.to_u64())
                 }
             }
-            if opt_i64(cur, "lock_delay") is .Some(v) {
+            if (cur.opt_i64("lock_delay") catch { std.json.Bad { .. } => .None }) is .Some(v) {
                 if v >= 0 {
                     state.lock_power.lock_delay_ms = v.to_u64() * 1000u64
                     state.config.idle.lock_delay = .Some(v.to_u64())
                 }
             }
-            if opt_i64(cur, "dim_after") is .Some(v) {
+            if (cur.opt_i64("dim_after") catch { std.json.Bad { .. } => .None }) is .Some(v) {
                 if v >= 0 {
                     state.input.idle.dim_after_ms = v.to_u64() * 1000u64
                     state.config.idle.dim_after = .Some(v.to_u64())
                 }
             }
-            if opt_f64(cur, "dim_floor") is .Some(df) {
-                if df < 0.0 || df > 1.0 {
-                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.idle\",\"message\":\"config.idle: dim_floor must be in 0..=1\"}")
+            if (cur.opt_f64("dim_floor") catch { std.json.Bad { .. } => .None }) is .Some(df) {
+                if df.is_nan() || df < 0.0 || df > 1.0 {
+                    send_err(mut state, client_id, "config.idle", "config.idle: dim_floor must be in 0..=1")
                     return
                 }
                 state.input.idle.dim_floor = df
