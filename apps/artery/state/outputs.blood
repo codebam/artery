@@ -54,6 +54,11 @@ pub struct OutputSnapshot {
     pub hdr: bool
     pub x: i32
     pub y: i32
+    pub vrr: VrrMode
+    pub mirror_of: Option<str>
+    pub icc_path: Option<str>
+    pub icc_generation: u64
+    pub power: bool
 }
 pub struct ProvisionalChange {
     pub output_name: str
@@ -92,10 +97,36 @@ pub struct OutputInfo {
 }
 
 pub fn OutputInfo.logical_rect(r#self: OutputInfo) -> artery.state.views.Rect {
-    let s = if r#self.scale > 0.0 && !r#self.scale.is_nan() { r#self.scale } else { 1.0 }
+    let s = if r#self.scale > 0.0 && !r#self.scale.is_nan() && !r#self.scale.is_infinite() { r#self.scale } else { 1.0 }
     let lw = (r#self.width.to_f64() / s).round().to_i32()
     let lh = (r#self.height.to_f64() / s).round().to_i32()
-    artery.state.views.Rect { x: r#self.x, y: r#self.y, width: lw, height: lh }
+    let rotated = r#self.transform == "90"
+        || r#self.transform == "270"
+        || r#self.transform == "flipped-90"
+        || r#self.transform == "flipped-270"
+    if rotated {
+        artery.state.views.Rect { x: r#self.x, y: r#self.y, width: lh, height: lw }
+    } else {
+        artery.state.views.Rect { x: r#self.x, y: r#self.y, width: lw, height: lh }
+    }
+}
+
+/// Copy all restorable fields from a saved snapshot into this output.
+pub fn OutputInfo.restore(mut r#self: OutputInfo, snap: OutputSnapshot) {
+    r#self.width = snap.width
+    r#self.height = snap.height
+    r#self.refresh_mhz = snap.refresh_mhz
+    r#self.scale = snap.scale
+    r#self.transform = snap.transform.clone()
+    r#self.enabled = snap.enabled
+    r#self.hdr = snap.hdr
+    r#self.x = snap.x
+    r#self.y = snap.y
+    r#self.vrr = snap.vrr
+    r#self.mirror_of = snap.mirror_of.clone()
+    r#self.icc_path = snap.icc_path.clone()
+    r#self.icc_generation = snap.icc_generation
+    r#self.power = snap.power
 }
 
 pub fn OutputInfo.snapshot(r#self: OutputInfo) -> OutputSnapshot {
@@ -109,6 +140,11 @@ pub fn OutputInfo.snapshot(r#self: OutputInfo) -> OutputSnapshot {
         hdr: r#self.hdr,
         x: r#self.x,
         y: r#self.y,
+        vrr: r#self.vrr,
+        mirror_of: r#self.mirror_of.clone(),
+        icc_path: r#self.icc_path.clone(),
+        icc_generation: r#self.icc_generation,
+        power: r#self.power,
     }
 }
 
@@ -333,11 +369,20 @@ pub fn OutputManager.begin_provisional(mut r#self: OutputManager, name: str, now
         .Some(i) => i
         .None => return,
     }
+    let deadline = now_ms + r#self.revert_ms
+    for i in 0..r#self.provisional.len() {
+        if r#self.provisional[i].output_name == name {
+            // Keep the earliest snapshot so stacked provisional configures
+            // revert to the pre-configure state, but restart the timeout.
+            r#self.provisional[i].deadline_ms = deadline
+            return
+        }
+    }
     let snap = r#self.list[idx].snapshot()
     r#self.provisional.push(ProvisionalChange {
         output_name: name.clone(),
         previous: snap,
-        deadline_ms: now_ms + r#self.revert_ms,
+        deadline_ms: deadline,
     })
 }
 
@@ -357,20 +402,23 @@ pub fn OutputManager.confirm(mut r#self: OutputManager, name: str) -> bool {
 
 pub fn OutputManager.revert(mut r#self: OutputManager, name: str) -> bool {
     let keep: Vec<ProvisionalChange> = []
+    let restored: Vec<str> = []
     let reverted: bool = false
     for i in 0..r#self.provisional.len() {
         let p = r#self.provisional[i].clone()
         if name.is_empty() || p.output_name == name {
-            if r#self.find_index(p.output_name) is .Some(idx) {
-                r#self.list[idx].width = p.previous.width
-                r#self.list[idx].height = p.previous.height
-                r#self.list[idx].refresh_mhz = p.previous.refresh_mhz
-                r#self.list[idx].scale = p.previous.scale
-                r#self.list[idx].transform = p.previous.transform
-                r#self.list[idx].enabled = p.previous.enabled
-                r#self.list[idx].hdr = p.previous.hdr
-                r#self.list[idx].x = p.previous.x
-                r#self.list[idx].y = p.previous.y
+            // Defensive: if duplicate snapshots exist, the earliest one wins.
+            let already = false
+            for k in 0..restored.len() {
+                if restored[k] == p.output_name {
+                    already = true
+                }
+            }
+            if !already {
+                if r#self.find_index(p.output_name) is .Some(idx) {
+                    r#self.list[idx].restore(p.previous)
+                }
+                restored.push(p.output_name.clone())
             }
             reverted = true
         } else {
@@ -384,21 +432,24 @@ pub fn OutputManager.revert(mut r#self: OutputManager, name: str) -> bool {
 pub fn OutputManager.tick_provisional(mut r#self: OutputManager, now_ms: u64) -> Vec<str> {
     let expired: Vec<str> = []
     let keep: Vec<ProvisionalChange> = []
+    let restored: Vec<str> = []
     for i in 0..r#self.provisional.len() {
         let p = r#self.provisional[i].clone()
         if now_ms >= p.deadline_ms {
-            if r#self.find_index(p.output_name) is .Some(idx) {
-                r#self.list[idx].width = p.previous.width
-                r#self.list[idx].height = p.previous.height
-                r#self.list[idx].refresh_mhz = p.previous.refresh_mhz
-                r#self.list[idx].scale = p.previous.scale
-                r#self.list[idx].transform = p.previous.transform
-                r#self.list[idx].enabled = p.previous.enabled
-                r#self.list[idx].hdr = p.previous.hdr
-                r#self.list[idx].x = p.previous.x
-                r#self.list[idx].y = p.previous.y
+            // Defensive: if duplicate snapshots exist, the earliest one wins.
+            let already = false
+            for k in 0..restored.len() {
+                if restored[k] == p.output_name {
+                    already = true
+                }
             }
-            expired.push(p.output_name)
+            if !already {
+                if r#self.find_index(p.output_name) is .Some(idx) {
+                    r#self.list[idx].restore(p.previous)
+                }
+                restored.push(p.output_name.clone())
+                expired.push(p.output_name)
+            }
         } else {
             keep.push(move p)
         }
