@@ -799,7 +799,10 @@ function moveViewToOutput(id, direction) {
 
   removeLeaf(id);
   const leaf = newLeaf(id);
-  workspaceRoot(output.workspace).children.push(leaf);
+  leaf.width = COLUMN_WIDTHS[1];
+  const root = workspaceRoot(output.workspace);
+  root.dir = 'horizontal';
+  root.children.push(leaf);
 
   /* Fullscreen is recorded per workspace, and carrying a window to the next
      monitor carries it onto that monitor's workspace — so the record has to

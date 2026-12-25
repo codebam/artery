@@ -2,8 +2,8 @@
  *
  * Shell logic tests, without a browser.
  *
- * The shell is the layout engine: the tiling tree, tabs, the scrolling strip
- * and which windows end up on screen all live in shell.js, and none of it is
+ * The shell is the layout engine: the scrolling column strip, floating
+ * windows and which windows end up on screen all live here, and none of it is
  * reachable from the compositor's own tests. Running it under a headless
  * compositor does not help either — the web view renders, but nothing drives
  * the layout, so a broken tree looks exactly like a working one.
@@ -11,8 +11,8 @@
  * So the DOM is stubbed just far enough to run the real shell unmodified. This
  * is not a rendering engine: getBoundingClientRect returns fixed numbers and
  * the pixel results mean nothing. What it does check is structure — that four
- * windows make four columns, that consume and expel are inverses, that a
- * tabbed container shows exactly one window and it is the focused one.
+ * windows make four columns, that consume and expel are inverses, and that
+ * floating windows keep their rects.
  *
  * The last section runs shell.css against the elements the shell just built,
  * through the cascade in css.js. Structure and style are checked in the same
@@ -20,9 +20,8 @@
  * geometry.js rather than from a test's idea of it, or the assertion is that
  * the test agrees with itself. See css.js for what that can and cannot show.
  *
- *   node tests/shell.test.js data/shell tiling
  *   node tests/shell.test.js data/shell scrolling
- *   node tests/shell.test.js data/shell tiling session
+ *   node tests/shell.test.js data/shell scrolling session
  *
  * Exits non-zero on failure. CI runs all ten combinations in the `shell`
  * job; run one by hand with the lines above when a case fails.
@@ -666,9 +665,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' leafDurationMsForTest: leafDurationMs, layerSecondsForTest: layerSeconds,'
   + ' motionLeafForTest: motionLeaf,'
   + ' fadeInForTest: fadeIn,'
-  + ' groupElementForTest: (node) => groupEls.get(node) ?? null,'
-  + ' finishWindowDragForTest: finishWindowDrag,'
-  + ' mergeGroupsForTest: mergeGroups,'
   + ' syncWindowTitleForTest: typeof syncWindowTitle !== "undefined" ? syncWindowTitle : undefined,'
   + ' layoutContextForTest: layoutContext,'
   + ' workspaceLayoutOptsForTest: workspaceLayoutOpts,'
@@ -680,7 +676,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' ruleRegexForTest: compiledRuleRegex, ruleRegexCacheForTest: ruleRegexCache,'
   + ' MAX_RULE_REGEX_CACHEForTest: MAX_RULE_REGEX_CACHE,'
   + ' maximizedForTest: maximized,'
-  + ' visibleLeavesForTest: visibleLeaves, containsNodeForTest: containsNode,'
   + ' collapseForTest: collapse, newSplitForTest: newSplit,'
   + ' idsOfForTest: idsOf, leafIdsForTest: (root) => root ? [...walk(root)].map(([leaf]) => leaf.id) : [],'
   + ' LAYOUT_MODES, layoutRegistry, registerLayout,'
@@ -691,7 +686,7 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' forEachSessionEntryForTest: forEachSessionEntry,'
   + ' sessionForTest: { serialise: serialiseSession, restore: restoreSession,'
   + '   revive: reviveNode, limits: { depth: MAX_SESSION_DEPTH, nodes: MAX_SESSION_NODES } },'
-  + ' resizeForTest: { safeWeight: safeSessionWeight, shift: shiftWeightBetween, min: MIN_WEIGHT },'
+  + ' resizeForTest: { safeWeight: safeSessionWeight, min: SESSION_MIN_WEIGHT },'
   + ' workspacePolicyForTest: { layout: layoutModeOf,'
   + '   edge: edgeGapPx, homes: workspaceHomes, runtime: workspaceRuntime },'
   /* The tray menu's element, and the document's own listeners, so a test can
@@ -887,11 +882,9 @@ function check(label, cond) {
   if (!cond) process.exitCode = 1;
 }
 
-const requestedMode = process.argv[3] ?? 'tiling';
-/* package.json's test script still passes the retired suite names; map them
- * onto the remaining built-in suites rather than keeping dead branches here. */
-const mode = requestedMode === 'canvas' ? 'scrolling'
-  : requestedMode === 'solar' || requestedMode === 'matrix' ? 'tiling' : requestedMode;
+/* Scrolling is the sole built-in layout mode. package.json still passes
+ * retired suite names on argv; map every one of them onto scrolling. */
+const mode = 'scrolling';
 /* A third mode drives the restart path instead of the layout ones: restore a
  * saved layout into an empty session, then bring the applications back and
  * check they land where they were rather than in the order they started. */
@@ -1103,7 +1096,7 @@ if (sessionTest) {
       emit({ type: 'session.restore', state: JSON.stringify({
         version: 1, layout: mode,
         workspace_catalog: [{ id: 406, name: '' }],
-        workspaces: { 406: { mode: 'tiling', tree: { type: 'leaf', id: -9, weight: 0 } } },
+        workspaces: { 406: { mode: 'scrolling', tree: { type: 'leaf', id: -9, weight: 0 } } },
         floating: { 99999: { x: null, y: -10, width: 0, height: -5, workspace: 406 } },
         outputs: { 'MISSING-OUT': { workspace: 406 } },
       }) });
@@ -1464,7 +1457,7 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     globalThis.__shell.registerLayout('test-extension', { render() {}, clear() {} });
   } catch (_) { duplicateRejected = true; }
   try {
-    globalThis.__shell.registerLayout('tiling', { render() {}, clear() {} });
+    globalThis.__shell.registerLayout('scrolling', { render() {}, clear() {} });
   } catch (_) { builtinRejected = true; }
   check('duplicate extension registration is rejected', duplicateRejected);
   check('built-in layout replacement is rejected', builtinRejected);
@@ -4505,199 +4498,7 @@ check('a new window fades in from zero',
 check('and ends fully opaque',
   fades[fades.length - 1].opacity === 1);
 
-if (mode === 'tiling') {
-  emit({ type: 'shell.command', command: 'layout.tabbed', args: [] });
-  const shownNow = new Set();
-  for (const [id, v] of globalThis.__shell.views) if (!v.el.hidden) shownNow.add(id);
-  check('tabbed shows exactly one window', shownNow.size === 1);
-  check('the visible one is the focused one', shownNow.has(4));
-
-  emit({ type: 'shell.command', command: 'layout.stacked', args: [] });
-  emit({ type: 'shell.command', command: 'layout.toggle', args: [] });
-  check('survives tabbed -> stacked -> split', process.exitCode !== 1);
-
-  emit({ type: 'view.focused', id: 2 });
-  emit({ type: 'shell.command', command: 'layout.tabbed', args: [] });
-  const after = sent.filter((m) => m.type === 'view.layout' && m.id === 2);
-  check('focused window stays laid out while tabbed', after.length > 0);
-
-  const sh = globalThis.__shell;
-  const fixtureIds = [1, 2, 3, 4];
-  const pruneLeaves = (node) => {
-    if (!node || node.type !== 'split') return;
-    node.children = node.children.filter((c) => c.type !== 'leaf' || !fixtureIds.includes(c.id));
-    for (const child of node.children) pruneLeaves(child);
-  };
-  for (const tree of sh.workspaces.values()) pruneLeaves(tree);
-  sh.workspaces.set(1, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: fixtureIds.map((id) => ({ type: 'leaf', id, weight: 1 })),
-  });
-  for (const id of fixtureIds) {
-    const view = sh.views.get(id);
-    if (view) { view.floating = null; view.special = null; }
-  }
-  const mainOut = sh.outputs.get('DP-1');
-  if (mainOut) { mainOut.previous = null; mainOut.workspace = 1; }
-  sh.activeOutputForTest = 'DP-1';
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  emit({ type: 'view.focused', id: 4 });
-
-  const root = () => globalThis.__shell.workspaces.get(1);
-  const ids = () => globalThis.__shell.leafIdsForTest(root());
-
-  {
-    /* Dragging the gap between two windows, with something between them in
-       the tree that is not on screen.
-     *
-       An unclaimed session slot is a leaf with no window, so it renders
-       nothing — and the divider used to be told which gap it was by counting
-       the elements that did render. Against `children` that number names a
-       different pair: with a slot first, the gap between the two windows
-       carried index 0, and dragging it resized the slot. */
-    const home = root();
-    const shape = JSON.stringify(home);
-    const [firstWindow, secondWindow] = ids();
-    home.children = [
-      { type: 'leaf', id: -500, app: 'ghost', weight: 1 },
-      { type: 'leaf', id: firstWindow, weight: 1 },
-      { type: 'leaf', id: secondWindow, weight: 1 },
-    ];
-    home.dir = 'horizontal';
-    emit({ type: 'view.focused', id: firstWindow });
-
-    const area = globalThis.__shell.outputs
-      .get(globalThis.__shell.activeOutput).windowsEl;
-    const divider = area.querySelector('.divider');
-    check('a gap between the two windows is drawn', divider !== null);
-    if (divider) {
-      const [ghost, left, right] = home.children;
-      for (const fn of divider.listeners.mousedown ?? []) {
-        fn({
-          preventDefault() {}, stopPropagation() {},
-          currentTarget: divider, clientX: 100, clientY: 100,
-        });
-      }
-      for (const fn of windowListeners.mousemove ?? []) {
-        fn({ clientX: 160, clientY: 100 });
-      }
-      for (const fn of windowListeners.mouseup ?? []) fn({});
-
-      check('dragging it resizes the two windows it sits between',
-        left.weight !== 1 && right.weight !== 1);
-      check('and leaves the slot nobody can see alone', ghost.weight === 1);
-    }
-
-    Object.assign(home, JSON.parse(shape));
-    emit({ type: 'view.focused', id: firstWindow });
-  }
-
-  {
-    /* Mod4 + right drag, from an edge other than the one the layout used to
-       assume. The compositor names the corner the press landed nearest; which
-       sibling gives up the space follows from it, so that in every case the
-       edge under the hand is the one that moves.
-     *
-       Before this, every drag pulled the bottom right corner: taking hold of
-       a window on its left and pulling left made it *smaller*, because the
-       only edge that ever moved was the far one. */
-    const home = root();
-    const shape = JSON.stringify(home);
-    const [firstWindow, secondWindow] = ids();
-    home.children = [
-      { type: 'leaf', id: firstWindow, weight: 1 },
-      { type: 'leaf', id: secondWindow, weight: 1 },
-    ];
-    home.dir = 'horizontal';
-    emit({ type: 'view.focused', id: firstWindow });
-
-    const weights = () => home.children.map((child) => child.weight);
-
-    /* The right-hand window, dragged by its left edge: it grows, and the one
-       it takes the space from is the neighbour that edge faces. */
-    emit({ type: 'shell.command', command: 'layout.resize.delta',
-      args: [String(secondWindow), '-100', '0', 'top-left'] });
-    let [left, right] = weights();
-    check('dragging a left edge left grows that window', right > 1);
-    check('and the neighbour it faces gives up the space', left < 1);
-
-    Object.assign(home, JSON.parse(shape));
-    home.children = [
-      { type: 'leaf', id: firstWindow, weight: 1 },
-      { type: 'leaf', id: secondWindow, weight: 1 },
-    ];
-    home.dir = 'horizontal';
-
-    /* The same window by its right edge, which is where a resize used to
-       start whatever the hand was on: the other direction grows it. */
-    emit({ type: 'shell.command', command: 'layout.resize.delta',
-      args: [String(secondWindow), '100', '0', 'bottom-right'] });
-    [left, right] = weights();
-    check('and dragging its right edge right grows it too', right > 1);
-
-    Object.assign(home, JSON.parse(shape));
-    home.children = [
-      { type: 'leaf', id: firstWindow, weight: 1 },
-      { type: 'leaf', id: secondWindow, weight: 1 },
-    ];
-    home.dir = 'horizontal';
-
-    /* The leftmost window has nothing to its left to trade with, so its left
-       edge trades with the other side instead — which still grows it, and is
-       the only thing that keeps a drag on an outermost edge from doing
-       nothing at all. */
-    emit({ type: 'shell.command', command: 'layout.resize.delta',
-      args: [String(firstWindow), '-100', '0', 'top-left'] });
-    [left, right] = weights();
-    check('the outermost edge has no neighbour and takes from the other side',
-      left > 1 && right < 1);
-
-    Object.assign(home, JSON.parse(shape));
-    emit({ type: 'view.focused', id: firstWindow });
-  }
-
-  /* A close on a background workspace collapses that workspace's own tree. The
-     root guard asks the layout mode so it does not inline a scrolling
-     workspace's only column — but it asked with no workspace, which answers for
-     the one being rendered, so a close behind a tiling workspace flattened the
-     column into the root and the stack became side-by-side columns. */
-  {
-    const sh = globalThis.__shell;
-    const away = 12;
-    sh.workspacePolicyForTest.runtime.set(away, { layout: 'scrolling' });
-
-    const back = sh.outputs.get(sh.activeOutput).workspace;
-    emit({ type: 'shell.command', command: 'workspace.switch', args: [String(away)] });
-    for (const id of [310, 311]) {
-      emit({ type: 'view.added', id, title: `s${id}`, app_id: 'stack',
-        output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-        width: 800, height: 600 });
-    }
-    /* One column holding both windows: the shape a scrolling root must keep. */
-    sh.workspaces.set(away, {
-      type: 'split', dir: 'horizontal', weight: 1, layout: 'split', active: 0,
-      children: [{
-        type: 'split', dir: 'vertical', weight: 1, layout: 'split', active: 0,
-        children: [
-          { type: 'leaf', id: 310, weight: 1 },
-          { type: 'leaf', id: 311, weight: 1 },
-        ],
-      }],
-    });
-
-    emit({ type: 'shell.command', command: 'workspace.switch', args: [String(back)] });
-    emit({ type: 'view.removed', id: 310 });
-
-    const root = sh.workspaces.get(away);
-    check('a close on a background scrolling workspace keeps its column',
-      root?.children?.length === 1 && root.children[0].type === 'split');
-    check('and the surviving window is still inside that column',
-      root?.children?.[0]?.children?.some((c) => c.id === 311) === true);
-
-    emit({ type: 'view.removed', id: 311 });
-    sh.workspacePolicyForTest.runtime.delete(away);
-  }
-} else if (mode === 'scrolling') {
+{
   const before = sent.length;
   emit({ type: 'shell.command', command: 'layout.focus', args: ['left'] });
   check('focus left asks for another window',
@@ -4754,6 +4555,7 @@ if (mode === 'tiling') {
       back !== undefined && back.id !== 1);
   }
 }
+
 
 if (mode === 'scrolling') {
   /* Off the end of the strip must carry focus to the next monitor. Before this
@@ -6034,7 +5836,7 @@ if (mode === 'scrolling') {
      query alone cannot undo is what applyMotion wrote inline, so the
      pace a config landed has to come off again when the setting arrives
      and go back on when it lifts, with no config message in between. */
-  if (mode === 'tiling') {
+  {
     emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
       motion: {
         duration: 90,
@@ -6312,10 +6114,11 @@ if (mode === 'scrolling') {
   const policy = globalThis.__shell.workspacePolicyForTest;
   const policyWorkspace = [...globalThis.__shell.outputs.values()][0].workspace;
   const ruleLayout = 'scrolling';
-  const runtimeLayout = 'tiling';
   emit({ type: 'config', layout: mode, gaps: { inner: 8, outer: 0, smart: false },
     workspaces: [{ workspace: policyWorkspace, output: 'DP-1', layout: ruleLayout,
       gaps: { inner: 13, outer: 2, smart: true } }] });
+  globalThis.__shell.registerLayout('policy-ext', { render() { return null; }, clear() {} });
+  const runtimeLayout = 'policy-ext';
   check('a workspace rule selects its own layout',
     policy.layout(policyWorkspace) === ruleLayout);
   check('workspace gap fields override global gaps',
@@ -7522,7 +7325,7 @@ if (mode === 'scrolling') {
       { chord: 'Mod4+Return', action: 'exec foot', description: 'open a terminal' },
       { chord: 'Mod4+Shift+q', action: 'close' },
       { chord: 'Mod4+bracketleft', action: 'shell canvas.pan left' },
-      { chord: 'h', action: 'shell layout.resize left', mode: 'resize' },
+      { chord: 'h', action: 'shell layout.column.width', mode: 'resize' },
     ];
     emit({ type: 'config', layout: mode, binds: bindList });
     check('the shell keeps the keymap it was sent',
@@ -7756,17 +7559,17 @@ if (mode === 'scrolling') {
       dragged !== null && dragged.x !== 0 && dragged.y !== 0);
     emit({ type: 'view.removed', id: 94 });
 
-    /* Resize mode looks the focused window up in the tree, and a floating
-       window is not in it — so every press was ignored. On the canvas there is
-       no resize mode at all: nothing shares space with anything, so there is
-       no neighbour to take it from and the gesture is a drag instead. */
+    /* A floating window resizes by pixel delta on the named edge, and the
+       opposite delta gives the pixels back. */
     emit({ type: 'view.focused', id: 90 });
     const before = globalThis.__shell.floatingForTest(90).width;
-    emit({ type: 'shell.command', command: 'layout.resize', args: ['right'] });
+    emit({ type: 'shell.command', command: 'layout.resize.delta',
+      args: ['90', '40', '0', 'right'] });
     const after = globalThis.__shell.floatingForTest(90).width;
-    check('resize mode grows a floating window', after > before);
-    emit({ type: 'shell.command', command: 'layout.resize', args: ['left'] });
-    check('and shrinks it again',
+    check('a resize delta grows a floating window', after > before);
+    emit({ type: 'shell.command', command: 'layout.resize.delta',
+      args: ['90', '-40', '0', 'right'] });
+    check('and the opposite delta shrinks it again',
       globalThis.__shell.floatingForTest(90).width === before);
   }
 
@@ -11152,115 +10955,6 @@ if (mode === 'scrolling') {
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
-/* --- groups -------------------------------------------------------------
- *
- * `group:auto_group` decides whether a window opened from inside a tabbed or
- * stacked container joins it. Unset keeps the historical axis rule; true
- * joins; false splits beside. `group.lock` refuses even with auto_group on —
- * Hyprland's `deny_from_group` for the whole container. The scrolling strip
- * has no tabs, so there is nothing to join there. */
-if (mode !== 'scrolling') {
-  const views = globalThis.__shell.views;
-  const outs = globalThis.__shell.outputs;
-  const workspaceOf = globalThis.__shell.workspaceOfForTest;
-  const busy = new Set([...views.keys()].map((id) => workspaceOf(id)));
-  const shown = new Set([...outs.values()].map((o) => o.workspace));
-  const free = [1, 2, 3, 4, 5, 6, 7, 8, 9]
-    .filter((n) => !busy.has(n) && !shown.has(n));
-  check('groups found a workspace of its own', free.length >= 1);
-  const home = free[0];
-
-  const open = (id, app) => emit({ type: 'view.added', id, title: app,
-    app_id: app, output: 'DP-1', min_width: 0, min_height: 0,
-    floating: false, width: 800, height: 600 });
-  const findGroup = (node) => {
-    if (!node || node.type === 'leaf') return null;
-    if (node.layout === 'tabbed' || node.layout === 'stacked') return node;
-    for (const child of node.children) {
-      const found = findGroup(child);
-      if (found) return found;
-    }
-    return null;
-  };
-
-  emit({ type: 'shell.command', command: 'workspace.switch',
-    args: [String(home)] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { auto_group: true } });
-  open(100, 'a');
-  emit({ type: 'view.focused', id: 100 });
-  emit({ type: 'shell.command', command: 'layout.tabbed', args: [] });
-  open(101, 'b');
-  check('auto_group on joins the focused group',
-    findGroup(globalThis.__shell.workspaces.get(home))?.children.length === 2);
-
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { auto_group: false } });
-  emit({ type: 'view.focused', id: 100 });
-  open(102, 'c');
-  check('auto_group off splits beside the group',
-    findGroup(globalThis.__shell.workspaces.get(home))?.children.length === 2);
-
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { auto_group: true } });
-  emit({ type: 'view.focused', id: 100 });
-  emit({ type: 'shell.command', command: 'group.lock', args: [] });
-  open(103, 'd');
-  check('a locked group refuses even with auto_group on',
-    findGroup(globalThis.__shell.workspaces.get(home))?.children.length === 2);
-
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, group: {} });
-}
-
-/* --- group rule matcher -------------------------------------------------
- *
- * Hyprland's `group` matcher: grouped windows only — windows inside a
- * tabbed or stacked container. Re-evaluated on view.props, when the tree
- * knows where the window sits; at open time nothing is placed yet, so it
- * matches nothing there. */
-if (mode !== 'scrolling') {
-  const views = globalThis.__shell.views;
-  const outs = globalThis.__shell.outputs;
-  const workspaceOf = globalThis.__shell.workspaceOfForTest;
-  const busy = new Set([...views.keys()].map((id) => workspaceOf(id)));
-  const shown = new Set([...outs.values()].map((o) => o.workspace));
-  const free = [1, 2, 3, 4, 5, 6, 7, 8, 9]
-    .filter((n) => !busy.has(n) && !shown.has(n));
-  const home = free[0];
-
-  const open = (id, app) => emit({ type: 'view.added', id, title: app,
-    app_id: app, output: 'DP-1', min_width: 0, min_height: 0,
-    floating: false, width: 800, height: 600 });
-  emit({ type: 'shell.command', command: 'workspace.switch',
-    args: [String(home)] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { auto_group: true } });
-  open(104, 'tab-one');
-  emit({ type: 'view.focused', id: 104 });
-  emit({ type: 'shell.command', command: 'layout.tabbed', args: [] });
-  open(105, 'tab-two');
-
-  /* The config handler reapplies to every window itself, so the denial
-     arrives with it — mark before it goes out. */
-  let mark = sent.length;
-  emit({ type: 'config', layout: mode, rules: [
-    { match: { group: true }, capture: false },
-  ] });
-  check('a grouped window matches the group matcher',
-    sent.slice(mark).some((m) => m.type === 'view.capture'
-      && m.id === 105 && m.capture === false));
-
-  mark = sent.length;
-  emit({ type: 'config', layout: mode, rules: [
-    { match: { group: false }, capture: false },
-  ] });
-  check('a grouped window does not match group:false',
-    !sent.slice(mark).some((m) => m.type === 'view.capture'
-      && m.id === 105 && m.capture === false));
-
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, group: {} });
-  for (const id of [104, 105]) emit({ type: 'view.removed', id });
-}
 
 /* --- named specials -----------------------------------------------------
  *
@@ -12098,41 +11792,6 @@ if (mode !== 'scrolling') {
     sides(floaty.el, 'width') === '2px');
   emit({ type: 'view.removed', id: 82 });
 
-  if (mode === 'tiling') {
-    /* Tabs are the only place the shell draws a title at all — without one
-       there is nothing to tell two collapsed windows apart — so this is the
-       whole of its titlebar styling. */
-    emit({ type: 'shell.command', command: 'layout.tabbed', args: [] });
-    const strip = output.windowsEl.querySelector('.tabs');
-    const tabs = (strip?.children ?? [])
-      .filter((el) => el.classList.contains('tab'));
-    check('a tabbed container draws a title strip', tabs.length >= 2);
-
-    const active = tabs.filter((el) => el.classList.contains('active'));
-    check('with exactly one title marked as the one on show',
-      active.length === 1);
-    check('the tab on show is lit',
-      sides(active[0], 'color') === focusColour);
-    check('and the ones behind it are not',
-      tabs.filter((el) => !el.classList.contains('active'))
-        .every((el) => sides(el, 'color') === restColour));
-    check('each title is one --tab tall',
-      sheet.value(tabs[0], 'height') ===
-        sheet.custom(documentElement, '--tab'));
-    /* The strip scrolls rather than squashing: tabs keep a floor and
-       ellipsise, the strip takes the overflow. */
-    check('the tab strip scrolls horizontally when it overflows',
-      sheet.value(strip, 'overflow-x') === 'auto'
-      && sheet.value(strip, 'min-width') === '0');
-    check('a tab ellipsises instead of pushing its neighbours',
-      sheet.value(tabs[0], 'text-overflow') === 'ellipsis'
-      && sheet.value(tabs[0], 'white-space') === 'nowrap'
-      && sheet.value(tabs[0], 'overflow') === 'hidden');
-    check('and keeps a readable floor, so the ellipsis has text to eat',
-      sheet.value(tabs[0], 'min-inline-size') === '6rem');
-
-    emit({ type: 'shell.command', command: 'layout.toggle', args: [] });
-  }
 
   /* Hidden on another workspace: the element stays in the DOM so the client
      stays alive, so something has to stop it being drawn. */
@@ -12355,13 +12014,9 @@ if (mode !== 'scrolling') {
       && sheet.value(dividerEl, 'background-color', { hover: true })
         === '#ffffff14');
 
-    /* States drawn on a single colour: the tab on show leaned on a
-       gradient wash, today is a Highlight fill whose text defaults to the
-       surface colour, and an on switch is the stock accent everywhere. */
-    const tab = syn('tab active', 'button');
-    check('the tab on show does not lean on its gradient wash',
-      sheet.value(tab, 'background-image', fc) === 'none'
-      && sheet.value(tab, 'border-top-color', fc) === 'Highlight');
+    /* States drawn on a single colour: today is a Highlight fill whose text
+       defaults to the surface colour, and an on switch is the stock accent
+       everywhere. */
     const today = syn('calendar-day today', 'span');
     check('and today is HighlightText on Highlight',
       sheet.value(today, 'background-color', fc) === 'Highlight'
@@ -12649,45 +12304,15 @@ if (mode !== 'scrolling') {
   }
 }
 
-/* J5: a session weight below the layout floor must not make a divider drag
- * write a negative flex-grow. */
+/* J5: a session weight below the layout floor is lifted to the floor. */
 {
-  const { safeWeight, shift, min } = globalThis.__shell.resizeForTest;
+  const { safeWeight, min } = globalThis.__shell.resizeForTest;
   check('a restored weight below the floor comes back at the floor',
     safeWeight(0.01) >= min);
-  const a = { weight: 0.01 };
-  const b = { weight: 0.01 };
-  shift(a, b, 0.5);
-  check('a divider drag between tiny weights keeps both non-negative',
-    a.weight > 0 && b.weight > 0
-    && a.weight + b.weight > 0);
+  check('a non-finite or negative weight comes back at the default weight',
+    safeWeight(Number.NaN) === 1 && safeWeight(-2) === 1);
 }
 
-if (mode === 'tiling') {
-  /* J2: closing the only sibling of a tabbed group must not dissolve it. */
-  const sh = globalThis.__shell;
-  const ws = sh.workspaceOfForTest(1);
-  sh.workspaces.set(ws, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'leaf', id: 1, weight: 1 },
-      {
-        type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [
-          { type: 'leaf', id: 2, weight: 1 },
-          { type: 'leaf', id: 3, weight: 1 },
-        ],
-      },
-    ],
-  });
-  emit({ type: 'view.focused', id: 1 });
-  emit({ type: 'view.removed', id: 1 });
-  const group = sh.workspaces.get(ws)?.children?.[0];
-  check('a lone tabbed group stays a tabbed group',
-    sh.workspaces.get(ws)?.children?.length === 1
-    && group?.layout === 'tabbed'
-    && group?.children?.length === 2);
-}
 
 if (mode === 'scrolling') {
   const sh = globalThis.__shell;
@@ -13440,627 +13065,25 @@ if (mode === 'scrolling') {
   }
 }
 
-if (mode === 'tiling') {
-  /* J7: Hyprland's group drag paths — a window dropped on a group joins it, a
-   * group dropped on another merges the two, and a window moved to a workspace
-   * holding one group joins it when the rule asks. */
-  const sh = globalThis.__shell;
-  const openWindow = (id) => emit({ type: 'view.added', id, title: `grp ${id}`,
-    app_id: 'grp', tag: null, output: 'DP-1', min_width: 0, min_height: 0,
-    floating: false, width: 400, height: 300 });
-  const leafParent = (node, id) => {
-    if (!node || node.type === 'leaf') return null;
-    for (const child of node.children) {
-      if (child.type === 'leaf' && child.id === id) return node;
-      const found = leafParent(child, id);
-      if (found) return found;
-    }
-    return null;
-  };
 
-  /* A window dragged over a group becomes one of its tabs. The workspace is
-     the one the windows land on, and the tree it had is put back at the end. */
-  for (const id of [970, 971, 972]) openWindow(id);
-  const ws = sh.workspaceOfForTest(970);
-  const savedTree = sh.workspaces.get(ws);
-  const groupTree = (extra) => ({
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 970, weight: 1 },
-          { type: 'leaf', id: 971, weight: 1 }] },
-      extra ?? { type: 'leaf', id: 972, weight: 1 },
-    ],
-  });
-  sh.workspaces.set(ws, groupTree());
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { drag_into_group: true } });
-  emit({ type: 'view.focused', id: 972 });
-  emit({ type: 'shell.command', command: 'layout.move.delta',
-    args: [972, 0, 0] });
-  check('a dragged window floats under the hand',
-    sh.floatingForTest(972) !== null);
-  emit({ type: 'shell.command', command: 'layout.drag.end', args: [] });
-  check('a window dropped on a group becomes one of its tabs',
-    leafParent(sh.workspaces.get(ws), 972)?.layout === 'tabbed'
-    && sh.floatingForTest(972) === null);
 
-  /* With the rule off, the same drop leaves the window floating. */
-  sh.workspaces.set(ws, groupTree());
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { drag_into_group: false } });
-  emit({ type: 'view.focused', id: 972 });
-  emit({ type: 'shell.command', command: 'layout.move.delta',
-    args: [972, 0, 0] });
-  emit({ type: 'shell.command', command: 'layout.drag.end', args: [] });
-  check('drag_into_group off leaves the window floating',
-    sh.floatingForTest(972) !== null);
-  emit({ type: 'view.removed', id: 970 });
-  emit({ type: 'view.removed', id: 971 });
-  emit({ type: 'view.removed', id: 972 });
-
-  /* A group dragged by its tab strip onto another merges into it. */
-  for (const id of [973, 974, 975, 976]) openWindow(id);
-  sh.workspaces.set(ws, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 973, weight: 1 },
-          { type: 'leaf', id: 974, weight: 1 }] },
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 975, weight: 1 },
-          { type: 'leaf', id: 976, weight: 1 }] },
-    ],
-  });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { drag_into_group: false, merge_groups_on_drag: true } });
-  emit({ type: 'view.focused', id: 973 });
-  const twoGroups = sh.workspaces.get(ws);
-  const sourceGroup = twoGroups?.children?.[0];
-  const sourceTabs = sh.groupElementForTest(sourceGroup)?.children?.[0];
-  check('a group is rendered with its own tab strip', sourceTabs != null);
-  for (const fn of sourceTabs.listeners.mousedown ?? []) {
-    fn({ clientX: 100, clientY: 100 });
-  }
-  window.dispatchEvent({ type: 'mousemove', clientX: 130, clientY: 130 });
-  window.dispatchEvent({ type: 'mouseup' });
-  const mergedRoot = sh.workspaces.get(ws);
-  const merged = mergedRoot?.children?.length === 1 ? mergedRoot.children[0] : null;
-  check('a group dropped on another merges into one',
-    merged?.layout === 'tabbed'
-      && merged.children.map((child) => child.id).join(',')
-        === '975,976,973,974');
-
-  /* With merging off, the same drag leaves the two groups apart. */
-  sh.workspaces.set(ws, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 973, weight: 1 },
-          { type: 'leaf', id: 974, weight: 1 }] },
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 975, weight: 1 },
-          { type: 'leaf', id: 976, weight: 1 }] },
-    ],
-  });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { merge_groups_on_drag: false } });
-  emit({ type: 'view.focused', id: 973 });
-  const apart = sh.workspaces.get(ws);
-  const apartTabs = sh.groupElementForTest(apart?.children?.[0])?.children?.[0];
-  for (const fn of apartTabs.listeners.mousedown ?? []) {
-    fn({ clientX: 100, clientY: 100 });
-  }
-  window.dispatchEvent({ type: 'mousemove', clientX: 130, clientY: 130 });
-  window.dispatchEvent({ type: 'mouseup' });
-  check('merge_groups_on_drag off leaves the groups apart',
-    sh.workspaces.get(ws)?.children?.length === 2);
-  for (const id of [973, 974, 975, 976]) emit({ type: 'view.removed', id });
-
-  /* A window moved to a workspace whose only visible window is a group joins
-   * that group, when the rule asks for it. */
-  for (const id of [977, 978, 979]) openWindow(id);
-  const awayWorkspace = 8;
-  sh.workspaces.set(awayWorkspace, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 977, weight: 1 },
-          { type: 'leaf', id: 978, weight: 1 }] },
-    ],
-  });
-  sh.workspaces.set(ws, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [{ type: 'leaf', id: 979, weight: 1 }],
-  });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { group_on_movetoworkspace: true } });
-  emit({ type: 'view.focused', id: 979 });
-  emit({ type: 'shell.command', command: 'workspace.move', args: [awayWorkspace] });
-  check('a window moved onto a group workspace joins the group',
-    leafParent(sh.workspaces.get(awayWorkspace), 979)?.layout === 'tabbed');
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { group_on_movetoworkspace: false } });
-  sh.workspaces.set(ws, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [{ type: 'leaf', id: 979, weight: 1 }],
-  });
-  sh.workspaces.set(awayWorkspace, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 977, weight: 1 },
-          { type: 'leaf', id: 978, weight: 1 }] },
-    ],
-  });
-  emit({ type: 'view.focused', id: 979 });
-  emit({ type: 'shell.command', command: 'workspace.move', args: [awayWorkspace] });
-  check('group_on_movetoworkspace off leaves it its own window',
-    leafParent(sh.workspaces.get(awayWorkspace), 979)?.layout !== 'tabbed');
-  for (const id of [977, 978, 979]) emit({ type: 'view.removed', id });
-  if (savedTree !== undefined) sh.workspaces.set(ws, savedTree);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { drag_into_group: true, merge_groups_on_drag: true,
-      group_on_movetoworkspace: false } });
-}
-
-/* --- title ellipsis, tooltips, and the overflowing tab strip ----------
- *
- * The tab strip is the only place the shell draws a title, so it is
- * where a long title has to ellipsise without pushing its neighbours
- * (or, in a narrow split, off the screen), where the full text has to
- * stay reachable as a tooltip/ accessible name, and where many tabs
- * have to scroll with the active one kept in view. Structure only:
- * the stub has no layout, so what is checked is the attributes the
- * render writes, the scroll call it makes, and — through the CSS
- * sweep's own resolver — the declarations that make the strip scroll
- * and the tab ellipsise. */
-if (mode === 'tiling') {
-  const sh = globalThis.__shell;
-  const LONG_TITLE = 'A very long document title that will not fit in a narrow tab';
-  const openTitled = (id, title, app_id) => emit({ type: 'view.added', id,
-    title, app_id, tag: null, output: 'DP-1', min_width: 0, min_height: 0,
-    floating: false, width: 400, height: 300 });
-  const leafParent = (node, id) => {
-    if (!node || node.type === 'leaf') return null;
-    for (const child of node.children) {
-      if (child.type === 'leaf' && child.id === id) return node;
-      const found = leafParent(child, id);
-      if (found) return found;
-    }
-    return null;
-  };
-
-  for (const [id, t] of [[980, LONG_TITLE], [981, 'short'], [982, 'third tab here']]) {
-    openTitled(id, t, `app-${id}`);
-  }
-  const tWs = sh.workspaceOfForTest(980);
-  const tSaved = sh.workspaces.get(tWs);
-  sh.workspaces.set(tWs, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [{
-      type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-      children: [
-        { type: 'leaf', id: 980, weight: 1 },
-        { type: 'leaf', id: 981, weight: 1 },
-        { type: 'leaf', id: 982, weight: 1 },
-      ],
-    }],
-  });
-  emit({ type: 'view.focused', id: 981 });
-  const tabGroup = sh.workspaces.get(tWs)?.children?.[0];
-  const stripEl = sh.groupElementForTest(tabGroup);
-  const tabsEl = stripEl?.children?.[0];
-  const tabEls = (tabsEl?.children ?? []).filter((el) => el.classList?.contains('tab'));
-
-  check('an overflowing tab strip is built from every tab',
-    tabEls.length === 3);
-  check('each tab carries the full title as its tooltip',
-    tabEls[0]?.title === LONG_TITLE && tabEls[1]?.title === 'short'
-    && tabEls[2]?.title === 'third tab here');
-  check('and as its accessible name',
-    tabEls[0]?.getAttribute?.('aria-label') === LONG_TITLE
-    && tabEls[1]?.getAttribute?.('aria-label') === 'short');
-  check('the visible text is still the title (CSS ellipsises it)',
-    tabEls[0]?.textContent === LONG_TITLE);
-  check('the active tab (the focused window) is marked current',
-    tabEls[1]?.classList?.contains('active')
-    && tabEls[1]?.getAttribute?.('aria-current') === 'true'
-    && tabEls[0]?.getAttribute?.('aria-current') === null);
-  check('rendering scrolls the active tab into view',
-    tabEls[1]?._scrollIntoView?.[0]?.inline === 'nearest'
-    && tabEls[1]?._scrollIntoView?.[0]?.block === 'nearest');
-  check('and does not scroll the inactive tabs',
-    tabEls[0]?._scrollIntoView === undefined
-    && tabEls[2]?._scrollIntoView === undefined);
-
-  /* A title change (view.props) must reach the tooltip on the window
-     itself, through the same sync the tab render above uses. */
-  emit({ type: 'view.props', id: 980, title: 'Renamed — still far too long for one tab',
-    app_id: 'app-980' });
-  const renamed = sh.views.get(980);
-  check('a renamed window carries the new title as its tooltip',
-    renamed?.el?.title === 'Renamed — still far too long for one tab'
-    && renamed?.el?.getAttribute?.('aria-label')
-      === 'Renamed — still far too long for one tab');
-  check('syncWindowTitle falls back to app_id when the title is empty',
-    (() => {
-      const v = sh.views.get(981);
-      const prev = v.title;
-      v.title = '';
-      sh.syncWindowTitleForTest(v);
-      const ok = v.el.title === v.app_id
-        && v.el.getAttribute?.('aria-label') === v.app_id;
-      v.title = prev;
-      sh.syncWindowTitleForTest(v);
-      return ok && v.el.title === prev;
-    })());
-
-  /* Stacked: same strip, one title per row — the tooltip must ride
-     there too, and the strip must stay a vertical scroller. */
-  sh.workspaces.set(tWs, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [{
-      type: 'split', dir: 'vertical', layout: 'stacked', active: 0, weight: 1,
-      children: [
-        { type: 'leaf', id: 980, weight: 1 },
-        { type: 'leaf', id: 981, weight: 1 },
-      ],
-    }],
-  });
-  emit({ type: 'view.focused', id: 980 });
-  const stackedGroup = sh.workspaces.get(tWs)?.children?.[0];
-  const stackedTabs = (sh.groupElementForTest(stackedGroup)?.children?.[0]?.children ?? [])
-    .filter((el) => el.classList?.contains('tab'));
-  check('a stacked title also carries its full text as a tooltip',
-    stackedTabs[0]?.title === 'Renamed — still far too long for one tab'
-    && stackedTabs[0]?.getAttribute?.('aria-label')
-      === 'Renamed — still far too long for one tab');
-
-  for (const id of [980, 981, 982]) emit({ type: 'view.removed', id });
-  if (tSaved !== undefined) sh.workspaces.set(tWs, tSaved);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  void leafParent;
-}
-
-/* --- pure layout-tree characterization (tiling, collapse) ---- */
+/* --- column-stack collapse on the workspace root ---- */
 {
-  const sh = globalThis.__shell;
-  const groupNode = {
-    type: 'split', dir: 'horizontal', layout: 'tabbed', active: 1, weight: 1,
-    children: [
-      { type: 'leaf', id: 9901, weight: 1 },
-      { type: 'leaf', id: 9902, weight: 1 },
-    ],
-  };
-  check('visibleLeaves returns only the active child of a tabbed group',
-    sh.visibleLeavesForTest(groupNode).map((n) => n.id).join(',') === '9902');
-  check('containsNode finds nested leaf and rejects absent leaf',
-    sh.containsNodeForTest(groupNode, groupNode.children[1])
-      && !sh.containsNodeForTest(groupNode, { type: 'leaf', id: 9903 }));
-
-  const nestedTiling = {
+  const nestedColumns = {
     type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
     children: [{
-      type: 'split', dir: 'vertical', layout: 'split', active: 0, weight: 0.3,
-      children: [
-        { type: 'leaf', id: 9910, weight: 0.4 },
-        { type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1, children: [] },
-      ],
+      type: 'split', dir: 'vertical', layout: 'split', active: 0, weight: 1,
+      children: [{ type: 'leaf', id: 9910, weight: 1 }],
     }],
   };
-  sh.collapseForTest(nestedTiling, true, 1);
-  if (mode === 'tiling') {
-    check('collapse flattens single-child tiling split and resets lone child weight',
-      nestedTiling.dir === 'vertical'
-        && nestedTiling.children.length === 1
-        && nestedTiling.children[0].id === 9910
-        && nestedTiling.children[0].weight === 1);
-  } else if (mode === 'scrolling') {
-    check('collapse preserves lone column split on scrolling workspace root',
-      nestedTiling.dir === 'horizontal'
-        && nestedTiling.children.length === 1
-        && nestedTiling.children[0].type === 'split'
-        && nestedTiling.children[0].weight === 1);
-  }
-
+  globalThis.__shell.collapseForTest(nestedColumns, true);
+  check('collapse preserves lone column stack on scrolling workspace root',
+    nestedColumns.dir === 'horizontal'
+      && nestedColumns.children.length === 1
+      && nestedColumns.children[0].type === 'split'
+      && nestedColumns.children[0].weight === 1);
 }
 
-/* --- tiling split/move/close edge cases -------------------------------- *
- *
- * The cases above exercise consume/expel in the scrolling strip and a close
- * beside a flat neighbour. What they do not reach is the manual tiling tree
- * itself: a repeated split in one axis, a move across a neighbour, a column
- * holding more than a pair, a close inside a nest, and fullscreen/minimized
- * over a nested tree. Each sub-case runs on its own workspace so no tree is
- * shared with a later section, and each restores the plain rules and the
- * first workspace it leaves behind. */
-if (mode === 'tiling') {
-  const sh = globalThis.__shell;
-  const homeWs = sh.outputs.get(sh.activeOutput).workspace;
-  const openTile = (id) => emit({ type: 'view.added', id,
-    title: `edge ${id}`, app_id: 'edge', tag: null, output: 'DP-1',
-    min_width: 0, min_height: 0, floating: false, minimized: false,
-    width: 800, height: 600 });
-  const go = (ws) => emit({ type: 'shell.command',
-    command: 'workspace.switch', args: [String(ws)] });
-  const leafIds = (node) => node == null ? []
-    : node.type === 'leaf' ? [node.id]
-    : (node.children ?? []).flatMap(leafIds);
-  const orderOf = (ws, ...ids) => leafIds(sh.workspaces.get(ws))
-    .filter((id) => ids.includes(id));
-  const parentOf = (node, id) => {
-    if (!node || node.type === 'leaf') return null;
-    for (const child of node.children ?? []) {
-      if (child.type === 'leaf' && child.id === id) return node;
-      const found = parentOf(child, id);
-      if (found) return found;
-    }
-    return null;
-  };
-  const shapeOf = (node) => node == null ? null
-    : node.type === 'leaf' ? node.id
-    : { dir: node.dir, layout: node.layout ?? 'split',
-        children: (node.children ?? []).map(shapeOf) };
-
-  /* Splitting twice in the same axis grows one flat container, not a nest:
-     the second split sees a parent already running that way and simply
-     inserts beside the focused window. */
-  {
-    const ws = 8101;
-    go(ws);
-    for (const id of [81011, 81012]) openTile(id);
-    emit({ type: 'view.focused', id: 81012 });
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['horizontal'] });
-    openTile(81013);
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['horizontal'] });
-    openTile(81014);
-    const root = sh.workspaces.get(ws);
-    check('splitting twice horizontally keeps one flat row of four',
-      root?.dir === 'horizontal'
-      && root.children.length === 4
-      && root.children.every((c) => c.type === 'leaf')
-      && orderOf(ws, 81011, 81012, 81013, 81014).join(',') === '81011,81012,81013,81014');
-    check('each split landed right of the focused window',
-      root?.children?.[3]?.id === 81014);
-    for (const id of [81011, 81012, 81013, 81014]) emit({ type: 'view.removed', id });
-  }
-
-  /* The other axis is the contrasting case: a vertical split of a window
-     already in a horizontal row wraps it in its own vertical container
-     rather than flattening the row. */
-  {
-    const ws = 8102;
-    go(ws);
-    for (const id of [81021, 81022]) openTile(id);
-    emit({ type: 'view.focused', id: 81022 });
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['vertical'] });
-    openTile(81023);
-    const root = sh.workspaces.get(ws);
-    const wrap = root?.children?.[1];
-    check('a vertical split nests under the focused column',
-      root?.dir === 'horizontal' && root.children.length === 2
-      && wrap?.type === 'split' && wrap.dir === 'vertical'
-      && wrap.children.map((c) => c.id).join(',') === '81022,81023');
-  }
-
-  /* Moving a window to the opposite side of its neighbour. Along the
-     parent's axis a move swaps, so two moves right carry the leftmost
-     window to the far end; the same window then cannot move further, and
-     the failed move leaves the tree untouched rather than handing it to
-     the next monitor. */
-  {
-    const ws = 8102;
-    go(ws);
-    emit({ type: 'view.focused', id: 81021 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
-    check('moving right enters the neighbouring container',
-      orderOf(ws, 81021, 81022, 81023).join(',') === '81021,81022,81023'
-      && shapeOf(sh.workspaces.get(ws))?.dir === 'vertical');
-    emit({ type: 'view.focused', id: 81021 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
-    check('a move at the far end of the nest leaves it on the opposite side',
-      orderOf(ws, 81021, 81022, 81023).join(',') === '81021,81022,81023'
-      && parentOf(sh.workspaces.get(ws), 81021) === sh.workspaces.get(ws));
-    const beforeEdge = JSON.stringify(shapeOf(sh.workspaces.get(ws)));
-    const outMark = sent.length;
-    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
-    check('a move past the far side changes nothing on this workspace',
-      JSON.stringify(shapeOf(sh.workspaces.get(ws))) === beforeEdge);
-    check('instead of carrying the window to another monitor',
-      sh.workspaceOfForTest(81021) === ws
-      && !sent.slice(outMark).some((m) => m.type === 'view.focus'
-        && m.id !== 81021));
-    emit({ type: 'view.focused', id: 81021 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['left'] });
-    check('moving left promotes it back out of the nest',
-      orderOf(ws, 81021, 81022, 81023).join(',') === '81021,81022,81023');
-    for (const id of [81021, 81022, 81023]) emit({ type: 'view.removed', id });
-  }
-
-  /* Moving across the parent's axis promotes the window into the
-     grandparent, beside the whole container it left — here out of its
-     vertical nest and to the right of the nest, at the root's own level. */
-  {
-    const ws = 8103;
-    go(ws);
-    for (const id of [81031, 81032]) openTile(id);
-    emit({ type: 'view.focused', id: 81032 });
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['vertical'] });
-    openTile(81033);
-    emit({ type: 'view.focused', id: 81032 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['up'] });
-    const root = sh.workspaces.get(ws);
-    check('moving across the axis promotes the window out of its nest',
-      shapeOf(root)?.dir === 'vertical'
-      && root.children[0]?.id === 81032
-      && parentOf(root, 81032) === root
-      && orderOf(ws, 81031, 81033).join(',') === '81031,81033');
-    check('and no window was lost in the promotion',
-      orderOf(ws, 81031, 81032, 81033).join(',') === '81032,81031,81033');
-    for (const id of [81031, 81032, 81033]) emit({ type: 'view.removed', id });
-  }
-
-  /* Consume and expel over a column with three windows. Consume pulls the
-     first window of the next column in below the focused one; expelling
-     pushes the focused window back out as its own column. Run twice each
-     way so a 3+ column is the thing actually being taken apart and put
-     back, and so the inverse pair ends where it started. */
-  {
-    const ws = 8104;
-    go(ws);
-    for (const id of [81041, 81042, 81043, 81044, 81045]) openTile(id);
-    emit({ type: 'view.focused', id: 81041 });
-    emit({ type: 'shell.command', command: 'layout.consume', args: [] });
-    emit({ type: 'shell.command', command: 'layout.consume', args: [] });
-    let root = sh.workspaces.get(ws);
-    let column = root?.children?.[0];
-    check('consume twice stacks the next two windows under the focused one',
-      column?.type === 'split' && column.dir === 'vertical'
-      && column.children.map((c) => c.id).join(',') === '81041,81042,81043');
-    check('and the strip is two columns shorter for it',
-      root?.children?.length === 3
-      && orderOf(ws, 81041, 81042, 81043, 81044, 81045).join(',')
-        === '81041,81042,81043,81044,81045');
-
-    emit({ type: 'shell.command', command: 'layout.expel', args: [] });
-    root = sh.workspaces.get(ws);
-    column = root?.children?.[0];
-    check('expelling the focused window gives it a column of its own',
-      root?.children?.length === 4
-      && root.children[1]?.id === 81041
-      && column?.children?.map((c) => c.id).join(',') === '81042,81043');
-
-    emit({ type: 'view.focused', id: 81042 });
-    emit({ type: 'shell.command', command: 'layout.expel', args: [] });
-    root = sh.workspaces.get(ws);
-    check('expelling again leaves a plain column rather than a one-window stack',
-      root?.children?.length === 5
-      && root.children[1]?.id === 81042
-      && ![...root.children].some((c) => c.type === 'split'
-        && c.children.length === 1));
-    check('and every window is still on the workspace',
-      orderOf(ws, 81041, 81042, 81043, 81044, 81045).length === 5);
-    for (const id of [81041, 81042, 81043, 81044, 81045]) {
-      emit({ type: 'view.removed', id });
-    }
-  }
-
-  /* Closing the focused window inside a nested split. The successor is the
-     sibling it shared the inner container with — before it in that
-     container, then after it — not the first window on the workspace, and
-     the singly-occupied nest is inlined away once its last-but-one window
-     goes. */
-  {
-    const ws = 8105;
-    go(ws);
-    for (const id of [81051, 81052, 81055]) openTile(id);
-    emit({ type: 'view.focused', id: 81052 });
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['vertical'] });
-    openTile(81053);
-    openTile(81054);
-    emit({ type: 'view.focused', id: 81053 });
-
-    let mark = sent.length;
-    emit({ type: 'view.removed', id: 81053 });
-    let focus = sent.slice(mark).find((m) => m.type === 'view.focus');
-    check('closing the middle of a nest focuses its previous sibling',
-      focus?.id === 81052);
-    let root = sh.workspaces.get(ws);
-    check('and the nest keeps its other two windows',
-      orderOf(ws, 81051, 81052, 81054, 81055).join(',') === '81051,81052,81054,81055'
-      && [81051, 81052, 81054].every((id) => sh.workspaceOfForTest(id) === ws));
-
-    emit({ type: 'view.focused', id: 81052 });
-    mark = sent.length;
-    emit({ type: 'view.removed', id: 81052 });
-    focus = sent.slice(mark).find((m) => m.type === 'view.focus');
-    check('closing the first of the inlined row focuses its neighbour in the tree',
-      focus?.id === 81051);
-    root = sh.workspaces.get(ws);
-    check('and closing it inlines the row one window further',
-      shapeOf(root)?.dir === 'vertical'
-      && orderOf(ws, 81051, 81054, 81055).join(',') === '81051,81054,81055');
-    for (const id of [81051, 81054, 81055]) emit({ type: 'view.removed', id });
-  }
-
-  /* Fullscreen and minimized over the same nested tree. Fullscreen covers
-     the output without the leaf leaving its container; minimizing hides the
-     leaf but keeps its slot, so the nest still holds it and a sibling is
-     what the eye falls on. */
-  {
-    const ws = 8106;
-    go(ws);
-    for (const id of [81061, 81062, 81063]) openTile(id);
-    emit({ type: 'view.focused', id: 81062 });
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['vertical'] });
-    openTile(81064);
-    emit({ type: 'view.focused', id: 81062 });
-
-    const treeBefore = JSON.stringify(shapeOf(sh.workspaces.get(ws)));
-    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
-    const nestedView = sh.views.get(81062);
-    check('fullscreen marks the nested window and its output',
-      sh.fullscreenOnForTest(ws) === 81062
-      && nestedView?.el.classList.contains('fullscreen'));
-    check('without the leaf leaving its container',
-      JSON.stringify(shapeOf(sh.workspaces.get(ws))) === treeBefore
-      && sh.workspaceOfForTest(81062) === ws);
-    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
-    check('leaving fullscreen restores the tiled rendering',
-      sh.fullscreenOnForTest(ws) === null
-      && !nestedView.el.classList.contains('fullscreen'));
-
-    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
-    emit({ type: 'shell.command', command: 'window.minimized.set',
-      args: ['81062', '1'] });
-    check('a fullscreen window minimized is hidden but still recorded',
-      sh.fullscreenOnForTest(ws) === 81062
-      && nestedView.el.hidden === true
-      && nestedView.el.classList.contains('minimized'));
-    check('and its slot survives the minimize',
-      parentOf(sh.workspaces.get(ws), 81062) != null
-      && orderOf(ws, 81061, 81062, 81063, 81064).includes(81062));
-    emit({ type: 'shell.command', command: 'window.minimized.set',
-      args: ['81062', '0'] });
-    check('unminimizing brings the fullscreen rendering back',
-      nestedView.el.hidden === false
-      && nestedView.el.classList.contains('fullscreen')
-      && !nestedView.el.classList.contains('minimized'));
-    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
-    check('and leaving fullscreen afterwards tiles it again',
-      !nestedView.el.classList.contains('fullscreen')
-      && nestedView.el.hidden === false);
-
-    emit({ type: 'shell.command', command: 'window.minimized.set',
-      args: ['81064', '1'] });
-    const sibling = sh.views.get(81064);
-    check('a minimized leaf inside a nest is omitted, not unplaced',
-      sibling.el.hidden === true
-      && sh.workspaceOfForTest(81064) === ws
-      && orderOf(ws, 81061, 81062, 81063, 81064).join(',')
-        === '81061,81062,81064,81063');
-    emit({ type: 'shell.command', command: 'window.minimized.set',
-      args: ['81064', '0'] });
-    check('and restoring it puts it back on screen in its slot',
-      sibling.el.hidden === false
-      && sh.workspaceOfForTest(81064) === ws
-      && orderOf(ws, 81061, 81062, 81063, 81064).join(',')
-        === '81061,81062,81064,81063');
-    for (const id of [81061, 81062, 81063, 81064]) {
-      emit({ type: 'view.removed', id });
-    }
-  }
-
-  go(homeWs);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-}
 
 /* --- extension script URL gate and CSP ---------------------------------- */
 {
@@ -14148,8 +13171,8 @@ if (mode === 'scrolling') {
      saved scroll offset. */
   globalThis.__shell.scrollOffsetsForTest.set(7, 320);
   emit({ type: 'shell.command', command: 'workspace.switch', args: ['9'] });
-  emit({ type: 'shell.command', command: 'layout.model', args: ['tiling'] });
-  check('normalising one workspace layout preserves other workspaces\' scroll offsets',
+  emit({ type: 'shell.command', command: 'layout.model', args: ['scrolling'] });
+  check('selecting a layout preserves other workspaces\' scroll offsets',
     globalThis.__shell.scrollOffsetsForTest.get(7) === 320);
 
   /* Per-workspace inner gap rules apply to off-active scrolling thumbnails in
@@ -14852,9 +13875,6 @@ emit({ type: 'view.removed', id: 4 });
 
     /* 2f. Non-finite resize/drag/scroll deltas leave weights, rects, and
      * scrollOffsets finite and clean. */
-    const nA = { weight: 1 };
-    const nB = { weight: 1 };
-    const weightRes = sh.resizeForTest.shift(nA, nB, Number.NaN);
     emit({
       type: 'view.added', id: 1965, title: 'nan-delta', app_id: 'nan-delta',
       tag: null, output: 'DP-1', min_width: 0, min_height: 0,
@@ -14865,9 +13885,8 @@ emit({ type: 'view.removed', id: 4 });
     emit({ type: 'shell.command', command: 'layout.resize.delta', args: ['1965', 'Infinity', '10', 'right'] });
     const afterFl = sh.floatingForTest(1965);
     const allFiniteScrolls = [...sh.scrollOffsetsForTest.values()].every((v) => Number.isFinite(v));
-    check('non-finite weight, move, and resize deltas are rejected cleanly',
-      weightRes === false && nA.weight === 1 && nB.weight === 1
-      && afterFl.x === beforeFl.x && afterFl.width === beforeFl.width
+    check('non-finite move, resize, and scroll deltas are rejected cleanly',
+      afterFl.x === beforeFl.x && afterFl.width === beforeFl.width
       && allFiniteScrolls);
     emit({ type: 'view.removed', id: 1965 });
 
@@ -14942,7 +13961,7 @@ emit({ type: 'view.removed', id: 4 });
      * and zero outputs cleanly close open tray menus / reject non-finite tray coords. */
     emit({
       type: 'config',
-      layout: 'tiling',
+      layout: 'scrolling',
       rules: [...HARNESS_RULES, { app_id: 'aspect-box', floating: true, keep_aspect_ratio: true, min_width: 200, min_height: 150 }],
     });
     emit({
@@ -15521,245 +14540,6 @@ emit({ type: 'view.removed', id: 4 });
       && currentPills().length === 1);
   }
 
-  /* Resize boundaries (t_fe7a491c): the MIN_WEIGHT clamp from both sides,
-   * the tree-generation guard on a divider drag, weight conservation across
-   * nested containers, keyboard resize stepping and clamping, and degenerate
-   * (zero/NaN/negative) weights never reaching a rect as NaN or negative.
-   * Pure shift cases run on bare nodes through resizeForTest; the drag and
-   * keyboard cases drive the real divider and the layout.resize command on a
-   * hand-shaped tiling tree, like the divider test above. Tiling only: the
-   * other modes have no shared-weight resize to pin. */
-  if (mode === 'tiling') {
-    const sh = globalThis.__shell;
-    const { shift, min } = sh.resizeForTest;
-    const approx = (x, y) => Math.abs(x - y) < 1e-9;
-    /* Both weights finite, at or above the floor, and summing to the total
-       they started with — the three things a flex-grow rect is made of. */
-    const sanePair = (a, b, total) => Number.isFinite(a) && Number.isFinite(b)
-      && a >= min - 1e-9 && b >= min - 1e-9 && approx(a + b, total);
-
-    {
-      let a = { weight: 1 };
-      let b = { weight: 1 };
-      check('resize: a huge grow clamps the giver at MIN_WEIGHT',
-        shift(a, b, 10) === true && approx(a.weight, 2 - min)
-        && approx(b.weight, min) && approx(a.weight + b.weight, 2));
-      check('resize: growing again at the clamp is a no-op that reports false',
-        shift(a, b, 10) === false && approx(a.weight, 2 - min)
-        && approx(b.weight, min));
-
-      a = { weight: 1 }; b = { weight: 1 };
-      check('resize: a huge shrink clamps the taker at MIN_WEIGHT',
-        shift(a, b, -10) === true && approx(a.weight, min)
-        && approx(b.weight, 2 - min));
-      check('resize: shrinking again at the clamp is a no-op that reports false',
-        shift(a, b, -10) === false && approx(a.weight, min)
-        && approx(b.weight, 2 - min));
-
-      /* A zero fraction asks for no movement: it must not even "repair" a
-       * below-floor weight into a layout change nobody requested. */
-      a = { weight: 0.01 }; b = { weight: 1.99 };
-      check('resize: a zero fraction changes nothing and reports false',
-        shift(a, b, 0) === false && a.weight === 0.01 && b.weight === 1.99);
-
-      /* Tiny totals: the floor is half the total there, so the ordinary
-       * clamp range would invert; both sides stay non-negative and the
-       * sum is kept. */
-      a = { weight: 0.01 }; b = { weight: 0.01 };
-      check('resize: a tiny total cannot be shifted past either side',
-        shift(a, b, 100) === false && a.weight > 0 && b.weight > 0
-        && approx(a.weight + b.weight, 0.02));
-    }
-
-    {
-      /* Zero, NaN, infinite and negative weights are not layout state: the
-       * session restore already refuses them (safeSessionWeight), so a shift
-       * that met one treats it as the default weight instead of spreading
-       * NaN or a negative flex-grow to its sibling. */
-      let a = { weight: 0 };
-      let b = { weight: 0 };
-      check('resize: two zero weights heal to the default total, not NaN',
-        shift(a, b, 0.5) === true && sanePair(a.weight, b.weight, 2));
-
-      a = { weight: 0 }; b = { weight: 1 };
-      check('resize: a zero weight beside a real one stays finite and positive',
-        shift(a, b, -0.5) === true && sanePair(a.weight, b.weight, 2));
-
-      a = { weight: Number.NaN }; b = { weight: 1 };
-      check('resize: a NaN weight heals instead of poisoning its sibling',
-        shift(a, b, 0.1) === true && sanePair(a.weight, b.weight, 2)
-        && approx(a.weight, 1.2));
-
-      a = { weight: Infinity }; b = { weight: 1 };
-      check('resize: an infinite weight heals instead of stranding its sibling',
-        shift(a, b, 0.1) === true && sanePair(a.weight, b.weight, 2));
-
-      a = { weight: -1 }; b = { weight: 1 };
-      check('resize: a negative weight heals instead of writing a negative rect',
-        shift(a, b, 0.1) === true && sanePair(a.weight, b.weight, 2)
-        && a.weight > 0 && b.weight > 0);
-
-      a = {}; b = {};
-      check('resize: missing weights still mean the default weight',
-        shift(a, b, 0.1) === true && approx(a.weight, 1.2)
-        && approx(b.weight, 0.8));
-    }
-
-    {
-      /* Conservation is per container: shifting inside a nested split keeps
-       * that split's total and leaves outer siblings alone, and shifting the
-       * nested split itself against a sibling keeps both totals. */
-      const innerA = { weight: 1 };
-      const innerB = { weight: 3 };
-      const inner = { weight: 2, children: [innerA, innerB] };
-      const sib = { weight: 2 };
-      const last = { weight: 1 };
-
-      shift(innerA, innerB, 10);
-      check('resize: clamping inside a nested container conserves its total',
-        approx(innerA.weight, 4 - min) && approx(innerB.weight, min)
-        && approx(innerA.weight + innerB.weight, 4));
-      check('resize: and leaves every outer sibling untouched',
-        inner.weight === 2 && sib.weight === 2 && last.weight === 1);
-
-      shift(inner, sib, -10);
-      check('resize: shifting a nested container against its sibling conserves both totals',
-        approx(inner.weight, min) && approx(sib.weight, 4 - min)
-        && approx(innerB.weight, min) && approx(innerA.weight + innerB.weight, 4)
-        && last.weight === 1);
-    }
-
-    {
-      const open = (id) => emit({ type: 'view.added', id, title: `r${id}`,
-        app_id: 'resize-boundary', output: 'DP-1', min_width: 0, min_height: 0,
-        floating: false, width: 800, height: 600 });
-      emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
-      emit({ type: 'shell.command', command: 'layout.mode', args: ['manual'] });
-      open(7741); open(7742); open(7743);
-      const wsId = sh.workspaceOfForTest(7741);
-      let root = sh.workspaces.get(wsId);
-      const leaf = (id, weight) => ({ type: 'leaf', id, weight });
-      root.dir = 'horizontal'; root.layout = 'split';
-      root.children = [leaf(7741, 1), leaf(7742, 1), leaf(7743, 1)];
-      emit({ type: 'view.focused', id: 7741 });
-
-      const area = () => sh.outputs.get(sh.activeOutput).windowsEl;
-      const fireWindow = (type, event) => {
-        for (const fn of windowListeners[type] ?? []) fn(event);
-      };
-      const dragDivider = (fromX, toX) => {
-        const divider = area().querySelector('.divider');
-        if (!divider) return false;
-        for (const fn of divider.listeners.mousedown ?? []) {
-          fn({ preventDefault() {}, stopPropagation() {},
-            currentTarget: divider, clientX: fromX, clientY: 100 });
-        }
-        fireWindow('mousemove', { clientX: toX, clientY: 100 });
-        return true;
-      };
-      const endDrag = () => fireWindow('mouseup', {});
-
-      check('resize: a divider is drawn for the hand-shaped tree',
-        area().querySelector('.divider') !== null);
-      /* A live drag first: without it the guard assertions below would pass
-       * on a divider that never worked at all. */
-      dragDivider(100, 160);
-      check('resize: a live divider drag moves weight between its two windows',
-        root.children[0].weight > 1 && root.children[1].weight < 1
-        && approx(root.children[0].weight + root.children[1].weight, 2)
-        && root.children[2].weight === 1);
-
-      /* Closing a window mid-drag changes the tree's shape, which bumps the
-       * generation the drag captured: the next move must stop the drag
-       * instead of shifting weight between nodes that have moved. */
-      emit({ type: 'view.removed', id: 7743 });
-      root = sh.workspaces.get(wsId);
-      const [afterCloseA, afterCloseB] = root.children.map((c) => c.weight);
-      fireWindow('mousemove', { clientX: 600, clientY: 100 });
-      check('resize: a stale drag stops when the tree changes shape mid-drag',
-        root.children.length === 2
-        && root.children[0].weight === afterCloseA
-        && root.children[1].weight === afterCloseB);
-      fireWindow('mousemove', { clientX: 900, clientY: 100 });
-      check('resize: and stays stopped on later moves',
-        root.children[0].weight === afterCloseA
-        && root.children[1].weight === afterCloseB);
-      endDrag();
-
-      /* The guard is per-drag, not per-divider: a fresh drag on the rebuilt
-       * tree works again. */
-      dragDivider(100, 300);
-      check('resize: a new drag after the shape change works again',
-        root.children[0].weight !== afterCloseA
-        && approx(root.children[0].weight + root.children[1].weight, 2));
-      endDrag();
-
-      /* Keyboard resize: one press is one step of the pair's total, repeated
-       * presses clamp at MIN_WEIGHT on whichever side gives, and a step past
-       * the clamp reports nothing to relayout. */
-      root.children = [leaf(7741, 1), leaf(7742, 1)];
-      root.dir = 'horizontal'; root.layout = 'split';
-      const pair = () => root.children.map((c) => c.weight);
-      const resizeKey = (dir) => emit({ type: 'shell.command',
-        command: 'layout.resize', args: [dir] });
-      const press = (dir, times) => { for (let i = 0; i < times; i++) resizeKey(dir); };
-
-      emit({ type: 'view.focused', id: 7741 });
-      resizeKey('right');
-      check('resize: one keyboard step grows the focused window by a step',
-        approx(pair()[0], 1.1) && approx(pair()[1], 0.9));
-      resizeKey('left');
-      check('resize: the opposite step gives the weight back',
-        approx(pair()[0], 1) && approx(pair()[1], 1));
-
-      press('right', 30);
-      check('resize: repeated steps clamp at MIN_WEIGHT for the sibling',
-        approx(pair()[0], 2 - min) && approx(pair()[1], min));
-      const clampedPair = pair();
-      resizeKey('right');
-      check('resize: a step past the clamp changes nothing',
-        pair()[0] === clampedPair[0] && pair()[1] === clampedPair[1]);
-
-      press('left', 40);
-      check('resize: repeated steps the other way clamp at MIN_WEIGHT',
-        approx(pair()[0], min) && approx(pair()[1], 2 - min));
-
-      /* The last child has no neighbour after it, so it trades with the one
-       * before: right grows it, left shrinks it, clamped the same way. */
-      root.children = [leaf(7741, 1), leaf(7742, 1)];
-      emit({ type: 'view.focused', id: 7742 });
-      resizeKey('right');
-      check('resize: the last window grows against the one before it',
-        approx(pair()[0], 0.9) && approx(pair()[1], 1.1));
-      press('left', 30);
-      check('resize: and clamps at MIN_WEIGHT from the last seat',
-        approx(pair()[0], 2 - min) && approx(pair()[1], min));
-
-      /* Vertical runs on the vertical ancestor the same way. */
-      root.children = [leaf(7741, 1), leaf(7742, 1)];
-      root.dir = 'vertical';
-      emit({ type: 'view.focused', id: 7741 });
-      resizeKey('down');
-      check('resize: down grows against a vertical split',
-        approx(pair()[0], 1.1) && approx(pair()[1], 0.9));
-      resizeKey('up');
-      check('resize: up gives it back',
-        approx(pair()[0], 1) && approx(pair()[1], 1));
-      root.dir = 'horizontal';
-
-      /* A lone window has no pair to trade with: resize is a no-op, not a
-       * throw or a weight written nowhere. */
-      root.children = [leaf(7741, 1)];
-      resizeKey('right');
-      check('resize: a lone window has no neighbour and does not move',
-        pair()[0] === 1);
-      root.children = [leaf(7741, 1), leaf(7742, 1)];
-
-      emit({ type: 'view.removed', id: 7741 });
-      emit({ type: 'view.removed', id: 7742 });
-      emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-    }
-  }
 /* --- wallpaper: per-output sync, source selection, codec fallback,
  *     and empty re-application (t_f4b4ab54) -------------------------------
  *
@@ -15991,6 +14771,86 @@ emit({ type: 'view.removed', id: 4 });
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
+  /* Scrolling-only layout policy and column drag listener hygiene. */
+  {
+    const sh = globalThis.__shell;
+    emit({ type: 'config', layout: 'tiling', rules: HARNESS_RULES,
+      workspaces: [{ workspace: 47, layout: 'tiling' }] });
+    check('config asking for tiling defaults to the scrolling layout',
+      sh.layoutMode === 'scrolling');
+    check('a workspace rule naming tiling resolves to scrolling',
+      sh.workspacePolicyForTest.layout(47) === 'scrolling');
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES, workspaces: [] });
+
+    emit({ type: 'shell.command', command: 'workspace.switch', args: ['47'] });
+    for (const id of [4701, 4702, 4703]) {
+      emit({ type: 'view.added', id, title: `cd${id}`, app_id: 'col-drag-test',
+        output: 'DP-1', min_width: 0, min_height: 0, floating: false,
+        width: 800, height: 600 });
+    }
+    emit({ type: 'view.focused', id: 4701 });
+    const out = sh.outputs.get('DP-1');
+    const colWidth = (idx) => sh.workspaces.get(47).children[idx].width;
+    const dividerOf = () => {
+      const strip = out.windowsEl.querySelector('.strip');
+      return [...strip.children].find((el) => el.classList.contains('divider'));
+    };
+
+    /* Mouseup end: listeners removed and dragging class dropped on rebuild. */
+    const baseMove = (windowListeners.mousemove ?? []).length;
+    const baseUp = (windowListeners.mouseup ?? []).length;
+    const baseBlur = (windowListeners.blur ?? []).length;
+    let div = dividerOf();
+    check('scrolling strip draws column dividers', div !== undefined);
+    const w0 = colWidth(0);
+    for (const fn of div.listeners.mousedown ?? []) {
+      fn({ preventDefault() {}, stopPropagation() {}, currentTarget: div,
+        clientX: 200, clientY: 100 });
+    }
+    check('a column drag registers move, up, and blur listeners together',
+      (windowListeners.mousemove ?? []).length === baseMove + 1
+      && (windowListeners.mouseup ?? []).length === baseUp + 1
+      && (windowListeners.blur ?? []).length === baseBlur + 1);
+    for (const fn of windowListeners.mousemove ?? []) fn({ clientX: 260, clientY: 100 });
+    check('dragging a column divider widens only the column on its left',
+      colWidth(0) > w0);
+    /* The relayout above built a fresh strip; a further move must keep working
+       without touching the detached strip from mousedown. */
+    const wAfterFirst = colWidth(0);
+    for (const fn of windowListeners.mousemove ?? []) fn({ clientX: 300, clientY: 100 });
+    check('a drag continues across strip rebuilds',
+      colWidth(0) > wAfterFirst);
+    for (const fn of [...(windowListeners.mouseup ?? [])]) fn({});
+    check('mouseup removes every column-drag listener',
+      (windowListeners.mousemove ?? []).length === baseMove
+      && (windowListeners.mouseup ?? []).length === baseUp
+      && (windowListeners.blur ?? []).length === baseBlur);
+    check('no rebuilt strip is left in the dragging state',
+      !out.windowsEl.querySelector('.strip').classList.contains('dragging'));
+
+    /* Blur end: losing window focus mid-drag releases every listener. */
+    div = dividerOf();
+    const wBlurStart = colWidth(0);
+    for (const fn of div.listeners.mousedown ?? []) {
+      fn({ preventDefault() {}, stopPropagation() {}, currentTarget: div,
+        clientX: 400, clientY: 100 });
+    }
+    for (const fn of windowListeners.mousemove ?? []) fn({ clientX: 460, clientY: 100 });
+    const wAtBlur = colWidth(0);
+    for (const fn of [...(windowListeners.blur ?? [])]) fn({});
+    check('window blur ends the drag and removes all of its listeners',
+      wAtBlur > wBlurStart
+      && (windowListeners.mousemove ?? []).length === baseMove
+      && (windowListeners.mouseup ?? []).length === baseUp
+      && (windowListeners.blur ?? []).length === baseBlur);
+    for (const fn of windowListeners.mousemove ?? []) fn({ clientX: 900, clientY: 100 });
+    check('mouse movement after blur no longer changes the column width',
+      colWidth(0) === wAtBlur);
+
+    for (const id of [4701, 4702, 4703]) emit({ type: 'view.removed', id });
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES, workspaces: [] });
+  }
+
   check('teardown clean', process.exitCode !== 1);
   /* Exit rather than fall off the end. The shell installs a one-second interval
    * to redraw its bar, which keeps the event loop alive for ever — so without
@@ -16000,7 +14860,7 @@ emit({ type: 'view.removed', id: 4 });
 })();
 
 /* === t_6ba3ab16: state clamping, idempotent events, output prune/recreate, no-bridge fallback === */
-if (mode === 'tiling') {
+{
   const sh = globalThis.__shell;
 
   /* 1. snapI32 at the i32 edges, past them, and on non-finite input. */

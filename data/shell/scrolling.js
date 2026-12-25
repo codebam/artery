@@ -17,10 +17,227 @@
  * given: opening a window never reflows the ones already there, it just makes
  * the strip longer. The view scrolls to keep the focused column on screen.
  *
- * The tree still holds the structure — the root's children are the columns —
- * so everything that walks or edits it keeps working. What differs is the
- * rendering: fixed widths and a scroll offset instead of flex-grow.
+ * The column stack still uses the shared tree shape: the workspace root is a
+ * horizontal split whose children are the columns, and a multi-window column
+ * is a vertical split of leaves. Nothing here computes a rectangle — flexbox
+ * lays out a column's stack and geometry.js measures where it landed.
  * --------------------------------------------------------------------- */
+
+function newSplit(dir) {
+  return { type: 'split', dir, children: [], weight: 1, layout: 'split', active: 0 };
+}
+
+function newLeaf(id) {
+  return { type: 'leaf', id, weight: 1 };
+}
+
+function workspaceRoot(n) {
+  if (ensureWorkspace(n) === null) return newSplit('horizontal');
+  if (!workspaces.has(n)) workspaces.set(n, newSplit('horizontal'));
+  return workspaces.get(n);
+}
+
+function* walk(node, parent = null) {
+  if (node.type === 'leaf') {
+    yield [node, parent];
+    return;
+  }
+  for (const child of node.children) yield* walk(child, node);
+}
+
+/* Leaf positions, keyed by `treeGeneration`, with the same verification as
+ * before so a structural edit that forgot to bump the generation costs a walk
+ * rather than returning a stale parent. */
+let leafIndex = new Map();
+let leafIndexGeneration = -1;
+
+function rebuildLeafIndex() {
+  leafIndex.clear();
+  for (const [n, root] of workspaces) {
+    for (const [leaf, parent] of walk(root)) {
+      leafIndex.set(leaf.id, { leaf, parent, workspace: n, root });
+    }
+  }
+  leafIndexGeneration = treeGeneration;
+}
+
+function findLeaf(id) {
+  const cached = leafIndexGeneration === treeGeneration
+    ? leafIndex.get(id) : null;
+  if (cached && cached.leaf.id === id &&
+      cached.parent.children.includes(cached.leaf) &&
+      workspaces.get(cached.workspace) === cached.root) {
+    return cached;
+  }
+  rebuildLeafIndex();
+  return leafIndex.get(id) ?? null;
+}
+
+function leavesOf(n) {
+  const root = workspaces.get(n);
+  return root ? [...walk(root)].map(([leaf]) => leaf) : [];
+}
+
+/* The fullscreen window on a workspace, if any. */
+function fullscreenOn(workspace) {
+  return workspace !== null && workspace !== undefined
+    ? fullscreens.get(workspace) ?? null : null;
+}
+
+function isFullscreen(id) {
+  if (id == null) return false;
+  return fullscreenOn(workspaceOf(id)) === id;
+}
+
+function forgetFullscreen(id) {
+  let forgotten = false;
+  for (const [workspace, kept] of [...fullscreens]) {
+    if (kept !== id) continue;
+    fullscreens.delete(workspace);
+    forgotten = true;
+  }
+  return forgotten;
+}
+
+function maximizedOn(workspace) {
+  return workspace !== null && workspace !== undefined
+    ? maximized.get(workspace) ?? null : null;
+}
+
+function isMaximized(id) {
+  if (id == null) return false;
+  return maximizedOn(workspaceOf(id)) === id;
+}
+
+function isMinimized(id) {
+  return id != null && views.get(id)?.minimized === true;
+}
+
+/* Which workspace a window is on, in the strip or floating. */
+function workspaceOf(id) {
+  const floating = floatingOf(id);
+  if (floating) return floating.workspace;
+  return findLeaf(id)?.workspace ?? null;
+}
+
+/* Every window on a workspace: strip columns first, floating over the top. */
+function idsOf(n) {
+  const ids = leavesOf(n).map((leaf) => leaf.id)
+    .filter((id) => views.has(id) && !views.get(id)?.special);
+  for (const [id, floating] of floatingEntries()) {
+    if (floating.workspace === n) ids.push(id);
+  }
+  return ids;
+}
+
+function findParentOf(node, target) {
+  if (node.type === 'leaf') return null;
+  if (node.children.includes(target)) return node;
+  for (const child of node.children) {
+    const found = findParentOf(child, target);
+    if (found) return found;
+  }
+  return null;
+}
+
+/* Drop empty stacks and inline lone nested stacks. A workspace root is never
+ * inlined: its children are the strip's columns, and flattening a single
+ * multi-window column into the root would turn its stack into columns. */
+function collapse(node, isRoot = false) {
+  if (node.type === 'leaf') return;
+  node.children.forEach((child) => collapse(child));
+  node.children = node.children.filter(
+    (c) => c.type === 'leaf' || c.children.length > 0);
+
+  if (node.children.length === 1 && node.children[0].type === 'split' && !isRoot) {
+    const only = node.children[0];
+    node.dir = only.dir;
+    node.children = only.children;
+  }
+
+  if (node.children.length === 1) {
+    node.children[0].weight = 1;
+  }
+}
+
+function removeLeaf(id) {
+  const found = findLeaf(id);
+  if (!found) return;
+  found.parent.children =
+    found.parent.children.filter((c) => c.id !== id);
+  collapse(workspaces.get(found.workspace), true);
+}
+
+/* A new window is a new column placed just right of the focused one, with the
+ * default column width. Nothing already open changes size. */
+function insertLeaf(workspace, id) {
+  const root = workspaceRoot(workspace);
+  root.dir = 'horizontal';
+  const leaf = newLeaf(id);
+  leaf.width = COLUMN_WIDTHS[1];
+  const index = root.children.findIndex(containsFocus);
+  root.children.splice(index < 0 ? root.children.length : index + 1, 0, leaf);
+}
+
+function containsFocus(node) {
+  if (focusedId == null) return false;
+  if (node.type === 'leaf') return node.id === focusedId;
+  return [...walk(node)].some(([leaf]) => leaf.id === focusedId);
+}
+
+function hasLayoutView(node) {
+  if (node.type === 'leaf') return views.has(node.id) && !isMinimized(node.id);
+  return [...walk(node)].some(([leaf]) => views.has(leaf.id) && !isMinimized(leaf.id));
+}
+
+/* Render one column's vertical stack (or a subtree handed to a layout
+ * extension). Columns themselves are laid out horizontally by renderStrip. */
+function renderTree(node) {
+  if (node.type === 'leaf') {
+    const view = views.get(node.id);
+    if (!view || isMinimized(node.id)) return null;
+    renderedIds.add(node.id);
+    const pseudo = view.pseudotile;
+    const active = Boolean(pseudo) && !isFullscreen(node.id)
+      && layoutModeOf(renderingWorkspace ?? workspaceOf(node.id)) === 'scrolling';
+    view.el.classList.toggle('pseudotiled', active);
+    if (!active) {
+      view.el.style.flexGrow = String(node.weight ?? 1);
+      Object.assign(view.el.style, {
+        width: '', height: '',
+        maxWidth: view.maxWidth > 0 ? `${view.maxWidth}px` : '',
+        maxHeight: view.maxHeight > 0 ? `${view.maxHeight}px` : '',
+        minWidth: view.minWidth > 0 ? `${view.minWidth}px` : '',
+        minHeight: view.minHeight > 0 ? `${view.minHeight}px` : '',
+      });
+      return view.el;
+    }
+
+    const slot = document.createElement('div');
+    slot.className = 'pseudotile-slot';
+    slot.style.flexGrow = String(node.weight ?? 1);
+    Object.assign(view.el.style, {
+      flexGrow: '0',
+      width: `${Math.max(pseudo.width, view.minWidth || 1)}px`,
+      height: `${Math.max(pseudo.height, view.minHeight || 1)}px`,
+      maxWidth: '100%', maxHeight: '100%', minWidth: '0', minHeight: '0',
+    });
+    slot.append(view.el);
+    return slot;
+  }
+
+  const el = document.createElement('div');
+  el.className = `split ${node.dir}`;
+  el.style.flexGrow = String(node.weight ?? 1);
+
+  const rendered = [];
+  for (const child of node.children) {
+    const childEl = renderTree(child);
+    if (childEl) rendered.push(childEl);
+  }
+  for (const childEl of rendered) el.append(childEl);
+  return rendered.length > 0 ? el : null;
+}
 
 /* Column widths as a fraction of the output, cycled by layout.column.width.
  * Same set as niri's default preset list. */
@@ -239,25 +456,20 @@ function renderStrip(root, output, area = null) {
   return columns.length > 0 ? strip : null;
 }
 
-/* Reshape existing workspaces when the layout model changes at runtime.
- *
- * The two models share the tree but read it differently: the strip needs the
- * root to be horizontal with one child per column, and each column to carry a
- * width. Coming back the other way, those widths are meaningless and the tabbed
- * containers a strip never has are left alone. Without this a switch mid-session
- * renders a tree the new model cannot make sense of. */
+/* Normalise a workspace's root and columns to the strip's shape: a horizontal
+ * root whose children are columns, each column at a width and vertical stacks
+ * stacked vertically. Used on config and layout changes and after a restore. */
 function normaliseForLayout(workspace = null) {
   for (const [n, root] of workspaces) {
     if (workspace !== null && workspace !== n) continue;
-    if (layoutModeOf(n) === 'scrolling') {
-      root.dir = 'horizontal';
-      root.layout = 'split';
-      for (const column of root.children) {
-        if (column.width === undefined) column.width = COLUMN_WIDTHS[1];
-        if (column.type === 'split') column.dir = 'vertical';
+    root.dir = 'horizontal';
+    root.layout = 'split';
+    for (const column of root.children) {
+      if (column.width === undefined) column.width = COLUMN_WIDTHS[1];
+      if (column.type === 'split') {
+        column.dir = 'vertical';
+        column.layout = 'split';
       }
-    } else {
-      for (const column of root.children) delete column.width;
     }
   }
   if (workspace !== null) {
