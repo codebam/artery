@@ -20,27 +20,66 @@ set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
+usage() {
+    cat <<'EOF'
+Usage: bench-shell.sh [options]
+
+Measure the shell under load once per backend, counting every process.
+
+Options:
+  --only BACKEND   run only one of: wpe, webkitgtk, chromium, cef, servoshell
+  --seconds N      load duration in seconds (positive integer, default 20)
+  --clients N      number of client windows (positive integer, default 4)
+  --runs N         runs per backend (positive integer, default 3)
+  --out DIR        write results under DIR
+  -h, --help       show this help and exit
+EOF
+}
+
 # See the note in bench-backends.sh: `servo` has no package to build here.
-backends=(wpe webkitgtk chromium cef servoshell)
+allowed_backends=(wpe webkitgtk chromium cef servoshell)
+backends=("${allowed_backends[@]}")
 seconds=20
 clients=4
 runs=3
 stamp=$(date +%Y%m%d-%H%M%S)
 outroot="$here/bench-results/shell-$stamp"
 
+is_allowed_backend() {
+    local candidate=${1:-} allowed
+    [ -n "$candidate" ] || return 1
+    for allowed in "${allowed_backends[@]}"; do
+        [ "$candidate" = "$allowed" ] && return 0
+    done
+    return 1
+}
+
+is_positive_int() {
+    [[ "${1:-}" =~ ^[1-9][0-9]*$ ]]
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
+        -h|--help)
+            usage; exit 0 ;;
         --only)
             [ $# -ge 2 ] || { echo "--only needs an argument" >&2; exit 2; }
+            if ! is_allowed_backend "$2"; then
+                echo "unknown backend '$2' (allowed: ${allowed_backends[*]})" >&2
+                exit 2
+            fi
             backends=("$2"); shift 2 ;;
         --seconds)
             [ $# -ge 2 ] || { echo "--seconds needs an argument" >&2; exit 2; }
+            is_positive_int "$2" || { echo "--seconds must be a positive integer" >&2; exit 2; }
             seconds=$2; shift 2 ;;
         --clients)
             [ $# -ge 2 ] || { echo "--clients needs an argument" >&2; exit 2; }
+            is_positive_int "$2" || { echo "--clients must be a positive integer" >&2; exit 2; }
             clients=$2; shift 2 ;;
         --runs)
             [ $# -ge 2 ] || { echo "--runs needs an argument" >&2; exit 2; }
+            is_positive_int "$2" || { echo "--runs must be a positive integer" >&2; exit 2; }
             runs=$2; shift 2 ;;
         --out)
             [ $# -ge 2 ] || { echo "--out needs an argument" >&2; exit 2; }
@@ -78,11 +117,20 @@ fi
 declare -A binary
 for backend in "${backends[@]}"; do
     echo "building .#$backend (nothing is on screen until every build is done)..." >&2
-    binary[$backend]=$(nix build "$here#$backend" --no-link --print-out-paths)/bin/viewport
-    [ -x "${binary[$backend]}" ] || {
-        echo "no viewport binary in ${binary[$backend]%"/bin/viewport"}" >&2
+    paths=$(nix build "$here#$backend.out" --no-link --print-out-paths)
+    path=${paths%%$'\n'*}
+    bin=""
+    for candidate in "$path/bin/artery" "$path/bin/viewport"; do
+        if [ -x "$candidate" ]; then
+            bin=$candidate
+            break
+        fi
+    done
+    [ -n "$bin" ] || {
+        echo "no artery or viewport binary in $path" >&2
         exit 1
     }
+    binary[$backend]=$bin
 done
 
 mkdir -p "$outroot"
@@ -111,6 +159,36 @@ python3 - "$outroot" "${backends[@]}" <<'PY' | tee "$outroot/summary.md"
 import json, pathlib, statistics, sys
 
 root, backends = pathlib.Path(sys.argv[1]), sys.argv[2:]
+
+
+def load_runs(path):
+    runs = []
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            runs.append(record)
+    return runs
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def median_of(runs, key, default=0.0):
+    values = [run[key] for run in runs if is_number(run.get(key))]
+    return statistics.median(values) if values else default
+
+
+def fmt(run, key, spec, default=0.0):
+    value = run.get(key)
+    return format(value if is_number(value) else default, spec)
+
+
 print("# The shell under load, whole desktop counted\n")
 print("| backend | idle cpu % | load cpu % | of which compositor % | shell fps "
       "| animating fps | steadiness | gap p50 ms | gap p95 ms | gap max ms "
@@ -123,13 +201,13 @@ for backend in backends:
     path = root / f"{backend}.jsonl"
     if not path.exists():
         continue
-    runs = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    runs = load_runs(path)
     if not runs:
         continue
     # The median of each column independently. Not one representative run: the
     # columns are measuring different things and the middle run of one is not
     # the middle run of another.
-    r = {key: statistics.median(run[key] for run in runs) for key in runs[0]}
+    r = {key: median_of(runs, key) for run in runs for key in run}
     nested = nested or any(run.get("nested") for run in runs)
 
     # A run whose log carried no pacing line has no gap columns at all, and a
@@ -151,7 +229,7 @@ for backend in backends:
         f"| {column('shell_hitches_per_s', '.2f')} "
         f"| {column('shell_stalls_per_s', '.2f')} "
         f"| {r['idle_pss_mb']:.0f} | {r['load_pss_mb']:.0f} "
-        f"| {r['peak_pss_mb']:.0f} | {r['processes']} |"
+        f"| {r['peak_pss_mb']:.0f} | {r['processes']:.0f} |"
     )
 print("\nMedian of every run. CPU is the compositor and every process it started,")
 print("over the run. Memory is PSS across the same tree: RSS would count a shared")
@@ -187,18 +265,21 @@ for backend in backends:
     path = root / f"{backend}.jsonl"
     if not path.exists():
         continue
-    runs = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    cpu = ", ".join(f"{run['load_cpu_pct']:.1f}" for run in runs)
-    pss = ", ".join(f"{run['load_pss_mb']:.0f}" for run in runs)
-    fps = ", ".join(f"{run.get('shell_fps', 0):.0f}" for run in runs)
-    anim = ", ".join(f"{run.get('shell_fps_animating', 0):.0f}" for run in runs)
-    cov = ", ".join(f"{run.get('shell_fps_cov', 0):.2f}" for run in runs)
+    runs = load_runs(path)
+    if not runs:
+        continue
+    cpu = ", ".join(fmt(run, "load_cpu_pct", ".1f") for run in runs)
+    pss = ", ".join(fmt(run, "load_pss_mb", ".0f") for run in runs)
+    fps = ", ".join(fmt(run, "shell_fps", ".0f") for run in runs)
+    anim = ", ".join(fmt(run, "shell_fps_animating", ".0f") for run in runs)
+    cov = ", ".join(fmt(run, "shell_fps_cov", ".2f") for run in runs)
 
     def each(key, spec, runs=runs):
         return ", ".join(
-            format(run[key], spec) if run.get("shell_pacing_windows") else "—"
+            format(run[key], spec)
+            if run.get("shell_pacing_windows") and is_number(run.get(key))
+            else "—"
             for run in runs
-            if key in run
         ) or "—"
 
     print(
