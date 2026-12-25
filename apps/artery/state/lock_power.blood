@@ -94,6 +94,11 @@ priv fn select_pam_service() -> str needs { artery.sys.ArterySys } {
 }
 
 pub fn PamAuthenticator.verify(mut r#self: PamAuthenticator, generation: u64, password: str) -> PamVerdict needs { artery.sys.ArterySys } {
+    // Fail closed before opening PAM on embedded NUL bytes; CStr truncation must never
+    // turn a NUL-containing password into a different (or empty) credential.
+    if password.contains("\0") {
+        return PamVerdict { generation, ok: false, message: .Some("password contains NUL byte") }
+    }
     let user = match artery.sys.get_current_user() {
         .Some(u) => u
         .None => return PamVerdict { generation, ok: false, message: .Some("no current user to authenticate") },
@@ -112,8 +117,8 @@ pub fn PamAuthenticator.verify(mut r#self: PamAuthenticator, generation: u64, pa
     }
     let rc = provide { std.mem.Arena } {
         let cs = std.ffi.CStr.from_str(r#self.service_name) catch { std.Malformed { .. } => c"login" }
-        let cu = std.ffi.CStr.from_str(user) catch { std.Malformed { .. } => c"" }
-        let cp = std.ffi.CStr.from_str(password) catch { std.Malformed { .. } => c"" }
+        let cu = std.ffi.CStr.from_str(user) catch { std.Malformed { .. } => return PamVerdict { generation, ok: false, message: .Some("invalid current user name") } }
+        let cp = std.ffi.CStr.from_str(password) catch { std.Malformed { .. } => return PamVerdict { generation, ok: false, message: .Some("password contains NUL byte") } }
         artery.sys.ArterySys.pam_authenticate(r#self.pam_handle, cs, cu, cp, mut err_buf, 512)
     }
     if rc == 0 {
@@ -135,6 +140,9 @@ pub fn PamAuthenticator.close(mut r#self: PamAuthenticator) needs { artery.sys.A
 /// Returns `.None` if queued (or dropped because another check is already in flight),
 /// or `.Some(verdict)` on immediate local error (e.g. unknown current user).
 pub fn PamAuthenticator.submit_async(mut r#self: PamAuthenticator, generation: u64, password: str) -> Option<PamVerdict> needs { artery.sys.ArterySys } {
+    if password.contains("\0") {
+        return .Some(PamVerdict { generation, ok: false, message: .Some("password contains NUL byte") })
+    }
     let user = match artery.sys.get_current_user() {
         .Some(u) => u
         .None => return .Some(PamVerdict { generation, ok: false, message: .Some("no current user to authenticate") }),
@@ -142,8 +150,8 @@ pub fn PamAuthenticator.submit_async(mut r#self: PamAuthenticator, generation: u
     r#self.service_name = select_pam_service()
     let rc = provide { std.mem.Arena } {
         let cs = std.ffi.CStr.from_str(r#self.service_name) catch { std.Malformed { .. } => c"login" }
-        let cu = std.ffi.CStr.from_str(user) catch { std.Malformed { .. } => c"" }
-        let cp = std.ffi.CStr.from_str(password) catch { std.Malformed { .. } => c"" }
+        let cu = std.ffi.CStr.from_str(user) catch { std.Malformed { .. } => return .Some(PamVerdict { generation, ok: false, message: .Some("invalid current user name") }) }
+        let cp = std.ffi.CStr.from_str(password) catch { std.Malformed { .. } => return .Some(PamVerdict { generation, ok: false, message: .Some("password contains NUL byte") }) }
         artery.sys.ArterySys.pam_async_submit(generation, cs, cu, cp)
     }
     if rc < 0 {
@@ -215,7 +223,9 @@ pub fn LockPowerState.perform_lock_now(mut r#self: LockPowerState) {
     r#self.lock_delay_deadline_ms = .None
     r#self.locked = true
     r#self.lock_generation += 1
+    r#self.lock_drawn_generation = 0
     r#self.lock_drawn_frames = 0
+    r#self.external_lock_surface_id = .None
     r#self.lock_owned_by_shell = r#self.mode.is_built_in()
 }
 
@@ -230,6 +240,14 @@ pub fn LockPowerState.request_lock(mut r#self: LockPowerState, now_ms: u64) {
         return
     }
     if r#self.lock_delay_ms > 0 {
+        if now_ms > std.u64.MAX - r#self.lock_delay_ms {
+            // Deadline would overflow checked u64 addition: fail closed and lock now.
+            r#self.perform_lock_now()
+            if stay_blanked {
+                r#self.outputs_blanked = true
+            }
+            return
+        }
         r#self.lock_delay_deadline_ms = .Some(now_ms + r#self.lock_delay_ms)
         r#self.lock_delay_keep_blanked = stay_blanked
         r#self.outputs_blanked = true
@@ -286,6 +304,7 @@ pub fn LockPowerState.on_frame_presented(mut r#self: LockPowerState) {
 pub fn LockPowerState.unlock(mut r#self: LockPowerState) {
     r#self.locked = false
     r#self.lock_owned_by_shell = false
+    r#self.lock_drawn_generation = 0
     r#self.lock_drawn_frames = 0
     r#self.external_lock_surface_id = .None
     r#self.lock_delay_deadline_ms = .None
