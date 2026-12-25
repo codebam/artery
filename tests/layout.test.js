@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * The layout, measured instead of declared.
+ * The scrolling layout, measured instead of declared.
  *
  * tests/shell.test.js stubs the DOM, so it can say which CSS rule wins and
  * nothing whatever about what that rule does: getBoundingClientRect there
@@ -13,36 +13,32 @@
  * compositor puts the client there and nowhere else. A rect that is right here
  * is a window that is right on screen, which is a thing no amount of cascade
  * checking can establish — `--gap: 8px` winning the cascade says nothing about
- * whether eight pixels end up between two windows.
+ * whether eight pixels end up between two columns.
  *
- *   node tests/layout.test.js result/bin/viewport
- *   node tests/layout.test.js target/debug/viewport data/shell
+ *   node --test tests/layout.test.js
+ *   node tests/layout.test.js result/bin/viewport data/shell
  *
- * What it needs, and why it is not in the `shell` CI job:
+ * Run with `node --test` and no arguments it skips cleanly on a machine that
+ * cannot host the nested session (no compositor binary, no host Wayland socket
+ * or no foot client). Pass a compositor binary as argv[2] to require a run.
  *
- *   - a compositor to nest in, because the shell only starts on the winit and
- *     udev backends. `--headless` runs no WebKit at all: `start_shell` has two
- *     callers, in winit.rs and udev.rs, and headless.rs is neither.
- *   - a DRM device, because WPE is handed a primary node and a render node and
- *     asserts on a null one.
+ * What a real run needs, and why it is not in the `shell` CI job:
+ *
+ *   - a compositor binary to nest inside;
+ *   - a host Wayland session and DRM device for the nested backend and WPE;
  *   - foot, which supplies the windows. Nothing in the compositor can conjure
  *     one: `view.added` is an event rather than a request, so the control
  *     socket cannot fake a window and a real client has to map a real surface.
  *
- * A hosted runner has neither of the first two, so this is a test for a machine
- * with a screen. Run it before touching shell.css.
- *
  * Nothing here is a fixed number. Nested, the output is the host compositor's
  * window: it arrives at whatever size the host chose and can be resized while
  * the test is running, so every expectation is derived from what the compositor
- * reports at the moment of measuring — and `--gap`, `--bar` and the frame's
- * border width are read out of shell.css through css.js. A theme that moves any
- * of them moves what is expected here, which is the point: what is being
- * checked is that the browser produced what the stylesheet asked for, not that
- * either of them says 8.
+ * reports at the moment of measuring — and `--gap` and `--bar` are read out of
+ * shell.css through css.js. Column widths come from the scrolling strip's own
+ * formula for a column's share of the content area.
  *
- * Exits non-zero on failure. About five seconds, most of it waiting for
- * geometry to stop moving.
+ * Exits non-zero on failure. About five seconds once running, most of it
+ * waiting for geometry to stop moving.
  */
 'use strict';
 
@@ -51,41 +47,51 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const { test } = require('node:test');
 const css = require('./css.js');
 
 const binary = process.argv[2];
 const shellDir = path.resolve(process.argv[3] ?? 'data/shell');
 
-if (!binary || !fs.existsSync(binary)) {
+if (binary && !fs.existsSync(binary)) {
   console.error(
-    'usage: node tests/layout.test.js PATH-TO-VIEWPORT [SHELL-DIR]');
+    `no compositor binary at ${binary}\n`
+    + 'usage: node tests/layout.test.js PATH-TO-COMPOSITOR [SHELL-DIR]');
   process.exit(2);
 }
 
-/* Checked here rather than left to the compositor, because each of these comes
- * back from further down as something that names the wrong thing: a session
- * that is not there is "winit backend: Failed to initialize an event loop", and
- * a stale WAYLAND_DISPLAY looks exactly like a compositor that will not
- * start. */
-for (const [ok, complaint] of [
-  [process.env.WAYLAND_DISPLAY &&
-    fs.existsSync(path.join(process.env.XDG_RUNTIME_DIR ?? '/run/user/1000',
-      process.env.WAYLAND_DISPLAY)),
-  `WAYLAND_DISPLAY=${process.env.WAYLAND_DISPLAY ?? '(unset)'} names no socket:`
-  + ' this nests inside a running session, and there has to be one'],
-  [fs.existsSync('/dev/dri'),
-    'no /dev/dri: WPE is handed a primary node and a render node, and asserts'
-    + ' on a null one'],
-]) {
-  if (!ok) {
-    console.error(`unable to run: ${complaint}`);
-    process.exit(2);
+function onPath(name) {
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (!dir) continue;
+    try {
+      fs.accessSync(path.join(dir, name), fs.constants.X_OK);
+      return true;
+    } catch { /* not in this entry */ }
   }
+  return false;
 }
 
+/* Reasons the real compositor session cannot run on this host. Checked here
+ * rather than left to the compositor, because each comes back from further
+ * down as something that names the wrong thing. */
+let unavailable = null;
+if (!binary) {
+  unavailable = 'no compositor binary passed as argv[2]';
+} else if (!(process.env.WAYLAND_DISPLAY
+    && fs.existsSync(path.join(process.env.XDG_RUNTIME_DIR ?? '/run/user/1000',
+      process.env.WAYLAND_DISPLAY)))) {
+  unavailable = `WAYLAND_DISPLAY=${process.env.WAYLAND_DISPLAY ?? '(unset)'}`
+    + ' names no socket: nesting needs a running host Wayland session';
+} else if (!fs.existsSync('/dev/dri')) {
+  unavailable = 'no /dev/dri: WPE is handed a primary node and asserts on null';
+} else if (!onPath('foot')) {
+  unavailable = 'foot is not on PATH: the test needs real client surfaces';
+}
+
+let failures = 0;
 function check(label, condition) {
   console.log(`${condition ? 'ok  ' : 'FAIL'} ${label}`);
-  if (!condition) process.exitCode = 1;
+  if (!condition) failures += 1;
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -160,7 +166,7 @@ class Compositor {
   start(rules = []) {
     fs.mkdirSync(`${this.configHome}/viewport`, { recursive: true });
     fs.writeFileSync(`${this.configHome}/viewport/config.json`,
-      JSON.stringify({ layout: 'tiling', rules }));
+      JSON.stringify({ layout: 'scrolling', rules }));
 
     const log = fs.openSync(this.logPath, 'w');
     const child = spawn(binary, ['--socket', this.socket], {
@@ -437,23 +443,18 @@ const frameOf = (hole) => hole === undefined ? undefined : {
   height: hole.height + BORDER * 2,
 };
 
-/* Where the shell will have put things on this output, worked out the way the
- * stylesheet works it out.
- *
- * Nothing here is a constant. Nested, the output is the host's window and is
- * whatever size the host felt like — a tiled session hands over a column — so
- * every expected number is derived from what the compositor reports at the
- * moment of measuring. The two lengths that are not the compositor's come out
- * of shell.css, above.
+/* Where the shell will have put columns on this output, worked out the way
+ * the stylesheet and scrolling.js work them out.
  *
  *   .desktop  covers the output, positioned in layout coordinates
  *   .windows  inset by the bar and by whatever layer-shell clients reserved,
- *             which reaches the page as --rsv-*, then padded by --gap
+ *             which reaches the page as --rsv-*, then padded by the edge gap
+ *             (inner gap plus --gap-outer, 0 by default)
  *
  * `pane` is that inset box and `area` is the space inside its padding, and the
  * difference matters: a floating window is absolutely positioned, so its
  * containing block is `.windows`' padding box — its rect is measured from
- * `pane`, while every tiled window sits inside `area`. */
+ * `pane`, while strip columns start inside `area`. */
 function geometryOf(output) {
   const reserved = {
     top: output.usable_y - output.y,
@@ -483,7 +484,8 @@ function geometryOf(output) {
 
 /* --- drive it ---------------------------------------------------------- */
 
-async function main() {
+async function runLayout() {
+  failures = 0;
   compositor = new Compositor().start([
     /* One window that is not tiled, at a rect nothing can round: the hole it
      * gets back is what says whether the frame was measured border-box or
@@ -538,78 +540,64 @@ async function main() {
     return added.id;
   };
 
-  /* One window: the whole tiling area, which is the simplest statement of what
-   * the bar height and the padding come to in practice. */
+  /* One window: a default half-width scrolling column at the start of the
+     strip, with the whole height of the content area and scroll offset 0. */
   const first = await openWindow('one');
   let { rects, area, pane } = await measure([first], 'the first window');
-  check(`one window fills the tiling area (${show(frameOf(rects.get(first)))}`
+  const colPx = (share) =>
+    Math.max(1, Math.round((area.width + GAP) * share - GAP));
+  const halfW = colPx(1 / 2);
+  const firstFrame = frameOf(rects.get(first));
+  check(`one window is a default-width scrolling column (${show(firstFrame)}`
     + ` in ${show(area)})`,
-  same(frameOf(rects.get(first)), area));
+  firstFrame.x === area.x && firstFrame.y === area.y
+    && firstFrame.width === halfW && firstFrame.height === area.height);
   /* And what came back is the hole rather than the frame, which is the
-   * distinction every other assertion here depends on. */
+     distinction every other assertion here depends on. */
   check('and what it reported is the hole inside that frame',
-    rects.get(first).width === area.width - BORDER * 2 &&
-    rects.get(first).x === area.x + BORDER);
+    rects.get(first).width === halfW - BORDER * 2 &&
+    rects.get(first).x === firstFrame.x + BORDER);
 
-  /* Two: the gap between them is a real element, and this is the number that
-   * proves it. Nothing in the compositor knows about a gap — it puts each
-   * client exactly where it is told — so eight pixels of daylight here are
-   * eight pixels the browser laid out from `.divider`. */
+  /* Two: the space between two columns is a real .divider element, so two
+     columns separated by exactly GAP are laid out by the browser. Compare
+     positions relative to one another: the strip's scroll offset shifts both
+     equally and is not part of the gap. */
   const second = await openWindow('two');
   ({ rects, area } = await measure([first, second], 'two windows'));
   const a = frameOf(rects.get(first));
   const b = frameOf(rects.get(second));
 
   check(`two windows are side by side (${show(a)} ${show(b)})`,
-    a.y === b.y && a.height === b.height && a.x < b.x);
-  check('with the stylesheet\'s gap between them',
+    a.y === b.y && a.height === area.height && b.height === area.height
+    && a.x < b.x);
+  check('with the stylesheet\'s gap divider between them',
     b.x - (a.x + a.width) === GAP);
-  check('and they share the width evenly',
-    Math.abs(a.width - b.width) <= 1);
-  check('leaving no slack at either edge',
-    a.x === area.x && b.x + b.width === area.x + area.width);
+  check('and both keep their default column width',
+    a.width === colPx(1 / 2) && b.width === colPx(1 / 2));
 
-  /* Three, because two halves can come out right by accident — the divider
-   * share is spread over the columns, and a rounding mistake in it shows up
-   * only once there is more than one divider to spread.
-   *
-   * To the pixel, and no tolerance: the browser lays these out in fractions
-   * and the shell rounds each edge on its way out, so three windows whose
-   * fractional widths sum exactly can still round to a row a pixel short. That
-   * pixel is a seam of wallpaper between two windows, and it is worth knowing
-   * about rather than rounding away here. */
+  /* Three: every column keeps its own width — opening a third column lengthens
+     the strip and scrolls it rather than shrinking the ones already open. */
   const third = await openWindow('three');
   ({ rects, area } = await measure([first, second, third], 'three windows'));
   const row = [first, second, third].map((id) => frameOf(rects.get(id)));
-  check(`three windows fill the row exactly (${row.map(show).join(' ')}`
-    + ` in ${show(area)})`,
-  row[0].width + row[1].width + row[2].width + GAP * 2 === area.width);
-  check('each gap between them is the same one',
+  check('three columns keep their own width and gaps',
+    row.every((r) => r.width === colPx(1 / 2) && r.height === area.height
+      && r.y === area.y) &&
     row[1].x - (row[0].x + row[0].width) === GAP &&
     row[2].x - (row[1].x + row[1].width) === GAP);
-  check('and all three are the height of the area',
-    row.every((r) => r.height === area.height && r.y === area.y));
 
-  /* Closing one gives its space back to the others rather than leaving a hole,
-   * which is the relayout the FLIP animates over.
-   *
-   * Here, while the layout is still plain. Later would measure something else
-   * entirely: a fullscreen window switches the tiling area to the whole output
-   * through `.desktop.has-fullscreen .windows`, and — being absolutely
-   * positioned — leaves its divider behind in the flex row, so the windows
-   * underneath it share the output minus a gap they are not separated by.
-   * Nothing shows, because a fullscreen window covers all of it. */
+  /* Closing one gives the surviving columns a settled strip without the
+     departed window. */
   const closing = windows.find((w) => w.appId === 'three');
   closing.child.kill('SIGTERM');
   await control.waitFor((m) => m.type === 'view.removed' && m.id === closing.id,
     'the window to close');
   ({ rects, area } = await measure([first, second], 'the window closing'));
+  const left = frameOf(rects.get(first));
   const survivor = frameOf(rects.get(second));
-  check(`closing a window gives its space back (${show(survivor)}`
-    + ` in ${show(area)})`,
-  survivor.x + survivor.width === area.x + area.width);
-  check('and the one beside it kept the left edge',
-    frameOf(rects.get(first)).x === area.x);
+  check('closing a column leaves the other two adjacent with their gap',
+    survivor.x - (left.x + left.width) === GAP
+      && survivor.width === colPx(1 / 2));
 
   /* Floating: the rect in the rule describes the hole, not the frame around
    * it. `.window.floating` is content-box for exactly this reason, and a
@@ -658,21 +646,24 @@ async function main() {
   check('and no lifted border frame is reported for fullscreen',
     full.frame === undefined);
 
+  if (failures > 0) throw new Error(`${failures} layout check(s) failed`);
   reap();
   /* The compositor holds the log until it exits, and the socket file with it.
-   * Left behind, the next run connects to a socket nobody is listening on. */
+     Left behind, the next run connects to a socket nobody is listening on. */
   await sleep(200);
   compositor.discard();
   console.log(`\nthe compositor's log is at ${compositor.logPath}`);
 }
 
-main().then(() => {
-  check('teardown clean', process.exitCode !== 1);
-  process.exit(process.exitCode ?? 0);
-}).catch((error) => {
-  console.error(`FAIL ${error.message}`);
-  /* The log is where the reason is; the socket and config home are removed by
-   * the exit handler, and the log is deliberately not. */
-  if (compositor) console.error(`the compositor's log is at ${compositor.logPath}`);
-  process.exit(1);
-});
+test('scrolling layout geometry in a nested compositor',
+  { skip: unavailable ?? false }, async () => {
+    try {
+      await runLayout();
+    } finally {
+      reap();
+      if (compositor) {
+        compositor.discard();
+        compositor = null;
+      }
+    }
+  });

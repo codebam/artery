@@ -64,7 +64,7 @@ function windowsAreaOf(workspace) {
 }
 
 /* The strip's content box: the `.windows` border box less the edge
-   padding the strip and the tiling tree live inside. It is the reference
+   padding the strip lives inside. It is the reference
    for whether a tiled window is parked off the strip — wholly outside it
    a window sits in the padding, which is shell-drawn desktop, not window,
    and must show nothing of itself there. A window that overlaps it may
@@ -1001,8 +1001,7 @@ function transformOf(x, y, scale) {
  * Only the arrivals are faded. Fading the departures out would mean keeping
  * them rendered after the workspace stopped being the one on screen, and two
  * workspaces' windows visible at once is a worse thing to look at than a
- * switch that is merely quick — the same reason the tabbed containers do not
- * animate their switch either.
+ * switch that is merely quick.
  *
  * `before` is the set of windows that were on screen; anything rendered now
  * and missing from it has just arrived. Taking the difference rather than
@@ -1100,18 +1099,10 @@ function layoutContext(output = null, root = null, plan = null) {
   };
 }
 
-registerBuiltinLayout('tiling', {
-  clear() {},
-  render({ root }) { return root ? renderTree(root) : null; },
-});
 registerBuiltinLayout('scrolling', {
   clear() {},
   render({ root, output }) { return root ? renderStrip(root, output) : null; },
 });
-/* Transitional no-ops for tiling.js and resize.js call sites that the
- * scrolling-only follow-up removes together with those files' branches. */
-function dynamicArrangementActive() { return false; }
-function canvasResizeBy() { return false; }
 
 /* Which workspace each output was showing at the last relayout, and which way
    the one it shows now came from. An arrival animation needs to know a switch
@@ -1128,7 +1119,7 @@ function prepareLayoutPlans(modesInUse) {
   const layoutPlans = new Map();
   if (!overviewActive) {
     for (const mode of modesInUse) {
-      const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('tiling');
+      const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('scrolling');
       if (typeof descriptor.prepare === 'function') {
         layoutPlans.set(mode, descriptor.prepare(layoutContext()));
       }
@@ -1368,13 +1359,12 @@ function relayoutAll() {
 
   /* Render first, then decide what is visible. */
   renderedIds = new Set();
-  if (typeof resetGroupElements === 'function') resetGroupElements();
   if (overviewActive) clearOverviewState();
   const assignment = overviewActive ? overviewAssignment() : null;
 
   for (const [name, output] of outputs) {
     const mode = layoutModeOf(output.workspace);
-    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('tiling');
+    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('scrolling');
     renderOutputLayout(name, output, descriptor, layoutPlans, assignment);
     syncOutputBar(name, output, fullscreenOn(output.workspace) !== null);
   }
@@ -1383,7 +1373,7 @@ function relayoutAll() {
 
   /* Post-layout hooks run after visibility and entrance fades settle. */
   for (const mode of modesInUse) {
-    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('tiling');
+    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('scrolling');
     descriptor.after?.({ ...layoutContext(null, null, layoutPlans.get(mode) ?? null), faded });
   }
 

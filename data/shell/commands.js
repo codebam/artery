@@ -81,19 +81,6 @@ function handleShellCommand(command, args) {
     case 'window.focus_parent':
       focusParent();
       break;
-    /* Lock the container the focused window is in against new arrivals, or
-       unlock it. Hyprland's `deny_from_group`, and the half of it that can be
-       a chord — the rule matcher is the other. Nothing happens on a plain
-       split, which has no tabs to protect. */
-    case 'group.lock': {
-      if (focusedId == null) break;
-      const parent = findLeaf(focusedId)?.parent;
-      if (isGroup(parent)) {
-        parent.locked = !parent.locked;
-        relayoutAll();
-      }
-      break;
-    }
     case 'rule.toggle': {
       const name = arg;
       if (!name) break;
@@ -122,44 +109,19 @@ function handleShellCommand(command, args) {
     case 'window.move': {
       if (focusedId == null && selectedIds.size === 0) break;
 
-      if (layoutModeOf() === 'scrolling') {
-        if (selectedIds.size > 0) {
-          if (!scrollMoveSelected(arg) && focusedId != null) {
-            moveViewToOutput(focusedId, arg);
-          }
-        } else if (focusedId != null) {
-          if (!scrollMove(arg, focusedId)) {
-            moveViewToOutput(focusedId, arg);
-          }
-        }
-        break;
-      }
-
-      if (selectedContainer != null && selectedContainer !== workspaces.get(activeWorkspace())) {
-        if (!moveContainer(selectedContainer, arg) && focusedId != null) {
+      if (selectedIds.size > 0) {
+        if (!scrollMoveSelected(arg) && focusedId != null) {
           moveViewToOutput(focusedId, arg);
         }
       } else if (focusedId != null) {
-        if (isFloating(focusedId)) {
-          const step = 40;
-          moveByDelta(focusedId,
-            arg === 'left' ? -step : arg === 'right' ? step : 0,
-            arg === 'up' ? -step : arg === 'down' ? step : 0);
-        } else if (!moveLeaf(focusedId, arg)) {
+        if (!scrollMove(arg, focusedId)) {
           moveViewToOutput(focusedId, arg);
-        } else {
-          relayoutAll();
         }
       }
       break;
     }
-    case 'layout.split':
-      pendingSplit = arg === 'vertical' ? 'vertical' : 'horizontal';
-      break;
-    /* Switch layout model without editing the config file. No argument cycles,
-       which is what a single key wants to do; a name picks one outright. The
-       tree survives the switch — every model reads the same one — so this is a
-       change of presentation and not of what is open. */
+    /* Switch to or cycle layout presentation (built-in scrolling or a
+       registered layout extension). */
     case 'layout.model': {
       const workspace = activeWorkspace();
       const current = layoutModeOf(workspace);
@@ -231,12 +193,6 @@ function handleShellCommand(command, args) {
     case 'bar.toggle':
       toggleBar();
       break;
-    case 'layout.toggle':
-      toggleLayout();
-      break;
-    case 'layout.resize':
-      resizeFocused(arg);
-      break;
     case 'window.fullscreen.set': {
       /* A client asked to go fullscreen itself, e.g. a video player. */
       const id = Number(args[0]);
@@ -284,20 +240,20 @@ function handleShellCommand(command, args) {
       break;
     }
     case 'layout.resize.delta': {
-      const dx = Number(args[0]);
-      const dy = Number(args[1]);
-      const amount = Number(args[2]);
-      if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(amount)) {
-        resizeByDelta(dx, dy, amount, args[3]);
+      const id = Number(args[0]);
+      const dx = Number(args[1]);
+      const dy = Number(args[2]);
+      if (Number.isFinite(id) && Number.isFinite(dx) && Number.isFinite(dy)) {
+        resizeByDelta(id, dx, dy, args[3]);
       }
       break;
     }
     case 'layout.move.delta': {
-      const dx = Number(args[0]);
-      const dy = Number(args[1]);
-      const amount = Number(args[2]);
-      if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(amount)) {
-        moveByDelta(dx, dy, amount);
+      const id = Number(args[0]);
+      const dx = Number(args[1]);
+      const dy = Number(args[2]);
+      if (Number.isFinite(id) && Number.isFinite(dx) && Number.isFinite(dy)) {
+        moveByDelta(id, dx, dy);
       }
       break;
     }
@@ -305,20 +261,10 @@ function handleShellCommand(command, args) {
        what ends is the gesture, and with it the coalescing and the suppressed
        animations. */
     case 'layout.drag.end':
-      /* Before the layout is settled: a window dropped on a group joins it
-         instead of staying where the hand left it. Hyprland's
-         `group:drag_into_group`; a no-op when nothing was dragged. */
-      finishWindowDrag();
       endGesture();
       break;
     case 'layout.float.toggle':
       toggleFloating(focusedId);
-      break;
-    case 'layout.tabbed':
-      setContainerLayout('tabbed');
-      break;
-    case 'layout.stacked':
-      setContainerLayout('stacked');
       break;
 
     /* A column scrolled off the strip is reported as not on screen, so the
@@ -1200,7 +1146,7 @@ function finishLayoutConfig(message, skipDuplicateConfig = false) {
     LAYOUT_MODES.splice(0, LAYOUT_MODES.length, ...availableModes);
     const available = BUILTIN_LAYOUT_MODES.includes(message.layout) || declared.has(message.layout);
     const next = available && layoutRegistry.has(message.layout)
-      ? message.layout : 'tiling';
+      ? message.layout : 'scrolling';
     if (next !== layoutMode) {
       layoutMode = next;
       normaliseForLayout();
@@ -1281,9 +1227,6 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
     lastMotionSignature = motionSignature;
     applyMotion(effectiveMotion);
   }
-  /* Whether a new window joins the tabbed container it was opened from.
-     Absent leaves the shell's own axis rule. */
-  applyGroup(message.group);
   const workspaceRulesSignature = configSignatureOf(message.workspaces);
   if (workspaceRulesSignature !== lastWorkspaceRulesSignature) {
     lastWorkspaceRulesSignature = workspaceRulesSignature;
@@ -1844,7 +1787,7 @@ function deliverViewportMessage(message) {
     if (clean.type === 'config' && !initialConfigReady) {
       try {
         /* Loaded as if the extensions were all in: the ones that did load are
-           registered, and finishLayoutConfig falls back to tiling for a layout
+           registered, and finishLayoutConfig falls back to scrolling for a layout
            that never got as far as registering itself. */
         finishLayoutConfig(clean);
       } catch (recoveryError) {
