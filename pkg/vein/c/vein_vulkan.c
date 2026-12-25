@@ -3,6 +3,7 @@
 #include "vein_vulkan_spv.h"
 
 #include <drm_fourcc.h>
+#include <fcntl.h>
 #include <gbm.h>
 #include <math.h>
 #include <stdio.h>
@@ -146,6 +147,7 @@ typedef struct {
 
     struct gbm_device *gbm;
     int32_t gbm_drm_fd;
+    int32_t gbm_owned_fd;
     uint64_t gbm_drm_rdev;
 
     // Optional 3D color LUT
@@ -927,6 +929,10 @@ static void vein_vk_destroy_ctx(VkCtx *c) {
         gbm_device_destroy(c->gbm);
         c->gbm = NULL;
     }
+    if (c->gbm_owned_fd >= 0) {
+        close(c->gbm_owned_fd);
+        c->gbm_owned_fd = -1;
+    }
     c->gbm_drm_fd = -1;
     c->gbm_drm_rdev = 0u;
     c->in_use = 0;
@@ -943,6 +949,7 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
     memset(c, 0, sizeof(*c));
     c->gen = old_gen;
     c->gbm_drm_fd = -1;
+    c->gbm_owned_fd = -1;
 
     VkApplicationInfo app;
     memset(&app, 0, sizeof(app));
@@ -1398,16 +1405,24 @@ uint64_t vein_vk_create_scanout_target(
     if (idx >= MAX_VK_TARGETS) return 0u;
 
     struct stat st;
-    uint64_t dev_rdev = 0u;
-    if (fstat(drm_fd, &st) == 0) {
-        dev_rdev = (uint64_t)st.st_rdev;
+    if (fstat(drm_fd, &st) != 0 || st.st_rdev == 0) {
+        return 0u;
     }
+    uint64_t dev_rdev = (uint64_t)st.st_rdev;
     if (!c->gbm) {
-        c->gbm = gbm_create_device(drm_fd);
-        if (!c->gbm) return 0u;
-        c->gbm_drm_fd = drm_fd;
+        // Hold a private CLOEXEC dup so the GBM device never references a caller
+        // fd number that could be closed and reused for a different device.
+        int owned_fd = fcntl(drm_fd, F_DUPFD_CLOEXEC, 3);
+        if (owned_fd < 0) return 0u;
+        c->gbm = gbm_create_device(owned_fd);
+        if (!c->gbm) {
+            close(owned_fd);
+            return 0u;
+        }
+        c->gbm_owned_fd = owned_fd;
+        c->gbm_drm_fd = owned_fd;
         c->gbm_drm_rdev = dev_rdev;
-    } else if (c->gbm_drm_fd != drm_fd && (dev_rdev == 0u || dev_rdev != c->gbm_drm_rdev)) {
+    } else if (dev_rdev != c->gbm_drm_rdev || c->gbm_owned_fd < 0) {
         return 0u;
     }
 
@@ -1522,7 +1537,7 @@ uint64_t vein_vk_create_scanout_target(
         return 0u;
     }
 
-    int dup_fd = dup(fd);
+    int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
     if (dup_fd < 0) {
         vkDestroyImage(c->dev, img, NULL);
         close(fd);
@@ -2195,7 +2210,7 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
         memset(bind_infos, 0, sizeof(bind_infos));
 
         for (uint32_t p = 0; p < desc->num_planes; p++) {
-            int dup_fd = dup(desc->fds[p]);
+            int dup_fd = fcntl(desc->fds[p], F_DUPFD_CLOEXEC, 3);
             if (dup_fd < 0) {
                 for (uint32_t m = 0; m < mem_count; m++) vkFreeMemory(c->dev, mems[m], NULL);
                 vkDestroyImage(c->dev, img, NULL);
@@ -2258,6 +2273,7 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
                 vkDestroyImage(c->dev, img, NULL);
                 return 0u;
             }
+            close(dup_fd);
             mem_count++;
             plane_binds[p].sType = VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO;
             plane_binds[p].planeAspect = k_plane_aspects[p];
@@ -2273,7 +2289,7 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
             return 0u;
         }
     } else {
-        int dup_fd = dup(desc->fds[0]);
+        int dup_fd = fcntl(desc->fds[0], F_DUPFD_CLOEXEC, 3);
         if (dup_fd < 0) {
             vkDestroyImage(c->dev, img, NULL);
             return 0u;
@@ -2331,6 +2347,7 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
             vkDestroyImage(c->dev, img, NULL);
             return 0u;
         }
+        close(dup_fd);
         mem_count = 1u;
         if (vkBindImageMemory(c->dev, img, mems[0], 0) != VK_SUCCESS) {
             vkFreeMemory(c->dev, mems[0], NULL);
@@ -2372,6 +2389,7 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
     // ici.initialLayout is VK_IMAGE_LAYOUT_UNDEFINED, so oldLayout must be UNDEFINED (not GENERAL);
     // the external queue-family ownership transfer makes prior layout contents implicitly available
     // to the destination queue while discarding undefined previous layout state.
+    int acquire_ok = 0;
     if (run_oneshot_begin(c) == 0) {
         VkImageMemoryBarrier bar;
         memset(&bar, 0, sizeof(bar));
@@ -2392,7 +2410,13 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             0, 0, NULL, 0, NULL, 1, &bar
         );
-        run_oneshot_end(c);
+        acquire_ok = (run_oneshot_end(c) == 0);
+    }
+    if (!acquire_ok) {
+        vkDestroyImageView(c->dev, view, NULL);
+        for (uint32_t m = 0; m < mem_count; m++) vkFreeMemory(c->dev, mems[m], NULL);
+        vkDestroyImage(c->dev, img, NULL);
+        return 0u;
     }
 
     VkTexSlot *t = &c->texs[idx];
@@ -2969,7 +2993,7 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
         imp.semaphore = wait_sem;
         imp.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
         imp.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-        imp.fd = dup(wait_sync_fd);
+        imp.fd = fcntl(wait_sync_fd, F_DUPFD_CLOEXEC, 3);
         if (imp.fd < 0 || c->p_vkImportSemaphoreFdKHR(c->dev, &imp) != VK_SUCCESS) {
             if (imp.fd >= 0) close(imp.fd);
             vkDestroySemaphore(c->dev, wait_sem, NULL);
