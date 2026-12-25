@@ -28,13 +28,13 @@
  * bug rather than an ugly animation:
  *
  * **Nothing measured may be transformed.** A window frame, a `.viewport` hole,
- * an overview thumbnail, the strip, and any element handed to setOverlay are
+ * the strip, and any element handed to setOverlay are
  * read back with getBoundingClientRect and sent to the compositor. A transform
  * on one of those — or on any of their ancestors — is not a visual effect, it
  * is a stream of new geometry for every client on the screen, for as long as
  * the animation runs. Where an entrance is wanted on something measured, it
  * fades: opacity moves no rectangle. The same reasoning is written out at
- * `overview-in` and `.screencast-dialog` in shell.css.
+ * `.screencast-dialog` in shell.css.
  *
  * **Nothing repeats forever.** Every frame the shell paints is a composited
  * frame for the whole desktop, so an idling loop — a pulsing dot, a drifting

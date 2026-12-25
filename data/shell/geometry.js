@@ -108,13 +108,12 @@ function floatGapsOf(workspace) {
   };
 }
 
-/* How much of a window falls inside its output or layout cell.
+/* How much of a window falls inside its output.
  *
  * A scrolled strip pushes columns past the edge, and `overflow: hidden`
  * does not help: it bounds what the *shell* paints, and the window is a real
  * Wayland surface the compositor draws itself. Left unclipped, a column
  * scrolled off the left of one monitor appears on the monitor beside it.
- * In the overview a window is bounded by its thumbnail, not by the output.
  *
  * A tiled window is bounded by the content box only when it does not
  * overlap it at all: parked wholly in the edge padding (a column just
@@ -131,10 +130,9 @@ function floatGapsOf(workspace) {
 function clipAreaFor(id, view, inset = null) {
   const specialOutput = view.special
     ? outputs.get(view.specialOutput)?.windowsEl ?? null : null;
-  const covering = !overviewActive && isFullscreen(id);
-  const cell = view.overview?.cell ?? specialOutput;
-  if (cell) {
-    const r = measureOf(cell);
+  const covering = isFullscreen(id);
+  if (specialOutput) {
+    const r = measureOf(specialOutput);
     return {
       left: r.left, top: r.top,
       right: r.left + r.width, bottom: r.top + r.height,
@@ -240,8 +238,7 @@ function applyWorkspaceAppearance(id, view) {
     view.el.classList.toggle('ws-no-border', wsNoBorder);
     view.el.classList.toggle('ws-no-rounding', wsNoRounding);
   }
-  return !overviewActive
-    && (wsNoRounding || (smartRadius() && singleWindowOn(workspace)));
+  return wsNoRounding || (smartRadius() && singleWindowOn(workspace));
 }
 
 function sameReportedGeometry(view, box, scale, clip, frame, floating, square) {
@@ -319,11 +316,9 @@ function reportGeometry(id) {
       || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
     return retractVisibleOnce(id, view, 'non-finite-rect');
   }
-  /* Overview thumbnails scale the window; an entrance scales on top of
-     that, so the two multiply. The compositor is told the real client size
-     and the product scale. */
-  const layoutScale = view.overview?.scale ?? 1;
-  const scale = layoutScale * (view.entrance?.scale ?? 1);
+  /* An entrance may scale the window; the compositor is told the real
+     client size and that scale. */
+  const scale = view.entrance?.scale ?? 1;
   if (!Number.isFinite(scale) || scale <= 0) {
     return retractVisibleOnce(id, view, 'invalid-scale');
   }
@@ -360,8 +355,8 @@ function reportGeometry(id) {
      Forwarded as `floating` so the compositor raises it into the upper band above tiled windows (and so a
      fullscreen tiled game is not left behind floating windows). A fullscreen
      window paints no border, so it never lifts a shell frame. */
-  const fullscreen = !overviewActive && isFullscreen(id);
-  const lifted = !overviewActive && isFloating(id);
+  const fullscreen = isFullscreen(id);
+  const lifted = isFloating(id);
   const area = clipAreaFor(id, view, inset);
   const clip = intersectClipRect(inset, box, scale, area);
   const frame = (!fullscreen && lifted) ? liftedFrameRect(view, area) : null;
@@ -835,7 +830,7 @@ function reducedMotion() {
  * to the surface itself. A style that moves the window (slide, slidefade,
  * gnomed) or scales it (popin, zoom) moves the retained element and reports
  * its rectangle every frame: the compositor follows the measured rect and the
- * reported scale, which is the same channel a flip and the overview use.
+ * reported scale, which is the same channel a flip uses.
  *
  * `category` is which leaf of the motion tree the entrance belongs to:
  * `windows_in` for a window that just opened, `workspaces` for one arriving
@@ -851,7 +846,7 @@ function fadeIn(id, category = 'windows_in') {
   /* Every layout rests its windows at full opacity. */
   const resting = 1;
   /* A `workspaces` entrance is a switch's animation, and a relayout that is
-     not a switch — coming back from the overview, showing a special — arrives
+     not a switch — showing a special, for example — arrives
      the same way but has no direction and no workspace to slide. Those keep
      the opening window's leaf, unless the workspace names an animation of its
      own: that is a statement about the workspace's switch, not about this
@@ -1112,17 +1107,15 @@ let arrivalDirections = new Map();
 
 function prepareLayoutPlans(modesInUse) {
   for (const [name, descriptor] of layoutRegistry) {
-    if (overviewActive || !modesInUse.has(name) || descriptor.builtin) {
+    if (!modesInUse.has(name) || descriptor.builtin) {
       descriptor.clear(layoutContext());
     }
   }
   const layoutPlans = new Map();
-  if (!overviewActive) {
-    for (const mode of modesInUse) {
-      const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('scrolling');
-      if (typeof descriptor.prepare === 'function') {
-        layoutPlans.set(mode, descriptor.prepare(layoutContext()));
-      }
+  for (const mode of modesInUse) {
+    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('scrolling');
+    if (typeof descriptor.prepare === 'function') {
+      layoutPlans.set(mode, descriptor.prepare(layoutContext()));
     }
   }
   return layoutPlans;
@@ -1159,10 +1152,8 @@ function updateArrivalDirections() {
 }
 
 /* Floating windows are positioned rather than laid out, so they are appended
- * after the tree and take their rect from their own record. Skipped during
- * overview (thumbnails place their own). */
+ * after the tree and take their rect from their own record. */
 function placeFloatingWindows(output, descriptor) {
-  if (overviewActive) return;
   for (const [id, floating, view] of floatingEntries()) {
     if (floating.workspace !== output.workspace || isMinimized(id)) continue;
     view.el.classList.add('floating');
@@ -1186,7 +1177,6 @@ function placeFloatingWindows(output, descriptor) {
 /* Scratchpads and pinned windows are output-owned overlays, not members of
  * the numbered workspace or any layout model. */
 function placeSpecialWindows(name, output) {
-  if (overviewActive) return;
   for (const [id, floating, view] of specialEntries()) {
     if (view.specialOutput !== name || view.specialHidden) continue;
     view.el.classList.add('floating');
@@ -1202,7 +1192,7 @@ function placeSpecialWindows(name, output) {
   }
 }
 
-function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
+function renderOutputLayout(name, output, descriptor, layoutPlans) {
   const root = workspaces.get(output.workspace);
   const mode = layoutModeOf(output.workspace);
   const workspaceGaps = workspaceRule(output.workspace).gaps ?? {};
@@ -1214,12 +1204,8 @@ function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
     }
   }
   renderingWorkspace = output.workspace;
-  /* Only one output shows the overview: a window element exists once in the
-     DOM, so two grids would fight over the same windows and the second would
-     simply steal them. The others go blank for the duration. */
-  const rendered = overviewActive
-    ? renderOverview(output, assignment.get(name) ?? [])
-    : descriptor.render(layoutContext(output, root, layoutPlans.get(mode) ?? null));
+  const rendered = descriptor.render(
+    layoutContext(output, root, layoutPlans.get(mode) ?? null));
   renderingWorkspace = null;
 
   output.windowsEl.replaceChildren();
@@ -1234,10 +1220,9 @@ function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
   output.windowsEl.classList.toggle('smart-single',
     (workspaceRule(output.workspace).gaps?.smart ?? gapsSmart)
       && singleWindowOn(output.workspace));
-  /* Smart radius: the same lone window drawn square; off in overview where
-     windows are thumbnails. */
+  /* Smart radius: the same lone window drawn square. */
   output.windowsEl.classList.toggle('smart-square',
-    !overviewActive && smartRadius() && singleWindowOn(output.workspace));
+    smartRadius() && singleWindowOn(output.workspace));
   if (rendered) output.windowsEl.append(rendered);
 
   placeFloatingWindows(output, descriptor);
@@ -1246,7 +1231,7 @@ function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
      containers. A scrolling strip would otherwise become
      its containing block and maximize only inside the translated content. */
   const maximizedId = maximizedOn(output.workspace);
-  if (!overviewActive && maximizedId !== null && !isFullscreen(maximizedId)
+  if (maximizedId !== null && !isFullscreen(maximizedId)
       && !isMinimized(maximizedId)) {
     const view = views.get(maximizedId);
     if (view) {
@@ -1275,14 +1260,12 @@ function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
  * are lifted as a blurred shell overlay so they draw above clients and take
  * clicks. */
 function syncOutputBar(name, output, fullscreenHere) {
-  output.el.classList.toggle('overview-active', overviewActive);
-  output.el.classList.toggle('has-fullscreen',
-    fullscreenHere && !overviewActive);
+  output.el.classList.toggle('has-fullscreen', fullscreenHere);
   const hidden = (typeof gameMode !== 'undefined' && gameMode)
     || (barMode === 'auto'
       ? (output.barHidden && !logoHeld)
       : output.barHidden);
-  const onScreen = !hidden && !(fullscreenHere && !overviewActive);
+  const onScreen = !hidden && !fullscreenHere;
   const revealed = onScreen && !output.barShown;
   output.barShown = onScreen;
   output.el.classList.toggle('bar-hidden', hidden);
@@ -1306,10 +1289,8 @@ function syncViewsState(shown) {
   for (const [id, view] of views) {
     const workspace = workspaceOf(id);
     const visible = view.special
-      ? (!overviewActive && renderedIds.has(id))
-      : (overviewActive
-        ? renderedIds.has(id)
-        : (workspace !== null && shown.has(workspace) && renderedIds.has(id)));
+      ? renderedIds.has(id)
+      : (workspace !== null && shown.has(workspace) && renderedIds.has(id));
 
     const wasVisible = !view.el.hidden;
     view.el.hidden = !visible;
@@ -1336,15 +1317,6 @@ function syncViewsState(shown) {
 }
 
 function relayoutAll() {
-  /* The overview is a grid of the outputs. With none left there is nothing to
-     draw it on and the assignment below would divide by zero; clear it and
-     tell the compositor, or input stays routed to a shell page that is gone. */
-  if (outputs.size === 0 && overviewActive) {
-    overviewActive = false;
-    clearOverviewState();
-    send({ type: 'shell.overview', active: false });
-  }
-
   syncGestureCapture();
 
   const modesInUse = new Set([...outputs.values()].map(
@@ -1359,13 +1331,11 @@ function relayoutAll() {
 
   /* Render first, then decide what is visible. */
   renderedIds = new Set();
-  if (overviewActive) clearOverviewState();
-  const assignment = overviewActive ? overviewAssignment() : null;
 
   for (const [name, output] of outputs) {
     const mode = layoutModeOf(output.workspace);
     const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('scrolling');
-    renderOutputLayout(name, output, descriptor, layoutPlans, assignment);
+    renderOutputLayout(name, output, descriptor, layoutPlans);
     syncOutputBar(name, output, fullscreenOn(output.workspace) !== null);
   }
 

@@ -570,7 +570,7 @@ function focusFirstOn(name) {
 
 /* The workspaces are the shell's: nothing else knows how many there are, which
  * is showing or what is on them. `ext-workspace-v1` is a client — waybar's
- * `ext/workspaces` module, an overview panel, anything — asking to be told, and
+ * `ext/workspaces` module, a workspace switcher panel, anything — asking to be told, and
  * the compositor can only relay what arrives here as `workspace.list`. A shell
  * that never sends it publishes an empty world, which is what a bar with no
  * workspace buttons on it looks like.
@@ -838,12 +838,10 @@ function moveViewToOutput(id, direction) {
 /* Mod4+Shift+N. Defers to moveViewToWorkspace() rather than moving the leaf
  * itself.
  *
- * It used to find the window with findLeaf(), which only walks the tiling tree
+ * It used to find the window with findLeaf(), which only walks the layout tree
  * — so for a floating window it found nothing and returned, and the binding
- * did nothing at all. Dragging the same window between thumbnails in the
- * overview worked, because that path already called moveViewToWorkspace().
- * Two ways to move a window to a workspace, one of which handled half the
- * windows. Now there is one. */
+ * did nothing at all. Now both floating and tiled windows go through the same
+ * path. */
 function moveToWorkspace(n) {
   if (selectedIds.size > 0) {
     const ids = Array.from(selectedIds);

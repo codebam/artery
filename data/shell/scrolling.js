@@ -1,10 +1,9 @@
 /* SPDX-License-Identifier: MIT
  *
- * The scrolling layout, and the overview.
+ * The scrolling layout.
  *
  * niri's model: an endless strip of columns that scrolls to follow focus, where
- * opening a window never resizes the ones already open. The overview lives here
- * because it is the same problem — every workspace laid out at once, scaled.
+ * opening a window never resizes the ones already open.
  *
  * One of the ordered scripts that make up the shell; see index.html for the
  * load order and shell.md for what the whole is meant to do.
@@ -339,27 +338,21 @@ function edgeGapPx(workspace) {
 
 const COLUMN_HEIGHTS = [1 / 3, 1 / 2, 2 / 3, 1];
 
-/* `area` may be supplied by the caller. The overview renders a strip into a
- * container that is not in the document yet, and an unattached element measures
- * zero — which collapsed every column to nothing and left the windows sized by
- * their own content instead of by the layout. */
-function renderStrip(root, output, area = null) {
+function renderStrip(root, output) {
   const strip = document.createElement('div');
   strip.className = 'strip';
 
-  if (area === null) {
-    /* The measured rect is the border box, and `.windows` is padded by the
-       edge gap (inner + outer) on every side. Sizing columns against it makes
-       a full-width column two gaps wider than the space it can actually occupy
-       — it overflowed the right edge and never sat centred. The strip lives
-       inside the padding, so that is what it has to be measured against. */
-    const rect = output.windowsEl.getBoundingClientRect();
-    if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
-      return strip;
-    }
-    const pad = edgeGapPx(output.workspace);
-    area = { width: rect.width - pad * 2, height: rect.height - pad * 2 };
+  /* The measured rect is the border box, and `.windows` is padded by the
+     edge gap (inner + outer) on every side. Sizing columns against it makes
+     a full-width column two gaps wider than the space it can actually occupy
+     — it overflowed the right edge and never sat centred. The strip lives
+     inside the padding, so that is what it has to be measured against. */
+  const rect = output.windowsEl.getBoundingClientRect();
+  if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
+    return strip;
   }
+  const pad = edgeGapPx(output.workspace);
+  const area = { width: rect.width - pad * 2, height: rect.height - pad * 2 };
   if (!Number.isFinite(area.width) || !Number.isFinite(area.height)) {
     return strip;
   }
@@ -484,201 +477,6 @@ function normaliseForLayout(workspace = null) {
   } else {
     scrollOffsets.clear();
   }
-}
-
-/* Every workspace at once, laid out as a grid of miniature desktops.
- *
- * Each thumbnail renders the workspace's real tree — the same renderTree and
- * renderStrip used for the live layout — inside a container sized to the output
- * and then scaled down. That is what makes the miniatures accurate rather than
- * an approximation of the layout: they *are* the layout, drawn smaller.
- *
- * The windows inside are real surfaces. The compositor shrinks them for us,
- * told through the scale on view.layout, so nothing is asked to resize. */
-/* Which workspaces each output shows in the overview.
- *
- * A window element exists once in the DOM, so a workspace can only be drawn on
- * one screen — rendering every workspace on every output would have each grid
- * steal the windows from the last. Dealing them out instead means both monitors
- * are used, which is the point of having two.
- *
- * Each output keeps the workspace it is currently displaying, so the thumbnail
- * of what you were just looking at is on the screen you were looking at. The
- * rest are dealt round-robin in order. */
-function overviewAssignment() {
-  /* Every workspace, not only the occupied ones. An overview is how you get
-     somewhere, and the empty workspace you want to move a window to has to be
-     visible to be a target. It also keeps the grid a grid: with one workspace
-     in use the alternative is a single cell at almost full size, which looks
-     like nothing happened. */
-  const names = [...outputs.keys()];
-  const assignment = new Map(names.map((name) => [name, []]));
-  /* No outputs, no grid: there is no name to deal a workspace to. */
-  if (names.length === 0) return assignment;
-
-  const remaining = sortedWorkspaceIds();
-  for (const name of names) {
-    const own = outputs.get(name).workspace;
-    const at = remaining.indexOf(own);
-    if (at >= 0) {
-      remaining.splice(at, 1);
-      assignment.get(name).push(own);
-    }
-  }
-
-  let turn = 0;
-  for (const n of remaining) {
-    assignment.get(names[turn % names.length]).push(n);
-    turn++;
-  }
-
-  for (const list of assignment.values()) list.sort((a, b) => a - b);
-  return assignment;
-}
-
-function renderOverview(output, list) {
-  const grid = document.createElement('div');
-  grid.className = 'overview';
-
-  if (list.length === 0) return grid;
-  const area = output.windowsEl.getBoundingClientRect();
-  if (!area || !Number.isFinite(area.width) || !Number.isFinite(area.height)
-      || area.width <= 0 || area.height <= 0) {
-    return grid;
-  }
-
-  /* Squarish grid: enough columns that the thumbnails stay wide rather than
-     tall, since an output is wider than it is high. */
-  const columns = Math.ceil(Math.sqrt(list.length)) || 1;
-  const rows = Math.ceil(list.length / columns);
-
-  /* Each thumbnail is a picture of a monitor, so it is shaped like one.
-   *
-   * The grid tracks are whatever shape the grid is divided into, which on an
-   * ultrawide with four workspaces is nothing like the output: the miniature
-   * inside was scaled to fit and pinned to the top left, so every thumbnail
-   * was a monitor-shaped image in the corner of a differently-shaped box, with
-   * dead space down one side. Sizing the box from the output's own ratio makes
-   * the two the same thing, and the miniature then fills it exactly.
-   *
-   * The gaps and the padding come out of the available space first — they are
-   * `--gap * 2` in the stylesheet, and a track worked out without them is wider
-   * than the track that gets laid out, which puts the last column off the edge. */
-  const spacing = gapPx() * 2;
-  const trackWidth = (area.width - spacing * (columns + 1)) / columns;
-  const trackHeight = (area.height - spacing * (rows + 1)) / rows;
-  const ratio = area.width / area.height;
-  /* Whichever of the two runs out first, so the box fits its track in both
-     directions and keeps the ratio. */
-  const thumbWidth = Math.max(0, Math.min(trackWidth, trackHeight * ratio));
-  const thumbHeight = ratio > 0 ? thumbWidth / ratio : 0;
-  const scale = thumbWidth / area.width;
-  if (!Number.isFinite(scale) || scale <= 0) return grid;
-
-  grid.style.gridTemplateColumns = `repeat(${columns}, 1fr)`;
-  /* Explicit rows as well, so the tracks are even and the last row is the
-     same height as the others rather than being sized by its content — which
-     is what decides whether the grid reads as centred. */
-  grid.style.gridTemplateRows = `repeat(${rows}, 1fr)`;
-
-  /* And the same overview for an engine that has no grid — Servo, today. The
-     two declarations above are dropped there and `@supports not (display:
-     grid)` in shell.css lays the thumbnails out as a wrapping flex row
-     instead; what that needs from here is the width one full row takes, or it
-     wraps wherever the output's width happens to run out. Ceiled, because the
-     track arithmetic makes `columns` of them fit exactly and a fraction over
-     wraps a row one thumbnail early.
-
-     Asked of the engine rather than assumed: this is the one thing the
-     stylesheet cannot tell the script. An engine too old to answer at all is
-     treated as having no grid, which costs it a layout it can do and gives it
-     a desktop either way. */
-  if (!(typeof CSS === 'object' && CSS.supports
-        && CSS.supports('display', 'grid'))) {
-    grid.style.maxWidth =
-      `${Math.ceil(columns * thumbWidth + (columns + 1) * spacing)}px`;
-    grid.style.marginInline = 'auto';
-  }
-
-  for (const n of list) {
-    const cell = document.createElement('div');
-    cell.className = 'thumb'
-      + (n === output.workspace ? ' current' : '')
-      + (idsOf(n).length === 0 ? ' empty-workspace' : '');
-
-    const label = document.createElement('span');
-    label.className = 'thumb-label';
-    label.textContent = String(n);
-    cell.append(label);
-
-    /* The box is the monitor's shape, and centred in its track by the grid's
-       `place-items` — a thumbnail that fills its track would not need this,
-       and one that keeps a ratio always has slack in one direction. */
-    cell.style.width = `${thumbWidth}px`;
-    cell.style.height = `${thumbHeight}px`;
-
-    const inner = document.createElement('div');
-    inner.className = 'thumb-inner';
-    inner.style.width = `${area.width}px`;
-    inner.style.height = `${area.height}px`;
-    inner.style.transform = `scale(${scale})`;
-
-    const root = workspaces.get(n);
-    const prevRendering = renderingWorkspace;
-    renderingWorkspace = n;
-    let rendered = null;
-    try {
-      rendered = root
-        ? (layoutModeOf(n) === 'scrolling'
-          ? renderStrip(root, { ...output, workspace: n },
-            { width: area.width, height: area.height })
-          : renderTree(root))
-        : null;
-    } finally {
-      renderingWorkspace = prevRendering;
-    }
-    if (rendered) inner.append(rendered);
-
-    /* Floating windows belong to the thumbnail of their own workspace too. */
-    for (const [id, floating, view] of floatingEntries()) {
-      if (floating.workspace !== n || isMinimized(id)) continue;
-      view.el.classList.add('floating');
-      Object.assign(view.el.style, {
-        left: `${floating.x}px`, top: `${floating.y}px`,
-        width: `${floating.width}px`, height: `${floating.height}px`,
-      });
-      inner.append(view.el);
-      renderedIds.add(id);
-    }
-
-    /* Everything drawn in this thumbnail is drawn at its scale, and clipped to
-       the thumbnail rather than to the whole output — otherwise a window whose
-       layout overflows spills across its neighbours, since the surfaces the
-       compositor draws are not bounded by the thumbnail's `overflow: hidden`. */
-    for (const id of idsOf(n)) {
-      /* Not every leaf has a window: a restored session leaves slots in the
-         tree for applications that have not come back yet. */
-      const view = views.get(id);
-      if (view) view.overview = { scale, cell };
-    }
-
-    overviewThumbs.set(n, cell);
-
-    cell.append(inner);
-    cell.addEventListener('mousedown', () => {
-      /* Switch the output the thumbnail is on, not whichever was last active:
-         clicking a workspace on the right monitor means you want it there. */
-      setOverview(false);
-      setActiveOutput(output.name);
-      /* The workspace already showing is not a switch: `switchWorkspace`
-         treats "already there" as auto-back-and-forth and would take you to
-         the previous workspace instead of just closing the overview. */
-      if (output.workspace !== n) switchWorkspace(output.name, n);
-    });
-    grid.append(cell);
-  }
-
-  return grid;
 }
 
 /* ------------------------------------------------------------------------

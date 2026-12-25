@@ -295,9 +295,6 @@ function handleShellCommand(command, args) {
       gestureSettle();
       endGesture();
       break;
-    case 'layout.overview':
-      setOverview(!overviewActive);
-      break;
 
     case 'output.hdr':
       /* No state of its own: the compositor owns whether an output is in HDR,

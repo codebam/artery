@@ -633,16 +633,12 @@ global.gsap = {
 
 /* Top-level const/let inside an eval stay in that eval's own scope, so the
  * shell's state is unreachable from out here unless it hands it over. */
-/* overviewStateForTest is a function rather than the maps themselves so the
- * test does not depend on where that state is kept. */
-const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffsets, overviewThumbs, workspaceCatalog,'
+const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffsets, workspaceCatalog,'
   + ' workspaceOfForTest: workspaceOf,'
   + ' edgeGapPxForTest: edgeGapPx,'
-  + ' overviewStateForTest: (id) => views.get(id)?.overview ?? {},'
   /* What the last relayout put on screen — the tree a drag's relayouts
      actually rebuild, which some layouts cap well below the windows open. */
   + ' get renderedIdsForTest() { return renderedIds; },'
-  + ' get overviewActiveForTest() { return overviewActive; },'
   + ' get focusedIdForTest() { return focusedId; },'
   + ' floatingForTest: (id) => views.get(id)?.floating ?? null,'
   /* The motion config: whether the reduced-motion switch is thrown, and the
@@ -4650,10 +4646,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   emit({ type: 'shell.command', command: 'workspace.switch',
     args: [String(freeWorkspace)] });
   check('pinned window survives numbered workspace switches', !pinned.el.hidden);
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  check('overview hides pinned and scratchpad windows',
-    pinned.el.hidden && scratch.el.hidden && pinned.overview === null);
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
   ruleOutput.workspace = ruleOutputWorkspace;
   ruleOutput.previous = ruleOutputPrevious;
   emit({ type: 'config', layout: mode, rules: richRules });
@@ -5549,144 +5541,6 @@ if (mode === 'scrolling') {
   check('prev steps back where you came from', output.workspace === base);
 
   emit({ type: 'shell.command', command: 'workspace.switch', args: [String(base)] });
-}
-
-/* The overview draws every window shrunk rather than resizing it: a thumbnail
- * is smaller than many windows' minimum size, so resizing would be refused as
- * often as it was honoured. The compositor is told the real size plus a scale. */
-{
-  /* Park a window on a workspace no output is displaying. Showing every
-     workspace at once is the point of the overview, so it must still be drawn
-     — visibility normally follows whether a monitor is showing the workspace,
-     and that rule has to be suspended here. */
-  const views = globalThis.__shell.views;
-  const parked = [...views.keys()][0];
-  emit({ type: 'view.focused', id: parked });
-  emit({ type: 'shell.command', command: 'workspace.move', args: ['7'] });
-
-  const onScreen = [...globalThis.__shell.outputs.values()]
-    .some((o) => o.workspace === 7);
-  check('the test parked a window off screen', !onScreen);
-  check('and it is hidden while parked', views.get(parked).el.hidden);
-
-  const before = sent.length;
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-
-  check('the overview draws a window from an off-screen workspace',
-    !views.get(parked).el.hidden);
-
-  const announced = sent.slice(before)
-    .find((m) => m.type === 'shell.overview');
-  check('the compositor is told to route input to the shell',
-    announced?.active === true);
-
-  /* A thumbnail is a picture of a monitor, so it is shaped like one. The grid
-     tracks are not: three workspaces across an ultrawide gives tracks nothing
-     like the output, and a thumbnail stretched to its track is a monitor drawn
-     in the wrong shape. */
-  {
-    const thumbs = [...globalThis.__shell.overviewThumbs.values()];
-    check('the overview has thumbnails to check', thumbs.length > 0);
-    const area = { width: 1920, height: 1050 };  // what the stub reports
-    const wrong = thumbs.filter((cell) => {
-      const width = parseFloat(cell.style.width);
-      const height = parseFloat(cell.style.height);
-      if (!Number.isFinite(width) || !Number.isFinite(height) || height === 0) {
-        return true;
-      }
-      return Math.abs(width / height - area.width / area.height) > 0.01;
-    });
-    check('every thumbnail has the output\'s aspect ratio', wrong.length === 0);
-  }
-
-  const scaled = sent.slice(before)
-    .filter((m) => m.type === 'view.layout' && m.scale !== undefined);
-  check('windows are laid out with a scale', scaled.length > 0);
-  check('the scale shrinks them',
-    scaled.every((m) => m.scale > 0 && m.scale < 1));
-  check('and their reported size is the real one, not the shrunken one',
-    scaled.every((m) => m.width > 0 && m.height > 0));
-
-  /* Dragging a window from one thumbnail to another moves it to that
-     workspace, and leaves the overview open so more can be arranged. */
-  {
-    const views = globalThis.__shell.views;
-    const dragged = [...views.keys()].find((vid) => !views.get(vid).el.hidden);
-    if (dragged !== undefined) {
-      const el = views.get(dragged).el;
-      const listeners = el.listeners.mousedown ?? [];
-      const before = globalThis.__shell.workspaceOfForTest(dragged);
-
-      /* Press on the window, release over a different thumbnail. */
-      const thumbs = globalThis.__shell.overviewThumbs;
-      const [[otherWs, otherCell]] = [...thumbs]
-        .filter(([n]) => n !== before);
-      otherCell.__rect = { left: 5000, top: 900, width: 100, height: 100 };
-
-      for (const fn of listeners) {
-        fn({ preventDefault() {}, stopPropagation() {} });
-      }
-      for (const fn of windowListeners.mouseup ?? []) {
-        fn({ clientX: 5050, clientY: 950 });
-      }
-
-      check('dragging a window between thumbnails moves it',
-        globalThis.__shell.workspaceOfForTest(dragged) === otherWs);
-      check('and the overview stays open for more',
-        sent.filter((m) => m.type === 'shell.overview').pop()?.active === true);
-    }
-  }
-
-  /* A window closing while the overview is up.
-   *
-   * The overview keeps per-window state — the scale each window is drawn at
-   * and the thumbnail bounding it — alongside the window record rather than
-   * inside it. Nothing enforces that the two agree, so this closes a window
-   * from under the overview and then makes the shell use that state again:
-   * every remaining window must still report a shrunken size and a clip, and
-   * the closed one must be gone from every structure rather than lingering in
-   * one of them. */
-  {
-    const views = globalThis.__shell.views;
-    const visible = [...views.keys()].filter((vid) => !views.get(vid).el.hidden);
-    const doomed = visible[visible.length - 1];
-    if (doomed !== undefined) {
-      const at = sent.length;
-      emit({ type: 'view.removed', id: doomed });
-
-      check('closing a window in the overview drops it from the view list',
-        !views.has(doomed));
-      check('and stops it being laid out',
-        !sent.slice(at).some((m) => m.type === 'view.layout' &&
-          m.id === doomed));
-
-      /* Structure, not pixels. The survivors are not re-measured here — the
-         stub's getBoundingClientRect never changes, so reportGeometry finds
-         nothing moved and sends nothing — which is a property of this harness
-         and not of the shell. What is worth asserting is that they are still
-         overview windows and that nothing of the closed one is left. */
-      check('and leaves no overview state behind for it',
-        globalThis.__shell.overviewStateForTest(doomed).scale === undefined &&
-        globalThis.__shell.overviewStateForTest(doomed).cell === undefined);
-      check('the windows left behind are still drawn in the overview',
-        visible.filter((vid) => vid !== doomed)
-          .every((vid) => !views.get(vid).el.hidden));
-      check('and keep the scale the overview gave them',
-        visible.filter((vid) => vid !== doomed).every((vid) => {
-          const scale = globalThis.__shell.overviewStateForTest(vid).scale;
-          return scale > 0 && scale < 1;
-        }));
-    }
-  }
-
-  const exitAt = sent.length;
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  check('leaving the overview hands input back',
-    sent.slice(exitAt).find((m) => m.type === 'shell.overview')
-      ?.active === false);
-  check('and drops the scale',
-    !sent.slice(exitAt).some((m) => m.type === 'view.layout' &&
-      m.scale !== undefined));
 }
 
 /* Fullscreen is per workspace. Two monitors each showing something fullscreen
@@ -7886,11 +7740,8 @@ if (mode === 'scrolling') {
 
 /* Moving a window to another workspace, for both kinds of window.
  *
- * There were two implementations of this — the Mod4+Shift+N binding and the
- * overview drag — and only the second one knew that floating windows exist.
- * The binding looked the window up in the tiling tree, did not find it, and
- * returned, so a floating window could be dragged between thumbnails but not
- * sent anywhere with the keyboard.
+ * The Mod4+Shift+N binding used to look the window up in the layout tree alone,
+ * which missed floating windows and returned without doing anything.
  *
  * Fullscreen is recorded per workspace rather than per window, so it is the
  * other thing a move has to carry: left behind, the workspace the window came
@@ -11813,23 +11664,10 @@ if (mode === 'scrolling') {
     check('the bar is 30px tall', sheet.value(bar, 'height') === '30px');
   }
 
-  /* Every `display: grid` has a fallback, which is a portability assertion
-     rather than a matter of taste.
-   *
-   * The shell is drawn by whichever engine the backend names, and one of them
-   * has no grid: Servo drops the declaration outright — "Unsupported property
-   * declaration: 'display: grid'" — and the box falls back to `block`. That
-   * turned the overview into a single column of thumbnails running off the
-   * bottom of the screen and the empty state into a mark in the top-left
-   * corner.
-   *
-   * The overview keeps its grid and gains an `@supports not (display: grid)`
-   * fallback, because measuring said the flex version costs the engines that
-   * *do* have grid about twice the compositor CPU. The empty state is flex
-   * outright: it is laid out once and has no per-frame cost to protect.
-   *
-   * So the sweep is not "no grid anywhere" — it is that every rule declaring
-   * one is answered by a fallback somewhere in the file. */
+  /* The shell is drawn by whichever engine the backend names, and one of them
+   * has no grid: Servo drops `display: grid` outright, and the box falls back
+   * to `block`. The empty state therefore lays out with flexbox outright
+   * rather than relying on a grid fallback. */
   {
     const text = fs.readFileSync(`${shellDir}/shell.css`, 'utf8')
       /* Comments stripped, or this finds the paragraphs explaining the
@@ -12024,22 +11862,8 @@ if (mode === 'scrolling') {
     }
 
     const grids = text.split('\n')
-      /* The `@supports` condition names the property it is testing for and is
-         not a declaration of it. */
-      .filter((line) => !/@supports/.test(line))
       .filter((line) => /display\s*:\s*(inline-)?grid/.test(line));
-    check('the overview is the only rule left asking for a grid',
-      grids.length === 1);
-    check('and an engine without one is given flexbox instead',
-      /@supports\s+not\s*\(\s*display\s*:\s*grid\s*\)\s*\{[^}]*\.overview\s*\{[^}]*display\s*:\s*flex/
-        .test(text));
-
-    /* The script's half of the same fallback: the flex row needs to be told
-       how wide one row is, or it wraps wherever the output runs out. */
-    const js = fs.readFileSync(`${shellDir}/scrolling.js`, 'utf8');
-    check('and the script asks the engine which of the two it is drawing',
-      js.includes("CSS.supports('display', 'grid')")
-      && js.includes('maxWidth'));
+    check('no rule asks for display: grid', grids.length === 0);
 
     /* Translucent lock screen: `.desktop .windows` stays in layout (never
        `display: none`, which collapses its measured rect to 0x0 on DPMS wake
@@ -12537,24 +12361,9 @@ if (mode === 'scrolling') {
     sheet.value(other.el, 'display') === 'none');
   emit({ type: 'view.focused', id: 80 });
 
-  /* In the overview a window is a miniature of itself, and the rule that says
-     so reaches it through the thumbnail it was rendered into — a descendant
-     selector, so this is a check that the tree the shell built has the shape
-     the stylesheet expects. */
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  record();
-  check('a window in a thumbnail is drawn with a thinner frame',
-    sides(framed.el, 'width') === '1px');
-  check('and without the shadow it would otherwise cast',
-    sheet.value(framed.el, 'box-shadow') === 'none');
-  /* Kept for the sweep below, which needs somewhere a window can be dragged
-     between workspaces. The overview closing detaches this from the desktop
-     but not from the thumbnail above it, which is the part that matters. */
-  const insideThumb = framed.el.parentElement;
-
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  check('and it is the full frame again once the overview is gone',
-    sides(framed.el, 'width') === '2px');
+  /* A detached host keeps ancestor rules such as `.windows.gesture` from
+     masking a state's own declarations. */
+  const windowParent = document.createElement('div');
 
   /* Both directions of the same drift.
    *
@@ -12575,14 +12384,9 @@ if (mode === 'scrolling') {
     seen.size > 0 && [...seen].every((c) => states.has(c)));
 
   /* And that each of those rules still reaches a window, rather than existing
-     and being overridden into having no effect at all.
-
-     The probe goes inside a thumbnail because one of the states — being
-     carried to another workspace — is only ever drawn there, and a bare
-     .window would report that rule as dead when it is merely somewhere
-     else. */
+     and being overridden into having no effect at all. */
   const probe = document.createElement('section');
-  insideThumb.append(probe);
+  windowParent.append(probe);
   probe.className = 'window';
   const plain = snapshot(probe);
   check('each state changes how the window is drawn', [...states].every((c) => {
@@ -13182,8 +12986,8 @@ if (mode === 'scrolling') {
   }
 
 if (mode === 'scrolling') {
-  /* Consume/expel round-trips, resize clamps, whole-column moves and the
-   * overview coming back down. The block at 3513 only counts columns after
+  /* Consume/expel round-trips, resize clamps and whole-column moves.
+   * The block at 3513 only counts columns after
    * one consume and one expel; a count cannot see a window appended in the
    * wrong order, an expelled window handed its neighbour's width, focus left
    * on the window that stayed behind, or a column clamp drifting off
@@ -13368,32 +13172,6 @@ if (mode === 'scrolling') {
   check('moving up inside a column swaps the windows but keeps the column',
     root44().children.length === 2 && colIds(0) === '4603,4602');
 
-  /* --- the overview opens over the strip and gives it back untouched --- */
-  plant44([leaf(A, 1 / 2), leaf(B, 1 / 2), leaf(C, 2 / 3)]);
-  focus44(C);
-  const beforeOpen44 = JSON.stringify(root44());
-  const offsetBefore44 = sh.scrollOffsetsForTest.get(44);
-  cmd44('layout.overview');
-  check('the overview is up over the scrolling workspace',
-    sh.overviewActiveForTest === true);
-  check('and draws this workspace\'s strip in its thumbnail',
-    sh.overviewThumbs.get(44)?.querySelector('.strip') !== null
-    && sh.overviewThumbs.get(44)?.querySelector('.strip') !== undefined);
-  check('while its windows carry the overview scale',
-    [A, B, C].every((id) => {
-      const s = sh.overviewStateForTest(id).scale;
-      return s > 0 && s < 1;
-    }));
-  cmd44('layout.overview');
-  check('leaving the overview clears every window\'s overview state',
-    [A, B, C].every((id) => sh.overviewStateForTest(id).scale === undefined));
-  check('and forgets the thumbnails', sh.overviewThumbs.size === 0);
-  check('and hands the strip back where it was',
-    sh.scrollOffsetsForTest.get(44) === offsetBefore44
-    && JSON.stringify(root44()) === beforeOpen44);
-  check('with focus where it was',
-    sh.focusedIdForTest === C && focusedCls(C));
-
   for (const id of [A, B, C]) emit({ type: 'view.removed', id });
   emit({ type: 'shell.command', command: 'workspace.switch', args: [String(homeWs)] });
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
@@ -13423,23 +13201,15 @@ if (mode === 'scrolling') {
     !globalThis.__shell.idsOfForTest(ws).includes(-2));
 }
 
-/* J1: the overview must survive the last output going away. */
+/* J1: losing the last output must not throw, and plugging it back recovers. */
 {
-  const sh = globalThis.__shell;
-  if (!sh.overviewActiveForTest) {
-    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  }
-  check('the overview is up before the last output goes',
-    sh.overviewActiveForTest === true);
   let threw = null;
   try {
     emit({ type: 'output.layout', outputs: [] });
   } catch (error) {
     threw = error;
   }
-  check('losing the last output in the overview does not throw', !threw);
-  check('and the overview is cleared with it',
-    sh.overviewActiveForTest === false);
+  check('losing the last output does not throw', !threw);
 
   /* Put the monitor back so the teardown below has a desktop to remove
    * windows from. */
@@ -14402,27 +14172,6 @@ if (mode === 'scrolling') {
   check('selecting a layout preserves other workspaces\' scroll offsets',
     globalThis.__shell.scrollOffsetsForTest.get(7) === 320);
 
-  /* Per-workspace inner gap rules apply to off-active scrolling thumbnails in
-     the overview rather than inheriting the active workspace's gap. */
-  emit({
-    type: 'config',
-    layout: mode,
-    rules: HARNESS_RULES,
-    gaps: { inner: 4, outer: 0 },
-    workspaces: [{ workspace: 7, gaps: { inner: 40 } }],
-  });
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  const outEl = globalThis.__shell.outputs.get('DP-1')?.windowsEl;
-  const areaWidth = outEl?.getBoundingClientRect().width ?? 1920;
-  const thumb7 = outEl?.children[0]?.children.find(
-    (c) => c.children[0]?.textContent === '7',
-  );
-  const strip7 = thumb7?.querySelector('.strip') || thumb7?.children[1]?.children[0];
-  const col7Width = parseInt(strip7?.children[0]?.style?.width ?? '0', 10);
-  check('overview strip thumbnail uses its own workspace inner gap rule',
-    col7Width === Math.round((areaWidth + 40) * 0.5 - 40));
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-
   for (const id of [901, 902, 903]) emit({ type: 'view.removed', id });
   emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
@@ -14766,7 +14515,7 @@ emit({ type: 'view.removed', id: 4 });
 
   {
     /* Unit 1 hardening: destroyed views mid-motion, hidden/detached/NaN/zero
-     * geometry & overlays, degenerate overview area, degenerate floating/rule
+     * geometry & overlays, degenerate strip area, degenerate floating/rule
      * dimensions, and invalid output layouts. */
     const sh = globalThis.__shell;
 
@@ -14861,19 +14610,18 @@ emit({ type: 'view.removed', id: 4 });
     v1952.viewport.getBoundingClientRect = origRect;
     sh.reportGeometryForTest(1952);
 
-    /* 1c. renderOverview with 0x0 windowsEl never emits non-positive scale or NaN. */
+    /* 1c. A 0x0 windowsEl rect never produces non-finite view.layout geometry. */
     const dp1 = sh.outputs.get('DP-1');
     const origWindowsRect = dp1.windowsEl.getBoundingClientRect;
     at = sent.length;
     dp1.windowsEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
-    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-    const badOverviewLayouts = sent.slice(at).filter((m) => m.type === 'view.layout'
-      && (!Number.isFinite(m.x) || !Number.isFinite(m.y) || !(m.width > 0) || !(m.height > 0)
-        || (m.scale !== undefined && !(m.scale > 0))));
-    check('overview over 0x0 area emits no degenerate scale or view.layout',
-      badOverviewLayouts.length === 0);
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+    const badStripLayouts = sent.slice(at).filter((m) => m.type === 'view.layout'
+      && (!Number.isFinite(m.x) || !Number.isFinite(m.y) || !(m.width > 0) || !(m.height > 0)));
+    check('0x0 windowsEl area emits no degenerate view.layout',
+      badStripLayouts.length === 0);
     dp1.windowsEl.getBoundingClientRect = origWindowsRect;
-    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
     emit({ type: 'view.removed', id: 1952 });
 
     /* 1d. Degenerate naturalWidth / rule floating sizes clamp to positive finite rects. */
@@ -15244,19 +14992,17 @@ emit({ type: 'view.removed', id: 4 });
       && opMsgs.length === 2 && !Object.is(opMsgs[0].opacity, -0) && opMsgs[1].opacity === 1
       && !wireSent.some((m) => m.type === 'view.opacity_rule'));
 
-    /* 3f. Floating window in overview must not emit lifted frame or floating=true. */
+    /* 3f. Floating window reports floating=true to the compositor. */
     emit({
-      type: 'view.added', id: 1971, title: 'ov-float', app_id: 'ov-float',
+      type: 'view.added', id: 1971, title: 'fl-float', app_id: 'fl-float',
       tag: null, output: 'DP-1', min_width: 0, min_height: 0,
       floating: true, minimized: false, width: 400, height: 300,
     });
-    const atOv = sent.length;
-    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-    const ovLayout = [...sent.slice(atOv)].reverse()
+    sh.reportGeometryForTest(1971);
+    const flLayout = [...sent].reverse()
       .find((m) => m.type === 'view.layout' && m.id === 1971);
-    check('overview suppresses lifted frame and floating=true for scaled floating views',
-      Boolean(ovLayout) && ovLayout.frame === undefined && ovLayout.floating !== true);
-    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
+    check('floating view reports floating=true',
+      Boolean(flLayout) && flLayout.floating === true);
     emit({ type: 'view.removed', id: 1971 });
 
     /* 3g. Unplugging second monitor closes trayMenuEl opened on it; 0 outputs closes calendar cleanly. */
