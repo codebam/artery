@@ -54,6 +54,7 @@ pub struct LockClipState {
     pub surface_pending_null_attach: Map<u64, bool> = Map.new()
     pub config_watch_pending_ms: Option<u64> = .None
     pub spawned_lock_gen: u64 = 0u64
+    pub lock_entry_reap_pending: bool = false
 }
 
 pub fn LockClipState.new(now_ms: u64) -> LockClipState {
@@ -154,9 +155,32 @@ pub fn apply_box_blur_rgba(
     if cx1 <= cx0 || cy1 <= cy0 {
         return
     }
-    let snap = buf.clone()
     let rad: i32 = 16i32
     let step: i32 = 4i32
+    let rx_lo = std.num.max(cx0 - rad, 0i32)
+    let rx_hi = std.num.min(cx1 + rad, fw)
+    if rx_hi <= rx_lo {
+        return
+    }
+    let roi_w = (rx_hi - rx_lo).to_u64()
+    let roi_h = (cy1 - cy0).to_u64()
+    let snap: Vec<u8> = Vec.with_capacity(roi_w * roi_h * 4u64)
+    for row in cy0..cy1 {
+        for col in rx_lo..rx_hi {
+            let roff = (row.to_u64() * fw.to_u64() + col.to_u64()) * 4u64
+            if roff + 3u64 < buf.len() {
+                snap.push(buf[roff])
+                snap.push(buf[roff + 1u64])
+                snap.push(buf[roff + 2u64])
+                snap.push(buf[roff + 3u64])
+            } else {
+                snap.push(0u8)
+                snap.push(0u8)
+                snap.push(0u8)
+                snap.push(0xffu8)
+            }
+        }
+    }
     for sy in cy0..cy1 {
         for sx in cx0..cx1 {
             if reg_opt is .Some(reg) {
@@ -172,7 +196,7 @@ pub fn apply_box_blur_rgba(
             while dx <= rad {
                 let kx = sx + dx
                 if kx >= 0i32 && kx < fw {
-                    let koff = (sy.to_u64() * fw.to_u64() + kx.to_u64()) * 4u64
+                    let koff = ((sy - cy0).to_u64() * roi_w + (kx - rx_lo).to_u64()) * 4u64
                     if koff + 3u64 < snap.len() {
                         sb += snap[koff].to_u32()
                         sg += snap[koff + 1u64].to_u32()
@@ -718,10 +742,10 @@ pub fn service_clipboard_pipes(
     }
 
     // 3. Drain active history capture pipes nonblockingly.
+    let pipes = std.mem.take(mut lc.active_clip_pipes)
     let still_open: Vec<ActiveClipPipe> = []
     let scratch: [u8; 4096] = [0; 4096]
-    for i in 0..lc.active_clip_pipes.len() {
-        let p = lc.active_clip_pipes[i].clone()
+    for p in move pipes {
         let closed = false
         loop {
             let n = artery.sys.ArterySys.fd_read(p.fd, mut scratch, 4096u64)
@@ -843,6 +867,19 @@ pub fn surface_has_non_lock_role(rt: artery.runtime.ArteryRuntime, surface_id: u
     if rt.compositor.subcompositor.nodes.contains(surface_id) {
         return true
     }
+    for imp in rt.handlers.input_ext.im_popups {
+        if imp.surface_id == surface_id {
+            return true
+        }
+    }
+    if surface_id != 0u64 {
+        if rt.cursor_surface_id == surface_id {
+            return true
+        }
+        if rt.handlers.selection.dnd_icon_surface_id == surface_id {
+            return true
+        }
+    }
     false
 }
 
@@ -900,6 +937,9 @@ pub fn tick_lock_idle_and_heal(
         }
         lc.last_lock_gen_logged = state.lock_power.lock_generation
         lc.lock_started_ms = now_ms
+        state.input.release_grabs()
+        let _ = state.capture.reap_on_lock()
+        lc.lock_entry_reap_pending = true
         match state.lock_power.mode {
             .Command(cmd) => {
                 if lc.spawned_lock_gen != state.lock_power.lock_generation {
@@ -961,6 +1001,12 @@ pub fn tick_lock_idle_and_heal(
     // 5. Heal views left at opacity 0 after grace period (`tests/see-through.test.sh`).
     for i in 0..state.views.items.len() {
         let vid = state.views.items[i].id
+        if state.views.items[i].rule_opacity <= 0.001 || state.views.items[i].minimized {
+            if lc.opacity_zero_since.contains(vid) {
+                let _ = lc.opacity_zero_since.remove(vid)
+            }
+            continue
+        }
         if state.views.items[i].opacity <= 0.001 {
             match lc.opacity_zero_since.get_cloned(vid) {
                 .Some(t0) => {
@@ -993,23 +1039,35 @@ pub fn sync_window_rules(
 ) needs { artery.sys.ArterySys } {
     let matched = artery.config.rules.find_window_rule(state.config.rules.view_of(), app_id, title)
     let want_blur = false
+    let not_parented = !state.views.items[vidx].parent_id.is_some()
     if matched is .Some(rule) {
         if !state.views.items[vidx].capture_resolved {
             if rule.capture_allowed is .Some(ca) { state.views.items[vidx].capture_allowed = ca }
         }
-        if rule.opacity is .Some(op) { state.views.items[vidx].rule_opacity = op }
+        let want_op = rule.opacity ?? 1.0f32
+        if state.views.items[vidx].rule_opacity != want_op {
+            state.views.items[vidx].rule_opacity = want_op
+            state.needs_render = true
+        }
         if rule.blur is .Some(b) {
             state.views.items[vidx].rule_blur = b
             want_blur = b
         } else {
             state.views.items[vidx].rule_blur = false
         }
-        if rule.floating is .Some(fl) { state.views.items[vidx].floating = fl }
-        if rule.no_auto_hdr is .Some(nah) {
-            if state.views.items[vidx].rule_no_auto_hdr != nah {
-                state.views.items[vidx].rule_no_auto_hdr = nah
-                state.auto_hdr_pending = true
+        if rule.floating is .Some(fl) {
+            if state.views.items[vidx].floating != fl {
+                state.views.items[vidx].floating = fl
+                state.needs_render = true
             }
+        } else if not_parented && state.views.items[vidx].floating {
+            state.views.items[vidx].floating = false
+            state.needs_render = true
+        }
+        let want_nah = rule.no_auto_hdr ?? false
+        if state.views.items[vidx].rule_no_auto_hdr != want_nah {
+            state.views.items[vidx].rule_no_auto_hdr = want_nah
+            state.auto_hdr_pending = true
         }
         if !(lc.rule_applied_once.get_cloned(vid) ?? false) {
             lc.rule_applied_once.insert(vid, true)
@@ -1029,7 +1087,19 @@ pub fn sync_window_rules(
             }
         }
     } else {
+        if state.views.items[vidx].rule_opacity != 1.0 {
+            state.views.items[vidx].rule_opacity = 1.0
+            state.needs_render = true
+        }
         state.views.items[vidx].rule_blur = false
+        if not_parented && state.views.items[vidx].floating {
+            state.views.items[vidx].floating = false
+            state.needs_render = true
+        }
+        if state.views.items[vidx].rule_no_auto_hdr {
+            state.views.items[vidx].rule_no_auto_hdr = false
+            state.auto_hdr_pending = true
+        }
     }
     let prev_blur = lc.rule_blur_logged.get_cloned(vid) ?? false
     if want_blur != prev_blur {
