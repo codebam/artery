@@ -786,9 +786,10 @@ pub fn TlvDecoder.capture_one(mut d: TlvDecoder) -> Vec<u8> fails { std.Malforme
 }
 
 /// D-Bus connection wrapper over `ArteryDbusSys`.
-@derive(Copy)
+/// Move-only (non-`Copy`) so closing one binding invalidates the single owner
+/// and cannot leave copied wrappers pointing at a freed C `ArteryDbus`.
 pub struct DbusConn {
-    pub handle: DbusHandle
+    priv handle: DbusHandle
 }
 pub struct DbusError {
     pub message: str
@@ -830,14 +831,17 @@ pub fn DbusConn.close(mut c: DbusConn) needs { ArteryDbusSys } {
 }
 
 pub fn DbusConn.event_fd(c: DbusConn) -> i32 needs { ArteryDbusSys } {
+    if c.handle.is_null() { return -1 }
     ArteryDbusSys.event_fd(c.handle)
 }
 
 pub fn DbusConn.unix_fd(c: DbusConn) -> i32 needs { ArteryDbusSys } {
+    if c.handle.is_null() { return -1 }
     ArteryDbusSys.unix_fd(c.handle)
 }
 
 pub fn DbusConn.unique_name(c: DbusConn) -> str needs { ArteryDbusSys } {
+    if c.handle.is_null() { return "" }
     let out: [u8; 256] = [0; 256]
     let n = ArteryDbusSys.unique_name(c.handle, mut out, std.ffi.CSize.from_u64(256))
     if n <= 0 { "" } else { cbuf_to_str(out) }
@@ -845,24 +849,35 @@ pub fn DbusConn.unique_name(c: DbusConn) -> str needs { ArteryDbusSys } {
 
 pub fn DbusConn.request_name(c: DbusConn, name: str, flags: u32) -> i32 needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
     let cname = std.ffi.CStr.from_str(name)?
+    if c.handle.is_null() { return -1 }
     ArteryDbusSys.request_name(c.handle, cname, flags)
 }
 
 pub fn DbusConn.release_name(c: DbusConn, name: str) -> i32 needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
     let cname = std.ffi.CStr.from_str(name)?
+    if c.handle.is_null() { return -1 }
     ArteryDbusSys.release_name(c.handle, cname)
 }
 
 pub fn DbusConn.add_match(c: DbusConn, rule: str) -> bool needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
     let crule = std.ffi.CStr.from_str(rule)?
+    if c.handle.is_null() { return false }
     ArteryDbusSys.add_match(c.handle, crule) == 0
 }
 
+pub fn DbusConn.remove_match(c: DbusConn, rule: str) -> bool needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    let crule = std.ffi.CStr.from_str(rule)?
+    if c.handle.is_null() { return false }
+    ArteryDbusSys.remove_match(c.handle, crule) == 0
+}
+
 pub fn DbusConn.dispatch(c: DbusConn, timeout_ms: i32) -> i32 needs { ArteryDbusSys } {
+    if c.handle.is_null() { return -1 }
     ArteryDbusSys.dispatch(c.handle, timeout_ms)
 }
 
 pub fn DbusConn.poll_event(c: DbusConn) -> Option<DbusMessage> needs { ArteryDbusSys } {
+    if c.handle.is_null() { return .None }
     let ev = DbusEventRaw.empty()
     let body: Vec<u8> = Vec.filled(MAX_BODY_BYTES, 0)
     let rc = ArteryDbusSys.poll_event(
@@ -891,6 +906,7 @@ pub fn DbusConn.call(
     let cpath = std.ffi.CStr.from_str(path)?
     let ciface = std.ffi.CStr.from_str(iface)?
     let cmethod = std.ffi.CStr.from_str(method)?
+    if c.handle.is_null() { fail DbusError { message: "dbus connection is closed" } }
     let ev = DbusEventRaw.empty()
     let body: Vec<u8> = Vec.filled(MAX_BODY_BYTES, 0)
     let rc = ArteryDbusSys.call(
@@ -928,6 +944,7 @@ pub fn DbusConn.send_reply(
     body: TlvEncoder,
 ) -> bool needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
     let cdest = std.ffi.CStr.from_str(dest)?
+    if c.handle.is_null() { return false }
     ArteryDbusSys.send_reply(
         c.handle,
         cdest,
@@ -950,6 +967,7 @@ pub fn DbusConn.send_error(
     let cdest = std.ffi.CStr.from_str(dest)?
     let cname = std.ffi.CStr.from_str(error_name)?
     let cmsg = std.ffi.CStr.from_str(error_msg)?
+    if c.handle.is_null() { return false }
     ArteryDbusSys.send_error(c.handle, cdest, reply_serial, cname, cmsg) == 0
 }
 
@@ -965,6 +983,7 @@ pub fn DbusConn.emit_signal(
     let cpath = std.ffi.CStr.from_str(path)?
     let ciface = std.ffi.CStr.from_str(iface)?
     let cmember = std.ffi.CStr.from_str(member)?
+    if c.handle.is_null() { return false }
     ArteryDbusSys.emit_signal(
         c.handle,
         cdest,
@@ -977,4 +996,58 @@ pub fn DbusConn.emit_signal(
         body.fds.view_of(),
         body.fds.len().to_u32(),
     ) == 0
+}
+
+test "dbus conn close is idempotent and closed handle fails closed" {
+    provide { ArteryDbusSys } {
+        provide { std.mem.Arena } {
+            let c = DbusConn { handle: DbusHandle.null() }
+            c.close()
+            c.close()
+            assert c.event_fd() == -1
+            assert c.unix_fd() == -1
+            assert c.unique_name() == ""
+            assert c.poll_event() is .None
+            assert c.dispatch(0) == -1
+            assert c.request_name("org.example.ClosedTest", name_flags())? == -1
+            assert c.release_name("org.example.ClosedTest")? == -1
+            assert !c.add_match("type='signal',interface='org.freedesktop.DBus'")?
+            assert !c.remove_match("type='signal',interface='org.freedesktop.DBus'")?
+            assert !c.send_reply("org.example.Test", 1u32, TlvEncoder.new())?
+            assert !c.send_error("org.example.Test", 1u32, "org.example.Error", "closed")?
+            assert !c.emit_signal("org.example.Test", "/org/example/Test", "org.example.Test", "Ping", TlvEncoder.new())?
+            let call_res = try { let _ = c.call("org.example.Test", "/org/example/Test", "org.example.Test", "Ping", TlvEncoder.new(), 100)?; true } catch { DbusError { .. } => false, _ => ? }
+            assert !call_res
+        }
+    }
+}
+
+test "dbus conn remove_match validates rule and supports move-only ownership" {
+    provide { ArteryDbusSys } {
+        provide { std.mem.Arena } {
+            let c = DbusConn { handle: DbusHandle.null() }
+            let moved = move c
+            let ok_null = try { let _ = moved.remove_match("type='signal'\0injected")?; false } catch { std.Malformed { .. } => true }
+            assert ok_null
+            moved.close()
+            assert !moved.remove_match("type='signal'")?
+        }
+    }
+}
+
+test "dbus conn remove_match roundtrip on live session bus when available" {
+    provide { ArteryDbusSys } {
+        provide { std.mem.Arena } {
+            let opened = try { Option<DbusConn>.Some(DbusConn.open_session()?) } catch { DbusError { .. } => .None }
+            if opened is .Some(c) {
+                let rule = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'"
+                assert c.add_match(rule)?
+                assert c.remove_match(rule)?
+                c.close()
+                assert !c.remove_match(rule)?
+                assert c.event_fd() == -1
+                c.close()
+            }
+        }
+    }
 }
