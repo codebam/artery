@@ -1,0 +1,310 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+///
+/// Security regression tests for `ext_session_lock_v1` DoS and ownership guards
+/// (`pkg/vein/handlers/session_lock.blood`).
+///
+/// Invariants covered:
+/// - Repeated `lock()` refusals and refused-lock `get_lock_surface()` floods keep
+///   `refused_locks` and `stale_surfaces` bounded (gates pending cap card; unpatched
+///   HEAD appends without bound).
+/// - Null (`out_id == 0`) and unmapped `wl_output` IDs leave lock surfaces stale and
+///   unconfigured rather than substituting `space.outputs[0]`.
+/// - An active external lock cannot be unlocked or destroyed via other clients'
+///   lock objects (passes on unpatched HEAD).
+namespace artery.tests
+
+priv fn sec_sl_mk_req(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    new_obj_id: u64,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.version = 1u32
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn sec_sl_space_one_output(id: u64) -> vein.desktop.Space {
+    let space = vein.desktop.Space.new()
+    let o = vein.desktop.Output.new(id, "DP-1", "Test", "Panel", "SN1", 600i32, 340i32, 1920i32, 1080i32, 60000i32)
+    space.add_output(move o)
+    space
+}
+
+priv fn sec_sl_lock(mut sl: vein.handlers.SessionLockState, mut space: vein.desktop.Space, client_id: u64, mgr_obj: u64, lock_obj: u64) -> bool needs { vein.VeinSys } {
+    sl.handle_event(
+        sec_sl_mk_req(
+            client_id,
+            mgr_obj,
+            vein.proto.IFACE_EXT_SESSION_LOCK_MANAGER_V1,
+            vein.proto.REQ_EXT_SESSION_LOCK_MANAGER_V1_LOCK,
+            lock_obj,
+            [vein.wl.RawArg.empty()],
+        ),
+        mut space,
+    )
+}
+
+priv fn sec_sl_get_surface(
+    mut sl: vein.handlers.SessionLockState,
+    mut space: vein.desktop.Space,
+    client_id: u64,
+    lock_obj: u64,
+    lock_surface_obj: u64,
+    surface_id: u64,
+    output_id: u64,
+) -> bool needs { vein.VeinSys } {
+    sl.handle_event(
+        sec_sl_mk_req(
+            client_id,
+            lock_obj,
+            vein.proto.IFACE_EXT_SESSION_LOCK_V1,
+            vein.proto.REQ_EXT_SESSION_LOCK_V1_GET_LOCK_SURFACE,
+            lock_surface_obj,
+            [
+                vein.wl.RawArg.empty(),
+                vein.wl.RawArg.obj(surface_id),
+                vein.wl.RawArg.obj(output_id),
+            ],
+        ),
+        mut space,
+    )
+}
+
+/// Brings the active external lock owned by `owner_client` into the drawing state
+/// (`locked`, surface configured, acked, buffer attached) on output 42.
+priv fn sec_sl_make_drawing_lock(
+    mut sl: vein.handlers.SessionLockState,
+    mut space: vein.desktop.Space,
+    owner_client: u64,
+    lock_obj: u64,
+    lock_surface_obj: u64,
+    surface_id: u64,
+) needs { vein.VeinSys } {
+    assert sec_sl_lock(mut sl, mut space, owner_client, 10u64, lock_obj)
+    assert sl.is_external_locked()
+    assert sl.active_lock_obj == lock_obj
+    assert sl.active_lock_client_id == owner_client
+
+    assert sec_sl_get_surface(mut sl, mut space, owner_client, lock_obj, lock_surface_obj, surface_id, 42u64)
+    assert sl.surfaces.len() == 1u64
+    let ls = sl.surfaces[0]
+    assert ls.width > 0u32 && ls.height > 0u32 && ls.last_serial != 0u32
+
+    assert sl.handle_event(
+        sec_sl_mk_req(
+            owner_client,
+            lock_surface_obj,
+            vein.proto.IFACE_EXT_SESSION_LOCK_SURFACE_V1,
+            vein.proto.REQ_EXT_SESSION_LOCK_SURFACE_V1_ACK_CONFIGURE,
+            0u64,
+            [vein.wl.RawArg.uint(ls.last_serial)],
+        ),
+        mut space,
+    )
+    let (allow, is_active) = sl.validate_commit(surface_id, true, false, ls.width, ls.height)
+    assert allow && is_active
+    assert sl.is_drawing()
+}
+
+priv fn sec_sl_has_active_surface(s: vein.handlers.SessionLockState, surface_id: u64) -> bool {
+    for ls in s.surfaces {
+        if ls.surface_id == surface_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sec_sl_stale_for_surface(s: vein.handlers.SessionLockState, surface_id: u64) -> Option<vein.handlers.LockSurfaceState> {
+    for ls in s.stale_surfaces {
+        if ls.surface_id == surface_id {
+            return .Some(ls)
+        }
+    }
+    .None
+}
+
+test "sec_session_lock refused lock() flood keeps refused_locks bounded" {
+    provide { vein.VeinSys } {
+        let space = sec_sl_space_one_output(42u64)
+        let sl = vein.handlers.SessionLockState.new()
+        sec_sl_make_drawing_lock(mut sl, mut space, 1001u64, 500u64, 600u64, 700u64)
+
+        let attacker_client: u64 = 2002u64
+        let flood_n: u64 = 16384u64
+        for i in 0..flood_n {
+            let refused_id = 100000u64 + i
+            assert sec_sl_lock(mut sl, mut space, attacker_client, 11u64, refused_id)
+        }
+
+        // Still locked by original owner; flood never superseded the drawing lock.
+        assert sl.locked
+        assert sl.is_external_locked()
+        assert sl.active_lock_obj == 500u64
+        assert sl.active_lock_client_id == 1001u64
+
+        // Bounded well below the flood volume (unpatched HEAD stores all 16384).
+        assert sl.refused_locks.len() <= 4096u64
+    }
+}
+
+test "sec_session_lock get_lock_surface flood keeps stale_surfaces bounded" {
+    provide { vein.VeinSys } {
+        let space = sec_sl_space_one_output(42u64)
+        let sl = vein.handlers.SessionLockState.new()
+        sec_sl_make_drawing_lock(mut sl, mut space, 1001u64, 500u64, 600u64, 700u64)
+
+        // Refuse one attacker lock object first, then flood it with distinct surfaces.
+        let attacker_client: u64 = 2002u64
+        let refused_lock_id: u64 = 9000u64
+        assert sec_sl_lock(mut sl, mut space, attacker_client, 11u64, refused_lock_id)
+        assert sl.is_refused_lock(refused_lock_id)
+        assert sl.locked && sl.active_lock_obj == 500u64
+
+        let stale_before = sl.stale_surfaces.len()
+        let flood_n: u64 = 16384u64
+        for i in 0..flood_n {
+            let ls_obj = 200000u64 + i
+            let surf_id = 300000u64 + i
+            assert sec_sl_get_surface(mut sl, mut space, attacker_client, refused_lock_id, ls_obj, surf_id, 42u64)
+        }
+
+        assert sl.stale_surfaces.len() - stale_before <= 4096u64
+        assert sl.stale_surfaces.len() <= 4096u64 + stale_before
+        // Active lock and its configured surface remain intact.
+        assert sl.locked && sl.active_lock_obj == 500u64
+        assert sl.surfaces.len() == 1u64
+    }
+}
+
+test "sec_session_lock zero and unmapped output IDs stay stale without outputs[0] fallback" {
+    provide { vein.VeinSys } {
+        let space = sec_sl_space_one_output(42u64)
+        let sl = vein.handlers.SessionLockState.new()
+        assert sec_sl_lock(mut sl, mut space, 1001u64, 10u64, 500u64)
+        assert sl.is_external_locked()
+
+        // 1. Null wl_output (out_id == 0): must NOT bind to space.outputs[0] (id 42).
+        assert sec_sl_get_surface(mut sl, mut space, 1001u64, 500u64, 600u64, 700u64, 0u64)
+        assert !sec_sl_has_active_surface(sl, 700u64)
+        assert sl.surfaces.is_empty()
+        let st_null = sec_sl_stale_for_surface(sl, 700u64)
+        assert st_null is .Some(_)
+        if st_null is .Some(ls) {
+            assert ls.stale
+            assert ls.last_serial == 0u32
+            assert ls.width == 0u32 && ls.height == 0u32
+        }
+
+        // 2. Unmapped non-zero output object ID: leaves surface stale/unconfigured.
+        assert sec_sl_get_surface(mut sl, mut space, 1001u64, 500u64, 601u64, 701u64, 999999u64)
+        assert !sec_sl_has_active_surface(sl, 701u64)
+        let st_unk = sec_sl_stale_for_surface(sl, 701u64)
+        assert st_unk is .Some(_)
+        if st_unk is .Some(ls) {
+            assert ls.stale
+            assert ls.last_serial == 0u32
+            assert ls.width == 0u32 && ls.height == 0u32
+        }
+
+        // Lock ownership remains unchanged by stale-surface requests.
+        assert sl.is_external_locked()
+        assert sl.active_lock_obj == 500u64
+        assert sl.active_lock_client_id == 1001u64
+    }
+}
+
+test "sec_session_lock active external lock cannot be unlocked by other clients" {
+    provide { vein.VeinSys } {
+        let space = sec_sl_space_one_output(42u64)
+        let sl = vein.handlers.SessionLockState.new()
+
+        // Owner A (client 1001) holds a drawing external session lock.
+        sec_sl_make_drawing_lock(mut sl, mut space, 1001u64, 500u64, 600u64, 700u64)
+
+        // Attacker B (client 2002) tries to lock while A is drawing -> refused.
+        let lock_b: u64 = 501u64
+        assert sec_sl_lock(mut sl, mut space, 2002u64, 11u64, lock_b)
+        assert sl.is_refused_lock(lock_b)
+        assert sl.active_lock_obj == 500u64
+        assert sl.active_lock_client_id == 1001u64
+
+        // B's UNLOCK_AND_DESTROY on its own refused lock object must NOT unlock A's session.
+        assert sl.handle_event(
+            sec_sl_mk_req(
+                2002u64,
+                lock_b,
+                vein.proto.IFACE_EXT_SESSION_LOCK_V1,
+                vein.proto.REQ_EXT_SESSION_LOCK_V1_UNLOCK_AND_DESTROY,
+                0u64,
+                [],
+            ),
+            mut space,
+        )
+        assert sl.locked
+        assert sl.is_external_locked()
+        assert sl.active_lock_obj == 500u64
+        assert sl.active_lock_client_id == 1001u64
+        assert !sl.just_unlocked
+
+        // Unrelated client C with a fresh non-active lock object id also cannot unlock.
+        assert sl.handle_event(
+            sec_sl_mk_req(
+                3003u64,
+                8888u64,
+                vein.proto.IFACE_EXT_SESSION_LOCK_V1,
+                vein.proto.REQ_EXT_SESSION_LOCK_V1_UNLOCK_AND_DESTROY,
+                0u64,
+                [],
+            ),
+            mut space,
+        )
+        assert sl.locked && sl.is_external_locked()
+        assert sl.active_lock_obj == 500u64
+
+        // DESTROY on B's refused lock cleans up B's refused entry only; session stays locked.
+        assert sl.handle_event(
+            sec_sl_mk_req(
+                2002u64,
+                lock_b,
+                vein.proto.IFACE_EXT_SESSION_LOCK_V1,
+                vein.proto.REQ_EXT_SESSION_LOCK_V1_DESTROY,
+                0u64,
+                [],
+            ),
+            mut space,
+        )
+        assert sl.locked && sl.is_external_locked()
+        assert sl.active_lock_obj == 500u64
+        assert sl.active_lock_client_id == 1001u64
+
+        // Only owner A's UNLOCK_AND_DESTROY on the active lock object unlocks.
+        assert sl.handle_event(
+            sec_sl_mk_req(
+                1001u64,
+                500u64,
+                vein.proto.IFACE_EXT_SESSION_LOCK_V1,
+                vein.proto.REQ_EXT_SESSION_LOCK_V1_UNLOCK_AND_DESTROY,
+                0u64,
+                [],
+            ),
+            mut space,
+        )
+        assert !sl.locked
+        assert sl.just_unlocked
+        assert !sl.is_external_locked()
+    }
+}

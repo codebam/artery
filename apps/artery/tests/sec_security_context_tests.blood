@@ -1,0 +1,312 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+///
+/// Security regression tests for `wp_security_context_manager_v1` /
+/// `wp_security_context_v1` (`pkg/vein/handlers/security_context.blood`).
+///
+/// Invariants covered:
+/// - Nested security contexts (`CAP_SANDBOXED` clients) are refused with
+///   `ERROR_NESTED` and both FDs closed (passes on unpatched HEAD).
+/// - Non-listening / non-socket `listen_fd` (memfd, connected socketpair) and
+///   regular-file `close_fd` are rejected with `ERROR_INVALID_LISTEN_FD` and
+///   their FDs closed (gates FD-validation handler fix).
+/// - `listen_fd == close_fd` is rejected without double-closing and leaves the
+///   descriptor closed (gates duplicate-FD rejection fix).
+/// - Per-client listener limit (16, matching `MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT`)
+///   and aggregate multi-client listener bounds hold under floods (gates listener
+///   cap fixes; unpatched HEAD accepts every request).
+namespace artery.tests
+
+priv fn sec_sc_mk_req(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    new_obj_id: u64,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.version = 1u32
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn sec_sc_disconnect_ev(client_id: u64) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_CLIENT_DISCONNECT
+    raw.client_id = client_id
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn sec_sc_create_client(d: vein.wl.Display, cap_mask: u32) -> u64 needs { vein.VeinSys, artery.sys.ArterySys } {
+    let fds: [i32; 2] = [-1i32, -1i32]
+    assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+    let cid = d.create_client_fd(fds[0], cap_mask)
+    assert cid != 0u64
+    // Peer socket fd is no longer needed; ClientSlot creds persist on the server.
+    let _ = artery.sys.ArterySys.fd_close(fds[1])
+    cid
+}
+
+priv fn sec_sc_fd_open(fd: i32) -> bool needs { artery.sys.ArterySys } {
+    if fd < 0i32 {
+        return false
+    }
+    artery.sys.ArterySys.fd_set_nonblock(fd, 1i32) == 0i32
+}
+
+/// Fresh AF_UNIX listening socket FD. Unlinks the socket path immediately so
+/// no filesystem cleanup is required while the bound/listening FD stays valid.
+priv fn sec_sc_new_listen_fd(tag: str) -> i32 needs { artery.sys.ArterySys } {
+    let pid = artery.sys.ArterySys.getpid()
+    let ns = artery.sys.ArterySys.monotonic_ns()
+    let path = "/tmp/artery-sec-sc-$pid-$tag-$ns.sock"
+    let fd = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }
+        artery.sys.ArterySys.unix_listen(cp, 16i32, 1i32)
+    }
+    assert fd >= 0i32
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }
+        let _ = artery.sys.ArterySys.unlink(cp)
+    }
+    fd
+}
+
+priv fn sec_sc_new_pipe_write_fd() -> i32 needs { artery.sys.ArterySys } {
+    let fds: [i32; 2] = [-1i32, -1i32]
+    assert artery.sys.ArterySys.pipe(mut fds) == 0i32
+    let _ = artery.sys.ArterySys.fd_close(fds[0])
+    fds[1]
+}
+
+/// Returns `(listen_fd, close_fd)`: a real AF_UNIX listening socket and a pipe
+/// write end (non-regular FD), with the pipe's read end closed.
+priv fn sec_sc_valid_fd_pair(tag: str) -> (i32, i32) needs { artery.sys.ArterySys } {
+    let lfd = sec_sc_new_listen_fd(tag)
+    let cfd = sec_sc_new_pipe_write_fd()
+    assert lfd >= 0i32 && cfd >= 0i32
+    (lfd, cfd)
+}
+
+priv fn sec_sc_listener_count_for_client(sc: vein.handlers.SecurityContextState, client_id: u64) -> u64 {
+    let n = 0u64
+    for l in sc.listeners {
+        if l.client_id == client_id {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+priv fn sec_sc_create_listener(
+    mut sc: vein.handlers.SecurityContextState,
+    client_id: u64,
+    mgr_obj_id: u64,
+    new_obj_id: u64,
+    lfd: i32,
+    cfd: i32,
+) -> bool needs { vein.VeinSys } {
+    sc.handle_event(sec_sc_mk_req(
+        client_id,
+        mgr_obj_id,
+        vein.proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1,
+        vein.proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER,
+        new_obj_id,
+        [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.fd(lfd),
+            vein.wl.RawArg.fd(cfd),
+        ],
+    ))
+}
+
+test "sec_security_context nested CAP_SANDBOXED listener refused and FDs closed" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let d = vein.wl.Display.create() catch { _ => { assert false; return } }
+        let cid_sandbox = sec_sc_create_client(d, vein.wl.CAP_DEFAULT | vein.wl.CAP_SANDBOXED)
+        let cid_normal = sec_sc_create_client(d, vein.wl.CAP_DEFAULT)
+
+        let creds = vein.wl.client_creds(cid_sandbox) ?? vein.wl.ClientCreds { cap_mask: 0u32, pid: 0i32, uid: 0u32, gid: 0u32 }
+        assert (creds.cap_mask & vein.wl.CAP_SANDBOXED) != 0u32
+
+        let sc = vein.handlers.SecurityContextState.new()
+
+        // Sandboxed client attempting to spawn a nested security context is refused.
+        let (lfd1, cfd1) = sec_sc_valid_fd_pair("nested1")
+        assert sec_sc_create_listener(mut sc, cid_sandbox, 90u64, 900u64, lfd1, cfd1)
+        assert sc.listeners.is_empty()
+        assert !sec_sc_fd_open(lfd1)
+        assert !sec_sc_fd_open(cfd1)
+
+        // Unsandboxed client with valid listening/pipe FDs is still accepted.
+        let (lfd2, cfd2) = sec_sc_valid_fd_pair("plain2")
+        assert sec_sc_create_listener(mut sc, cid_normal, 91u64, 901u64, lfd2, cfd2)
+        assert sc.listeners.len() == 1u64
+        assert sc.listeners[0].client_id == cid_normal
+        assert sc.listeners[0].listen_fd == lfd2
+        assert sc.listeners[0].close_fd == cfd2
+        assert sec_sc_fd_open(lfd2) && sec_sc_fd_open(cfd2)
+
+        // Uncommitted destroy cleans up the valid listener's FDs.
+        assert sc.handle_event(sec_sc_mk_req(
+            cid_normal,
+            901u64,
+            vein.proto.IFACE_WP_SECURITY_CONTEXT_V1,
+            vein.proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY,
+            0u64,
+            [],
+        ))
+        assert sc.listeners.is_empty()
+        assert !sec_sc_fd_open(lfd2) && !sec_sc_fd_open(cfd2)
+        assert !sc.handle_event(sec_sc_disconnect_ev(cid_sandbox))
+        assert !sc.handle_event(sec_sc_disconnect_ev(cid_normal))
+        d.destroy()
+    }
+}
+
+test "sec_security_context non-listening listen_fd and regular close_fd rejected" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let d = vein.wl.Display.create() catch { _ => { assert false; return } }
+        let cid = sec_sc_create_client(d, vein.wl.CAP_DEFAULT)
+        let sc = vein.handlers.SecurityContextState.new()
+        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+
+        // 1. memfd (regular file) used as listen_fd must be rejected, not tracked.
+        let lfd_mem = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let cfd_pipe1 = sec_sc_new_pipe_write_fd()
+        assert lfd_mem >= 0i32 && cfd_pipe1 >= 0i32
+        assert sec_sc_create_listener(mut sc, cid, 90u64, 1001u64, lfd_mem, cfd_pipe1)
+        assert sc.listeners.is_empty()
+        assert !sec_sc_fd_open(lfd_mem)
+        assert !sec_sc_fd_open(cfd_pipe1)
+
+        // 2. Connected (non-listening) AF_UNIX socketpair fd as listen_fd must be rejected.
+        let sp: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut sp) == 0i32
+        let pipe_close2 = sec_sc_new_pipe_write_fd()
+        assert sec_sc_create_listener(mut sc, cid, 90u64, 1003u64, sp[0], pipe_close2)
+        assert sc.listeners.is_empty()
+        assert !sec_sc_fd_open(sp[0])
+        assert !sec_sc_fd_open(pipe_close2)
+        let _ = artery.sys.ArterySys.fd_close(sp[1])
+
+        // 3. Negative listen_fd with valid pipe close_fd: rejected, close_fd closed.
+        let cfd_neg = sec_sc_new_pipe_write_fd()
+        assert sec_sc_create_listener(mut sc, cid, 90u64, 1005u64, -1i32, cfd_neg)
+        assert sc.listeners.is_empty()
+        assert !sec_sc_fd_open(cfd_neg)
+
+        // 4. Regular-file memfd as close_fd with a valid listening listen_fd is rejected.
+        let lfd_real = sec_sc_new_listen_fd("close-regular")
+        let cfd_reg = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert lfd_real >= 0i32 && cfd_reg >= 0i32
+        assert sec_sc_create_listener(mut sc, cid, 90u64, 1004u64, lfd_real, cfd_reg)
+        assert sc.listeners.is_empty()
+        assert !sec_sc_fd_open(lfd_real)
+        assert !sec_sc_fd_open(cfd_reg)
+
+        assert !sc.handle_event(sec_sc_disconnect_ev(cid))
+        d.destroy()
+    }
+}
+
+test "sec_security_context identical listen_fd close_fd rejected without double close" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let d = vein.wl.Display.create() catch { _ => { assert false; return } }
+        let cid = sec_sc_create_client(d, vein.wl.CAP_DEFAULT)
+        let sc = vein.handlers.SecurityContextState.new()
+
+        // Pass the SAME listening socket fd for listen_fd and close_fd: only the
+        // distinct-FD rule can reject it (it is a valid AF_UNIX listening socket).
+        let dup_lfd = sec_sc_new_listen_fd("dup-same")
+        assert sec_sc_create_listener(mut sc, cid, 90u64, 2001u64, dup_lfd, dup_lfd)
+        assert sc.listeners.is_empty()
+        assert !sec_sc_fd_open(dup_lfd)
+
+        // Subsequent valid listener with distinct FDs works normally afterwards.
+        let (reused_l, reused_c) = sec_sc_valid_fd_pair("after-dup")
+        assert reused_l >= 0i32 && reused_c >= 0i32
+        assert sec_sc_create_listener(mut sc, cid, 90u64, 2002u64, reused_l, reused_c)
+        assert sc.listeners.len() == 1u64
+        assert sec_sc_fd_open(reused_l) && sec_sc_fd_open(reused_c)
+
+        // Negative equal pair (-1, -1) is also rejected cleanly.
+        assert sec_sc_create_listener(mut sc, cid, 90u64, 2003u64, -1i32, -1i32)
+        assert sec_sc_listener_count_for_client(sc, cid) == 1u64
+
+        assert !sc.handle_event(sec_sc_disconnect_ev(cid))
+        assert sc.listeners.is_empty()
+        d.destroy()
+    }
+}
+
+test "sec_security_context per-client listener cap and cross-client isolation" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let d = vein.wl.Display.create() catch { _ => { assert false; return } }
+        let c1 = sec_sc_create_client(d, vein.wl.CAP_DEFAULT)
+        let c2 = sec_sc_create_client(d, vein.wl.CAP_DEFAULT)
+        let sc = vein.handlers.SecurityContextState.new()
+
+        // Matches MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT from security_context hardening.
+        let per_client_cap: u64 = 16u64
+        let attempts: u64 = 32u64
+
+        for i in 0..attempts {
+            let (lfd, cfd) = sec_sc_valid_fd_pair("cap-c1-$i")
+            assert sec_sc_create_listener(mut sc, c1, 90u64, 10000u64 + i, lfd, cfd)
+        }
+
+        assert sec_sc_listener_count_for_client(sc, c1) <= per_client_cap
+        assert sc.listeners.len() <= per_client_cap
+
+        // A different client is not blocked by c1 hitting its per-client cap.
+        let (l2, c2fd) = sec_sc_valid_fd_pair("cap-c2-extra")
+        assert sec_sc_create_listener(mut sc, c2, 91u64, 20000u64, l2, c2fd)
+        assert sec_sc_listener_count_for_client(sc, c2) == 1u64
+
+        // Client disconnect closes every uncommitted listener FD without leaks.
+        assert !sc.handle_event(sec_sc_disconnect_ev(c1))
+        assert !sc.handle_event(sec_sc_disconnect_ev(c2))
+        assert sc.listeners.is_empty()
+        d.destroy()
+    }
+}
+
+test "sec_security_context global aggregate listener count bounded under multi-client flood" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let d = vein.wl.Display.create() catch { _ => { assert false; return } }
+        let sc = vein.handlers.SecurityContextState.new()
+        let num_clients: u64 = 16u64
+        let attempts_each: u64 = 32u64
+        let per_client_cap: u64 = 16u64
+
+        let client_ids: Vec<u64> = []
+        for c in 0..num_clients {
+            let cid = sec_sc_create_client(d, vein.wl.CAP_DEFAULT)
+            client_ids.push(cid)
+            for i in 0..attempts_each {
+                let (lfd, cfd) = sec_sc_valid_fd_pair("g-$c-$i")
+                assert sec_sc_create_listener(mut sc, cid, 300u64 + c, 50000u64 + c * 1000u64 + i, lfd, cfd)
+            }
+        }
+
+        // Aggregate growth is bounded by per-client caps (16 * 16 = 256) or any
+        // global listener cap at or below that bound; unpatched HEAD tracks all 512.
+        assert sc.listeners.len() <= num_clients * per_client_cap
+        for cid in client_ids {
+            assert sec_sc_listener_count_for_client(sc, cid) <= per_client_cap
+            assert !sc.handle_event(sec_sc_disconnect_ev(cid))
+        }
+        assert sc.listeners.is_empty()
+        d.destroy()
+    }
+}
