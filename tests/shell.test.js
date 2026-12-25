@@ -292,18 +292,10 @@ function buildDesktop() {
     child.className = `${c} module`;
     barLeft.append(child);
   }
-  const extBarLeft = new El('div');
-  extBarLeft.className = 'ext-slot ext-slot-bar-left';
-  extBarLeft.dataset.extSlot = 'bar-left';
-  barLeft.append(extBarLeft);
   bar.append(barLeft);
 
   const barCenter = new El('div');
   barCenter.className = 'bar-center';
-  const extBarCenter = new El('div');
-  extBarCenter.className = 'ext-slot ext-slot-bar-center';
-  extBarCenter.dataset.extSlot = 'bar-center';
-  barCenter.append(extBarCenter);
   bar.append(barCenter);
 
   const barEnd = new El('div');
@@ -320,16 +312,10 @@ function buildDesktop() {
     child.className = `${c} module`;
     barRight.append(child);
   }
-  const extBarRight = new El('div');
-  extBarRight.className = 'ext-slot ext-slot-bar-right';
-  extBarRight.dataset.extSlot = 'bar-right';
-  barEnd.append(barRight, extBarRight);
+  barEnd.append(barRight);
   bar.append(barEnd);
 
-  const extDesktop = new El('div');
-  extDesktop.className = 'ext-slot ext-slot-desktop';
-  extDesktop.dataset.extSlot = 'desktop';
-  main.append(bar, extDesktop);
+  main.append(bar);
   root.append(main);
   return root;
 }
@@ -394,10 +380,6 @@ const calendarEl = new El('div');
    what it sends are only visible if the element the shell drew into is the one
    the test reads back. */
 const lockEl = new El('div');
-const extensionsOverlayEl = new El('div');
-extensionsOverlayEl.id = 'extensions-overlay';
-extensionsOverlayEl.className = 'ext-slot ext-slot-overlay';
-extensionsOverlayEl.hidden = true;
 const headEl = new El('head');
 /* And the moving wallpaper's video element, on the same terms: which URL it
    was given, whether it is hidden and whether it is playing are only visible
@@ -441,8 +423,7 @@ Object.defineProperty(documentElement, 'offsetWidth', {
 for (const root of [
   documentElement, headEl, outputsEl, screencastEl, notificationsEl,
   trayMenuEl, clipboardEl, launcherEl, notificationCentreEl, powerEl,
-  networkEl, bluetoothEl, settingsEl, calendarEl, lockEl,
-  extensionsOverlayEl, wallpaperMediaEl,
+  networkEl, bluetoothEl, settingsEl, calendarEl, lockEl, wallpaperMediaEl,
 ]) {
   root._connected = true;
 }
@@ -468,7 +449,6 @@ global.document = {
     settings: settingsEl,
     calendar: calendarEl,
     lock: lockEl,
-    'extensions-overlay': extensionsOverlayEl,
     'wallpaper-media': wallpaperMediaEl,
     'desktop-template': desktopTemplate,
     'window-template': windowTemplate,
@@ -854,15 +834,8 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      a 32:9 and a monitor on its end. */
   + ' gridForTest: { rows: gridRows, counts: gridCounts, build: grid },'
   + ' adaptiveForTest: typeof cachedArrangement !== "undefined" ? cachedArrangement : undefined,'
-  /* Custom bar widgets registered by a user script, and the registry and
-     manifest that hold them. Guarded because the feature is being built in
-     parallel with these tests: before it lands the names do not exist in the
-     shell, and a bare reference here would throw while evaluating the whole
-     shell source, taking every other check in the file with it. Once the
-     shell has landed them these are the same bindings it uses. */
-  + ' registerWidget: typeof registerWidget !== "undefined" ? registerWidget : undefined,'
-  + ' widgetRegistry: typeof widgetRegistry !== "undefined" ? widgetRegistry : undefined,'
-  + ' widgetSources: typeof widgetSources !== "undefined" ? widgetSources : undefined,'
+  /* Wallpaper extensions registered by a user script, and the registry and
+     manifest that hold them. */
   + ' registerWallpaper: typeof registerWallpaper !== "undefined" ? registerWallpaper : undefined,'
   + ' wallpaperRegistry: typeof wallpaperRegistry !== "undefined" ? wallpaperRegistry : undefined,'
   + ' applyWallpaperExtension: typeof applyWallpaperExtension !== "undefined" ? applyWallpaperExtension : undefined,'
@@ -882,22 +855,15 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' panelSparklinePoints: typeof panelSparklinePoints !== "undefined" ? panelSparklinePoints : undefined,'
   + ' resetPanelSparkline: typeof resetPanelSparkline !== "undefined" ? resetPanelSparkline : undefined,'
   + ' PANEL_SPARKLINE_MAX: typeof PANEL_SPARKLINE_MAX !== "undefined" ? PANEL_SPARKLINE_MAX : undefined,'
-  + ' registerNotification: typeof registerNotification !== "undefined" ? registerNotification : undefined,'
-  + ' notificationRegistry: typeof notificationRegistry !== "undefined" ? notificationRegistry : undefined,'
-  + ' applyNotificationExtension: typeof applyNotificationExtension !== "undefined" ? applyNotificationExtension : undefined,'
-  + ' activeNotificationDescriptor: typeof activeNotificationDescriptor !== "undefined" ? activeNotificationDescriptor : undefined,'
   + ' showNotification: typeof showNotification !== "undefined" ? showNotification : undefined,'
   + ' notificationsMap: typeof notifications !== "undefined" ? notifications : undefined,'
   + ' applyGameMode: typeof applyGameMode !== "undefined" ? applyGameMode : undefined,'
   + ' get gameModeForTest() { return typeof gameMode !== "undefined" ? gameMode : undefined; },'
-  + ' viewportExtensions: typeof viewportExtensionsApi !== "undefined" ? viewportExtensionsApi : undefined,'
-  + ' applyShellExtensions: typeof applyShellExtensions !== "undefined" ? applyShellExtensions : undefined,'
   /* The extension-script URL gate and whether it was honoured, so a test can
      pin the allowed/blocked decisions (remote https blocked, file loopback
      allowed) that the CSP meta tag backs up but cannot itself enforce for a
      script the page creates. */
   + ' extensionScriptUrlAllowedForTest: typeof extensionScriptUrlAllowed !== "undefined" ? extensionScriptUrlAllowed : undefined,'
-  + ' shellExtensionScriptRejectedForTest: (id) => { try { return shellExtensionStatus.get(id)?.error ?? null; } catch (_) { return null; } },'
   /* The initial-config gate and the queue behind it, so a test can put the
      page back in the state a fresh load starts in — before the first config —
      and watch what opens the gate again. That gate is what a throwing
@@ -3957,34 +3923,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   for (const id of [210, 211]) emit({ type: 'notification.close', id });
   emit({ type: 'notification.history', entries: [] });
 
-  /* The extension hooks still run for every message, including the ones that
-     only raise a count: the filter decides membership, and the render hook
-     decorates the card it is handed. */
-  const reg = sh.registerNotification;
-  const select = sh.applyNotificationExtension;
-  if (typeof reg === 'function' && typeof select === 'function') {
-    const seen = [];
-    reg('notifgroup-test', {
-      filter: (n) => n.body !== 'filtered',
-      render: ({ notification, el }) => {
-        seen.push(notification.body);
-        el.classList.add('notif-group-probe');
-      },
-    });
-    select('notifgroup-test');
-    notify(220, 'probe', 'Grouped', 'g1');
-    notify(221, 'probe', 'Grouped', 'g2');
-    check('the render hook is handed every message in a group',
-      seen.includes('g1') && seen.includes('g2'));
-    check('and its decoration survives the repeat joining the card',
-      cards()[0]?._classes.has('notif-group-probe'));
-    notify(222, 'probe', 'Grouped', 'filtered');
-    check('a filtered repeat does not raise the count',
-      countOf(cards()[0])?.textContent === '2' && !seen.includes('filtered'));
-    select(null);
-    emit({ type: 'notification.close', id: 220 });
-    emit({ type: 'notification.close', id: 221 });
-  }
 }
 
 /* A notification lands on the output where its source window is. A chat client
@@ -10541,167 +10479,6 @@ if (mode === 'scrolling') {
   emit({ type: 'view.removed', id: 91 });
 }
 
-/* --- custom bar widgets ------------------------------------------------
- *
- * A user script named in `widget_extensions` registers a widget through
- * `registerWidget`, and a `bar_widgets` or `bar_items` entry of
- * `{ type: 'custom', name }` places it on the bar. What is checkable from
- * here is the lifecycle the contract states — mount once on first placement,
- * update straight after and again on every status sample, destroy before
- * removal — and that registration refuses the several ways a user script can
- * be wrong, so a bad script cannot take the bar down with it. The feature is
- * being built in parallel; if the shell has not landed it yet every check
- * below fails without throwing, so the rest of the suite still runs.
- * --------------------------------------------------------------------- */
-
-{
-  const sh = globalThis.__shell;
-  const out = sh.outputs.get('DP-1');
-  const reg = sh.registerWidget;
-  const registry = sh.widgetRegistry;
-  const hasApi = typeof reg === 'function' && registry instanceof Map;
-
-  /* Kept in this block's closure, because they have to survive the emit()
-     calls below: the shell holds the descriptor across configs, so every
-     lifecycle call lands in the same counters. */
-  const seen = { mounts: 0, updates: 0, destroys: 0, ctx: null };
-  const descriptor = {
-    mount(el, ctx) { seen.mounts++; seen.ctx = ctx; },
-    update() { seen.updates++; },
-    destroy() { seen.destroys++; },
-  };
-  const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-
-  let registered = false;
-  if (hasApi) {
-    /* Guarded so a throwing registerWidget fails this check rather than the
-       whole run; the rest of the block then fails on its own terms. */
-    try { reg('probe', descriptor); } catch (_) { /* reported below */ }
-    /* Kept, and it is the descriptor that was handed over — mount is the
-       function reference the test will watch. */
-    registered = registry.has('probe')
-      && registry.get('probe')?.mount === descriptor.mount;
-  }
-  check('a valid widget descriptor registers and is kept', registered);
-
-  check('an invalid widget name is rejected',
-    hasApi && throws(() => reg('bad name', descriptor)));
-  check('a descriptor with no mount is rejected',
-    hasApi && throws(() => reg('nomount', { update() {} })));
-  check('a built-in widget name is rejected',
-    hasApi && throws(() => reg('disk', descriptor)));
-  check('a duplicate widget name is rejected',
-    hasApi && throws(() => reg('probe', descriptor)));
-
-  /* Placed from `bar_widgets`: the shell builds the element, mounts the
-     widget once, and updates it straight away. */
-  const placeProbe = () => emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'probe', options: { tag: 'a' } }] });
-  placeProbe();
-  const probeEl = (out.widgetsEls ?? [])[0];
-  check('a custom widget is built on the bar',
-    hasApi && out.widgetsEls?.length === 1 && probeEl !== undefined);
-  check('its element names the widget it stands for',
-    hasApi && probeEl?.dataset.widget === 'custom:probe');
-  check('it is mounted once', hasApi && seen.mounts === 1);
-  check('and updated straight after mounting', hasApi && seen.updates >= 1);
-  check('the context carries the widget name and its options',
-    hasApi && seen.ctx?.name === 'probe' && seen.ctx?.options?.tag === 'a');
-
-  /* The Config reply to every output.layout carries the same two bar lists;
-     an unchanged list must not run renderBars() (twice) again. The one
-     relayout of the Config still updates the mounted widget once. */
-  const updatesBeforeRepeat = seen.updates;
-  const mountsBeforeRepeat = seen.mounts;
-  placeProbe();
-  check('an unchanged bar_widgets list does not re-render the bar',
-    hasApi && seen.updates - updatesBeforeRepeat <= 1
-      && seen.mounts === mountsBeforeRepeat);
-
-  /* Every status sample updates it again, without remounting. */
-  const updatesAfterPlace = seen.updates;
-  const mountsAfterPlace = seen.mounts;
-  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
-    net_rx: 0, net_tx: 0, disk_free: 0, disk_total: 0,
-    mounts: [], volume: -1, mic_volume: -1, muted: false });
-  check('a status sample updates the custom widget, does not remount it',
-    hasApi && seen.updates > updatesAfterPlace
-      && seen.mounts === mountsAfterPlace);
-
-  /* The context's send and exec reach the compositor as ordinary messages. */
-  const beforeMessages = sent.length;
-  seen.ctx?.exec('echo hi');
-  seen.ctx?.send({ type: 'shell.exec', command: 'echo bye' });
-  const sentSince = sent.slice(beforeMessages);
-  check('ctx.exec sends a shell.exec message',
-    hasApi && sentSince.some((m) => m.type === 'shell.exec'
-      && m.command === 'echo hi'));
-  check('ctx.send sends the message it is handed',
-    hasApi && sentSince.some((m) => m.type === 'shell.exec'
-      && m.command === 'echo bye'));
-
-  /* A config that drops the widget removes it, and removal destroys it. */
-  const destroysBefore = seen.destroys;
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, bar_widgets: [] });
-  check('removing the custom widget destroys it',
-    hasApi && seen.destroys > destroysBefore);
-  check('and leaves no widget element behind',
-    hasApi && (out.widgetsEls ?? []).length === 0);
-
-  /* The same widget, placed from a `bar_items` override beside a bare module. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['clock', { type: 'custom', name: 'probe' }] });
-  const itemEls = out.barItemsEls ?? [];
-  check('a custom widget places through bar_items too',
-    hasApi && itemEls.length === 2
-      && itemEls[1]?.dataset.widget === 'custom:probe');
-  check('and is mounted there as well', hasApi && seen.mounts > mountsAfterPlace);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-
-  /* A `custom` entry with no registration behind it builds nothing, says so on
-     the error stream, and does not take the bar down with it. */
-  const realError = console.error;
-  let logged = false;
-  let threw = false;
-  console.error = () => { logged = true; };
-  try {
-    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-      bar_widgets: [{ type: 'custom', name: 'nope' }] });
-  } catch (_) { threw = true; }
-  console.error = realError;
-  check('an unregistered custom widget does not throw', hasApi && !threw);
-  check('it renders nothing',
-    hasApi && ((out.widgetsEls ?? [])[0]?.textContent ?? '') === '');
-  check('and logs the failure', hasApi && logged);
-
-  /* A monitor that goes away takes the widgets mounted on its bar with it:
-     destroy runs for each, as it already does for the wallpaper extension,
-     the film and the calendar in the same removal loop. A widget's own
-     timers and listeners are the widget's to stop, and unplug is the one
-     removal path that never re-visits the element to run them. */
-  const outs = (names) => emit({ type: 'output.layout', outputs: names.map(
-    (name, at) => ({ name, x: at * 1920, y: 0, width: 1920, height: 1080,
-      usable_x: at * 1920, usable_y: 30, usable_width: 1920,
-      usable_height: 1050, scale: 1, transform: 'normal', modes: [],
-      enabled: true })) });
-  outs(['DP-1', 'DP-3']);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'probe' }] });
-  const mountsBeforeUnplug = seen.mounts;
-  const destroysBeforeUnplug = seen.destroys;
-  outs(['DP-1']);
-  check('unplugging a monitor destroys the widget mounted on its bar',
-    hasApi && seen.destroys === destroysBeforeUnplug + 1
-      && seen.mounts === mountsBeforeUnplug);
-  check('and the monitor that stayed keeps its widget mounted',
-    hasApi && (sh.outputs.get('DP-1')?.widgetsEls ?? [])[0]?._custom?.descriptor
-      === sh.widgetRegistry.get('probe'));
-
-  /* Back to the default bar and the one monitor everything after this
-     expects. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-}
-
 /* --- custom wallpaper extensions ---------------------------------------
  *
  * A user script named in `wallpaper_extensions` registers a wallpaper through
@@ -11566,271 +11343,6 @@ if (mode === 'scrolling') {
     hasApi && controls('duration').length === 0);
   emit({ type: 'shell.command', command: 'settings', args: [] });
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-}
-
-/* --- widget extension options in the settings panel --------------------
- *
- * The widget half of the wallpaper options pattern: a custom widget may
- * declare an options schema, the panel draws it as real controls per bar
- * instance, and changing one writes the whole bar list back through
- * config.bar_widgets (or config.bar_items when an override is present). The
- * schema is validated at registration; a repeated name is drawn per instance.
- * --------------------------------------------------------------------- */
-{
-  const sh = globalThis.__shell;
-  const reg = sh.registerWidget;
-  const registry = sh.widgetRegistry;
-  const hasApi = typeof reg === 'function' && registry instanceof Map;
-  const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const dialog = () => sh.settingsEl.children[0];
-  const controls = (label) => all(dialog(), 'settings-row')
-    .find((row) => row.children[0]?.textContent === label)
-    ?.children[1]?.children ?? [];
-  const headings = () => all(dialog(), 'settings-heading').map((h) => h.textContent);
-
-  let registered = false;
-  if (hasApi) {
-    try {
-      reg('optwidget', {
-        options: [
-          { key: 'zone', label: 'Zone', type: 'text', default: 'UTC' },
-          { key: 'hours', label: 'Hours', type: 'number', default: 24, min: 1, max: 48 },
-        ],
-        mount() {}, update() {},
-      });
-      registered = registry.has('optwidget');
-    } catch (_) { /* reported below */ }
-  }
-  check('a widget with an options schema registers', registered);
-  check('a malformed widget options schema is rejected',
-    hasApi && throws(() => reg('badwidget', { options: 'nope', mount() {} })));
-  check('a widget option entry without a key is rejected',
-    hasApi && throws(() => reg('badwidget2', { options: [{ type: 'number' }], mount() {} })));
-
-  /* Placed through bar_widgets: the panel reads the instance's options. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'optwidget',
-      options: { zone: 'Asia/Tokyo', hours: 12 } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('the widget option is drawn from the config value',
-    hasApi && controls('Zone')[0]?.value === 'Asia/Tokyo'
-      && controls('Hours')[0]?.value === '12');
-
-  /* Changing a control writes the whole bar list back, the one key changed. */
-  const input = controls('Hours')[0];
-  const before = sent.length;
-  if (hasApi && input) {
-    input.value = '36';
-    (input.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing a widget option writes config.bar_widgets',
-    hasApi && sent.slice(before).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.hours === 36
-      && m.widgets?.[0]?.options?.zone === 'Asia/Tokyo'));
-
-  /* A bar_items override wins over bar_widgets, exactly as the bar draws it. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['clock', { type: 'custom', name: 'optwidget', options: { zone: 'UTC' } }],
-    bar_widgets: [{ type: 'custom', name: 'optwidget', options: { zone: 'Asia/Tokyo' } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a bar_items override is the list the panel reads',
-    hasApi && controls('Zone')[0]?.value === 'UTC');
-  const oinput = controls('Zone')[0];
-  const obefore = sent.length;
-  if (hasApi && oinput) {
-    oinput.value = 'Europe/London';
-    (oinput.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing under an override writes config.bar_items',
-    hasApi && sent.slice(obefore).some((m) => m.type === 'config.bar_items'
-      && m.items?.[1]?.options?.zone === 'Europe/London'
-      && m.items?.[0] === 'clock'));
-
-  /* A repeated name is two instances, drawn and labelled separately. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [
-      { type: 'custom', name: 'optwidget', options: { zone: 'UTC' } },
-      { type: 'custom', name: 'optwidget', options: { zone: 'Asia/Tokyo' } },
-    ] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a repeated widget name is labelled by occurrence',
-    hasApi && headings().includes('optwidget (1)')
-      && headings().includes('optwidget (2)'));
-  const first = controls('Zone')[0];
-  const fbefore = sent.length;
-  if (hasApi && first) {
-    first.value = 'Europe/Paris';
-    (first.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing the first instance leaves the second alone',
-    hasApi && sent.slice(fbefore).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.zone === 'Europe/Paris'
-      && m.widgets?.[1]?.options?.zone === 'Asia/Tokyo'));
-
-  /* An unchanged text option is not an edit, exactly as the number branch
-     treats it: blurring a box nobody touched must send nothing — the setter
-     it would fire rebuilds the whole panel and takes the caret with it. And
-     an unchanged Enter must not latch either: in a real browser the `change`
-     and `blur` behind it still fire, and if the latch were already set the
-     edit after it would be swallowed until Escape. A fresh panel, because
-     the instance above has spent its one commit. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'optwidget',
-      options: { zone: 'Asia/Tokyo', hours: 12 } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  const zone = controls('Zone')[0];
-  let zbefore = sent.length;
-  if (hasApi && zone) {
-    (zone.listeners.blur ?? []).forEach((fn) => fn({}));
-  }
-  check('blurring an untouched text option sends nothing',
-    hasApi && zone && !sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'));
-  zbefore = sent.length;
-  if (hasApi && zone) {
-    zone.value = 'Europe/Madrid';
-    (zone.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('and the text edit after an unchanged blur still goes out',
-    hasApi && zone && sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.zone === 'Europe/Madrid'));
-
-  /* The Enter half of the same pair: an untouched Enter sends nothing, and
-     the value typed next still reaches the compositor. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'optwidget',
-      options: { zone: 'Asia/Tokyo', hours: 12 } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  const enterZone = controls('Zone')[0];
-  zbefore = sent.length;
-  if (hasApi && enterZone) {
-    (enterZone.listeners.keydown ?? []).forEach((fn) =>
-      fn({ key: 'Enter', repeat: false, preventDefault() {}, stopPropagation() {} }));
-  }
-  check('Enter on an untouched text option sends nothing',
-    hasApi && enterZone && !sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'));
-  zbefore = sent.length;
-  if (hasApi && enterZone) {
-    enterZone.value = 'Europe/Madrid';
-    (enterZone.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('and the edit after an unchanged Enter still goes out',
-    hasApi && enterZone && sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.zone === 'Europe/Madrid'));
-
-  /* A widget with no schema, and no custom widget at all, draw no section. */
-  if (hasApi) {
-    try { reg('plainwidget', { mount() {} }); } catch (_) { /* reported below */ }
-  }
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'plainwidget' }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a widget without a schema draws no option rows',
-    hasApi && controls('Zone').length === 0);
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, bar_widgets: [] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('no custom widget draws no widget extensions section',
-    hasApi && !headings().includes('Widget extensions'));
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-}
-
-/* --- notification extensions -------------------------------------------
- *
- * The fourth extension family member: a script registers a descriptor that may
- * filter a notification's popup off screen and/or render (decorate) the popup
- * the shell built. Registration is validated; the filter and render run per
- * notification; a throw is contained so a bad extension cannot silence the
- * desktop or take a popup down.
- * --------------------------------------------------------------------- */
-{
-  const sh = globalThis.__shell;
-  const reg = sh.registerNotification;
-  const registry = sh.notificationRegistry;
-  const select = sh.applyNotificationExtension;
-  const active = sh.activeNotificationDescriptor;
-  const hasApi = typeof reg === 'function' && registry instanceof Map
-    && typeof select === 'function' && typeof active === 'function';
-  const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-  const strip = () => sh.outputs.get('DP-1').notificationsEl;
-  const clearPopups = () => {
-    if (sh.notificationsMap) sh.notificationsMap.clear();
-    strip().replaceChildren();
-  };
-
-  const seen = { filtered: [], rendered: [] };
-  let registered = false;
-  if (hasApi) {
-    try {
-      reg('notifprobe', {
-        filter(n) { seen.filtered.push(n.summary); return n.summary !== 'hide'; },
-        render({ notification, el }) { seen.rendered.push(notification.summary); el.classList.add('notif-probe'); },
-      });
-      registered = registry.has('notifprobe');
-    } catch (_) { /* reported below */ }
-  }
-  check('a notification descriptor with filter and render registers', registered);
-  check('a descriptor with neither filter nor render is rejected',
-    hasApi && throws(() => reg('badnotif', {})));
-  check('an invalid notification name is rejected',
-    hasApi && throws(() => reg('bad name', { render() {} })));
-  check('a duplicate notification name is rejected',
-    hasApi && throws(() => reg('notifprobe', { render() {} })));
-
-  clearPopups();
-  if (hasApi) select('notifprobe');
-  check('selecting names the active descriptor', hasApi && active()?.name === 'notifprobe');
-
-  emit({ type: 'notification.add', id: 900, app_name: 'test', summary: 'show',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  check('a notification passing the filter is drawn', hasApi && strip().children.length === 1);
-  check('render decorated the popup', hasApi && strip().children[0]?._classes.has('notif-probe'));
-  check('filter saw the notification', hasApi && seen.filtered.includes('show'));
-  check('render saw the notification', hasApi && seen.rendered.includes('show'));
-
-  emit({ type: 'notification.add', id: 901, app_name: 'test', summary: 'hide',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  check('a filtered notification is not drawn', hasApi && strip().children.length === 1);
-  check('filter still saw the hidden one', hasApi && seen.filtered.includes('hide'));
-
-  if (hasApi) select(null);
-  check('deselecting clears the active descriptor', hasApi && active() === null);
-  emit({ type: 'notification.add', id: 902, app_name: 'test', summary: 'hide',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  check('with no extension the popup shows again', hasApi && strip().children.length === 2);
-
-  /* A throwing render leaves the default popup intact. */
-  if (hasApi) {
-    reg('notifboom', { render() { throw new Error('boom'); } });
-    select('notifboom');
-  }
-  clearPopups();
-  const realError = console.error;
-  let logged = false;
-  console.error = () => { logged = true; };
-  emit({ type: 'notification.add', id: 903, app_name: 'test', summary: 'boom',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  console.error = realError;
-  check('a throwing render does not take the popup down', hasApi && strip().children.length === 1);
-  check('and logs the failure', hasApi && logged);
-
-  clearPopups();
-  if (hasApi) select(null);
 }
 
 /* --- game mode ---------------------------------------------------------
@@ -16177,29 +15689,14 @@ if (mode === 'scrolling') {
   }
 }
 
-/* U7: one throwing extension cannot wedge the desktop.
+/* U7: a bad config cannot wedge the desktop.
  *
- * The single 'viewport' listener runs third-party widget code inline on the
- * config path, and the initial-config gate sits at the end of that path: a
- * throw in a widget's mount used to abort the config message before the gate
- * opened, so every later view message queued in pendingViewReplay for ever —
- * the desktop came up with no windows and stayed that way, because the next
- * config threw at the same place. These are the layers that stop that: the
- * extension calls are contained, the dispatch is contained, and the gate opens
- * in a finally however the config's own pass went. */
+ * The initial-config gate sits at the end of the config pass: a throw part-way
+ * through must not abort the message before the gate opens, or every later
+ * view message queues in pendingViewReplay for ever. These checks pin the
+ * containment layers that keep the gate opening in a finally. */
 {
   const sh = globalThis.__shell;
-  let quietUpdates = 0;
-  sh.registerWidget('boom', {
-    mount() { throw new Error('boom mount'); },
-    update() { throw new Error('boom update'); },
-    destroy() { throw new Error('boom destroy'); },
-  });
-  sh.registerWidget('quiet', {
-    mount() {},
-    update() { quietUpdates += 1; },
-    destroy() { quietUpdates += 100; },
-  });
 
   /* Back to the state a fresh page starts in: no config has been applied, so
      view messages wait for the one that is coming. */
@@ -16210,37 +15707,13 @@ if (mode === 'scrolling') {
   check('a view arriving before the first config waits for it',
     !sh.views.has(901) && sh.pendingViewReplayForTest.length === 1);
 
-  emit({ type: 'config', layout: mode, bar_widgets: [
-    { type: 'custom', name: 'boom', options: {} },
-    { type: 'custom', name: 'quiet', options: {} },
-  ] });
-  check('a throwing widget mount cannot keep the config gate shut',
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  check('a clean config opens the initial-config gate',
     sh.initialConfigReadyForTest === true);
   check('and the held window is replayed onto the desktop',
     sh.views.has(901) && sh.pendingViewReplayForTest.length === 0);
-  check('the widget after the throwing one still mounted',
-    quietUpdates >= 1);
 
-  /* The per-tick update: one throw must not take the rest of the list down
-     with it, since the list is drawn on every status sample. */
-  const before = quietUpdates;
-  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
-    net_rx: 0, net_tx: 0, disk_free: 0, disk_total: 0,
-    mounts: [], volume: 0.45, muted: false });
-  check('a throwing update does not stop the widgets after it',
-    quietUpdates > before);
-
-  /* Re-syncing the bar tears the dropped widget down; a throwing destroy is
-     contained the same way, and the sync must complete. */
-  let threw = null;
-  try {
-    emit({ type: 'config', layout: mode, bar_widgets: [
-      { type: 'custom', name: 'quiet', options: {} },
-    ] });
-  } catch (error) {
-    threw = error;
-  }
-  check('a throwing destroy cannot break a re-synced bar', !threw);
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 
   /* A malformed message is data, not a script: no `type` to dispatch on is a
      message to drop, not a TypeError to raise into the page. */
@@ -16256,7 +15729,7 @@ if (mode === 'scrolling') {
   check('a message with no string type is dropped, not thrown', !threw);
 
   /* And the gate itself: a throw out of the config's own pass — here made by
-     failing the rule re-apply, which is one of the places extension code runs
+     failing the rule re-apply, which is one of the places config code runs
      — must still leave the desktop with its windows. */
   const realReapply = globalThis.reapplyWindowRules;
   globalThis.reapplyWindowRules = () => { throw new Error('pass exploded'); };
@@ -17273,315 +16746,9 @@ if (mode === 'tiling') {
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
-/* --- user shell extensions + live hot-reload -------------------------- */
+/* --- extension script URL gate and CSP ---------------------------------- */
 {
   const sh = globalThis.__shell;
-  const api = window.viewportExtensions;
-  const hasApi = typeof api === 'object' && typeof api.register === 'function';
-  check('window.viewportExtensions API is installed and frozen',
-    hasApi && Object.isFrozen(api));
-
-  /* Helper to simulate browser loading of the latest injected script tag for
-     an extension id, running `registerFn` while `document.currentScript` points
-     at that script tag, then firing `onload`. */
-  const finishScriptLoad = (id, registerFn) => {
-    const script = [...headEl.children].reverse().find(
-      (el) => el.tagName === 'script' && el.dataset.shellExtId === id,
-    );
-    if (!script) return false;
-    document.currentScript = script;
-    try {
-      registerFn();
-    } finally {
-      document.currentScript = null;
-    }
-    script.onload?.();
-    return true;
-  };
-
-  let pillMounts = 0;
-  let pillUnmounts = 0;
-  let pillCleanups = 0;
-  let lastSeenState = null;
-  let pillMountedText = '';
-  let sideMounts = 0;
-  let sideUnmounts = 0;
-  let overlayMounts = 0;
-
-  const pillV1 = {
-    id: 'workspace-pill',
-    name: 'Workspace Pill',
-    slot: 'bar-center',
-    script: 'file:///ext/workspace-pill/index.js?v=rev1',
-    style: 'file:///ext/workspace-pill/style.css?v=rev1',
-    revision: 'rev1',
-    options: { prefix: 'WS' },
-  };
-  const sideExt = {
-    id: 'side-badge',
-    name: 'Side Badge',
-    slot: 'bar-right',
-    script: 'file:///ext/side-badge/index.js?v=s1',
-    revision: 's1',
-  };
-  const overlayExt = {
-    id: 'hud-card',
-    name: 'HUD Card',
-    slot: 'overlay',
-    script: 'file:///ext/hud-card/index.js?v=o1',
-    revision: 'o1',
-  };
-
-  emit({ type: 'extensions.list', extensions: [pillV1, sideExt, overlayExt] });
-
-  const pillLinkV1 = headEl.children.find(
-    (el) => el.tagName === 'link' && el.dataset.shellExtId === 'workspace-pill',
-  );
-  check('extensions.list injects cache-busted stylesheet link into document.head',
-    pillLinkV1?.href === pillV1.style && pillLinkV1?.rel === 'stylesheet');
-
-  const loadedPillV1 = finishScriptLoad('workspace-pill', () => {
-    api.register('workspace-pill', {
-      mount(container, ctx) {
-        pillMounts++;
-        const span = document.createElement('span');
-        span.textContent = `v1:${ctx.options.prefix}`;
-        container.append(span);
-        pillMountedText = span.textContent;
-        const unsub = ctx.subscribe((state) => {
-          lastSeenState = state;
-        });
-        ctx.onCleanup(() => { pillCleanups++; });
-        return () => unsub();
-      },
-      unmount() {
-        pillUnmounts++;
-      },
-    });
-  });
-  const loadedSide = finishScriptLoad('side-badge', () => {
-    api.register('side-badge', {
-      mount(container) {
-        sideMounts++;
-        const el = document.createElement('span');
-        el.textContent = 'side';
-        container.append(el);
-      },
-      unmount() {
-        sideUnmounts++;
-      },
-    });
-  });
-  const loadedOverlay = finishScriptLoad('hud-card', () => {
-    api.register('hud-card', {
-      mount(container, ctx) {
-        overlayMounts++;
-        container.__rect = { left: 100, top: 100, width: 200, height: 80 };
-        ctx.setOverlayOptions({ passthrough: true, blur: true });
-      },
-    });
-  });
-
-  const out = sh.outputs.get('DP-1');
-  const centerSlot = out?.el?.querySelector('.ext-slot-bar-center');
-  const rightSlot = out?.el?.querySelector('.ext-slot-bar-right');
-  check('extensions mount into their declared slots (bar-center, bar-right, overlay)',
-    loadedPillV1 && loadedSide && loadedOverlay
-      && pillMounts === 1 && sideMounts === 1 && overlayMounts === 1
-      && centerSlot?.children.length === 1
-      && rightSlot?.children.length === 1
-      && pillMountedText === 'v1:WS'
-      && !extensionsOverlayEl.hidden
-      && extensionsOverlayEl.children.length === 1);
-
-  check('extension state snapshot is frozen and reflects live desktop state',
-    lastSeenState !== null
-      && Object.isFrozen(lastSeenState)
-      && Object.isFrozen(lastSeenState.windows)
-      && Object.isFrozen(lastSeenState.workspaces)
-      && Object.isFrozen(lastSeenState.status)
-      && lastSeenState.activeOutput === 'DP-1');
-
-  /* Reactive state updates reach subscribers on status, mpris, and power events. */
-  emit({
-    type: 'status.update', cpu: 42, memory: 60, load: 1.2,
-    net_rx: 10, net_tx: 20, disk_free: 100, disk_total: 200,
-    volume: 0.75, muted: false, mic_volume: 0.5, mic_muted: true, brightness: 0.9,
-  });
-  emit({
-    type: 'mpris.update',
-    player: {
-      id: 'p1', title: 'Track A', artist: 'Artist B', album: '',
-      status: 'playing', art: '', can_go_next: true, can_go_previous: true,
-      can_pause: true, can_play: true,
-    },
-  });
-  check('ctx.subscribe receives live status and mpris updates',
-    lastSeenState.status.cpu === 42
-      && lastSeenState.status.volume === 0.75
-      && lastSeenState.mpris?.title === 'Track A');
-
-  /* Overlay extension publishes a shell.overlay rect and hides while locked. */
-  const lastOverlayMsg = [...sent].reverse().find((m) => m.type === 'shell.overlay');
-  check('overlay extension registers a shell.overlay rectangle with its options',
-    lastOverlayMsg?.rects?.some(
-      (r) => r.x === 100 && r.y === 100 && r.width === 200 && r.passthrough === true && r.blur === true,
-    ));
-
-  sh.applySessionLock(77, true);
-  check('overlay extensions hide while the session is locked',
-    extensionsOverlayEl.hidden === true);
-  sh.applySessionUnlock();
-  check('overlay extensions restore when the session unlocks',
-    extensionsOverlayEl.hidden === false);
-
-  /* Surgical live hot-reload: edit workspace-pill to rev2 while keeping
-     side-badge unchanged -> workspace-pill unmounts, swaps head assets, and
-     remounts v2; side-badge is untouched! */
-  const pillV2 = {
-    ...pillV1,
-    script: 'file:///ext/workspace-pill/index.js?v=rev2',
-    style: 'file:///ext/workspace-pill/style.css?v=rev2',
-    revision: 'rev2',
-    options: { prefix: 'HOT' },
-  };
-  emit({
-    type: 'extensions.changed',
-    extensions: [pillV2, sideExt, overlayExt],
-    changed: ['workspace-pill'],
-    removed: [],
-  });
-  const loadedPillV2 = finishScriptLoad('workspace-pill', () => {
-    api.register('workspace-pill', {
-      mount(container, ctx) {
-        pillMounts++;
-        const span = document.createElement('span');
-        span.textContent = `v2:${ctx.options.prefix}`;
-        container.append(span);
-        pillMountedText = span.textContent;
-      },
-      unmount() {
-        pillUnmounts++;
-      },
-    });
-  });
-
-  const pillLinksNow = headEl.children.filter(
-    (el) => el.tagName === 'link' && el.dataset.shellExtId === 'workspace-pill',
-  );
-  const pillScriptsNow = headEl.children.filter(
-    (el) => el.tagName === 'script' && el.dataset.shellExtId === 'workspace-pill',
-  );
-  check('hot-reload unmounts v1, runs cleanup, swaps head assets, and mounts v2',
-    loadedPillV2
-      && pillUnmounts === 1
-      && pillCleanups === 1
-      && pillMounts === 2
-      && pillMountedText === 'v2:HOT'
-      && pillLinksNow.length === 1 && pillLinksNow[0].href === pillV2.style
-      && pillScriptsNow.length === 1 && pillScriptsNow[0].src === pillV2.script
-      && centerSlot.children.length === 1);
-  check('hot-reload leaves untouched extensions mounted without flickering',
-    sideMounts === 1 && sideUnmounts === 0);
-
-  /* Error isolation: a broken extension throwing in mount/subscribe/unmount
-     never crashes the shell or breaks healthy extensions. */
-  const brokenExt = {
-    id: 'broken-ext',
-    name: 'Broken Ext',
-    slot: 'desktop',
-    script: 'file:///ext/broken-ext/index.js?v=b1',
-    revision: 'b1',
-  };
-  const savedConsoleError = console.error;
-  let extErrorsLogged = 0;
-  console.error = () => { extErrorsLogged++; };
-  let shellCrashed = false;
-  try {
-    emit({
-      type: 'extensions.changed',
-      extensions: [pillV2, sideExt, overlayExt, brokenExt],
-      changed: ['broken-ext'],
-      removed: [],
-    });
-    finishScriptLoad('broken-ext', () => {
-      api.register('broken-ext', {
-        mount(_container, ctx) {
-          ctx.subscribe(() => { throw new Error('boom in subscriber'); });
-          throw new Error('boom in mount');
-        },
-      });
-    });
-  } catch (_) {
-    shellCrashed = true;
-  }
-  console.error = savedConsoleError;
-
-  const brokenMeta = api.list().find((entry) => entry.id === 'broken-ext');
-  const desktopSlot = out?.el?.querySelector('.ext-slot-desktop');
-  check('a throwing extension is isolated, records error status, and leaves no partial DOM',
-    !shellCrashed
-      && extErrorsLogged >= 2
-      && brokenMeta?.status === 'error'
-      && brokenMeta?.error === 'boom in mount'
-      && desktopSlot?.children.length === 0
-      && centerSlot?.children.length === 1);
-
-  /* window.viewportExtensions.reload() sends extensions.reload IPC request. */
-  const beforeReloadSend = sent.length;
-  api.reload('workspace-pill');
-  check('viewportExtensions.reload sends extensions.reload request',
-    sent.slice(beforeReloadSend).some(
-      (m) => m.type === 'extensions.reload' && m.id === 'workspace-pill',
-    ));
-
-  /* Multi-monitor hotplug mounts and cleanly unmounts per-output extensions. */
-  const mountsBeforeSecondOut = pillMounts;
-  const unmountsBeforeUnplug = pillUnmounts;
-  emit({
-    type: 'output.layout',
-    outputs: ['DP-1', 'DP-2'].map((name, idx) => ({
-      name, x: idx * 1920, y: 0, width: 1920, height: 1080,
-      usable_x: idx * 1920, usable_y: 30, usable_width: 1920,
-      usable_height: 1050, scale: 1, transform: 'normal', modes: [], enabled: true,
-    })),
-  });
-  check('adding a monitor mounts active per-output extensions onto it',
-    pillMounts === mountsBeforeSecondOut + 1);
-  emit({
-    type: 'output.layout',
-    outputs: [{
-      name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920,
-      usable_height: 1050, scale: 1, transform: 'normal', modes: [], enabled: true,
-    }],
-  });
-  check('unplugging a monitor cleanly unmounts its extension instances',
-    pillUnmounts === unmountsBeforeUnplug + 1);
-
-  /* Removing all extensions cleans up DOM, overlays, and head assets. */
-  emit({
-    type: 'extensions.changed',
-    extensions: [],
-    changed: [],
-    removed: ['workspace-pill', 'side-badge', 'hud-card', 'broken-ext'],
-  });
-  check('removing extensions cleans up slots, overlay, and head tags',
-    api.list().length === 0
-      && centerSlot.children.length === 0
-      && rightSlot.children.length === 0
-      && extensionsOverlayEl.hidden === true
-      && headEl.children.filter((el) => el.dataset?.shellExtId).length === 0);
-
-  /* --- CSP and extension-script URL gate -------------------------------
-   * The index.html CSP meta tag is the browser-enforced half; this section
-   * pins the page-level half and the markup it governs. A remote script URL
-   * must never reach a <script> element (commands.js already gatekeeps the
-   * layout/widget/wallpaper/notification families; extensions.js now applies
-   * the same gate, after rejecting it must not append anything to <head>
-   * either), and the page must ship no inline handler or unsafe-eval.
-   * The existing file:// extension above was allowed through this same code,
-   * so the gate is pinned from both sides. */
   const urlAllowed = sh.extensionScriptUrlAllowedForTest;
   check('extension script URL gate allows local file and loopback http',
     typeof urlAllowed === 'function'
@@ -17596,41 +16763,6 @@ if (mode === 'tiling') {
       && urlAllowed('https://user:pass@127.0.0.1/x.js') === false
       && urlAllowed('javascript:alert(1)') === false
       && urlAllowed('data:text/javascript,alert(1)') === false);
-
-  {
-    const headBeforeRemote = headEl.children.length;
-    emit({
-      type: 'extensions.list',
-      extensions: [
-        pillV1,
-        {
-          id: 'remote-ext',
-          name: 'Remote Ext',
-          slot: 'bar-center',
-          script: 'https://evil.example/remote.js',
-          style: 'https://evil.example/remote.css',
-          revision: 'r1',
-        },
-      ],
-    });
-    const remoteHead = headEl.children.filter(
-      (el) => el.dataset?.shellExtId === 'remote-ext');
-    const injectedRemoteScript = remoteHead.some((el) => el.tagName === 'script');
-    const injectedRemoteStyle = remoteHead.some((el) => el.tagName === 'link');
-    /* Rejected extensions must not be applied (no manifest, no defs) and
-       must not reach <head>. A rejected script leaves no manifest behind
-       (so `list()` does not name it), but the rejection is recorded as an
-       error status a caller can observe. */
-    const remoteListed = api.list().some((entry) => entry.id === 'remote-ext');
-    const remoteError = sh.shellExtensionScriptRejectedForTest?.('remote-ext');
-    check('a remote extension script/style URL is rejected before any head injection',
-      !injectedRemoteScript && !injectedRemoteStyle && !remoteListed
-        && typeof remoteError === 'string' && remoteError.length > 0
-        && headEl.children.length >= headBeforeRemote);
-    /* Clean up anything the rejection left behind (it must leave nothing,
-       but a regression should not bleed into later sections). */
-    emit({ type: 'extensions.list', extensions: [] });
-  }
 
   {
     /* The CSP declared in index.html: present, restrictive where it matters,
@@ -18035,6 +17167,45 @@ emit({ type: 'view.removed', id: 4 });
     globalThis.__shell.layoutMode === 'runtime-deck' && runtimeRenders > 0);
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 
+  /* wallpaper_extensions scripts still load through the manifest loader and
+     mount once the script registers and fires onload. */
+  {
+    const sh = globalThis.__shell;
+    let wallpaperApplies = 0;
+    emit({
+      type: 'config',
+      layout: mode,
+      rules: HARNESS_RULES,
+      wallpaper_oled_guard: 'off',
+      wallpaper_extension: 'live-bg',
+      wallpaper_extensions: [{ name: 'live-bg', url: 'file:///live-bg.js' }],
+    });
+    const wpScript = headEl.children.find(
+      (el) => el.tagName === 'script' && el.dataset?.wallpaperName === 'live-bg',
+    );
+    check('wallpaper_extensions appends its script tag to document.head',
+      wpScript?.src === 'file:///live-bg.js');
+    sh.registerWallpaper('live-bg', {
+      apply() { wallpaperApplies += 1; },
+      clear() {},
+    });
+    wpScript?.onload?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    check('wallpaper_extensions script mounts and applies after onload',
+      wpScript !== undefined
+        && sh.activeWallpaperExtensions.get('DP-1') === 'live-bg'
+        && wallpaperApplies === 1);
+    emit({
+      type: 'config',
+      layout: mode,
+      rules: HARNESS_RULES,
+      wallpaper_extension: '',
+      wallpaper_extensions: [],
+    });
+  }
+
   {
     const realDate = globalThis.Date;
     const fixedInstant = new realDate(2026, 7, 21, 15, 5, 0); // Friday Aug 21 2026, 15:05
@@ -18288,48 +17459,6 @@ emit({ type: 'view.removed', id: 4 });
      * idempotency/displacement, non-canvas view.configured minimum reconciliation,
      * mixed per-workspace layout dispatch, and non-finite input guards. */
     const sh = globalThis.__shell;
-
-    /* 2a. syncExtensionOverlays unhides #extensions-overlay BEFORE measuring
-     * overlay rects so freshly mounted overlay extensions emit non-empty
-     * shell.overlay rects on the first sync. */
-    emit({ type: 'session.unlock' });
-    const realOrigRect = extensionsOverlayEl.getBoundingClientRect;
-    extensionsOverlayEl.hidden = true;
-    emit({
-      type: 'extensions.list',
-      extensions: [{
-        id: 'u2-overlay',
-        slot: 'overlay',
-        script: 'file:///ext/u2-overlay/index.js?v=1',
-        revision: '1',
-      }],
-    });
-    const extScript = [...headEl.children].reverse().find(
-      (el) => el.tagName === 'script' && el.dataset?.shellExtId === 'u2-overlay',
-    );
-    document.currentScript = extScript;
-    try {
-      sh.viewportExtensions.register('u2-overlay', {
-        mount(container) {
-          container.getBoundingClientRect = () => (
-            extensionsOverlayEl.hidden
-              ? { left: 0, top: 0, width: 0, height: 0 }
-              : { left: 50, top: 60, width: 180, height: 90 }
-          );
-        },
-      });
-    } finally {
-      document.currentScript = null;
-    }
-    const atOverlay = sent.length;
-    extScript?.onload?.();
-    const overlayMsgs = sent.slice(atOverlay).filter((m) => m.type === 'shell.overlay');
-    const lastOverlay = overlayMsgs[overlayMsgs.length - 1];
-    check('syncExtensionOverlays unhides overlayRoot before setOverlay measures bounds',
-      !extensionsOverlayEl.hidden && Boolean(lastOverlay)
-      && lastOverlay.rects.some((r) => r.x === 50 && r.y === 60 && r.width === 180 && r.height === 90));
-    emit({ type: 'extensions.list', extensions: [] });
-    extensionsOverlayEl.getBoundingClientRect = realOrigRect;
 
     /* 2b. reapplyWindowRule deduplicates boolean/decorate rule emissions across
      * title churn, yet updates compositor when matching rule flips. */
