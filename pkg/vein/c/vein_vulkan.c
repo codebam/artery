@@ -618,9 +618,50 @@ static int init_vk_pipelines(VkCtx *c) {
     return 0;
 }
 
+static int find_drm_modifier_props(
+    VkCtx *c,
+    VkFormat fmt,
+    uint64_t modifier,
+    VkDrmFormatModifierPropertiesEXT *out_props
+) {
+    if (!c->has_drm_modifier) return 0;
+
+    VkDrmFormatModifierPropertiesListEXT mod_list;
+    memset(&mod_list, 0, sizeof(mod_list));
+    mod_list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+
+    VkFormatProperties2 fp2;
+    memset(&fp2, 0, sizeof(fp2));
+    fp2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+    fp2.pNext = &mod_list;
+
+    vkGetPhysicalDeviceFormatProperties2(c->phys, fmt, &fp2);
+    if (mod_list.drmFormatModifierCount == 0u) return 0;
+
+    VkDrmFormatModifierPropertiesEXT *props = (VkDrmFormatModifierPropertiesEXT *)calloc(
+        mod_list.drmFormatModifierCount, sizeof(VkDrmFormatModifierPropertiesEXT)
+    );
+    if (!props) return 0;
+
+    mod_list.pDrmFormatModifierProperties = props;
+    vkGetPhysicalDeviceFormatProperties2(c->phys, fmt, &fp2);
+
+    int found = 0;
+    for (uint32_t m = 0; m < mod_list.drmFormatModifierCount; m++) {
+        if (props[m].drmFormatModifier == modifier) {
+            *out_props = props[m];
+            found = 1;
+            break;
+        }
+    }
+    free(props);
+    return found;
+}
+
 static int get_or_create_ycbcr_entry(
     VkCtx *c,
     VkFormat fmt,
+    VkFormatFeatureFlags tiling_features,
     uint32_t swap_chroma,
     VkSamplerYcbcrModelConversion model,
     VkSamplerYcbcrRange range,
@@ -628,11 +669,17 @@ static int get_or_create_ycbcr_entry(
     VkChromaLocation siting_y
 ) {
     if (!c->has_ycbcr) return -1;
+    // For VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT images, supported features come from
+    // VkDrmFormatModifierPropertiesEXT.drmFormatModifierTilingFeatures, not optimalTilingFeatures.
+    VkFilter filter = (tiling_features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT)
+        ? VK_FILTER_LINEAR
+        : VK_FILTER_NEAREST;
     for (uint32_t i = 0; i < MAX_VK_YCBCR; i++) {
         VkYcbcrEntry *e = &c->ycbcr_cache[i];
         if (e->in_use && e->format == fmt && e->swap_chroma == swap_chroma &&
             e->model == model && e->range == range &&
-            e->siting_x == siting_x && e->siting_y == siting_y) {
+            e->siting_x == siting_x && e->siting_y == siting_y &&
+            e->filter == filter) {
             return (int)i;
         }
     }
@@ -641,12 +688,6 @@ static int get_or_create_ycbcr_entry(
         if (!c->ycbcr_cache[i].in_use) { slot = (int)i; break; }
     }
     if (slot < 0) return -1;
-
-    VkFormatProperties fp;
-    vkGetPhysicalDeviceFormatProperties(c->phys, fmt, &fp);
-    VkFilter filter = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT)
-        ? VK_FILTER_LINEAR
-        : VK_FILTER_NEAREST;
 
     VkSamplerYcbcrConversionCreateInfo yci;
     memset(&yci, 0, sizeof(yci));
@@ -1997,8 +2038,16 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
     if (fmt == VK_FORMAT_UNDEFINED) return 0u;
 
     for (uint32_t p = 0; p < desc->num_planes; p++) {
-        if (desc->fds[p] < 0) return 0u;
+        if (desc->fds[p] < 0 || desc->strides[p] == 0u) return 0u;
+        if (desc->modifiers[p] != desc->modifiers[0]) return 0u;
     }
+
+    VkDrmFormatModifierPropertiesEXT mod_props;
+    memset(&mod_props, 0, sizeof(mod_props));
+    if (!find_drm_modifier_props(c, fmt, desc->modifiers[0], &mod_props)) return 0u;
+    if (mod_props.drmFormatModifierPlaneCount != desc->num_planes) return 0u;
+    VkFormatFeatureFlags mod_features = mod_props.drmFormatModifierTilingFeatures;
+    if (!(mod_features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return 0u;
 
     int is_yuv = fourcc_is_yuv(desc->fourcc);
     int ycbcr_idx = -1;
@@ -2007,8 +2056,14 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
         VkChromaLocation sx = VK_CHROMA_LOCATION_COSITED_EVEN;
         VkChromaLocation sy = VK_CHROMA_LOCATION_COSITED_EVEN;
         resolve_ycbcr_siting_xy(desc->ycbcr_siting, &sx, &sy);
+        if ((sx == VK_CHROMA_LOCATION_MIDPOINT && !(mod_features & VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT)) ||
+            (sy == VK_CHROMA_LOCATION_MIDPOINT && !(mod_features & VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT)) ||
+            (sx == VK_CHROMA_LOCATION_COSITED_EVEN && !(mod_features & VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT)) ||
+            (sy == VK_CHROMA_LOCATION_COSITED_EVEN && !(mod_features & VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT))) {
+            return 0u;
+        }
         ycbcr_idx = get_or_create_ycbcr_entry(
-            c, fmt, fourcc_swaps_chroma(desc->fourcc),
+            c, fmt, mod_features, fourcc_swaps_chroma(desc->fourcc),
             resolve_ycbcr_model(desc->ycbcr_matrix, desc->height),
             resolve_ycbcr_range(desc->ycbcr_range),
             sx,
@@ -2124,9 +2179,13 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
             req2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
             req2.pNext = &plane_req;
             req2.image = img;
+            VkMemoryDedicatedRequirements ded_reqs;
+            memset(&ded_reqs, 0, sizeof(ded_reqs));
+            ded_reqs.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
             VkMemoryRequirements2 mr2;
             memset(&mr2, 0, sizeof(mr2));
             mr2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+            mr2.pNext = &ded_reqs;
             vkGetImageMemoryRequirements2(c->dev, &req2, &mr2);
 
             uint32_t mt = find_mem_type(c, mr2.memoryRequirements.memoryTypeBits & fd_props.memoryTypeBits, 0);
@@ -2136,9 +2195,15 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
                 vkDestroyImage(c->dev, img, NULL);
                 return 0u;
             }
+            VkMemoryDedicatedAllocateInfo ded;
+            memset(&ded, 0, sizeof(ded));
+            ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+            ded.image = img;
+
             VkImportMemoryFdInfoKHR imp;
             memset(&imp, 0, sizeof(imp));
             imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+            imp.pNext = (ded_reqs.requiresDedicatedAllocation == VK_TRUE) ? &ded : NULL;
             imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
             imp.fd = dup_fd;
             VkMemoryAllocateInfo mai;
@@ -2183,9 +2248,19 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
             return 0u;
         }
 
-        VkMemoryRequirements mr;
-        vkGetImageMemoryRequirements(c->dev, img, &mr);
-        uint32_t mt = find_mem_type(c, mr.memoryTypeBits & fd_props.memoryTypeBits, 0);
+        VkMemoryDedicatedRequirements ded_reqs;
+        memset(&ded_reqs, 0, sizeof(ded_reqs));
+        ded_reqs.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+        VkImageMemoryRequirementsInfo2 req2;
+        memset(&req2, 0, sizeof(req2));
+        req2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+        req2.image = img;
+        VkMemoryRequirements2 mr2;
+        memset(&mr2, 0, sizeof(mr2));
+        mr2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        mr2.pNext = &ded_reqs;
+        vkGetImageMemoryRequirements2(c->dev, &req2, &mr2);
+        uint32_t mt = find_mem_type(c, mr2.memoryRequirements.memoryTypeBits & fd_props.memoryTypeBits, 0);
         if (mt == UINT32_MAX) {
             close(dup_fd);
             vkDestroyImage(c->dev, img, NULL);
@@ -2200,7 +2275,7 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
         VkImportMemoryFdInfoKHR imp;
         memset(&imp, 0, sizeof(imp));
         imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
-        imp.pNext = &ded;
+        imp.pNext = (ded_reqs.requiresDedicatedAllocation || ded_reqs.prefersDedicatedAllocation) ? &ded : NULL;
         imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
         imp.fd = dup_fd;
 
@@ -2208,7 +2283,7 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
         memset(&mai, 0, sizeof(mai));
         mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         mai.pNext = &imp;
-        mai.allocationSize = mr.size;
+        mai.allocationSize = mr2.memoryRequirements.size;
         mai.memoryTypeIndex = mt;
 
         if (vkAllocateMemory(c->dev, &mai, NULL, &mems[0]) != VK_SUCCESS) {
@@ -2253,13 +2328,15 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
         return 0u;
     }
 
-    // Acquire external DMA-BUF image ownership and transition GENERAL -> SHADER_READ_ONLY_OPTIMAL
-    // so GPU L2/DCC caches see the client's rendered contents cleanly before sampling.
+    // Acquire external DMA-BUF image ownership and transition UNDEFINED -> SHADER_READ_ONLY_OPTIMAL.
+    // ici.initialLayout is VK_IMAGE_LAYOUT_UNDEFINED, so oldLayout must be UNDEFINED (not GENERAL);
+    // the external queue-family ownership transfer makes prior layout contents implicitly available
+    // to the destination queue while discarding undefined previous layout state.
     if (run_oneshot_begin(c) == 0) {
         VkImageMemoryBarrier bar;
         memset(&bar, 0, sizeof(bar));
         bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
         bar.dstQueueFamilyIndex = c->queue_family;
