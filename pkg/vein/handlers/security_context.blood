@@ -5,6 +5,16 @@ namespace vein.handlers
 // committed listeners via `pending_listeners` (keeping listen_fd/close_fd alive
 // after wp_security_context_v1.destroy until close_fd signals HUP), and tags
 // accepted clients with CAP_SANDBOXED.
+//
+// Ownership note: COMMIT moves FD ownership into `pending_listeners` until the
+// runtime drains them via `drain_pending_listeners()`. On compositor shutdown,
+// callers MUST drain remaining listeners OR call
+// `close_undrained_pending_listeners()` so undrained FDs are not leaked.
+
+pub const MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT: u64 = 16u64
+pub const MAX_SECURITY_CONTEXT_ENGINE_BYTES: u64 = 256u64
+pub const MAX_SECURITY_CONTEXT_APP_ID_BYTES: u64 = 256u64
+pub const MAX_SECURITY_CONTEXT_INSTANCE_ID_BYTES: u64 = 1024u64
 
 pub struct SecurityContextListener {
     pub obj_id: u64
@@ -44,6 +54,41 @@ pub fn SecurityContextState.drain_pending_listeners(mut s: SecurityContextState)
     let out = move s.pending_listeners
     s.pending_listeners = []
     out
+}
+
+priv fn close_fd_pair(lfd: i32, cfd: i32) needs { vein.VeinSys } {
+    if lfd >= 0i32 {
+        vein.VeinSys.wl_close_fd(lfd)
+    }
+    if cfd >= 0i32 && cfd != lfd {
+        vein.VeinSys.wl_close_fd(cfd)
+    }
+}
+
+pub fn SecurityContextState.listener_count_for_client(s: SecurityContextState, client_id: u64) -> u64 {
+    let n = 0u64
+    for l in s.listeners {
+        if l.client_id == client_id {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// Close FDs in `pending_listeners` that were never drained by the runtime before
+/// compositor teardown. Also drops the matching committed `listeners` entries
+/// (which share the same descriptors) so teardown paths cannot double-close them.
+pub fn SecurityContextState.close_undrained_pending_listeners(mut s: SecurityContextState) needs { vein.VeinSys } {
+    if s.pending_listeners.is_empty() {
+        return
+    }
+    let obj_ids: Vec<u64> = []
+    for p in s.pending_listeners {
+        close_fd_pair(p.listen_fd, p.close_fd)
+        obj_ids.push(p.obj_id)
+    }
+    s.listeners.retain { l => !obj_ids.contains(l.obj_id) }
+    s.pending_listeners.clear()
 }
 
 pub fn SecurityContextState.tag_accepted_client(client_id: u64) needs { vein.VeinSys } {
@@ -126,12 +171,29 @@ pub fn SecurityContextState.handle_event(mut s: SecurityContextState, ev: vein.w
                 }
             }
             if lfd < 0i32 || cfd < 0i32 {
-                if lfd >= 0i32 { vein.VeinSys.wl_close_fd(lfd) }
-                if cfd >= 0i32 { vein.VeinSys.wl_close_fd(cfd) }
+                close_fd_pair(lfd, cfd)
                 vein.wl.post_error(
                     r.obj_id,
                     vein.proto.ENUM_WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD,
                     "invalid listen_fd or close_fd",
+                )
+                return true
+            }
+            if lfd == cfd {
+                close_fd_pair(lfd, cfd)
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD,
+                    "listen_fd and close_fd must be distinct",
+                )
+                return true
+            }
+            if s.listener_count_for_client(r.client_id) >= MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT {
+                close_fd_pair(lfd, cfd)
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD,
+                    "security context listener limit exceeded for client",
                 )
                 return true
             }
@@ -181,21 +243,36 @@ pub fn SecurityContextState.handle_event(mut s: SecurityContextState, ev: vein.w
                         vein.wl.post_error(r.obj_id, vein.proto.ENUM_WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_SET, "sandbox_engine already set")
                         return true
                     }
-                    s.listeners[i].sandbox_engine = ev.arg_str(0u64)
+                    let val = ev.arg_str(0u64)
+                    if val.len() > MAX_SECURITY_CONTEXT_ENGINE_BYTES {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA, "sandbox_engine exceeds maximum byte length")
+                        return true
+                    }
+                    s.listeners[i].sandbox_engine = move val
                     s.listeners[i].has_engine = true
                 } else if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID {
                     if s.listeners[i].has_app_id {
                         vein.wl.post_error(r.obj_id, vein.proto.ENUM_WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_SET, "app_id already set")
                         return true
                     }
-                    s.listeners[i].app_id = ev.arg_str(0u64)
+                    let val = ev.arg_str(0u64)
+                    if val.len() > MAX_SECURITY_CONTEXT_APP_ID_BYTES {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA, "app_id exceeds maximum byte length")
+                        return true
+                    }
+                    s.listeners[i].app_id = move val
                     s.listeners[i].has_app_id = true
                 } else if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID {
                     if s.listeners[i].has_instance_id {
                         vein.wl.post_error(r.obj_id, vein.proto.ENUM_WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_SET, "instance_id already set")
                         return true
                     }
-                    s.listeners[i].instance_id = ev.arg_str(0u64)
+                    let val = ev.arg_str(0u64)
+                    if val.len() > MAX_SECURITY_CONTEXT_INSTANCE_ID_BYTES {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA, "instance_id exceeds maximum byte length")
+                        return true
+                    }
+                    s.listeners[i].instance_id = move val
                     s.listeners[i].has_instance_id = true
                 } else if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_V1_COMMIT {
                     s.listeners[i].committed = true
@@ -216,4 +293,156 @@ pub fn SecurityContextState.handle_event(mut s: SecurityContextState, ev: vein.w
     }
 
     false
+}
+
+priv fn sc_test_mk_req(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, new_obj_id: u64, args: [vein.wl.RawArg]) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn sc_test_mk_req_str(client_id: u64, obj_id: u64, opcode: u32, s: str) -> vein.wl.WlEvent {
+    let payload: Vec<u8> = []
+    payload.push_str(s)
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = vein.proto.IFACE_WP_SECURITY_CONTEXT_V1
+    raw.opcode = opcode
+    raw.arg_count = 1u32
+    raw.args[0].kind = vein.wl.ARG_STR
+    raw.args[0].offset = 0u32
+    raw.args[0].len = payload.len().to_u32()
+    vein.wl.WlEvent { raw, payload }
+}
+
+priv fn sc_test_str_of_len(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..n {
+        b.push_byte(0x61u8)
+    }
+    b.to_str() ?? ""
+}
+
+test "security_context duplicate FD rejection and per-client listener cap" {
+    provide { vein.VeinSys } {
+        let sc = SecurityContextState.new()
+        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        let miface = vein.proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1
+        let cop = vein.proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER
+
+        // Duplicate listen_fd == close_fd is rejected and never tracked.
+        let dupfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert dupfd >= 0i32
+        assert sc.handle_event(sc_test_mk_req(50u64, 90u64, miface, cop, 900u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.fd(dupfd),
+            vein.wl.RawArg.fd(dupfd),
+        ]))
+        assert sc.listeners.is_empty()
+
+        // Client 50 can create up to MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT.
+        for i in 0..MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT {
+            let lfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+            let cfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+            assert lfd >= 0i32 && cfd >= 0i32 && lfd != cfd
+            let new_id = 1000u64 + i
+            assert sc.handle_event(sc_test_mk_req(50u64, 90u64, miface, cop, new_id, [
+                vein.wl.RawArg.empty(),
+                vein.wl.RawArg.fd(lfd),
+                vein.wl.RawArg.fd(cfd),
+            ]))
+        }
+        assert sc.listeners.len() == MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT
+        assert sc.listener_count_for_client(50u64) == MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT
+
+        // Next create_listener for client 50 is refused; FDs are closed by handler.
+        let xlfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let xcfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert sc.handle_event(sc_test_mk_req(50u64, 90u64, miface, cop, 1999u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.fd(xlfd),
+            vein.wl.RawArg.fd(xcfd),
+        ]))
+        assert sc.listeners.len() == MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT
+
+        // Cap is per-client: client 51 is unaffected.
+        let ylfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let ycfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert sc.handle_event(sc_test_mk_req(51u64, 91u64, miface, cop, 2000u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.fd(ylfd),
+            vein.wl.RawArg.fd(ycfd),
+        ]))
+        assert sc.listeners.len() == MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT + 1u64
+        assert sc.listener_count_for_client(51u64) == 1u64
+
+        // Cleanup uncommitted FDs via disconnect.
+        let ev50 = vein.wl.RawEvent.zero()
+        ev50.kind = vein.wl.EV_CLIENT_DISCONNECT
+        ev50.client_id = 50u64
+        assert !sc.handle_event(vein.wl.WlEvent { raw: ev50, payload: [] })
+        assert sc.listeners.len() == 1u64
+        let ev51 = vein.wl.RawEvent.zero()
+        ev51.kind = vein.wl.EV_CLIENT_DISCONNECT
+        ev51.client_id = 51u64
+        assert !sc.handle_event(vein.wl.WlEvent { raw: ev51, payload: [] })
+        assert sc.listeners.is_empty()
+    }
+}
+
+test "security_context metadata byte caps and undrained shutdown cleanup" {
+    provide { vein.VeinSys } {
+        let sc = SecurityContextState.new()
+        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        let miface = vein.proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1
+        let cop = vein.proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER
+        let viface = vein.proto.IFACE_WP_SECURITY_CONTEXT_V1
+
+        let lfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let cfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert sc.handle_event(sc_test_mk_req(60u64, 90u64, miface, cop, 600u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.fd(lfd),
+            vein.wl.RawArg.fd(cfd),
+        ]))
+
+        // Over-limit strings are rejected and leave has_* false (can retry).
+        assert sc.handle_event(sc_test_mk_req_str(60u64, 600u64, vein.proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE, sc_test_str_of_len(MAX_SECURITY_CONTEXT_ENGINE_BYTES + 1u64)))
+        assert !sc.listeners[0].has_engine
+        assert sc.handle_event(sc_test_mk_req_str(60u64, 600u64, vein.proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID, sc_test_str_of_len(MAX_SECURITY_CONTEXT_APP_ID_BYTES + 1u64)))
+        assert !sc.listeners[0].has_app_id
+        assert sc.handle_event(sc_test_mk_req_str(60u64, 600u64, vein.proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, sc_test_str_of_len(MAX_SECURITY_CONTEXT_INSTANCE_ID_BYTES + 1u64)))
+        assert !sc.listeners[0].has_instance_id
+
+        // Exact-limit strings are accepted.
+        assert sc.handle_event(sc_test_mk_req_str(60u64, 600u64, vein.proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE, sc_test_str_of_len(MAX_SECURITY_CONTEXT_ENGINE_BYTES)))
+        assert sc.listeners[0].has_engine
+        assert sc.listeners[0].sandbox_engine.len() == MAX_SECURITY_CONTEXT_ENGINE_BYTES
+        assert sc.handle_event(sc_test_mk_req_str(60u64, 600u64, vein.proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID, sc_test_str_of_len(MAX_SECURITY_CONTEXT_APP_ID_BYTES)))
+        assert sc.listeners[0].has_app_id
+        assert sc.handle_event(sc_test_mk_req_str(60u64, 600u64, vein.proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, sc_test_str_of_len(MAX_SECURITY_CONTEXT_INSTANCE_ID_BYTES)))
+        assert sc.listeners[0].has_instance_id
+
+        // Commit into pending_listeners without draining, then shut down.
+        assert sc.handle_event(sc_test_mk_req(60u64, 600u64, viface, vein.proto.REQ_WP_SECURITY_CONTEXT_V1_COMMIT, 0u64, []))
+        assert sc.pending_listeners.len() == 1u64
+        assert sc.listeners.len() == 1u64
+
+        sc.close_undrained_pending_listeners()
+        assert sc.pending_listeners.is_empty()
+        assert sc.listeners.is_empty()
+        // Idempotent when already empty.
+        sc.close_undrained_pending_listeners()
+    }
 }
