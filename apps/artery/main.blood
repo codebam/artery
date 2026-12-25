@@ -202,6 +202,28 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
     }
 }
 
+/// Build the background shell pipeline that exports the active session environment to
+/// systemd + D-Bus, starts `viewport-session.target`, and try-restarts stale live portal
+/// daemons once the compositor's own portal backend is registered on D-Bus.
+pub fn build_session_portal_sync_cmd(has_display: bool, has_xcursor_theme: bool, has_xcursor_size: bool) -> str {
+    let vars = "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE"
+    if has_display {
+        vars = "$vars DISPLAY"
+    }
+    if has_xcursor_theme {
+        vars = "$vars XCURSOR_THEME"
+    }
+    if has_xcursor_size {
+        vars = "$vars XCURSOR_SIZE"
+    }
+    let unset_step = if has_display {
+        ""
+    } else {
+        "systemctl --user unset-environment DISPLAY 2>/dev/null || true; "
+    }
+    "{ ${unset_step}systemctl --user import-environment ${vars} 2>/dev/null || true; dbus-update-activation-environment --systemd ${vars} 2>/dev/null || true; systemctl --user start viewport-session.target 2>/dev/null || true; systemctl --user try-restart xdg-desktop-portal.service xdg-desktop-portal-wlr.service xdg-desktop-portal-gtk.service 2>/dev/null || true; } >/dev/null 2>&1"
+}
+
 priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
     for i in 0..args.len() {
         if args[i] == "--help" || args[i] == "-h" {
@@ -374,10 +396,6 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     rt.configure_xwayland_from_config(state.config)
     rt.try_start_xwayland()
 
-    if want_drm {
-        let _ = artery.sys.spawn_sh("dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE >/dev/null 2>&1")
-    }
-
     let sock: Option<str> = match opts.socket_path {
         .Some(p) => Option<str>.Some(p.clone())
         .None => artery.ipc.server.default_socket_path()
@@ -420,6 +438,13 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     rt.sync_ei_loop_fds()
     artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
     rt.sync_portal_cursor_from_config(state)
+    if want_drm {
+        let has_display = std.sys.Env.var("DISPLAY").is_some()
+        let has_xcursor_theme = std.sys.Env.var("XCURSOR_THEME").is_some()
+        let has_xcursor_size = std.sys.Env.var("XCURSOR_SIZE").is_some()
+        let sync_cmd = build_session_portal_sync_cmd(has_display, has_xcursor_theme, has_xcursor_size)
+        let _ = artery.sys.spawn_sh(sync_cmd)
+    }
     rt.last_portals_locked = state.lock_power.locked || rt.handlers.session_lock.locked
 
     // Launch out-of-process shell (explicit VIEWPORT_SHELL_BIN or sibling artery-shell-<backend>).
