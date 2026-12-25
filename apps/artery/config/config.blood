@@ -3,6 +3,7 @@ namespace artery.config
 
 pub const MAX_CONFIG_VALUE_BYTES: u64 = 1_048_576
 pub const MAX_CONFIG_VALUE_DEPTH: u64 = 32
+priv const MAX_CONFIG_ENV_ENTRIES: u64 = 256
 
 /// Per-output config entry matching `crates/viewport/src/config.rs::OutputConfig`.
 @derive(std.Json)
@@ -158,6 +159,24 @@ pub fn parse_pixel_format(s: str) -> Result<str, str> {
     }
 }
 
+priv fn valid_env_key(k: str) -> bool {
+    if k.is_empty() || k.contains("=") { return false }
+    for i in 0..k.len() {
+        if k.byte(i) == 0u8 { return false }
+    }
+    true
+}
+
+/// Parse a VRR mode string using the same vocabulary and normalization as `VrrMode.from_str`.
+priv fn parse_output_vrr(s: str) -> Option<str> {
+    match s {
+        "off" | "on" | "always" | "fullscreen" | "game-or-video" | "game_or_video" | "auto" | "true" | "1" | "2" | "3" => {
+            .Some(artery.state.outputs.VrrMode.from_str(s).wire_name())
+        }
+        _ => .None,
+    }
+}
+
 /// Parse bootstrap config JSON string. Unknown keys are ignored for forward compat.
 pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     if text.len() > MAX_CONFIG_VALUE_BYTES {
@@ -193,7 +212,7 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     }
     cfg.enable_anr_dialog = root.opt_bool("enable_anr_dialog") catch { std.json.Bad { .. } => .None }
     if (root.opt_f64("xwayland_scale") catch { std.json.Bad { .. } => .None }) is .Some(xs) {
-        if !xs.is_nan() { cfg.xwayland_scale = .Some(xs) }
+        if !xs.is_nan() && !xs.is_infinite() { cfg.xwayland_scale = .Some(xs) }
     }
     if (root.opt_field("xwayland") catch { std.json.Bad { .. } => .None }) is .Some(xw) {
         if (xw.opt_field("scale") catch { std.json.Bad { .. } => .None }) is .Some(sf) {
@@ -203,18 +222,23 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                         let sc_str = raw_sc.trim()
                         if sc_str == "auto" {
                             cfg.xwayland_scale_auto = true
+                            cfg.xwayland_scale = .None
                         } else if !sc_str.is_empty() {
-                            let parsed = std.num.parse_f64(sc_str) catch { std.Malformed { .. } => 0.0 }
-                            if parsed >= 1.0 && !parsed.is_nan() {
+                            let parsed = std.num.parse_f64(sc_str) catch {
+                                std.Malformed { .. } => 0.0
+                            }
+                            if parsed >= 1.0 && !parsed.is_nan() && !parsed.is_infinite() {
                                 cfg.xwayland_scale = .Some(parsed)
+                                cfg.xwayland_scale_auto = false
                             }
                         }
                     }
                 }
                 .Number => {
                     let sc_num = sf.as_f64() catch { std.json.Bad { .. } => 0.0 }
-                    if sc_num >= 1.0 && !sc_num.is_nan() {
+                    if sc_num >= 1.0 && !sc_num.is_nan() && !sc_num.is_infinite() {
                         cfg.xwayland_scale = .Some(sc_num)
+                        cfg.xwayland_scale_auto = false
                     }
                 }
                 _ => {}
@@ -341,7 +365,9 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                             match (vf.kind() catch { std.json.Bad { .. } => .Null }) {
                                 .Str => {
                                     if (try { Option<str>.Some(vf.as_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(vstr) {
-                                        cfg.output_vrr.insert(oname.clone(), vstr)
+                                        if (parse_output_vrr(vstr)) is .Some(wire) {
+                                            cfg.output_vrr.insert(oname.clone(), wire)
+                                        }
                                     }
                                 }
                                 .Bool => {
@@ -353,6 +379,25 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                             }
                         } else if (oc.opt_bool("adaptive_sync") catch { std.json.Bad { .. } => .None }) is .Some(asb) {
                             cfg.output_vrr.insert(oname.clone(), if asb { "always" } else { "off" })
+                        }
+                    }
+                }
+                .None => break,
+            }
+        }
+    }
+    // Parse env object ("env": { "FOO": "bar", ... }) with bounded key/value validation.
+    if (root.opt_field("env") catch { std.json.Bad { .. } => .None }) is .Some(envcur) {
+        let obj = envcur
+        loop {
+            if cfg.env.len() >= MAX_CONFIG_ENV_ENTRIES { break }
+            match (obj.next_field() catch { std.json.Bad { .. } => .None }) {
+                .Some(f) => {
+                    if (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(k) {
+                        if valid_env_key(k) {
+                            if (try { Option<str>.Some(f.value.as_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(v) {
+                                cfg.env.insert(k.clone(), v)
+                            }
                         }
                     }
                 }
@@ -438,6 +483,8 @@ pub fn ConfigWatcher.watch(mut r#self: ConfigWatcher, path: str) -> bool needs {
     if r#self.inotify_fd < 0 {
         let fd = artery.sys.ArterySys.inotify_init()
         if fd < 0 {
+            r#self.watch_fd = -1
+            r#self.path = .None
             return false
         }
         r#self.inotify_fd = fd
@@ -445,6 +492,8 @@ pub fn ConfigWatcher.watch(mut r#self: ConfigWatcher, path: str) -> bool needs {
     if r#self.watch_fd >= 0 {
         let _ = artery.sys.ArterySys.inotify_rm_watch(r#self.inotify_fd, r#self.watch_fd)
     }
+    r#self.watch_fd = -1
+    r#self.path = .None
     let wd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }; artery.sys.ArterySys.inotify_add_watch(r#self.inotify_fd, cp) }
     if wd < 0 {
         return false
@@ -464,7 +513,82 @@ pub fn ConfigWatcher.poll_changed(r#self: ConfigWatcher) -> bool needs { artery.
 pub fn ConfigWatcher.close(mut r#self: ConfigWatcher) needs { artery.sys.ArterySys } {
     if r#self.inotify_fd >= 0 {
         let _ = artery.sys.ArterySys.fd_close(r#self.inotify_fd)
-        r#self.inotify_fd = -1
-        r#self.watch_fd = -1
+    }
+    r#self.inotify_fd = -1
+    r#self.watch_fd = -1
+    r#self.path = .None
+}
+
+test "parse_config_json populates env with bounded validated string entries" {
+    let parsed = parse_config_json("{\"env\":{\"FOO\":\"bar\",\"\":\"x\",\"A=B\":\"y\",\"N\":1,\"NUL\\u0000KEY\":\"z\",\"BAR\":\"baz\"}}")
+    assert parsed is .Ok(_)
+    if parsed is .Ok(cfg) {
+        assert cfg.env.len() == 2
+        assert cfg.env.get_cloned("FOO") == .Some("bar")
+        assert cfg.env.get_cloned("BAR") == .Some("baz")
+        assert cfg.env.get_cloned("") == .None
+        assert cfg.env.get_cloned("A=B") == .None
+        assert cfg.env.get_cloned("N") == .None
+        assert cfg.env.get_cloned("NUL\u{0}KEY") == .None
+    }
+}
+
+test "parse_config_json resolves xwayland_scale precedence and rejects non-finite scales" {
+    match parse_config_json("{\"xwayland_scale\":2.0,\"xwayland\":{\"scale\":\"auto\"}}") {
+        .Ok(c) => {
+            assert c.xwayland_scale == .None
+            assert c.xwayland_scale_auto
+        }
+        .Err(_) => assert false,
+    }
+    for raw in ["\"2.5\"", "2.5"] {
+        match parse_config_json("{\"xwayland\":{\"scale\":${raw}},\"xwayland_scale\":1.5}") {
+            .Ok(c) => {
+                assert c.xwayland_scale == .Some(2.5)
+                assert !c.xwayland_scale_auto
+            }
+            .Err(_) => assert false,
+        }
+    }
+    for bad in ["\"1e9999\"", "\"inf\"", "\"Infinity\"", "\"-Infinity\"", "\"nan\"", "1e9999"] {
+        match parse_config_json("{\"xwayland_scale\":2.0,\"xwayland\":{\"scale\":${bad}}}") {
+            .Ok(c) => assert c.xwayland_scale == .Some(2.0),
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "parse_config_json validates output_vrr and normalizes wire names" {
+    match parse_config_json("{\"outputs\":{\"BAD\":{\"vrr\":\"bogus\"},\"OFF\":{\"vrr\":\"off\"},\"ON\":{\"vrr\":\"on\"},\"ALWAYS\":{\"vrr\":\"always\"},\"FS\":{\"vrr\":\"fullscreen\"},\"GV\":{\"vrr\":\"game-or-video\"},\"A3\":{\"vrr\":\"3\"}}}") {
+        .Ok(c) => {
+            assert c.output_vrr.get_cloned("BAD") == .None
+            assert c.output_vrr.get_cloned("OFF") == .Some("off")
+            assert c.output_vrr.get_cloned("ON") == .Some("always")
+            assert c.output_vrr.get_cloned("ALWAYS") == .Some("always")
+            assert c.output_vrr.get_cloned("FS") == .Some("fullscreen")
+            assert c.output_vrr.get_cloned("GV") == .Some("game-or-video")
+            assert c.output_vrr.get_cloned("A3") == .Some("game-or-video")
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "ConfigWatcher resets watch state on failure and close" {
+    provide { artery.sys.ArterySys } {
+        let w = ConfigWatcher.new()
+        assert w.watch("/srv/git/artery") is true
+        assert w.watch_fd >= 0
+        assert w.path is .Some(_)
+        assert !w.watch("/definitely/nonexistent/path/xyz")
+        assert w.watch_fd == -1
+        assert w.path is .None
+        assert !w.watch("bad\0path")
+        assert w.watch_fd == -1
+        assert w.path is .None
+        assert w.watch("/srv/git/artery")
+        w.close()
+        assert w.inotify_fd == -1
+        assert w.watch_fd == -1
+        assert w.path is .None
     }
 }
