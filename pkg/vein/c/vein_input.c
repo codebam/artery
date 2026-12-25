@@ -718,9 +718,14 @@ int32_t vein_xkb_feed_key(uint64_t xkb_id, uint32_t evdev_keycode, uint32_t pres
 
     xkb_keycode_t xkb_code = (xkb_keycode_t)(evdev_keycode + 8u);
     out_res->keysym = (uint32_t)xkb_state_key_get_one_sym(xc->state, xkb_code);
-    int ulen = xkb_state_key_get_utf8(xc->state, xkb_code, (char *)out_res->utf8, sizeof(out_res->utf8) - 1u);
+    int ulen = xkb_state_key_get_utf8(xc->state, xkb_code, (char *)out_res->utf8, sizeof(out_res->utf8));
     if (ulen > 0) {
-        out_res->utf8_len = (uint32_t)ulen;
+        size_t written = (size_t)ulen;
+        if (written > sizeof(out_res->utf8) - 1u) {
+            written = sizeof(out_res->utf8) - 1u;
+        }
+        out_res->utf8[written] = '\0';
+        out_res->utf8_len = (uint32_t)written;
     }
 
     xkb_state_update_key(xc->state, xkb_code, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
