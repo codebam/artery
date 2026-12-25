@@ -104,12 +104,15 @@ while [ $# -gt 0 ]; do
         # scripts/virtual-monitors.sh is the same idea on hardware, and works.
         --screens)
             [ $# -ge 2 ] || { echo "--screens needs an argument" >&2; exit 2; }
+            [[ $2 =~ ^[1-8]$ ]] || { echo "error: --screens must be an integer from 1 to 8, got '$2'" >&2; exit 2; }
             screens=$2; shift 2 ;;
         --memory)
             [ $# -ge 2 ] || { echo "--memory needs an argument" >&2; exit 2; }
+            [[ $2 =~ ^[1-9][0-9]*$ ]] || { echo "error: --memory must be a positive integer, got '$2'" >&2; exit 2; }
             memory=$2; shift 2 ;;
         --cores)
             [ $# -ge 2 ] || { echo "--cores needs an argument" >&2; exit 2; }
+            [[ $2 =~ ^[1-9][0-9]*$ ]] || { echo "error: --cores must be a positive integer, got '$2'" >&2; exit 2; }
             cores=$2; shift 2 ;;
         --shell) shell_only=1; shift ;;
         # Kept for compatibility: the overlay is recreated on every run now
@@ -162,6 +165,40 @@ if ! command -v qemu-system-x86_64 >/dev/null || ! command -v cloud-localds >/de
     exec nix shell nixpkgs#qemu nixpkgs#cloud-utils --command "$0" "${again[@]}"
 fi
 
+# Checked after the nix shell re-exec above, because qemu-img comes from that
+# shell rather than necessarily being on the host's PATH.
+missing_tools=
+for tool in flock curl sha256sum qemu-img; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "error: required tool '$tool' was not found on PATH" >&2
+        missing_tools=1
+    fi
+done
+if [ -n "$missing_tools" ]; then
+    exit 1
+fi
+
+# Reject ASCII control characters: neither YAML/pacman arguments nor QEMU's
+# comma-separated -virtfs options can safely carry raw control bytes.
+has_control_chars() {
+    local LC_ALL=C
+    [[ $1 =~ [[:cntrl:]] ]]
+}
+
+# A package filename may contain quotes, backslashes or brackets that would
+# otherwise break out of the YAML flow array in cloud-init runcmd. Encode it as
+# a JSON string (which YAML double-quoted scalars also accept).
+json_encode() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"
+    elif command -v jq >/dev/null 2>&1; then
+        printf '%s' "$1" | jq -R .
+    else
+        echo "error: python3 or jq is required to encode the package path for cloud-init" >&2
+        exit 1
+    fi
+}
+
 if [ -n "$image_sha256" ]; then
     echo "ARCHVM_SHA256 is set; the Arch cloud image will be digest-verified." >&2
 else
@@ -208,7 +245,19 @@ qemu-img create -q -f qcow2 -F qcow2 -b "$base" "$overlay" 32G
 seed=$cache/seed.iso
 # Emptied per run: a log from the last boot read as this one's is worse
 # than no log at all.
+pkg_dir=$(dirname "$package")
 xchg=$cache/xchg
+for virtfs_path in "$pkg_dir" "$xchg"; do
+    if [[ $virtfs_path == *,* ]] || has_control_chars "$virtfs_path"; then
+        echo "error: virtfs path contains a comma or control character, refusing QEMU -virtfs: $virtfs_path" >&2
+        exit 2
+    fi
+done
+pkg_install_path=$(json_encode "/mnt/pkgs/$(basename "$package")")
+if [ -z "$pkg_install_path" ] || has_control_chars "$pkg_install_path"; then
+    echo "error: failed to encode a safe package path for cloud-init" >&2
+    exit 1
+fi
 rm -rf "$xchg"; mkdir -p "$xchg"
 # Private to whoever launched the VM, on the host side. QEMU runs as that
 # same user, so its 9p server can still reach the directory; no other host
@@ -348,7 +397,7 @@ runcmd:
   # conflict. Naming the file is also what keeps the 79 MB of detached debug
   # symbols out, which installs a package with no compositor in it and takes
   # longer to do it than everything above put together.
-  - [ pacman, -U, --noconfirm, "/mnt/pkgs/$(basename "$package")" ]
+  - [ pacman, -U, --noconfirm, $pkg_install_path ]
   - [ systemctl, enable, --now, seatd ]
   - [ systemctl, restart, getty@tty1 ]
 
@@ -380,7 +429,7 @@ exec qemu-system-x86_64 \
     -drive "if=virtio,format=qcow2,file=$overlay" \
     -drive "if=virtio,format=raw,file=$seed,readonly=on" \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
-    -virtfs "local,path=$(dirname "$package"),mount_tag=pkgs,security_model=none,readonly=on" \
+    -virtfs "local,path=$pkg_dir,mount_tag=pkgs,security_model=none,readonly=on" \
     -virtfs "local,path=$xchg,mount_tag=xchg,security_model=none" \
     -device virtio-rng-pci \
     -device virtio-keyboard -usb -device usb-tablet \
