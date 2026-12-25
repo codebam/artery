@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <gbm.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1960,9 +1961,13 @@ static int create_staging_buf(VkCtx *c, VkDeviceSize size, VkBufferUsageFlags us
 }
 
 static int ensure_upload_buf(VkCtx *c, VkDeviceSize needed) {
+    if (needed == 0) return -1;
     if (c->up_buf && c->up_mem && c->up_mapped && c->up_cap >= needed) {
         return 0;
     }
+    // Old staging memory may still be referenced by pending frame work.
+    vk_wait_all_frames(c);
+    if (c->dev) vkDeviceWaitIdle(c->dev);
     if (c->up_mapped && c->up_mem) {
         vkUnmapMemory(c->dev, c->up_mem);
         c->up_mapped = NULL;
@@ -3155,9 +3160,13 @@ int32_t vein_vk_end_frame_nosync(uint64_t ctx_id, uint64_t target_id, int32_t wa
 }
 
 static int ensure_readback_buf(VkCtx *c, VkDeviceSize needed) {
+    if (needed == 0) return -1;
     if (c->rb_buf && c->rb_mem && c->rb_mapped && c->rb_cap >= needed) {
         return 0;
     }
+    // Old staging memory may still be referenced by pending frame work.
+    vk_wait_all_frames(c);
+    if (c->dev) vkDeviceWaitIdle(c->dev);
     if (c->rb_mapped && c->rb_mem) {
         vkUnmapMemory(c->dev, c->rb_mem);
         c->rb_mapped = NULL;
@@ -3260,15 +3269,18 @@ static int32_t vein_vk_read_pixels_impl(
     if (ensure_readback_buf(c, (VkDeviceSize)needed) != 0) return -1;
 
     VkImageLayout orig_layout = t->current_layout;
+    VkPipelineStageFlags orig_stage;
+    VkAccessFlags orig_access;
     if (orig_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        orig_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        orig_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        orig_access = 0;
+    } else if (orig_layout == VK_IMAGE_LAYOUT_GENERAL) {
+        orig_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        orig_access = VK_ACCESS_MEMORY_READ_BIT;
+    } else {
+        orig_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        orig_access = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     }
-    VkPipelineStageFlags orig_stage = (orig_layout == VK_IMAGE_LAYOUT_GENERAL)
-        ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
-        : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    VkAccessFlags orig_access = (orig_layout == VK_IMAGE_LAYOUT_GENERAL)
-        ? VK_ACCESS_MEMORY_READ_BIT
-        : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
     if (run_oneshot_begin(c) != 0) return -1;
     VkImageMemoryBarrier bar;
