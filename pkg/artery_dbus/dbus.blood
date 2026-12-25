@@ -43,6 +43,7 @@ pub const TAG_STRUCT: u8 = 16
 pub const TAG_DICT: u8 = 17
 
 pub const MAX_BODY_BYTES: u64 = 65536
+pub const MAX_TLV_DEPTH: u64 = 64
 pub const DEFAULT_CALL_TIMEOUT_MS: i32 = 15000
 pub const SHORT_CALL_TIMEOUT_MS: i32 = 4000
 pub const A11Y_CALL_TIMEOUT_MS: i32 = 2000
@@ -177,13 +178,39 @@ pub fn may_claim(session_compositor: bool, bus_address: str) -> bool {
     session_compositor || !is_session_bus(bus_address)
 }
 
-/// True when `bus_address` points at logind's login session socket `/run/user/<uid>/bus`.
+/// True when any address in `bus_address` (a `;`-separated D-Bus address list)
+/// has a `path=` parameter resolving to `/run/user/<uid>/bus`.
+/// Lexically resolves `.` and `..` segments and checks every `;` alternative so
+/// prepending or appending a non-session address cannot hide the login bus.
 pub fn is_session_bus(bus_address: str) -> bool {
-    let idx = try { bus_address.find("path=")? } catch { NotFound { .. } => return false }
-    let after: view str = bus_address[idx + 5..]
-    let end = try { after.find(",")? } catch { NotFound { .. } => after.len() }
-    let path: view str = after[..end]
-    path.starts_with("/run/user/") && path.ends_with("/bus")
+    for entry in bus_address.split(";") {
+        for field in entry.split(",") {
+            let idx = try { field.find("path=")? } catch { NotFound { .. } => continue }
+            if is_session_bus_path(field[idx + 5..]) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_session_bus_path(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    let segs: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if segs.len() > 0 { segs.truncate(segs.len() - 1) }
+            continue
+        }
+        segs.push(part.clone())
+    }
+    if segs.len() != 4 { return false }
+    if segs[0] != "run" || segs[1] != "user" || segs[3] != "bus" { return false }
+    let uid = segs[2]
+    if uid.is_empty() { return false }
+    for i in 0..uid.len() {
+        if !std.text.is_ascii_digit(uid.byte(i)) { return false }
+    }
+    true
 }
 
 /// Resolve the effective session bus address from env vars and euid fallback.
@@ -494,7 +521,7 @@ pub fn TlvDecoder.read_raw_str(mut d: TlvDecoder) -> str fails { std.Malformed }
     if d.remaining() < n { fail std.Malformed { at: d.pos } }
     let start = d.pos
     d.pos += n
-    std.text.from_utf8_lossy(d.data.view_of()[start..d.pos])
+    std.text.from_utf8_slice(d.data.view_of()[start..d.pos])?
 }
 
 pub fn TlvDecoder.read_str(mut d: TlvDecoder) -> str fails { std.Malformed } {
@@ -508,7 +535,9 @@ pub fn TlvDecoder.read_str(mut d: TlvDecoder) -> str fails { std.Malformed } {
 pub fn TlvDecoder.read_bool(mut d: TlvDecoder) -> bool fails { std.Malformed } {
     let tag = d.read_u8()?
     if tag != TAG_BOOL { fail std.Malformed { at: d.pos } }
-    d.read_u8()? != 0
+    let v = d.read_u8()?
+    if v != 0u8 && v != 1u8 { fail std.Malformed { at: d.pos } }
+    v == 1u8
 }
 
 pub fn TlvDecoder.read_u32(mut d: TlvDecoder) -> u32 fails { std.Malformed } {
@@ -574,6 +603,11 @@ pub fn TlvDecoder.read_u16(mut d: TlvDecoder) -> u16 fails { std.Malformed } {
 }
 
 pub fn TlvDecoder.skip_one(mut d: TlvDecoder) fails { std.Malformed } {
+    d.skip_one_depth(MAX_TLV_DEPTH)?
+}
+
+priv fn TlvDecoder.skip_one_depth(mut d: TlvDecoder, budget: u64) fails { std.Malformed } {
+    if budget == 0 { fail std.Malformed { at: d.pos } }
     let tag = d.read_u8()?
     if tag == TAG_INVALID { return }
     if tag == TAG_BYTE || tag == TAG_BOOL { let _ = d.read_u8()?; return }
@@ -583,23 +617,23 @@ pub fn TlvDecoder.skip_one(mut d: TlvDecoder) fails { std.Malformed } {
     if tag == TAG_STR || tag == TAG_PATH || tag == TAG_SIG { let _ = d.read_raw_str()?; return }
     if tag == TAG_VARIANT {
         let _ = d.read_raw_str()?
-        d.skip_one()?
+        d.skip_one_depth(budget - 1)?
         return
     }
     if tag == TAG_ARRAY {
         let _ = d.read_raw_str()?
         let count = d.read_u32_le()?
-        for _ in 0..count.to_u64() { d.skip_one()? }
+        for _ in 0..count.to_u64() { d.skip_one_depth(budget - 1)? }
         return
     }
     if tag == TAG_STRUCT {
         let count = d.read_u32_le()?
-        for _ in 0..count.to_u64() { d.skip_one()? }
+        for _ in 0..count.to_u64() { d.skip_one_depth(budget - 1)? }
         return
     }
     if tag == TAG_DICT {
-        d.skip_one()?
-        d.skip_one()?
+        d.skip_one_depth(budget - 1)?
+        d.skip_one_depth(budget - 1)?
         return
     }
     fail std.Malformed { at: d.pos }
