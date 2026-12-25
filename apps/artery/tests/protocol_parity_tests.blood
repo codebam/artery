@@ -1215,3 +1215,186 @@ test "wtype virtual keyboard wire keymap broadcast, translation, restore, and lo
         destroy_test_runtime(move rt)
     }
 }
+
+test "syncobj poll return convention treats 0 as pending and 1 or negative as ready" {
+    assert artery.runtime.syncobj_poll_is_pending(0i32)
+    assert !artery.runtime.syncobj_poll_is_pending(1i32)
+    assert !artery.runtime.syncobj_poll_is_pending(-22i32)
+    assert !artery.runtime.syncobj_poll_is_pending(-1i32)
+}
+
+test "syncobj eventfd wakeup and surface cleanup close all eventfds with zero leaks" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery.services.ArteryDbusSys } {
+        let rt = new_test_runtime()?
+        let state = new_test_state()
+
+        // Register a live pending acquire eventfd + an orphaned eventfd for surface 701,
+        // and a separate eventfd for surface 702.
+        let efd_live = vein.loop.VeinLoopSys.waker_create()
+        let efd_orphan = vein.loop.VeinLoopSys.waker_create()
+        let efd_other = vein.loop.VeinLoopSys.waker_create()
+        assert efd_live >= 0i32 && efd_orphan >= 0i32 && efd_other >= 0i32
+
+        let tok_live = rt.event_loop.register_fd(efd_live, vein.loop.MASK_IN) catch { _ => 0u64 }
+        let tok_orphan = rt.event_loop.register_fd(efd_orphan, vein.loop.MASK_IN) catch { _ => 0u64 }
+        let tok_other = rt.event_loop.register_fd(efd_other, vein.loop.MASK_IN) catch { _ => 0u64 }
+        assert tok_live != 0u64 && tok_orphan != 0u64 && tok_other != 0u64
+
+        rt.surface_pending_acquire.push((701u64, 9001u64, 1u64))
+        rt.syncobj_acquire_eventfds.push((701u64, 9001u64, 1u64, efd_live, tok_live))
+        rt.syncobj_acquire_eventfds.push((701u64, 9001u64, 0u64, efd_orphan, tok_orphan))
+        rt.syncobj_acquire_eventfds.push((702u64, 9002u64, 5u64, efd_other, tok_other))
+
+        // Removing surface 702's eventfds closes only efd_other and leaves 701 intact.
+        rt.syncobj_remove_eventfds_for_surface(702u64)
+        assert rt.syncobj_acquire_eventfds.len() == 2u64
+        assert artery.sys.ArterySys.fd_close(efd_other) < 0i32
+
+        // Handling wakeup polls pending acquires (ready in headless mode) AND sweeps orphaned eventfds.
+        rt.syncobj_handle_eventfd_wakeup(mut state)
+        assert rt.surface_pending_acquire.is_empty()
+        assert rt.syncobj_acquire_eventfds.is_empty()
+        assert artery.sys.ArterySys.fd_close(efd_live) < 0i32
+        assert artery.sys.ArterySys.fd_close(efd_orphan) < 0i32
+
+        destroy_test_runtime(move rt)
+    }
+}
+
+test "syncobj retired releases scope per CRTC and signal offscreen or DPMS-off surfaces immediately" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery.services.ArteryDbusSys } {
+        let rt = new_test_runtime()?
+        let state = new_test_state()
+
+        // Dual 2560x1440 outputs: DP-1 (crtc 411) at +0+0, DP-3 (crtc 417) at +2560+0.
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 431u32, crtc_id: 411u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 2560u32, height: 1440u32, refresh_mhz: 240000i32, name: "DP-1",
+        })
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 449u32, crtc_id: 417u32, mode_idx: 0u32,
+            x: 2560u32, y: 0u32, width: 2560u32, height: 1440u32, refresh_mhz: 240000i32, name: "DP-3",
+        })
+
+        let r_dp1 = artery.state.views.Rect { x: 0, y: 0, width: 2560, height: 1440 }
+        let r_dp3 = artery.state.views.Rect { x: 2560, y: 0, width: 2560, height: 1440 }
+        let r_off = artery.state.views.Rect { x: 5200, y: 0, width: 2560, height: 1440 }
+        let _ = add_placed_view(mut state, 801u64, "app-left", "Left", r_dp1, false)
+        let _ = add_placed_view(mut state, 802u64, "app-right", "Right", r_dp3, false)
+        let _ = add_placed_view(mut state, 803u64, "steam_app_2694490", "Offscreen", r_off, false)
+
+        rt.retired_syncobj_releases.push((801u64, 11u64, 1u64))
+        rt.retired_syncobj_releases.push((802u64, 12u64, 2u64))
+        rt.retired_syncobj_releases.push((803u64, 13u64, 3u64))
+
+        // Pass 1: DP-1 flips (crtc 411), DP-3 is busy (output index 1).
+        rt.syncobj_reconcile_retired_releases(state, [(0u64, 411u32)], [1u64])
+        // Left view attached to CRTC 411 ONLY; right view stayed retired waiting for DP-3; offscreen view signaled immediately.
+        assert rt.pending_flip_releases.len() == 1u64
+        assert rt.pending_flip_releases[0].0 == 411u32
+        assert rt.pending_flip_releases[0].1 == 801u64
+        assert rt.retired_syncobj_releases.len() == 1u64
+        assert rt.retired_syncobj_releases[0].0 == 802u64
+
+        // Pass 2: DP-3 flips (crtc 417), none busy.
+        rt.syncobj_reconcile_retired_releases(state, [(1u64, 417u32)], [])
+        assert rt.retired_syncobj_releases.is_empty()
+        assert rt.pending_flip_releases.len() == 2u64
+        assert rt.pending_flip_releases[1].0 == 417u32
+        assert rt.pending_flip_releases[1].1 == 802u64
+
+        // Completing DP-1 flip releases only 801; 802 stays pending until DP-3 completes.
+        rt.syncobj_complete_flip_releases(411u32)
+        assert rt.pending_flip_releases.len() == 1u64
+        assert rt.pending_flip_releases[0].0 == 417u32
+        rt.syncobj_complete_flip_releases(417u32)
+        assert rt.pending_flip_releases.is_empty()
+
+        destroy_test_runtime(move rt)
+    }
+}
+
+test "surface destroy and client disconnect reclaim surface_pixels, shm_tex_cache, and single_pixel_surfaces" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.render.VeinRenderSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery.services.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+    } {
+        let rt = new_test_runtime()?
+        let _ = artery.runtime.register_globals(rt.display, false, false, false)
+        let state = new_test_state()
+
+        // Connect a live socketpair client, bind wl_compositor, and create wl_surface (id=10).
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], 0u32)
+        assert cid != 0u64
+        let cfd = fds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(cfd, 1i32)
+
+        let req: Vec<u8> = []
+        push_u32_le(mut req, 1u32)
+        push_u32_le(mut req, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut req, 2u32)
+        push_wl_sync(mut req, 3u32)
+        assert artery.sys.ArterySys.fd_write_all(cfd, req.view_of(), req.len()) == 0i32
+        let (_, globals) = pump_wl_client(mut rt, mut state, cfd, 0u32, 3u32, 30u64, 1_000_000_000u64)
+        let comp_name = globals.get_cloned("wl_compositor") ?? 0u32
+        assert comp_name != 0u32
+
+        let req2: Vec<u8> = []
+        push_wl_bind(mut req2, 2u32, comp_name, "wl_compositor", 4u32, 4u32)
+        push_u32_le(mut req2, 4u32)
+        push_u32_le(mut req2, (12u32 << 16u32) | 0u32)
+        push_u32_le(mut req2, 5u32)
+        push_wl_sync(mut req2, 6u32)
+        assert artery.sys.ArterySys.fd_write_all(cfd, req2.view_of(), req2.len()) == 0i32
+        let (_, _) = pump_wl_client(mut rt, mut state, cfd, 0u32, 6u32, 30u64, 2_000_000_000u64)
+
+        let surf_id: u64 = 0u64
+        for sk in rt.compositor.surfaces.keys_view() {
+            if rt.compositor.surfaces.get_view(sk) is .Some(st) {
+                if st.client_id == cid {
+                    surf_id = sk
+                    break
+                }
+            }
+        }
+        assert surf_id != 0u64
+
+        // Seed SHM pixel cache + single_pixel_surfaces + shm_tex_cache for surf_id.
+        rt.surface_pixels.push(artery.runtime.ShmSurfacePixels {
+            surface_id: surf_id, width: 4u32, height: 4u32, stride: 16u32, format: 0u32,
+            pixels: std.Vec.filled(64u64, 0xffu8),
+        })
+        rt.shm_tex_cache.insert(surf_id, 99u64)
+        rt.single_pixel_surfaces.insert(surf_id, (255u8, 0u8, 0u8, 255u8))
+        assert rt.find_surface_pixels(surf_id).is_some()
+        assert rt.shm_tex_cache.contains(surf_id)
+
+        // Disconnect client -> EV_CLIENT_DISCONNECT & EV_OBJ_DESTROY reclaim all SHM/pixel state.
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        for _ in 0..5 {
+            rt.dispatch_wayland_events(mut state, 3_000_000_000u64)
+        }
+        assert rt.find_surface_pixels(surf_id).is_none()
+        assert !rt.shm_tex_cache.contains(surf_id)
+        assert !rt.single_pixel_surfaces.contains(surf_id)
+
+        destroy_test_runtime(move rt)
+    }
+}
+
+test "artery_sys_raise_nofile raises soft file descriptor limit" {
+    provide { artery.sys.ArterySys } {
+        let lim = artery.sys.ArterySys.raise_nofile(65536u32)
+        assert lim >= 1024i32
+    }
+}

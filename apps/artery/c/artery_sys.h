@@ -12,6 +12,10 @@ extern "C" {
 /* Process exit skipping glibc atexit handlers (avoids WebKit wrong-thread abort). */
 void artery_sys_exit_now(int32_t code);
 
+/* Raise soft RLIMIT_NOFILE up to min(rlim_max, target_soft) without lowering an already-higher limit.
+ * Returns effective soft limit (>= 0) on success or -errno on error. */
+int32_t artery_sys_raise_nofile(uint32_t target_soft);
+
 /* Return effective UID of current process. */
 uint32_t artery_sys_geteuid(void);
 

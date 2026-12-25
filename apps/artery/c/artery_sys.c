@@ -20,6 +20,7 @@
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -159,6 +160,27 @@ static void artery_sys_ignore_sigpipe(void) {
 
 void artery_sys_exit_now(int32_t code) {
     _exit((int)code);
+}
+
+int32_t artery_sys_raise_nofile(uint32_t target_soft) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+        return -errno;
+    }
+    rlim_t desired = (rlim_t)target_soft;
+    if (rl.rlim_max != RLIM_INFINITY && desired > rl.rlim_max) {
+        desired = rl.rlim_max;
+    }
+    if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < desired) {
+        rl.rlim_cur = desired;
+        if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+            return -errno;
+        }
+    }
+    if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > (rlim_t)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)rl.rlim_cur;
 }
 
 uint32_t artery_sys_geteuid(void) {
