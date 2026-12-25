@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
  *
  * DevTools pipe setup (pipe2(O_CLOEXEC)), WAYLAND_SOCKET relocation off fds 3/4,
- * async-signal-safe fd setup between fork and execvp, and NUL-delimited CDP I/O
+ * async-signal-safe fd setup between fork and execvpe, and NUL-delimited CDP I/O
  * for artery_shell_chromium.
  */
 #ifndef _GNU_SOURCE
@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -128,6 +129,8 @@ int artery_chromium_spawn(
     int *out_write_fd,
     int *out_read_fd)
 {
+    extern char **environ;
+
     if (binary == NULL || argv == NULL || out_pid == NULL ||
         out_write_fd == NULL || out_read_fd == NULL) {
         return -EINVAL;
@@ -147,8 +150,8 @@ int artery_chromium_spawn(
     }
 
     int moved_wayland = -1;
-    char wayland_buf[32];
-    wayland_buf[0] = '\0';
+    char *wayland_entry = NULL;
+    char **child_envp = NULL;
     if (artery_chromium_is_devtools_fd(orig_wayland_fd)) {
         moved_wayland = artery_chromium_move_wayland_socket(orig_wayland_fd);
         if (moved_wayland < 0) {
@@ -159,7 +162,50 @@ int artery_chromium_spawn(
             close(from_write);
             return -saved;
         }
-        snprintf(wayland_buf, sizeof(wayland_buf), "%d", moved_wayland);
+
+        /* Build the child environment before fork() so the child never calls
+         * setenv() (which takes malloc/environ locks) after fork(). */
+        size_t env_count = 0;
+        size_t wl_count = 0;
+        for (char **e = environ; *e != NULL; e++) {
+            env_count++;
+            if (strncmp(*e, "WAYLAND_SOCKET=", 15) == 0) {
+                wl_count++;
+            }
+        }
+
+        size_t entry_len = (size_t)snprintf(NULL, 0, "WAYLAND_SOCKET=%d", moved_wayland) + 1;
+        wayland_entry = (char *)malloc(entry_len);
+        child_envp = (char **)malloc((env_count - wl_count + 2) * sizeof(char *));
+        if (wayland_entry == NULL || child_envp == NULL) {
+            free(wayland_entry);
+            free(child_envp);
+            close(moved_wayland);
+            close(to_read);
+            close(to_write);
+            close(from_read);
+            close(from_write);
+            return -ENOMEM;
+        }
+        (void)snprintf(wayland_entry, entry_len, "WAYLAND_SOCKET=%d", moved_wayland);
+
+        size_t out_idx = 0;
+        bool added = false;
+        for (char **e = environ; *e != NULL; e++) {
+            if (strncmp(*e, "WAYLAND_SOCKET=", 15) == 0) {
+                if (!added) {
+                    child_envp[out_idx++] = wayland_entry;
+                    added = true;
+                }
+            } else {
+                child_envp[out_idx++] = *e;
+            }
+        }
+        if (!added) {
+            child_envp[out_idx++] = wayland_entry;
+        }
+        child_envp[out_idx] = NULL;
+
         /* Prevent child from inheriting the original fd 3/4 socket too. */
         (void)fcntl(orig_wayland_fd, F_SETFD, FD_CLOEXEC);
     }
@@ -167,6 +213,8 @@ int artery_chromium_spawn(
     pid_t pid = fork();
     if (pid < 0) {
         int saved = errno;
+        free(wayland_entry);
+        free(child_envp);
         if (moved_wayland >= 0) {
             close(moved_wayland);
         }
@@ -177,18 +225,17 @@ int artery_chromium_spawn(
         return -saved;
     }
     if (pid == 0) {
-        /* Child: strictly async-signal-safe before execvp. */
-        if (moved_wayland >= 0) {
-            setenv("WAYLAND_SOCKET", wayland_buf, 1);
-        }
+        /* Child: async-signal-safe fd setup only before execvpe(). */
         if (artery_chromium_enter_devtools_fds(to_read, from_write) != 0) {
             _exit(126);
         }
-        execvp(binary, argv);
+        execvpe(binary, argv, child_envp != NULL ? child_envp : environ);
         _exit(127);
     }
 
-    /* Parent: drop child ends and moved WAYLAND_SOCKET duplicate. */
+    /* Parent: release temporary env array and drop child ends / moved socket. */
+    free(wayland_entry);
+    free(child_envp);
     if (moved_wayland >= 0) {
         close(moved_wayland);
     }
