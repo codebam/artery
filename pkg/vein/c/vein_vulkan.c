@@ -87,6 +87,7 @@ typedef struct {
     VkCommandPool cmd_pool;
     VkCommandBuffer cmd_buf;
     VkCommandBuffer oneshot_cmd;
+    VkCommandBuffer saved_cmd_buf;
     VkFence oneshot_fence;
     VkCommandBuffer frame_cmds[VK_FRAME_SLOTS];
     VkFence frame_fences[VK_FRAME_SLOTS];
@@ -1747,25 +1748,43 @@ static void vk_wait_all_frames(VkCtx *c) {
 }
 
 static int run_oneshot_begin(VkCtx *c) {
+    // Preserve any active frame command buffer so a oneshot issued mid-frame
+    // (upload_shm, update_shm, import_dmabuf, upload_lut, read_pixels) cannot
+    // divert subsequent draw calls into oneshot_cmd.
+    c->saved_cmd_buf = c->cmd_buf;
     c->cmd_buf = c->oneshot_cmd;
     vkResetCommandBuffer(c->oneshot_cmd, 0);
     VkCommandBufferBeginInfo bi;
     memset(&bi, 0, sizeof(bi));
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    return (vkBeginCommandBuffer(c->oneshot_cmd, &bi) == VK_SUCCESS) ? 0 : -1;
+    if (vkBeginCommandBuffer(c->oneshot_cmd, &bi) != VK_SUCCESS) {
+        c->cmd_buf = c->saved_cmd_buf;
+        c->saved_cmd_buf = VK_NULL_HANDLE;
+        return -1;
+    }
+    return 0;
 }
 
 static int run_oneshot_end(VkCtx *c) {
-    if (vkEndCommandBuffer(c->oneshot_cmd) != VK_SUCCESS) return -1;
-    vkResetFences(c->dev, 1, &c->oneshot_fence);
-    VkSubmitInfo si;
-    memset(&si, 0, sizeof(si));
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &c->oneshot_cmd;
-    if (vkQueueSubmit(c->queue, 1, &si, c->oneshot_fence) != VK_SUCCESS) return -1;
-    return (vkWaitForFences(c->dev, 1, &c->oneshot_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) ? 0 : -1;
+    int rc = 0;
+    if (vkEndCommandBuffer(c->oneshot_cmd) != VK_SUCCESS) {
+        rc = -1;
+    } else {
+        vkResetFences(c->dev, 1, &c->oneshot_fence);
+        VkSubmitInfo si;
+        memset(&si, 0, sizeof(si));
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &c->oneshot_cmd;
+        if (vkQueueSubmit(c->queue, 1, &si, c->oneshot_fence) != VK_SUCCESS ||
+            vkWaitForFences(c->dev, 1, &c->oneshot_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            rc = -1;
+        }
+    }
+    c->cmd_buf = c->saved_cmd_buf;
+    c->saved_cmd_buf = VK_NULL_HANDLE;
+    return rc;
 }
 
 static int create_staging_buf(VkCtx *c, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *out_buf, VkDeviceMemory *out_mem) {
@@ -2683,6 +2702,22 @@ int32_t vein_vk_capture_and_blur(uint64_t ctx_id, uint64_t target_id, float x, f
     VkTargetSlot *t = get_target(c, target_id);
     if (!c || !t || !c->in_frame || fb_w <= 0 || fb_h <= 0) return -1;
 
+    // Validate the blur pipelines and allocate the descriptor set before ending
+    // the active render pass, so failure paths leave the frame cleanly intact.
+    VkPipeline pipe_blur = c->pipe_blur[t->fmt_idx];
+    VkPipeline pipe_blur_lut = c->pipe_blur_lut[t->fmt_idx];
+    if (!pipe_blur) return -1;
+
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo ai;
+    memset(&ai, 0, sizeof(ai));
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = c->desc_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = (c->has_lut && pipe_blur_lut) ? &c->dsl_tex_lut : &c->dsl_tex;
+    if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
+    c->frame_desc_dirty[c->active_frame_slot] = 1;
+
     vkCmdEndRenderPass(c->cmd_buf);
 
     VkImageMemoryBarrier bars[2];
@@ -2751,20 +2786,6 @@ int32_t vein_vk_capture_and_blur(uint64_t ctx_id, uint64_t target_id, float x, f
     push.pos_b[0] = nx0; push.pos_b[1] = ny0;  push.pos_b[2] = x / (float)fb_w; push.pos_b[3] = y / (float)fb_h;
     push.tex_a[0] = w / (float)fb_w; push.tex_a[1] = 0.0f; push.tex_a[2] = 0.0f; push.tex_a[3] = h / (float)fb_h;
     push.misc[0] = alpha;
-
-    VkPipeline pipe_blur = c->pipe_blur[t->fmt_idx];
-    VkPipeline pipe_blur_lut = c->pipe_blur_lut[t->fmt_idx];
-    if (!pipe_blur) return -1;
-
-    VkDescriptorSet ds = VK_NULL_HANDLE;
-    VkDescriptorSetAllocateInfo ai;
-    memset(&ai, 0, sizeof(ai));
-    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    ai.descriptorPool = c->desc_pool;
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = (c->has_lut && pipe_blur_lut) ? &c->dsl_tex_lut : &c->dsl_tex;
-    if (vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) return -1;
-    c->frame_desc_dirty[c->active_frame_slot] = 1;
 
     if (c->has_lut && pipe_blur_lut) {
         VkDescriptorImageInfo ii0 = { c->linear_sampler, t->capture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
