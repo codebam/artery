@@ -102,9 +102,9 @@ pub fn parse_notification_hints(mut dec: artery_dbus.TlvDecoder) -> Notification
             }
             if hints.urgency > 2u8 { hints.urgency = 2u8 }
         } else if k == "sound-file" && vsig == "s" {
-            hints.sound_file = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
+            hints.sound_file = try { dec.read_str()? } catch { std.Malformed { .. } => break }
         } else if k == "sound-name" && vsig == "s" {
-            hints.sound_name = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
+            hints.sound_name = try { dec.read_str()? } catch { std.Malformed { .. } => break }
         } else if k == "suppress-sound" {
             if vsig == "b" {
                 hints.suppress_sound = try { dec.read_bool()? } catch { std.Malformed { .. } => false }
@@ -119,12 +119,12 @@ pub fn parse_notification_hints(mut dec: artery_dbus.TlvDecoder) -> Notification
             hints.transient = try { dec.read_bool()? } catch { std.Malformed { .. } => false }
         } else if (k == "image-path" || k == "image_path") && vsig == "s" {
             hints.image_path = truncate_utf8(
-                try { dec.read_str()? } catch { std.Malformed { .. } => "" },
+                try { dec.read_str()? } catch { std.Malformed { .. } => break },
                 MAX_ART_URL,
             )
         } else if k == "desktop-entry" && vsig == "s" {
             hints.desktop_entry = truncate_utf8(
-                try { dec.read_str()? } catch { std.Malformed { .. } => "" },
+                try { dec.read_str()? } catch { std.Malformed { .. } => break },
                 MAX_APP_NAME,
             )
         } else {
@@ -141,22 +141,17 @@ pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
     let part: view str = s[..end]
     part.to_owned()
 }
+@derive(std.Default)
 pub struct NotificationService {
-    pub next_id: u32
-    pub owners: Map<u32, str>
-    pub history: Vec<NotificationRecord>
-    pub history_limit: u64
-    pub default_sound: Option<SoundSpec>
+    pub next_id: u32 = 1
+    pub owners: Map<u32, str> = Map.new()
+    pub history: Vec<NotificationRecord> = []
+    pub history_limit: u64 = 0
+    pub default_sound: Option<SoundSpec> = .None
 }
 
 pub fn NotificationService.new(history_limit: u64) -> NotificationService {
-    NotificationService {
-        next_id: 1,
-        owners: Map.new(),
-        history: [],
-        history_limit,
-        default_sound: .None,
-    }
+    NotificationService { history_limit }
 }
 
 /// Server capabilities advertised by `GetCapabilities`.
@@ -242,7 +237,7 @@ pub fn NotificationService.notify_at(
     sender: Option<str>,
     now_ms: u64,
 ) -> (u32, Option<SoundSpec>) {
-    let id = svc.resolve_id(replaces_id, sender.clone())
+    let id = svc.resolve_id(replaces_id, sender)
     if sender is .Some(owner) {
         if svc.owners.len() >= MAX_OWNERS && !svc.owners.contains(id) {
             svc.owners.clear()
@@ -293,20 +288,26 @@ pub fn NotificationService.notify_at(
     }
 
     if !transient && svc.history_limit > 0 {
-        let replaced = false
-        for idx in 0..svc.history.len() {
+        let replaced = for idx in 0..svc.history.len() {
             if svc.history[idx].id == id {
                 svc.history[idx] = rec.clone()
-                replaced = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !replaced {
             svc.history.push(rec)
-            while svc.history.len() > svc.history_limit {
-                let evicted_id = svc.history[0].id
-                let _ = svc.owners.remove(evicted_id)
-                let _ = try { let _r = svc.history.remove(0)? } catch { std.NotFound { .. } => {} }
+            if svc.history.len() > svc.history_limit {
+                let drop_n = svc.history.len() - svc.history_limit
+                for ev in 0..drop_n {
+                    let _ = svc.owners.remove(svc.history[ev].id)
+                }
+                let kept: Vec<NotificationRecord> = []
+                for idx in drop_n..svc.history.len() {
+                    kept.push(svc.history[idx].clone())
+                }
+                svc.history = move kept
             }
         }
     }
@@ -411,7 +412,7 @@ pub fn NotificationService.handle_call(
         let reply = artery_dbus.TlvEncoder.new()
         let caps = svc.capabilities()
         reply.push_str_array(caps.view_of())
-        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+        let _ = conn.send_reply(msg.sender, msg.serial, reply)?
         return .None
     }
     if msg.member == "GetServerInformation" {
@@ -421,7 +422,7 @@ pub fn NotificationService.handle_call(
         reply.push_str(vendor)
         reply.push_str(version)
         reply.push_str(spec)
-        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+        let _ = conn.send_reply(msg.sender, msg.serial, reply)?
         return .None
     }
     if msg.member == "CloseNotification" {
@@ -431,19 +432,19 @@ pub fn NotificationService.handle_call(
         let closed = svc.close_notification(id, .Some(msg.sender.clone()))
         if closed && owner_opt is .Some(owner) {
             let sig = encode_notification_closed(id, .ByRequest)
-            let _ = try { let _r = conn.emit_signal(owner, NOTIFY_PATH, NOTIFY_IFACE, "NotificationClosed", sig)?; } catch { std.Malformed { .. } => {} }
+            let _ = conn.emit_signal(owner, NOTIFY_PATH, NOTIFY_IFACE, "NotificationClosed", sig)?
         }
         let reply = artery_dbus.TlvEncoder.new()
-        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+        let _ = conn.send_reply(msg.sender, msg.serial, reply)?
         return .None
     }
     if msg.member == "Notify" {
         let dec = artery_dbus.TlvDecoder.new(msg.body.clone())
-        let app_name = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
-        let replaces_id = try { dec.read_u32()? } catch { std.Malformed { .. } => 0 }
-        let app_icon = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
-        let summary = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
-        let body = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
+        let app_name = dec.read_str()?
+        let replaces_id = dec.read_u32()?
+        let app_icon = dec.read_str()?
+        let summary = dec.read_str()?
+        let body = dec.read_str()?
         let actions: Vec<str> = []
         let acount = try { dec.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
         for _ in 0..acount.to_u64() {
@@ -472,18 +473,14 @@ pub fn NotificationService.handle_call(
         )
         let reply = artery_dbus.TlvEncoder.new()
         reply.push_u32(id)
-        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+        let _ = conn.send_reply(msg.sender, msg.serial, reply)?
         return sound
     }
-    let _ = try {
-        let _r = conn.send_error(
-            msg.sender,
-            msg.serial,
-            "org.freedesktop.DBus.Error.UnknownMethod",
-            "unknown method",
-        )?;
-    } catch {
-        std.Malformed { .. } => {}
-    }
+    let _ = conn.send_error(
+        msg.sender,
+        msg.serial,
+        "org.freedesktop.DBus.Error.UnknownMethod",
+        "unknown method",
+    )?
     .None
 }

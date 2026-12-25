@@ -8,7 +8,7 @@ pub const AI_REQUEST_TIMEOUT_MS: u64 = 15000
 pub const MAX_AI_HTTP_BODY: u64 = 1_048_576
 pub const MAX_AI_CREDENTIAL_BYTES: u64 = 1_048_576
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name)
 pub enum AiProvider {
     Claude
     Openai
@@ -16,11 +16,7 @@ pub enum AiProvider {
 }
 
 pub fn AiProvider.name(p: AiProvider) -> str {
-    match p {
-        .Claude => "claude",
-        .Openai => "openai",
-        .Openrouter => "openrouter",
-    }
+    std.Name.name(p)
 }
 
 pub fn AiProvider.usage_url(p: AiProvider) -> str {
@@ -51,10 +47,47 @@ pub struct AiUsageSample {
     pub label: str
 }
 
+@derive(Copy, std.Json)
+priv struct ClaudeWindow {
+    pub utilization: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct ClaudeUsage {
+    pub five_hour: Option<ClaudeWindow> = .None
+    pub seven_day: Option<ClaudeWindow> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct OpenaiWindow {
+    pub used_percent: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct OpenaiRateLimit {
+    pub primary_window: Option<OpenaiWindow> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct OpenaiUsage {
+    pub rate_limit: Option<OpenaiRateLimit> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct OpenrouterCredits {
+    pub total_credits: Option<f64> = .None
+    pub total_usage: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct OpenrouterUsage {
+    pub data: Option<OpenrouterCredits> = .None
+}
+
 /// Safely read a bounded credential file (refuses files > 1 MiB).
 pub fn read_bounded_credential(path: str) -> Option<str> needs { std.sys.Fs } {
     if in_pseudo_filesystem(path) { return .None }
-    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
     if bytes.len() > MAX_AI_CREDENTIAL_BYTES { return .None }
     try { Option<str>.Some(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => Option<str>.None }
 }
@@ -62,36 +95,26 @@ pub fn read_bounded_credential(path: str) -> Option<str> needs { std.sys.Fs } {
 /// Parse normalized usage percentages or credit balances from a provider JSON body.
 pub fn parse_ai_usage(provider: AiProvider, body: str) -> Option<AiUsageSample> {
     if body.len() > MAX_AI_HTTP_BODY { return .None }
-    let c = std.json.Cursor.new(body)
     match provider {
         .Claude => {
-            let pct: Option<f64> = try {
-                let fh = c.field("five_hour")?
-                .Some(fh.field("utilization")?.as_f64()?)
-            } catch {
-                std.json.Bad { .. } => .None,
-            }
-            let sec: Option<f64> = try {
-                let sd = c.field("seven_day")?
-                .Some(sd.field("utilization")?.as_f64()?)
-            } catch {
-                std.json.Bad { .. } => .None,
+            let parsed = std.json.decode<ClaudeUsage>(body) catch {
+                std.json.Bad { .. } => return .None,
             }
             .Some(AiUsageSample {
                 provider: provider.name(),
-                primary_pct: pct,
-                secondary_pct: sec,
+                primary_pct: match parsed.five_hour { .Some(w) => w.utilization, .None => .None },
+                secondary_pct: match parsed.seven_day { .Some(w) => w.utilization, .None => .None },
                 remaining_usd: .None,
                 label: "Claude",
             })
         }
         .Openai => {
-            let pct: Option<f64> = try {
-                let rl = c.field("rate_limit")?
-                let pw = rl.field("primary_window")?
-                .Some(pw.field("used_percent")?.as_f64()?)
-            } catch {
-                std.json.Bad { .. } => .None,
+            let parsed = std.json.decode<OpenaiUsage>(body) catch {
+                std.json.Bad { .. } => return .None,
+            }
+            let pct: Option<f64> = match parsed.rate_limit {
+                .Some(rl) => match rl.primary_window { .Some(pw) => pw.used_percent, .None => .None },
+                .None => .None,
             }
             .Some(AiUsageSample {
                 provider: provider.name(),
@@ -102,13 +125,15 @@ pub fn parse_ai_usage(provider: AiProvider, body: str) -> Option<AiUsageSample> 
             })
         }
         .Openrouter => {
-            let rem: Option<f64> = try {
-                let data = c.field("data")?
-                let total = data.field("total_credits")?.as_f64()?
-                let used = data.field("total_usage")?.as_f64()?
-                .Some(total - used)
-            } catch {
-                std.json.Bad { .. } => .None,
+            let parsed = std.json.decode<OpenrouterUsage>(body) catch {
+                std.json.Bad { .. } => return .None,
+            }
+            let rem: Option<f64> = match parsed.data {
+                .Some(d) => match (d.total_credits, d.total_usage) {
+                    (.Some(total), .Some(used)) => .Some(total - used),
+                    _ => .None,
+                },
+                .None => .None,
             }
             .Some(AiUsageSample {
                 provider: provider.name(),
