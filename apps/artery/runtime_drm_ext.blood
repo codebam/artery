@@ -4,7 +4,7 @@
 /// apply, and non-desktop VR headset DRM leasing.
 namespace artery.runtime_drm_ext
 
-priv fn transform_i32_to_str(t: i32) -> str {
+pub fn transform_i32_to_str(t: i32) -> str {
     let tr: artery_ipc.Transform = match t {
         1i32 => .Rot90
         2i32 => .Rot180
@@ -18,7 +18,7 @@ priv fn transform_i32_to_str(t: i32) -> str {
     tr.wire_name()
 }
 
-priv fn transform_str_to_u32(s: str) -> u32 {
+pub fn transform_str_to_u32(s: str) -> u32 {
     match s {
         "90" => 1u32
         "180" => 2u32
@@ -29,6 +29,57 @@ priv fn transform_str_to_u32(s: str) -> u32 {
         "flipped-270" => 7u32
         _ => 0u32
     }
+}
+
+/// Whether a `wl_output.transform` / wlr transform code (0..7) swaps width and height.
+pub fn transform_swaps_axes(t: i32) -> bool {
+    match t {
+        1i32 | 3i32 | 5i32 | 7i32 => true
+        _ => false
+    }
+}
+
+/// Pure logical-size calculation from physical mode dimensions, fractional scale,
+/// and wlr/wl transform (0..7). Preserves fractional scale and swaps axes for
+/// 90/270-degree transforms (including flipped-90/flipped-270).
+pub fn output_logical_size(width: i32, height: i32, scale: f64, transform: i32) -> (i32, i32) {
+    let s = if scale > 0.0 && !scale.is_nan() && !scale.is_infinite() { scale } else { 1.0 }
+    let raw_w = if transform_swaps_axes(transform) { height } else { width }
+    let raw_h = if transform_swaps_axes(transform) { width } else { height }
+    let lw = std.num.max(1i32, (raw_w.to_f64() / s).round().to_i32())
+    let lh = std.num.max(1i32, (raw_h.to_f64() / s).round().to_i32())
+    (lw, lh)
+}
+
+/// Pure lookup of the kernel connector mode index matching `width`/`height` and
+/// `refresh_mhz` (mHz). Prefers an exact refresh match; when `refresh_mhz <= 0` or
+/// the exact refresh is unavailable, falls back to the highest-refresh mode at
+/// that resolution. Returns `.None` when the resolution is not listed.
+pub fn find_drm_mode_index(modes: [vein.backend.DrmMode], width: i32, height: i32, refresh_mhz: i32) -> Option<u64> {
+    if width <= 0i32 || height <= 0i32 {
+        return .None
+    }
+    let w = width.to_u32()
+    let h = height.to_u32()
+    if refresh_mhz > 0i32 {
+        let req_r = refresh_mhz.to_u32()
+        for i in 0..modes.len() {
+            let m = modes[i]
+            if m.width == w && m.height == h && m.refresh_mhz == req_r {
+                return .Some(i)
+            }
+        }
+    }
+    let best: Option<u64> = .None
+    let best_r: u32 = 0u32
+    for i in 0..modes.len() {
+        let m = modes[i]
+        if m.width == w && m.height == h && m.refresh_mhz >= best_r {
+            best = .Some(i)
+            best_r = m.refresh_mhz
+        }
+    }
+    best
 }
 
 /// Poll udev monitor for DRM connector hotplug events, re-enumerate connectors
@@ -379,12 +430,13 @@ pub fn poll_drm_flips(
 }
 
 /// Drain pending `zwlr_output_management_v1` apply requests, update matching
-/// `rt.space.outputs` and `state.outputs.list` entries, broadcast `output.layout`,
-/// and schedule a redraw.
+/// `rt.space.outputs`, `rt.drm_outputs`, and `state.outputs.list` entries,
+/// queue guarded DRM VRR/power changes, broadcast `output.layout`, and
+/// schedule a redraw.
 pub fn apply_wlr_output_configs(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
-) needs { vein.VeinSys, artery.sys.ArterySys } {
+) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     if rt.handlers.output_mgmt.pending_output_configs.is_empty() {
         return
     }
@@ -399,11 +451,12 @@ pub fn apply_wlr_output_configs(
                 rt.space.outputs[oi].power_on = cfg.enabled
                 rt.space.outputs[oi].x = cfg.x
                 rt.space.outputs[oi].y = cfg.y
-                if cfg.scale > 0.0 && !cfg.scale.is_nan() {
+                if cfg.scale > 0.0 && !cfg.scale.is_nan() && !cfg.scale.is_infinite() {
                     let int_sc = std.num.max(1i32, cfg.scale.round().to_i32())
                     rt.space.outputs[oi].scale = int_sc
                     rt.space.outputs[oi].fractional_scale_120 = std.num.max(120u32, (cfg.scale * 120.0).round().to_u32())
                     vein.VeinSys.wl_set_output_scale(rt.display.handle, cfg.output_id, int_sc)
+                    rt.last_synced_output_scales.insert(cfg.output_id, int_sc)
                 }
                 if cfg.transform >= 0i32 && cfg.transform <= 7i32 {
                     rt.space.outputs[oi].transform = cfg.transform.to_u32()
@@ -428,7 +481,14 @@ pub fn apply_wlr_output_configs(
                     }
                 }
                 // Preserve layer-shell exclusive zones by recomputing layout instead of resetting usable_rect.
-                let (lw, lh) = rt.space.outputs[oi].logical_size()
+                // Lock surfaces use the fractional-scale and transform-aware logical size.
+                let pm = rt.space.outputs[oi].physical_mode()
+                let eff_scale = if cfg.scale > 0.0 && !cfg.scale.is_nan() && !cfg.scale.is_infinite() {
+                    cfg.scale
+                } else {
+                    rt.space.outputs[oi].fractional_scale_120.to_f64() / 120.0
+                }
+                let (lw, lh) = output_logical_size(pm.width, pm.height, eff_scale, rt.space.outputs[oi].transform.to_i32())
                 rt.space.outputs[oi].emit_changes()
                 rt.handlers.session_lock.reconfigure_for_output(
                     cfg.output_id,
@@ -444,6 +504,60 @@ pub fn apply_wlr_output_configs(
             {
                 rt.drm_outputs[doi].tearing_fail_strikes = 0u32
                 rt.drm_outputs[doi].tearing_disabled = false
+                if rt.drm_outputs[doi].output_id == 0u64 {
+                    rt.drm_outputs[doi].output_id = cfg.output_id
+                }
+                // DrmOutputSlot x/y are unsigned scanout coordinates; clamp negative logical positions.
+                let nx = std.num.max(cfg.x, 0i32).to_u32()
+                let ny = std.num.max(cfg.y, 0i32).to_u32()
+                if rt.drm_outputs[doi].x != nx || rt.drm_outputs[doi].y != ny {
+                    rt.drm_outputs[doi].x = nx
+                    rt.drm_outputs[doi].y = ny
+                    rt.drm_outputs[doi].dirty = true
+                }
+                if cfg.width > 0i32 && cfg.height > 0i32 {
+                    if rt.drm is .Some(d) {
+                        // mode_idx indexes the kernel connector mode list used by present_fb/dumb modesets.
+                        let hw_modes = d.connector_modes(rt.drm_outputs[doi].connector_id)
+                        if find_drm_mode_index(hw_modes.view_of(), cfg.width, cfg.height, cfg.refresh_mhz) is .Some(mi) {
+                            let hm = hw_modes[mi]
+                            let r_mhz = if hm.refresh_mhz > 0u32 { hm.refresh_mhz.to_i32() } else { 60000i32 }
+                            let mode_idx_u = mi.to_u32()
+                            if rt.drm_outputs[doi].mode_idx != mode_idx_u
+                                || rt.drm_outputs[doi].width != hm.width
+                                || rt.drm_outputs[doi].height != hm.height
+                                || rt.drm_outputs[doi].refresh_mhz != r_mhz
+                            {
+                                rt.drm_outputs[doi].mode_idx = mode_idx_u
+                                rt.drm_outputs[doi].width = hm.width
+                                rt.drm_outputs[doi].height = hm.height
+                                rt.drm_outputs[doi].refresh_mhz = r_mhz
+                                rt.drm_outputs[doi].dirty = true
+                                rt.drm_outputs[doi].active_direct_fb = 0u32
+                                rt.drm_outputs[doi].pending_direct_fb = 0u32
+                                if rt.drm_outputs[doi].dpms_on && rt.drm_outputs[doi].hdr_active {
+                                    state.queue_drm_hdr(rt.drm_outputs[doi].name.clone(), true)
+                                }
+                            }
+                        }
+                    } else {
+                        // Without an open DRM fd (headless/tests), mirror requested geometry onto the slot.
+                        let w = cfg.width.to_u32()
+                        let h = cfg.height.to_u32()
+                        let r_mhz = if cfg.refresh_mhz > 0i32 { cfg.refresh_mhz } else { rt.drm_outputs[doi].refresh_mhz }
+                        if rt.drm_outputs[doi].width != w || rt.drm_outputs[doi].height != h || rt.drm_outputs[doi].refresh_mhz != r_mhz {
+                            rt.drm_outputs[doi].width = w
+                            rt.drm_outputs[doi].height = h
+                            rt.drm_outputs[doi].refresh_mhz = r_mhz
+                            rt.drm_outputs[doi].dirty = true
+                        }
+                    }
+                }
+                // VRR/HDR hardware queues must not run while the connector is DPMS off;
+                // DPMS-on / power-on reapply handles deferred hardware state.
+                if rt.drm_outputs[doi].dpms_on && cfg.adaptive_sync is .Some(as_on) {
+                    state.queue_drm_vrr(rt.drm_outputs[doi].name.clone(), as_on)
+                }
             }
         }
         let state_idx: Option<u64> = if !matched_name.is_empty() {
@@ -457,7 +571,7 @@ pub fn apply_wlr_output_configs(
             state.outputs.list[idx].power = cfg.enabled
             state.outputs.list[idx].x = cfg.x
             state.outputs.list[idx].y = cfg.y
-            if cfg.scale > 0.0 && !cfg.scale.is_nan() {
+            if cfg.scale > 0.0 && !cfg.scale.is_nan() && !cfg.scale.is_infinite() {
                 state.outputs.list[idx].scale = cfg.scale
             }
             if cfg.transform >= 0i32 && cfg.transform <= 7i32 {
