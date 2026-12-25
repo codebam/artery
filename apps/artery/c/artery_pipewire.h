@@ -58,6 +58,21 @@ uint32_t artery_pw_video_node_id(ArteryPwVideo *v);
 // Update active crop region (attached via SPA_META_VideoCrop on queued frames).
 void artery_pw_video_set_crop(ArteryPwVideo *v, int32_t x, int32_t y, int32_t w, int32_t h);
 
+// Update cursor metadata attached via SPA_META_Cursor on queued frames.
+// When bgra is non-NULL with cw/ch > 0, caches the cursor bitmap (BGRA8888, up to 128x128).
+// Passing bgra=NULL updates position/hotspot/visibility while preserving the cached bitmap.
+void artery_pw_video_set_cursor(
+    ArteryPwVideo *v,
+    int32_t x,
+    int32_t y,
+    int32_t hot_x,
+    int32_t hot_y,
+    int32_t visible,
+    const uint8_t *bgra,
+    uint32_t cw,
+    uint32_t ch
+);
+
 // Queue one SHM ARGB/XRGB frame with optional damage rects.
 // Returns 0 on success, 1 if no buffer available, <0 on error.
 int32_t artery_pw_video_push_shm(

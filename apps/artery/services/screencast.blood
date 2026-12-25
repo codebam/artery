@@ -9,6 +9,13 @@ pub const SCREENCAST_IFACE: str = "org.freedesktop.impl.portal.ScreenCast"
 pub const REMOTE_DESKTOP_IFACE: str = "org.freedesktop.impl.portal.RemoteDesktop"
 pub const PORTAL_FRONTEND_NAME: str = "org.freedesktop.portal.Desktop"
 
+pub const SCREENCAST_PORTAL_VERSION: u32 = 4u32
+pub const REMOTE_DESKTOP_PORTAL_VERSION: u32 = 2u32
+pub const CURSOR_MODE_HIDDEN: u32 = 1u32
+pub const CURSOR_MODE_EMBEDDED: u32 = 2u32
+pub const CURSOR_MODE_METADATA: u32 = 4u32
+pub const AVAILABLE_CURSOR_MODES: u32 = CURSOR_MODE_EMBEDDED | CURSOR_MODE_METADATA
+
 pub const RESTORE_VENDOR: str = "viewport"
 pub const RESTORE_VERSION: u32 = 2
 pub const REMEMBERED_LIMIT: u64 = 32
@@ -24,12 +31,54 @@ pub const SOURCE_WINDOW: u32 = 2
 pub const SOURCE_VIRTUAL: u32 = 4
 
 /// Remembered screen-share source (never used for RemoteDesktop input grants).
+@derive(std.Json)
 pub struct RememberedSource {
     pub vendor: str
     pub version: u32
     pub app_id: str
     pub source_type: u32
     pub target_name: str
+}
+
+/// Pending shell consent prompt for `RemoteDesktop.Start`.
+pub struct PendingRemoteConsent {
+    pub req_path: str
+    pub session_handle: str
+    pub app_id: str
+    pub devices: u32
+    pub clipboard_requested: bool
+    pub sources_selected: bool
+    pub source_types: u32
+}
+
+/// Serialize valid restore tokens to JSON for persistence.
+pub fn serialize_restore_tokens_json(tokens: [RememberedSource]) -> str {
+    let valid: Vec<RememberedSource> = []
+    for t in tokens {
+        if valid_restore_token(t) {
+            if valid.len() >= REMEMBERED_LIMIT {
+                let _ = try { let _r = valid.remove(0)? } catch { std.NotFound { .. } => {} }
+            }
+            valid.push(t.clone())
+        }
+    }
+    std.json.encode(valid)
+}
+
+/// Parse restore tokens from JSON, filtering invalid vendor/version/empty targets and capping at `REMEMBERED_LIMIT`.
+pub fn parse_restore_tokens_json(raw: str) -> Vec<RememberedSource> {
+    let parsed: Vec<RememberedSource> = try {
+        std.json.decode<Vec<RememberedSource>>(raw)?
+    } catch {
+        std.json.Bad { .. } => return [],
+    }
+    let out: Vec<RememberedSource> = []
+    for t in parsed {
+        if valid_restore_token(t) && out.len() < REMEMBERED_LIMIT {
+            out.push(t.clone())
+        }
+    }
+    out
 }
 
 /// Validate that restore data was signed by this compositor and version.
@@ -78,6 +127,9 @@ pub struct PortalSession {
     pub started: bool
     pub eis_connected: bool
     pub pw_node_id: u32
+    pub cursor_mode: u32 = CURSOR_MODE_EMBEDDED
+    pub persist_mode: u32 = 0u32
+    pub restore_token: str = ""
 }
 
 /// Active PipeWire screencast stream handle wrapping `ArteryPwSys`.
@@ -167,7 +219,9 @@ pub fn ScreencastStream.destroy(mut s: ScreencastStream) needs { ArteryPwSys } {
 pub struct ScreencastPortal {
     pub sessions: Map<str, PortalSession>
     pub remembered: Vec<RememberedSource>
+    pub pending_consents: Vec<PendingRemoteConsent> = []
     pub shell_live: bool
+    pub locked: bool = false
     pub frontend_owner: str
 }
 
@@ -175,9 +229,35 @@ pub fn ScreencastPortal.new(shell_live: bool) -> ScreencastPortal {
     ScreencastPortal {
         sessions: Map.new(),
         remembered: [],
+        pending_consents: [],
         shell_live,
+        locked: false,
         frontend_owner: "",
     }
+}
+
+pub fn ScreencastPortal.set_locked(mut p: ScreencastPortal, locked: bool) {
+    p.locked = locked
+}
+
+pub fn ScreencastPortal.remember_source(mut p: ScreencastPortal, r: RememberedSource) -> bool {
+    if !valid_restore_token(r) {
+        return false
+    }
+    let idx: u64 = 0
+    while idx < p.remembered.len() {
+        let cur = p.remembered[idx]
+        if cur.app_id == r.app_id && cur.target_name == r.target_name && cur.source_type == r.source_type {
+            let _ = try { let _x = p.remembered.remove(idx)? } catch { std.NotFound { .. } => {} }
+        } else {
+            idx += 1
+        }
+    }
+    while p.remembered.len() >= REMEMBERED_LIMIT {
+        let _ = try { let _x = p.remembered.remove(0)? } catch { std.NotFound { .. } => {} }
+    }
+    p.remembered.push(r.clone())
+    true
 }
 
 pub fn ScreencastPortal.is_frontend(p: ScreencastPortal, sender: str) -> bool {
@@ -194,6 +274,7 @@ pub fn ScreencastPortal.create_session(
     if !p.sessions.contains_str(path) && p.sessions.len() >= MAX_CAST_SESSIONS {
         return .Err("too many portal sessions")
     }
+    p.pending_consents.retain { c => c.session_handle != path }
     p.sessions.insert(path.clone(), PortalSession {
         path: path.clone(),
         app_id: app_id.clone(),
@@ -208,8 +289,28 @@ pub fn ScreencastPortal.create_session(
         started: false,
         eis_connected: false,
         pw_node_id: 0,
+        cursor_mode: CURSOR_MODE_EMBEDDED,
+        persist_mode: 0u32,
+        restore_token: "",
     })
     .Ok(())
+}
+
+pub fn ScreencastPortal.close_session(
+    mut p: ScreencastPortal,
+    path: str,
+    sender: str,
+) -> Result<bool, str> {
+    let .Some(s) = p.sessions.get_view(path) else {
+        return .Ok(false)
+    }
+    let authorized = s.owner.is_empty() || s.owner == sender || p.is_frontend(sender)
+    if !authorized {
+        return .Err("caller does not own session")
+    }
+    p.pending_consents.retain { c => c.session_handle != path }
+    let _ = p.sessions.remove(path)
+    .Ok(true)
 }
 
 pub fn ScreencastPortal.select_sources(
@@ -217,14 +318,48 @@ pub fn ScreencastPortal.select_sources(
     path: str,
     types: u32,
 ) -> Result<(), str> {
+    p.select_sources_with_options(path, types, CURSOR_MODE_EMBEDDED, 0u32, "")
+}
+
+pub fn ScreencastPortal.select_sources_with_options(
+    mut p: ScreencastPortal,
+    path: str,
+    types: u32,
+    cursor_mode: u32,
+    persist_mode: u32,
+    restore_token: str,
+) -> Result<(), str> {
     let .Some(s) = p.sessions.get_cloned(path) else {
         return .Err("unknown session")
     }
     if s.started { return .Err("session already started") }
+    let effective_cursor = if cursor_mode == CURSOR_MODE_HIDDEN
+        || cursor_mode == CURSOR_MODE_EMBEDDED
+        || cursor_mode == CURSOR_MODE_METADATA
+    {
+        cursor_mode
+    } else {
+        CURSOR_MODE_EMBEDDED
+    }
     s.sources_selected = true
     s.source_types = types
+    s.cursor_mode = effective_cursor
+    s.persist_mode = persist_mode
+    s.restore_token = restore_token.clone()
     p.sessions.insert(path.clone(), s)
     .Ok(())
+}
+
+pub fn ScreencastPortal.request_clipboard(mut p: ScreencastPortal, path: str) -> bool {
+    let .Some(s) = p.sessions.get_cloned(path) else {
+        return false
+    }
+    if !s.remote || s.started {
+        return false
+    }
+    s.clipboard_requested = true
+    p.sessions.insert(path.clone(), s)
+    true
 }
 
 pub fn ScreencastPortal.select_devices(
@@ -243,6 +378,80 @@ pub fn ScreencastPortal.select_devices(
     .Ok(())
 }
 
+/// Queue a shell consent prompt for `RemoteDesktop.Start`; fails closed when headless or locked.
+pub fn ScreencastPortal.request_start(
+    mut p: ScreencastPortal,
+    req_path: str,
+    path: str,
+    app_id: str,
+) -> Result<PendingRemoteConsent, str> {
+    let .Some(s) = p.sessions.get_view(path) else {
+        return .Err("unknown session")
+    }
+    if s.started { return .Err("session already started") }
+    if s.remote && (!p.shell_live || p.locked) {
+        return .Err("shell unavailable or session locked")
+    }
+    let offered = shape_grant(s.wanted_devices, s.sources_selected)
+    let consent = PendingRemoteConsent {
+        req_path: req_path.clone(),
+        session_handle: path.clone(),
+        app_id: if app_id.is_empty() { s.app_id.clone() } else { app_id.clone() },
+        devices: offered,
+        clipboard_requested: s.clipboard_requested,
+        sources_selected: s.sources_selected,
+        source_types: s.source_types,
+    }
+    p.pending_consents.retain { c => c.req_path != req_path && c.session_handle != path }
+    p.pending_consents.push(consent.clone())
+    .Ok(consent)
+}
+
+/// Resolve a queued `remote_desktop.consent` prompt from the shell.
+/// Returns `(session_handle, response_code, granted_devices, clipboard_enabled)`.
+pub fn ScreencastPortal.resolve_remote_consent(
+    mut p: ScreencastPortal,
+    req_path: str,
+    allow: bool,
+    user_granted_devices: u32,
+    clipboard_allowed: bool,
+    pw_node_id: u32,
+) -> Result<(str, u32, u32, bool), str> {
+    let found_idx: Option<u64> = .None
+    for i in 0..p.pending_consents.len() {
+        if p.pending_consents[i].req_path == req_path {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return .Err("unknown consent request")
+    }
+    let consent = try { p.pending_consents.remove(idx)? } catch { std.NotFound { .. } => return .Err("consent disappeared") }
+    let path = consent.session_handle.clone()
+    if !allow || !p.shell_live || p.locked {
+        return .Ok((path, PORTAL_RESPONSE_CANCELLED, 0u32, false))
+    }
+    let .Some(s) = p.sessions.get_cloned(path) else {
+        return .Ok((path, PORTAL_RESPONSE_FAILED, 0u32, false))
+    }
+    if s.started {
+        return .Ok((path, PORTAL_RESPONSE_FAILED, 0u32, false))
+    }
+    let offered = shape_grant(s.wanted_devices, s.sources_selected)
+    let granted = offered & user_granted_devices & ALL_DEVICES
+    if granted == 0 && !s.sources_selected {
+        return .Ok((path, PORTAL_RESPONSE_CANCELLED, 0u32, false))
+    }
+    let clip = s.clipboard_requested && clipboard_allowed && granted != 0
+    s.granted_devices = granted
+    s.clipboard_granted = clip
+    s.pw_node_id = pw_node_id
+    s.started = true
+    p.sessions.insert(path.clone(), s)
+    .Ok((path, PORTAL_RESPONSE_SUCCESS, granted, clip))
+}
+
 /// Start a ScreenCast or RemoteDesktop session.
 /// RemoteDesktop ALWAYS fails closed when `shell_live` is false and NEVER restores from a token.
 pub fn ScreencastPortal.start(
@@ -256,7 +465,7 @@ pub fn ScreencastPortal.start(
     }
     if s.started { return PORTAL_RESPONSE_FAILED }
     if s.remote {
-        if !p.shell_live {
+        if !p.shell_live || p.locked {
             return PORTAL_RESPONSE_FAILED
         }
         let offered = shape_grant(s.wanted_devices, s.sources_selected)
@@ -276,19 +485,22 @@ pub fn ScreencastPortal.start(
 }
 
 /// Authorize `ConnectToEIS` and record the live EIS socket handoff.
-/// Fails closed if session is not started, shell is not live, or no device was granted.
+/// Fails closed if session is not started, shell is not live, locked, already connected, or no device was granted.
 pub fn ScreencastPortal.connect_to_eis(
     mut p: ScreencastPortal,
     path: str,
 ) -> Result<u32, str> {
-    if !p.shell_live {
-        return .Err("shell unavailable: refusing EIS handoff")
+    if !p.shell_live || p.locked {
+        return .Err("shell unavailable or locked: refusing EIS handoff")
     }
     let .Some(s) = p.sessions.get_cloned(path) else {
         return .Err("unknown session")
     }
     if !s.remote || !s.started {
         return .Err("session not started for RemoteDesktop")
+    }
+    if s.eis_connected {
+        return .Err("EIS connection already active for session")
     }
     if s.granted_devices == 0 {
         return .Err("no devices granted")
@@ -297,6 +509,165 @@ pub fn ScreencastPortal.connect_to_eis(
     s.eis_connected = true
     p.sessions.insert(path.clone(), s)
     .Ok(granted)
+}
+
+pub fn ScreencastPortal.disconnect_eis(mut p: ScreencastPortal, path: str) -> bool {
+    let .Some(s) = p.sessions.get_cloned(path) else {
+        return false
+    }
+    if !s.eis_connected { return false }
+    s.eis_connected = false
+    p.sessions.insert(path.clone(), s)
+    true
+}
+
+priv fn ScreencastPortal.check_notify_cap(
+    p: ScreencastPortal,
+    path: str,
+    required_device: u32,
+) -> Result<(), str> {
+    if p.locked {
+        return .Err("session locked")
+    }
+    let .Some(s) = p.sessions.get_view(path) else {
+        return .Err("unknown session")
+    }
+    if !s.remote || !s.started {
+        return .Err("session not started for RemoteDesktop")
+    }
+    if (s.granted_devices & required_device) == 0 {
+        return .Err("device capability not granted")
+    }
+    .Ok(())
+}
+
+// Validation gates for all 10 org.freedesktop.impl.portal.RemoteDesktop Notify* methods.
+
+pub fn ScreencastPortal.validate_notify_pointer_motion(
+    p: ScreencastPortal,
+    path: str,
+    dx: f64,
+    dy: f64,
+) -> Result<(), str> {
+    p.check_notify_cap(path, DEVICE_POINTER)?
+    if !is_finite_coord(dx, dy) { return .Err("non-finite pointer motion") }
+    .Ok(())
+}
+
+pub fn ScreencastPortal.validate_notify_pointer_motion_absolute(
+    p: ScreencastPortal,
+    path: str,
+    stream_id: u32,
+    x: f64,
+    y: f64,
+) -> Result<(), str> {
+    let _ = stream_id
+    p.check_notify_cap(path, DEVICE_POINTER)?
+    if !is_finite_coord(x, y) || x < 0.0 || y < 0.0 {
+        return .Err("invalid absolute pointer coordinates")
+    }
+    .Ok(())
+}
+
+pub fn ScreencastPortal.validate_notify_pointer_button(
+    p: ScreencastPortal,
+    path: str,
+    button: i32,
+    state: u32,
+) -> Result<(), str> {
+    let _ = button
+    p.check_notify_cap(path, DEVICE_POINTER)?
+    if state > 1u32 { return .Err("invalid button state") }
+    .Ok(())
+}
+
+pub fn ScreencastPortal.validate_notify_pointer_axis(
+    p: ScreencastPortal,
+    path: str,
+    dx: f64,
+    dy: f64,
+) -> Result<(), str> {
+    p.check_notify_cap(path, DEVICE_POINTER)?
+    if !is_finite_coord(dx, dy) { return .Err("non-finite pointer axis") }
+    .Ok(())
+}
+
+pub fn ScreencastPortal.validate_notify_pointer_axis_discrete(
+    p: ScreencastPortal,
+    path: str,
+    axis: u32,
+    steps: i32,
+) -> Result<(), str> {
+    let _ = steps
+    p.check_notify_cap(path, DEVICE_POINTER)?
+    if axis > 1u32 { return .Err("invalid pointer axis") }
+    .Ok(())
+}
+
+pub fn ScreencastPortal.validate_notify_keyboard_keycode(
+    p: ScreencastPortal,
+    path: str,
+    keycode: i32,
+    state: u32,
+) -> Result<(), str> {
+    p.check_notify_cap(path, DEVICE_KEYBOARD)?
+    if keycode < 0i32 || state > 1u32 { return .Err("invalid keycode event") }
+    .Ok(())
+}
+
+pub fn ScreencastPortal.validate_notify_keyboard_keysym(
+    p: ScreencastPortal,
+    path: str,
+    keysym: i32,
+    state: u32,
+) -> Result<(), str> {
+    let _ = keysym
+    p.check_notify_cap(path, DEVICE_KEYBOARD)?
+    if state > 1u32 { return .Err("invalid keysym event") }
+    .Ok(())
+}
+
+pub fn ScreencastPortal.validate_notify_touch_down(
+    p: ScreencastPortal,
+    path: str,
+    stream_id: u32,
+    slot: u32,
+    x: f64,
+    y: f64,
+) -> Result<(), str> {
+    let _ = stream_id
+    let _ = slot
+    p.check_notify_cap(path, DEVICE_TOUCHSCREEN)?
+    if !is_finite_coord(x, y) || x < 0.0 || y < 0.0 {
+        return .Err("invalid touch down coordinates")
+    }
+    .Ok(())
+}
+
+pub fn ScreencastPortal.validate_notify_touch_motion(
+    p: ScreencastPortal,
+    path: str,
+    stream_id: u32,
+    slot: u32,
+    x: f64,
+    y: f64,
+) -> Result<(), str> {
+    let _ = stream_id
+    let _ = slot
+    p.check_notify_cap(path, DEVICE_TOUCHSCREEN)?
+    if !is_finite_coord(x, y) || x < 0.0 || y < 0.0 {
+        return .Err("invalid touch motion coordinates")
+    }
+    .Ok(())
+}
+
+pub fn ScreencastPortal.validate_notify_touch_up(
+    p: ScreencastPortal,
+    path: str,
+    slot: u32,
+) -> Result<(), str> {
+    let _ = slot
+    p.check_notify_cap(path, DEVICE_TOUCHSCREEN)
 }
 
 /// Encode a `ConnectToEIS` D-Bus reply carrying the client-side `UNIX_FD`.

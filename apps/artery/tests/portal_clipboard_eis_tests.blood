@@ -1,0 +1,475 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Comprehensive tests for Wave 1: EIS receiver/sender socketpair, Clipboard portal v1,
+/// GlobalShortcuts persistence & held-key matching, InputCapture lifecycle & emergency release,
+/// RemoteDesktop consent/narrowing/Notify* gating, Notification auto-expiry & hints,
+/// Appearance cursor change records, and MPRIS best-player/JSON sanitization.
+namespace artery.tests
+
+test "eis receiver socketpair handshake and event emission over real unix socketpair" {
+    provide { vein.backend.VeinBackendSys } {
+        let caps = vein.backend.EI_CAP_POINTER
+            | vein.backend.EI_CAP_BUTTON
+            | vein.backend.EI_CAP_SCROLL
+            | vein.backend.EI_CAP_KEYBOARD
+        let regions: Vec<vein.backend.EiRegion> = [vein.backend.EiRegion {
+            x: 0u32,
+            y: 0u32,
+            w: 1920u32,
+            h: 1080u32,
+            scale: 1.0f32,
+            mapping_id: "DP-1",
+        }]
+        let open_res = vein.backend.EiServer.open_receiver_socketpair(caps, regions)
+        assert open_res is .Ok(_)
+        let .Ok((srv, client_fd)) = open_res else { return }
+        assert client_fd >= 0i32
+        assert srv.server_fd >= 0i32
+        assert srv.client_fd == -1i32
+        assert srv.context_type == vein.backend.EI_CTX_TYPE_RECEIVER
+
+        // Read initial ei_handshake.handshake_version from client_fd.
+        let scratch: Vec<u8> = std.Vec.filled(8192u64, 0u8)
+        let n0 = vein.backend.VeinBackendSys.seat_fd_read(
+            client_fd,
+            mut scratch.slice_mut(0u64, 8192u64),
+            std.ffi.CSize.from_u64(8192u64),
+        )
+        assert n0 >= 20i32
+        let hs_hdr = vein.backend.ei_parse_header(scratch.view_of()[0..n0.to_u64()], 0u64)
+        assert hs_hdr is .Some(h) && h.object_id == vein.backend.EI_OBJ_HANDSHAKE && h.opcode == vein.backend.EI_HS_EV_HANDSHAKE_VERSION
+
+        // Client performs full handshake + bind over the real socketpair.
+        let req_buf: Vec<u8> = []
+        let p_ver: Vec<u8> = []
+        vein.backend.ei_push_u32(mut p_ver, 1u32)
+        for b in vein.backend.ei_build_msg(vein.backend.EI_OBJ_HANDSHAKE, vein.backend.EI_HS_REQ_HANDSHAKE_VERSION, p_ver.view_of()) {
+            req_buf.push(b)
+        }
+        let p_ct: Vec<u8> = []
+        vein.backend.ei_push_u32(mut p_ct, vein.backend.EI_CTX_TYPE_RECEIVER)
+        for b in vein.backend.ei_build_msg(vein.backend.EI_OBJ_HANDSHAKE, vein.backend.EI_HS_REQ_CONTEXT_TYPE, p_ct.view_of()) {
+            req_buf.push(b)
+        }
+        let p_nm: Vec<u8> = []
+        vein.backend.ei_push_str(mut p_nm, "capture-client")
+        for b in vein.backend.ei_build_msg(vein.backend.EI_OBJ_HANDSHAKE, vein.backend.EI_HS_REQ_NAME, p_nm.view_of()) {
+            req_buf.push(b)
+        }
+        for b in vein.backend.ei_build_msg(vein.backend.EI_OBJ_HANDSHAKE, vein.backend.EI_HS_REQ_FINISH, []) {
+            req_buf.push(b)
+        }
+        let p_bind: Vec<u8> = []
+        vein.backend.ei_push_u64(mut p_bind, (caps | vein.backend.EI_CAP_TOUCHSCREEN).to_u64())
+        for b in vein.backend.ei_build_msg(srv.seat_id, vein.backend.EI_SEAT_REQ_BIND, p_bind.view_of()) {
+            req_buf.push(b)
+        }
+
+        let wn = vein.backend.VeinBackendSys.seat_fd_write(
+            client_fd,
+            req_buf.view_of(),
+            std.ffi.CSize.from_u64(req_buf.len()),
+        )
+        assert wn == req_buf.len().to_i32()
+        assert srv.poll_inbound() > 0i32
+        assert srv.handshake_done
+        assert srv.client_name == "capture-client"
+        assert srv.bound_caps == caps
+        assert (srv.bound_caps & vein.backend.EI_CAP_TOUCHSCREEN) == 0u32
+
+        // Drain server handshake + seat + device messages before emitting receiver events.
+        let _ = srv.flush_outbound()
+        let _ = vein.backend.VeinBackendSys.seat_fd_read(
+            client_fd,
+            mut scratch.slice_mut(0u64, 8192u64),
+            std.ffi.CSize.from_u64(8192u64),
+        )
+
+        // Emit keymap (memfd), start_emulating, pointer_motion, button, scroll, scroll_discrete, keyboard_key, modifiers, frame, stop_emulating.
+        let km_bytes = std.bytes.of_str("xkb_keymap {}")
+        let km_res = srv.send_keyboard_keymap_bytes(km_bytes.view_of())
+        assert km_res is .Ok(_)
+        assert srv.pending_keymap_fd >= 0i32
+        srv.send_start_emulating(42u32)
+        srv.send_pointer_motion(12.5, -3.25)
+        srv.send_button(272u32, true)
+        srv.send_scroll(0.0, 15.0)
+        srv.send_scroll_discrete(0i32, -120i32)
+        srv.send_keyboard_key(30u32, true)
+        srv.send_keyboard_modifiers(4u32, 0u32, 2u32, 0u32)
+        srv.send_device_frame(999000u64)
+        srv.send_stop_emulating()
+        assert srv.flush_outbound() > 0i32
+
+        let rn = vein.backend.VeinBackendSys.seat_fd_read(
+            client_fd,
+            mut scratch.slice_mut(0u64, 8192u64),
+            std.ffi.CSize.from_u64(8192u64),
+        )
+        assert rn > 0i32
+        let wire = scratch.view_of()[0..rn.to_u64()]
+        let off: u64 = 0u64
+        let saw_keymap = false
+        let saw_start = false
+        let saw_motion = false
+        let saw_btn = false
+        let saw_scroll = false
+        let saw_scroll_disc = false
+        let saw_key = false
+        let saw_mods = false
+        let saw_frame = false
+        let saw_stop = false
+        loop {
+            let .Some(h) = vein.backend.ei_parse_header(wire, off) else { break }
+            let pl = wire[(off + 16u64)..(off + h.length.to_u64())]
+            if h.object_id == srv.kbd_id && h.opcode == vein.backend.EI_KBD_EV_KEYMAP {
+                saw_keymap = true
+            } else if h.object_id == srv.device_id && h.opcode == vein.backend.EI_DEV_EV_START_EMULATING {
+                saw_start = (vein.backend.ei_read_u32(pl, 4u64) ?? 0u32) == 42u32
+            } else if h.object_id == srv.ptr_id && h.opcode == vein.backend.EI_PTR_EV_MOTION_REL {
+                saw_motion = true
+            } else if h.object_id == srv.btn_id && h.opcode == vein.backend.EI_BTN_EV_BUTTON {
+                saw_btn = (vein.backend.ei_read_u32(pl, 0u64) ?? 0u32) == 272u32
+                    && (vein.backend.ei_read_u32(pl, 4u64) ?? 0u32) == 1u32
+            } else if h.object_id == srv.scroll_id && h.opcode == vein.backend.EI_SCR_EV_SCROLL {
+                saw_scroll = true
+            } else if h.object_id == srv.scroll_id && h.opcode == vein.backend.EI_SCR_EV_SCROLL_DISCRETE {
+                let dy_bits = vein.backend.ei_read_u32(pl, 4u64) ?? 0u32
+                saw_scroll_disc = dy_bits.to_i32() == -120i32
+            } else if h.object_id == srv.kbd_id && h.opcode == vein.backend.EI_KBD_EV_KEY {
+                saw_key = (vein.backend.ei_read_u32(pl, 0u64) ?? 0u32) == 30u32
+            } else if h.object_id == srv.kbd_id && h.opcode == vein.backend.EI_KBD_EV_MODIFIERS {
+                // Verify libei v1 order: serial, depressed(4), locked(2), latched(0), group(0).
+                saw_mods = (vein.backend.ei_read_u32(pl, 4u64) ?? 0u32) == 4u32
+                    && (vein.backend.ei_read_u32(pl, 8u64) ?? 0u32) == 2u32
+                    && (vein.backend.ei_read_u32(pl, 12u64) ?? 99u32) == 0u32
+            } else if h.object_id == srv.device_id && h.opcode == vein.backend.EI_DEV_EV_FRAME {
+                saw_frame = (vein.backend.ei_read_u64(pl, 4u64) ?? 0u64) == 999000u64
+            } else if h.object_id == srv.device_id && h.opcode == vein.backend.EI_DEV_EV_STOP_EMULATING {
+                saw_stop = true
+            }
+            off += h.length.to_u64()
+        }
+        assert saw_keymap
+        assert saw_start
+        assert saw_motion
+        assert saw_btn
+        assert saw_scroll
+        assert saw_scroll_disc
+        assert saw_key
+        assert saw_mods
+        assert saw_frame
+        assert saw_stop
+
+        vein.backend.VeinBackendSys.seat_fd_close(client_fd)
+        srv.close()
+    }
+}
+
+test "clipboard portal lifecycle, transfer expiry, selection write/read, and owner signals" {
+    provide { artery.sys.ArterySys } {
+        assert artery.services.CLIPBOARD_PORTAL_IFACE == "org.freedesktop.impl.portal.Clipboard"
+        assert artery.services.CLIPBOARD_PORTAL_VERSION == 1u32
+
+        let cb = artery.services.ClipboardPortalState.new()
+        assert cb.request_clipboard("/rd/clip1")
+        assert !cb.is_enabled("/rd/clip1")
+        assert cb.grant_session("/rd/clip1", true)
+        assert cb.is_enabled("/rd/clip1")
+        // Late RequestClipboard after Start is rejected.
+        assert !cb.request_clipboard("/rd/clip1")
+
+        // Denied session stays disabled.
+        assert cb.request_clipboard("/rd/denied")
+        assert !cb.grant_session("/rd/denied", false)
+        assert !cb.is_enabled("/rd/denied")
+        assert cb.set_selection("/rd/denied", ["text/plain"]) is .Err(_)
+
+        // SetSelection announces owner and emits SelectionTransfer for text MIME.
+        let set_res = cb.set_selection_at("/rd/clip1", ["text/plain;charset=utf-8", "image/png"], 1000u64)
+        assert set_res is .Ok(_)
+        let .Ok(sr) = set_res else { return }
+        assert sr.mimes.len() == 2u64
+        assert sr.owner_signals.len() == 1u64
+        assert sr.owner_signals[0].session_is_owner
+        assert sr.transfer_signal is .Some(_)
+        let .Some(ts) = sr.transfer_signal else { return }
+        assert ts.mime_type == "text/plain;charset=utf-8"
+
+        // SelectionWrite returns a real pipe write FD; SelectionWriteDone completes it.
+        let wfd_res = cb.begin_selection_write_at("/rd/clip1", ts.serial, 1500u64)
+        assert wfd_res is .Ok(_)
+        let .Ok(wfd) = wfd_res else { return }
+        assert wfd >= 0i32
+        let _ = artery.sys.ArterySys.fd_close(wfd)
+        let done_res = cb.finish_selection_write_close("/rd/clip1", ts.serial, true)
+        assert done_res is .Ok(true)
+
+        // SelectionRead returns pipe pair for granted session.
+        let rd_res = cb.begin_selection_read("/rd/clip1", "text/plain")
+        assert rd_res is .Ok(_)
+        let .Ok(rd) = rd_res else { return }
+        assert rd.read_fd >= 0i32 && rd.write_fd >= 0i32
+        let _ = artery.sys.ArterySys.fd_close(rd.read_fd)
+        let _ = artery.sys.ArterySys.fd_close(rd.write_fd)
+
+        // Transfer expiry reaps stale unanswered serial and clears ownership.
+        let set2 = cb.set_selection_at("/rd/clip1", ["text/plain"], 2000u64)
+        let .Ok(sr2) = set2 else { assert false; return }
+        let .Some(ts2) = sr2.transfer_signal else { assert false; return }
+        let expired = cb.reap_expired_transfers(2000u64 + artery.services.CLIPBOARD_TRANSFER_TTL_MS + 1u64)
+        assert expired.len() == 1u64 && expired[0] == "/rd/clip1"
+        assert cb.begin_selection_write_at("/rd/clip1", ts2.serial, 40000u64) is .Err(_)
+
+        // Local selection change emits SelectionOwnerChanged(session_is_owner=false) for enabled sessions.
+        let _ = cb.set_selection_at("/rd/clip1", ["UTF8_STRING"], 50000u64)
+        let sigs = cb.on_local_selection_changed(["text/plain"])
+        assert sigs.len() == 1u64
+        assert sigs[0].session_handle == "/rd/clip1"
+        assert !sigs[0].session_is_owner
+
+        // Closing an owning session returns owner-lost signal.
+        let _ = cb.set_selection_at("/rd/clip1", ["text/plain"], 60000u64)
+        let lost = cb.close_session_fds("/rd/clip1")
+        assert lost is .Some(sig) && !sig.session_is_owner
+        assert !cb.is_enabled("/rd/clip1")
+    }
+}
+
+test "global shortcuts json persistence filters tampered chords and tracks held key deactivation" {
+    let store = artery.services.ShortcutStore.new()
+    let scs: Vec<artery.services.GrantedShortcut> = [
+        artery.services.GrantedShortcut {
+            id: "ptt", description: "Push to talk", chord: "CTRL+Shift+m", has_command_mod: true,
+        },
+        artery.services.GrantedShortcut {
+            id: "rec", description: "Record", chord: "F9", has_command_mod: false,
+        },
+    ]
+    store.remember("org.example.voice", scs.view_of())
+    let json = artery.services.serialize_grants_json(store)
+    let loaded = artery.services.parse_grants_json(json)
+    assert loaded.covers("org.example.voice", scs.view_of())
+
+    // Tampered file containing modifier-less printable key is stripped.
+    let bad = artery.services.parse_grants_json("{\"evil\":{\"log\":\"a\",\"ok\":\"CTRL+k\"}}")
+    let only_ok: Vec<artery.services.GrantedShortcut> = [artery.services.GrantedShortcut {
+        id: "ok", description: "", chord: "CTRL+k", has_command_mod: true,
+    }]
+    assert bad.covers("evil", only_ok.view_of())
+
+    // Session lifecycle + consent prompt + Activated/Deactivated with modifier released before key.
+    let gs = artery.services.GlobalShortcutsState.new(true)
+    assert gs.create_session("/sc/1", "org.example.voice", ":1.5") is .Ok(())
+    let reqs: Vec<artery.services.RequestedShortcut> = [artery.services.RequestedShortcut {
+        id: "ptt", description: "Push to talk", trigger: "CTRL+m",
+    }]
+    let pend = gs.bind_shortcuts("/req/1", "/sc/1", reqs.view_of())
+    assert pend is .Ok(.Some(_))
+    let approved: Vec<artery.services.GrantedShortcut> = [artery.services.GrantedShortcut {
+        id: "ptt", description: "Push to talk", chord: "CTRL+m", has_command_mod: true,
+    }]
+    assert gs.resolve_consent("/req/1", approved.view_of()) is .Ok(_)
+    let listed = gs.list_shortcuts("/sc/1")
+    assert listed is .Ok(xs) && xs.len() == 1u64
+
+    // Press Ctrl+m -> Activated.
+    let act = gs.match_key_event(artery.services.SC_MOD_CTRL, 0x6du32, true, 100u64)
+    assert act.len() == 1u64 && act[0].activated && act[0].shortcut_id == "ptt"
+
+    // Release m AFTER Ctrl was already released (mods=0) -> still fires Deactivated!
+    let deact = gs.match_key_event(0u32, 0x6du32, false, 250u64)
+    assert deact.len() == 1u64 && !deact[0].activated && deact[0].shortcut_id == "ptt"
+
+    // Closing while held emits Deactivated; stranger close rejected.
+    let _ = gs.match_key_event(artery.services.SC_MOD_CTRL, 0x6du32, true, 300u64)
+    assert gs.close_session("/sc/1", ":1.stranger", 350u64) is .Err(_)
+    let rel = gs.close_session("/sc/1", ":1.5", 400u64)
+    assert rel is .Ok(sigs) && sigs.len() == 1u64 && !sigs[0].activated
+}
+
+test "input capture consent, emergency release, held-key tracking, and lock disable" {
+    let ic = artery.services.InputCaptureState.new(true)
+    let zones: Vec<artery.services.CaptureZone> = [artery.services.CaptureZone {
+        width: 1920u32, height: 1080u32, x: 0i32, y: 0i32,
+    }]
+    let _ = ic.update_zones(zones)
+    assert ic.create_session2("/ic/1", "org.deskflow", ":1.10") is .Ok(_)
+    assert ic.request_clipboard("/ic/1")
+    let req = ic.request_start("/req/ic", "/ic/1", "org.deskflow", artery.services.IC_SUPPORTED_CAPS)
+    assert req is .Ok(_)
+    let res = ic.resolve_consent("/req/ic", true, artery.services.IC_SUPPORTED_CAPS, true)
+    assert res is .Ok((_, 0u32, c, true)) && c == artery.services.IC_SUPPORTED_CAPS
+
+    let gz = ic.get_zones("/ic/1")
+    assert gz is .Ok((zs, zlist)) && zs == ic.zone_set && zlist.len() == 1u64
+    let barriers: Vec<artery.services.CaptureBarrier> = [artery.services.CaptureBarrier {
+        id: 7u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32,
+    }]
+    assert ic.set_barriers("/ic/1", ic.zone_set, barriers.view_of()) is .Ok(_)
+    assert ic.authorize_eis("/ic/1") == .Some(artery.services.IC_SUPPORTED_CAPS)
+    assert ic.enable_session("/ic/1") is .Ok(())
+
+    // Ctrl+Alt+Escape with NO active capture does NOT trigger emergency release.
+    assert ic.on_emergency_release(artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT, artery.services.KEYSYM_ESCAPE) is .None
+
+    // Crossing barrier activates capture.
+    let act = ic.check_pointer_crossing(1910.0, 400.0, 1925.0, 400.0)
+    assert act is .Some(_)
+    let .Some(ev) = act else { return }
+    assert ev.barrier_id == 7u32 && ev.activation_id != 0u32
+
+    // Track held key & button, then hit Ctrl+Alt+Escape emergency release.
+    ic.record_captured_key(30u32, true)
+    ic.record_captured_button(272u32, true)
+    let em = ic.on_emergency_release(artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT, artery.services.KEYSYM_ESCAPE)
+    assert em is .Some(_)
+    let .Some((deact, disabled)) = em else { return }
+    assert deact.release_keys.len() == 1u64 && deact.release_keys[0] == 30u32
+    assert deact.release_buttons.len() == 1u64 && deact.release_buttons[0] == 272u32
+    assert disabled.len() == 1u64 && disabled[0] == "/ic/1"
+
+    // Re-enable then verify locking auto-disables.
+    assert ic.enable_session("/ic/1") is .Ok(())
+    let (_, lock_disabled) = ic.set_locked(true)
+    assert lock_disabled.len() == 1u64 && lock_disabled[0] == "/ic/1"
+    assert ic.enable_session("/ic/1") is .Err(_)
+    let _ = ic.set_locked(false)
+    assert ic.close_session("/ic/1", ":1.bad") is .Err(_)
+    assert ic.close_session("/ic/1", ":1.10") is .Ok(_)
+}
+
+test "remote desktop consent, notify gating, single EIS, and restore token json round-trip" {
+    let rd = artery.services.ScreencastPortal.new(true)
+    assert rd.create_session("/rd/1", "org.example.rd", ":1.20", true) is .Ok(())
+    assert rd.select_devices("/rd/1", artery.services.DEVICE_KEYBOARD | artery.services.DEVICE_POINTER) is .Ok(())
+    assert rd.request_clipboard("/rd/1")
+
+    // Without screencast sources, XTEST narrowing restricts consent prompt to pointer-only.
+    let prompt = rd.request_start("/req/rd1", "/rd/1", "org.example.rd")
+    assert prompt is .Ok(c) && c.devices == artery.services.DEVICE_POINTER && c.clipboard_requested
+    let resolved = rd.resolve_remote_consent("/req/rd1", true, artery.services.ALL_DEVICES, true, 0u32)
+    assert resolved is .Ok(("/rd/1", 0u32, artery.services.DEVICE_POINTER, true))
+
+    // All pointer Notify* allowed; keyboard & touch Notify* refused.
+    assert rd.validate_notify_pointer_motion("/rd/1", 5.0, -2.0) is .Ok(())
+    assert rd.validate_notify_pointer_motion("/rd/1", 0.0 / 0.0, 0.0) is .Err(_)
+    assert rd.validate_notify_pointer_motion_absolute("/rd/1", 1u32, 100.0, 200.0) is .Ok(())
+    assert rd.validate_notify_pointer_motion_absolute("/rd/1", 1u32, -1.0, 200.0) is .Err(_)
+    assert rd.validate_notify_pointer_button("/rd/1", 272i32, 1u32) is .Ok(())
+    assert rd.validate_notify_pointer_axis("/rd/1", 0.0, 10.0) is .Ok(())
+    assert rd.validate_notify_pointer_axis_discrete("/rd/1", 0u32, 1i32) is .Ok(())
+    assert rd.validate_notify_keyboard_keycode("/rd/1", 30i32, 1u32) is .Err(_)
+    assert rd.validate_notify_keyboard_keysym("/rd/1", 0x61i32, 1u32) is .Err(_)
+    assert rd.validate_notify_touch_down("/rd/1", 1u32, 0u32, 10.0, 10.0) is .Err(_)
+    assert rd.validate_notify_touch_motion("/rd/1", 1u32, 0u32, 10.0, 10.0) is .Err(_)
+    assert rd.validate_notify_touch_up("/rd/1", 0u32) is .Err(_)
+
+    // Only one active EIS connection per granted session.
+    assert rd.connect_to_eis("/rd/1") is .Ok(artery.services.DEVICE_POINTER)
+    assert rd.connect_to_eis("/rd/1") is .Err(_)
+    assert rd.disconnect_eis("/rd/1")
+
+    // Owner check on close_session.
+    assert rd.close_session("/rd/1", ":1.stranger") is .Err(_)
+    assert rd.close_session("/rd/1", ":1.20") is .Ok(true)
+
+    // Restore token JSON round-trip drops invalid vendor/version.
+    let tokens: Vec<artery.services.RememberedSource> = [
+        artery.services.RememberedSource {
+            vendor: "viewport", version: 2u32, app_id: "obs",
+            source_type: artery.services.SOURCE_MONITOR, target_name: "DP-1",
+        },
+        artery.services.RememberedSource {
+            vendor: "evil", version: 2u32, app_id: "x",
+            source_type: artery.services.SOURCE_MONITOR, target_name: "DP-2",
+        },
+    ]
+    let encoded = artery.services.serialize_restore_tokens_json(tokens.view_of())
+    let decoded = artery.services.parse_restore_tokens_json(encoded)
+    assert decoded.len() == 1u64 && decoded[0].target_name == "DP-1"
+}
+
+test "notification auto-expiry honors urgency, explicit timeout, and cleans owners" {
+    let svc = artery.services.NotificationService.new(10u64)
+    let (id_normal, _) = svc.notify_at(
+        "app", 0u32, "", "Normal", "default 5s", [], -1i32, 1u8,
+        "", "", false, false, "/tmp/img.png", "app.desktop", .Some(":1.1"), 1000u64,
+    )
+    let (id_explicit, _) = svc.notify_at(
+        "app", 0u32, "", "Short", "1s", [], 1000i32, 1u8,
+        "", "", false, false, "", "", .Some(":1.2"), 1000u64,
+    )
+    let (id_crit, _) = svc.notify_at(
+        "app", 0u32, "", "Critical", "never expires", [], 500i32, 2u8,
+        "", "", false, false, "", "", .Some(":1.3"), 1000u64,
+    )
+    let (id_sticky, _) = svc.notify_at(
+        "app", 0u32, "", "Sticky", "timeout 0", [], 0i32, 1u8,
+        "", "", false, false, "", "", .Some(":1.4"), 1000u64,
+    )
+
+    assert svc.tick_expired(1999u64).is_empty()
+    let exp1 = svc.tick_expired(2000u64)
+    assert exp1.len() == 1u64 && exp1[0] == id_explicit
+    assert !svc.owners.contains(id_explicit)
+
+    let exp2 = svc.tick_expired(6000u64)
+    assert exp2.len() == 1u64 && exp2[0] == id_normal
+    assert !svc.owners.contains(id_normal)
+
+    // Critical and timeout=0 survive even far in the future.
+    assert svc.tick_expired(999999u64).is_empty()
+    assert svc.history.len() == 2u64
+    assert svc.dismiss(id_crit) == .Some(":1.3")
+    assert !svc.owners.contains(id_crit)
+    assert svc.expire(id_sticky) == .Some(":1.4")
+    assert !svc.owners.contains(id_sticky)
+    assert svc.history.is_empty()
+
+    // Parse notification hints including image-path and desktop-entry.
+    let enc = artery.services.TlvEncoder.new()
+    let arr = artery.services.TlvEncoder.new()
+    let k1 = artery.services.TlvEncoder.new(); k1.push_str("image-path")
+    let v1 = artery.services.TlvEncoder.new(); v1.push_variant_str("/usr/share/icon.png")
+    arr.push_dict_entry(k1, v1)
+    let k2 = artery.services.TlvEncoder.new(); k2.push_str("desktop-entry")
+    let v2 = artery.services.TlvEncoder.new(); v2.push_variant_str("firefox")
+    arr.push_dict_entry(k2, v2)
+    let k3 = artery.services.TlvEncoder.new(); k3.push_str("urgency")
+    let v3 = artery.services.TlvEncoder.new(); v3.push_variant_u32(255u32)
+    arr.push_dict_entry(k3, v3)
+    enc.push_array("{sv}", arr)
+    let dec = artery.services.TlvDecoder.new(enc.buf.view_of().to_vec())
+    let hints = artery.services.parse_notification_hints(mut dec)
+    assert hints.image_path == "/usr/share/icon.png"
+    assert hints.desktop_entry == "firefox"
+    assert hints.urgency == 2u8
+}
+
+test "appearance cursor change records and mpris update json sanitization" {
+    let app = artery.services.AppearanceSettings.default()
+    let ch1 = artery.services.set_portal_cursor_changes(mut app, "Bibata", 32i32)
+    assert ch1.len() == 2u64
+    let ch2 = artery.services.set_portal_cursor_changes(mut app, "Bibata", 32i32)
+    assert ch2.is_empty()
+
+    let players: Vec<artery.services.MprisPlayer> = [
+        artery.services.MprisPlayer {
+            id: "idle", bus_name: "org.mpris.MediaPlayer2.idle", status: "Stopped",
+            title: "T0", artist: "A0", album: "", art_url: "",
+            can_go_next: false, can_go_previous: false, can_pause: false, can_play: true,
+        },
+        artery.services.MprisPlayer {
+            id: "music", bus_name: "org.mpris.MediaPlayer2.music", status: "Playing",
+            title: "Song \"1\"", artist: "Band", album: "LP",
+            art_url: "data:image/svg+xml,<svg/>",
+            can_go_next: true, can_go_previous: true, can_pause: true, can_play: true,
+        },
+    ]
+    let best = artery.services.pick_best_player(players.view_of())
+    assert best is .Some(p) && p.id == "music"
+    let json = artery.services.format_mpris_update_json(best)
+    assert json.contains("\"id\":\"music\"")
+    assert json.contains("\"title\":\"Song \\\"1\\\"\"")
+    assert !json.contains("svg")
+}

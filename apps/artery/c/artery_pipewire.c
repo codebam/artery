@@ -20,6 +20,8 @@
 #include <spa/pod/builder.h>
 
 #define ARTERY_PW_MAX_DAMAGE 16u
+#define ARTERY_PW_MAX_CURSOR_DIM 128u
+#define ARTERY_PW_MAX_CURSOR_BYTES (ARTERY_PW_MAX_CURSOR_DIM * ARTERY_PW_MAX_CURSOR_DIM * 4u)
 #define ARTERY_PW_RING_BYTES (4u * 1024u * 1024u)
 
 static pthread_once_t g_pw_once = PTHREAD_ONCE_INIT;
@@ -73,6 +75,18 @@ struct ArteryPwVideo {
     int32_t crop_y;
     int32_t crop_w;
     int32_t crop_h;
+
+    int cursor_meta_enabled;
+    int cursor_enabled;
+    int32_t cursor_x;
+    int32_t cursor_y;
+    int32_t cursor_hot_x;
+    int32_t cursor_hot_y;
+    int cursor_visible;
+    uint32_t cursor_w;
+    uint32_t cursor_h;
+    uint8_t *cursor_bgra;
+    size_t cursor_bgra_cap;
 };
 
 static void on_video_state_changed(
@@ -122,11 +136,12 @@ static void on_video_param_changed(
         data_types |= (1u << SPA_DATA_DmaBuf);
     }
 
-    uint8_t buf[1024];
+    uint8_t buf[2048];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    const struct spa_pod *params[4];
+    const struct spa_pod *params[5];
+    uint32_t n_params = 0;
 
-    params[0] = (const struct spa_pod *)spa_pod_builder_add_object(
+    params[n_params++] = (const struct spa_pod *)spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 16),
@@ -136,26 +151,37 @@ static void on_video_param_changed(
         SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
         SPA_PARAM_BUFFERS_dataType, SPA_POD_Int((int32_t)data_types)
     );
-    params[1] = (const struct spa_pod *)spa_pod_builder_add_object(
+    params[n_params++] = (const struct spa_pod *)spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
         SPA_PARAM_META_size, SPA_POD_Int((int32_t)sizeof(struct spa_meta_header))
     );
-    params[2] = (const struct spa_pod *)spa_pod_builder_add_object(
+    params[n_params++] = (const struct spa_pod *)spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoCrop),
         SPA_PARAM_META_size, SPA_POD_Int((int32_t)sizeof(struct spa_meta_region))
     );
-    params[3] = (const struct spa_pod *)spa_pod_builder_add_object(
+    params[n_params++] = (const struct spa_pod *)spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoDamage),
         SPA_PARAM_META_size,
         SPA_POD_Int((int32_t)(sizeof(struct spa_meta_region) * ARTERY_PW_MAX_DAMAGE))
     );
-    pw_stream_update_params(v->stream, params, 4);
+    if (v->cursor_meta_enabled) {
+        size_t cursor_meta_size = sizeof(struct spa_meta_cursor)
+            + sizeof(struct spa_meta_bitmap)
+            + ARTERY_PW_MAX_CURSOR_BYTES;
+        params[n_params++] = (const struct spa_pod *)spa_pod_builder_add_object(
+            &b,
+            SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+            SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor),
+            SPA_PARAM_META_size, SPA_POD_Int((int32_t)cursor_meta_size)
+        );
+    }
+    pw_stream_update_params(v->stream, params, n_params);
 }
 
 static const struct pw_stream_events g_video_events = {
@@ -184,6 +210,7 @@ ArteryPwVideo *artery_pw_video_create(
     v->allow_dmabuf = allow_dmabuf;
     v->crop_w = (int32_t)width;
     v->crop_h = (int32_t)height;
+    v->cursor_meta_enabled = 1;
 
     v->loop = pw_thread_loop_new("artery-pw-video", NULL);
     if (!v->loop) {
@@ -292,6 +319,44 @@ void artery_pw_video_set_crop(ArteryPwVideo *v, int32_t x, int32_t y, int32_t w,
     pw_thread_loop_unlock(v->loop);
 }
 
+void artery_pw_video_set_cursor(
+    ArteryPwVideo *v,
+    int32_t x,
+    int32_t y,
+    int32_t hot_x,
+    int32_t hot_y,
+    int32_t visible,
+    const uint8_t *bgra,
+    uint32_t cw,
+    uint32_t ch
+) {
+    if (!v || !v->loop) return;
+    pw_thread_loop_lock(v->loop);
+    v->cursor_meta_enabled = 1;
+    v->cursor_enabled = 1;
+    v->cursor_x = x;
+    v->cursor_y = y;
+    v->cursor_hot_x = hot_x;
+    v->cursor_hot_y = hot_y;
+    v->cursor_visible = visible ? 1 : 0;
+    if (bgra && cw > 0 && ch > 0 && cw <= ARTERY_PW_MAX_CURSOR_DIM && ch <= ARTERY_PW_MAX_CURSOR_DIM) {
+        size_t bytes = (size_t)cw * (size_t)ch * 4u;
+        if (bytes > v->cursor_bgra_cap) {
+            uint8_t *grown = (uint8_t *)realloc(v->cursor_bgra, bytes);
+            if (grown) {
+                v->cursor_bgra = grown;
+                v->cursor_bgra_cap = bytes;
+            }
+        }
+        if (v->cursor_bgra && v->cursor_bgra_cap >= bytes) {
+            memcpy(v->cursor_bgra, bgra, bytes);
+            v->cursor_w = cw;
+            v->cursor_h = ch;
+        }
+    }
+    pw_thread_loop_unlock(v->loop);
+}
+
 static void attach_video_meta(
     ArteryPwVideo *v,
     struct spa_buffer *sbuf,
@@ -325,6 +390,38 @@ static void attach_video_meta(
             dst[i].region.position.y = damage[i].y;
             dst[i].region.size.width = damage[i].w > 0 ? (uint32_t)damage[i].w : 0u;
             dst[i].region.size.height = damage[i].h > 0 ? (uint32_t)damage[i].h : 0u;
+        }
+    }
+    if (v->cursor_enabled) {
+        struct spa_meta *cur_meta = spa_buffer_find_meta(sbuf, SPA_META_Cursor);
+        if (cur_meta && cur_meta->size >= sizeof(struct spa_meta_cursor)) {
+            struct spa_meta_cursor *cur = (struct spa_meta_cursor *)cur_meta->data;
+            cur->flags = 0;
+            cur->position.x = v->cursor_x;
+            cur->position.y = v->cursor_y;
+            cur->hotspot.x = v->cursor_hot_x;
+            cur->hotspot.y = v->cursor_hot_y;
+            if (!v->cursor_visible) {
+                cur->id = 0;
+                cur->bitmap_offset = 0;
+            } else {
+                cur->id = 1;
+                size_t px_bytes = (size_t)v->cursor_w * (size_t)v->cursor_h * 4u;
+                size_t needed = sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + px_bytes;
+                if (v->cursor_bgra && v->cursor_w > 0 && v->cursor_h > 0 && cur_meta->size >= needed) {
+                    cur->bitmap_offset = (uint32_t)sizeof(struct spa_meta_cursor);
+                    struct spa_meta_bitmap *bm = (struct spa_meta_bitmap *)((uint8_t *)cur + cur->bitmap_offset);
+                    bm->format = SPA_VIDEO_FORMAT_BGRA;
+                    bm->size.width = v->cursor_w;
+                    bm->size.height = v->cursor_h;
+                    bm->stride = (int32_t)(v->cursor_w * 4u);
+                    bm->offset = (uint32_t)sizeof(struct spa_meta_bitmap);
+                    uint8_t *dst_px = (uint8_t *)bm + bm->offset;
+                    memcpy(dst_px, v->cursor_bgra, px_bytes);
+                } else {
+                    cur->bitmap_offset = 0;
+                }
+            }
         }
     }
 }
@@ -447,6 +544,9 @@ void artery_pw_video_destroy(ArteryPwVideo *v) {
         pw_thread_loop_destroy(v->loop);
         v->loop = NULL;
     }
+    free(v->cursor_bgra);
+    v->cursor_bgra = NULL;
+    v->cursor_bgra_cap = 0;
     free(v);
 }
 

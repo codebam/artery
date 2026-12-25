@@ -17,6 +17,7 @@ pub const MAX_ART_URL: u64 = 2048
 pub const MAX_PENDING_NOTIFICATIONS: u64 = 256
 pub const MAX_SOUND_FILE: u64 = 4096
 pub const MAX_SOUND_NAME: u64 = 256
+pub const DEFAULT_NOTIFICATION_TIMEOUT_MS: u64 = 5000
 
 @derive(Copy, Eq)
 pub enum CloseReason {
@@ -36,6 +37,16 @@ pub struct NotificationAction {
     pub key: str
     pub label: str
 }
+pub struct NotificationHints {
+    pub urgency: u8 = 1u8
+    pub sound_file: str = ""
+    pub sound_name: str = ""
+    pub suppress_sound: bool = false
+    pub transient: bool = false
+    pub image_path: str = ""
+    pub desktop_entry: str = ""
+}
+
 pub struct NotificationRecord {
     pub id: u32
     pub app_name: str
@@ -44,12 +55,83 @@ pub struct NotificationRecord {
     pub body: str
     pub actions: Vec<NotificationAction>
     pub expire_timeout: i32
+    pub expires_at_ms: Option<u64> = .None
     pub urgency: u8
     pub sound_file: str
     pub sound_name: str
     pub suppress_sound: bool
     pub transient: bool
+    pub image_path: str = ""
+    pub desktop_entry: str = ""
     pub owner: str
+}
+
+/// Compute expiry deadline in ms:
+/// - Critical urgency (`>= 2`) NEVER expires.
+/// - `expire_timeout == 0` never expires (freedesktop spec).
+/// - `expire_timeout > 0` honors explicit timeout in ms.
+/// - `expire_timeout < 0` uses server default (`5000ms`).
+pub fn compute_expires_at(now_ms: u64, urgency: u8, expire_timeout: i32) -> Option<u64> {
+    if urgency >= 2u8 || expire_timeout == 0i32 {
+        return .None
+    }
+    let delta = if expire_timeout > 0i32 {
+        expire_timeout.to_u64()
+    } else {
+        DEFAULT_NOTIFICATION_TIMEOUT_MS
+    }
+    .Some(now_ms.wrapping_add(delta))
+}
+
+/// Parse freedesktop notification hints dict from TLV decoder cursor.
+pub fn parse_notification_hints(mut dec: TlvDecoder) -> NotificationHints {
+    let hints = NotificationHints {}
+    let hc = try { dec.enter_array()?.1 } catch { std.Malformed { .. } => return hints }
+    for _ in 0..hc.to_u64() {
+        let _ = try { dec.enter_dict()? } catch { std.Malformed { .. } => break }
+        let k = try { dec.read_str()? } catch { std.Malformed { .. } => break }
+        let vsig = try { dec.enter_variant()? } catch { std.Malformed { .. } => break }
+        if k == "urgency" {
+            if vsig == "y" {
+                hints.urgency = try { dec.read_byte()? } catch { std.Malformed { .. } => 1u8 }
+            } else if vsig == "u" || vsig == "i" {
+                let v = try { dec.read_u32()? } catch { std.Malformed { .. } => 1u32 }
+                hints.urgency = if v > 2u32 { 2u8 } else { v.to_u8() }
+            } else {
+                let _ = try { dec.skip_one()? } catch { std.Malformed { .. } => break }
+            }
+            if hints.urgency > 2u8 { hints.urgency = 2u8 }
+        } else if k == "sound-file" && vsig == "s" {
+            hints.sound_file = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
+        } else if k == "sound-name" && vsig == "s" {
+            hints.sound_name = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
+        } else if k == "suppress-sound" {
+            if vsig == "b" {
+                hints.suppress_sound = try { dec.read_bool()? } catch { std.Malformed { .. } => false }
+            } else if vsig == "y" {
+                hints.suppress_sound = (try { dec.read_byte()? } catch { std.Malformed { .. } => 0u8 }) != 0u8
+            } else if vsig == "u" || vsig == "i" {
+                hints.suppress_sound = (try { dec.read_u32()? } catch { std.Malformed { .. } => 0u32 }) != 0u32
+            } else {
+                let _ = try { dec.skip_one()? } catch { std.Malformed { .. } => break }
+            }
+        } else if k == "transient" && vsig == "b" {
+            hints.transient = try { dec.read_bool()? } catch { std.Malformed { .. } => false }
+        } else if (k == "image-path" || k == "image_path") && vsig == "s" {
+            hints.image_path = truncate_utf8(
+                try { dec.read_str()? } catch { std.Malformed { .. } => "" },
+                MAX_ART_URL,
+            )
+        } else if k == "desktop-entry" && vsig == "s" {
+            hints.desktop_entry = truncate_utf8(
+                try { dec.read_str()? } catch { std.Malformed { .. } => "" },
+                MAX_APP_NAME,
+            )
+        } else {
+            let _ = try { dec.skip_one()? } catch { std.Malformed { .. } => break }
+        }
+    }
+    hints
 }
 
 /// Truncate UTF-8 text cleanly on a character boundary to at most `max_bytes`.
@@ -89,7 +171,7 @@ pub fn NotificationService.capabilities(svc: NotificationService) -> Vec<str> {
 
 /// Server identity tuple returned by `GetServerInformation`.
 pub fn server_information() -> (str, str, str, str) {
-    ("viewport", "viewport", "0.13.0", "1.2")
+    ("artery", "artery", "0.13.0", "1.2")
 }
 
 /// Resolve the notification id honoring `replaces_id` only when the sender owns it.
@@ -140,9 +222,8 @@ pub fn NotificationService.may_close(
     true
 }
 
-/// Ingest a `Notify` call, enforce byte/count caps, update history, and return
-/// the assigned id plus optional sound to play.
-pub fn NotificationService.notify(
+/// Ingest a `Notify` call at explicit monotonic timestamp `now_ms`, computing `expires_at_ms`.
+pub fn NotificationService.notify_at(
     mut svc: NotificationService,
     app_name: str,
     replaces_id: u32,
@@ -156,7 +237,10 @@ pub fn NotificationService.notify(
     sound_name: str,
     suppress_sound: bool,
     transient: bool,
+    image_path: str,
+    desktop_entry: str,
     sender: Option<str>,
+    now_ms: u64,
 ) -> (u32, Option<SoundSpec>) {
     let id = svc.resolve_id(replaces_id, sender.clone())
     if sender is .Some(owner) {
@@ -175,6 +259,7 @@ pub fn NotificationService.notify(
         i += 2
     }
 
+    let clamped_urgency = if urgency > 2u8 { 2u8 } else { urgency }
     let sf = truncate_utf8(sound_file, MAX_SOUND_FILE)
     let sn = truncate_utf8(sound_name, MAX_SOUND_NAME)
     let chosen_sound: Option<SoundSpec> = if suppress_sound {
@@ -187,6 +272,7 @@ pub fn NotificationService.notify(
         svc.default_sound.clone()
     }
 
+    let expires_at_ms = compute_expires_at(now_ms, clamped_urgency, expire_timeout)
     let rec = NotificationRecord {
         id,
         app_name: truncate_utf8(app_name, MAX_APP_NAME),
@@ -195,11 +281,14 @@ pub fn NotificationService.notify(
         body: truncate_utf8(body, MAX_BODY),
         actions,
         expire_timeout,
-        urgency: if urgency > 2 { 2 } else { urgency },
+        expires_at_ms,
+        urgency: clamped_urgency,
         sound_file: sf.clone(),
         sound_name: sn.clone(),
         suppress_sound,
         transient,
+        image_path: truncate_utf8(image_path, MAX_ART_URL),
+        desktop_entry: truncate_utf8(desktop_entry, MAX_APP_NAME),
         owner: match sender { .Some(o) => o.clone(), .None => "" },
     }
 
@@ -215,6 +304,8 @@ pub fn NotificationService.notify(
         if !replaced {
             svc.history.push(rec)
             while svc.history.len() > svc.history_limit {
+                let evicted_id = svc.history[0].id
+                let _ = svc.owners.remove(evicted_id)
                 let _ = try { let _r = svc.history.remove(0)? } catch { std.NotFound { .. } => {} }
             }
         }
@@ -222,7 +313,65 @@ pub fn NotificationService.notify(
     (id, chosen_sound)
 }
 
-/// Close a notification if caller is authorized.
+/// Ingest a `Notify` call, enforce byte/count caps, update history, and return
+/// the assigned id plus optional sound to play.
+pub fn NotificationService.notify(
+    mut svc: NotificationService,
+    app_name: str,
+    replaces_id: u32,
+    app_icon: str,
+    summary: str,
+    body: str,
+    raw_actions: [str],
+    expire_timeout: i32,
+    urgency: u8,
+    sound_file: str,
+    sound_name: str,
+    suppress_sound: bool,
+    transient: bool,
+    sender: Option<str>,
+) -> (u32, Option<SoundSpec>) {
+    svc.notify_at(
+        app_name, replaces_id, app_icon, summary, body, raw_actions,
+        expire_timeout, urgency, sound_file, sound_name, suppress_sound,
+        transient, "", "", sender, 0u64,
+    )
+}
+
+/// Return IDs of all notifications whose deadline elapsed at `now_ms`, removing them from
+/// both `history` and `owners` so callers can emit `NotificationClosed` with reason `1` (Expired).
+pub fn NotificationService.tick_expired(mut svc: NotificationService, now_ms: u64) -> Vec<u32> {
+    let expired: Vec<u32> = []
+    let kept: Vec<NotificationRecord> = []
+    for rec in svc.history {
+        let is_expired = match rec.expires_at_ms {
+            .Some(deadline) => now_ms >= deadline,
+            .None => false,
+        }
+        if is_expired {
+            expired.push(rec.id)
+            let _ = svc.owners.remove(rec.id)
+        } else {
+            kept.push(rec.clone())
+        }
+    }
+    svc.history = move kept
+    expired
+}
+
+/// Dismiss a notification, removing it from `history` and `owners`. Returns its previous owner if any.
+pub fn NotificationService.dismiss(mut svc: NotificationService, id: u32) -> Option<str> {
+    svc.history.retain { r => r.id != id }
+    svc.owners.remove(id)
+}
+
+/// Expire a notification, removing it from `history` and `owners`. Returns its previous owner if any.
+pub fn NotificationService.expire(mut svc: NotificationService, id: u32) -> Option<str> {
+    svc.history.retain { r => r.id != id }
+    svc.owners.remove(id)
+}
+
+/// Close a notification if caller is authorized, removing it from `history` and `owners`.
 pub fn NotificationService.close_notification(
     mut svc: NotificationService,
     id: u32,
@@ -232,6 +381,7 @@ pub fn NotificationService.close_notification(
         return false
     }
     svc.history.retain { r => r.id != id }
+    let _ = svc.owners.remove(id)
     true
 }
 
@@ -277,12 +427,11 @@ pub fn NotificationService.handle_call(
     if msg.member == "CloseNotification" {
         let dec = TlvDecoder.new(msg.body.clone())
         let id = try { dec.read_u32()? } catch { std.Malformed { .. } => 0 }
+        let owner_opt = svc.owners.get_cloned(id)
         let closed = svc.close_notification(id, .Some(msg.sender.clone()))
-        if closed {
-            if svc.owners.get_view(id) is .Some(owner) {
-                let sig = encode_notification_closed(id, .ByRequest)
-                let _ = try { let _r = conn.emit_signal(owner, NOTIFY_PATH, NOTIFY_IFACE, "NotificationClosed", sig)?; } catch { std.Malformed { .. } => {} }
-            }
+        if closed && owner_opt is .Some(owner) {
+            let sig = encode_notification_closed(id, .ByRequest)
+            let _ = try { let _r = conn.emit_signal(owner, NOTIFY_PATH, NOTIFY_IFACE, "NotificationClosed", sig)?; } catch { std.Malformed { .. } => {} }
         }
         let reply = TlvEncoder.new()
         let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
@@ -301,20 +450,25 @@ pub fn NotificationService.handle_call(
             let s = try { dec.read_str()? } catch { std.Malformed { .. } => break }
             actions.push(s)
         }
-        let (id, sound) = svc.notify(
+        let hints = parse_notification_hints(mut dec)
+        let expire_timeout = try { dec.read_i32()? } catch { std.Malformed { .. } => -1i32 }
+        let (id, sound) = svc.notify_at(
             app_name,
             replaces_id,
             app_icon,
             summary,
             body,
             actions.view_of(),
-            -1,
-            1,
-            "",
-            "",
-            false,
-            false,
+            expire_timeout,
+            hints.urgency,
+            hints.sound_file,
+            hints.sound_name,
+            hints.suppress_sound,
+            hints.transient,
+            hints.image_path,
+            hints.desktop_entry,
             .Some(msg.sender.clone()),
+            0u64,
         )
         let reply = TlvEncoder.new()
         reply.push_u32(id)

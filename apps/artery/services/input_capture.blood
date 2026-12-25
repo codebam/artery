@@ -4,15 +4,25 @@
 namespace artery.services
 
 pub const INPUT_CAPTURE_IFACE: str = "org.freedesktop.impl.portal.InputCapture"
+pub const INPUT_CAPTURE_PORTAL_VERSION: u32 = 1u32
 pub const IC_CAP_KEYBOARD: u32 = 1
 pub const IC_CAP_POINTER: u32 = 2
 pub const IC_SUPPORTED_CAPS: u32 = IC_CAP_KEYBOARD | IC_CAP_POINTER
 pub const MAX_BARRIERS_PER_REQUEST: u64 = 64
 pub const MAX_PORTAL_SESSIONS: u64 = 32
 
+pub const IC_MOD_CTRL: u32 = 4u32
+pub const IC_MOD_ALT: u32 = 8u32
+pub const KEYSYM_ESCAPE: u32 = 0xff1bu32
+
 pub const PORTAL_RESPONSE_SUCCESS: u32 = 0
 pub const PORTAL_RESPONSE_CANCELLED: u32 = 1
 pub const PORTAL_RESPONSE_FAILED: u32 = 2
+
+/// True when `Ctrl+Alt+Escape` emergency release chord is pressed.
+pub fn is_emergency_release(mods: u32, keysym: u32) -> bool {
+    (mods & IC_MOD_CTRL) != 0u32 && (mods & IC_MOD_ALT) != 0u32 && keysym == KEYSYM_ESCAPE
+}
 
 @derive(Copy, Eq)
 pub struct CaptureZone {
@@ -30,31 +40,75 @@ pub struct CaptureBarrier {
     pub x2: i32
     pub y2: i32
 }
+pub struct PendingCaptureConsent {
+    pub req_path: str
+    pub session_handle: str
+    pub app_id: str
+    pub capabilities: u32
+    pub clipboard_requested: bool
+}
+
+pub struct CaptureActivatedEvent {
+    pub session_handle: str
+    pub activation_id: u32
+    pub barrier_id: u32
+    pub cursor_x: f64
+    pub cursor_y: f64
+}
+
+pub struct CaptureDeactivatedEvent {
+    pub session_handle: str
+    pub activation_id: u32
+    pub release_keys: Vec<u32>
+    pub release_buttons: Vec<u32>
+}
+
+pub struct ActiveCapture {
+    pub session_handle: str
+    pub generation: u64
+    pub activation_id: u32
+    pub held_keys: Vec<u32>
+    pub held_buttons: Vec<u32>
+}
+
 pub struct InputCaptureSession {
     pub path: str
     pub app_id: str
+    pub owner: str = ""
     pub generation: u64
     pub started: bool
     pub capabilities: u32
+    pub clipboard_requested: bool = false
+    pub clipboard_granted: bool = false
     pub enabled: bool
     pub eis_connected: bool
     pub barriers: Vec<CaptureBarrier>
 }
 pub struct InputCaptureState {
     pub sessions: Map<str, InputCaptureSession>
+    pub pending_consents: Vec<PendingCaptureConsent> = []
+    pub active: Option<ActiveCapture> = .None
+    pub next_activation_id: u32 = 1u32
     pub zones: Vec<CaptureZone>
     pub zone_set: u32
     pub next_generation: u64
     pub shell_live: bool
+    pub locked: bool = false
+    pub suspended: bool = false
 }
 
 pub fn InputCaptureState.new(shell_live: bool) -> InputCaptureState {
     InputCaptureState {
         sessions: Map.new(),
+        pending_consents: [],
+        active: .None,
+        next_activation_id: 1u32,
         zones: [],
         zone_set: 1,
         next_generation: 0,
         shell_live,
+        locked: false,
+        suspended: false,
     }
 }
 
@@ -90,8 +144,22 @@ pub fn InputCaptureState.create_session(
     path: str,
     app_id: str,
 ) -> Result<u64, str> {
+    state.create_session2(path, app_id, "")
+}
+
+/// Create a new InputCapture v2 session tracking its D-Bus `owner`.
+pub fn InputCaptureState.create_session2(
+    mut state: InputCaptureState,
+    path: str,
+    app_id: str,
+    owner: str,
+) -> Result<u64, str> {
     if !state.sessions.contains_str(path) && state.sessions.len() >= MAX_PORTAL_SESSIONS {
         return .Err("too many portal sessions")
+    }
+    state.pending_consents.retain { c => c.session_handle != path }
+    if state.active is .Some(a) && a.session_handle == path {
+        state.active = .None
     }
     state.next_generation = state.next_generation.wrapping_add(1)
     if state.next_generation == 0 { state.next_generation = 1 }
@@ -99,14 +167,105 @@ pub fn InputCaptureState.create_session(
     state.sessions.insert(path.clone(), InputCaptureSession {
         path: path.clone(),
         app_id: app_id.clone(),
+        owner: owner.clone(),
         generation: gen,
         started: false,
         capabilities: 0,
+        clipboard_requested: false,
+        clipboard_granted: false,
         enabled: false,
         eis_connected: false,
         barriers: [],
     })
     .Ok(gen)
+}
+
+pub fn InputCaptureState.request_clipboard(mut state: InputCaptureState, path: str) -> bool {
+    let .Some(s) = state.sessions.get_cloned(path) else {
+        return false
+    }
+    if s.started { return false }
+    s.clipboard_requested = true
+    state.sessions.insert(path.clone(), s)
+    true
+}
+
+/// Queue a shell consent prompt for InputCapture session start; fails closed when headless/locked/suspended.
+pub fn InputCaptureState.request_start(
+    mut state: InputCaptureState,
+    req_path: str,
+    path: str,
+    app_id: str,
+    wanted_caps: u32,
+) -> Result<PendingCaptureConsent, str> {
+    if !state.shell_live || state.locked || state.suspended {
+        return .Err("shell unavailable, locked, or suspended")
+    }
+    let .Some(s) = state.sessions.get_view(path) else {
+        return .Err("unknown session")
+    }
+    let caps = wanted_caps & IC_SUPPORTED_CAPS
+    if caps == 0u32 {
+        return .Err("no supported capabilities requested")
+    }
+    let consent = PendingCaptureConsent {
+        req_path: req_path.clone(),
+        session_handle: path.clone(),
+        app_id: if app_id.is_empty() { s.app_id.clone() } else { app_id.clone() },
+        capabilities: caps,
+        clipboard_requested: s.clipboard_requested,
+    }
+    state.pending_consents.retain { c => c.req_path != req_path && c.session_handle != path }
+    state.pending_consents.push(consent.clone())
+    .Ok(consent)
+}
+
+/// Resolve a queued InputCapture consent prompt from the shell.
+pub fn InputCaptureState.resolve_consent(
+    mut state: InputCaptureState,
+    req_path: str,
+    allow: bool,
+    user_granted_caps: u32,
+    clipboard_allowed: bool,
+) -> Result<(str, u32, u32, bool), str> {
+    let found_idx: Option<u64> = .None
+    for i in 0..state.pending_consents.len() {
+        if state.pending_consents[i].req_path == req_path {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return .Err("unknown capture consent request")
+    }
+    let consent = try { state.pending_consents.remove(idx)? } catch { std.NotFound { .. } => return .Err("consent disappeared") }
+    let path = consent.session_handle.clone()
+    if !allow || !state.shell_live || state.locked || state.suspended {
+        return .Ok((path, PORTAL_RESPONSE_CANCELLED, 0u32, false))
+    }
+    let allowed = consent.capabilities & user_granted_caps & IC_SUPPORTED_CAPS
+    if allowed == 0u32 {
+        return .Ok((path, PORTAL_RESPONSE_CANCELLED, 0u32, false))
+    }
+    let .Some(s) = state.sessions.get_cloned(path) else {
+        return .Ok((path, PORTAL_RESPONSE_FAILED, 0u32, false))
+    }
+    let clip = s.clipboard_requested && clipboard_allowed
+    s.started = true
+    s.capabilities = allowed
+    s.clipboard_granted = clip
+    state.sessions.insert(path.clone(), s)
+    .Ok((path, PORTAL_RESPONSE_SUCCESS, allowed, clip))
+}
+
+pub fn InputCaptureState.get_zones(
+    state: InputCaptureState,
+    path: str,
+) -> Result<(u32, Vec<CaptureZone>), str> {
+    if state.sessions.get_view(path) is .None {
+        return .Err("unknown session")
+    }
+    .Ok((state.zone_set, state.zones.clone()))
 }
 
 /// Start consent check: strictly fails closed if shell is not live.
@@ -230,11 +389,277 @@ pub fn InputCaptureState.authorize_eis(
     mut state: InputCaptureState,
     path: str,
 ) -> Option<u32> {
-    if !state.shell_live { return .None }
+    if !state.shell_live || state.locked || state.suspended { return .None }
     let s = state.sessions.get_cloned(path)?
     if !s.started || s.capabilities == 0 { return .None }
     let caps = s.capabilities
     s.eis_connected = true
     state.sessions.insert(path.clone(), s)
     .Some(caps)
+}
+
+pub fn InputCaptureState.enable_session(mut state: InputCaptureState, path: str) -> Result<(), str> {
+    if state.locked || state.suspended {
+        return .Err("session locked or suspended")
+    }
+    let .Some(s) = state.sessions.get_cloned(path) else {
+        return .Err("unknown session")
+    }
+    if !s.started || !s.eis_connected {
+        return .Err("session not started or EIS not connected")
+    }
+    s.enabled = true
+    state.sessions.insert(path.clone(), s)
+    .Ok(())
+}
+
+priv fn InputCaptureState.take_active_deactivation(mut state: InputCaptureState) -> Option<CaptureDeactivatedEvent> {
+    let old = std.mem.replace(mut state.active, .None)
+    let .Some(a) = old else {
+        return .None
+    }
+    .Some(CaptureDeactivatedEvent {
+        session_handle: a.session_handle,
+        activation_id: a.activation_id,
+        release_keys: a.held_keys,
+        release_buttons: a.held_buttons,
+    })
+}
+
+pub fn InputCaptureState.disable_session(
+    mut state: InputCaptureState,
+    path: str,
+) -> Option<CaptureDeactivatedEvent> {
+    if state.sessions.get_cloned(path) is .Some(s) {
+        s.enabled = false
+        state.sessions.insert(path.clone(), s)
+    }
+    let is_active = match state.active {
+        .Some(a) => a.session_handle == path,
+        .None => false,
+    }
+    if is_active {
+        state.take_active_deactivation()
+    } else {
+        .None
+    }
+}
+
+pub fn InputCaptureState.release_capture(
+    mut state: InputCaptureState,
+    path: str,
+    activation_id: u32,
+) -> Option<CaptureDeactivatedEvent> {
+    let matches = match state.active {
+        .Some(a) => a.session_handle == path && a.activation_id == activation_id,
+        .None => false,
+    }
+    if matches {
+        state.take_active_deactivation()
+    } else {
+        .None
+    }
+}
+
+pub fn InputCaptureState.close_session(
+    mut state: InputCaptureState,
+    path: str,
+    sender: str,
+) -> Result<Option<CaptureDeactivatedEvent>, str> {
+    let .Some(s) = state.sessions.get_view(path) else {
+        return .Ok(.None)
+    }
+    if !s.owner.is_empty() && s.owner != sender {
+        return .Err("caller does not own capture session")
+    }
+    state.pending_consents.retain { c => c.session_handle != path }
+    let _ = state.sessions.remove(path)
+    let is_active = match state.active {
+        .Some(a) => a.session_handle == path,
+        .None => false,
+    }
+    if is_active {
+        .Ok(state.take_active_deactivation())
+    } else {
+        .Ok(.None)
+    }
+}
+
+/// Check enabled sessions for a barrier crossing along `(x0, y0) -> (x1, y1)`.
+/// Activates the first matching session when idle and unlocked/unsuspended.
+pub fn InputCaptureState.check_pointer_crossing(
+    mut state: InputCaptureState,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) -> Option<CaptureActivatedEvent> {
+    if state.locked || state.suspended || state.active is .Some(_) {
+        return .None
+    }
+    let hit: Option<(str, u64, u32)> = .None
+    state.sessions.for_each { path, s =>
+        if hit is .None && s.enabled && s.started && s.eis_connected {
+            for b in s.barriers {
+                if barrier_crossed(b, x0, y0, x1, y1) {
+                    hit = .Some((path.clone(), s.generation, b.id))
+                    break
+                }
+            }
+        }
+    }
+    let .Some((path, gen, barrier_id)) = hit else {
+        return .None
+    }
+    let aid = state.next_activation_id
+    state.next_activation_id = state.next_activation_id.wrapping_add(1u32)
+    if state.next_activation_id == 0u32 { state.next_activation_id = 1u32 }
+    state.active = .Some(ActiveCapture {
+        session_handle: path.clone(),
+        generation: gen,
+        activation_id: aid,
+        held_keys: [],
+        held_buttons: [],
+    })
+    .Some(CaptureActivatedEvent {
+        session_handle: path,
+        activation_id: aid,
+        barrier_id,
+        cursor_x: x1,
+        cursor_y: y1,
+    })
+}
+
+/// Track keys pressed/released during an active capture so deactivation releases every held key.
+pub fn InputCaptureState.record_captured_key(mut state: InputCaptureState, keycode: u32, pressed: bool) {
+    let old = std.mem.replace(mut state.active, .None)
+    let .Some(a) = old else { return }
+    if pressed {
+        if !a.held_keys.contains(keycode) {
+            a.held_keys.push(keycode)
+        }
+    } else {
+        a.held_keys.retain { k => k != keycode }
+    }
+    state.active = .Some(a)
+}
+
+/// Track pointer buttons pressed/released during an active capture so deactivation releases every held button.
+pub fn InputCaptureState.record_captured_button(mut state: InputCaptureState, button: u32, pressed: bool) {
+    let old = std.mem.replace(mut state.active, .None)
+    let .Some(a) = old else { return }
+    if pressed {
+        if !a.held_buttons.contains(button) {
+            a.held_buttons.push(button)
+        }
+    } else {
+        a.held_buttons.retain { b => b != button }
+    }
+    state.active = .Some(a)
+}
+
+priv fn InputCaptureState.disable_all_enabled(mut state: InputCaptureState) -> (Option<CaptureDeactivatedEvent>, Vec<str>) {
+    let disabled: Vec<str> = []
+    state.sessions.for_each_mut { k, s =>
+        if s.enabled {
+            s.enabled = false
+            disabled.push(k.clone())
+        }
+    }
+    let deact = state.take_active_deactivation()
+    (deact, disabled)
+}
+
+/// Handle `Ctrl+Alt+Escape` emergency release — ONLY fires when a capture is actively holding input.
+pub fn InputCaptureState.on_emergency_release(
+    mut state: InputCaptureState,
+    mods: u32,
+    keysym: u32,
+) -> Option<(CaptureDeactivatedEvent, Vec<str>)> {
+    if state.active is .None || !is_emergency_release(mods, keysym) {
+        return .None
+    }
+    let (deact_opt, disabled) = state.disable_all_enabled()
+    if deact_opt is .Some(deact) {
+        .Some((deact, disabled))
+    } else {
+        .None
+    }
+}
+
+/// Update screen-lock state; locking immediately disables all enabled capture sessions.
+pub fn InputCaptureState.set_locked(
+    mut state: InputCaptureState,
+    locked: bool,
+) -> (Option<CaptureDeactivatedEvent>, Vec<str>) {
+    state.locked = locked
+    if locked {
+        state.disable_all_enabled()
+    } else {
+        (.None, [])
+    }
+}
+
+/// Update VT-pause/suspend state; suspending immediately disables all enabled capture sessions.
+pub fn InputCaptureState.set_suspended(
+    mut state: InputCaptureState,
+    suspended: bool,
+) -> (Option<CaptureDeactivatedEvent>, Vec<str>) {
+    state.suspended = suspended
+    if suspended {
+        state.disable_all_enabled()
+    } else {
+        (.None, [])
+    }
+}
+
+pub fn encode_capture_activated(ev: CaptureActivatedEvent) -> TlvEncoder {
+    let enc = TlvEncoder.new()
+    enc.push_path(ev.session_handle)
+    let opts = TlvEncoder.new()
+    let k1 = TlvEncoder.new()
+    k1.push_str("activation_id")
+    let v1 = TlvEncoder.new()
+    v1.push_variant_u32(ev.activation_id)
+    opts.push_dict_entry(k1, v1)
+    let k2 = TlvEncoder.new()
+    k2.push_str("barrier_id")
+    let v2 = TlvEncoder.new()
+    v2.push_variant_u32(ev.barrier_id)
+    opts.push_dict_entry(k2, v2)
+    enc.push_array("{sv}", opts)
+    enc
+}
+
+pub fn encode_capture_deactivated(ev: CaptureDeactivatedEvent) -> TlvEncoder {
+    let enc = TlvEncoder.new()
+    enc.push_path(ev.session_handle)
+    let opts = TlvEncoder.new()
+    let k1 = TlvEncoder.new()
+    k1.push_str("activation_id")
+    let v1 = TlvEncoder.new()
+    v1.push_variant_u32(ev.activation_id)
+    opts.push_dict_entry(k1, v1)
+    enc.push_array("{sv}", opts)
+    enc
+}
+
+pub fn encode_capture_disabled(session_handle: str) -> TlvEncoder {
+    let enc = TlvEncoder.new()
+    enc.push_path(session_handle)
+    enc.push_empty_array("{sv}")
+    enc
+}
+
+pub fn encode_zones_changed(session_handle: str, zone_set: u32) -> TlvEncoder {
+    let enc = TlvEncoder.new()
+    enc.push_path(session_handle)
+    let opts = TlvEncoder.new()
+    let k = TlvEncoder.new()
+    k.push_str("zone_set")
+    let v = TlvEncoder.new()
+    v.push_variant_u32(zone_set)
+    opts.push_dict_entry(k, v)
+    enc.push_array("{sv}", opts)
+    enc
 }

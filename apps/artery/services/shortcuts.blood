@@ -3,8 +3,16 @@
 namespace artery.services
 
 pub const SHORTCUTS_IFACE: str = "org.freedesktop.impl.portal.GlobalShortcuts"
+pub const SHORTCUTS_PORTAL_VERSION: u32 = 1u32
+pub const SHORTCUTS_STATE_REL_PATH: str = "viewport/shortcuts.json"
 pub const MAX_SHORTCUTS_PER_PICKER: u64 = 64
 pub const MAX_SHORTCUT_SESSIONS: u64 = 32
+
+pub const SC_MOD_SHIFT: u32 = 1u32
+pub const SC_MOD_CTRL: u32 = 4u32
+pub const SC_MOD_ALT: u32 = 8u32
+pub const SC_MOD_SUPER: u32 = 64u32
+pub const SC_MOD_MASK: u32 = SC_MOD_SHIFT | SC_MOD_CTRL | SC_MOD_ALT | SC_MOD_SUPER
 pub struct RequestedShortcut {
     pub id: str
     pub description: str
@@ -122,4 +130,338 @@ pub fn encode_shortcut_signal(
     enc.push_u64(timestamp_us)
     enc.push_empty_array("{sv}")
     enc
+}
+
+/// Serialize remembered shortcut grants matching `~/.local/state/viewport/shortcuts.json`:
+/// `{"<app_id>":{"<shortcut_id>":"<chord>"}}`.
+pub fn serialize_grants_json(store: ShortcutStore) -> str {
+    std.json.encode(store.granted)
+}
+
+/// Parse remembered shortcut grants from JSON, re-validating every chord and ignoring malformed input.
+pub fn parse_grants_json(raw: str) -> ShortcutStore {
+    let decoded: Map<str, Map<str, str>> = try {
+        std.json.decode<Map<str, Map<str, str>>>(raw)?
+    } catch {
+        std.json.Bad { .. } => return ShortcutStore.new(),
+    }
+    let store = ShortcutStore.new()
+    decoded.for_each { app_id, entries =>
+        if !app_id.is_empty() && !entries.is_empty() {
+            let clean: Map<str, str> = Map.new()
+            entries.for_each { sc_id, chord =>
+                if validate_shortcut_request(RequestedShortcut {
+                    id: sc_id.clone(),
+                    description: "",
+                    trigger: chord.clone(),
+                }) is .Some(g) {
+                    clean.insert(g.id, g.chord)
+                }
+            }
+            if !clean.is_empty() {
+                store.granted.insert(app_id.clone(), clean)
+            }
+        }
+    }
+    store
+}
+
+/// Pending shell consent prompt for `GlobalShortcuts.BindShortcuts`.
+pub struct PendingShortcutConsent {
+    pub req_path: str
+    pub session_handle: str
+    pub app_id: str
+    pub requested: Vec<GrantedShortcut>
+}
+
+pub struct ShortcutSession {
+    pub path: str
+    pub app_id: str
+    pub owner: str
+    pub bound: Vec<GrantedShortcut>
+}
+
+pub struct ShortcutTriggerSignal {
+    pub session_path: str
+    pub shortcut_id: str
+    pub activated: bool
+    pub timestamp_ms: u64
+}
+
+pub struct HeldShortcut {
+    pub session_path: str
+    pub shortcut_id: str
+    pub trigger_keysym: u32
+}
+
+pub struct GlobalShortcutsState {
+    pub sessions: Map<str, ShortcutSession>
+    pub pending_consents: Vec<PendingShortcutConsent>
+    pub store: ShortcutStore
+    pub held: Vec<HeldShortcut>
+    pub shell_live: bool
+}
+
+pub fn GlobalShortcutsState.new(shell_live: bool) -> GlobalShortcutsState {
+    GlobalShortcutsState {
+        sessions: Map.new(),
+        pending_consents: [],
+        store: ShortcutStore.new(),
+        held: [],
+        shell_live,
+    }
+}
+
+pub fn GlobalShortcutsState.create_session(
+    mut st: GlobalShortcutsState,
+    path: str,
+    app_id: str,
+    owner: str,
+) -> Result<(), str> {
+    if !st.sessions.contains_str(path) && st.sessions.len() >= MAX_SHORTCUT_SESSIONS {
+        return .Err("too many shortcut sessions")
+    }
+    st.pending_consents.retain { c => c.session_handle != path }
+    st.held.retain { h => h.session_path != path }
+    st.sessions.insert(path.clone(), ShortcutSession {
+        path: path.clone(),
+        app_id: app_id.clone(),
+        owner: owner.clone(),
+        bound: [],
+    })
+    .Ok(())
+}
+
+/// Bind requested shortcuts. Returns `Ok(None)` when satisfied immediately from persisted grants,
+/// `Ok(Some(consent))` when queued for shell approval, or `Err` when headless/invalid.
+pub fn GlobalShortcutsState.bind_shortcuts(
+    mut st: GlobalShortcutsState,
+    req_path: str,
+    path: str,
+    requested: [RequestedShortcut],
+) -> Result<Option<PendingShortcutConsent>, str> {
+    let .Some(session) = st.sessions.get_cloned(path) else {
+        return .Err("unknown shortcut session")
+    }
+    if requested.len() > MAX_SHORTCUTS_PER_PICKER {
+        return .Err("too many shortcuts requested")
+    }
+    let valid: Vec<GrantedShortcut> = []
+    for req in requested {
+        if validate_shortcut_request(req) is .Some(g) {
+            valid.push(g)
+        }
+    }
+    if valid.is_empty() {
+        return .Err("no valid shortcuts in request")
+    }
+    if st.store.covers(session.app_id, valid.view_of()) {
+        session.bound = valid
+        st.sessions.insert(path.clone(), session)
+        return .Ok(.None)
+    }
+    if !st.shell_live {
+        return .Err("shell unavailable: refusing global shortcuts prompt")
+    }
+    let consent = PendingShortcutConsent {
+        req_path: req_path.clone(),
+        session_handle: path.clone(),
+        app_id: session.app_id.clone(),
+        requested: valid,
+    }
+    st.pending_consents.retain { c => c.req_path != req_path && c.session_handle != path }
+    st.pending_consents.push(consent.clone())
+    .Ok(.Some(consent))
+}
+
+/// Resolve a pending consent request with user-approved shortcuts.
+pub fn GlobalShortcutsState.resolve_consent(
+    mut st: GlobalShortcutsState,
+    req_path: str,
+    approved: [GrantedShortcut],
+) -> Result<Vec<GrantedShortcut>, str> {
+    let found_idx: Option<u64> = .None
+    for i in 0..st.pending_consents.len() {
+        if st.pending_consents[i].req_path == req_path {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return .Err("unknown shortcut consent request")
+    }
+    let consent = try { st.pending_consents.remove(idx)? } catch { std.NotFound { .. } => return .Err("consent disappeared") }
+    let .Some(session) = st.sessions.get_cloned(consent.session_handle) else {
+        return .Err("shortcut session closed")
+    }
+    let clean: Vec<GrantedShortcut> = []
+    for sc in approved {
+        if validate_shortcut_request(RequestedShortcut {
+            id: sc.id.clone(),
+            description: sc.description.clone(),
+            trigger: sc.chord.clone(),
+        }) is .Some(g) {
+            clean.push(g)
+        }
+    }
+    session.bound = clean.clone()
+    let app_id = session.app_id.clone()
+    st.sessions.insert(consent.session_handle.clone(), session)
+    if !clean.is_empty() {
+        st.store.remember(app_id, clean.view_of())
+    }
+    .Ok(clean)
+}
+
+pub fn GlobalShortcutsState.list_shortcuts(
+    st: GlobalShortcutsState,
+    path: str,
+) -> Result<Vec<GrantedShortcut>, str> {
+    let .Some(session) = st.sessions.get_view(path) else {
+        return .Err("unknown shortcut session")
+    }
+    .Ok(session.bound.clone())
+}
+
+/// Close a shortcut session and emit `Deactivated` for any held shortcuts it owned.
+pub fn GlobalShortcutsState.close_session(
+    mut st: GlobalShortcutsState,
+    path: str,
+    sender: str,
+    now_ms: u64,
+) -> Result<Vec<ShortcutTriggerSignal>, str> {
+    let .Some(session) = st.sessions.get_view(path) else {
+        return .Ok([])
+    }
+    if !session.owner.is_empty() && session.owner != sender {
+        return .Err("caller does not own shortcut session")
+    }
+    st.pending_consents.retain { c => c.session_handle != path }
+    let _ = st.sessions.remove(path)
+    let releases: Vec<ShortcutTriggerSignal> = []
+    let remaining: Vec<HeldShortcut> = []
+    for h in st.held {
+        if h.session_path == path {
+            releases.push(ShortcutTriggerSignal {
+                session_path: h.session_path.clone(),
+                shortcut_id: h.shortcut_id.clone(),
+                activated: false,
+                timestamp_ms: now_ms,
+            })
+        } else {
+            remaining.push(h.clone())
+        }
+    }
+    st.held = move remaining
+    .Ok(releases)
+}
+
+priv fn keysym_lower_ascii(ks: u32) -> u32 {
+    if ks >= 0x41u32 && ks <= 0x5au32 { ks + 0x20u32 } else { ks }
+}
+
+priv fn parse_key_token(tok: str) -> Option<u32> {
+    if tok.len() == 1 {
+        let b = tok.byte(0)
+        if b >= 0x20 && b <= 0x7e {
+            return .Some(keysym_lower_ascii(b.to_u32()))
+        }
+        return .None
+    }
+    if tok == "Space" || tok == "space" { return .Some(0x20u32) }
+    if tok == "Return" || tok == "Enter" || tok == "return" || tok == "enter" { return .Some(0xff0du32) }
+    if tok == "Escape" || tok == "Esc" || tok == "escape" { return .Some(0xff1bu32) }
+    if tok == "Tab" || tok == "tab" { return .Some(0xff09u32) }
+    if tok == "BackSpace" || tok == "Backspace" { return .Some(0xff08u32) }
+    if tok == "Delete" || tok == "delete" { return .Some(0xffffu32) }
+    if tok.starts_with("F") || tok.starts_with("f") {
+        let rest: view str = tok[1..]
+        let n = try { std.num.parse_u64(rest.to_owned())? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if n >= 1 && n <= 12 {
+            return .Some(0xffbdu32 + n.to_u32())
+        }
+    }
+    .None
+}
+
+/// Parse a chord string like `"CTRL+Shift+m"` or `"F9"` into `(modifier_mask, keysym)`.
+pub fn parse_shortcut_chord(chord: str) -> Option<(u32, u32)> {
+    let mods: u32 = 0u32
+    let key_tok = ""
+    for part in chord.split("+") {
+        let p = part.trim()
+        if p == "CTRL" || p == "Ctrl" || p == "Control" || p == "ctrl" {
+            mods = mods | SC_MOD_CTRL
+        } else if p == "ALT" || p == "Alt" || p == "alt" {
+            mods = mods | SC_MOD_ALT
+        } else if p == "SHIFT" || p == "Shift" || p == "shift" {
+            mods = mods | SC_MOD_SHIFT
+        } else if p == "LOGO" || p == "SUPER" || p == "Super" || p == "Mod4" || p == "super" {
+            mods = mods | SC_MOD_SUPER
+        } else if !p.is_empty() {
+            key_tok = p
+        }
+    }
+    let ks = parse_key_token(key_tok)?
+    .Some((mods, ks))
+}
+
+priv fn is_held(held: [HeldShortcut], session_path: str, shortcut_id: str) -> bool {
+    for h in held {
+        if h.session_path == session_path && h.shortcut_id == shortcut_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Match a keyboard press/release against bound shortcuts, tracking held state so
+/// `Deactivated` fires reliably on trigger key release even if modifiers were released first.
+pub fn GlobalShortcutsState.match_key_event(
+    mut st: GlobalShortcutsState,
+    mods: u32,
+    keysym: u32,
+    pressed: bool,
+    now_ms: u64,
+) -> Vec<ShortcutTriggerSignal> {
+    let signals: Vec<ShortcutTriggerSignal> = []
+    let norm_ks = keysym_lower_ascii(keysym)
+    if pressed {
+        let eff_mods = mods & SC_MOD_MASK
+        st.sessions.for_each { path, session =>
+            for sc in session.bound {
+                if parse_shortcut_chord(sc.chord) is .Some((req_mods, req_ks)) {
+                    if eff_mods == req_mods && norm_ks == req_ks && !is_held(st.held.view_of(), path, sc.id) {
+                        st.held.push(HeldShortcut {
+                            session_path: path.clone(),
+                            shortcut_id: sc.id.clone(),
+                            trigger_keysym: req_ks,
+                        })
+                        signals.push(ShortcutTriggerSignal {
+                            session_path: path.clone(),
+                            shortcut_id: sc.id.clone(),
+                            activated: true,
+                            timestamp_ms: now_ms,
+                        })
+                    }
+                }
+            }
+        }
+    } else {
+        let remaining: Vec<HeldShortcut> = []
+        for h in st.held {
+            if h.trigger_keysym == norm_ks {
+                signals.push(ShortcutTriggerSignal {
+                    session_path: h.session_path.clone(),
+                    shortcut_id: h.shortcut_id.clone(),
+                    activated: false,
+                    timestamp_ms: now_ms,
+                })
+            } else {
+                remaining.push(h.clone())
+            }
+        }
+        st.held = move remaining
+    }
+    signals
 }
