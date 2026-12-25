@@ -33,11 +33,13 @@ runtime=/run/user/$uid
 work=$(mktemp -d "$HOME/.stall-watch-test.XXXXXX")
 sock=
 link=
-req=$runtime/viewport-stall-capture.request.json
+compat=
+req=$runtime/artery-stall-capture.request.json
 
 cleanup() {
 	[ -n "$sock" ] && rm -f "$sock"
 	[ -n "$link" ] && rm -f "$link"
+	[ -n "$compat" ] && rm -f "$compat"
 	rm -f "$req"
 	rm -rf "$work"
 }
@@ -67,6 +69,14 @@ PY
 # edit away from being loosened, and neither shows up in a backtrace.
 grep -q 'stall-watch.py} --inside-unit' "$flake" ||
 	fail "flake.nix does not start the capture with --inside-unit"
+grep -q 'systemd.services."artery-stall-capture@"' "$flake" ||
+	fail "flake.nix does not define the artery-stall-capture@ unit"
+grep -q 'StateDirectory = "artery-stall-capture/%i"' "$flake" ||
+	fail "flake.nix does not give the capture unit StateDirectory=artery-stall-capture/%i"
+grep -q '"artery-stall-capture@%s.service"' "$script" ||
+	fail "stall-watch.py does not target artery-stall-capture@%s.service"
+grep -q 'STATE_DIR = "/var/lib/artery-stall-capture"' "$script" ||
+	fail "stall-watch.py does not use StateDirectory /var/lib/artery-stall-capture"
 grep -q 'AmbientCapabilities = \[ "CAP_SYS_PTRACE" \]' "$flake" ||
 	fail "the capture unit does not grant CAP_SYS_PTRACE"
 grep -q 'CapabilityBoundingSet = \[ "CAP_SYS_PTRACE" \]' "$flake" ||
@@ -118,8 +128,21 @@ rm -f "$link"
 link=
 pass "a regular file where a socket belongs is refused"
 
+# Both socket naming schemes are accepted from the runtime directory:
+# artery-*.sock is the primary name, viewport-*.sock stays for compatibility.
+compat=$runtime/viewport-stall-watch-compat.sock
+bind_socket "$compat"
+if run --direct --socket "$compat" --threshold 0; then
+	fail "a viewport-*.sock control socket accepted a zero threshold"
+fi
+grep -q "threshold" "$work/out" ||
+	fail "a viewport-*.sock control socket was rejected before threshold validation: $(cat "$work/out")"
+rm -f "$compat"
+compat=
+pass "a viewport-*.sock control socket is still accepted"
+
 # From here on the socket is good, so the refusals are about what gets written.
-sock=$runtime/viewport-stall-watch-test.sock
+sock=$runtime/artery-stall-watch-test.sock
 bind_socket "$sock"
 
 # The old default was ~<socket owner>/viewport-stalls.txt, written as root with
