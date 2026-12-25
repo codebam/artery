@@ -12,6 +12,7 @@ pub struct LayerSurfaceRecord {
     pub obj_id: u64
     pub surface_id: u64
     pub client_id: u64
+    pub shell_obj_id: u64
     pub output_id: u64
     pub last_serial: u32
     pub acked_serial: u32
@@ -84,11 +85,52 @@ priv fn ls_alloc_serial(mut s: LayerShellState) -> u32 {
         s.next_serial = 2u32
         return 1u32
     }
-    s.next_serial = s.next_serial + 1u32
+    s.next_serial = s.next_serial.wrapping_add(1u32)
     if s.next_serial == 0u32 {
         s.next_serial = 1u32
     }
     serial
+}
+
+/// Wayland serial comparison modulo 2^32: keep `x` if it is `serial` itself or newer
+/// (wrapping distance `(x - serial)` in `0..0x8000_0000`).
+pub fn layer_serial_retains(x: u32, serial: u32) -> bool {
+    x.wrapping_sub(serial) < 0x8000_0000u32
+}
+
+/// `obj_version == 0` means an unregistered/synthetic test handle; live resources
+/// report their real bound version (>= 1) from `wl_obj_version`.
+pub fn layer_version_allows(obj_version: u32, min_version: u32) -> bool {
+    obj_version == 0u32 || obj_version >= min_version
+}
+
+pub fn layer_size_valid(anchor_bits: u32, width: u32, height: u32) -> bool {
+    let has_lr = (anchor_bits & (vein.desktop.ANCHOR_LEFT | vein.desktop.ANCHOR_RIGHT)) != 0u32
+    let has_tb = (anchor_bits & (vein.desktop.ANCHOR_TOP | vein.desktop.ANCHOR_BOTTOM)) != 0u32
+    if width == 0u32 && !has_lr {
+        return false
+    }
+    if height == 0u32 && !has_tb {
+        return false
+    }
+    true
+}
+
+priv fn ls_space_has_non_layer_role(space: vein.desktop.Space, surface_id: u64) -> bool {
+    if surface_id == 0u64 {
+        return false
+    }
+    for w in space.windows {
+        if w.surface_id == surface_id {
+            return true
+        }
+    }
+    for p in space.popups.popups {
+        if p.surface_id == surface_id {
+            return true
+        }
+    }
+    false
 }
 
 priv fn ls_record_serial(mut rec: LayerSurfaceRecord, serial: u32) {
@@ -164,7 +206,11 @@ priv fn ls_set_mapped_in_space(mut space: vein.desktop.Space, obj_id: u64, mappe
     }
 }
 
-pub fn LayerShellState.send_closed(mut s: LayerShellState, obj_id: u64) needs { vein.VeinSys } {
+pub fn LayerShellState.send_closed(
+    mut s: LayerShellState,
+    obj_id: u64,
+    mut space: vein.desktop.Space,
+) needs { vein.VeinSys } {
     for i in 0..s.surfaces.len() {
         if s.surfaces[i].obj_id == obj_id {
             if s.surfaces[i].closed_sent {
@@ -175,11 +221,17 @@ pub fn LayerShellState.send_closed(mut s: LayerShellState, obj_id: u64) needs { 
             break
         }
     }
+    ls_set_mapped_in_space(mut space, obj_id, false)
+    space.arrange_layers()
     let _ = s.dismiss_popups_for_layer(obj_id)
     vein.wl.post_event(obj_id, vein.proto.EV_ZWLR_LAYER_SURFACE_V1_CLOSED, [], [])
 }
 
-pub fn LayerShellState.close_output(mut s: LayerShellState, output_id: u64) needs { vein.VeinSys } {
+pub fn LayerShellState.close_output(
+    mut s: LayerShellState,
+    output_id: u64,
+    mut space: vein.desktop.Space,
+) needs { vein.VeinSys } {
     let to_close: Vec<u64> = []
     for rec in s.surfaces {
         if rec.output_id == output_id && !rec.closed_sent {
@@ -187,7 +239,7 @@ pub fn LayerShellState.close_output(mut s: LayerShellState, output_id: u64) need
         }
     }
     for oid in to_close {
-        s.send_closed(oid)
+        s.send_closed(oid, mut space)
     }
 }
 
@@ -227,14 +279,12 @@ pub fn LayerShellState.configure_output(
             for ls in lm.layers {
                 let rect = ls.configured_rect
                 let idx_opt: Option<u64> = .None
-                let skip = false
+                let skip = true
                 for i in 0..s.surfaces.len() {
                     if s.surfaces[i].obj_id == ls.id {
                         idx_opt = .Some(i)
-                        if s.surfaces[i].closed_sent {
-                            skip = true
-                        } else if s.surfaces[i].last_serial != 0u32 && s.surfaces[i].last_rect == rect {
-                            skip = true
+                        if !s.surfaces[i].closed_sent && s.surfaces[i].last_serial != 0u32 && s.surfaces[i].last_rect != rect {
+                            skip = false
                         }
                         break
                     }
@@ -286,14 +336,59 @@ pub fn LayerShellState.commit_surface(
     let output_id = s.surfaces[idx].output_id
     let was_mapped = s.surfaces[idx].mapped
     let prev_ez = s.surfaces[idx].last_exclusive_zone
+
+    // A client must ack the initial configure before committing a buffer.
+    if has_buffer && s.surfaces[idx].acked_serial == 0u32 {
+        vein.wl.post_error(
+            obj_id,
+            vein.proto.ENUM_ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SURFACE_STATE,
+            "buffer committed before ack_configure",
+        )
+        return false
+    }
+    // Zero width requires LEFT|RIGHT anchors; zero height requires TOP|BOTTOM anchors.
+    if !layer_size_valid(
+        s.surfaces[idx].pending_anchor,
+        s.surfaces[idx].pending_desired_w,
+        s.surfaces[idx].pending_desired_h,
+    ) {
+        vein.wl.post_error(
+            obj_id,
+            vein.proto.ENUM_ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SIZE,
+            "zero dimension without opposing anchors",
+        )
+        return false
+    }
+
     let old_usable = ls_output_usable(space, output_id)
     let just_unmapped = was_mapped && !has_buffer
 
-    let (ez_changed, new_ez) = ls_apply_pending_to_space(s.surfaces[idx], mut space)
-    s.surfaces[idx].has_pending = false
-    s.surfaces[idx].mapped = has_buffer
-    s.surfaces[idx].last_exclusive_zone = new_ez
-    ls_set_mapped_in_space(mut space, obj_id, has_buffer)
+    let ez_changed = false
+    let new_ez = 0i32
+    if just_unmapped {
+        // Unmapping discards pending state and releases any exclusive zone in the space.
+        s.surfaces[idx].has_pending = false
+        s.surfaces[idx].mapped = false
+        s.surfaces[idx].last_exclusive_zone = 0i32
+        s.surfaces[idx].pending_exclusive_zone = 0i32
+        for i in 0..space.layer_maps.len() {
+            for j in 0..space.layer_maps[i].layers.len() {
+                if space.layer_maps[i].layers[j].id == obj_id {
+                    space.layer_maps[i].layers[j].exclusive_zone = 0i32
+                    break
+                }
+            }
+        }
+        ls_set_mapped_in_space(mut space, obj_id, false)
+    } else {
+        let applied = ls_apply_pending_to_space(s.surfaces[idx], mut space)
+        ez_changed = applied.0
+        new_ez = applied.1
+        s.surfaces[idx].has_pending = false
+        s.surfaces[idx].mapped = has_buffer
+        s.surfaces[idx].last_exclusive_zone = new_ez
+        ls_set_mapped_in_space(mut space, obj_id, has_buffer)
+    }
 
     if just_unmapped {
         s.surfaces[idx].last_serial = 0u32
@@ -404,6 +499,16 @@ pub fn LayerShellState.handle_event(
                     }
                 }
             }
+            if ls_space_has_non_layer_role(space, surf_id)
+                || (surf_id != 0u64 && vein.VeinSys.wl_obj_window_id(surf_id) != 0u64)
+            {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWLR_LAYER_SHELL_V1_ERROR_ROLE,
+                    "surface already has a non-layer role",
+                )
+                return true
+            }
 
             let lvl = match vein.desktop.LayerLevel.from_u32(layer_val) {
                 .Some(l) => l,
@@ -439,16 +544,17 @@ pub fn LayerShellState.handle_event(
                     }
                 }
             }
-            if !found_out && space.outputs.len() > 0u64 {
+            if !found_out && out_id == 0u64 && space.outputs.len() > 0u64 {
                 target_out = space.outputs[0].id
                 found_out = true
             }
             if !found_out {
-                // No output exists to attach to: emit closed immediately.
+                // No output exists to attach to (or explicit output id is stale): emit closed immediately.
                 s.surfaces.push(LayerSurfaceRecord {
                     obj_id: r.new_obj_id,
                     surface_id: surf_id,
                     client_id: r.client_id,
+                    shell_obj_id: r.obj_id,
                     output_id: 0u64,
                     last_serial: 0u32,
                     acked_serial: 0u32,
@@ -493,6 +599,7 @@ pub fn LayerShellState.handle_event(
                 obj_id: r.new_obj_id,
                 surface_id: surf_id,
                 client_id: r.client_id,
+                shell_obj_id: r.obj_id,
                 output_id: target_out,
                 last_serial: 0u32,
                 acked_serial: 0u32,
@@ -521,6 +628,13 @@ pub fn LayerShellState.handle_event(
     }
 
     if r.iface_idx == vein.proto.IFACE_ZWLR_LAYER_SURFACE_V1 {
+        if r.opcode != vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_DESTROY {
+            for rec in s.surfaces {
+                if rec.obj_id == r.obj_id && rec.closed_sent {
+                    return true
+                }
+            }
+        }
         if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR {
             let bits = r.args[0].u
             if !vein.desktop.Anchor.is_valid(bits) {
@@ -559,6 +673,9 @@ pub fn LayerShellState.handle_event(
                 }
             }
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE {
+            if !layer_version_allows(vein.VeinSys.wl_obj_version(r.obj_id), 5u32) {
+                return true
+            }
             let edge = r.args[0].u
             if !ls_is_valid_exclusive_edge(edge) {
                 vein.wl.post_error(
@@ -598,6 +715,9 @@ pub fn LayerShellState.handle_event(
                     return true
                 },
             }
+            if ki == .OnDemand && !layer_version_allows(vein.VeinSys.wl_obj_version(r.obj_id), 4u32) {
+                return true
+            }
             for i in 0..s.surfaces.len() {
                 if s.surfaces[i].obj_id == r.obj_id {
                     s.surfaces[i].pending_keyboard_interactivity = ki
@@ -606,11 +726,23 @@ pub fn LayerShellState.handle_event(
                 }
             }
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_LAYER {
+            if !layer_version_allows(vein.VeinSys.wl_obj_version(r.obj_id), 2u32) {
+                return true
+            }
             let lvl = match vein.desktop.LayerLevel.from_u32(r.args[0].u) {
                 .Some(l) => l,
                 .None => {
+                    let err_obj = r.obj_id
+                    for rec in s.surfaces {
+                        if rec.obj_id == r.obj_id {
+                            if rec.shell_obj_id != 0u64 {
+                                err_obj = rec.shell_obj_id
+                            }
+                            break
+                        }
+                    }
                     vein.wl.post_error(
-                        r.obj_id,
+                        err_obj,
                         vein.proto.ENUM_ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER,
                         "invalid layer level",
                     )
@@ -657,7 +789,7 @@ pub fn LayerShellState.handle_event(
                         return true
                     }
                     s.surfaces[i].acked_serial = serial
-                    s.surfaces[i].sent_serials.retain { x => x >= serial }
+                    s.surfaces[i].sent_serials.retain { x => layer_serial_retains(x, serial) }
                     break
                 }
             }
@@ -682,7 +814,7 @@ pub fn LayerShellState.on_client_disconnect(
     mut s: LayerShellState,
     client_id: u64,
     mut space: vein.desktop.Space,
-) -> bool {
+) -> bool needs { vein.VeinSys } {
     let removed_ids: Vec<u64> = []
     for i in 0..s.surfaces.len() {
         if s.surfaces[i].client_id == client_id {
@@ -695,13 +827,425 @@ pub fn LayerShellState.on_client_disconnect(
     }
     if removed_ids.len() > 0u64 {
         for oid in removed_ids {
-            s.pending_layer_popups.retain { link => link.layer_surface_id != oid }
+            let _ = s.dismiss_popups_for_layer(oid)
         }
         s.surfaces.retain { rec => rec.client_id != client_id }
         space.arrange_layers()
         return true
     }
     false
+}
+
+// =========================================================================
+// zwlr_layer_shell_v1 regression tests
+// =========================================================================
+
+priv fn ls_test_req(
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    args: [vein.wl.RawArg],
+    move payload: Vec<u8>,
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload }
+}
+
+priv fn ls_test_str_arg(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_STR
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+priv fn ls_test_space(out_id: u64, w: i32, h: i32) -> vein.desktop.Space {
+    let space = vein.desktop.Space.new()
+    let o = vein.desktop.Output.new(out_id, "DP-1", "Test", "Panel", "SN123", 600i32, 340i32, w, h, 60000i32)
+    space.add_output(move o)
+    space
+}
+
+priv fn ls_test_get_req(
+    shell_obj: u64,
+    new_obj: u64,
+    surf_id: u64,
+    out_id: u64,
+    layer_val: u32,
+    ns: str,
+    client_id: u64,
+) -> vein.wl.WlEvent {
+    let p: Vec<u8> = []
+    let ns_arg = ls_test_str_arg(mut p, ns)
+    ls_test_req(
+        client_id,
+        shell_obj,
+        new_obj,
+        vein.proto.IFACE_ZWLR_LAYER_SHELL_V1,
+        vein.proto.REQ_ZWLR_LAYER_SHELL_V1_GET_LAYER_SURFACE,
+        [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.obj(surf_id),
+            vein.wl.RawArg.obj(out_id),
+            vein.wl.RawArg.uint(layer_val),
+            ns_arg,
+        ],
+        move p,
+    )
+}
+
+priv fn ls_test_surf_req(
+    client_id: u64,
+    obj_id: u64,
+    opcode: u32,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    ls_test_req(client_id, obj_id, 0u64, vein.proto.IFACE_ZWLR_LAYER_SURFACE_V1, opcode, args, [])
+}
+
+test "layer shell ack_configure retains wrapping serials and alloc_serial wraps" {
+    provide { vein.VeinSys } {
+        assert !layer_serial_retains(0xFFFF_FFF0u32, 0xFFFF_FFF8u32)
+        assert layer_serial_retains(0xFFFF_FFF8u32, 0xFFFF_FFF8u32)
+        assert layer_serial_retains(5u32, 0xFFFF_FFF8u32)
+        assert !layer_serial_retains(0x8000_0000u32, 0u32)
+
+        let space = ls_test_space(10u64, 1920i32, 1080i32)
+        let ls_state = LayerShellState.new()
+        let _ = ls_state.handle_event(ls_test_get_req(50u64, 100u64, 200u64, 10u64, 2u32, "bar", 1u64), mut space)
+        assert ls_state.surfaces.len() == 1u64
+        ls_state.surfaces[0].sent_serials = [0xFFFF_FFF0u32, 0xFFFF_FFF8u32, 0xFFFF_FFE0u32, 5u32, 10u32]
+        let _ = ls_state.handle_event(
+            ls_test_surf_req(
+                1u64,
+                100u64,
+                vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_ACK_CONFIGURE,
+                [vein.wl.RawArg.uint(0xFFFF_FFF8u32)],
+            ),
+            mut space,
+        )
+        assert ls_state.surfaces[0].acked_serial == 0xFFFF_FFF8u32
+        assert ls_state.surfaces[0].sent_serials.len() == 3u64
+        assert ls_state.surfaces[0].sent_serials[0] == 0xFFFF_FFF8u32
+        assert ls_state.surfaces[0].sent_serials[1] == 5u32
+        assert ls_state.surfaces[0].sent_serials[2] == 10u32
+
+        let wrap_state = LayerShellState.new()
+        wrap_state.next_serial = 0xFFFF_FFFFu32
+        let ser = ls_alloc_serial(mut wrap_state)
+        assert ser == 0xFFFF_FFFFu32
+        assert wrap_state.next_serial == 1u32
+    }
+}
+
+test "layer shell disconnect dismisses linked popups for removed layers" {
+    provide { vein.VeinSys } {
+        let space = ls_test_space(10u64, 1920i32, 1080i32)
+        let ls_state = LayerShellState.new()
+        let _ = ls_state.handle_event(ls_test_get_req(50u64, 100u64, 200u64, 10u64, 2u32, "a", 1u64), mut space)
+        let _ = ls_state.handle_event(ls_test_get_req(51u64, 101u64, 201u64, 10u64, 2u32, "b", 2u64), mut space)
+        assert ls_state.surfaces.len() == 2u64
+        ls_state.pending_layer_popups.push(LayerPopupLink { layer_surface_id: 100u64, popup_obj_id: 501u64 })
+        ls_state.pending_layer_popups.push(LayerPopupLink { layer_surface_id: 101u64, popup_obj_id: 502u64 })
+        assert ls_state.on_client_disconnect(1u64, mut space)
+        assert ls_state.surfaces.len() == 1u64
+        assert ls_state.surfaces[0].obj_id == 101u64
+        assert ls_state.pending_layer_popups.len() == 1u64
+        assert ls_state.pending_layer_popups[0].popup_obj_id == 502u64
+        assert ls_state.take_dismissed_popups() == [501u64]
+    }
+}
+
+test "layer shell closed surface ignores setters and version gates enforce v2 v4 v5" {
+    provide { vein.VeinSys } {
+        let space = ls_test_space(10u64, 1920i32, 1080i32)
+        let closed_state = LayerShellState.new()
+        let _ = closed_state.handle_event(ls_test_get_req(50u64, 100u64, 200u64, 10u64, 2u32, "bar", 1u64), mut space)
+        assert closed_state.surfaces.len() == 1u64
+        closed_state.send_closed(100u64, mut space)
+        assert closed_state.surfaces[0].closed_sent
+        let _ = closed_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP)]), mut space)
+        let _ = closed_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE, [vein.wl.RawArg.uint(120u32), vein.wl.RawArg.uint(80u32)]), mut space)
+        let _ = closed_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_ZONE, [vein.wl.RawArg.int(24i32)]), mut space)
+        let _ = closed_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP)]), mut space)
+        let _ = closed_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_MARGIN, [vein.wl.RawArg.int(1i32), vein.wl.RawArg.int(2i32), vein.wl.RawArg.int(3i32), vein.wl.RawArg.int(4i32)]), mut space)
+        let _ = closed_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY, [vein.wl.RawArg.uint(1u32)]), mut space)
+        let _ = closed_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_LAYER, [vein.wl.RawArg.uint(3u32)]), mut space)
+        assert closed_state.surfaces[0].pending_anchor == 0u32
+        assert closed_state.surfaces[0].pending_desired_w == 0u32
+        assert closed_state.surfaces[0].pending_desired_h == 0u32
+        assert closed_state.surfaces[0].pending_exclusive_zone == 0i32
+        assert closed_state.surfaces[0].pending_exclusive_edge == 0u32
+        assert closed_state.surfaces[0].pending_margin_top == 0i32
+        assert closed_state.surfaces[0].pending_keyboard_interactivity == .None
+        assert closed_state.surfaces[0].pending_layer == .Top
+        assert !closed_state.surfaces[0].has_pending
+        let _ = closed_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_DESTROY, []), mut space)
+        assert closed_state.surfaces.is_empty()
+    }
+
+    provide { vein.VeinSys, vein.loop.VeinLoopSys } {
+        let vspace = ls_test_space(10u64, 1920i32, 1080i32)
+        let vstate = LayerShellState.new()
+        let disp = vein.wl.Display.create()?
+        let srv_fd: i32 = -1i32
+        let cli_fd: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd) == 0i32
+        let cid = vein.VeinSys.wl_client_create_fd(disp.handle, srv_fd, 0u32)
+        assert cid != 0u64
+        let shell_obj = vein.VeinSys.wl_resource_create_server(cid, vein.proto.IFACE_ZWLR_LAYER_SHELL_V1, 1u32)
+        let ls_v1 = vein.VeinSys.wl_resource_create_server(cid, vein.proto.IFACE_ZWLR_LAYER_SURFACE_V1, 1u32)
+        let ls_v2 = vein.VeinSys.wl_resource_create_server(cid, vein.proto.IFACE_ZWLR_LAYER_SURFACE_V1, 2u32)
+        let ls_v3 = vein.VeinSys.wl_resource_create_server(cid, vein.proto.IFACE_ZWLR_LAYER_SURFACE_V1, 3u32)
+        let ls_v4 = vein.VeinSys.wl_resource_create_server(cid, vein.proto.IFACE_ZWLR_LAYER_SURFACE_V1, 4u32)
+        let ls_v5 = vein.VeinSys.wl_resource_create_server(cid, vein.proto.IFACE_ZWLR_LAYER_SURFACE_V1, 5u32)
+        assert shell_obj != 0u64 && ls_v1 != 0u64 && ls_v2 != 0u64 && ls_v3 != 0u64 && ls_v4 != 0u64 && ls_v5 != 0u64
+        assert vein.VeinSys.wl_obj_version(ls_v1) == 1u32
+        assert vein.VeinSys.wl_obj_version(ls_v3) == 3u32
+        assert vein.VeinSys.wl_obj_version(ls_v4) == 4u32
+        assert vein.VeinSys.wl_obj_version(ls_v5) == 5u32
+        let _ = vstate.handle_event(ls_test_get_req(shell_obj, ls_v1, 301u64, 10u64, 2u32, "v1", cid), mut vspace)
+        let _ = vstate.handle_event(ls_test_get_req(shell_obj, ls_v2, 302u64, 10u64, 2u32, "v2", cid), mut vspace)
+        let _ = vstate.handle_event(ls_test_get_req(shell_obj, ls_v3, 303u64, 10u64, 2u32, "v3", cid), mut vspace)
+        let _ = vstate.handle_event(ls_test_get_req(shell_obj, ls_v4, 304u64, 10u64, 2u32, "v4", cid), mut vspace)
+        let _ = vstate.handle_event(ls_test_get_req(shell_obj, ls_v5, 305u64, 10u64, 2u32, "v5", cid), mut vspace)
+        assert vstate.surfaces.len() == 5u64
+        assert vstate.surfaces[0].shell_obj_id == shell_obj
+        assert vstate.surfaces[4].shell_obj_id == shell_obj
+
+        // v1: set_layer (v2+), set_exclusive_edge (v5+), OnDemand keyboard (v4+) are ignored.
+        let _ = vstate.handle_event(ls_test_surf_req(cid, ls_v1, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_LAYER, [vein.wl.RawArg.uint(3u32)]), mut vspace)
+        let _ = vstate.handle_event(ls_test_surf_req(cid, ls_v1, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP)]), mut vspace)
+        let _ = vstate.handle_event(ls_test_surf_req(cid, ls_v1, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY, [vein.wl.RawArg.uint(2u32)]), mut vspace)
+        assert vstate.surfaces[0].pending_layer == .Top
+        assert vstate.surfaces[0].pending_exclusive_edge == 0u32
+        assert vstate.surfaces[0].pending_keyboard_interactivity == .None
+        let _ = vstate.handle_event(ls_test_surf_req(cid, ls_v1, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY, [vein.wl.RawArg.uint(1u32)]), mut vspace)
+        assert vstate.surfaces[0].pending_keyboard_interactivity == .Exclusive
+
+        // v2: set_layer accepted, set_exclusive_edge still ignored.
+        let _ = vstate.handle_event(ls_test_surf_req(cid, ls_v2, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_LAYER, [vein.wl.RawArg.uint(3u32)]), mut vspace)
+        let _ = vstate.handle_event(ls_test_surf_req(cid, ls_v2, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP)]), mut vspace)
+        assert vstate.surfaces[1].pending_layer == .Overlay
+        assert vstate.surfaces[1].pending_exclusive_edge == 0u32
+
+        // v3: OnDemand keyboard still ignored (v4+).
+        let _ = vstate.handle_event(ls_test_surf_req(cid, ls_v3, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY, [vein.wl.RawArg.uint(2u32)]), mut vspace)
+        assert vstate.surfaces[2].pending_keyboard_interactivity == .None
+
+        // v4: OnDemand keyboard accepted, exclusive_edge still ignored.
+        let _ = vstate.handle_event(ls_test_surf_req(cid, ls_v4, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY, [vein.wl.RawArg.uint(2u32)]), mut vspace)
+        let _ = vstate.handle_event(ls_test_surf_req(cid, ls_v4, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP)]), mut vspace)
+        assert vstate.surfaces[3].pending_keyboard_interactivity == .OnDemand
+        assert vstate.surfaces[3].pending_exclusive_edge == 0u32
+
+        // v5: exclusive_edge accepted.
+        let _ = vstate.handle_event(ls_test_surf_req(cid, ls_v5, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP)]), mut vspace)
+        assert vstate.surfaces[4].pending_exclusive_edge == vein.desktop.ANCHOR_TOP
+
+        // Invalid layer posts INVALID_LAYER on the owning shell object instead of the surface object.
+        let _ = vstate.handle_event(ls_test_surf_req(cid, ls_v5, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_LAYER, [vein.wl.RawArg.uint(99u32)]), mut vspace)
+        assert vstate.surfaces[4].pending_layer == .Top
+        vein.loop.VeinLoopSys.close_fd(cli_fd)
+        disp.destroy()
+    }
+}
+
+test "layer shell commit validates size and ack, and unmap releases exclusive zone" {
+    provide { vein.VeinSys } {
+        let space = ls_test_space(10u64, 1920i32, 1080i32)
+        let ls_state = LayerShellState.new()
+        let _ = ls_state.handle_event(ls_test_get_req(50u64, 100u64, 200u64, 10u64, 2u32, "bar", 1u64), mut space)
+        assert ls_state.surfaces.len() == 1u64
+
+        // width == 0 without LEFT|RIGHT anchors is rejected.
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP)]), mut space)
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE, [vein.wl.RawArg.uint(0u32), vein.wl.RawArg.uint(100u32)]), mut space)
+        assert !ls_state.commit_surface(200u64, false, mut space)
+        assert ls_state.surfaces[0].last_serial == 0u32
+        assert ls_state.surfaces[0].has_pending
+        assert space.layer_maps[0].layers[0].desired_h == 0u32
+
+        // height == 0 without TOP|BOTTOM anchors is rejected.
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_LEFT | vein.desktop.ANCHOR_RIGHT)]), mut space)
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE, [vein.wl.RawArg.uint(200u32), vein.wl.RawArg.uint(0u32)]), mut space)
+        assert !ls_state.commit_surface(200u64, false, mut space)
+        assert ls_state.surfaces[0].last_serial == 0u32
+
+        // Zero dimensions with opposing anchors are valid.
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP | vein.desktop.ANCHOR_BOTTOM | vein.desktop.ANCHOR_LEFT | vein.desktop.ANCHOR_RIGHT)]), mut space)
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE, [vein.wl.RawArg.uint(0u32), vein.wl.RawArg.uint(0u32)]), mut space)
+        let _ = ls_state.commit_surface(200u64, false, mut space)
+        assert ls_state.surfaces[0].last_serial == 1u32
+        assert !ls_state.surfaces[0].has_pending
+
+        // Stage exclusive zone 40 and configure unbuffered.
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP | vein.desktop.ANCHOR_LEFT | vein.desktop.ANCHOR_RIGHT)]), mut space)
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE, [vein.wl.RawArg.uint(0u32), vein.wl.RawArg.uint(20u32)]), mut space)
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_ZONE, [vein.wl.RawArg.int(40i32)]), mut space)
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP)]), mut space)
+        assert ls_state.commit_surface(200u64, false, mut space)
+        assert ls_state.surfaces[0].last_serial == 2u32
+        assert ls_state.surfaces[0].last_exclusive_zone == 40i32
+        assert space.outputs[0].usable_rect.y == 40i32
+
+        // Buffer commit before ack_configure is rejected.
+        assert !ls_state.commit_surface(200u64, true, mut space)
+        assert !ls_state.surfaces[0].mapped
+        assert !space.layer_maps[0].layers[0].mapped
+
+        // Ack serial 2, then buffer commit maps the surface.
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_ACK_CONFIGURE, [vein.wl.RawArg.uint(2u32)]), mut space)
+        assert ls_state.surfaces[0].acked_serial == 2u32
+        let _ = ls_state.commit_surface(200u64, true, mut space)
+        assert ls_state.surfaces[0].mapped
+        assert space.layer_maps[0].layers[0].mapped
+
+        // Staged exclusive_zone on unmap must not be applied; EZ resets to 0 and usable area restores.
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_ZONE, [vein.wl.RawArg.int(64i32)]), mut space)
+        assert ls_state.commit_surface(200u64, false, mut space)
+        assert !ls_state.surfaces[0].mapped
+        assert !space.layer_maps[0].layers[0].mapped
+        assert ls_state.surfaces[0].last_exclusive_zone == 0i32
+        assert ls_state.surfaces[0].pending_exclusive_zone == 0i32
+        assert space.layer_maps[0].layers[0].exclusive_zone == 0i32
+        assert space.outputs[0].usable_rect.y == 0i32
+        assert space.outputs[0].usable_rect.height == 1080i32
+    }
+}
+
+test "layer shell send_closed and close_output sync mapped flag into space" {
+    provide { vein.VeinSys } {
+        let space = ls_test_space(10u64, 1920i32, 1080i32)
+        let ls_state = LayerShellState.new()
+        let _ = ls_state.handle_event(ls_test_get_req(50u64, 100u64, 200u64, 10u64, 2u32, "a", 1u64), mut space)
+        let _ = ls_state.handle_event(ls_test_get_req(50u64, 101u64, 201u64, 10u64, 2u32, "b", 1u64), mut space)
+        assert ls_state.surfaces.len() == 2u64
+
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP | vein.desktop.ANCHOR_LEFT | vein.desktop.ANCHOR_RIGHT)]), mut space)
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE, [vein.wl.RawArg.uint(0u32), vein.wl.RawArg.uint(24u32)]), mut space)
+        let _ = ls_state.commit_surface(200u64, false, mut space)
+        let serial0 = ls_state.surfaces[0].last_serial
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_ACK_CONFIGURE, [vein.wl.RawArg.uint(serial0)]), mut space)
+        let _ = ls_state.commit_surface(200u64, true, mut space)
+
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 101u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_BOTTOM | vein.desktop.ANCHOR_LEFT | vein.desktop.ANCHOR_RIGHT)]), mut space)
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 101u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE, [vein.wl.RawArg.uint(0u32), vein.wl.RawArg.uint(24u32)]), mut space)
+        let _ = ls_state.commit_surface(201u64, false, mut space)
+        let serial1 = ls_state.surfaces[1].last_serial
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 101u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_ACK_CONFIGURE, [vein.wl.RawArg.uint(serial1)]), mut space)
+        let _ = ls_state.commit_surface(201u64, true, mut space)
+
+        assert ls_state.surfaces[0].mapped && ls_state.surfaces[1].mapped
+        assert space.layer_maps[0].layers[0].mapped && space.layer_maps[0].layers[1].mapped
+
+        ls_state.close_output(10u64, mut space)
+        assert ls_state.surfaces[0].closed_sent && ls_state.surfaces[1].closed_sent
+        assert !ls_state.surfaces[0].mapped && !ls_state.surfaces[1].mapped
+        assert !space.layer_maps[0].layers[0].mapped && !space.layer_maps[0].layers[1].mapped
+    }
+}
+
+test "layer shell get_layer_surface rejects non-layer roles and closes stale explicit output" {
+    provide { vein.VeinSys } {
+        let space = ls_test_space(10u64, 1920i32, 1080i32)
+        let ls_state = LayerShellState.new()
+        let win = vein.desktop.Window.new_wayland(7u64, 900u64)
+        space.map_window(move win, false)
+        let _ = ls_state.handle_event(ls_test_get_req(50u64, 100u64, 900u64, 10u64, 2u32, "win", 1u64), mut space)
+        assert ls_state.surfaces.is_empty()
+        assert space.layer_maps[0].layers.is_empty()
+
+        let popup = vein.desktop.Popup {
+            id: 8u64,
+            surface_id: 901u64,
+            parent_surface_id: 0u64,
+            positioner: vein.desktop.PositionerState.new(),
+            geometry: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
+            grabbed: false,
+            grab_serial: 0u32,
+            mapped: false,
+        }
+        space.popups.add(move popup)
+        let _ = ls_state.handle_event(ls_test_get_req(50u64, 101u64, 901u64, 10u64, 2u32, "popup", 1u64), mut space)
+        assert ls_state.surfaces.is_empty()
+        assert space.layer_maps[0].layers.is_empty()
+
+        // Stale explicit non-zero output id emits CLOSED instead of falling back to outputs[0].
+        let _ = ls_state.handle_event(ls_test_get_req(50u64, 102u64, 902u64, 9999u64, 2u32, "stale", 1u64), mut space)
+        assert ls_state.surfaces.len() == 1u64
+        assert ls_state.surfaces[0].closed_sent
+        assert ls_state.surfaces[0].output_id == 0u64
+        assert ls_state.surfaces[0].shell_obj_id == 50u64
+        assert space.layer_maps[0].layers.is_empty()
+
+        // out_id == 0 uses the compositor-chosen output.
+        let _ = ls_state.handle_event(ls_test_get_req(50u64, 103u64, 903u64, 0u64, 2u32, "auto", 1u64), mut space)
+        assert ls_state.surfaces.len() == 2u64
+        assert !ls_state.surfaces[1].closed_sent
+        assert ls_state.surfaces[1].output_id == 10u64
+        assert space.layer_maps[0].layers.len() == 1u64
+    }
+}
+
+test "layer shell configure_output skips missing and uncommitted surfaces" {
+    provide { vein.VeinSys } {
+        let space = ls_test_space(10u64, 1920i32, 1080i32)
+        let ls_state = LayerShellState.new()
+        let _ = ls_state.handle_event(ls_test_get_req(50u64, 100u64, 200u64, 10u64, 2u32, "ghost", 1u64), mut space)
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP | vein.desktop.ANCHOR_LEFT)]), mut space)
+        let _ = ls_state.handle_event(ls_test_surf_req(1u64, 100u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE, [vein.wl.RawArg.uint(400u32), vein.wl.RawArg.uint(40u32)]), mut space)
+        let _ = ls_state.commit_surface(200u64, false, mut space)
+        // Remove record but keep arranged space layer entry.
+        ls_state.surfaces = []
+        let serial_before = ls_state.next_serial
+        ls_state.configure_output(mut space, 10u64)
+        assert ls_state.next_serial == serial_before
+
+        // Uncommitted surface (last_serial == 0) is skipped.
+        let ls_state2 = LayerShellState.new()
+        let space2 = ls_test_space(10u64, 1920i32, 1080i32)
+        let _ = ls_state2.handle_event(ls_test_get_req(50u64, 101u64, 201u64, 10u64, 2u32, "uncommitted", 1u64), mut space2)
+        let layer_ls = vein.desktop.LayerSurface.new(101u64, 201u64, 10u64, .Top, "uncommitted")
+        layer_ls.anchor = vein.desktop.Anchor.new(vein.desktop.ANCHOR_TOP | vein.desktop.ANCHOR_RIGHT)
+        layer_ls.desired_w = 300u32
+        layer_ls.desired_h = 30u32
+        space2.layer_maps[0].upsert(move layer_ls)
+        let serial_before2 = ls_state2.next_serial
+        ls_state2.configure_output(mut space2, 10u64)
+        assert ls_state2.next_serial == serial_before2
+        assert ls_state2.surfaces[0].last_serial == 0u32
+
+        // Committed surface whose rect changed after output scale is configured.
+        let ls_state3 = LayerShellState.new()
+        let space3 = ls_test_space(10u64, 1920i32, 1080i32)
+        let _ = ls_state3.handle_event(ls_test_get_req(50u64, 102u64, 202u64, 10u64, 2u32, "right", 1u64), mut space3)
+        let _ = ls_state3.handle_event(ls_test_surf_req(1u64, 102u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR, [vein.wl.RawArg.uint(vein.desktop.ANCHOR_TOP | vein.desktop.ANCHOR_RIGHT)]), mut space3)
+        let _ = ls_state3.handle_event(ls_test_surf_req(1u64, 102u64, vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE, [vein.wl.RawArg.uint(300u32), vein.wl.RawArg.uint(30u32)]), mut space3)
+        let _ = ls_state3.commit_surface(202u64, false, mut space3)
+        assert ls_state3.surfaces[0].last_serial == 1u32
+        assert ls_state3.surfaces[0].last_rect.x == 1620i32
+        space3.outputs[0].scale = 2i32
+        ls_state3.configure_output(mut space3, 10u64)
+        assert ls_state3.surfaces[0].last_serial == 2u32
+        assert ls_state3.surfaces[0].last_rect.x == 660i32
+        ls_state3.configure_output(mut space3, 10u64)
+        assert ls_state3.surfaces[0].last_serial == 2u32
+    }
 }
 
 test "layer shell get_popup link policy enforces popup client ownership and global uniqueness" {
