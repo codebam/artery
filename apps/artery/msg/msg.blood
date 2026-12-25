@@ -3,6 +3,9 @@ namespace artery.msg
 
 const DEFAULT_TIMEOUT_MS: i32 = 2000
 const IDLE_MS: u64 = 250
+const MAX_RX_BYTES: u64 = 4 * 1024 * 1024
+const ERRNO_EINTR: i32 = 4
+const ERRNO_EAGAIN: i32 = 11
 const BARRIER_JSON: str = "{\"type\":\"artery.msg.barrier\"}\n"
 const BARRIER_CONTEXT_ARTERY: str = "artery.msg.barrier"
 const BARRIER_CONTEXT_VIEWPORT: str = "viewport.msg.barrier"
@@ -104,12 +107,54 @@ priv fn format_field_value(spec: Option<artery.msg.table.MsgTypeSpec>, key: str,
 
 priv fn required_fields(kind: str) -> Vec<str> {
     match kind {
-        "network.connect" => ["ssid"]
-        "bluetooth.device" => ["address", "action"]
+        "view.capture" => ["id", "capture"]
+        "view.tearing" => ["id", "tearing"]
+        "view.blur" => ["id", "blur"]
+        "view.idle_inhibit" => ["id", "inhibit"]
+        "view.confine_pointer" => ["id", "confine"]
+        "view.anr_resolve" => ["id", "action"]
+        "view.layout" | "view.visible" | "view.fullscreen" | "view.maximized" | "view.minimized" | "view.focus" | "view.close" | "view.opacity" | "view.opacity_rule" | "view.decorations" => ["id"]
+        "screencast.rect" => ["x", "y", "width", "height"]
+        "session.save" => ["state"]
+        "session.lock.drawn" => ["generation"]
+        "session.unlock" => ["password"]
+        "notification.action" => ["id"]
+        "notification.dismiss" => ["id"]
+        "notification.expire" => ["id"]
+        "tray.activate" => ["id"]
+        "tray.scroll" => ["id", "delta"]
+        "tray.menu.click" => ["id", "item"]
+        "tray.menu.closed" => ["id"]
+        "tray.menu.key" => ["id", "key"]
+        "clipboard.paste" => ["id"]
+        "launcher.launch" => ["id", "generation"]
+        "mpris.control" => ["action"]
+        "ai.login" => ["provider"]
         "power.profile" => ["profile"]
         "power.action" => ["action"]
-        "osk.key" => ["keysym"]
+        "osk.key" => ["keysym", "pressed"]
+        "network.connect" => ["ssid"]
+        "bluetooth.device" => ["address", "action"]
+        "output.configure" => ["name"]
+        "output.active" => ["name"]
+        "bind.add" => ["chord", "action"]
+        "shell.command" => ["command"]
+        "shell.exec" => ["command"]
+        "status.volume" => ["target"]
+        "input.pointer" => ["x", "y"]
+        "input.button" => ["button"]
+        "input.key" => ["keycode"]
         _ => []
+    }
+}
+
+priv fn id_is_u32(kind: str) -> bool {
+    if kind.starts_with("view.") {
+        return true
+    }
+    match kind {
+        "clipboard.paste" | "clipboard.forget" | "notification.action" | "notification.expire" | "notification.dismiss" | "notification.forget" | "launcher.launch" => true
+        _ => false
     }
 }
 
@@ -142,7 +187,7 @@ priv fn build_message_json(kind: str, fields: Vec<FieldPair>) -> Result<str, str
         if !artery.msg.table.field_allowed(spec, pair.key) {
             return .Err("$kind has no field --${pair.key}")
         }
-        if pair.key == "id" && kind.starts_with("view.") {
+        if pair.key == "id" && id_is_u32(kind) {
             let rv = pair.raw_value ?? ""
             if rv.starts_with("-") {
                 return .Err("$kind: --id $rv is outside u32 range")
@@ -224,26 +269,11 @@ priv fn validate_invocation_fields(chosen: str, fields: [FieldPair]) -> Result<(
     if (chosen == "session.query" || chosen == "shell.focus") && !fields.is_empty() {
         return .Err("$chosen takes no fields")
     }
-    if chosen == "bind.add" && !has_field(fields, "action") {
-        return .Err("bind.add: missing field --action")
-    }
-    if chosen == "shell.exec" && !has_field(fields, "command") {
-        return .Err("shell.exec: missing field --command")
-    }
-    if chosen == "status.volume" && !has_field(fields, "target") {
-        return .Err("status.volume: missing field --target")
-    }
-    if chosen == "launcher.launch" && !has_field(fields, "generation") {
-        return .Err("launcher.launch: missing field --generation")
-    }
-    if chosen == "session.save" && !has_field(fields, "state") {
-        return .Err("session.save: missing field --state")
-    }
-    if chosen == "session.unlock" && !has_field(fields, "password") {
-        return .Err("session.unlock: missing field --password")
-    }
-    if (chosen == "view.focus" || chosen == "view.close" || chosen == "view.layout" || chosen == "view.visible" || chosen == "view.fullscreen" || chosen == "view.maximized" || chosen == "view.minimized" || chosen == "view.opacity" || chosen == "view.capture") && !has_field(fields, "id") {
-        return .Err("$chosen: missing field --id")
+    let needs = required_fields(chosen)
+    for i in 0..needs.len() {
+        if !has_field(fields, needs[i]) {
+            return .Err("$chosen: missing field --${needs[i]}")
+        }
     }
     .Ok(())
 }
@@ -306,11 +336,19 @@ pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sy
             let secs = std.num.parse_f64(v) catch {
                 std.Malformed { .. } => return .Err("--timeout is not a number: $v")
             }
-            if secs < 0.0 || secs.is_nan() {
+            if secs.is_nan() || secs.is_infinite() {
+                return .Err("--timeout must be finite: $v")
+            }
+            if secs < 0.0 {
                 return .Err("--timeout must be non-negative: $v")
             }
-            let ms = (secs * 1000.0).to_i64()
-            timeout_ms = if ms <= 0 { 0 } else if ms > 2_000_000_000 { 2_000_000_000 } else { ms.to_i32() }
+            let ms_f = secs * 1000.0
+            if ms_f >= 2_000_000_000.0 {
+                timeout_ms = 2_000_000_000
+            } else {
+                let ms = ms_f.to_i64()
+                timeout_ms = if ms <= 0 { 0 } else { ms.to_i32() }
+            }
             continue(consumed)
         } else if name == "--pretty" {
             pretty = true
@@ -344,15 +382,30 @@ pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sy
         if kind.is_some() {
             return .Err("cannot combine --raw with -t")
         }
-        let msg_type = extract_json_type(raw_json) ?? "raw"
+        let trimmed = raw_json.trim()
+        if trimmed.is_empty() {
+            return .Err("--raw needs a JSON object")
+        }
+        if trimmed.contains("\n") || trimmed.contains("\r") {
+            return .Err("--raw must be a single-line JSON object")
+        }
+        let parsed = std.json.Value.parse(trimmed) catch {
+            b => return .Err("--raw is not valid JSON: ${b.format()}")
+        }
+        if !parsed.is_object() {
+            return .Err("--raw must be a JSON object")
+        }
+        let msg_type = match extract_json_type(trimmed) {
+            .Some(t) => t
+            .None => return .Err("--raw needs a string \"type\" field")
+        }
         if artery.msg.table.find_spec(msg_type).is_none() {
             return .Err("unknown message type $msg_type")
         }
-        if msg_type == "gesture.capture" && raw_json.contains("\"kind\":\"hover\"") {
+        if msg_type == "gesture.capture" && raw_gesture_has_hover(trimmed) {
             return .Err("gesture.capture: unknown gesture kind hover")
         }
-        let trimmed = raw_json.trim()
-        let line = if trimmed.ends_with("\n") { trimmed } else { "$trimmed\n" }
+        let line = "$trimmed\n"
         return .Ok(.Some(Invocation {
             message: .Some(line),
             watching: [],
@@ -432,9 +485,70 @@ priv fn extract_json_context(line: str) -> Option<str> {
     .Some(s)
 }
 
-priv fn write_all(fd: i32, data: str) -> Result<(), str> needs { artery.sys.ArterySys } {
+priv fn raw_gesture_has_hover(raw: str) -> bool {
+    let raw_b = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(raw_b.view_of())
+    let gestures = root.get_field("gestures") catch { std.json.Bad { .. } => return false }
+    let arr = match gestures {
+        .Some(a) => a
+        .None => return false
+    }
+    loop (elem: std.json.Cursor = arr) {
+        let next = elem.next_elem() catch { std.json.Bad { .. } => break false }
+        let item = match next {
+            .Some(i) => i
+            .None => break false
+        }
+        let kind = item.opt_str("kind") catch { std.json.Bad { .. } => break false }
+        if kind is .Some(k) {
+            if k == "hover" {
+                break true
+            }
+        }
+        continue(elem)
+    }
+}
+
+priv fn poll_fd(fd: i32, events: i32, timeout_ms: i32) -> i32 needs { artery.sys.ArterySys } {
+    if timeout_ms < 0 {
+        loop {
+            let rc = artery.sys.ArterySys.fd_poll(fd, events, -1)
+            if rc == 0 - ERRNO_EINTR {
+                continue
+            }
+            return rc
+        }
+    }
+    if timeout_ms == 0 {
+        loop {
+            let rc = artery.sys.ArterySys.fd_poll(fd, events, 0)
+            if rc == 0 - ERRNO_EINTR {
+                continue
+            }
+            return rc
+        }
+    }
+    let start_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+    loop {
+        let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+        let elapsed = if now_ms > start_ms { now_ms - start_ms } else { 0 }
+        if elapsed >= timeout_ms.to_u64() {
+            return 0
+        }
+        let rem = timeout_ms.to_u64() - elapsed
+        let poll_ms = if rem > 2_000_000_000u64 { 2_000_000_000 } else { rem.to_i32() }
+        let rc = artery.sys.ArterySys.fd_poll(fd, events, poll_ms)
+        if rc == 0 - ERRNO_EINTR {
+            continue
+        }
+        return rc
+    }
+}
+
+priv fn write_all(fd: i32, data: str, timeout_ms: i32) -> Result<(), str> needs { artery.sys.ArterySys } {
     let raw = std.bytes.of_str(data)
     let bytes = raw.view_of()
+    let start_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
     loop (off: u64 = 0) {
         if off >= bytes.len() {
             return .Ok(())
@@ -442,11 +556,38 @@ priv fn write_all(fd: i32, data: str) -> Result<(), str> needs { artery.sys.Arte
         let n = artery.sys.ArterySys.fd_write(fd, bytes[off..], bytes.len() - off)
         if n < 0 {
             let err = 0 - n
-            if err == 11 {
-                let _ = artery.sys.ArterySys.fd_poll(fd, artery.sys.POLL_OUT, 1000)
+            if err == ERRNO_EINTR.to_i64() {
+                continue(off)
+            }
+            if err == ERRNO_EAGAIN.to_i64() {
+                let wait_ms: i32 = if timeout_ms == 0 {
+                    -1
+                } else {
+                    let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+                    let elapsed = if now_ms > start_ms { now_ms - start_ms } else { 0 }
+                    if elapsed >= timeout_ms.to_u64() {
+                        return .Err("write timed out after ${timeout_ms}ms")
+                    }
+                    let rem = timeout_ms.to_u64() - elapsed
+                    if rem > 2_000_000_000u64 { 2_000_000_000 } else { rem.to_i32() }
+                }
+                let ready = poll_fd(fd, artery.sys.POLL_OUT, wait_ms)
+                if ready < 0 {
+                    return .Err("poll failed while writing (errno ${0 - ready})")
+                }
+                if ready == 0 && timeout_ms != 0 {
+                    let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+                    let elapsed = if now_ms > start_ms { now_ms - start_ms } else { 0 }
+                    if elapsed >= timeout_ms.to_u64() {
+                        return .Err("write timed out after ${timeout_ms}ms")
+                    }
+                }
                 continue(off)
             }
             return .Err("write failed (errno $err)")
+        }
+        if n == 0 {
+            return .Err("write failed (errno 5)")
         }
         continue(off + n.to_u64())
     }
@@ -525,12 +666,12 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
     }
 
     if inv.message is .Some(payload) {
-        if write_all(fd, payload) is .Err(e) {
+        if write_all(fd, payload, inv.timeout_ms) is .Err(e) {
             std.sys.Stdio.eprintln("artery msg: $e")
             return 1
         }
         if inv.reply is .None {
-            if write_all(fd, BARRIER_JSON) is .Err(e) {
+            if write_all(fd, BARRIER_JSON, inv.timeout_ms) is .Err(e) {
                 std.sys.Stdio.eprintln("artery msg: $e")
                 return 1
             }
@@ -567,16 +708,28 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
             }
         }
 
-        let ready = artery.sys.ArterySys.fd_poll(fd, artery.sys.POLL_IN, poll_ms)
+        let ready = poll_fd(fd, artery.sys.POLL_IN, poll_ms)
         if ready == 0 {
+            let after_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
             if inv.reply is .UntilSnapshot && seen_any {
-                break
+                let idle_ms = if after_ms > last_rx_ms { after_ms - last_rx_ms } else { 0 }
+                if idle_ms >= IDLE_MS {
+                    break
+                }
+                continue
             }
             if inv.reply is .Stream {
                 continue
             }
-            failed_msg = .Some("timed out waiting for reply to ${inv.sent}")
-            break
+            if inv.timeout_ms == 0 {
+                continue
+            }
+            let elapsed = if after_ms > start_ms { after_ms - start_ms } else { 0 }
+            if elapsed >= inv.timeout_ms.to_u64() {
+                failed_msg = .Some("timed out waiting for reply to ${inv.sent}")
+                break
+            }
+            continue
         }
         if ready < 0 {
             failed_msg = .Some("poll failed (errno ${0 - ready})")
@@ -584,6 +737,12 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
         }
 
         let n = artery.sys.ArterySys.fd_read(fd, mut scratch, 4096)
+        if n < 0 {
+            let err = 0 - n
+            if err == ERRNO_EINTR.to_i64() || err == ERRNO_EAGAIN.to_i64() {
+                continue
+            }
+        }
         if n <= 0 {
             if inv.reply is .Stream {
                 break
@@ -594,7 +753,12 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
             failed_msg = .Some("compositor closed connection")
             break
         }
-        buf.push_bytes(scratch[0..n.to_u64()])
+        let got = n.to_u64()
+        if buf.len() + got > MAX_RX_BYTES {
+            failed_msg = .Some("reply exceeded maximum buffered size (${MAX_RX_BYTES} bytes)")
+            break
+        }
+        buf.push_bytes(scratch[0..got])
         last_rx_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
 
         let done: bool = false
@@ -660,7 +824,6 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
                 }
             }
         }
-        let _ = last_rx_ms
         if done {
             break
         }
