@@ -60,8 +60,73 @@ pub struct TrayWatcher {
 
 pub fn TrayWatcher.new(icon_theme: str) -> TrayWatcher {
     TrayWatcher {
-        icon_theme: if icon_theme.is_empty() { "hicolor" } else { icon_theme.clone() },
+        icon_theme: if safe_theme(icon_theme) { icon_theme.clone() } else { "hicolor" },
     }
+}
+
+priv fn is_object_path_byte(b: u8) -> bool {
+    b == '/' || b == '_'
+        || (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+}
+
+priv fn valid_dbus_object_path(path: str) -> bool {
+    if !path.starts_with("/") || path.len() > MAX_TRAY_PATH {
+        return false
+    }
+    if path == "/" {
+        return true
+    }
+    if path.ends_with("/") || path.contains("//") || path.contains("..") {
+        return false
+    }
+    let i: u64 = 1
+    while i < path.len() {
+        if !is_object_path_byte(path.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn valid_dbus_bus_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.contains("/") || !name.contains(".") {
+        return false
+    }
+    let unique = name.starts_with(":")
+    let start: u64 = if unique { 1 } else { 0 }
+    if start >= name.len() {
+        return false
+    }
+    let seg_len: u64 = 0
+    let i: u64 = start
+    while i <= name.len() {
+        let at_end = i == name.len()
+        let b: u8 = if at_end { '.' } else { name.byte(i) }
+        if b == '.' {
+            if seg_len == 0 {
+                return false
+            }
+            if !unique {
+                let first = name.byte(i - seg_len)
+                if first >= '0' && first <= '9' {
+                    return false
+                }
+            }
+            seg_len = 0
+        } else {
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+                || (b >= '0' && b <= '9') || b == '_' || (!unique && b == '-')
+            if !ok {
+                return false
+            }
+            seg_len += 1
+        }
+        i += 1
+    }
+    true
 }
 
 /// Normalize a `RegisterStatusNotifierItem` argument (bus name or object path).
@@ -70,8 +135,13 @@ pub fn parse_sni_registration(service: str, sender: str) -> Option<(str, str)> {
         return .None
     }
     if service.starts_with("/") {
-        if sender.is_empty() { return .None }
+        if !valid_dbus_bus_name(sender) || !valid_dbus_object_path(service) {
+            return .None
+        }
         return .Some((sender.clone(), service.clone()))
+    }
+    if !valid_dbus_bus_name(service) {
+        return .None
     }
     .Some((service.clone(), SNI_DEFAULT_PATH))
 }
@@ -83,6 +153,9 @@ pub fn TrayWatcher.register_item(
     sender: str,
 ) -> Option<str> {
     let (bus_name, object_path) = parse_sni_registration(service, sender)?
+    if !valid_dbus_bus_name(bus_name) || !valid_dbus_object_path(object_path) {
+        return .None
+    }
     let key = "$bus_name$object_path"
     if w.items.contains_str(key) {
         return .Some(key)
@@ -155,16 +228,22 @@ pub fn choose_pixmap_url(
     let limit = if pixmaps.len() < MAX_PIXMAPS { pixmaps.len() } else { MAX_PIXMAPS }
     for i in 0..limit {
         let (w, h, data) = pixmaps[i]
-        total_bytes += data.len()
-        if total_bytes > MAX_PIXMAP_TOTAL_BYTES { break }
-        if w == 0 || h == 0 || data.len() < w.to_u64() * h.to_u64() * 4 {
+        let data_len = data.len()
+        if data_len > MAX_PIXMAP_TOTAL_BYTES || data_len > MAX_PIXMAP_TOTAL_BYTES - total_bytes {
             continue
         }
+        if w == 0 || h == 0 || w > 512u32 || h > 512u32 {
+            continue
+        }
+        if h.to_u64() > data_len / 4u64 / w.to_u64() {
+            continue
+        }
+        total_bytes += data_len
         let dim = if w > h { w } else { h }
         let diff = if dim >= target_size {
             (dim - target_size).to_u64()
         } else {
-            (target_size - dim).to_u64() + 1000
+            (target_size - dim).to_u64()
         }
         if !found || diff < best_diff {
             best_idx = i
