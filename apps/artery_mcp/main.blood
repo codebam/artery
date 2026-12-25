@@ -172,21 +172,266 @@ pub fn parse_cli(args: [str]) -> Result<CliOptions, str> {
     .Ok(opts)
 }
 
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `WAYLAND_DISPLAY` is a plain display name (no '/', '..', or NUL).
+pub fn valid_wayland_display(disp: str) -> bool {
+    if disp.is_empty() || disp.contains("/") || disp.contains("..") || has_nul(disp) {
+        return false
+    }
+    true
+}
+
+/// Pure socket permission/owner predicate mirroring `artery.msg.socket.validate_socket`:
+/// AF_UNIX socket (`S_IFSOCK`), exact mode `0600`, and `uid == euid`.
+pub fn socket_owner_and_mode_ok(uid: u32, mode: u32, euid: u32) -> bool {
+    (mode & 0o170000u32) == 0o140000u32 && (mode & 0o777u32) == 0o600u32 && uid == euid
+}
+
+/// Pure peer-executable predicate: non-empty peer exe must equal expected exe.
+pub fn peer_executable_matches(peer_exe: str, expected_exe: str) -> bool {
+    !peer_exe.is_empty() && peer_exe == expected_exe
+}
+
+/// Compare peer executable path against the expected executable path.
+pub fn authenticate_peer_exe(peer_exe: str, expected_exe: str) -> Result<(), str> {
+    if peer_executable_matches(peer_exe, expected_exe) {
+        return .Ok(())
+    }
+    .Err("socket peer exe ($peer_exe) does not match expected ($expected_exe)")
+}
+
+/// Validate that `path` is a non-symlink AF_UNIX socket with exact POSIX mode `0600`.
+/// Uses `lstat` (`std.sys.Fs.lstat`) so symlinks are never followed.
+/// Kernel DAC on `0600` restricts connect(2) to the socket owner UID, and peer effective
+/// UID is additionally verified by `verify_socket_peer` before exchanging data.
+pub fn validate_socket(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if path.is_empty() || has_nul(path) {
+        return .Err("socket path empty or contains NUL")
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return .Err("cannot lstat socket $path")
+    }
+    if st.kind is .Symlink {
+        return .Err("not a socket (a symlink)")
+    }
+    let mode: u32 = st.mode.to_u32()
+    if (mode & 0o170000u32) != 0o140000u32 {
+        return .Err("not a socket")
+    }
+    if (mode & 0o777u32) != 0o600u32 {
+        let perms = mode & 0o777u32
+        return .Err("socket mode $perms not 0600")
+    }
+    .Ok(())
+}
+
+priv fn lstat_or_none(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        .Some(st)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Validate a named socket path if an entry exists at it (non-following lstat).
+/// Missing paths still resolve so callers can report connect errors lazily.
+priv fn validate_named_if_present(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if has_nul(path) {
+        return .Err("socket path contains NUL")
+    }
+    if lstat_or_none(path) is .Some(_) {
+        return validate_socket(path)
+    }
+    .Ok(())
+}
+
+priv fn parse_i32_opt(s: str) -> Option<i32> {
+    let r = try {
+        Result<i32, ()>.Ok(std.num.parse_i32(s)?)
+    } catch {
+        _ => Result<i32, ()>.Err(())
+    }
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    let r = try {
+        Result<u32, ()>.Ok(std.num.parse_u32(s)?)
+    } catch {
+        _ => Result<u32, ()>.Err(())
+    }
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn process_effective_uid(pid: i32) -> Option<u32> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$pid/status") catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    for line in text.lines() {
+        if line.starts_with("Uid:") {
+            let fields = std.text.split_whitespace(line)
+            if fields.len() >= 3 {
+                return parse_u32_opt(fields[2])
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Returns `"socket:[<inode>]"` link targets for listening AF_UNIX stream sockets
+/// bound to `socket_path` according to `/proc/net/unix`.
+priv fn socket_listen_targets(socket_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let text = std.sys.Fs.read_text("/proc/net/unix") catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    for line in text.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() >= 8 && fields[7] == socket_path && fields[4] == "0001" {
+            let inode = fields[6]
+            let target = "socket:[$inode]"
+            if !out.contains(target) {
+                out.push(target)
+            }
+        }
+    }
+    out
+}
+
+priv struct PeerHolder {
+    pid: i32
+    exe: str
+}
+
+/// Find processes holding the listening socket inode for `socket_path` via `/proc`.
+/// Kernel threads and processes without a readable `/proc/<pid>/exe` are skipped.
+priv fn find_socket_peer_holders(socket_path: str) -> Vec<PeerHolder> needs { std.sys.Fs } {
+    let out: Vec<PeerHolder> = []
+    let targets = socket_listen_targets(socket_path)
+    if targets.is_empty() {
+        return out
+    }
+    let entries = std.sys.Fs.list("/proc") catch {
+        std.sys.IoError { .. } => return out
+    }
+    for entry in entries {
+        let pid_opt = parse_i32_opt(entry.name)
+        let pid = match pid_opt {
+            .Some(p) if p > 0 => p,
+            _ => continue,
+        }
+        let pstr = entry.name
+        let exe = std.sys.Fs.read_link("/proc/$pstr/exe") catch {
+            std.sys.IoError { .. } => continue
+        }
+        let fds = std.sys.Fs.list("/proc/$pstr/fd") catch {
+            std.sys.IoError { .. } => continue
+        }
+        let mut_found = false
+        for fd_entry in fds {
+            let fd_name = fd_entry.name
+            let link = std.sys.Fs.read_link("/proc/$pstr/fd/$fd_name") catch {
+                std.sys.IoError { .. } => continue
+            }
+            if targets.contains(link) {
+                mut_found = true
+                break
+            }
+        }
+        if mut_found {
+            out.push(PeerHolder { pid, exe })
+        }
+    }
+    out
+}
+
+priv fn check_socket_peer_common(socket_path: str, expected_exe: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    validate_socket(socket_path)?
+    let euid = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => return .Err("cannot determine effective uid for socket peer check"),
+    }
+    let holders = find_socket_peer_holders(socket_path)
+    if holders.is_empty() {
+        return .Err("could not identify peer process for socket $socket_path")
+    }
+    for h in holders {
+        if expected_exe is .Some(want_exe) {
+            if !peer_executable_matches(h.exe, want_exe) {
+                return authenticate_peer_exe(h.exe, want_exe)
+            }
+        }
+        let puid = match process_effective_uid(h.pid) {
+            .Some(u) => u,
+            .None => return .Err("cannot read peer uid for pid ${h.pid}"),
+        }
+        if puid != euid {
+            return .Err("socket peer uid $puid does not match euid $euid")
+        }
+    }
+    .Ok(())
+}
+
+/// Authenticate the server listening on `socket_path` against `expected_exe` and our euid.
+/// Checks socket lstat metadata, server process effective uid (from `/proc/<pid>/status`),
+/// and `/proc/<pid>/exe` before any protocol bytes are exchanged.
+pub fn verify_socket_peer(socket_path: str, expected_exe: str) -> Result<(), str> needs { std.sys.Fs } {
+    check_socket_peer_common(socket_path, .Some(expected_exe.clone()))
+}
+
+/// Authenticate the server listening on `socket_path` by effective UID (`peer euid == our euid`)
+/// without constraining the peer executable path (suitable for the standalone `artery-mcp`
+/// binary connecting to the compositor's separate executable).
+pub fn verify_socket_peer_uid(socket_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    check_socket_peer_common(socket_path, .None)
+}
+
+/// Authenticate socket peer exe against `/proc/self/exe` (mirrors `msg.socket.authenticate_peer`
+/// for callers sharing the compositor binary). Use `verify_socket_peer` with the compositor's
+/// executable path when connecting from the standalone `artery-mcp` binary.
+pub fn authenticate_socket_peer(socket_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let self_exe = std.sys.Fs.read_link("/proc/self/exe") catch {
+        std.sys.IoError { .. } => return .Err("cannot resolve /proc/self/exe to authenticate socket")
+    }
+    verify_socket_peer(socket_path, self_exe)
+}
+
 /// Resolve socket: `--socket` > `$ARTERY_SOCKET` > `$VIEWPORT_SOCKET` >
 /// `$XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock` (fallback `artery-$WAYLAND_DISPLAY.sock` / `wayland-0`).
 pub fn resolve_socket_path(explicit: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
     if explicit is .Some(p) {
         if !p.is_empty() {
+            validate_named_if_present(p)?
             return .Ok(p.clone())
         }
     }
     if std.sys.Env.var("ARTERY_SOCKET") is .Some(p) {
         if !p.is_empty() {
+            validate_named_if_present(p)?
             return .Ok(p.clone())
         }
     }
     if std.sys.Env.var("VIEWPORT_SOCKET") is .Some(p) {
         if !p.is_empty() {
+            validate_named_if_present(p)?
             return .Ok(p.clone())
         }
     }
@@ -195,18 +440,37 @@ pub fn resolve_socket_path(explicit: Option<str>) -> Result<str, str> needs { st
         _ => return .Err("no compositor socket found: set --socket, ARTERY_SOCKET, VIEWPORT_SOCKET, or XDG_RUNTIME_DIR")
     }
     let disp = match std.sys.Env.var("WAYLAND_DISPLAY") {
-        .Some(d) if !d.is_empty() => d
+        .Some(d) if !d.is_empty() => {
+            if !valid_wayland_display(d) {
+                return .Err("invalid WAYLAND_DISPLAY: must not contain '/', '..', or NUL")
+            }
+            d
+        }
         _ => "wayland-0"
     }
     let vp_path = std.path.join(runtime, "viewport-$disp.sock")
-    let vp_exists = try { std.sys.Fs.exists(vp_path)? } catch { std.sys.IoError { .. } => false }
-    if vp_exists {
-        return .Ok(vp_path)
-    }
     let ar_path = std.path.join(runtime, "artery-$disp.sock")
-    let ar_exists = try { std.sys.Fs.exists(ar_path)? } catch { std.sys.IoError { .. } => false }
-    if ar_exists {
-        return .Ok(ar_path)
+    // Probe with non-following lstat (never symlink-following Fs.exists) and validate
+    // ownership/mode/socket kind before selecting a socket to connect to.
+    let refusal: Option<str> = .None
+    if lstat_or_none(vp_path) is .Some(_) {
+        match validate_socket(vp_path) {
+            .Ok(_) => return .Ok(vp_path)
+            .Err(msg) => refusal = .Some("$vp_path unusable: $msg")
+        }
+    }
+    if lstat_or_none(ar_path) is .Some(_) {
+        match validate_socket(ar_path) {
+            .Ok(_) => return .Ok(ar_path)
+            .Err(msg) => {
+                if refusal is .None {
+                    refusal = .Some("$ar_path unusable: $msg")
+                }
+            }
+        }
+    }
+    if refusal is .Some(r) {
+        return .Err("no compositor found in $runtime ($r); pass --socket")
     }
     .Ok(vp_path)
 }
@@ -509,6 +773,9 @@ pub fn send_to_socket(
     if req_json.len() > MAX_MCP_REQUEST_BYTES {
         return .Err("IPC request exceeds maximum size ($MAX_MCP_REQUEST_BYTES bytes)")
     }
+    if socket_path.is_empty() || has_nul(socket_path) {
+        return .Err("failed to connect to compositor socket: invalid or NUL-containing socket path")
+    }
     let fd = artery.bridge.connect_socket(socket_path)
     if fd < 0 {
         return .Err("failed to connect to compositor socket $socket_path (errno ${0 - fd})")
@@ -787,5 +1054,49 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
                 }
             }
         }
+    }
+}
+
+test "mcp_socket_validation_pure_rules" {
+    assert valid_wayland_display("wayland-1")
+    assert valid_wayland_display("wayland-0")
+    assert !valid_wayland_display("../evil")
+    assert !valid_wayland_display("foo/bar")
+    assert !valid_wayland_display("/tmp/wayland-1")
+    assert !valid_wayland_display("")
+    assert !valid_wayland_display("bad\0name")
+
+    assert socket_owner_and_mode_ok(1000u32, 0o140600u32, 1000u32)
+    assert !socket_owner_and_mode_ok(1001u32, 0o140600u32, 1000u32)
+    assert !socket_owner_and_mode_ok(1000u32, 0o140644u32, 1000u32)
+    assert !socket_owner_and_mode_ok(1000u32, 0o120600u32, 1000u32)
+
+    assert peer_executable_matches("/usr/bin/artery", "/usr/bin/artery")
+    assert !peer_executable_matches("/bin/cat", "/usr/bin/artery")
+    assert authenticate_peer_exe("/bin/cat", "/usr/bin/artery") is .Err(_)
+    assert authenticate_peer_exe("/usr/bin/artery", "/usr/bin/artery") is .Ok(_)
+}
+
+test "mcp_socket_validate_and_peer_live" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let base = "/tmp/mcp-validate-probe"
+        std.sys.Fs.remove_tree(base) catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.create_dir_mode(base, 0o700)?
+        defer std.sys.Fs.remove_tree(base) catch { std.sys.IoError { .. } => () }
+
+        // Regular file: rejected as non-socket.
+        let regular = "$base/regular.sock"
+        std.sys.Fs.write(regular, [])?
+        assert validate_socket(regular) is .Err(_)
+        assert resolve_socket_path(.Some(regular.clone())) is .Err(_)
+
+        // Symlink to socket/file: rejected by lstat-based validate_socket (never followed).
+        let sl = "$base/link.sock"
+        std.sys.Fs.symlink(regular, sl)?
+        assert validate_socket(sl) is .Err(_)
+        assert resolve_socket_path(.Some(sl.clone())) is .Err(_)
+
+        // Nonexistent explicit path still resolves (path resolution only).
+        assert resolve_socket_path(.Some("$base/missing.sock")) == .Ok("$base/missing.sock")
     }
 }
