@@ -102,6 +102,17 @@ pub fn IpcServer.listen(mut r#self: IpcServer, path: str) -> Result<(), str> nee
     if fd < 0 {
         return .Err("unix_listen($path) failed (errno ${0 - fd})")
     }
+    // Only swap after the new listener is bound so a failed rebind keeps the prior socket alive.
+    if r#self.listen_fd >= 0 {
+        let _ = artery.sys.ArterySys.fd_close(r#self.listen_fd)
+    }
+    if r#self.socket_path is .Some(old_p) {
+        if old_p != path {
+            let _ur: Result<i32, std.Malformed> = provide { std.mem.Arena } {
+                try { artery.sys.ArterySys.unlink(std.ffi.CStr.from_str(old_p)?) }
+            }
+        }
+    }
     r#self.listen_fd = fd
     r#self.socket_path = .Some(path.clone())
     r#self.self_exe = artery.sys.read_self_exe()
@@ -527,6 +538,18 @@ pub fn IpcServer.broadcast(mut r#self: IpcServer, json_line: str, private_only: 
     }
 }
 
+priv fn track_client_tx_stall(mut c: IpcClient, now_ms: u64) {
+    if client_tx_pending(c) > MAX_BACKLOG {
+        match c.stalled_since_ms {
+            .Some(t0) if now_ms > t0 && (now_ms - t0) >= STUCK_TIMEOUT_MS => {
+                c.dead = true
+            }
+            .None => c.stalled_since_ms = .Some(now_ms)
+            _ => {}
+        }
+    }
+}
+
 pub fn IpcServer.flush_client(mut r#self: IpcServer, idx: u64, now_ms: u64) needs { artery.sys.ArterySys } {
     if r#self.clients[idx].tx_off >= r#self.clients[idx].tx_buf.len() {
         r#self.clients[idx].tx_buf.clear()
@@ -554,6 +577,11 @@ pub fn IpcServer.flush_client(mut r#self: IpcServer, idx: u64, now_ms: u64) need
         r#self.clients[idx].stalled_since_ms = .None
         return
     }
+    if n == 0 {
+        // Zero-progress write stalls the peer just like EAGAIN once backlog exceeds MAX_BACKLOG.
+        track_client_tx_stall(mut r#self.clients[idx], now_ms)
+        return
+    }
     if n < 0 {
         let err = 0 - n
         if err == 4 {
@@ -561,15 +589,7 @@ pub fn IpcServer.flush_client(mut r#self: IpcServer, idx: u64, now_ms: u64) need
             return
         }
         if err == 11 {
-            if client_tx_pending(r#self.clients[idx]) > MAX_BACKLOG {
-                match r#self.clients[idx].stalled_since_ms {
-                    .Some(t0) if now_ms > t0 && (now_ms - t0) >= STUCK_TIMEOUT_MS => {
-                        r#self.clients[idx].dead = true
-                    }
-                    .None => r#self.clients[idx].stalled_since_ms = .Some(now_ms)
-                    _ => {}
-                }
-            }
+            track_client_tx_stall(mut r#self.clients[idx], now_ms)
             return
         }
         r#self.clients[idx].dead = true
@@ -1379,12 +1399,21 @@ pub fn IpcServer.accept_and_read(mut r#self: IpcServer, timeout_ms: i32) -> Vec<
             if nl >= view_b.len() {
                 break
             }
-            let line = std.text.from_utf8_lossy(view_b[0..nl])
+            let parsed: Result<str, std.Malformed> = try { std.text.from_utf8_slice(view_b[0..nl])? }
             let tail = view_b[nl + 1..].to_vec()
             r#self.clients[i].rx_buf = std.bytes.Bytes.from_vec(move tail)
-            if !line.is_empty() {
-                pending_lines.push((r#self.clients[i].id, line))
-                dispatched += 1
+            match parsed {
+                .Ok(line) => {
+                    if !line.is_empty() {
+                        pending_lines.push((r#self.clients[i].id, line))
+                        dispatched += 1
+                    }
+                }
+                .Err(_) => {
+                    let cid = r#self.clients[i].id
+                    r#self.send_to(cid, "{\"type\":\"error\",\"context\":\"ipc\",\"message\":\"invalid UTF-8\"}")
+                    dispatched += 1
+                }
             }
         }
     }
@@ -1427,7 +1456,22 @@ pub fn IpcServer.shutdown(mut r#self: IpcServer) needs { artery.sys.ArterySys } 
         r#self.listen_fd = -1
     }
     if r#self.socket_path is .Some(p) {
-        let _ = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(p) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unlink(cp) }
+        let ur: Result<i32, std.Malformed> = provide { std.mem.Arena } {
+            try {
+                let cp = std.ffi.CStr.from_str(p)?
+                artery.sys.ArterySys.unlink(cp)
+            }
+        }
+        match ur {
+            .Ok(rc) => {
+                if rc != 0 {
+                    artery.sys.log_err("unlink control socket $p failed (rc=$rc)")
+                }
+            }
+            .Err(_) => {
+                artery.sys.log_err("skipping unlink of control socket path containing NUL")
+            }
+        }
         r#self.socket_path = .None
     }
 }
@@ -2912,5 +2956,148 @@ test "control_socket poll_once settles pure view.layout batch immediately" {
 
         srv.shutdown()
         let _ = artery.sys.ArterySys.fd_close(fds[1])
+    }
+}
+
+test "control_socket accept_and_read rejects invalid UTF-8 frame and emits error" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[0], 1i32) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[1], 1i32) == 0i32
+
+        let srv = IpcServer.new()
+        srv.clients.push(IpcClient { id: 7, fd: fds[0], trusted: true })
+
+        let frame = std.bytes.Bytes.new()
+        frame.push_byte(0x7bu8)
+        frame.push_byte(0xffu8)
+        frame.push_byte(0xfeu8)
+        frame.push_byte(0x7du8)
+        frame.push_byte(0x0au8)
+        let good = std.bytes.of_str("{\"type\":\"ping\"}\n")
+        frame.push_bytes(good.view_of())
+        assert artery.sys.ArterySys.fd_write(fds[1], frame.view_of(), frame.len()) == frame.len().to_i64()
+
+        let lines = srv.accept_and_read(0)
+        // Only the valid frame is dispatched; invalid bytes are never lossy-converted and dispatched.
+        assert lines.len() == 1
+        assert lines[0].0 == 7
+        assert lines[0].1 == "{\"type\":\"ping\"}"
+        assert srv.clients[0].rx_buf.is_empty()
+        assert !srv.clients[0].dead
+
+        let reply = srv.clients[0].tx_buf.to_str() ?? ""
+        assert reply.trim() == "{\"type\":\"error\",\"context\":\"ipc\",\"message\":\"invalid UTF-8\"}"
+        let parsed = std.json.Value.parse(reply.trim())?
+        assert parsed.get("type")?.as_str() == .Some("error")
+        assert parsed.get("context")?.as_str() == .Some("ipc")
+        assert parsed.get("message")?.as_str() == .Some("invalid UTF-8")
+
+        srv.shutdown()
+        let _ = artery.sys.ArterySys.fd_close(fds[1])
+    }
+}
+
+test "control_socket flush_client tracks zero-progress write stalls past timeout" {
+    // flush_client routes both n == 0 and EAGAIN (-11) through track_client_tx_stall.
+    let c = IpcClient { id: 1, fd: -1 }
+    let big = std.bytes.Bytes.new()
+    big.resize(MAX_BACKLOG + 64, 'z')
+    c.tx_buf.push_bytes(big.view_of())
+
+    track_client_tx_stall(mut c, 10_000)
+    assert c.stalled_since_ms == .Some(10_000)
+    assert !c.dead
+    for i in 1..STUCK_TIMEOUT_MS {
+        track_client_tx_stall(mut c, 10_000 + i)
+        assert !c.dead
+    }
+    track_client_tx_stall(mut c, 10_000 + STUCK_TIMEOUT_MS)
+    assert c.dead
+
+    // Backlog within MAX_BACKLOG never arms the stall timer.
+    let small = IpcClient { id: 2, fd: -1 }
+    small.tx_buf.push_str("short")
+    track_client_tx_stall(mut small, 50_000)
+    assert small.stalled_since_ms is .None
+    assert !small.dead
+
+    // Real socketpair saturated to EAGAIN still shares the same tracker and kills past STUCK_TIMEOUT_MS.
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let sfds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut sfds) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(sfds[0], 1i32) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(sfds[1], 1i32) == 0i32
+        let srv = IpcServer.new()
+        srv.clients.push(IpcClient { id: 1, fd: sfds[0] })
+        let eight_mb = std.bytes.Bytes.new()
+        eight_mb.resize(8_388_608, 'b')
+        srv.clients[0].tx_buf.push_bytes(eight_mb.view_of())
+        for i in 0..64 {
+            srv.flush_client(0, 2_000 + i)
+        }
+        let t0 = srv.clients[0].stalled_since_ms ?? 2_000
+        srv.flush_client(0, t0 + STUCK_TIMEOUT_MS + 1)
+        assert srv.clients[0].dead
+        srv.flush_and_reap(t0 + STUCK_TIMEOUT_MS + 2)
+        assert srv.clients.is_empty()
+        let _ = artery.sys.ArterySys.fd_close(sfds[1])
+    }
+}
+
+test "control_socket listen rebind cleans up old socket and shutdown guards unlink" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let ns = artery.sys.ArterySys.monotonic_ns()
+        let path1 = "/tmp/art-ipc-rebind-a-$ns.sock"
+        let path2 = "/tmp/art-ipc-rebind-b-$ns.sock"
+        let srv = IpcServer.new()
+        assert srv.listen(path1) is .Ok(_)
+        let fd1 = srv.listen_fd
+        assert fd1 >= 0
+        let st1: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(path1)? }
+        assert st1 is .Ok(_)
+
+        assert srv.listen(path2) is .Ok(_)
+        let fd2 = srv.listen_fd
+        assert fd2 >= 0
+        assert fd2 != fd1
+        assert srv.socket_path == .Some(path2.clone())
+        let st_old: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(path1)? }
+        assert st_old is .Err(_)
+        let st_new: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(path2)? }
+        assert st_new is .Ok(_)
+        // Old listener fd is closed (EBADF = -9).
+        let probe: [u8; 8] = [0u8; 8]
+        assert artery.sys.ArterySys.fd_read(fd1, mut probe, 8u64) == -9i64
+
+        // Failed rebind must keep the current listener open and bound.
+        assert srv.listen("bad\0path") is .Err(_)
+        assert srv.listen_fd == fd2
+        assert srv.socket_path == .Some(path2.clone())
+        assert artery.sys.ArterySys.fd_read(fd2, mut probe, 8u64) != -9i64
+
+        // Rebinding the identical path must not unlink the newly bound socket file.
+        assert srv.listen(path2) is .Ok(_)
+        let st_same: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(path2)? }
+        assert st_same is .Ok(_)
+
+        srv.shutdown()
+        assert srv.listen_fd == -1
+        assert srv.socket_path is .None
+        let st_after: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(path2)? }
+        assert st_after is .Err(_)
+
+        // shutdown with a NUL-containing socket_path skips unlink without touching cwd or trapping.
+        let nul_srv = IpcServer.new()
+        nul_srv.socket_path = .Some("bad\0sock")
+        nul_srv.shutdown()
+        assert nul_srv.socket_path is .None
+
+        // shutdown with an unlink target that cannot be removed logs the non-zero return and clears state.
+        let miss_srv = IpcServer.new()
+        miss_srv.socket_path = .Some("/tmp/nonexistent-art-dir-$ns/ctrl.sock")
+        miss_srv.shutdown()
+        assert miss_srv.socket_path is .None
     }
 }
