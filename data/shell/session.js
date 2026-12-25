@@ -160,183 +160,23 @@ function forEachSessionEntry(map, visit) {
   }
 }
 
-/* The restore contract, and the part of it the compositor's checker
- * (`check_layout` in `crates/viewport/src/session.rs`) shares, enforced on
- * both sides of the file where they overlap:
- *
- *   - `version` is the integer 1 exactly — not 1.0, not "1", not anything
- *     else. The checker refuses to write a header it is not, and `JSON.parse`
- *     reads 1.0 as the integer 1, so the integer test alone would accept
- *     bytes the checker refuses; the raw token is checked instead (see
- *     `firstVersionToken`).
- *   - no duplicate top-level `version` key. `JSON.parse` is last-wins, so
- *     `{"version":2,"version":1,...}` restores as version 1 here while the
- *     checker, which validates every occurrence, refuses to write it. The
- *     same bytes must not save on one side and restore differently on the
- *     other.
- *   - `workspaces` is an object, and there is no duplicate top-level
- *     `workspaces` key. These are the shell's own: the restore below reads
- *     its trees from `workspaces`, so a document without one restores as
- *     nothing. The checker neither requires nor reads it — a blob can be a
- *     bare version header — and a workspace tree the shell cannot restore is
- *     refused here, on the way back in.
- *
- * `saved` is the `JSON.parse` result; `text` is the raw document. Returns the
- * refusal reason, or null when this restore can use the document.
- * The scan is a shallow token walk over the top level only — it never
- * descends into a value, so nesting bounded by `MAX_SESSION_DEPTH` on the
- * tree walk is untouched, and a document too large to be a layout at all is
- * refused by size before this runs (the compositor's 1 MiB cap). */
-function layoutContractRefusal(saved, text) {
+/* Shape this restore needs from a parsed session document: an object with
+ * `version: 1` and a `workspaces` map to read trees from. Standard JSON.parse
+ * rules apply to the text itself — syntax errors throw, duplicate keys are
+ * last-wins, and `1.0`/`1e0` parse to the number 1.
+ * Returns the refusal reason, or null when the document can be used. */
+function sessionSchemaRefusal(saved) {
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
     return 'not an object';
   }
-  if (!Number.isInteger(saved.version) || saved.version !== 1) {
+  if (saved.version !== 1) {
     return `version ${JSON.stringify(saved.version)}`;
   }
   if (!saved.workspaces || typeof saved.workspaces !== 'object'
       || Array.isArray(saved.workspaces)) {
     return 'workspaces is not an object';
   }
-  const permission = topLevelKeyCounts(text);
-  if (permission === null) return 'not a single JSON object';
-  const { version, workspaces } = permission;
-  if (version !== 1) return `duplicate "version" key (${version} times)`;
-  if (workspaces !== 1) return `duplicate "workspaces" key (${workspaces} times)`;
-  /* The integer-token rule: `1.0`/`1e0` parse to 1 above but are not the
-   * integer the checker requires. The raw token is the first `version`
-   * value, which — the duplicate check having passed — is the only one. */
-  const token = firstVersionToken(text);
-  if (token !== '1') return `non-integer version token ${JSON.stringify(token)}`;
   return null;
-}
-
-/* Count the top-level `version`/`workspaces` keys in a JSON document text,
- * by walking the top-level tokens only. Returns null when the text is not a
- * single object a token walk can read (the `JSON.parse` above has already
- * rejected those, so this is a belt over the braces). Strings are skipped
- * with escapes honoured, so a key-like word inside a value never counts. */
-function topLevelKeyCounts(text) {
-  let i = 0;
-  const skipWs = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i++; };
-  const skipString = () => {
-    i++; // opening quote
-    while (i < text.length) {
-      const c = text[i++];
-      if (c === '\\') i++;
-      else if (c === '"') return true;
-    }
-    return false;
-  };
-  const readString = () => {
-    const start = i;
-    if (!skipString()) return null;
-    try { return JSON.parse(text.slice(start, i)); } catch { return null; }
-  };
-  const skipValue = () => {
-    skipWs();
-    const c = text[i];
-    if (c === '"') return skipString();
-    if (c === '{' || c === '[') {
-      let depth = 0;
-      while (i < text.length) {
-        const ch = text[i++];
-        if (ch === '"') {
-          i--;
-          if (!skipString()) return false;
-        } else if (ch === '{' || ch === '[') depth++;
-        else if (ch === '}' || ch === ']') {
-          depth--;
-          if (depth === 0) return true;
-        }
-      }
-      return false;
-    }
-    // A bare token (number, true, false, null): to the next delimiter.
-    while (i < text.length && !',}] \t\n\r'.includes(text[i])) i++;
-    return true;
-  };
-  skipWs();
-  if (text[i] !== '{') return null;
-  i++;
-  const counts = { version: 0, workspaces: 0 };
-  skipWs();
-  if (text[i] === '}') return counts;
-  for (;;) {
-    skipWs();
-    if (text[i] !== '"') return null;
-    const key = readString();
-    if (key === null) return null;
-    skipWs();
-    if (text[i] !== ':') return null;
-    i++;
-    if (key === 'version') counts.version++;
-    else if (key === 'workspaces') counts.workspaces++;
-    if (!skipValue()) return null;
-    skipWs();
-    if (text[i] === ',') { i++; continue; }
-    if (text[i] === '}') return counts;
-    return null;
-  }
-}
-
-/* The raw token of the first top-level `version` value, or null when there
- * is none the walk can read. Same token walk as `topLevelKeyCounts`. */
-function firstVersionToken(text) {
-  let i = 0;
-  const skipWs = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i++; };
-  const skipString = () => {
-    i++;
-    while (i < text.length) {
-      const c = text[i++];
-      if (c === '\\') i++;
-      else if (c === '"') return true;
-    }
-    return false;
-  };
-  const skipValue = () => {
-    skipWs();
-    const c = text[i];
-    if (c === '"') return skipString();
-    if (c === '{' || c === '[') {
-      let depth = 0;
-      while (i < text.length) {
-        const ch = text[i++];
-        if (ch === '"') { i--; if (!skipString()) return false; }
-        else if (ch === '{' || ch === '[') depth++;
-        else if (ch === '}' || ch === ']') { depth--; if (depth === 0) return true; }
-      }
-      return false;
-    }
-    while (i < text.length && !',}] \t\n\r'.includes(text[i])) i++;
-    return true;
-  };
-  skipWs();
-  if (text[i] !== '{') return null;
-  i++;
-  skipWs();
-  if (text[i] === '}') return null;
-  for (;;) {
-    skipWs();
-    if (text[i] !== '"') return null;
-    const start = i;
-    if (!skipString()) return null;
-    let key;
-    try { key = JSON.parse(text.slice(start, i)); } catch { return null; }
-    skipWs();
-    if (text[i] !== ':') return null;
-    i++;
-    skipWs();
-    if (key === 'version') {
-      const tokenStart = i;
-      if (!skipValue()) return null;
-      return text.slice(tokenStart, i).trim();
-    }
-    if (!skipValue()) return null;
-    skipWs();
-    if (text[i] === ',') { i++; continue; }
-    return null;
-  }
 }
 
 /* A saved number only becomes layout state if it is a finite number; NaN and
@@ -569,16 +409,12 @@ function restoreSessionImpl(text) {
      already announced as "restoring layout", so a desktop that came back
      empty used to have that announcement as its last line and nothing saying
      why nothing was restored. Each one names itself and its reason. */
-  /* The header is shared with the compositor's checker, and the rules below
-     it are this restore's own: a document the checker would refuse to write
-     (a duplicate `version` key, a non-integer version token) is refused here
-     too, and so is a `workspaces` this shell cannot read its trees from —
-     the checker does not require that key, so a bare header can be saved and
-     still land here. See `layoutContractRefusal`. */
-  const contract = layoutContractRefusal(saved, text);
-  if (contract !== null) {
+  /* A bare version header with no `workspaces` map restores nothing here, so
+     the schema check refuses it before any state (including DND) is touched. */
+  const refusal = sessionSchemaRefusal(saved);
+  if (refusal !== null) {
     console.warn('viewport: not restoring the saved layout: the document '
-      + `does not match the layout contract (${contract}, this shell reads `
+      + `does not match the session schema (${refusal}, this shell reads `
       + 'version 1)');
     return;
   }
