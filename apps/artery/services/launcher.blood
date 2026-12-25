@@ -13,6 +13,10 @@ pub const DEFAULT_RANK_LIMIT: u64 = 100
 pub const MAX_DESKTOP_LIST_ITEMS: u64 = 256
 pub const MAX_DESKTOP_LIST_BYTES: u64 = 32768
 pub const MAX_DESKTOP_LIST_ITEM_BYTES: u64 = 2048
+pub const MAX_DESKTOP_ENTRY_BYTES: u64 = 262144
+pub const MAX_DESKTOP_DETAIL_BYTES: u64 = 256
+pub const MAX_LAUNCHER_QUERY_BYTES: u64 = 128
+pub const MAX_LAUNCHER_HAYSTACK_BYTES: u64 = 512
 pub struct DesktopApp {
     pub name: str
     pub exec: str
@@ -291,9 +295,24 @@ priv fn strip_list_single_line_controls(items: [str]) -> Vec<str> {
     out
 }
 
+/// Truncate `value` to at most `max_bytes` bytes without splitting a UTF-8 code point.
+priv fn truncate_utf8_bytes(value: str, max_bytes: u64) -> str {
+    if value.len() <= max_bytes { return value.clone() }
+    let end = max_bytes
+    while end > 0 {
+        let b = value.byte(end)
+        if b < 0x80 || b > 0xbf { break }
+        end -= 1
+    }
+    let prefix: view str = value[0..end]
+    prefix.to_owned()
+}
+
 /// Parse one `[Desktop Entry]` document into a `DesktopApp`, or `None` if hidden/invalid.
 pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
+    if text.len() > MAX_DESKTOP_ENTRY_BYTES { return .None }
     let in_entry = false
+    let saw_entry = false
     let r#type = ""
     let name = ""
     let exec = ""
@@ -315,7 +334,12 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
         }
         if line.starts_with("[") && line.ends_with("]") {
             let section: view str = line[1..line.len() - 1]
-            in_entry = section == "Desktop Entry"
+            if section == "Desktop Entry" && !saw_entry {
+                saw_entry = true
+                in_entry = true
+            } else {
+                in_entry = false
+            }
             continue
         }
         if !in_entry { continue }
@@ -378,6 +402,8 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
 
     let app_id = if !startup_wm_class.trim().is_empty() {
         startup_wm_class.trim()
+    } else if tokens[0].ends_with("/") {
+        return .None
     } else {
         let cmd = tokens[0]
         let slash = cmd.len()
@@ -398,7 +424,7 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
     }
     if app_id.is_empty() || has_control_chars(app_id) { return .None }
 
-    let detail = if !keywords.is_empty() {
+    let detail_raw = if !keywords.is_empty() {
         let take = if keywords.len() < 3 { keywords.len() } else { 3 }
         std.text.join(keywords.slice(0, take), ", ")
     } else if !categories.is_empty() {
@@ -412,6 +438,7 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
     } else {
         ""
     }
+    let detail = truncate_utf8_bytes(detail_raw, MAX_DESKTOP_DETAIL_BYTES)
 
     .Some(DesktopApp {
         name: tname,
@@ -424,6 +451,9 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
 }
 
 /// Fuzzy-rank desktop applications using `pkg/fuzzy`.
+/// `limit == 0` means unlimited in both the empty-query and scored paths.
+/// Query and haystack bytes are capped on UTF-8 boundaries before scoring;
+/// equal scores are ordered by app name, then original index.
 pub fn rank_apps(query: str, apps: [DesktopApp], limit: u64) -> Vec<u64> {
     let eff_limit = if limit == 0 { DEFAULT_RANK_LIMIT } else { limit }
     if query.is_empty() {
@@ -434,15 +464,29 @@ pub fn rank_apps(query: str, apps: [DesktopApp], limit: u64) -> Vec<u64> {
     }
     let m = fuzzy.Matcher.new(.Smart)
     let scored: Vec<(u64, i64)> = []
-    let q_bytes: [u8] = query
+    let q_bounded = truncate_utf8_bytes(query, MAX_LAUNCHER_QUERY_BYTES)
+    let q_bytes: [u8] = q_bounded
     for i in 0..apps.len() {
         let hay = "${apps[i].name} ${apps[i].detail} ${apps[i].app_id}"
-        let h_bytes: [u8] = hay
+        let h_bounded = truncate_utf8_bytes(hay, MAX_LAUNCHER_HAYSTACK_BYTES)
+        let h_bytes: [u8] = h_bounded
         if m.score_only(q_bytes, h_bytes) is .Some(score) {
             scored.push((i, score))
         }
     }
-    scored.sort_by { a, b => b.1.cmp(a.1) }
+    scored.sort_by { a, b =>
+        let by_score = b.1.cmp(a.1)
+        if !(by_score is std.Ordering.Equal) {
+            by_score
+        } else {
+            let by_name = apps[a.0].name.cmp(apps[b.0].name)
+            if !(by_name is std.Ordering.Equal) {
+                by_name
+            } else {
+                a.0.cmp(b.0)
+            }
+        }
+    }
     let out: Vec<u64> = []
     let n = if scored.len() < eff_limit { scored.len() } else { eff_limit }
     for i in 0..n { out.push(scored[i].0) }
@@ -503,4 +547,107 @@ test "launcher_sh_quote_line_strips_embedded_nul_bytes" {
         assert line.byte(i) != 0
     }
     assert line == "'echo;id' ''"
+}
+
+test "launcher_duplicate_desktop_entry_section_cannot_override_first" {
+    let text = "[Desktop Entry]\nType=Application\nName=First\nExec=/usr/bin/first\n\n[Desktop Action Other]\nName=Other\nExec=/usr/bin/other\n\n[Desktop Entry]\nType=Application\nName=Second\nExec=/usr/bin/second\nHidden=true\nNoDisplay=true\n"
+    let desktops: Vec<str> = []
+    let app_opt = parse_desktop_entry(text, desktops.view_of())
+    assert app_opt is .Some(_)
+    if app_opt is .Some(app) {
+        assert app.name == "First"
+        assert app.exec == "'/usr/bin/first'"
+        assert app.app_id == "first"
+    }
+}
+
+test "launcher_parse_desktop_entry_rejects_oversized_buffers" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[Desktop Entry]\nType=Application\nName=Big\nExec=/usr/bin/big\n")
+    while b.len() <= MAX_DESKTOP_ENTRY_BYTES {
+        b.push_str("################################################################################################################################\n")
+    }
+    let text = b.to_str() ?? ""
+    assert text.len() > MAX_DESKTOP_ENTRY_BYTES
+    let desktops: Vec<str> = []
+    assert parse_desktop_entry(text, desktops.view_of()) is .None
+}
+
+test "launcher_parse_desktop_entry_rejects_trailing_slash_exec_without_wm_class" {
+    let text = "[Desktop Entry]\nType=Application\nName=Trail\nExec=/usr/bin/\n"
+    let desktops: Vec<str> = []
+    assert parse_desktop_entry(text, desktops.view_of()) is .None
+    let text2 = "[Desktop Entry]\nType=Application\nName=Trail\nExec=/usr/bin/\nStartupWMClass=trail\n"
+    let app_opt = parse_desktop_entry(text2, desktops.view_of())
+    assert app_opt is .Some(_)
+    if app_opt is .Some(app) {
+        assert app.app_id == "trail"
+    }
+}
+
+test "launcher_parse_desktop_entry_caps_detail_on_utf8_boundary" {
+    let euro = std.bytes.Bytes.new()
+    for i in 0..300 {
+        euro.push_str("€")
+    }
+    let euros = euro.to_str() ?? ""
+    let kw_text = "[Desktop Entry]\nType=Application\nName=Kw\nExec=/usr/bin/kw\nKeywords=${euros}\n"
+    let desktops: Vec<str> = []
+    let kw_opt = parse_desktop_entry(kw_text, desktops.view_of())
+    assert kw_opt is .Some(_)
+    if kw_opt is .Some(app) {
+        assert app.detail.len() <= MAX_DESKTOP_DETAIL_BYTES
+        assert app.detail.len() == 255
+    }
+    let cat = std.bytes.Bytes.new()
+    for i in 0..400 {
+        cat.push_byte('a')
+    }
+    let cats = cat.to_str() ?? ""
+    let cat_text = "[Desktop Entry]\nType=Application\nName=Cat\nExec=/usr/bin/cat\nCategories=${cats}\n"
+    let cat_opt = parse_desktop_entry(cat_text, desktops.view_of())
+    assert cat_opt is .Some(_)
+    if cat_opt is .Some(app) {
+        assert app.detail.len() <= MAX_DESKTOP_DETAIL_BYTES
+        assert app.detail.len() == 256
+    }
+}
+
+test "launcher_rank_apps_limit_zero_is_unlimited_and_ties_break_by_name_then_index" {
+    let apps: Vec<DesktopApp> = []
+    apps.push(DesktopApp { name: "appB", exec: "", icon: "", detail: "same", app_id: "same", terminal: false })
+    apps.push(DesktopApp { name: "appA", exec: "", icon: "", detail: "same", app_id: "same", terminal: false })
+    apps.push(DesktopApp { name: "appA", exec: "", icon: "", detail: "same", app_id: "same", terminal: false })
+    let empty = rank_apps("", apps.view_of(), 0)
+    assert empty.len() == 3
+    assert empty[0] == 0
+    assert empty[1] == 1
+    assert empty[2] == 2
+    let ranked = rank_apps("app", apps.view_of(), 0)
+    assert ranked.len() == 3
+    assert ranked[0] == 1
+    assert ranked[1] == 2
+    assert ranked[2] == 0
+    let limited = rank_apps("app", apps.view_of(), 2)
+    assert limited.len() == 2
+    assert limited[0] == 1
+    assert limited[1] == 2
+}
+
+test "launcher_rank_apps_bounds_query_and_haystack_utf8" {
+    let long_name = std.bytes.Bytes.new()
+    for i in 0..400 {
+        long_name.push_str("é")
+    }
+    let name = long_name.to_str() ?? ""
+    let apps: Vec<DesktopApp> = []
+    apps.push(DesktopApp { name: name.clone(), exec: "", icon: "", detail: "", app_id: "", terminal: false })
+    let long_query = std.bytes.Bytes.new()
+    for i in 0..300 {
+        long_query.push_str("é")
+    }
+    let query = long_query.to_str() ?? ""
+    let ranked = rank_apps(query, apps.view_of(), 0)
+    assert ranked.len() == 1
+    assert ranked[0] == 0
 }
