@@ -518,12 +518,27 @@ static int init_gles_programs(GlesCtx *c) {
     return 0;
 }
 
+// Release this context's reference to c->dpy and call eglTerminate only when no
+// other active GlesCtx slot still references the same (driver-cached) EGLDisplay.
+static void terminate_ctx_display(GlesCtx *c) {
+    if (!c || c->dpy == EGL_NO_DISPLAY) return;
+    EGLDisplay dpy = c->dpy;
+    c->dpy = EGL_NO_DISPLAY;
+    for (uint32_t i = 0; i < MAX_GLES_CTXS; i++) {
+        if (g_ctxs[i].in_use && g_ctxs[i].dpy == dpy) {
+            return;
+        }
+    }
+    eglTerminate(dpy);
+}
+
 static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
     if (!eglInitialize(c->dpy, NULL, NULL)) {
+        c->dpy = EGL_NO_DISPLAY;
         return 0u;
     }
     if (!eglBindAPI(EGL_OPENGL_ES_API)) {
-        eglTerminate(c->dpy);
+        terminate_ctx_display(c);
         return 0u;
     }
 
@@ -549,7 +564,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
             EGL_NONE
         };
         if (!eglChooseConfig(c->dpy, cfg_surfaceless, &cfg, 1, &num_cfg) || num_cfg < 1) {
-            eglTerminate(c->dpy);
+            terminate_ctx_display(c);
             return 0u;
         }
     }
@@ -560,7 +575,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
     };
     c->ctx = eglCreateContext(c->dpy, cfg, EGL_NO_CONTEXT, ctx_attribs);
     if (c->ctx == EGL_NO_CONTEXT) {
-        eglTerminate(c->dpy);
+        terminate_ctx_display(c);
         return 0u;
     }
 
@@ -571,7 +586,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
         c->surf = eglCreatePbufferSurface(c->dpy, cfg, pb_attribs);
         if (c->surf == EGL_NO_SURFACE) {
             eglDestroyContext(c->dpy, c->ctx);
-            eglTerminate(c->dpy);
+            terminate_ctx_display(c);
             return 0u;
         }
     }
@@ -579,7 +594,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
     if (!eglMakeCurrent(c->dpy, c->surf, c->surf, c->ctx)) {
         if (c->surf != EGL_NO_SURFACE) eglDestroySurface(c->dpy, c->surf);
         eglDestroyContext(c->dpy, c->ctx);
-        eglTerminate(c->dpy);
+        terminate_ctx_display(c);
         return 0u;
     }
 
@@ -592,7 +607,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
         eglMakeCurrent(c->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (c->surf != EGL_NO_SURFACE) eglDestroySurface(c->dpy, c->surf);
         eglDestroyContext(c->dpy, c->ctx);
-        eglTerminate(c->dpy);
+        terminate_ctx_display(c);
         return 0u;
     }
 
@@ -612,7 +627,8 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
         }
     }
     if (ext_has(egl_exts, "EGL_MESA_image_dma_buf_export") &&
-        c->p_eglCreateImageKHR && c->p_eglExportDMABUFImageQueryMESA && c->p_eglExportDMABUFImageMESA) {
+        c->p_eglCreateImageKHR && c->p_eglDestroyImageKHR &&
+        c->p_eglExportDMABUFImageQueryMESA && c->p_eglExportDMABUFImageMESA) {
         c->has_dmabuf_export = 1;
     }
 
@@ -620,7 +636,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
         eglMakeCurrent(c->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (c->surf != EGL_NO_SURFACE) eglDestroySurface(c->dpy, c->surf);
         eglDestroyContext(c->dpy, c->ctx);
-        eglTerminate(c->dpy);
+        terminate_ctx_display(c);
         return 0u;
     }
 
@@ -741,7 +757,7 @@ void vein_gles_destroy(uint64_t ctx_id) {
     eglMakeCurrent(c->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (c->surf != EGL_NO_SURFACE) eglDestroySurface(c->dpy, c->surf);
     if (c->ctx != EGL_NO_CONTEXT) eglDestroyContext(c->dpy, c->ctx);
-    if (c->dpy != EGL_NO_DISPLAY) eglTerminate(c->dpy);
+    terminate_ctx_display(c);
     if (c->gbm) gbm_device_destroy(c->gbm);
     c->in_use = 0;
 }
