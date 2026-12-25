@@ -1,0 +1,354 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Framing, literal-fuzzing, duplicate-flag, timeout, raw-gesture bypass,
+/// subscribe-flag, and wildcard field-allowed edge tests for `artery msg`.
+namespace artery.tests
+
+priv fn fz_parse(args: [str]) -> Result<Option<artery.msg.Invocation>, str> {
+    provide { std.sys.Stdio.Null } { artery.msg.parse_args(args) }
+}
+
+priv fn fz_msg(args: [str]) -> str {
+    match fz_parse(args) {
+        .Ok(.Some(inv)) => inv.message ?? "",
+        _ => "",
+    }
+}
+
+priv fn fz_err(args: [str]) -> str {
+    match fz_parse(args) {
+        .Err(e) => e,
+        .Ok(_) => "",
+    }
+}
+
+priv fn fz_ok(args: [str]) -> bool {
+    match fz_parse(args) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn fz_timeout(arg: str) -> i32 {
+    match fz_parse(["-t", "quit", "--timeout", arg.clone()]) {
+        .Ok(.Some(inv)) => inv.timeout_ms,
+        _ => -999,
+    }
+}
+
+test "msg looks_like_json_literal malformed tokens stay safe for strings and fail decoding for numeric/bool fields" {
+    let cases: [str] = ["-inf", "-Infinity", "01", "{bad", "[bad", "\"bad"]
+    for i in 0..cases.len() {
+        let c = cases[i].clone()
+
+        // String-typed fields quote every token verbatim and round-trip.
+        let action_args: [str] = ["-t", "view.anr_resolve", "--id", "1", "--action", c.clone()]
+        match fz_parse(action_args) {
+            .Ok(.Some(inv)) => {
+                if inv.message is .Some(m) {
+                    assert m.contains("\"action\":\"")
+                    match artery_ipc.parse_str(m) {
+                        .Ok(.ViewAnrResolve { action, .. }) => assert action == c,
+                        _ => assert false,
+                    }
+                } else {
+                    assert false
+                }
+            },
+            _ => assert false,
+        }
+        let exec_args: [str] = ["-t", "shell.exec", "--command", c.clone()]
+        match fz_parse(exec_args) {
+            .Ok(.Some(inv)) => {
+                if inv.message is .Some(m) {
+                    match artery_ipc.parse_str(m) {
+                        .Ok(.ShellExec { command }) => assert command == c,
+                        _ => assert false,
+                    }
+                } else {
+                    assert false
+                }
+            },
+            _ => assert false,
+        }
+
+        // Boolean and numeric fields emit the token raw when it looks literal-like;
+        // each malformed token makes the resulting line invalid JSON/types.
+        let bool_args: [str] = ["-t", "view.visible", "--id", "1", "--visible", c.clone()]
+        assert fz_ok(bool_args)
+        let bm = fz_msg(bool_args)
+        assert artery_ipc.parse_str(bm) is .Err(_)
+
+        let width_args: [str] = ["-t", "view.layout", "--id", "1", "--width", c.clone()]
+        assert fz_ok(width_args)
+        let wm = fz_msg(width_args)
+        assert artery_ipc.parse_str(wm) is .Err(_)
+    }
+
+    // u32 --id rejects non-numeric tokens early, but "01" slips through as raw JSON
+    // and is still rejected by the IPC decoder.
+    assert fz_err(["-t", "view.focus", "--id", "-inf"]).contains("outside u32 range")
+    assert fz_err(["-t", "view.focus", "--id", "-Infinity"]).contains("outside u32 range")
+    assert fz_err(["-t", "view.focus", "--id", "{bad"]).contains("invalid type for --id")
+    assert fz_err(["-t", "view.focus", "--id", "[bad"]).contains("invalid type for --id")
+    assert fz_err(["-t", "view.focus", "--id", "\"bad"]).contains("invalid type for --id")
+    let leading_zero = fz_msg(["-t", "view.focus", "--id", "01"])
+    assert leading_zero.contains("\"id\":01")
+    assert artery_ipc.parse_str(leading_zero) is .Err(_)
+}
+
+test "msg duplicate and repeated flags follow parser precedence and reject duplicate types/fields" {
+    assert fz_err(["-t", "quit", "-t", "output.query"]).contains("-t was given twice")
+    assert fz_err(["--type", "quit", "--type", "output.query"]).contains("-t was given twice")
+    assert fz_err(["-t", "quit", "--raw", "{\"type\":\"quit\"}"]).contains("cannot combine --raw with -t")
+
+    // Duplicate field flags are emitted twice; view.layout rejects duplicate keys on decode.
+    let dup_field: [str] = ["-t", "view.layout", "--id", "1", "--width", "100", "--width", "200"]
+    assert fz_ok(dup_field)
+    let dfm = fz_msg(dup_field)
+    assert dfm.contains("\"width\":100")
+    assert dfm.contains("\"width\":200")
+    assert artery_ipc.parse_str(dfm) is .Err(_)
+
+    // Other Request decoders tolerate repeated JSON keys; both ids are still on the wire.
+    let dup_id: [str] = ["-t", "view.focus", "--id", "1", "--id", "2"]
+    assert fz_ok(dup_id)
+    let dsm = fz_msg(dup_id)
+    assert dsm == "{\"type\":\"view.focus\",\"id\":1,\"id\":2}\n"
+    match artery_ipc.parse_str(dsm) {
+        .Ok(.ViewFocus { id }) => assert id == 1,
+        _ => assert false,
+    }
+
+    // Repeated value-taking options are last-wins (only duplicate -t is rejected).
+    let raw1 = "{\"type\":\"quit\"}"
+    let raw2 = "{\"type\":\"output.query\"}"
+    match fz_parse(["--raw", raw1, "--raw", raw2]) {
+        .Ok(.Some(inv)) => {
+            assert inv.sent == "output.query"
+            assert inv.reply is .First("output.layout")
+        },
+        _ => assert false,
+    }
+    match fz_parse(["-t", "quit", "--timeout", "1", "--timeout", "2"]) {
+        .Ok(.Some(inv)) => assert inv.timeout_ms == 2000,
+        _ => assert false,
+    }
+    match fz_parse(["-t", "quit", "--socket", "/a", "--socket", "/b"]) {
+        .Ok(.Some(inv)) => {
+            if inv.socket is .Some(s) {
+                assert s == "/b"
+            } else {
+                assert false
+            }
+        },
+        _ => assert false,
+    }
+    match fz_parse(["--json", "--pretty", "--json", "--pretty", "-t", "quit"]) {
+        .Ok(.Some(inv)) => {
+            assert inv.json_out
+            assert inv.pretty
+        },
+        _ => assert false,
+    }
+}
+
+test "msg multi-dot keys use parent-prefix wildcard matching and reject non-wildcard paths" {
+    let oc = artery.msg.table.find_spec("output.configure") ?? artery.msg.table.MsgTypeSpec { name: "", fields: [], string_fields: [], hint: "" }
+    let oc_allowed: [str] = ["mode.", "mode.a", "mode.a.b", "mode.width", "mode..", "name"]
+    for i in 0..oc_allowed.len() {
+        assert artery.msg.table.field_allowed(oc, oc_allowed[i].clone())
+    }
+    let oc_rejected: [str] = ["mod", "modex.a", "name.", ".mode", "modex.width"]
+    for i in 0..oc_rejected.len() {
+        assert !artery.msg.table.field_allowed(oc, oc_rejected[i].clone())
+    }
+
+    let vl = artery.msg.table.find_spec("view.layout") ?? artery.msg.table.MsgTypeSpec { name: "", fields: [], string_fields: [], hint: "" }
+    // Wildcard depth matches on the first segment only, including empty/deeper tails.
+    let vl_allowed: [str] = ["clip.bogus", "clip.x", "clip.", "clip.x.y", "frame.bogus", "frame.x", "frame.", "clip", "frame"]
+    for i in 0..vl_allowed.len() {
+        assert artery.msg.table.field_allowed(vl, vl_allowed[i].clone())
+    }
+    let vl_rejected: [str] = ["clipx.y", "id.", "name.x", "clip-extra.x"]
+    for i in 0..vl_rejected.len() {
+        assert !artery.msg.table.field_allowed(vl, vl_rejected[i].clone())
+    }
+
+    // Non-wildcard specs only allow exact leaf names.
+    let wp = artery.msg.table.find_spec("config.wallpaper") ?? artery.msg.table.MsgTypeSpec { name: "", fields: [], string_fields: [], hint: "" }
+    assert artery.msg.table.field_allowed(wp, "path")
+    assert artery.msg.table.field_allowed(wp, "mode")
+    assert !artery.msg.table.field_allowed(wp, "path.x")
+    assert !artery.msg.table.field_allowed(wp, "mode.fill")
+    let oq = artery.msg.table.find_spec("output.query") ?? artery.msg.table.MsgTypeSpec { name: "", fields: [], string_fields: [], hint: "" }
+    assert !artery.msg.table.field_allowed(oq, "x")
+    assert !artery.msg.table.field_allowed(oq, "x.y")
+
+    // CLI accepts multi-dot keys under a wildcard parent and emits a nested object.
+    let mode_deep: [str] = ["-t", "output.configure", "--name", "DP-1", "--mode.a.b", "2560"]
+    assert fz_ok(mode_deep)
+    let mm = fz_msg(mode_deep)
+    assert mm.contains("\"mode\":{\"a.b\":2560}")
+    assert artery_ipc.parse_str(mm) is .Ok(_)
+    let clip_deep: [str] = ["-t", "view.layout", "--id", "1", "--clip.x.y", "5"]
+    assert fz_ok(clip_deep)
+    let cm = fz_msg(clip_deep)
+    assert cm.contains("\"clip\":{\"x.y\":5}")
+    assert artery_ipc.parse_str(cm) is .Ok(_)
+
+    // Multi-dot keys not under a wildcard parent are rejected before send.
+    assert fz_err(["-t", "view.focus", "--id.x", "1"]).contains("has no field --id.x")
+    assert fz_err(["-t", "output.configure", "--name.x", "DP-1"]).contains("has no field --name.x")
+    assert fz_err(["-t", "view.layout", "--id", "1", "--clipx.y", "5"]).contains("has no field --clipx.y")
+    assert fz_err(["-t", "output.configure", "--.mode", "1"]).contains("has no field --.mode")
+}
+
+test "msg timeout extremes, infinities, NaN, and clamping" {
+    let rejected: [str] = ["-1", "-0.5", "-inf", "-Infinity", "-1e999", "nan", "NaN", "abc", ""]
+    for i in 0..rejected.len() {
+        let e = fz_err(["-t", "quit", "--timeout", rejected[i].clone()])
+        assert !e.is_empty()
+        assert e.contains("--timeout")
+    }
+    assert fz_err(["-t", "quit", "--timeout"]).contains("needs a number of seconds")
+    assert fz_err(["-t", "quit", "--timeout", "-1"]).contains("must be non-negative")
+    assert fz_err(["-t", "quit", "--timeout", "nan"]).contains("must be non-negative")
+    assert fz_err(["-t", "quit", "--timeout", "abc"]).contains("is not a number")
+
+    assert fz_timeout("0") == 0
+    assert fz_timeout("-0") == 0
+    assert fz_timeout("0.0001") == 0
+    assert fz_timeout("0.001") == 1
+    assert fz_timeout("1.5") == 1500
+    assert fz_timeout("2") == 2000
+    assert fz_timeout("2000000") == 2000000000
+    // Positive infinity / overflowing literals saturate at the i32 ms clamp.
+    assert fz_timeout("2000000.001") == 2000000000
+    assert fz_timeout("2147484") == 2000000000
+    assert fz_timeout("1e30") == 2000000000
+    assert fz_timeout("1e999") == 2000000000
+    assert fz_timeout("inf") == 2000000000
+    assert fz_timeout("Infinity") == 2000000000
+
+    // Joined `--timeout=SECS` form and default timeout.
+    assert fz_timeout_default() == 2000
+    match fz_parse(["-t", "quit", "--timeout=1.5"]) {
+        .Ok(.Some(inv)) => assert inv.timeout_ms == 1500,
+        _ => assert false,
+    }
+}
+
+priv fn fz_timeout_default() -> i32 {
+    match fz_parse(["-t", "quit"]) {
+        .Ok(.Some(inv)) => inv.timeout_ms,
+        _ => -999,
+    }
+}
+
+test "msg raw gesture hover whitespace and unicode-escape bypasses are rejected by decoder" {
+    // Exact compact spelling is caught by the CLI early filter.
+    let exact = "{\"type\":\"gesture.capture\",\"gestures\":[{\"kind\":\"hover\",\"fingers\":3}]}"
+    assert fz_err(["--raw", exact]).contains("unknown gesture kind hover")
+
+    // Whitespace, key reordering, or JSON unicode escapes bypass the substring filter,
+    // but the compositor-side GestureKind decoder still rejects them.
+    let bypass: [str] = [
+        "{\"type\":\"gesture.capture\",\"gestures\":[{\"kind\": \"hover\",\"fingers\":3}]}",
+        "{\"type\":\"gesture.capture\",\"gestures\":[{\"kind\" :\"hover\",\"fingers\":3}]}",
+        "{\"type\":\"gesture.capture\",\"gestures\":[{\"kind\":\t\"hover\",\"fingers\":3}]}",
+        "{\"type\":\"gesture.capture\",\"gestures\":[{\"kind\":\"\\u0068over\",\"fingers\":3}]}",
+        "{\"type\":\"gesture.capture\",\"gestures\":[{\"fingers\":3,\"kind\": \"hover\"}]}",
+        "{\"type\":\"gesture.capture\",\"gestures\":[{\"kind\":\"SW\\u0049PE\",\"fingers\":3}]}",
+    ]
+    for i in 0..bypass.len() {
+        let raw = bypass[i].clone()
+        match fz_parse(["--raw", raw]) {
+            .Ok(.Some(inv)) => {
+                assert inv.sent == "gesture.capture"
+                if inv.message is .Some(m) {
+                    let line = m.trim()
+                    match artery_ipc.parse_str(line) {
+                        .Err(e) => {
+                            assert e.context() == "gesture.capture"
+                            assert e.message().contains("GestureKind")
+                        },
+                        .Ok(_) => assert false,
+                    }
+                } else {
+                    assert false
+                }
+            },
+            _ => assert false,
+        }
+    }
+
+    // Valid gesture raw payloads pass both layers (whitespace allowed).
+    let valid = "{\"type\":\"gesture.capture\",\"gestures\":[{\"kind\":\"swipe\",\"fingers\":3}]}"
+    match fz_parse(["--raw", valid]) {
+        .Ok(.Some(inv)) => {
+            assert inv.sent == "gesture.capture"
+            if inv.message is .Some(m) {
+                assert artery_ipc.parse_str(m) is .Ok(.GestureCapture { .. })
+            } else {
+                assert false
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "msg subscribe ignores unexpected field flags and streams only positionals" {
+    match fz_parse(["-t", "subscribe", "--field", "view.added"]) {
+        .Ok(.Some(inv)) => {
+            assert inv.sent == "subscribe"
+            assert inv.message is .None
+            assert inv.reply is .Stream
+            assert inv.watching.len() == 0
+        },
+        _ => assert false,
+    }
+    match fz_parse(["-t", "subscribe", "view.added", "--field", "x"]) {
+        .Ok(.Some(inv)) => {
+            assert inv.watching.len() == 1
+            assert inv.watching[0] == "view.added"
+        },
+        _ => assert false,
+    }
+    match fz_parse(["-t", "subscribe", "--bogus", "1"]) {
+        .Ok(.Some(inv)) => {
+            assert inv.sent == "subscribe"
+            assert inv.watching.len() == 0
+        },
+        _ => assert false,
+    }
+    match fz_parse(["-t", "subscribe", "view.added", "view.removed"]) {
+        .Ok(.Some(inv)) => {
+            assert inv.watching.len() == 2
+            assert inv.watching[1] == "view.removed"
+        },
+        _ => assert false,
+    }
+}
+
+test "msg table inventory matches Request oracle coverage" {
+    let all = artery.msg.table.types()
+    assert all.len() == 89
+    let cli_only: [str] = [
+        "config.query", "config.reload", "night_light",
+        "output.gamma", "output.power", "output.vrr", "settings.apply",
+    ]
+    let cli_only_seen: u64 = 0
+    for i in 0..all.len() {
+        let name = all[i].name.clone()
+        assert artery.msg.table.find_spec(name.clone()) is .Some(_)
+        let is_cli_only: bool = false
+        for j in 0..cli_only.len() {
+            if cli_only[j] == name {
+                is_cli_only = true
+                cli_only_seen += 1
+            }
+        }
+        assert artery_ipc.is_known_type(name) == !is_cli_only
+    }
+    assert cli_only_seen == 7
+}
