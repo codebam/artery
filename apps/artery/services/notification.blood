@@ -102,9 +102,15 @@ pub fn parse_notification_hints(mut dec: artery_dbus.TlvDecoder) -> Notification
             }
             if hints.urgency > 2u8 { hints.urgency = 2u8 }
         } else if k == "sound-file" && vsig == "s" {
-            hints.sound_file = try { dec.read_str()? } catch { std.Malformed { .. } => break }
+            hints.sound_file = truncate_utf8(
+                try { dec.read_str()? } catch { std.Malformed { .. } => break },
+                MAX_SOUND_FILE,
+            )
         } else if k == "sound-name" && vsig == "s" {
-            hints.sound_name = try { dec.read_str()? } catch { std.Malformed { .. } => break }
+            hints.sound_name = truncate_utf8(
+                try { dec.read_str()? } catch { std.Malformed { .. } => break },
+                MAX_SOUND_NAME,
+            )
         } else if k == "suppress-sound" {
             if vsig == "b" {
                 hints.suppress_sound = try { dec.read_bool()? } catch { std.Malformed { .. } => false }
@@ -294,6 +300,11 @@ pub fn NotificationService.notify_at(
     }
 
     if !transient && svc.history_limit > 0 {
+        let pending_cap = if svc.history_limit < MAX_PENDING_NOTIFICATIONS {
+            svc.history_limit
+        } else {
+            MAX_PENDING_NOTIFICATIONS
+        }
         let replaced = for idx in 0..svc.history.len() {
             if svc.history[idx].id == id {
                 svc.history[idx] = rec.clone()
@@ -304,8 +315,8 @@ pub fn NotificationService.notify_at(
         }
         if !replaced {
             svc.history.push(rec)
-            if svc.history.len() > svc.history_limit {
-                let drop_n = svc.history.len() - svc.history_limit
+            if svc.history.len() > pending_cap {
+                let drop_n = svc.history.len() - pending_cap
                 for ev in 0..drop_n {
                     let _ = svc.owners.remove(svc.history[ev].id)
                 }
@@ -337,11 +348,12 @@ pub fn NotificationService.notify(
     suppress_sound: bool,
     transient: bool,
     sender: Option<str>,
+    now_ms: u64,
 ) -> (u32, Option<SoundSpec>) {
     svc.notify_at(
         app_name, replaces_id, app_icon, summary, body, raw_actions,
         expire_timeout, urgency, sound_file, sound_name, suppress_sound,
-        transient, "", "", sender, 0u64,
+        transient, "", "", sender, now_ms,
     )
 }
 
@@ -430,6 +442,9 @@ pub fn decode_notify_args(move data: Vec<u8>) -> NotifyArgs fails { std.Malforme
     let body = dec.read_str()?
     let actions: Vec<str> = []
     let acount = dec.enter_array()?.1.to_u64()
+    if acount > MAX_ACTIONS * 2u64 || acount % 2u64 != 0u64 {
+        fail std.Malformed { at: dec.pos }
+    }
     for _ in 0..acount {
         let s = dec.read_str()?
         actions.push(move s)
@@ -455,6 +470,7 @@ pub fn NotificationService.handle_call(
     mut svc: NotificationService,
     conn: artery_dbus.DbusConn,
     msg: artery_dbus.DbusMessage,
+    now_ms: u64,
 ) -> Option<SoundSpec> needs { artery_dbus.ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
     if msg.member == "GetCapabilities" {
         let reply = artery_dbus.TlvEncoder.new()
@@ -523,7 +539,7 @@ pub fn NotificationService.handle_call(
             parsed.hints.image_path,
             parsed.hints.desktop_entry,
             .Some(msg.sender.clone()),
-            0u64,
+            now_ms,
         )
         let reply = artery_dbus.TlvEncoder.new()
         reply.push_u32(id)
