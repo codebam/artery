@@ -96,20 +96,25 @@ static uint32_t dev_find_or_add(VeinInputCtx *ctx, struct libinput_device *dev) 
     }
     for (uint32_t i = 0; i < VEIN_MAX_INPUT_DEVS; i++) {
         if (!ctx->devs[i].dev) {
-            uint32_t id = ctx->next_dev_id;
-            if (id == 0u) id = 1u;
-            for (;;) {
-                bool used = false;
+            uint32_t id = 0u;
+            // At most 256 raw steps cover at least 256 non-zero candidates,
+            // while at most 255 other ids are active, so a free id always exists.
+            for (uint32_t tries = 0; tries < VEIN_MAX_INPUT_DEVS + 1u; tries++) {
+                uint32_t cand = ctx->next_dev_id++;
+                if (cand == 0u) continue;
+                int used = 0;
                 for (uint32_t j = 0; j < VEIN_MAX_INPUT_DEVS; j++) {
-                    if (ctx->devs[j].dev && ctx->devs[j].id == id) {
-                        used = true;
+                    if (ctx->devs[j].dev && ctx->devs[j].id == cand) {
+                        used = 1;
                         break;
                     }
                 }
-                if (!used) break;
-                id = (id == UINT32_MAX) ? 1u : id + 1u;
+                if (!used) {
+                    id = cand;
+                    break;
+                }
             }
-            ctx->next_dev_id = (id == UINT32_MAX) ? 1u : id + 1u;
+            if (id == 0u) return 0u;
             ctx->devs[i].id = id;
             ctx->devs[i].dev = dev;
             libinput_device_ref(dev);
@@ -324,12 +329,12 @@ int32_t vein_input_dispatch(uint64_t ctx_id) {
             r.kind = VEIN_IN_DEVICE_ADDED;
             r.device_id = dev_find_or_add(ctx, dev);
             r.code = dev_cap_mask(dev);
-            input_push_event(ctx, &r);
+            if (r.device_id != 0u) input_push_event(ctx, &r);
             break;
         case LIBINPUT_EVENT_DEVICE_REMOVED:
             r.kind = VEIN_IN_DEVICE_REMOVED;
             r.device_id = dev_remove(ctx, dev);
-            input_push_event(ctx, &r);
+            if (r.device_id != 0u) input_push_event(ctx, &r);
             break;
         case LIBINPUT_EVENT_KEYBOARD_KEY: {
             struct libinput_event_keyboard *k = libinput_event_get_keyboard_event(ev);
@@ -836,17 +841,21 @@ int32_t vein_xkb_export_keymap_memfd(uint64_t xkb_id, uint64_t *out_size) {
 }
 
 int32_t vein_xkb_create_test_memfd(const uint8_t *data, size_t len, uint64_t truncate_size) {
-    if (truncate_size > (uint64_t)INT64_MAX) return -EINVAL;
+    if ((!data && len > 0) || truncate_size > (uint64_t)INT64_MAX) return -EINVAL;
     int fd = memfd_create("vein-xkb-test", MFD_CLOEXEC);
     if (fd < 0) return -errno;
     size_t off = 0u;
-    while (data && off < len) {
+    while (off < len) {
         ssize_t n = write(fd, data + off, len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
             int e = errno;
             close(fd);
             return -e;
+        }
+        if (n == 0) {
+            close(fd);
+            return -EIO;
         }
         off += (size_t)n;
     }
