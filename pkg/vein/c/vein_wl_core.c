@@ -197,6 +197,16 @@ static void set_cloexec_fd(int fd) {
     }
 }
 
+static void close_event_fds(const VeinWlEvent *ev) {
+    if (!ev) return;
+    uint32_t n = ev->arg_count <= VEIN_MAX_ARGS ? ev->arg_count : VEIN_MAX_ARGS;
+    for (uint32_t i = 0; i < n; i++) {
+        if (ev->args[i].kind == VEIN_ARG_FD && ev->args[i].fd >= 0) {
+            close(ev->args[i].fd);
+        }
+    }
+}
+
 static uint64_t alloc_client_slot(uint32_t disp_idx, struct wl_client *wl, uint32_t cap_mask);
 
 static ClientSlot *find_or_register_client(uint32_t disp_idx, struct wl_client *wl) {
@@ -467,6 +477,7 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
             }
             struct wl_resource *child_res = wl_resource_create(client, vein_wl_ifaces[child_iface].iface, (int)ver, new_wl_id);
             if (!child_res) {
+                close_event_fds(&ev);
                 free(payload);
                 wl_client_post_no_memory(client);
                 return 0;
@@ -474,6 +485,7 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
             uint64_t child_oid = alloc_obj_slot(disp_idx, os->client_id, (uint32_t)child_iface, child_res);
             if (child_oid == 0u) {
                 wl_resource_destroy(child_res);
+                close_event_fds(&ev);
                 free(payload);
                 wl_client_post_no_memory(client);
                 return 0;
@@ -839,6 +851,7 @@ void vein_wl_display_destroy(uint64_t disp_id) {
     wl_display_destroy(d->wl);
     for (uint32_t i = 0; i < d->q_count; i++) {
         uint32_t idx = (d->q_head + i) % d->q_cap;
+        close_event_fds(&d->queue[idx].ev);
         free(d->queue[idx].payload);
     }
     free(d->queue);
