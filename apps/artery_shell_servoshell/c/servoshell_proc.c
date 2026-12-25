@@ -77,25 +77,59 @@ int artery_servoshell_stop_child(int32_t pid, int grace_ms)
     return status;
 }
 
+/* Open dir_path without following symlinks and verify it is a real 0700
+ * directory owned by the effective user. Returns a borrowed dir_fd >= 0 or
+ * a negative errno on failure (closing dir_fd before returning an error). */
+static int open_verified_script_dir(const char *dir_path)
+{
+    int dir_fd = openat(AT_FDCWD, dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd < 0) {
+        int saved = errno;
+        /* Linux returns ENOTDIR (not ELOOP) for O_NOFOLLOW|O_DIRECTORY on a
+         * symlink-to-directory; report -ELOOP for symlink dirs explicitly. */
+        if (saved == ENOTDIR) {
+            struct stat lst;
+            if (fstatat(AT_FDCWD, dir_path, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode)) {
+                return -ELOOP;
+            }
+        }
+        return -saved;
+    }
+    struct stat st;
+    if (fstat(dir_fd, &st) != 0) {
+        int saved = errno;
+        (void)close(dir_fd);
+        return -saved;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        (void)close(dir_fd);
+        return -ENOTDIR;
+    }
+    if ((st.st_mode & 0777) != 0700 || st.st_uid != geteuid()) {
+        (void)close(dir_fd);
+        return -EACCES;
+    }
+    return dir_fd;
+}
+
 /* Write viewport-bridge.js with mode 0600 (O_CREAT | O_EXCL | O_WRONLY) inside an
- * existing 0700 directory so no symlink or pre-existing file can be adopted. */
+ * existing verified 0700 directory so no symlink or pre-existing file can be
+ * adopted, and unlink any partial file if write/close fails. */
 int artery_servoshell_write_script(const char *dir_path, const uint8_t *script, size_t len)
 {
-    if (dir_path == NULL || (script == NULL && len > 0)) {
+    if (dir_path == NULL || dir_path[0] == '\0' || (script == NULL && len > 0)) {
         return -EINVAL;
     }
-    size_t d_len = strlen(dir_path);
-    const char *name = "/viewport-bridge.js";
-    size_t p_cap = d_len + strlen(name) + 1;
-    char *full = (char *)malloc(p_cap);
-    if (full == NULL) {
-        return -ENOMEM;
+    int dir_fd = open_verified_script_dir(dir_path);
+    if (dir_fd < 0) {
+        return dir_fd;
     }
-    snprintf(full, p_cap, "%s%s", dir_path, name);
-    int fd = open(full, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    free(full);
+    int fd = openat(dir_fd, "viewport-bridge.js",
+        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
-        return -errno;
+        int saved = errno;
+        (void)close(dir_fd);
+        return -saved;
     }
     size_t done = 0;
     while (done < len) {
@@ -105,33 +139,47 @@ int artery_servoshell_write_script(const char *dir_path, const uint8_t *script, 
                 continue;
             }
             int saved = errno;
-            close(fd);
+            (void)close(fd);
+            (void)unlinkat(dir_fd, "viewport-bridge.js", 0);
+            (void)close(dir_fd);
             return -saved;
+        }
+        if (n == 0) {
+            (void)close(fd);
+            (void)unlinkat(dir_fd, "viewport-bridge.js", 0);
+            (void)close(dir_fd);
+            return -EIO;
         }
         done += (size_t)n;
     }
     if (close(fd) != 0) {
-        return -errno;
+        int saved = errno;
+        (void)unlinkat(dir_fd, "viewport-bridge.js", 0);
+        (void)close(dir_fd);
+        return -saved;
     }
+    (void)close(dir_fd);
     return 0;
 }
 
-/* Remove the bridge script and its 0700 directory. */
+/* Remove viewport-bridge.js from its verified 0700 directory, propagating
+ * real openat/unlinkat errors instead of masking them with rmdir ENOTEMPTY. */
 int artery_servoshell_remove_script_dir(const char *dir_path)
 {
     if (dir_path == NULL || dir_path[0] == '\0') {
         return -EINVAL;
     }
-    size_t d_len = strlen(dir_path);
-    const char *name = "/viewport-bridge.js";
-    size_t p_cap = d_len + strlen(name) + 1;
-    char *full = (char *)malloc(p_cap);
-    if (full != NULL) {
-        snprintf(full, p_cap, "%s%s", dir_path, name);
-        (void)unlink(full);
-        free(full);
+    int dir_fd = open_verified_script_dir(dir_path);
+    if (dir_fd < 0) {
+        return dir_fd;
     }
-    return rmdir(dir_path) == 0 ? 0 : -errno;
+    if (unlinkat(dir_fd, "viewport-bridge.js", 0) != 0 && errno != ENOENT) {
+        int saved = errno;
+        (void)close(dir_fd);
+        return -saved;
+    }
+    (void)close(dir_fd);
+    return 0;
 }
 
 /* Format IPv4 address:port as /proc/net/tcp little-endian hex key. */
