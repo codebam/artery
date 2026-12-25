@@ -118,8 +118,26 @@ if ! rev="$(git -C "$vein_repo" rev-parse --verify "${ref}^{commit}" 2>/dev/null
     exit 2
 fi
 
+dest="$root/pkg/vein"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+stage=""
+backup=""
+
+cleanup() {
+    rm -rf "$tmp"
+    if [ -n "$stage" ]; then
+        rm -rf "$stage"
+    fi
+    if [ -n "$backup" ] && [ -d "$backup" ]; then
+        if [ ! -e "$dest" ] && [ -e "$backup/vein" ]; then
+            mv "$backup/vein" "$dest" || true
+        fi
+        rm -rf "$backup"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 git -C "$vein_repo" archive "$rev" pkg/vein LICENSE | tar -x -C "$tmp"
 
@@ -182,8 +200,29 @@ if [ "$force" -ne 1 ] && [ -d "$root/pkg/vein" ]; then
     fi
 fi
 
-rm -rf "$root/pkg/vein"
-cp -a "$tmp/pkg/vein" "$root/pkg/vein"
-cp "$tmp/LICENSE" "$root/pkg/vein/LICENSE"
-printf '%s\n' "$rev" > "$root/pkg/vein/UPSTREAM_COMMIT"
+# Stage on the same filesystem as $dest before touching pkg/vein.
+stage="$(mktemp -d "$root/pkg/.vein-stage.XXXXXX")"
+cp -a "$tmp/pkg/vein/." "$stage/"
+cp "$tmp/LICENSE" "$stage/LICENSE"
+printf '%s\n' "$rev" > "$stage/UPSTREAM_COMMIT"
+
+if [ -z "$(ls -A "$stage")" ] || [ ! -f "$stage/LICENSE" ] || [ ! -f "$stage/UPSTREAM_COMMIT" ]; then
+    echo "sync-vein: staged pkg/vein failed verification" >&2
+    exit 1
+fi
+
+# Swap into place, keeping the old tree for rollback until the swap succeeds.
+backup="$(mktemp -d "$root/pkg/.vein-backup.XXXXXX")"
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+    mv "$dest" "$backup/vein"
+fi
+if mv "$stage" "$dest"; then
+    stage=""
+    rm -rf "$backup"
+    backup=""
+else
+    echo "sync-vein: failed to install staged pkg/vein; rolling back" >&2
+    exit 1
+fi
+
 echo "sync-vein: vendored pkg/vein @ $rev"
