@@ -1,0 +1,293 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Appearance portal settings: color scheme mapping, cursor sanitization, and
+/// TLV `SettingChanged` encoding.
+namespace artery.tests
+
+test "appearance settings default values" {
+    let s = artery.services.AppearanceSettings.default()
+    assert s.color_scheme == artery.services.PREFER_DARK
+    assert s.cursor_theme == "default"
+    assert s.cursor_size == 24i32
+    assert artery.services.PREFER_NO_PREFERENCE == 0u32
+    assert artery.services.PREFER_DARK == 1u32
+    assert artery.services.PREFER_LIGHT == 2u32
+}
+
+test "appearance namespace keys" {
+    let s = artery.services.AppearanceSettings.default()
+    let keys = artery.services.appearance_keys(s)
+    assert keys.get_cloned("color-scheme") == .Some(.U32(1u32))
+    assert keys.get_cloned("contrast") == .Some(.U32(0u32))
+    assert keys.get_cloned("unknown") == .None
+}
+
+test "gnome keys distinguish no-preference dark and light" {
+    let s = artery.services.AppearanceSettings.default()
+
+    s.color_scheme = artery.services.PREFER_NO_PREFERENCE
+    let no_pref = artery.services.gnome_keys(s)
+    assert no_pref.get_cloned("color-scheme") == .Some(.Str("default"))
+    assert no_pref.get_cloned("gtk-theme") == .Some(.Str("Adwaita"))
+    assert no_pref.get_cloned("icon-theme") == .Some(.Str("Adwaita"))
+    assert no_pref.get_cloned("cursor-theme") == .Some(.Str("default"))
+    assert no_pref.get_cloned("cursor-size") == .Some(.I32(24i32))
+    assert no_pref.get_cloned("text-scaling-factor") == .Some(.F64(1.0))
+    assert no_pref.get_cloned("enable-animations") == .Some(.Bool(true))
+
+    s.color_scheme = artery.services.PREFER_DARK
+    let dark = artery.services.gnome_keys(s)
+    assert dark.get_cloned("color-scheme") == .Some(.Str("prefer-dark"))
+    assert dark.get_cloned("gtk-theme") == .Some(.Str("Adwaita-dark"))
+
+    s.color_scheme = artery.services.PREFER_LIGHT
+    let light = artery.services.gnome_keys(s)
+    assert light.get_cloned("color-scheme") == .Some(.Str("prefer-light"))
+    assert light.get_cloned("gtk-theme") == .Some(.Str("Adwaita"))
+}
+
+test "settings lookup hits known keys and returns none for unknown" {
+    let s = artery.services.AppearanceSettings.default()
+    assert artery.services.settings_lookup(s, artery.services.NS_APPEARANCE, "color-scheme") == .Some(.U32(1u32))
+    assert artery.services.settings_lookup(s, artery.services.NS_APPEARANCE, "contrast") == .Some(.U32(0u32))
+    assert artery.services.settings_lookup(s, artery.services.NS_GNOME, "color-scheme") == .Some(.Str("prefer-dark"))
+    assert artery.services.settings_lookup(s, artery.services.NS_GNOME, "gtk-theme") == .Some(.Str("Adwaita-dark"))
+    assert artery.services.settings_lookup(s, "org.example.unknown", "color-scheme") == .None
+    assert artery.services.settings_lookup(s, artery.services.NS_APPEARANCE, "missing") == .None
+    assert artery.services.settings_lookup(s, artery.services.NS_GNOME, "missing") == .None
+}
+
+test "switch color scheme no-op and three record transition" {
+    let s = artery.services.AppearanceSettings.default()
+    let same = artery.services.switch_color_scheme(mut s, true)
+    assert same.is_empty()
+    assert s.color_scheme == artery.services.PREFER_DARK
+
+    let changes = artery.services.switch_color_scheme(mut s, false)
+    assert s.color_scheme == artery.services.PREFER_LIGHT
+    assert changes.len() == 3u64
+    assert changes[0].0 == artery.services.NS_APPEARANCE
+    assert changes[0].1 == "color-scheme"
+    assert changes[0].2 == .U32(2u32)
+    assert changes[1].0 == artery.services.NS_GNOME
+    assert changes[1].1 == "color-scheme"
+    assert changes[1].2 == .Str("prefer-light")
+    assert changes[2].0 == artery.services.NS_GNOME
+    assert changes[2].1 == "gtk-theme"
+    assert changes[2].2 == .Str("Adwaita")
+}
+
+test "portal cursor clamps size and rejects invalid themes" {
+    let s = artery.services.AppearanceSettings.default()
+
+    // Non-positive size clamps to 1.
+    let low = artery.services.set_portal_cursor_changes(mut s, "default", 0i32)
+    assert s.cursor_size == 1i32
+    assert low.len() == 1u64
+    assert low[0].0 == artery.services.NS_GNOME
+    assert low[0].1 == "cursor-size"
+    assert low[0].2 == .I32(1i32)
+
+    let negative = artery.services.set_portal_cursor_changes(mut s, "default", -50i32)
+    assert s.cursor_size == 1i32
+    assert negative.is_empty()
+
+    // Oversized size clamps to 512.
+    let high = artery.services.set_portal_cursor_changes(mut s, "default", 9999i32)
+    assert s.cursor_size == 512i32
+    assert high.len() == 1u64
+    assert high[0].2 == .I32(512i32)
+
+    // Assign a valid theme, then confirm invalid themes never overwrite it.
+    let valid = artery.services.set_portal_cursor_changes(mut s, "Bibata", 32i32)
+    assert s.cursor_theme == "Bibata"
+    assert s.cursor_size == 32i32
+    assert valid.len() == 2u64
+
+    let empty = artery.services.set_portal_cursor_changes(mut s, "", 32i32)
+    assert empty.is_empty()
+    assert s.cursor_theme == "Bibata"
+
+    let blank = artery.services.set_portal_cursor_changes(mut s, "   ", 32i32)
+    assert blank.is_empty()
+    assert s.cursor_theme == "Bibata"
+
+    let ctrl = std.bytes.Bytes.new()
+    ctrl.push_str("bad")
+    ctrl.push_byte(0x1bu8)
+    ctrl.push_str("theme")
+    let ctrl_s = ctrl.to_str() ?? ""
+    let ctrl_changes = artery.services.set_portal_cursor_changes(mut s, ctrl_s, 32i32)
+    assert ctrl_changes.is_empty()
+    assert s.cursor_theme == "Bibata"
+
+    let del = std.bytes.Bytes.new()
+    del.push_byte(0x7fu8)
+    del.push_str("theme")
+    let del_s = del.to_str() ?? ""
+    let del_changes = artery.services.set_portal_cursor_changes(mut s, del_s, 32i32)
+    assert del_changes.is_empty()
+    assert s.cursor_theme == "Bibata"
+
+    // 257-byte theme exceeds the 256-byte limit.
+    let long = std.bytes.Bytes.new()
+    for _ in 0..257u64 {
+        long.push_byte(0x61u8)
+    }
+    let long_s = long.to_str() ?? ""
+    assert long_s.len() == 257u64
+    let long_changes = artery.services.set_portal_cursor_changes(mut s, long_s, 32i32)
+    assert long_changes.is_empty()
+    assert s.cursor_theme == "Bibata"
+
+    // Invalid theme does not block a legitimate size clamp.
+    let mixed = artery.services.set_portal_cursor_changes(mut s, " ", 1024i32)
+    assert s.cursor_theme == "Bibata"
+    assert s.cursor_size == 512i32
+    assert mixed.len() == 1u64
+    assert mixed[0].1 == "cursor-size"
+    assert mixed[0].2 == .I32(512i32)
+
+    // set_portal_cursor wraps the same sanitization rules.
+    let s2 = artery.services.AppearanceSettings.default()
+    assert !artery.services.set_portal_cursor(mut s2, "", 24i32)
+    assert s2.cursor_theme == "default"
+    assert artery.services.set_portal_cursor(mut s2, "Adwaita", 48i32)
+    assert s2.cursor_theme == "Adwaita"
+    assert s2.cursor_size == 48i32
+}
+
+test "encode setting changed tlv round-trip all setting value variants" {
+    let s_enc = artery.services.encode_setting_changed(
+        artery.services.NS_APPEARANCE, "color-scheme", .U32(1u32),
+    )
+    let s_ok = try {
+        let dec = artery_dbus.TlvDecoder.new(s_enc.buf.view_of().to_vec())
+        let ns = dec.read_str()?
+        let key = dec.read_str()?
+        let sig = dec.enter_variant()?
+        let val = dec.read_u32()?
+        ns == artery.services.NS_APPEARANCE
+            && key == "color-scheme"
+            && sig == "u"
+            && val == 1u32
+            && dec.remaining() == 0u64
+    } catch {
+        _ => false
+    }
+    assert s_ok
+
+    let str_enc = artery.services.encode_setting_changed(
+        artery.services.NS_GNOME, "gtk-theme", .Str("Adwaita-dark"),
+    )
+    let str_ok = try {
+        let dec = artery_dbus.TlvDecoder.new(str_enc.buf.view_of().to_vec())
+        let ns = dec.read_str()?
+        let key = dec.read_str()?
+        let sig = dec.enter_variant()?
+        let val = dec.read_str()?
+        ns == artery.services.NS_GNOME
+            && key == "gtk-theme"
+            && sig == "s"
+            && val == "Adwaita-dark"
+            && dec.remaining() == 0u64
+    } catch {
+        _ => false
+    }
+    assert str_ok
+
+    let i_enc = artery.services.encode_setting_changed(
+        artery.services.NS_GNOME, "cursor-size", .I32(-3i32),
+    )
+    let i_ok = try {
+        let dec = artery_dbus.TlvDecoder.new(i_enc.buf.view_of().to_vec())
+        let _ = dec.read_str()?
+        let _ = dec.read_str()?
+        let sig = dec.enter_variant()?
+        let val = dec.read_i32()?
+        sig == "i" && val == -3i32 && dec.remaining() == 0u64
+    } catch {
+        _ => false
+    }
+    assert i_ok
+
+    let b_enc = artery.services.encode_setting_changed(
+        artery.services.NS_GNOME, "enable-animations", .Bool(true),
+    )
+    let b_ok = try {
+        let dec = artery_dbus.TlvDecoder.new(b_enc.buf.view_of().to_vec())
+        let _ = dec.read_str()?
+        let _ = dec.read_str()?
+        let sig = dec.enter_variant()?
+        let val = dec.read_bool()?
+        sig == "b" && val && dec.remaining() == 0u64
+    } catch {
+        _ => false
+    }
+    assert b_ok
+
+    let f_enc = artery.services.encode_setting_changed(
+        artery.services.NS_GNOME, "text-scaling-factor", .F64(1.25),
+    )
+    let f_ok = try {
+        let dec = artery_dbus.TlvDecoder.new(f_enc.buf.view_of().to_vec())
+        let _ = dec.read_str()?
+        let _ = dec.read_str()?
+        let sig = dec.enter_variant()?
+        let val = dec.read_f64()?
+        sig == "d" && val == 1.25 && dec.remaining() == 0u64
+    } catch {
+        _ => false
+    }
+    assert f_ok
+}
+
+test "encode setting changed replaces non finite f64 with zero" {
+    let nan_val = std.f64.from_bits(0x7ff8000000000000u64)
+    let inf_val = std.f64.from_bits(0x7ff0000000000000u64)
+    let ninf_val = std.f64.from_bits(0xfff0000000000000u64)
+
+    let nan_enc = artery.services.encode_setting_changed(
+        artery.services.NS_GNOME, "text-scaling-factor", .F64(nan_val),
+    )
+    let nan_ok = try {
+        let dec = artery_dbus.TlvDecoder.new(nan_enc.buf.view_of().to_vec())
+        let _ = dec.read_str()?
+        let _ = dec.read_str()?
+        let sig = dec.enter_variant()?
+        let val = dec.read_f64()?
+        sig == "d" && val == 0.0 && !val.is_nan() && dec.remaining() == 0u64
+    } catch {
+        _ => false
+    }
+    assert nan_ok
+
+    let inf_enc = artery.services.encode_setting_changed(
+        artery.services.NS_GNOME, "text-scaling-factor", .F64(inf_val),
+    )
+    let inf_ok = try {
+        let dec = artery_dbus.TlvDecoder.new(inf_enc.buf.view_of().to_vec())
+        let _ = dec.read_str()?
+        let _ = dec.read_str()?
+        let sig = dec.enter_variant()?
+        let val = dec.read_f64()?
+        sig == "d" && val == 0.0 && !val.is_infinite() && dec.remaining() == 0u64
+    } catch {
+        _ => false
+    }
+    assert inf_ok
+
+    let ninf_enc = artery.services.encode_setting_changed(
+        artery.services.NS_GNOME, "text-scaling-factor", .F64(ninf_val),
+    )
+    let ninf_ok = try {
+        let dec = artery_dbus.TlvDecoder.new(ninf_enc.buf.view_of().to_vec())
+        let _ = dec.read_str()?
+        let _ = dec.read_str()?
+        let sig = dec.enter_variant()?
+        let val = dec.read_f64()?
+        sig == "d" && val == 0.0 && !val.is_infinite() && dec.remaining() == 0u64
+    } catch {
+        _ => false
+    }
+    assert ninf_ok
+}
