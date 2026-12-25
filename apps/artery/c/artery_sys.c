@@ -1941,32 +1941,188 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
     return (int32_t)pos;
 }
 
+static int desktop_app_id_valid(const char *app_id) {
+    if (!app_id) return 0;
+    size_t len = strlen(app_id);
+    if (len < 9 || len >= 256) return 0;
+    if (strcmp(app_id + len - 8, ".desktop") != 0) return 0;
+    if (strchr(app_id, '/') || strchr(app_id, '\\')) return 0;
+    if (strstr(app_id, "..")) return 0;
+    return 1;
+}
+
+/* Reads Exec= from an already-open fd; takes ownership of fd and always closes it. */
+static int read_desktop_exec_fd(int fd, char *exec_out, size_t exec_cap) {
+    if (fd < 0 || !exec_out || exec_cap == 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    char line[4096];
+    int in_entry = 0;
+    int no_display = 0;
+    int hidden = 0;
+    int is_app = 0;
+    char name[256] = "";
+    exec_out[0] = '\0';
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        if (len > 0 && line[len - 1] != '\n') {
+            int ch = fgetc(f);
+            if (ch != EOF) {
+                while (ch != '\n' && ch != EOF) ch = fgetc(f);
+                continue;
+            }
+        }
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        if (len == 0 || line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_entry = (strcmp(line, "[Desktop Entry]") == 0);
+            continue;
+        }
+        if (!in_entry) continue;
+        if (strncmp(line, "Type=", 5) == 0) {
+            is_app = (strcmp(line + 5, "Application") == 0);
+        } else if (strncmp(line, "NoDisplay=", 10) == 0) {
+            no_display = (strcmp(line + 10, "true") == 0);
+        } else if (strncmp(line, "Hidden=", 7) == 0) {
+            hidden = (strcmp(line + 7, "true") == 0);
+        } else if (strncmp(line, "Name=", 5) == 0 && !name[0]) {
+            snprintf(name, sizeof(name), "%s", line + 5);
+        } else if (strncmp(line, "Exec=", 5) == 0 && !exec_out[0]) {
+            if (len - 5 >= exec_cap) {
+                exec_out[0] = '\0';
+                continue;
+            }
+            memcpy(exec_out, line + 5, len - 4);
+        }
+    }
+    fclose(f);
+    if (!is_app || no_display || hidden || !name[0] || !exec_out[0]) return -1;
+    return 0;
+}
+
+#define DESKTOP_EXEC_MAX_ARGS 64
+
+/*
+ * Tokenize a freedesktop Exec= value per the Desktop Entry Specification:
+ * arguments split on unquoted whitespace, double quotes group arguments, and
+ * backslash escapes ("\\\"", "\\`", "\\$", "\\\\" inside quotes; any char outside).
+ * Field codes (%% and f/F/u/U/d/D/n/N/v/m/c/i/k) never invoke a shell; %% yields a
+ * literal '%', and other supported codes expand to empty (tokens consisting solely
+ * of such codes are omitted). Returns argc >= 1 or -1 on malformed input.
+ */
+static int desktop_exec_tokenize(const char *exec, char *argv[DESKTOP_EXEC_MAX_ARGS + 1], char *storage, size_t storage_cap) {
+    if (!exec || !argv || !storage || storage_cap < 2) return -1;
+    size_t sp = 0;
+    size_t argc = 0;
+    const char *p = exec;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        if (argc >= DESKTOP_EXEC_MAX_ARGS) return -1;
+        size_t start = sp;
+        int in_quotes = 0;
+        int has_literal = 0;
+        while (*p) {
+            char c = *p;
+            if (!in_quotes && (c == ' ' || c == '\t')) break;
+            if (c == '"') {
+                in_quotes = !in_quotes;
+                has_literal = 1;
+                p++;
+                continue;
+            }
+            if (c == '\\') {
+                p++;
+                if (!*p) return -1;
+                char next = *p;
+                if (in_quotes && next != '"' && next != '`' && next != '$' && next != '\\') {
+                    return -1;
+                }
+                if (sp + 1 >= storage_cap) return -1;
+                storage[sp++] = next;
+                has_literal = 1;
+                p++;
+                continue;
+            }
+            if (c == '%') {
+                char code = p[1];
+                if (!code) return -1;
+                if (code == '%') {
+                    if (sp + 1 >= storage_cap) return -1;
+                    storage[sp++] = '%';
+                    has_literal = 1;
+                    p += 2;
+                    continue;
+                }
+                if (strchr("fFuUdDnNvcmick", code) == NULL) return -1;
+                p += 2;
+                continue;
+            }
+            if (sp + 1 >= storage_cap) return -1;
+            storage[sp++] = c;
+            has_literal = 1;
+            p++;
+        }
+        if (in_quotes) return -1;
+        if (!has_literal) continue;
+        if (sp >= storage_cap) return -1;
+        storage[sp++] = '\0';
+        argv[argc++] = &storage[start];
+    }
+    if (argc == 0 || !argv[0][0]) return -1;
+    argv[argc] = NULL;
+    return (int)argc;
+}
+
 int32_t artery_sys_launch_desktop_app(const char *app_id) {
-    if (!app_id || !app_id[0]) return -EINVAL;
+    if (!desktop_app_id_valid(app_id)) return -EINVAL;
     char dirs[16][512];
     size_t ndirs = collect_app_dirs(dirs);
     for (size_t di = 0; di < ndirs; di++) {
-        char full[1024];
-        snprintf(full, sizeof(full), "%s/%s", dirs[di], app_id);
-        char name[256], detail[256], exec_cmd[512];
-        if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd), NULL, 0) == 0) {
-            /* Strip desktop entry % field codes (%f, %F, %u, %U, %i, %c, %k, etc.) */
-            char clean[512];
-            size_t ci = 0;
-            for (size_t i = 0; exec_cmd[i] && ci + 1 < sizeof(clean); i++) {
-                if (exec_cmd[i] == '%' && exec_cmd[i + 1]) {
-                    if (exec_cmd[i + 1] == '%') {
-                        clean[ci++] = '%';
-                    }
-                    i++;
-                    continue;
-                }
-                clean[ci++] = exec_cmd[i];
-            }
-            clean[ci] = '\0';
-            int32_t pid = -1;
-            return artery_sys_spawn_sh(clean, &pid);
+        int dir_fd = open(dirs[di], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir_fd < 0) continue;
+        int fd = openat(dir_fd, app_id, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        close(dir_fd);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            continue;
         }
+        char exec_cmd[4096];
+        if (read_desktop_exec_fd(fd, exec_cmd, sizeof(exec_cmd)) != 0) {
+            continue;
+        }
+        char argv_storage[8192];
+        char *argv[DESKTOP_EXEC_MAX_ARGS + 1];
+        if (desktop_exec_tokenize(exec_cmd, argv, argv_storage, sizeof(argv_storage)) < 0) {
+            return -EINVAL;
+        }
+        posix_spawn_file_actions_t fa;
+        if (posix_spawn_file_actions_init(&fa) != 0) return -ENOMEM;
+        posix_spawnattr_t attr;
+        if (posix_spawnattr_init(&attr) != 0) {
+            posix_spawn_file_actions_destroy(&fa);
+            return -ENOMEM;
+        }
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+        if (rc == 0) rc = posix_spawnattr_setsigmask(&attr, &empty_mask);
+        pid_t pid = -1;
+        if (rc == 0) {
+            rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, environ);
+        }
+        posix_spawn_file_actions_destroy(&fa);
+        posix_spawnattr_destroy(&attr);
+        if (rc != 0 || pid <= 0) return -(rc > 0 ? rc : EIO);
+        return 0;
     }
     return -ENOENT;
 }
