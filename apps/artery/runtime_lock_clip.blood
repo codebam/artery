@@ -544,6 +544,59 @@ pub fn paste_history_entry(
     false
 }
 
+/// Forget one clipboard history entry by `entry_id` without withdrawing the
+/// active selection or touching live clipboard offers. Returns `true` when a
+/// matching entry was removed.
+pub fn forget_clipboard_entry(mut lc: LockClipState, entry_id: u64) -> bool {
+    let keep: Vec<ClipHistoryEntry> = []
+    let removed = false
+    for i in 0..lc.clip_history.len() {
+        if lc.clip_history[i].id == entry_id {
+            removed = true
+        } else {
+            keep.push(lc.clip_history[i].clone())
+        }
+    }
+    if removed {
+        lc.clip_history = keep
+    }
+    removed
+}
+
+/// Decodes a `clipboard.forget` IPC line into its optional target id.
+/// Returns `.Some(.None)` for a full forget (omitted `id`), `.Some(.Some(id))`
+/// for a per-entry forget, and `.None` when the line is not an acceptable
+/// `clipboard.forget` request (wrong type, non-object, duplicate keys, explicit
+/// null `id`, non-u64 `id`, or id beyond the wire `u32` schema).
+pub fn parse_clipboard_forget_target(line: str) -> Option<Option<u64>> {
+    let raw = std.bytes.of_str(line)
+    let v: std.json.Value = std.json.decode_value_bytes(raw.view_of(), 16u64) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !v.is_object() || artery_ipc.j_has_duplicate_key(v) {
+        return .None
+    }
+    let kind = match artery_ipc.j_get(v, "type") {
+        .Some(tv) => tv.as_str() ?? "",
+        .None => "",
+    }
+    if kind != "clipboard.forget" {
+        return .None
+    }
+    match artery_ipc.j_get(v, "id") {
+        .None => .Some(.None),
+        .Some(iv) => match iv.as_u64() {
+            .Some(id) => {
+                if id > 4_294_967_295u64 {
+                    return .None
+                }
+                .Some(.Some(id))
+            },
+            .None => .None,
+        },
+    }
+}
+
 /// Forget all clipboard history AND withdraw any active clipboard offer.
 pub fn forget_clipboard(
     mut lc: LockClipState,
@@ -956,5 +1009,72 @@ pub fn poll_config_watch(
                 }
             }
         }
+    }
+}
+
+test "clipboard forget_clipboard_entry removes only target id and stays consistent on next copy" {
+    let lc = LockClipState.new(0u64)
+    push_history_entry(mut lc, 16u64, "alpha", ["text/plain"])
+    push_history_entry(mut lc, 16u64, "beta", ["text/plain"])
+    push_history_entry(mut lc, 16u64, "gamma", ["text/plain"])
+    assert lc.clip_history.len() == 3u64
+    let target_id = lc.clip_history[1].id
+    let other_newer_id = lc.clip_history[0].id
+    let other_older_id = lc.clip_history[2].id
+    lc.internal_clip_bytes = std.bytes.of_str("gamma").view_of().to_vec()
+
+    assert forget_clipboard_entry(mut lc, target_id)
+    assert lc.clip_history.len() == 2u64
+    assert lc.clip_history[0].id == other_newer_id
+    assert lc.clip_history[1].id == other_older_id
+    assert !forget_clipboard_entry(mut lc, target_id)
+    assert !forget_clipboard_entry(mut lc, 999u64)
+    // Live internal clipboard offer and next id counter are untouched.
+    assert lc.internal_clip_bytes.len() == 5u64
+    assert lc.next_clip_id == 4u64
+
+    let json_after = format_clipboard_history(lc)
+    assert !json_after.contains("beta")
+    assert json_after.contains("alpha")
+    assert json_after.contains("gamma")
+
+    // Simulate runtime.blood next-copy refresh: forgotten id is never resurrected.
+    push_history_entry(mut lc, 16u64, "delta", ["text/plain"])
+    let json_next_copy = format_clipboard_history(lc)
+    assert json_next_copy.contains("delta")
+    assert json_next_copy.contains("alpha")
+    assert json_next_copy.contains("gamma")
+    assert !json_next_copy.contains("beta")
+}
+
+test "clipboard parse_clipboard_forget_target distinguishes omitted null and invalid id" {
+    let all_target = parse_clipboard_forget_target("{\"type\":\"clipboard.forget\"}")
+    if all_target is .Some(inner_all) {
+        assert inner_all.is_none()
+    } else {
+        assert false
+    }
+
+    let one_target = parse_clipboard_forget_target("{\"type\":\"clipboard.forget\",\"id\":42}")
+    if one_target is .Some(inner_one) {
+        assert inner_one == .Some(42u64)
+    } else {
+        assert false
+    }
+
+    for bad_line in [
+        "{\"type\":\"clipboard.forget\",\"id\":null}",
+        "{\"type\":\"clipboard.forget\",\"id\":\"42\"}",
+        "{\"type\":\"clipboard.forget\",\"id\":-1}",
+        "{\"type\":\"clipboard.forget\",\"id\":1.5}",
+        "{\"type\":\"clipboard.forget\",\"id\":4294967296}",
+        "{\"type\":\"clipboard.forget\",\"id\":2,\"id\":3}",
+        "{\"type\":\"clipboard.forget\",\"type\":\"clipboard.query\"}",
+        "{\"type\":\"clipboard.forget\"} trailing",
+        "{\"type\":\"clipboard.query\"}",
+        "[]",
+        "not json",
+    ] {
+        assert parse_clipboard_forget_target(bad_line).is_none()
     }
 }
