@@ -1403,6 +1403,42 @@ uint64_t vein_vk_create_target(uint64_t ctx_id, int32_t width, int32_t height, u
     return vk_mk_h(t->gen, idx);
 }
 
+static int vk_scanout_modifier_supported(VkCtx *c, VkFormat fmt, uint64_t modifier) {
+    VkDrmFormatModifierPropertiesListEXT mod_list;
+    memset(&mod_list, 0, sizeof(mod_list));
+    mod_list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+
+    VkFormatProperties2 fp2;
+    memset(&fp2, 0, sizeof(fp2));
+    fp2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+    fp2.pNext = &mod_list;
+
+    vkGetPhysicalDeviceFormatProperties2(c->phys, fmt, &fp2);
+    if (mod_list.drmFormatModifierCount == 0u) return 0;
+
+    VkDrmFormatModifierPropertiesEXT *props = (VkDrmFormatModifierPropertiesEXT *)calloc(
+        mod_list.drmFormatModifierCount, sizeof(VkDrmFormatModifierPropertiesEXT)
+    );
+    if (!props) return 0;
+
+    mod_list.pDrmFormatModifierProperties = props;
+    vkGetPhysicalDeviceFormatProperties2(c->phys, fmt, &fp2);
+
+    const VkFormatFeatureFlags req_feats =
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+    int ok = 0;
+    for (uint32_t m = 0; m < mod_list.drmFormatModifierCount; m++) {
+        if (props[m].drmFormatModifier == modifier) {
+            if ((props[m].drmFormatModifierTilingFeatures & req_feats) == req_feats) {
+                ok = 1;
+            }
+            break;
+        }
+    }
+    free(props);
+    return ok;
+}
+
 uint64_t vein_vk_create_scanout_target(
     uint64_t ctx_id,
     int32_t drm_fd,
@@ -1476,6 +1512,10 @@ uint64_t vein_vk_create_scanout_target(
         );
     }
     if (!bo) return 0u;
+    if (gbm_bo_get_plane_count(bo) != 1u) {
+        gbm_bo_destroy(bo);
+        return 0u;
+    }
 
     int fd = gbm_bo_get_fd(bo);
     uint32_t stride = gbm_bo_get_stride(bo);
@@ -1494,7 +1534,8 @@ uint64_t vein_vk_create_scanout_target(
         VK_IMAGE_USAGE_SAMPLED_BIT;
 
     VkImage img = VK_NULL_HANDLE;
-    if (c->has_drm_modifier && modifier != DRM_FORMAT_MOD_INVALID) {
+    if (c->has_drm_modifier && modifier != DRM_FORMAT_MOD_INVALID &&
+        vk_scanout_modifier_supported(c, vk_fmt, modifier)) {
         VkSubresourceLayout plane;
         memset(&plane, 0, sizeof(plane));
         plane.offset = offset;
@@ -1560,6 +1601,32 @@ uint64_t vein_vk_create_scanout_target(
             close(fd);
             gbm_bo_destroy(bo);
             return 0u;
+        }
+
+        VkImageSubresource subres;
+        memset(&subres, 0, sizeof(subres));
+        subres.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        VkSubresourceLayout layout;
+        memset(&layout, 0, sizeof(layout));
+        vkGetImageSubresourceLayout(c->dev, img, &subres, &layout);
+        if (layout.rowPitch != (VkDeviceSize)stride) {
+            vkDestroyImage(c->dev, img, NULL);
+            close(fd);
+            gbm_bo_destroy(bo);
+            return 0u;
+        }
+
+        VkMemoryRequirements lin_mr;
+        vkGetImageMemoryRequirements(c->dev, img, &lin_mr);
+        off_t fd_size = lseek(fd, 0, SEEK_END);
+        if (fd_size >= 0) {
+            (void)lseek(fd, 0, SEEK_SET);
+            if ((uint64_t)fd_size < lin_mr.size) {
+                vkDestroyImage(c->dev, img, NULL);
+                close(fd);
+                gbm_bo_destroy(bo);
+                return 0u;
+            }
         }
     }
     if (img == VK_NULL_HANDLE) {
@@ -1651,10 +1718,12 @@ uint64_t vein_vk_create_scanout_target(
         return 0u;
     }
 
-    int32_t cap_w = (width + 3) / 4;
-    int32_t cap_h = (height + 3) / 4;
-    if (cap_w < 1) cap_w = 1;
-    if (cap_h < 1) cap_h = 1;
+    int64_t cap_w64 = ((int64_t)width + 3) / 4;
+    int64_t cap_h64 = ((int64_t)height + 3) / 4;
+    if (cap_w64 < 1) cap_w64 = 1;
+    if (cap_h64 < 1) cap_h64 = 1;
+    int32_t cap_w = (int32_t)cap_w64;
+    int32_t cap_h = (int32_t)cap_h64;
     VkImage cap_img = VK_NULL_HANDLE;
     VkDeviceMemory cap_mem = VK_NULL_HANDLE;
     VkImageView cap_view = VK_NULL_HANDLE;
