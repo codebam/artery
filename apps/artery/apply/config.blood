@@ -434,8 +434,19 @@ pub fn dispatch(
                 } else if p.starts_with("#") {
                     next_path = .Some(p)
                 } else {
+                    if !p.starts_with("/") {
+                        send_err(mut state, client_id, "config.wallpaper", "config.wallpaper: path must be absolute: $p")
+                        return
+                    }
+                    if p.contains("/../") || p.ends_with("/..") {
+                        send_err(mut state, client_id, "config.wallpaper", "config.wallpaper: path must not contain '..' traversal: $p")
+                        return
+                    }
                     let exists = provide { std.mem.Arena } {
-                        let cp = std.ffi.CStr.from_str(p) catch { std.Malformed { .. } => c"" }
+                        let cp = std.ffi.CStr.from_str(p) catch { std.Malformed { .. } => {
+                            send_err(mut state, client_id, "config.wallpaper", "config.wallpaper: invalid path (embedded NUL)")
+                            return
+                        } }
                         artery.sys.ArterySys.file_exists(cp) != 0
                     }
                     if !exists {
@@ -544,5 +555,75 @@ pub fn dispatch(
             state.needs_render = true
         }
         _ => {}
+    }
+}
+
+priv fn test_wallpaper_dispatch(mut state: artery.state.ArteryState, json_body: str) -> str needs { artery.sys.ArterySys } {
+    if state.ipc.clients.is_empty() {
+        state.ipc.clients.push(artery.ipc.server.IpcClient {
+            id: 1,
+            fd: -1,
+            pid: 1001,
+            exe: .Some("/usr/bin/artery"),
+            trusted: true,
+            is_shell: true,
+        })
+    }
+    state.ipc.clients[0].tx_buf = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(json_body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    dispatch(mut state, "config.wallpaper", cur, 1)
+    state.ipc.clients[0].tx_buf.to_str() ?? ""
+}
+
+test "config.wallpaper rejects embedded NUL before file_exists and rejects relative or traversal paths" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+
+        let nul_reply = test_wallpaper_dispatch(mut state, "{\"path\":\"/tmp/wall\\u0000.png\",\"mode\":\"fill\"}")
+        assert nul_reply.contains("\"type\":\"error\"")
+        assert nul_reply.contains("\"context\":\"config.wallpaper\"")
+        assert nul_reply.contains("embedded NUL")
+        assert !nul_reply.contains("file not found")
+        assert state.config.wallpaper == .None
+        assert state.config.wallpaper_mode == .None
+
+        let rel_reply = test_wallpaper_dispatch(mut state, "{\"path\":\"wall.png\"}")
+        assert rel_reply.contains("\"type\":\"error\"")
+        assert rel_reply.contains("must be absolute")
+        assert state.config.wallpaper == .None
+
+        let trav_rel = test_wallpaper_dispatch(mut state, "{\"path\":\"../wall.png\"}")
+        assert trav_rel.contains("\"type\":\"error\"")
+        assert state.config.wallpaper == .None
+
+        let trav_mid = test_wallpaper_dispatch(mut state, "{\"path\":\"/etc/../passwd\"}")
+        assert trav_mid.contains("\"type\":\"error\"")
+        assert trav_mid.contains("traversal")
+        assert state.config.wallpaper == .None
+
+        let trav_end = test_wallpaper_dispatch(mut state, "{\"path\":\"/tmp/..\"}")
+        assert trav_end.contains("\"type\":\"error\"")
+        assert state.config.wallpaper == .None
+    }
+}
+
+test "config.wallpaper accepts hex colors, mode, and existing absolute paths" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+
+        let color_reply = test_wallpaper_dispatch(mut state, "{\"path\":\"#1a2b3c\",\"mode\":\"fit\"}")
+        assert color_reply.is_empty()
+        assert state.config.wallpaper == .Some("#1a2b3c")
+        assert state.config.wallpaper_mode == .Some("fit")
+
+        let abs_reply = test_wallpaper_dispatch(mut state, "{\"path\":\"/etc/passwd\"}")
+        assert abs_reply.is_empty()
+        assert state.config.wallpaper == .Some("/etc/passwd")
+
+        let missing_reply = test_wallpaper_dispatch(mut state, "{\"path\":\"/nonexistent-artery-wallpaper.png\"}")
+        assert missing_reply.contains("\"type\":\"error\"")
+        assert missing_reply.contains("file not found")
+        assert state.config.wallpaper == .Some("/etc/passwd")
     }
 }
