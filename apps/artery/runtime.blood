@@ -6688,9 +6688,18 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
             || rt.single_pixel_surfaces.get_cloned(surf_id).is_some()
         // Recognize the out-of-process desktop shell window and keep it fullscreen
         // underneath normal views instead of registering it as a tiled client view.
-        let is_shell_win = tl.app_id.contains("viewport_shell_index.html")
+        // Require the owning Wayland client PID to match a non-zero shell_pid so
+        // untrusted clients cannot hijack shell status via a spoofed app_id.
+        let shell_pid_matches = false
+        if state.ipc.shell_pid != 0 && surf_id != 0u64 {
+            if vein.wl.client_creds(rt.surface_client_id(surf_id)) is .Some(creds) {
+                shell_pid_matches = creds.pid == state.ipc.shell_pid
+            }
+        }
+        let is_shell_win = (tl.app_id.contains("viewport_shell_index.html")
             || tl.app_id.contains("shell_index.html")
-            || (rt.shell_surface_id != 0u64 && surf_id == rt.shell_surface_id)
+            || (rt.shell_surface_id != 0u64 && surf_id == rt.shell_surface_id))
+            && shell_pid_matches
         if is_shell_win {
             let newly_bound = rt.shell_surface_id != surf_id
             rt.shell_surface_id = surf_id
@@ -6848,6 +6857,7 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
             }
             if has_buffer {
                 if link_idx is .Some(li) {
+                    let locked_any = state.lock_power.locked || rt.handlers.session_lock.locked
                     let nat_w: i32 = 0i32
                     let nat_h: i32 = 0i32
                     if pix_idx is .Some(pi) {
@@ -6874,7 +6884,9 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                             state.stack_order.push(vid)
                         }
                         state.restack()
-                        state.focused_view_id = vid
+                        if !locked_any {
+                            state.focused_view_id = vid
+                        }
                     }
                     if !rt.links[li].logged_map {
                         rt.links[li].logged_map = true
@@ -6919,9 +6931,11 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                         if state.views.items[vidx].minimized {
                             state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.minimized.set\",\"args\":[\"$vid\",\"1\"]}", false)
                         }
-                        state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$vid}", false)
-                        rt.focus_wl_surface(surf_id)
-                        rt.refresh_pointer_constraints(mut state)
+                        if !locked_any {
+                            state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$vid}", false)
+                            rt.focus_wl_surface(surf_id)
+                            rt.refresh_pointer_constraints(mut state)
+                        }
                         let vr_map = state.views.items[vidx].box_rect
                         rt.sync_surface_outputs(state, surf_id, tl.window_id, vr_map.x, vr_map.y, vr_map.width, vr_map.height)
                     }
@@ -8657,7 +8671,8 @@ pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.sta
                 }
             }
         } else {
-            let allow_focus = x11_rule_allows_focus(state.config.rules.view_of(), xw.app_id, xw.wm_class, xw.title)
+            let locked_any = state.lock_power.locked || rt.handlers.session_lock.locked
+            let allow_focus = !locked_any && x11_rule_allows_focus(state.config.rules.view_of(), xw.app_id, xw.wm_class, xw.title)
             vid = state.views.insert(resolved_surf, true, .None)
             if state.views.find_index(vid) is .Some(vidx) {
                 let init_fs = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
@@ -11660,6 +11675,300 @@ test "set_cursor requires focused pointer client and cursor surface ownership" {
 
         let _ = artery.sys.ArterySys.fd_close(pa.client_fd)
         let _ = artery.sys.ArterySys.fd_close(pb.client_fd)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+priv fn sec_test_add_ipc_observer(mut state: artery.state.ArteryState) {
+    state.ipc.clients.push(artery.ipc.server.IpcClient {
+        id: 9001u64,
+        fd: -1i32,
+        trusted: true,
+    })
+}
+
+priv fn sec_test_drain_focused_ipc(mut state: artery.state.ArteryState) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..state.ipc.clients.len() {
+        let raw = state.ipc.clients[i].tx_buf.to_str() ?? ""
+        state.ipc.clients[i].tx_buf = std.bytes.Bytes.new()
+        for line in raw.lines() {
+            if line.contains("\"type\":\"view.focused\"") {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+priv fn sec_test_add_xdg_toplevel(mut rt: ArteryRuntime, p: SecTouchPeer, app_id: str) needs { vein.VeinSys } {
+    let xdg_obj = vein.wl.create_server_resource(p.client_id, vein.proto.IFACE_XDG_SURFACE, 4u32)
+    let tl_obj = vein.wl.create_server_resource(p.client_id, vein.proto.IFACE_XDG_TOPLEVEL, 4u32)
+    assert xdg_obj != 0u64 && tl_obj != 0u64
+    let win_id = 80000u64 + rt.handlers.xdg.toplevels.len() + p.surf_id
+    rt.handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+        obj_id: xdg_obj,
+        surface_id: p.surf_id,
+        client_id: p.client_id,
+        wm_base_id: 0u64,
+        window_id: win_id,
+        pending_serial: 0u32,
+        acked_serial: 0u32,
+        sent_serials: [],
+        geometry: vein.desktop.Rect.new(0i32, 0i32, 640i32, 480i32),
+        has_role: true,
+        role_obj_id: tl_obj,
+        initial_configure_sent: true,
+    })
+    rt.handlers.xdg.toplevels.push(vein.handlers.XdgToplevelRecord {
+        obj_id: tl_obj,
+        client_id: p.client_id,
+        xdg_surface_id: xdg_obj,
+        surface_id: p.surf_id,
+        window_id: win_id,
+        title: "sec-test",
+        app_id: app_id.clone(),
+        tag: "",
+        description: "",
+        tag_dirty: false,
+        parent_toplevel_id: 0u64,
+        parent_surface_id: 0u64,
+        parent_is_foreign: false,
+        min_w: 0i32,
+        min_h: 0i32,
+        max_w: 0i32,
+        max_h: 0i32,
+        maximized: false,
+        fullscreen: false,
+        fullscreen_output_obj_id: 0u64,
+        pending_state: vein.handlers.PendingToplevelState {
+            fullscreen: false,
+            maximized: false,
+            fullscreen_output_obj_id: 0u64,
+        },
+        minimized: false,
+        modal: false,
+        pending_icon_name: "",
+        pending_icon_buffer_obj_id: 0u64,
+        pending_icon_dirty: false,
+        current_icon_name: "",
+        current_icon_buffer_obj_id: 0u64,
+        wm_capabilities_sent: false,
+    })
+    rt.surface_pixels.push(ShmSurfacePixels {
+        surface_id: p.surf_id,
+        width: 640u32,
+        height: 480u32,
+        stride: 2560u32,
+        format: 0u32,
+        pixels: [],
+    })
+}
+
+priv fn sec_test_has_view_for_surface(state: artery.state.ArteryState, surf_id: u64) -> bool {
+    for v in state.views.items {
+        if v.surface_id == surf_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sec_test_add_x11_window(mut rt: ArteryRuntime, win_id: u32, surf_id: u64) {
+    let taken = std.mem.take(mut rt.x11wm)
+    if taken is .Some(wm) {
+        let w = vein.xwayland.X11WindowState.new(win_id)
+        w.wl_surface_id = surf_id
+        w.width = 800i32
+        w.height = 600i32
+        w.mapped = true
+        wm.windows.push(move w)
+        rt.x11wm = .Some(move wm)
+    }
+}
+
+test "shell_surface_id binds only to owning shell_pid client and ignores app_id spoofing" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        let rt = new_security_test_runtime()?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        let pe = sec_test_add_peer(mut rt, false)
+        let ps = sec_test_add_peer(mut rt, false)
+        let client_pid: i32 = 0i32
+        if vein.wl.client_creds(pe.client_id) is .Some(c) {
+            client_pid = c.pid
+        }
+        assert client_pid > 0
+
+        // Spoofed shell app_id from a client whose PID != state.ipc.shell_pid must NOT bind shell_surface_id.
+        rt.shell_surface_id = 4242u64
+        rt.shell_toplevel_obj_id = 4243u64
+        rt.shell_xdg_surface_obj_id = 4244u64
+        state.ipc.shell_pid = client_pid + 1
+        sec_test_add_xdg_toplevel(mut rt, pe, "evil-shell_index.html")
+        rt.sync_views(mut state, 100u64)
+        assert rt.shell_surface_id == 4242u64
+        assert rt.shell_toplevel_obj_id == 4243u64
+        assert rt.shell_xdg_surface_obj_id == 4244u64
+        assert sec_test_has_view_for_surface(state, pe.surf_id)
+
+        // Even a fresh spoof with viewport_shell_index.html and shell_pid == 0 cannot hijack a cleared slot.
+        rt.shell_surface_id = 0u64
+        rt.shell_toplevel_obj_id = 0u64
+        rt.shell_xdg_surface_obj_id = 0u64
+        state.ipc.shell_pid = 0
+        sec_test_add_xdg_toplevel(mut rt, pe, "viewport_shell_index.html")
+        rt.sync_views(mut state, 200u64)
+        assert rt.shell_surface_id == 0u64
+        assert rt.shell_toplevel_obj_id == 0u64
+        assert rt.shell_xdg_surface_obj_id == 0u64
+
+        // Positive match: client owning the toplevel has PID == state.ipc.shell_pid -> binds as shell.
+        rt.handlers.xdg.toplevels.clear()
+        rt.handlers.xdg.surfaces.clear()
+        state.ipc.shell_pid = client_pid
+        sec_test_add_xdg_toplevel(mut rt, ps, "shell_index.html")
+        rt.sync_views(mut state, 300u64)
+        let want_tl: u64 = rt.handlers.xdg.toplevels[0].obj_id
+        let want_xdg: u64 = rt.handlers.xdg.toplevels[0].xdg_surface_id
+        assert rt.shell_surface_id == ps.surf_id
+        assert rt.shell_toplevel_obj_id == want_tl
+        assert rt.shell_xdg_surface_obj_id == want_xdg
+        assert !sec_test_has_view_for_surface(state, ps.surf_id)
+
+        let _ = artery.sys.ArterySys.fd_close(pe.client_fd)
+        let _ = artery.sys.ArterySys.fd_close(ps.client_fd)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "Wayland map focus is gated by builtin and external session locks" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+        let rt = new_security_test_runtime()?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        sec_test_add_ipc_observer(mut state)
+        let pa = sec_test_add_peer(mut rt, false)
+        let pb = sec_test_add_peer(mut rt, false)
+        let pc = sec_test_add_peer(mut rt, false)
+        let pd = sec_test_add_peer(mut rt, false)
+
+        let vid_a = state.views.insert(pa.surf_id, false, .None)
+        state.focused_view_id = vid_a
+        state.input.keyboard_focus = artery.input.KeyboardFocus.Wayland { surface_id: pa.surf_id, view_id: vid_a }
+        rt.focused_wl_surface = pa.surf_id
+
+        sec_test_add_xdg_toplevel(mut rt, pb, "normal.client.b")
+        state.lock_power.locked = true
+        rt.sync_views(mut state, 100u64)
+        assert state.focused_view_id == vid_a
+        assert state.input.keyboard_focus == artery.input.KeyboardFocus.Wayland { surface_id: pa.surf_id, view_id: vid_a }
+        assert rt.focused_wl_surface == pa.surf_id
+        assert sec_test_drain_focused_ipc(mut state) == 0u64
+        assert sec_test_has_view_for_surface(state, pb.surf_id)
+
+        // External session lock also blocks focus steal on first map.
+        state.lock_power.locked = false
+        rt.handlers.session_lock.locked = true
+        sec_test_add_xdg_toplevel(mut rt, pc, "normal.client.c")
+        rt.sync_views(mut state, 200u64)
+        assert state.focused_view_id == vid_a
+        assert state.input.keyboard_focus == artery.input.KeyboardFocus.Wayland { surface_id: pa.surf_id, view_id: vid_a }
+        assert rt.focused_wl_surface == pa.surf_id
+        assert sec_test_drain_focused_ipc(mut state) == 0u64
+
+        // Positive control: once unlocked, a newly mapped toplevel takes focus and emits view.focused.
+        rt.handlers.session_lock.locked = false
+        sec_test_add_xdg_toplevel(mut rt, pd, "normal.client.d")
+        rt.sync_views(mut state, 300u64)
+        assert state.focused_view_id != vid_a
+        assert rt.focused_wl_surface == pd.surf_id
+        assert sec_test_drain_focused_ipc(mut state) >= 1u64
+
+        let _ = artery.sys.ArterySys.fd_close(pa.client_fd)
+        let _ = artery.sys.ArterySys.fd_close(pb.client_fd)
+        let _ = artery.sys.ArterySys.fd_close(pc.client_fd)
+        let _ = artery.sys.ArterySys.fd_close(pd.client_fd)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "X11 map focus is gated by builtin and external session locks" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+        let rt = new_security_test_runtime()?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        sec_test_add_ipc_observer(mut state)
+        let pa = sec_test_add_peer(mut rt, false)
+        let vid_a = state.views.insert(pa.surf_id, false, .None)
+        state.focused_view_id = vid_a
+        state.input.keyboard_focus = artery.input.KeyboardFocus.X11 { window_id: 41u32, view_id: vid_a }
+        rt.focused_wl_surface = pa.surf_id
+
+        let wm = vein.xwayland.X11Wm {
+            handle: 0u64,
+            root: 1u32,
+            wm_window: 2u32,
+            client_scale: 1i32,
+            publish_xsettings: false,
+            xsettings_serial: 0u32,
+            focus: vein.xwayland.FocusTarget.X11 { window: 41u32 },
+            keyboard_grabbed_win: 0u32,
+            auto_focus_on_map: true,
+            locked: false,
+            windows: [],
+            selection: vein.xwayland.SelectionBridgeState.new(),
+            pending_activations: [],
+            pending_parent_changes: [],
+            pending_props_changes: [],
+        }
+        rt.x11wm = .Some(move wm)
+        rt.xw.has_no_focus_rule = true
+        sec_test_add_x11_window(mut rt, 101u32, 9101u64)
+
+        // Builtin lock blocks X11 focus assignment, wm.set_focus, and view.focused IPC.
+        state.lock_power.locked = true
+        rt.sync_x11_views(mut state, 100u64)
+        assert state.focused_view_id == vid_a
+        assert state.input.keyboard_focus == artery.input.KeyboardFocus.X11 { window_id: 41u32, view_id: vid_a }
+        assert rt.focused_wl_surface == pa.surf_id
+        assert sec_test_drain_focused_ipc(mut state) == 0u64
+        if rt.x11wm is .Some(wm_chk) {
+            match wm_chk.focus {
+                .X11 { window } => assert window == 41u32,
+                _ => assert false,
+            }
+        } else {
+            assert false
+        }
+
+        // External session lock also blocks newly mapped X11 windows.
+        state.lock_power.locked = false
+        rt.handlers.session_lock.locked = true
+        sec_test_add_x11_window(mut rt, 102u32, 9102u64)
+        rt.sync_x11_views(mut state, 200u64)
+        assert state.focused_view_id == vid_a
+        assert state.input.keyboard_focus == artery.input.KeyboardFocus.X11 { window_id: 41u32, view_id: vid_a }
+        assert rt.focused_wl_surface == pa.surf_id
+        assert sec_test_drain_focused_ipc(mut state) == 0u64
+
+        // Positive control: unlocked new X11 window takes focus and emits view.focused.
+        rt.handlers.session_lock.locked = false
+        sec_test_add_x11_window(mut rt, 103u32, 9103u64)
+        rt.sync_x11_views(mut state, 300u64)
+        assert state.focused_view_id != vid_a
+        assert state.input.keyboard_focus == artery.input.KeyboardFocus.X11 { window_id: 103u32, view_id: state.focused_view_id }
+        assert sec_test_drain_focused_ipc(mut state) >= 1u64
+        if rt.x11wm is .Some(wm_chk2) {
+            match wm_chk2.focus {
+                .X11 { window } => assert window == 103u32,
+                _ => assert false,
+            }
+        } else {
+            assert false
+        }
+
+        let _ = artery.sys.ArterySys.fd_close(pa.client_fd)
         rt.event_loop.destroy()
         rt.display.destroy()
     }
