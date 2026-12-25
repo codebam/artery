@@ -3,29 +3,29 @@
 #
 # The Arch package, on Arch, in a window.
 #
-#   ./scripts/arch-vm.sh                     # newest package under packaging/out
-#   ./scripts/arch-vm.sh --variant chromium   # or --variant viewport-wpe-git
-#   ./scripts/arch-vm.sh --package ~/viewport-wpe-0.1.5-1-x86_64.pkg.tar.zst
+#   ./scripts/arch-vm.sh --package /path/to/*.pkg.tar.zst   # external Arch package
+#   ./scripts/arch-vm.sh --package ~/viewport-0.1.5-1-x86_64.pkg.tar.zst
 #   ./scripts/arch-vm.sh --shell                 # a login shell, no compositor
 #   ./scripts/arch-vm.sh --url https://example.com   # a page rather than the shell
 #   ./scripts/arch-vm.sh --screens 2                 # two virtual monitors
 #   ARCHVM_SHA256=<sha256> ./scripts/arch-vm.sh      # verified image download
 #
-# `nix run .#vm` boots this compositor on NixOS, which proves the flake and
-# nothing about the three PKGBUILDs beside it. Those declare their own
-# dependencies against Arch's repositories, install their own wrapper, and are
-# the thing an Arch user actually gets — and until now the only way to find out
-# whether that worked was to have an Arch machine.
+# `nix run .#vm` boots this compositor on NixOS without an Arch package at all,
+# which is the right path for Nix users. This script instead tests an externally
+# built Arch package — built outside this repo, with its own PKGBUILD — which
+# declares its dependencies against Arch's repositories and installs its own
+# wrapper, the way an Arch user actually gets it.
 #
-# So: an Arch cloud image, the built package handed to it, `pacman -U`, and the
-# compositor started on tty1 with a real DRM device under it. Everything the
-# package declares is resolved by pacman from the network the same way it would
+# So: an Arch cloud image, the package passed with --package handed to it,
+# `pacman -U`, and the compositor started on tty1 with a real DRM device under it.
+# Everything the package declares is resolved by pacman from the network the same way it would
 # be on a real install, which is the half of the packaging that a container
 # build cannot check — makepkg only needs the *build* dependencies to exist.
 #
 # Nothing is installed on the host. qemu and cloud-localds come from nixpkgs
 # for the length of the run; the image and its overlay live in a cache
 # directory and can be deleted.
+#
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -122,21 +122,13 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# The package to install. Named, or the newest built one — and never a -debug
-# package, which is the larger of the two files makepkg leaves behind and
-# installs no compositor at all.
-if [ -z "$package" ]; then
-    search=$here/packaging/out
-    # The build script writes to a directory named after the package, so an
-    # engine given on its own is the source recipe for it.
-    [ -n "$variant" ] && search=$search/viewport-${variant#viewport-}
-    package=$(find "$search" -name '*.pkg.tar.zst' ! -name '*-debug-*' \
-        -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)
-fi
+# The package to install is an externally built Arch package supplied via
+# --package. This repo no longer ships packaging/out or an in-repo packaging
+# build script, so there is nothing to search here by default.
 if [ -z "$package" ] || [ ! -f "$package" ]; then
-    echo "no package to install." >&2
-    echo "build one first:" >&2
-    echo "    ./packaging/build-in-container.sh ${variant:-wpe}" >&2
+    echo "no Arch package to install: external Arch packaging is required." >&2
+    echo "pass --package /path/to/*.pkg.tar.zst (built externally for Arch)." >&2
+    echo "nix users: run 'nix run .#vm' instead to boot this compositor on NixOS." >&2
     exit 1
 fi
 package=$(cd "$(dirname "$package")" && pwd)/$(basename "$package")
