@@ -56,6 +56,7 @@ redact_config() {
 	if command -v python3 >/dev/null 2>&1; then
 		python3 - "$file" <<'PY' && return 0
 import json
+import re
 import sys
 
 
@@ -142,6 +143,18 @@ def is_secret_key(key):
     return k in SECRET_KEYS or k.endswith(SECRET_SUFFIXES)
 
 
+URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]*@")
+SECRET_QUERY_RE = re.compile(
+    r"(^|[?&])(token|api_key|apikey|password|secret|access_token|auth|key)=[^&\s#\"']*",
+    re.IGNORECASE,
+)
+
+
+def redact_string(value):
+    value = URL_USERINFO_RE.sub(r"\1<redacted>@", value)
+    return SECRET_QUERY_RE.sub(r"\1\2=<redacted>", value)
+
+
 def walk(value):
     if isinstance(value, dict):
         out = {}
@@ -161,6 +174,8 @@ def walk(value):
         return out
     if isinstance(value, list):
         return [walk(item) for item in value]
+    if isinstance(value, str):
+        return redact_string(value)
     return value
 
 
@@ -187,12 +202,34 @@ function bracket_delta(s,   opens, closes) {
 }
 function redact_pairs(line,   out, start, len, seg) {
 	out = ""
-	while (match(line, /"[^"]*"[[:space:]]*:[[:space:]]*("[^"]*"|[^,}[:space:]][^,}]*)/)) {
+	while (match(line, /"([^"\\]|\\.)*"[[:space:]]*:[[:space:]]*("([^"\\]|\\.)*"|[^,}[:space:]][^,}]*)/)) {
 		start = RSTART
 		len = RLENGTH
 		seg = substr(line, start, len)
 		sub(/:[[:space:]]*.*$/, ": \"<redacted>\"", seg)
 		out = out substr(line, 1, start - 1) seg
+		line = substr(line, start + len)
+	}
+	return out line
+}
+function redact_urls(line,   out, start, len, seg, pos) {
+	out = ""
+	while (match(line, /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\/@[:space:]"]*@/)) {
+		start = RSTART
+		len = RLENGTH
+		seg = substr(line, start, len)
+		pos = index(seg, "://")
+		out = out substr(line, 1, start - 1) substr(seg, 1, pos + 2) "<redacted>@"
+		line = substr(line, start + len)
+	}
+	line = out line
+	out = ""
+	while (match(line, /(^|[?&])([Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii]_[Kk][Ee][Yy]|[Aa][Pp][Ii][Kk][Ee][Yy]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Aa][Cc][Cc][Ee][Ss][Ss]_[Tt][Oo][Kk][Ee][Nn]|[Aa][Uu][Tt][Hh]|[Kk][Ee][Yy])=[^&[:space:]#"]*/)) {
+		start = RSTART
+		len = RLENGTH
+		seg = substr(line, start, len)
+		pos = index(seg, "=")
+		out = out substr(line, 1, start - 1) substr(seg, 1, pos) "<redacted>"
 		line = substr(line, start + len)
 	}
 	return out line
@@ -200,7 +237,7 @@ function redact_pairs(line,   out, start, len, seg) {
 function redact_secrets(line,   out, start, len, seg) {
 	out = ""
 	# Case-insensitive via bracket classes (portable awk has no IGNORECASE).
-	while (match(line, /"[^"]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Aa][Ss][Ss][Pp][Hh][Rr][Aa][Ss][Ee]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][_-][Kk][Ee][Yy])[^"]*"[[:space:]]*:[[:space:]]*("[^"]*"|[^,}[:space:]][^,}]*)/)) {
+	while (match(line, /"[^"]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Aa][Ss][Ss][Pp][Hh][Rr][Aa][Ss][Ee]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][_-][Kk][Ee][Yy]|[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn])[^"]*"[[:space:]]*:[[:space:]]*("([^"\\]|\\.)*"|[^,}[:space:]][^,}]*)/)) {
 		start = RSTART
 		len = RLENGTH
 		seg = substr(line, start, len)
@@ -208,11 +245,11 @@ function redact_secrets(line,   out, start, len, seg) {
 		out = out substr(line, 1, start - 1) seg
 		line = substr(line, start + len)
 	}
-	return out line
+	return redact_urls(out line)
 }
 function redact_list(line,   out, start, len, seg) {
 	out = ""
-	while (match(line, /"[^"]*=[^"]*"/)) {
+	while (match(line, /"([^"\\]|\\.)*=[^"]*"/)) {
 		start = RSTART
 		len = RLENGTH
 		seg = substr(line, start, len)
@@ -229,9 +266,7 @@ BEGIN { in_env = 0; want_open = 0; is_list = 0; depth = 0 }
 		want_open = 0
 		brace = index(line, "{")
 		bracket = index(line, "[")
-		if (bracket > 0 && (brace == 0 || bracket < brace)) {
-			is_list = 1
-		}
+		is_list = (bracket > 0 && (brace == 0 || bracket < brace))
 		delta = is_list ? bracket_delta(line) : brace_delta(line)
 		if (delta > 0) {
 			in_env = 1
@@ -242,11 +277,13 @@ BEGIN { in_env = 0; want_open = 0; is_list = 0; depth = 0 }
 	}
 	if (in_env) {
 		depth += is_list ? bracket_delta(line) : brace_delta(line)
+		was_list = is_list
 		if (depth <= 0) {
 			in_env = 0
 			depth = 0
+			is_list = 0
 		}
-		print is_list ? redact_list(line) : redact_pairs(line)
+		print was_list ? redact_list(line) : redact_pairs(line)
 		next
 	}
 	if (match(line, /"env"[[:space:]]*:/)) {
@@ -278,11 +315,23 @@ BEGIN { in_env = 0; want_open = 0; is_list = 0; depth = 0 }
 ' "$file"
 }
 
-# Create/truncate the report privately before any contents are written:
-# umask 077 covers a new file, and chmod covers one that already exists
-# with looser permissions (VIEWPORT_REPORT may point at an old report).
-: > "$out"
-chmod 600 "$out" 2>/dev/null || true
+# Refuse symlink targets, then write into a private 0600 temporary file in the
+# same directory and atomically rename it over $out so $out is never followed
+# or left half-written.
+if [ -L "$out" ]; then
+	printf 'refusing to write report to symlink: %s\n' "$out" >&2
+	exit 1
+fi
+
+out_dir=$(dirname "$out")
+tmp=$(mktemp "$out_dir/.viewport-report.XXXXXX")
+cleanup() {
+	if [ -n "${tmp:-}" ]; then
+		rm -f -- "$tmp"
+	fi
+}
+trap cleanup EXIT
+chmod 600 "$tmp"
 
 {
 	printf 'viewport report, %s\n' "$(date -Is)"
@@ -368,8 +417,11 @@ chmod 600 "$out" 2>/dev/null || true
 		printf 'no log found. start.sh writes ~/viewport.log; the container\n'
 		printf 'script writes into ~/viewport-logs. Pass a path to use another.\n'
 	fi
-} > "$out" 2>&1
-chmod 600 "$out" 2>/dev/null || true
+} > "$tmp" 2>&1
+chmod 600 "$tmp"
+mv -f -- "$tmp" "$out"
+tmp=""
+trap - EXIT
 
 echo "wrote $out"
 printf 'log used: %s\n' "${log:-none}"
