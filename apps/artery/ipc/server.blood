@@ -85,6 +85,8 @@ pub struct IpcServer {
     pub shell_start_time: u64 = 0
     /// PID that `shell_start_time` was recorded for.
     pub shell_start_time_pid: i32 = -1
+    /// Last monotonic ms when periodic shell PID liveness was checked (avoids per-ms /proc reads).
+    pub last_shell_liveness_ms: u64 = 0
     pub next_client_id: u64 = 1
     pub clients: Vec<IpcClient> = []
 }
@@ -360,7 +362,8 @@ priv fn close_and_remove_client(mut s: IpcServer, idx: u64) needs { artery.sys.A
 }
 
 /// Close and drop dead clients (without cloning live buffers) so they never hold MAX_CLIENTS slots.
-priv fn reap_dead_clients(mut s: IpcServer) needs { artery.sys.ArterySys } {
+/// Returns true if at least one dead client was reaped.
+priv fn reap_dead_clients(mut s: IpcServer) -> bool needs { artery.sys.ArterySys } {
     let old_shell_pid = s.shell_pid
     let dead_shell_client = for i in 0..s.clients.len() {
         if s.clients[i].dead && s.clients[i].pid == old_shell_pid { break true }
@@ -374,7 +377,7 @@ priv fn reap_dead_clients(mut s: IpcServer) needs { artery.sys.ArterySys } {
         false
     }
     if !has_dead {
-        return
+        return false
     }
     let old = std.mem.take(mut s.clients)
     let alive: Vec<IpcClient> = []
@@ -398,22 +401,27 @@ priv fn reap_dead_clients(mut s: IpcServer) needs { artery.sys.ArterySys } {
             clear_shell_identity(mut s, old_shell_pid)
         }
     }
+    true
 }
 
 pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.ArterySys, std.sys.Fs } {
     if r#self.listen_fd < 0 {
         return
     }
-    reap_dead_clients(mut r#self)
-    refresh_shell_liveness(mut r#self)
+    let _ = reap_dead_clients(mut r#self)
+    let liveness_checked = false
     let euid = artery.sys.ArterySys.geteuid()
     loop {
         if r#self.clients.len() >= MAX_CLIENTS {
-            reap_dead_clients(mut r#self)
+            let _ = reap_dead_clients(mut r#self)
         }
         let fd = artery.sys.ArterySys.unix_accept(r#self.listen_fd)
         if fd < 0 {
             break
+        }
+        if !liveness_checked {
+            liveness_checked = true
+            refresh_shell_liveness(mut r#self)
         }
         let cred = match artery.sys.query_peercred(fd) {
             .Some(c) => c
@@ -1427,8 +1435,11 @@ pub fn IpcServer.flush_and_reap(mut r#self: IpcServer, now_ms: u64) needs { arte
             r#self.flush_client(i, now_ms)
         }
     }
-    reap_dead_clients(mut r#self)
-    refresh_shell_liveness(mut r#self)
+    let reaped = reap_dead_clients(mut r#self)
+    if reaped || (r#self.shell_pid > 0 && now_ms >= r#self.last_shell_liveness_ms + 1000u64) {
+        r#self.last_shell_liveness_ms = now_ms
+        refresh_shell_liveness(mut r#self)
+    }
 }
 
 pub fn IpcServer.poll_once(mut r#self: IpcServer, mut state: artery.state.ArteryState, timeout_ms: i32) needs { artery.sys.ArterySys, std.sys.Fs } {
