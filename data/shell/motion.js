@@ -279,6 +279,7 @@ function nonEmptyString(value) {
 function bezierOf(value) {
   if (!Array.isArray(value) || value.length !== 4) return null;
   if (!value.every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
+  if (value[0] < 0 || value[0] > 1 || value[2] < 0 || value[2] > 1) return null;
   return `cubic-bezier(${value.map((n) => String(Number(n.toFixed(4)))).join(', ')})`;
 }
 
@@ -429,6 +430,7 @@ function runMotion(leaf, sample, done) {
     if (t < 1 && ++frames < MOTION_FRAME_CAP) requestAnimationFrame(step);
     else {
       vpdbg('motion-end', { frames, t: Number(t.toFixed(3)), capped: t < 1 });
+      if (t < 1) sample(1);
       if (done) done();
     }
   };
