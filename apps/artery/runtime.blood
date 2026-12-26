@@ -232,6 +232,10 @@ pub struct ArteryRuntime {
     pub last_drm_wake_retry_ms: u64 = 0
     pub drm_present_err_logged: bool = false
     pub evdev_mods: u32 = 0
+    /// Per-side physical evdev modifier key bits (LShift, RShift, LCtrl, RCtrl,
+    /// LAlt, RAlt, LLogo, RLogo in bits 0..7). Used so releasing one side of a
+    /// modifier pair does not clear the modifier while the other side is held.
+    pub evdev_mod_keys: u32 = 0
     pub shell_overlay_open: bool = false
     pub libinput: Option<vein.backend.LibInputContext> = .None
     pub xkb: Option<vein.backend.XkbState> = .None
@@ -2857,6 +2861,55 @@ priv fn ArteryRuntime.dispatch_pointer_axis(
     rt.display.flush()
 }
 
+/// Check DRM `possible_crtcs` bit compatibility for CRTC slot `ci` against
+/// enumerated primary-plane `possible_crtcs` masks (bit `ci` = `1 << ci`).
+/// Falls back to permissive only when the driver exposes no primary-plane mask.
+priv fn crtc_possible_crtcs_ok(planes: [vein.backend.RawDrmPlaneInfo], plane_count: u64, ci: u64) -> bool {
+    if plane_count == 0u64 {
+        return true
+    }
+    if ci >= 32u64 {
+        return false
+    }
+    let bit = 1u32 << ci.to_u32()
+    let has_primary = false
+    for pi in 0..plane_count {
+        let p = planes[pi]
+        if p.plane_type == 1u32 {
+            has_primary = true
+            if (p.possible_crtcs & bit) != 0u32 {
+                return true
+            }
+        }
+    }
+    !has_primary
+}
+
+/// Map an evdev modifier keycode to its dedicated bit in `evdev_mod_keys`.
+priv fn evdev_mod_key_bit(code: u32) -> u32 {
+    match code {
+        42u32 => 1u32
+        54u32 => 2u32
+        29u32 => 4u32
+        97u32 => 8u32
+        56u32 => 16u32
+        100u32 => 32u32
+        125u32 => 64u32
+        126u32 => 128u32
+        _ => 0u32
+    }
+}
+
+/// Derive aggregate modifier mask from all currently held L/R physical modifier keys.
+priv fn evdev_mods_from_key_bits(bits: u32) -> u32 {
+    let m: u32 = 0u32
+    if (bits & 3u32) != 0u32 { m |= artery.input.binding.MOD_SHIFT }
+    if (bits & 12u32) != 0u32 { m |= artery.input.binding.MOD_CTRL }
+    if (bits & 48u32) != 0u32 { m |= artery.input.binding.MOD_ALT }
+    if (bits & 192u32) != 0u32 { m |= artery.input.binding.MOD_LOGO }
+    m
+}
+
 pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.ArteryState) -> Result<(), str> needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
     let seat = vein.backend.LibSeatSession.open() catch {
         _ => return .Err("failed to open libseat session (check seatd/logind and TTY)")
@@ -2890,9 +2943,25 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
         }
         let drm_opt = vein.backend.DrmDevice.open_fd(dev.fd)
         if drm_opt is .Some(d) {
-            let cbuf: Vec<vein.backend.RawDrmCrtcInfo> = std.Vec.filled(16u64, vein.backend.RawDrmCrtcInfo { crtc_id: 0u32, active: 0u32, mode_valid: 0u32, width: 0u32, height: 0u32, refresh_mhz: 0u32 })
-            let nc = vein.backend.VeinBackendSys.drm_enum_crtcs(d.handle, mut cbuf.slice_mut(0u64, 16u64), 16u32)
+            let cbuf_cap: u64 = 16u64
+            let cbuf: Vec<vein.backend.RawDrmCrtcInfo> = std.Vec.filled(cbuf_cap, vein.backend.RawDrmCrtcInfo { crtc_id: 0u32, active: 0u32, mode_valid: 0u32, width: 0u32, height: 0u32, refresh_mhz: 0u32 })
+            let nc: i32 = vein.backend.VeinBackendSys.drm_enum_crtcs(d.handle, mut cbuf.slice_mut(0u64, cbuf_cap), cbuf_cap.to_u32())
+            // drm_enum_crtcs caps its return at max_crtcs, so nc == cap may mean more CRTCs exist.
+            while nc >= 0i32 && nc.to_u64() >= cbuf_cap && cbuf_cap < 4096u64 {
+                cbuf_cap = cbuf_cap * 2u64
+                cbuf = std.Vec.filled(cbuf_cap, vein.backend.RawDrmCrtcInfo { crtc_id: 0u32, active: 0u32, mode_valid: 0u32, width: 0u32, height: 0u32, refresh_mhz: 0u32 })
+                nc = vein.backend.VeinBackendSys.drm_enum_crtcs(d.handle, mut cbuf.slice_mut(0u64, cbuf_cap), cbuf_cap.to_u32())
+            }
             let crtc_count = if nc > 0i32 { nc.to_u64() } else { 0u64 }
+            let pbuf_cap: u64 = 64u64
+            let pbuf: Vec<vein.backend.RawDrmPlaneInfo> = std.Vec.filled(pbuf_cap, vein.backend.RawDrmPlaneInfo { plane_id: 0u32, possible_crtcs: 0u32, plane_type: 0u32, crtc_id: 0u32 })
+            let np: i32 = vein.backend.VeinBackendSys.drm_enum_planes(d.handle, mut pbuf.slice_mut(0u64, pbuf_cap), pbuf_cap.to_u32())
+            while np >= 0i32 && np.to_u64() >= pbuf_cap && pbuf_cap < 4096u64 {
+                pbuf_cap = pbuf_cap * 2u64
+                pbuf = std.Vec.filled(pbuf_cap, vein.backend.RawDrmPlaneInfo { plane_id: 0u32, possible_crtcs: 0u32, plane_type: 0u32, crtc_id: 0u32 })
+                np = vein.backend.VeinBackendSys.drm_enum_planes(d.handle, mut pbuf.slice_mut(0u64, pbuf_cap), pbuf_cap.to_u32())
+            }
+            let plane_count = if np > 0i32 { np.to_u64() } else { 0u64 }
             let used_crtcs: Vec<u32> = []
             let conns = d.connectors()
             for ki in 0..conns.len() {
@@ -2936,7 +3005,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                                 } else {
                                     false
                                 }
-                                if !in_use && cand != 0u32 {
+                                if !in_use && cand != 0u32 && crtc_possible_crtcs_ok(pbuf.view_of(), plane_count, ci) {
                                     crtc = cand
                                     break
                                 }
@@ -3133,51 +3202,6 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             }
             if g_try is .Some(gles) {
                 if opened_drm is .Some(d_ref) {
-                    let rdev = d_ref.device_rdev()
-                    let fmts = gles.query_dmabuf_formats(256u32)
-                    if !dmabuf_global_added && rdev != 0u64 && !fmts.is_empty() {
-                        rt.compositor.dmabuf_main_device = rdev
-                        rt.compositor.dmabuf_formats = []
-                        let fm_list: Vec<vein.dmabuf.FormatModifier> = []
-                        for fi in 0..fmts.len() {
-                            rt.compositor.dmabuf_formats.push((fmts[fi].fourcc, fmts[fi].modifier))
-                            fm_list.push(vein.dmabuf.FormatModifier { fourcc: fmts[fi].fourcc, modifier: fmts[fi].modifier })
-                        }
-                        let scanout_pairs = rt.collect_primary_plane_formats(d_ref, drm_outs.view_of())
-                        rt.compositor.dmabuf.feedback = if scanout_pairs.is_empty() {
-                            vein.dmabuf.DmabufFeedback.build_default(rdev, fm_list.view_of())
-                        } else {
-                            vein.dmabuf.DmabufFeedback.build_for_output(rdev, fm_list.view_of(), scanout_pairs.view_of())
-                        }
-                        let grouped_sc = group_dmabuf_formats(fm_list.view_of())
-                        rt.handlers.screencopy.set_dmabuf_constraints(rdev, grouped_sc)
-                        let tbl = rt.compositor.dmabuf.feedback.encode_format_table()
-                        let tfd = vein.VeinSys.wl_create_memfd_with_bytes(tbl.view_of(), std.ffi.CSize.from_u64(tbl.len()))
-                        if tfd >= 0i32 {
-                            rt.dmabuf_table_fd = tfd
-                            let sc_idx: Vec<u16> = if !rt.compositor.dmabuf.feedback.tranches.is_empty() {
-                                rt.compositor.dmabuf.feedback.tranches[0].indices.clone()
-                            } else {
-                                []
-                            }
-                            vein.VeinSys.wl_set_dmabuf_feedback(
-                                rt.display.handle,
-                                tfd,
-                                tbl.len().to_u32(),
-                                rdev,
-                                rt.compositor.dmabuf.feedback.table.len().to_u32(),
-                                sc_idx.view_of(),
-                                sc_idx.len().to_u32(),
-                            )
-                            rt.compositor.dmabuf_feedback_in_c = true
-                            let _ = rt.display.add_global(vein.proto.IFACE_ZWP_LINUX_DMABUF_V1, 6u32, 0u32, 0u32)
-                            let has_sync = d_ref.has_syncobj_timeline()
-                            if has_sync {
-                                let _ = rt.display.add_global(vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1, 1u32, 0u32, 0u32)
-                            }
-                            artery.sys.log_err("drm: zwp_linux_dmabuf_v1 v6 (syncobj=$has_sync) enabled via GLES3 (${fmts.len()} formats, scanout=${scanout_pairs.len()}, rdev=$rdev, tbl=${tbl.len()}B)")
-                        }
-                    }
                     let scanout_ok = true
                     for oi in 0..drm_outs.len() {
                         let ow = drm_outs[oi].width.to_i32()
@@ -3224,12 +3248,71 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                         }
                     }
                     if scanout_ok {
+                        // Only advertise dmabuf / dmabuf feedback / globals once GPU scanout is verified.
+                        let rdev = d_ref.device_rdev()
+                        let fmts = gles.query_dmabuf_formats(256u32)
+                        if !dmabuf_global_added && rdev != 0u64 && !fmts.is_empty() {
+                            rt.compositor.dmabuf_main_device = rdev
+                            rt.compositor.dmabuf_formats = []
+                            let fm_list: Vec<vein.dmabuf.FormatModifier> = []
+                            for fi in 0..fmts.len() {
+                                rt.compositor.dmabuf_formats.push((fmts[fi].fourcc, fmts[fi].modifier))
+                                fm_list.push(vein.dmabuf.FormatModifier { fourcc: fmts[fi].fourcc, modifier: fmts[fi].modifier })
+                            }
+                            let scanout_pairs = rt.collect_primary_plane_formats(d_ref, drm_outs.view_of())
+                            rt.compositor.dmabuf.feedback = if scanout_pairs.is_empty() {
+                                vein.dmabuf.DmabufFeedback.build_default(rdev, fm_list.view_of())
+                            } else {
+                                vein.dmabuf.DmabufFeedback.build_for_output(rdev, fm_list.view_of(), scanout_pairs.view_of())
+                            }
+                            let grouped_sc = group_dmabuf_formats(fm_list.view_of())
+                            rt.handlers.screencopy.set_dmabuf_constraints(rdev, grouped_sc)
+                            let tbl = rt.compositor.dmabuf.feedback.encode_format_table()
+                            let tfd = vein.VeinSys.wl_create_memfd_with_bytes(tbl.view_of(), std.ffi.CSize.from_u64(tbl.len()))
+                            if tfd >= 0i32 {
+                                rt.dmabuf_table_fd = tfd
+                                let sc_idx: Vec<u16> = if !rt.compositor.dmabuf.feedback.tranches.is_empty() {
+                                    rt.compositor.dmabuf.feedback.tranches[0].indices.clone()
+                                } else {
+                                    []
+                                }
+                                vein.VeinSys.wl_set_dmabuf_feedback(
+                                    rt.display.handle,
+                                    tfd,
+                                    tbl.len().to_u32(),
+                                    rdev,
+                                    rt.compositor.dmabuf.feedback.table.len().to_u32(),
+                                    sc_idx.view_of(),
+                                    sc_idx.len().to_u32(),
+                                )
+                                rt.compositor.dmabuf_feedback_in_c = true
+                                let _ = rt.display.add_global(vein.proto.IFACE_ZWP_LINUX_DMABUF_V1, 6u32, 0u32, 0u32)
+                                let has_sync = d_ref.has_syncobj_timeline()
+                                if has_sync {
+                                    let _ = rt.display.add_global(vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1, 1u32, 0u32, 0u32)
+                                }
+                                dmabuf_global_added = true
+                                artery.sys.log_err("drm: zwp_linux_dmabuf_v1 v6 (syncobj=$has_sync) enabled via GLES3 (${fmts.len()} formats, scanout=${scanout_pairs.len()}, rdev=$rdev, tbl=${tbl.len()}B)")
+                            } else {
+                                rt.compositor.dmabuf_formats = []
+                                rt.compositor.dmabuf_main_device = 0u64
+                            }
+                        }
                         artery.sys.log_err("drm: EGL/GBM/GLES3 GPU scanout active across ${drm_outs.len()} outputs")
+                        gles_opt = .Some(move gles)
                     } else {
+                        for oi in 0..drm_outs.len() {
+                            if drm_outs[oi].gpu_fb_0 != 0u32 { d_ref.rm_fb(drm_outs[oi].gpu_fb_0); drm_outs[oi].gpu_fb_0 = 0u32 }
+                            if drm_outs[oi].gpu_fb_1 != 0u32 { d_ref.rm_fb(drm_outs[oi].gpu_fb_1); drm_outs[oi].gpu_fb_1 = 0u32 }
+                            if drm_outs[oi].gpu_fbo_0 != 0u64 { gles.destroy_fbo(drm_outs[oi].gpu_fbo_0); drm_outs[oi].gpu_fbo_0 = 0u64 }
+                            if drm_outs[oi].gpu_fbo_1 != 0u64 { gles.destroy_fbo(drm_outs[oi].gpu_fbo_1); drm_outs[oi].gpu_fbo_1 = 0u64 }
+                        }
+                        gles.destroy()
                         artery.sys.log_err("drm: GPU scanout FBO setup incomplete; using dumb-buffer scanout fallback")
                     }
+                } else {
+                    gles.destroy()
                 }
-                gles_opt = .Some(move gles)
             } else {
                 artery.sys.log_err("drm: GLES3/GBM unavailable; using dumb-buffer software scanout")
             }
@@ -3368,25 +3451,62 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
 
     let sfd = seat.fd()
     if sfd >= 0i32 {
-        rt.seat_tok = rt.event_loop.register_fd(sfd, vein.loop.MASK_IN) catch { _ => 0u64 }
+        rt.seat_tok = rt.event_loop.register_fd(sfd, vein.loop.MASK_IN) catch {
+            vein.loop.LoopError.SyscallFailed { op, errno_neg } => {
+                artery.sys.log_err("drm: epoll register seat fd $sfd failed ($op errno=$errno_neg)")
+                0u64
+            }
+            vein.loop.LoopError.InvalidFd => {
+                artery.sys.log_err("drm: epoll register seat fd $sfd failed (invalid fd)")
+                0u64
+            }
+        }
     }
     if li_opt is .Some(li_in) {
         let li = li_in
         let ifd = li.fd()
         if ifd >= 0i32 {
-            rt.input_tok = rt.event_loop.register_fd(ifd, vein.loop.MASK_IN) catch { _ => 0u64 }
+            rt.input_tok = rt.event_loop.register_fd(ifd, vein.loop.MASK_IN) catch {
+                vein.loop.LoopError.SyscallFailed { op, errno_neg } => {
+                    artery.sys.log_err("drm: epoll register libinput fd $ifd failed ($op errno=$errno_neg)")
+                    0u64
+                }
+                vein.loop.LoopError.InvalidFd => {
+                    artery.sys.log_err("drm: epoll register libinput fd $ifd failed (invalid fd)")
+                    0u64
+                }
+            }
         }
         rt.libinput = .Some(move li)
     }
     if opened_dev is .Some(d_dev) {
         if d_dev.fd >= 0i32 {
-            rt.drm_tok = rt.event_loop.register_fd(d_dev.fd, vein.loop.MASK_IN) catch { _ => 0u64 }
+            let dfd = d_dev.fd
+            rt.drm_tok = rt.event_loop.register_fd(dfd, vein.loop.MASK_IN) catch {
+                vein.loop.LoopError.SyscallFailed { op, errno_neg } => {
+                    artery.sys.log_err("drm: epoll register drm fd $dfd failed ($op errno=$errno_neg)")
+                    0u64
+                }
+                vein.loop.LoopError.InvalidFd => {
+                    artery.sys.log_err("drm: epoll register drm fd $dfd failed (invalid fd)")
+                    0u64
+                }
+            }
         }
     }
     if vein.backend.UdevMonitor.open("drm") is .Some(um) {
         let ufd = um.fd()
         if ufd >= 0i32 {
-            rt.udev_tok = rt.event_loop.register_fd(ufd, vein.loop.MASK_IN) catch { _ => 0u64 }
+            rt.udev_tok = rt.event_loop.register_fd(ufd, vein.loop.MASK_IN) catch {
+                vein.loop.LoopError.SyscallFailed { op, errno_neg } => {
+                    artery.sys.log_err("drm: epoll register udev fd $ufd failed ($op errno=$errno_neg)")
+                    0u64
+                }
+                vein.loop.LoopError.InvalidFd => {
+                    artery.sys.log_err("drm: epoll register udev fd $ufd failed (invalid fd)")
+                    0u64
+                }
+            }
         }
         rt.udev = .Some(move um)
     }
@@ -3640,12 +3760,24 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 .DisableSeat => {
                     if rt.libinput is .Some(li) { let _ = li.suspend() }
                     rt.evdev_mods = 0u32
+                    rt.evdev_mod_keys = 0u32
                     state.input.modifiers = 0u32
+                    rt.interactive_grab_kind = 0u32
+                    rt.interactive_grab_view_id = 0u32
+                    rt.interactive_grab_button = 0u32
+                    rt.interactive_grab_rem_x = 0.0
+                    rt.interactive_grab_rem_y = 0.0
+                    if rt.handlers.selection.dnd_active {
+                        rt.handlers.selection.dnd_cancel()
+                        rt.display.flush()
+                    }
+                    rt.tablet_in_proximity = false
                     state.ipc.broadcast("{\"type\":\"modifiers\",\"logo\":false}", false)
                 }
                 .EnableSeat => {
                     if rt.libinput is .Some(li) { let _ = li.resume() }
                     rt.evdev_mods = 0u32
+                    rt.evdev_mod_keys = 0u32
                     state.input.modifiers = 0u32
                     state.ipc.broadcast("{\"type\":\"modifiers\",\"logo\":false}", false)
                     if rt.drm is .Some(d) {
@@ -3697,20 +3829,15 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 let pressed = ev.state == 1u32
                 // Always track raw evdev modifier keys directly so Mod4/Shift/Ctrl/Alt
                 // keybindings work even when XKB_CONFIG_ROOT is unavailable.
-                let mod_bit: u32 = match ev.code {
-                    42u32 | 54u32 => artery.input.binding.MOD_SHIFT
-                    29u32 | 97u32 => artery.input.binding.MOD_CTRL
-                    56u32 | 100u32 => artery.input.binding.MOD_ALT
-                    125u32 | 126u32 => artery.input.binding.MOD_LOGO
-                    _ => 0u32
-                }
-                if mod_bit != 0u32 {
+                let key_bit = evdev_mod_key_bit(ev.code)
+                if key_bit != 0u32 {
                     let prev_logo = (rt.evdev_mods & artery.input.binding.MOD_LOGO) != 0u32
                     if pressed {
-                        rt.evdev_mods |= mod_bit
+                        rt.evdev_mod_keys |= key_bit
                     } else {
-                        rt.evdev_mods = rt.evdev_mods & (0xffffffffu32 ^ mod_bit)
+                        rt.evdev_mod_keys = rt.evdev_mod_keys & (0xffffffffu32 ^ key_bit)
                     }
+                    rt.evdev_mods = evdev_mods_from_key_bits(rt.evdev_mod_keys)
                     state.input.modifiers = rt.evdev_mods
                     let cur_logo = (rt.evdev_mods & artery.input.binding.MOD_LOGO) != 0u32
                     if cur_logo != prev_logo {
@@ -3742,34 +3869,34 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                                 xo.mods.locked,
                                 xo.mods.group,
                             )
-                        }
-                        let ser = rt.next_wl_serial
-                        rt.next_wl_serial += 1u32
-                        if !state.lock_power.locked && !rt.handlers.session_lock.locked && rt.handlers.input_ext.im_keyboard_grab_obj_id != 0u64 {
-                            rt.handlers.input_ext.send_im_grab_modifiers(
-                                ser,
-                                xo.mods.depressed,
-                                xo.mods.latched,
-                                xo.mods.locked,
-                                xo.mods.group,
-                            )
-                        } else if rt.focused_wl_surface != 0u64 {
-                            let fcid = rt.surface_client_id(rt.focused_wl_surface)
-                            for ki in 0..rt.wl_keyboards.len() {
-                                let k = rt.wl_keyboards[ki]
-                                if fcid != 0u64 && rt.lc.kbd_clients.get_cloned(k) == .Some(fcid) {
-                                    vein.wl.post_event(
-                                        k,
-                                        vein.proto.EV_WL_KEYBOARD_MODIFIERS,
-                                        [
-                                            vein.wl.RawArg.uint(ser),
-                                            vein.wl.RawArg.uint(xo.mods.depressed),
-                                            vein.wl.RawArg.uint(xo.mods.latched),
-                                            vein.wl.RawArg.uint(xo.mods.locked),
-                                            vein.wl.RawArg.uint(xo.mods.group),
-                                        ],
-                                        []
-                                    )
+                            let ser = rt.next_wl_serial
+                            rt.next_wl_serial += 1u32
+                            if !state.lock_power.locked && !rt.handlers.session_lock.locked && rt.handlers.input_ext.im_keyboard_grab_obj_id != 0u64 {
+                                rt.handlers.input_ext.send_im_grab_modifiers(
+                                    ser,
+                                    xo.mods.depressed,
+                                    xo.mods.latched,
+                                    xo.mods.locked,
+                                    xo.mods.group,
+                                )
+                            } else if rt.focused_wl_surface != 0u64 {
+                                let fcid = rt.surface_client_id(rt.focused_wl_surface)
+                                for ki in 0..rt.wl_keyboards.len() {
+                                    let k = rt.wl_keyboards[ki]
+                                    if fcid != 0u64 && rt.lc.kbd_clients.get_cloned(k) == .Some(fcid) {
+                                        vein.wl.post_event(
+                                            k,
+                                            vein.proto.EV_WL_KEYBOARD_MODIFIERS,
+                                            [
+                                                vein.wl.RawArg.uint(ser),
+                                                vein.wl.RawArg.uint(xo.mods.depressed),
+                                                vein.wl.RawArg.uint(xo.mods.latched),
+                                                vein.wl.RawArg.uint(xo.mods.locked),
+                                                vein.wl.RawArg.uint(xo.mods.group),
+                                            ],
+                                            []
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -8240,6 +8367,7 @@ pub fn ArteryRuntime.reap_on_session_lock(
     rt.interactive_grab_view_id = 0u32
     rt.interactive_grab_button = 0u32
     rt.evdev_mods = 0u32
+    rt.evdev_mod_keys = 0u32
     state.input.modifiers = 0u32
     rt.refresh_pointer_constraints(mut state)
     if rt.xw.locked_pointer_active && rt.xw.locked_pointer_obj != 0u64 {
@@ -12583,4 +12711,61 @@ test "security_context lfd == cfd never double-closes in register or event teard
         rt.event_loop.destroy()
         rt.display.destroy()
     }
+}
+
+test "evdev per-side modifier bits keep MOD_SHIFT set when releasing one Shift" {
+    let bits: u32 = 0u32
+    // Press LShift (42) then RShift (54).
+    bits |= evdev_mod_key_bit(42u32)
+    assert evdev_mods_from_key_bits(bits) == artery.input.binding.MOD_SHIFT
+    bits |= evdev_mod_key_bit(54u32)
+    assert evdev_mods_from_key_bits(bits) == artery.input.binding.MOD_SHIFT
+    // Release LShift (42) while RShift (54) is still held.
+    bits = bits & (0xffffffffu32 ^ evdev_mod_key_bit(42u32))
+    assert evdev_mods_from_key_bits(bits) == artery.input.binding.MOD_SHIFT
+    // Release RShift (54) -> Shift fully released.
+    bits = bits & (0xffffffffu32 ^ evdev_mod_key_bit(54u32))
+    assert evdev_mods_from_key_bits(bits) == 0u32
+}
+
+test "evdev per-side modifier bits handle all four L/R pairs independently" {
+    assert evdev_mod_key_bit(1u32) == 0u32
+    assert evdev_mod_key_bit(97u32) == 8u32
+    assert evdev_mod_key_bit(126u32) == 128u32
+
+    let bits: u32 = evdev_mod_key_bit(29u32) | evdev_mod_key_bit(97u32)
+    assert evdev_mods_from_key_bits(bits) == artery.input.binding.MOD_CTRL
+    bits |= evdev_mod_key_bit(100u32)
+    bits = bits & (0xffffffffu32 ^ evdev_mod_key_bit(100u32))
+    assert evdev_mods_from_key_bits(bits) == artery.input.binding.MOD_CTRL
+
+    bits |= evdev_mod_key_bit(56u32) | evdev_mod_key_bit(100u32)
+    bits = bits & (0xffffffffu32 ^ evdev_mod_key_bit(56u32))
+    assert evdev_mods_from_key_bits(bits) == (artery.input.binding.MOD_CTRL | artery.input.binding.MOD_ALT)
+
+    bits |= evdev_mod_key_bit(125u32) | evdev_mod_key_bit(126u32)
+    bits = bits & (0xffffffffu32 ^ evdev_mod_key_bit(126u32))
+    assert (evdev_mods_from_key_bits(bits) & artery.input.binding.MOD_LOGO) != 0u32
+}
+
+test "crtc_possible_crtcs_ok honors primary plane possible_crtcs bitmasks" {
+    let planes: Vec<vein.backend.RawDrmPlaneInfo> = [
+        vein.backend.RawDrmPlaneInfo { plane_id: 11u32, possible_crtcs: 0x1u32, plane_type: 1u32, crtc_id: 0u32 },
+        vein.backend.RawDrmPlaneInfo { plane_id: 12u32, possible_crtcs: 0xcu32, plane_type: 2u32, crtc_id: 0u32 },
+        vein.backend.RawDrmPlaneInfo { plane_id: 13u32, possible_crtcs: 0x2u32, plane_type: 1u32, crtc_id: 0u32 },
+    ]
+    // Primary planes allow only bits 0 and 1; cursor/overlay (type 2) bits 2..3 must be ignored.
+    assert crtc_possible_crtcs_ok(planes.view_of(), planes.len(), 0u64)
+    assert crtc_possible_crtcs_ok(planes.view_of(), planes.len(), 1u64)
+    assert !crtc_possible_crtcs_ok(planes.view_of(), planes.len(), 2u64)
+    assert !crtc_possible_crtcs_ok(planes.view_of(), planes.len(), 3u64)
+    // Shift bounds and empty-plane fallback are safe and do not trap.
+    assert !crtc_possible_crtcs_ok(planes.view_of(), planes.len(), 32u64)
+    assert crtc_possible_crtcs_ok(planes.view_of(), 0u64, 5u64)
+
+    // Only non-primary planes: no primary mask info, permissive.
+    let overlays: Vec<vein.backend.RawDrmPlaneInfo> = [
+        vein.backend.RawDrmPlaneInfo { plane_id: 21u32, possible_crtcs: 0x1u32, plane_type: 2u32, crtc_id: 0u32 },
+    ]
+    assert crtc_possible_crtcs_ok(overlays.view_of(), overlays.len(), 4u64)
 }
