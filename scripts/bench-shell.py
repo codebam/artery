@@ -25,11 +25,11 @@
 #           actual commitment. PSS divides each shared page by the number of
 #           processes sharing it, which is the number that adds up.
 #
-# The load is the shell's own commands, over the control socket, at a fixed
-# cadence: the overview draws a miniature of every window, a workspace switch
-# re-lays-out the whole desktop, and a resize delta is what dragging an edge
-# does sixty times a second. All three are the shell repainting, which is the
-# thing being measured.
+# The load is the shell's own scrolling-mode commands, over the control socket,
+# at a fixed cadence: stepping focus along the horizontal strip (`layout.focus`),
+# cycling column width presets (`layout.column.width`), and switching workspaces
+# (`workspace.switch`). All three drive real layout reflow, clipping, and strip
+# scrolling animations in the shell.
 #
 # A rate is how *much* the shell painted, and it cannot say how evenly. The
 # compositor stamps the arrival of every shell frame while it is measuring, so
@@ -53,17 +53,17 @@ import subprocess
 import sys
 import time
 
-# The load, one command per tick, repeated. Ordered so the expensive one is not
-# the only one: a desktop that only ever draws miniatures is not a desktop.
+# The scrolling-mode load, one command per tick, repeated: step focus along the
+# 4-column strip, cycle column width presets, and switch workspaces.
 LOAD = [
-    ("layout.overview", []),  # on
+    ("layout.focus", ["right"]),
+    ("layout.column.width", []),
+    ("layout.focus", ["right"]),
     ("workspace.switch", ["2"]),
-    ("layout.resize.delta", ["20"]),
-    ("layout.resize.delta", ["-20"]),
-    ("layout.overview", []),  # off
     ("workspace.switch", ["1"]),
-    ("layout.resize.delta", ["20"]),
-    ("layout.resize.delta", ["-20"]),
+    ("layout.focus", ["left"]),
+    ("layout.column.width", []),
+    ("layout.focus", ["left"]),
 ]
 
 # The marker the compositor writes in front of the gap fields, and the only
@@ -228,8 +228,23 @@ def run(
             "nested needs a WAYLAND_DISPLAY to nest inside; a headless host "
             "compositor will do, an empty environment will not"
         )
+    # Pin scrolling mode explicitly so runs do not depend on ~/.config/viewport
+    # and comparisons against pre-slimdown binaries also run in scrolling mode.
+    cfg = out / "viewport-bench.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "layout": "scrolling",
+                "bar": "auto",
+                "logo": False,
+                "tutorial": False,
+            },
+            indent=2,
+        )
+    )
+    cmd = [binary, "--config", str(cfg)] if nested else [binary, "--drm", "--config", str(cfg)]
     compositor = subprocess.Popen(
-        [binary] if nested else [binary, "--drm"],
+        cmd,
         stdout=handle,
         stderr=subprocess.STDOUT,
         env=environment,
@@ -250,9 +265,9 @@ def run(
         runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
         control = Socket(f"{runtime}/viewport-{display}.sock")
 
-        # Windows for the shell to lay out. An empty desktop has nothing to
-        # re-lay-out and the overview draws no miniatures, so the load would be
-        # a page redrawing its wallpaper.
+        # Windows for the shell to lay out across the scrolling strip. An empty
+        # desktop has no columns to scroll or resize, so the load would only
+        # redraw the wallpaper.
         for _ in range(clients):
             spawned.append(
                 subprocess.Popen(

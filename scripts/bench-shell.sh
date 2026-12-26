@@ -9,10 +9,11 @@
 #
 # `bench-backends.sh` runs the vkcube harness per backend and finds them
 # identical, because that harness measures a compositor with a fullscreen
-# client over an idle desktop. This one drives the shell — the overview, a
-# workspace switch, a resize delta, at four commands a second over the control
-# socket — and samples CPU and PSS across the compositor *and* every process it
-# started. See scripts/bench-shell.py for why PSS and why the whole tree.
+# client over an idle desktop. This one drives the shell in scrolling mode —
+# strip focus steps, column width cycling, and workspace switches, at four
+# commands a second over the control socket — and samples CPU and PSS across
+# the compositor *and* every process it started. See scripts/bench-shell.py for
+# why PSS and why the whole tree.
 #
 # From a TTY, for the same reason as the other one: the shell paints against a
 # real output at a real refresh rate, and nested it paints against the host's.

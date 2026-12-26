@@ -11,18 +11,11 @@
 #
 #   ./scripts/run-drm.sh                    # build/artery, result/bin/artery, else viewport
 #   ./scripts/run-drm.sh --exit-after 120   # stop by itself after two minutes
-#   ./scripts/run-drm.sh --layout canvas    # or tiling, scrolling, solar, matrix
+#   ./scripts/run-drm.sh --layout scrolling # scrolling is the sole built-in layout
 #   ./scripts/run-drm.sh --headless         # any argument is passed through
 set -euo pipefail
 
 # Which layout model to start in, overriding the config file's "layout".
-#
-# Passed straight through — the compositor has taken --layout since the solar
-# layout landed — so the only thing done here is checking the name. That is
-# worth doing at this end: the compositor warns and carries on with whatever it
-# had, and a warning scrolling past on a TTY at the moment a session starts is
-# not something anybody reads. What you see instead is the layout you did not
-# ask for, and no reason given.
 for arg in "$@"; do
     case $arg in
         --layout=*) layout=${arg#--layout=} ;;
@@ -31,13 +24,13 @@ for arg in "$@"; do
     esac
 done
 if [ "${want_layout:-}" = 1 ]; then
-    echo "--layout requires a value: expected tiling, scrolling, solar, matrix or canvas." >&2
+    echo "--layout requires a value: expected scrolling." >&2
     exit 2
 fi
-case "${layout:-tiling}" in
-    tiling | scrolling | solar | matrix | canvas) ;;
+case "${layout:-scrolling}" in
+    scrolling) ;;
     *)
-        echo "unknown layout '${layout}': expected tiling, scrolling, solar, matrix or canvas." >&2
+        echo "unknown layout '${layout}': expected scrolling." >&2
         exit 1
         ;;
 esac

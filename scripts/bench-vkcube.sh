@@ -37,11 +37,11 @@
 # it. --output is what sway focuses and what the report checks Viewport
 # against; --mode is what makes the answer the same either way.
 #
-# Both compositors are configured so that a lone window fills its output — a
-# tiling layout, no bar, no gaps — which is what makes the two client sizes
-# comparable without asking either of them for anything. `client size` in
-# environment.txt is the check that it worked. `--fullscreen` asks outright as
-# well; see the comment on the flag for why that is not the default.
+# Viewport runs in its scrolling layout (the sole built-in layout) with no bar,
+# no gaps, and no borders (giving a lone client a half-width scrolling column,
+# matching niri's default-column-width 0.5). `client size` in environment.txt
+# is the check that it worked. `--fullscreen` asks outright for the whole output;
+# see the comment on the flag for why that is not the default.
 #
 # Why vkcube: it is the smallest client that draws every frame through the
 # path a game uses — dmabuf, explicit present mode, no toolkit in the way — so
@@ -103,11 +103,10 @@ second=""
 mode=""
 # Off by default, and not because it is the wrong thing to measure.
 #
-# Making a lone window fill its output needs no help from either compositor: a
-# tiling layout with no bar and no gaps already does it, which is what the
-# configs below set up, and the client size in the report says whether it
-# worked. Fullscreen proper is the belt to that pair of braces, and on
-# Viewport it has to be asked for over the control socket.
+# In scrolling mode with no bar, gaps, or borders, Viewport and niri both open
+# a lone client at half-output width without asking over IPC, and the client
+# size in the report says whether it worked. Fullscreen proper asks for the
+# whole output over Viewport's control socket (and sway/niri fullscreen rules).
 #
 # That connection used to be disqualifying — an open control socket pinned a
 # core, so measuring through it measured the spin. Fixed in the control socket
@@ -567,17 +566,16 @@ start_viewport() {
     : >"$comp_log"
 
     # A config of our own, for the same reason sway gets one: otherwise this
-    # measures whatever is in ~/.config/viewport/config.json. That is not a
-    # hypothetical — the first run on real hardware picked up "scrolling",
-    # which gave vkcube a half-width column against sway's whole screen, and
-    # "max_refresh", which put Viewport on a 240Hz mode against sway's 120.
+    # measures whatever is in ~/.config/viewport/config.json.
     #
-    # tiling, so one window fills its output. adaptive_sync off, because sway
-    # leaves VRR off by default and a variable refresh rate is a different
-    # experiment — and on a 240Hz panel it is a large one, since the display
-    # then refreshes when a frame arrives rather than on a fixed clock.
-    # "hidden" is the bar mode that draws nothing; "off" is not a value the
-    # shell knows and would have left the bar visible.
+    # Scrolling is the sole built-in layout; pin it explicitly (with zero gaps
+    # and zero borders) so comparisons against older binaries also run in
+    # scrolling mode. adaptive_sync off, because sway leaves VRR off by default
+    # and a variable refresh rate is a different experiment — and on a 240Hz
+    # panel it is a large one, since the display then refreshes when a frame
+    # arrives rather than on a fixed clock. "hidden" is the bar mode that draws
+    # nothing; "off" is not a value the shell knows and would have left the bar
+    # visible.
     local cfg=$outdir/viewport-bench.json
     python3 - "$cfg" "${output:-*}" "$mode" <<'PY'
 import json
@@ -585,9 +583,11 @@ import sys
 
 path, output, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 config = {
-    "layout": "tiling",
+    "layout": "scrolling",
     "adaptive_sync": False,
     "bar": "hidden",
+    "gaps": {"inner": 0, "outer": 0},
+    "border": {"width": 0, "radius": 0},
     "logo": False,
     "tutorial": False,
 }
@@ -803,17 +803,19 @@ start_niri() {
     #
     # niri is the model Viewport's scrolling layout was written from, so the
     # settings that matter are the ones that decide how much of the output one
-    # window gets: no gaps, no focus ring, no border, and a column that is the
-    # whole width. Animations off, because an animation running while a client
-    # is being timed is compositor work nobody asked for and sway's config has
-    # no equivalent to leave on.
+    # window gets: no gaps, no focus ring, no border, and the same half-width
+    # scrolling column (or full width under --fullscreen). Animations off,
+    # because an animation running while a client is being timed is compositor
+    # work nobody asked for and sway's config has no equivalent to leave on.
     local cfg=$outdir/niri-bench.kdl
-    cat >"$cfg" <<'EOF'
+    local niri_prop="0.5"
+    [ "$fullscreen" = 1 ] && niri_prop="1.0"
+    cat >"$cfg" <<EOF
 layout {
     gaps 0
     focus-ring { off; }
     border { off; }
-    default-column-width { proportion 1.0; }
+    default-column-width { proportion ${niri_prop}; }
 }
 animations { off; }
 prefer-no-csd
