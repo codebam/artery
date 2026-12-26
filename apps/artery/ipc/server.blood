@@ -74,6 +74,10 @@ pub struct IpcServer {
     pub self_exe: Option<str> = .None
     pub trust_exe: Option<str> = .None
     pub shell_pid: i32 = -1
+    /// Canonical executable pinned for the current `shell_pid` (re-bound on respawn or after clear).
+    pub shell_exe: Option<str> = .None
+    /// PID that `shell_exe` was pinned for; mismatch means `shell_exe` must not be used as-is.
+    pub shell_exe_pid: i32 = -1
     pub next_client_id: u64 = 1
     pub clients: Vec<IpcClient> = []
 }
@@ -148,8 +152,127 @@ priv fn total_pending_tx(s: IpcServer) -> u64 {
     total
 }
 
+@derive(Copy)
+pub struct PeerClassification {
+    pub accept: bool
+    pub trusted: bool
+    pub is_shell: bool
+    pub pin_shell_exe: bool
+}
+
+/// Classify an accepted AF_UNIX peer: SO_PEERCRED uid must equal euid, and shell status
+/// additionally requires a live matching pid plus pinned shell executable.
+pub fn classify_peer(
+    cred_uid: u32,
+    euid: u32,
+    peer_pid: i32,
+    shell_pid: i32,
+    peer_exe: Option<str>,
+    pinned_shell_exe: Option<str>,
+    self_exe: Option<str>,
+    trust_exe: Option<str>
+) -> PeerClassification {
+    if cred_uid != euid {
+        return PeerClassification { accept: false, trusted: false, is_shell: false, pin_shell_exe: false }
+    }
+    let matches_self = match (self_exe, peer_exe) {
+        (.Some(a), .Some(b)) => !a.is_empty() && !b.is_empty() && a == b
+        _ => false,
+    }
+    let matches_trust = match (trust_exe, peer_exe) {
+        (.Some(a), .Some(b)) => !a.is_empty() && !b.is_empty() && a == b
+        _ => false,
+    }
+    let is_shell = false
+    let pin_shell_exe = false
+    if shell_pid > 0 && peer_pid == shell_pid {
+        match pinned_shell_exe {
+            .Some(expected) => {
+                if shell_exe_matches(peer_exe, expected) {
+                    is_shell = true
+                }
+            }
+            .None => {
+                let can_pin = match peer_exe {
+                    .Some(pe) => !pe.is_empty()
+                    .None => false
+                }
+                if can_pin {
+                    is_shell = true
+                    pin_shell_exe = true
+                }
+            }
+        }
+    }
+    PeerClassification {
+        accept: true,
+        trusted: is_shell || matches_self || matches_trust,
+        is_shell,
+        pin_shell_exe,
+    }
+}
+
+priv fn shell_exe_matches(peer_exe: Option<str>, expected_exe: str) -> bool {
+    if expected_exe.is_empty() {
+        return false
+    }
+    match peer_exe {
+        .Some(p) => !p.is_empty() && p == expected_exe,
+        .None => false,
+    }
+}
+
+/// A tracked `shell_pid` is stale once `/proc/<pid>/exe` cannot be read (exited or zombie)
+/// or its executable no longer matches the pinned shell image (PID already reused).
+priv fn shell_liveness_stale(cur_exe: Option<str>, pinned_exe: Option<str>, pinned_pid_matches: bool) -> bool {
+    let cur = match cur_exe {
+        .Some(p) => p
+        .None => return true,
+    }
+    if !pinned_pid_matches {
+        return false
+    }
+    match pinned_exe {
+        .Some(exp) => cur != exp,
+        .None => false,
+    }
+}
+
+priv fn clear_shell_identity(mut s: IpcServer, old_pid: i32) {
+    if s.shell_pid == old_pid {
+        s.shell_pid = -1
+        s.shell_exe = .None
+        s.shell_exe_pid = -1
+    }
+    for i in 0..s.clients.len() {
+        if s.clients[i].pid == old_pid {
+            s.clients[i].is_shell = false
+        }
+    }
+}
+
+/// Clear `shell_pid` when the tracked shell process is gone/zombie or its exe changed.
+/// Never calls waitpid here: ShellLifecycle owns reaping and restart backoff.
+priv fn refresh_shell_liveness(mut s: IpcServer) needs { artery.sys.ArterySys } {
+    if s.shell_pid <= 0 {
+        return
+    }
+    let cur_exe = artery.sys.read_peer_exe(s.shell_pid)
+    if shell_liveness_stale(cur_exe, s.shell_exe, s.shell_exe_pid == s.shell_pid) {
+        let old_pid = s.shell_pid
+        clear_shell_identity(mut s, old_pid)
+    }
+}
+
 /// Close and drop dead clients (without cloning live buffers) so they never hold MAX_CLIENTS slots.
 priv fn reap_dead_clients(mut s: IpcServer) needs { artery.sys.ArterySys } {
+    let old_shell_pid = s.shell_pid
+    let dead_shell_client = for i in 0..s.clients.len() {
+        if s.clients[i].dead && s.clients[i].pid == old_shell_pid { break true }
+    } else {
+        false
+    }
+    let shell_disconnected = old_shell_pid > 0 && dead_shell_client
     let has_dead = for i in 0..s.clients.len() {
         if s.clients[i].dead { break true }
     } else {
@@ -170,6 +293,16 @@ priv fn reap_dead_clients(mut s: IpcServer) needs { artery.sys.ArterySys } {
         }
     }
     s.clients = alive
+    if shell_disconnected {
+        let still_connected = for i in 0..s.clients.len() {
+            if !s.clients[i].dead && s.clients[i].pid == old_shell_pid { break true }
+        } else {
+            false
+        }
+        if !still_connected {
+            clear_shell_identity(mut s, old_shell_pid)
+        }
+    }
 }
 
 pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.ArterySys } {
@@ -177,6 +310,8 @@ pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.Artery
         return
     }
     reap_dead_clients(mut r#self)
+    refresh_shell_liveness(mut r#self)
+    let euid = artery.sys.ArterySys.geteuid()
     loop {
         if r#self.clients.len() >= MAX_CLIENTS {
             reap_dead_clients(mut r#self)
@@ -188,17 +323,34 @@ pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.Artery
         if fd < 0 {
             break
         }
-        let cred = artery.sys.query_peercred(fd)
-        let pid: i32 = match cred { .Some(c) => c.pid, .None => -1 }
-        let exe: Option<str> = if pid > 0 { artery.sys.read_peer_exe(pid) } else { .None }
-        let is_shell = r#self.shell_pid > 0 && pid == r#self.shell_pid
-        let matches_self = match (r#self.self_exe, exe) {
-            (.Some(a), .Some(b)) => a == b
-            _ => false,
+        let cred = match artery.sys.query_peercred(fd) {
+            .Some(c) => c
+            .None => {
+                artery.sys.log_err("control socket peer rejected: SO_PEERCRED failed")
+                let _ = artery.sys.ArterySys.fd_close(fd)
+                continue
+            }
         }
-        let matches_trust = match (r#self.trust_exe, exe) {
-            (.Some(a), .Some(b)) => a == b
-            _ => false,
+        if cred.uid != euid {
+            artery.sys.log_err("control socket peer rejected: uid ${cred.uid} != euid $euid")
+            let _ = artery.sys.ArterySys.fd_close(fd)
+            continue
+        }
+        let pid: i32 = cred.pid
+        let exe: Option<str> = if pid > 0 { artery.sys.read_peer_exe(pid) } else { .None }
+        let pinned_shell_exe: Option<str> = if r#self.shell_exe_pid == r#self.shell_pid {
+            r#self.shell_exe.clone()
+        } else {
+            .None
+        }
+        let cls = classify_peer(cred.uid, euid, pid, r#self.shell_pid, exe, pinned_shell_exe, r#self.self_exe, r#self.trust_exe)
+        if !cls.accept {
+            let _ = artery.sys.ArterySys.fd_close(fd)
+            continue
+        }
+        if cls.pin_shell_exe {
+            r#self.shell_exe = exe.clone()
+            r#self.shell_exe_pid = r#self.shell_pid
         }
         let id = r#self.next_client_id
         r#self.next_client_id += 1
@@ -207,8 +359,8 @@ pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.Artery
             fd,
             pid,
             exe,
-            trusted: is_shell || matches_self || matches_trust,
-            is_shell,
+            trusted: cls.trusted,
+            is_shell: cls.is_shell,
         })
     }
 }
@@ -1129,6 +1281,9 @@ pub fn IpcServer.shutdown(mut r#self: IpcServer) needs { artery.sys.ArterySys } 
         let _ = artery.sys.ArterySys.fd_close(r#self.clients[i].fd)
     }
     r#self.clients = []
+    r#self.shell_pid = -1
+    r#self.shell_exe = .None
+    r#self.shell_exe_pid = -1
     if r#self.listen_fd >= 0 {
         let _ = artery.sys.ArterySys.fd_close(r#self.listen_fd)
         r#self.listen_fd = -1
@@ -2057,5 +2212,157 @@ test "control_socket launcher rejects traversal non-desktop ids and NUL query fi
         assert ok_lines[0].contains("\"type\":\"launcher.list\"")
         assert ok_lines[0].contains("\"generation\":8")
         assert state.launcher_gen == 8u64
+    }
+}
+
+test "control_socket peer uid must equal euid and shell requires matching exe" {
+    provide { artery.sys.ArterySys } {
+        let uid: u32 = 1000u32
+        let other_uid: u32 = 1001u32
+        let shell_exe: Option<str> = .Some("/usr/bin/artery-shell-gtk")
+        let self_exe: Option<str> = .Some("/usr/bin/artery")
+
+        // Cross-UID peers are rejected outright even when PID and exe match shell or self.
+        let cross = classify_peer(other_uid, uid, 4242, 4242, shell_exe, shell_exe, self_exe, self_exe)
+        assert !cross.accept
+        assert !cross.trusted
+        assert !cross.is_shell
+        assert !cross.pin_shell_exe
+        let cross_self = classify_peer(other_uid, uid, 9000, 4242, self_exe, .None, self_exe, .None)
+        assert !cross_self.accept
+        assert !cross_self.trusted
+
+        // Same-UID shell with matching pinned exe is shell + trusted without re-pinning.
+        let ok_shell = classify_peer(uid, uid, 4242, 4242, shell_exe, shell_exe, self_exe, .None)
+        assert ok_shell.accept
+        assert ok_shell.trusted
+        assert ok_shell.is_shell
+        assert !ok_shell.pin_shell_exe
+
+        // PID reuse by a different executable must NOT yield shell or trust.
+        let reused_other = classify_peer(uid, uid, 4242, 4242, .Some("/usr/bin/impostor"), shell_exe, self_exe, .None)
+        assert reused_other.accept
+        assert !reused_other.is_shell
+        assert !reused_other.trusted
+        assert !reused_other.pin_shell_exe
+
+        // Unreadable exe (exited/zombie process) must NOT yield shell status.
+        let dead_exe = classify_peer(uid, uid, 4242, 4242, .None, .None, self_exe, .None)
+        assert dead_exe.accept
+        assert !dead_exe.is_shell
+        assert !dead_exe.trusted
+        assert !dead_exe.pin_shell_exe
+
+        // First shell connection for a new shell_pid pins its exe; afterwards mismatches fail.
+        let first_pin = classify_peer(uid, uid, 4242, 4242, shell_exe, .None, self_exe, .None)
+        assert first_pin.is_shell
+        assert first_pin.pin_shell_exe
+
+        // Stale / unset shell_pid never matches a shell client.
+        assert !classify_peer(uid, uid, 4242, -1, shell_exe, shell_exe, .None, .None).is_shell
+        assert !classify_peer(uid, uid, 4242, 0, shell_exe, shell_exe, .None, .None).is_shell
+        assert !classify_peer(uid, uid, 4243, 4242, shell_exe, shell_exe, .None, .None).is_shell
+
+        // Same-UID self_exe trust still works for non-shell clients.
+        let trusted_self = classify_peer(uid, uid, 5000, 4242, self_exe, .None, self_exe, .None)
+        assert trusted_self.accept
+        assert trusted_self.trusted
+        assert !trusted_self.is_shell
+
+        // Liveness staleness predicate: dead/zombie exe or changed pinned exe -> stale.
+        assert shell_liveness_stale(.None, shell_exe, true)
+        assert shell_liveness_stale(.None, .None, false)
+        assert shell_liveness_stale(.Some("/usr/bin/impostor"), shell_exe, true)
+        assert !shell_liveness_stale(shell_exe, shell_exe, true)
+        assert !shell_liveness_stale(shell_exe, shell_exe, false)
+
+        assert shell_exe_matches(shell_exe, "/usr/bin/artery-shell-gtk")
+        assert !shell_exe_matches(.None, "/usr/bin/artery-shell-gtk")
+        assert !shell_exe_matches(shell_exe, "")
+        assert !shell_exe_matches(.Some(""), "")
+    }
+}
+
+test "control_socket shell_pid clears on disconnect and refuses reused PID mismatch" {
+    provide { artery.sys.ArterySys } {
+        let path = "/tmp/art-ipc-shellpid-${artery.sys.ArterySys.monotonic_ns()}.sock"
+        let srv = IpcServer.new()
+        assert srv.listen(path) is .Ok(_)
+        let my_pid = artery.sys.ArterySys.getpid()
+        let self_exe = artery.sys.read_self_exe()
+        assert self_exe is .Some(_)
+
+        // Shell process connects: pid + uid match and exe gets pinned for shell_pid.
+        srv.shell_pid = my_pid
+        srv.shell_exe = .None
+        srv.shell_exe_pid = -1
+        let cfd1 = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd1 >= 0
+        srv.accept_pending()
+        assert srv.clients.len() == 1
+        let shell_id = srv.clients[0].id
+        assert srv.clients[0].pid == my_pid
+        assert srv.is_client_shell(shell_id)
+        assert srv.is_client_trusted(shell_id)
+        assert srv.shell_exe_pid == my_pid
+        match (srv.shell_exe, self_exe) {
+            (.Some(a), .Some(b)) => assert a == b
+            _ => assert false
+        }
+
+        // Shell disconnect (EOF) + reap must clear stale shell_pid and its pinned exe.
+        let _ = artery.sys.ArterySys.fd_close(cfd1)
+        let _ = srv.accept_and_read(0)
+        srv.flush_and_reap(0)
+        assert srv.clients.is_empty()
+        assert srv.shell_pid == -1
+        assert srv.shell_exe is .None
+        assert srv.shell_exe_pid == -1
+
+        // A subsequent client at the same PID is NOT shell once shell_pid was cleared.
+        let cfd2 = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd2 >= 0
+        srv.accept_pending()
+        assert srv.clients.len() == 1
+        assert !srv.is_client_shell(srv.clients[0].id)
+        let _ = artery.sys.ArterySys.fd_close(cfd2)
+        let _ = srv.accept_and_read(0)
+        srv.flush_and_reap(0)
+        assert srv.clients.is_empty()
+
+        // Pinned exe mismatch on a still-set shell_pid (PID already reused) clears shell_pid
+        // before classifying the new client, even when matches_self is disabled.
+        srv.self_exe = .None
+        srv.shell_pid = my_pid
+        srv.shell_exe = .Some("/nonexistent/original-shell-binary")
+        srv.shell_exe_pid = my_pid
+        let cfd3 = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd3 >= 0
+        srv.accept_pending()
+        assert srv.shell_pid == -1
+        assert srv.clients.len() == 1
+        assert !srv.is_client_shell(srv.clients[0].id)
+        assert !srv.is_client_trusted(srv.clients[0].id)
+        let _ = artery.sys.ArterySys.fd_close(cfd3)
+        let _ = srv.accept_and_read(0)
+        srv.flush_and_reap(0)
+
+        // Stale shell_pid pointing to a non-existent PID is cleared on accept_pending too.
+        let missing_pid: i32 = for cand in 3_000_000..4_194_300 {
+            if artery.sys.read_peer_exe(cand.to_i32()) is .None { break cand.to_i32() }
+        } else { -1 }
+        assert missing_pid > 0
+        srv.shell_pid = missing_pid
+        srv.shell_exe = .None
+        srv.shell_exe_pid = missing_pid
+        let cfd4 = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd4 >= 0
+        srv.accept_pending()
+        assert srv.shell_pid == -1
+        assert srv.clients.len() == 1
+        assert !srv.is_client_shell(srv.clients[0].id)
+        let _ = artery.sys.ArterySys.fd_close(cfd4)
+
+        srv.shutdown()
     }
 }
