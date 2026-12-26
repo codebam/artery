@@ -20,22 +20,119 @@ const WALLPAPER_VIDEO_EXTENSIONS = new Set([
   'mp4', 'm4v', 'mov', 'webm', 'ogv', 'mkv',
 ]);
 
+const WALLPAPER_SAFE_URL_SCHEMES = new Set(['file:', 'http:', 'https:']);
+const WALLPAPER_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+/* eslint-disable-next-line no-control-regex */
+const WALLPAPER_CONTROL_RE = /[\x00-\x1f\x7f]/;
+
+function parseWallpaperUrl(value) {
+  if (typeof value !== 'string' || value === '' || WALLPAPER_CONTROL_RE.test(value)
+      || value.includes('\\') || value.includes('"') || value.includes("'")) {
+    return null;
+  }
+  try {
+    const parsed = new URL(value);
+    return WALLPAPER_SAFE_URL_SCHEMES.has(parsed.protocol) ? parsed : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+/* Quote a URL for a CSS `url("...")` token: percent-encoding backslash and
+ * double quote means neither can close the string or escape out of it. */
+function wallpaperCssUrl(url) {
+  return `url("${url.replace(/\\/g, '%5C').replace(/"/g, '%22')}")`;
+}
+
+/* A single CSS function token with balanced parentheses and nothing after
+ * its closing paren: no escapes, control characters, statement separators
+ * (`;`) or block delimiters that could smuggle extra declarations. */
+function isPlainCssCall(value) {
+  if (WALLPAPER_CONTROL_RE.test(value) || /[\\;{}]/.test(value)) return false;
+  let depth = 0;
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === '(') depth++;
+    else if (value[i] === ')') {
+      depth--;
+      if (depth < 0 || (depth === 0 && i !== value.length - 1)) return false;
+    }
+  }
+  return depth === 0 && value.endsWith(')');
+}
+
+/* Validate an explicit `url(...)` value and re-emit it in canonical quoted
+ * form. Anything with a scheme must parse under the safe scheme allowlist;
+ * scheme-less paths are local relative/absolute paths and must not carry a
+ * colon, escape, or quote trick. Returns null when unsafe. */
+function wallpaperImageFromCssUrl(value) {
+  if (!isPlainCssCall(value) || !value.toLowerCase().startsWith('url(')) return null;
+  const body = value.slice(4, -1).trim();
+  let target = null;
+  const quoted = /^(['"])([^'"]*)\1$/.exec(body);
+  if (quoted) {
+    target = quoted[2];
+  } else if (body !== '' && !/[\s()'"]/.test(body)) {
+    target = body;
+  }
+  if (!target || target.includes('\\') || WALLPAPER_CONTROL_RE.test(target)) return null;
+  if (WALLPAPER_SCHEME_RE.test(target)) {
+    const parsed = parseWallpaperUrl(target);
+    return parsed === null ? null : wallpaperCssUrl(parsed.href);
+  }
+  if (target.includes(':')) return null;
+  return wallpaperCssUrl(target);
+}
+
 /* What a resolved wallpaper URL names, when it names a video.
  *
  * CSS values are never films, however they are spelled: `url(/pic/loop.mp4)`
  * is a picture the engine is asked for and not something this can play, and a
- * gradient has no file at all. A URL's extension is read without its query or
- * fragment, because a server that hands a film out usually appends a token to
- * it. Returns the URL itself, or null for "draw it as a picture". */
+ * gradient has no file at all. Only `file:`, `http:` and `https:` URLs are
+ * eligible; other schemes (`ftp:`, `javascript:`, `data:`) are never played.
+ * A URL's extension is read without its query or fragment, because a server
+ * that hands a film out usually appends a token to it. Returns the URL itself,
+ * or null for "draw it as a picture". */
 function wallpaperVideoUrl(value) {
+  if (typeof value !== 'string') return null;
   if (/^(url\(|[a-z-]*gradient\()/i.test(value)) return null;
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return null;
-  const path = value.split('#')[0].split('?')[0];
+  const parsed = parseWallpaperUrl(value);
+  if (parsed === null) return null;
+  const path = parsed.pathname;
   const slash = path.lastIndexOf('/');
   const dot = path.lastIndexOf('.');
   if (dot <= slash) return null;
   return WALLPAPER_VIDEO_EXTENSIONS.has(path.slice(dot + 1).toLowerCase())
     ? value : null;
+}
+
+/* Classify a non-video wallpaper value into `{ value, image, colour }`, or
+ * return null when it is an unsafe URL or CSS value (which must never fall
+ * through into `--wallpaper` or `--wallpaper-color`). */
+function classifyWallpaperValue(raw) {
+  const video = wallpaperVideoUrl(raw);
+  if (video !== null) return { value: raw, video, image: null, colour: null };
+  if (/^url\(/i.test(raw)) {
+    const image = wallpaperImageFromCssUrl(raw);
+    return image === null ? null : { value: raw, video: null, image, colour: null };
+  }
+  if (/^[a-z-]*gradient\(/i.test(raw)) {
+    if (!isPlainCssCall(raw) || /url\s*\(/i.test(raw)) return null;
+    return { value: raw, video: null, image: raw, colour: null };
+  }
+  if (WALLPAPER_SCHEME_RE.test(raw)) {
+    const parsed = parseWallpaperUrl(raw);
+    if (parsed === null) return null;
+    return {
+      value: raw, video: null, image: wallpaperCssUrl(parsed.href), colour: null,
+    };
+  }
+  if (/^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(raw)
+      || /^(?:transparent|[a-z]+)$/i.test(raw)
+      || (/^(?:rgba?|hsla?)\(/i.test(raw) && isPlainCssCall(raw)
+          && !/url\s*\(/i.test(raw))) {
+    return { value: raw, video: null, image: null, colour: raw };
+  }
+  return null;
 }
 
 /* Play a video as one output's desktop background, or stop and unload the
@@ -416,11 +513,11 @@ function applyWallpaperConfig(message) {
      is suppressed on the outputs that run one (see syncOutputWallpaper) rather
      than cleared page-wide: an output without an extension still shows the
      picture. The extension is applied separately, once its script loads. */
-  const value = typeof message.wallpaper === 'string'
+  const rawValue = typeof message.wallpaper === 'string'
     && message.wallpaper.trim() !== ''
     && message.background_terminal !== true
     ? message.wallpaper.trim() : null;
-  if (value === null
+  if (rawValue === null
       && typeof message.wallpaper === 'string' && message.wallpaper.trim() === ''
       && message.background_terminal !== true) {
     /* An empty value re-applied over a live wallpaper leaves it untouched.
@@ -432,25 +529,15 @@ function applyWallpaperConfig(message) {
        they are left with it. */
     return;
   }
-  /* A GIF — or an animated WebP or APNG — is a picture and stays one: the
-     engine animates a `background-image` of it, which keeps all five fittings,
-     `tile` included. Only a video needs the element. */
-  const video = value !== null ? wallpaperVideoUrl(value) : null;
-  /* An image is a `url()` or a gradient of any kind; a URL of its own is
-     wrapped, quoted, because a resolved path is percent-encoded but may still
-     hold a bracket or a comma that an unquoted url() would end at. Everything
-     else is a colour. */
-  let image = null;
-  let colour = null;
-  if (value !== null && video === null) {
-    if (/^(url\(|[a-z-]*gradient\()/i.test(value)) {
-      image = value;
-    } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
-      image = `url("${value.replace(/"/g, '%22')}")`;
-    } else {
-      colour = value;
-    }
-  }
+  /* Only `file:`/`http:`/`https:` URLs, clean `url()`/gradient calls and plain
+     colours are accepted; an unsafe scheme (`javascript:`, `data:`, `ftp:`) or
+     a value trying to close `url()` into extra declarations is rejected to the
+     shell's own fallback gradient rather than written to a CSS property. */
+  const classified = rawValue !== null ? classifyWallpaperValue(rawValue) : null;
+  const value = classified !== null ? classified.value : null;
+  const video = classified !== null ? classified.video : null;
+  const image = classified !== null ? classified.image : null;
+  const colour = classified !== null ? classified.colour : null;
   /* The media element follows the same value, and null stops whatever was
      playing: a picture, a colour, no wallpaper and a terminal behind the page
      all mean there is no film on this desktop. The setting is kept before the
