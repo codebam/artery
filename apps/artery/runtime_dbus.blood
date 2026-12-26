@@ -1036,7 +1036,30 @@ pub fn sync_input_capture_zones(mut d: DbusRuntimeState, outputs: [artery.state.
             y: lr.y,
         })
     }
-    let affected = d.input_capture.update_zones(zones)
+    let (affected, deact_opt) = d.input_capture.update_zones(zones)
+    if deact_opt is .Some(deact) {
+        // Queue EI release/stop frames into the receiver's outbound buffer (flushed on the
+        // next receiver poll) and emit `Deactivated` before the `ZonesChanged` signals.
+        for i in 0..d.ei_receivers.len() {
+            if d.ei_receivers[i].session_path == deact.session_handle {
+                for k in deact.release_keys {
+                    d.ei_receivers[i].server.send_keyboard_key(k, false)
+                }
+                for b in deact.release_buttons {
+                    d.ei_receivers[i].server.send_button(b, false)
+                }
+                d.ei_receivers[i].server.send_stop_emulating()
+                d.ei_receivers[i].server.send_device_frame(0u64)
+                break
+            }
+        }
+        d.pending_ic_signals.push(QueuedPortalSignal {
+            path: artery.services.PORTAL_OBJECT_PATH,
+            iface: artery.services.INPUT_CAPTURE_IFACE,
+            member: "Deactivated",
+            body: artery.services.encode_capture_deactivated(deact),
+        })
+    }
     let zs = d.input_capture.zone_set
     for handle in affected {
         d.pending_ic_signals.push(QueuedPortalSignal {
@@ -7074,4 +7097,57 @@ test "send_ipc_error delivers context and message to target client tx_buf" {
     assert delivered.contains("\"context\":\"network.connect\"")
     assert delivered.contains("NetworkManager is unavailable")
     assert state.ipc.clients[1].tx_buf.len() == 0
+}
+
+test "input_capture sync_input_capture_zones emits deactivation cleanly" {
+    provide { vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let d = DbusRuntimeState.new()
+        d.input_capture.shell_live = true
+        let outs: Vec<artery.state.outputs.OutputInfo> = [artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 1920u32, height: 1080u32, x: 0i32, y: 0i32, enabled: true,
+        }]
+        sync_input_capture_zones(mut d, outs.view_of())
+        assert d.input_capture.zones.len() == 1u64 && d.pending_ic_signals.is_empty()
+
+        assert d.input_capture.create_session2("/s/zc", "org.test.Kvm", ":1.20") is .Ok(_)
+        assert d.input_capture.start_session("/s/zc", artery.services.IC_CAP_POINTER, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_SUCCESS
+        let .Some(caps) = d.input_capture.authorize_eis("/s/zc") else {
+            assert false
+            return
+        }
+        let .Ok((srv, client_fd)) = vein.backend.EiServer.open_receiver_socketpair(ic_caps_to_ei_caps(caps), []) else {
+            assert false
+            return
+        }
+        d.ei_receivers.push(EiSessionSlot { session_path: "/s/zc", server: move srv })
+
+        let bar: Vec<artery.services.CaptureBarrier> = [artery.services.CaptureBarrier { id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32 }]
+        assert d.input_capture.set_barriers("/s/zc", d.input_capture.zone_set, bar.view_of()) is .Ok(_)
+        assert d.input_capture.enable_session("/s/zc") is .Ok(())
+        assert d.input_capture.check_pointer_crossing(1910.0, 500.0, 1925.0, 500.0) is .Some(_)
+        d.input_capture.record_captured_key(30u32, true)
+        let before_out = d.ei_receivers[0].server.out_buf.len()
+
+        // Unchanged layout does not deactivate an active capture.
+        sync_input_capture_zones(mut d, outs.view_of())
+        assert d.input_capture.active is .Some(_) && d.pending_ic_signals.is_empty()
+
+        // Layout change deactivates first and emits Deactivated before ZonesChanged.
+        let outs2: Vec<artery.state.outputs.OutputInfo> = [artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 2560u32, height: 1080u32, x: 0i32, y: 0i32, enabled: true,
+        }]
+        sync_input_capture_zones(mut d, outs2.view_of())
+        assert d.input_capture.active is .None
+        assert d.pending_ic_signals.len() == 2u64
+        assert d.pending_ic_signals[0].member == "Deactivated"
+        assert d.pending_ic_signals[1].member == "ZonesChanged"
+        assert d.ei_receivers[0].server.out_buf.len() > before_out
+
+        let zs_before = d.input_capture.zone_set
+        sync_input_capture_zones(mut d, outs2.view_of())
+        assert d.input_capture.zone_set == zs_before
+
+        let _ = artery.sys.ArterySys.fd_close(client_fd)
+        cleanup_dbus_resources(mut d)
+    }
 }
