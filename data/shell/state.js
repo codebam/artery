@@ -377,19 +377,6 @@ let mprisPlayer = null;
  * or null when nothing has arrived. Only sent while a battery widget is
  * on the bar — lid policy can still run without one. */
 let powerState = null;
-let powerOpen = false;
-/* The wireless radio and the Bluetooth adapter, as the compositor last read
- * them off NetworkManager and BlueZ, and whether either picker is on screen.
- * Both are null until a picker has been opened once: neither daemon is talked
- * to at all until something asks, because a scan is a radio transmitting. */
-let networkState = null;
-let networkOpen = false;
-/* The network the passphrase box is open for, or null when it is not. One at a
- * time — it is a box under one row, not a dialog — and the name is what the
- * answer is sent back with. */
-let networkAsking = null;
-let bluetoothState = null;
-let bluetoothOpen = false;
 /* The settings panel: whether it is on screen, which window had the keyboard
  * before it took it, whether a display change is waiting to be confirmed, and
  * where the last save went (null when there has not been one this opening).
@@ -830,24 +817,6 @@ function sendOverlays() {
   send({ type: 'shell.overlay', rects: [...overlays.values()].flat() });
 }
 
-/* What an SSID is drawn as: the real name, minus the characters that would
- * make it lie about itself.
- *
- * An SSID is bytes on the wire and any of these is legal in one — it is the
- * drawing that lies, not the radio: a neighbour broadcasting a bidi
- * override draws the trusted name reordered, a zero-width character makes
- * a spoof compare visually equal to the real one, and a control character
- * draws as nothing or as a glyph that is not its sound. Stripped for
- * display only: the name a join is asked for (`send`) keeps its exact
- * characters, because that is what the compositor matches against the
- * radio's. Applied wherever an SSID is shown — the picker row, its spoken
- * name, the passphrase prompt and the bar tooltip — never to the wire. */
-const SSID_SPOOF_RE =
-  /[\u0000-\u001f\u007f-\u009f\u200b-\u200d\u202a-\u202e\u2066-\u2069\ufeff]/g;
-function displaySsid(ssid) {
-  return String(ssid ?? '').replace(SSID_SPOOF_RE, '');
-}
-
 /* Everything a departing monitor left in the map.
  *
  * The per-output rectangles are keyed `kind:name` — `notifications:DP-1`,
@@ -874,9 +843,6 @@ const trayMenuEl = document.getElementById('tray-menu');
 const clipboardEl = document.getElementById('clipboard');
 const launcherEl = document.getElementById('launcher');
 const notificationCentreEl = document.getElementById('notification-centre');
-const powerEl = document.getElementById('power-picker');
-const networkEl = document.getElementById('network-picker');
-const bluetoothEl = document.getElementById('bluetooth-picker');
 const calendarEl = document.getElementById('calendar');
 const settingsEl = document.getElementById('settings');
 const lockEl = document.getElementById('lock');

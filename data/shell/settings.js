@@ -157,9 +157,6 @@ function toggleSettings() {
   closeClipboard();
   closeLauncher();
   closeNotificationCentre();
-  closeNetworkPicker();
-  closeBluetoothPicker();
-  closePowerPicker();
   closeCalendar();
   closeTrayMenu();
   /* Remembered before the keyboard is taken, because taking it is what loses

@@ -156,25 +156,8 @@ function handleShellCommand(command, args) {
       setNotificationDnd(arg === 'on' ? true
         : arg === 'off' ? false : !notificationDndManual);
       break;
-    /* The two radios. Bound to Mod4+Shift+n and Mod4+Shift+t, and reachable
-       by clicking the bar's network module — the same two ways in the
-       clipboard and the power picker have between them. */
-    case 'network':
-      toggleNetworkPicker();
-      break;
-    case 'bluetooth':
-      toggleBluetoothPicker();
-      break;
-    /* The power picker: the profiles the daemon offers, then the rows that
-       are always there — suspend, power off, reboot, quit. A shell verb for
-       the same reason the clipboard and the network radios are: the
-       compositor keeps the list and the page draws it. */
-    case 'power':
-      togglePowerPicker();
-      break;
     /* The calendar under the clock. A shell verb as well as a click on the
-       module, which is the pair the network picker and the power picker each
-       have: the pointer is the obvious way in, and a desk driven from the
+       module: the pointer is the obvious way in, and a desk driven from the
        keyboard should not have to reach for one to see what the date is. */
     case 'calendar':
       toggleCalendar();
@@ -640,59 +623,6 @@ function sanitizeInbound(message) {
     case 'mpris.update':
       return inboundOptional(message, 'player', (v) => typeof v === 'object')
         ? message : null;
-
-    /* A radio snapshot is a list of rows the picker draws verbatim, so each
-       row is rebuilt field by field rather than passed through: a
-       non-array list refuses the whole message (the picker keeps the last
-       good snapshot), a row with no ssid/address to name or act on is
-       dropped, and every other field is typed or clamped — strength into
-       0–100, rssi into i16 — so a bad number paints a real bar instead of
-       'undefined' and cannot be sent back as a connect address. */
-    case 'network.update': {
-      if (message.access_points !== undefined && message.access_points !== null
-          && !Array.isArray(message.access_points)) {
-        return null;
-      }
-      const out = { ...message };
-      out.access_points = (Array.isArray(message.access_points)
-        ? message.access_points : [])
-        .filter((point) => point && typeof point === 'object'
-          && !Array.isArray(point) && typeof point.ssid === 'string')
-        .map((point) => ({
-          ...point,
-          strength: inboundAmount(point.strength, 0, 100) ?? 0,
-          security: typeof point.security === 'string' ? point.security : '',
-          known: point.known === true,
-          active: point.active === true,
-        }));
-      return out;
-    }
-
-    case 'bluetooth.update': {
-      if (message.devices !== undefined && message.devices !== null
-          && !Array.isArray(message.devices)) {
-        return null;
-      }
-      const out = { ...message };
-      out.devices = (Array.isArray(message.devices) ? message.devices : [])
-        .filter((device) => device && typeof device === 'object'
-          && !Array.isArray(device) && typeof device.address === 'string')
-        .map((device) => {
-          const clean = {
-            ...device,
-            name: typeof device.name === 'string' ? device.name : '',
-            icon: typeof device.icon === 'string' ? device.icon : '',
-            paired: device.paired === true,
-            trusted: device.trusted === true,
-            connected: device.connected === true,
-          };
-          const rssi = inboundAmount(device.rssi, -32768, 32767);
-          if (rssi === null) delete clean.rssi;
-          else clean.rssi = rssi;
-          return clean;
-        });
-      return out;
-    }
 
     default:
       return message;
@@ -1411,17 +1341,6 @@ function dispatchViewport(message) {
       applySessionUnlock();
       break;
 
-    case 'network.update':
-      /* Sent whenever NetworkManager changes its mind, which while a scan is
-         running is several times a second. Drawn only while the picker is
-         open; see applyNetwork. */
-      applyNetwork(message);
-      break;
-
-    case 'bluetooth.update':
-      applyBluetooth(message);
-      break;
-
     case 'tray.menu':
       /* The compositor fetched the menu; the shell draws exactly what it was
          handed. Only items whose menu this compositor can read send one —
@@ -1609,23 +1528,10 @@ document.addEventListener('click', () => {
      that act — forget, and an action button — so what reaches here is a click
      on the list's own background or beyond it. */
   closeNotificationCentre();
-  /* And the two radio pickers, on the same terms. Closing them is not only
-     tidiness: the network picker stops the scan and the Bluetooth one stops
-     the discovery, so one left open by a click that missed is a radio left
-     transmitting. The click that opens the network picker — on the bar's
-     network module — stops itself for exactly this reason. */
-  closeNetworkPicker();
-  closeBluetoothPicker();
-  /* And the power picker, on the same terms. Its rows stop the clicks that
-     act — a profile chosen, or suspend / power off / reboot / quit — so what
-     reaches here is a click that missed, and the battery widget that opens
-     it stops itself the same way the network module does. */
-  closePowerPicker();
   /* And the calendar, on the same terms as the notification centre: it is
      mostly text, so its panel stops the clicks that land on it rather than
      leaving that to rows that mostly are not buttons. What reaches here is a
-     click past it — and the click on the clock that opens it stops itself, the
-     way the network module's does. */
+     click past it — and the click on the clock that opens it stops itself. */
   closeCalendar();
   /* And the settings panel. Its dialog stops the clicks that act — a switch,
      a field clicked for the caret, Save — so what reaches here is a click on

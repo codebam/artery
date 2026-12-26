@@ -427,13 +427,6 @@ function renderBarModules(name) {
   setModule(m.disk, s.disk_free >= 0 ? `󰋊 ${formatBytes(s.disk_free)}` : '');
   setModule(m.net, s.net_rx !== undefined
     ? `󰇚 ${formatBytes(s.net_rx)}/s 󰕒 ${formatBytes(s.net_tx)}/s` : '');
-  /* The throughput stays the number on the bar — it is what a status bar's
-     network module has always been — and which network it is goes in the
-     tooltip. Two figures and a name would not fit, and the name is the part
-     somebody looks up rather than watches. Only once the picker has been
-     opened at least once: nothing talks to NetworkManager before that, so
-     until then there is nothing truthful to say. */
-  setModuleTitle(m.net, networkTitle());
   /* Not a status sample: nothing in `lastStatus` moves when the chord is
      pressed, so the toggle is drawn from its own state. */
   updateDndToggle(m.dnd);
@@ -450,19 +443,6 @@ function setModule(el, text) {
  * sample. */
 function setModuleTitle(el, title) {
   if (el && el.title !== title) el.title = title;
-}
-
-/* What the network module's tooltip says. The wired case matters: a desktop on
- * a cable is online with no network joined, and a tooltip that said "not
- * connected" would be wrong in the way that sends somebody looking for a
- * fault. */
-function networkTitle() {
-  if (!networkState?.available) return 'network';
-  /* Sanitized (see state.js): this is the name a tooltip vouches for, and
-     a bidi override in it would reorder the trusted name into a spoof. */
-  if (networkState.ssid) return `network — ${displaySsid(networkState.ssid)}`;
-  if (networkState.wired) return 'network — wired';
-  return 'network — not connected';
 }
 
 /* ------------------------------------------------------------------------
@@ -1216,17 +1196,11 @@ function wireWidget(el) {
     const w = el._widget;
     if (!w) {
       /* A module rather than a widget. Only one of them answers a click: the
-         network module opens the picker, the way the battery widget opens the
-         profile list. Stopped here so the document's own listener — which
-         closes every picker — does not close the one this just opened. */
-      if (el._module === 'net') {
-        e.stopPropagation?.();
-        toggleNetworkPicker();
-      } else if (el._module === 'clock') {
-        /* And the clock, which opens the calendar under itself — stopped for
-           the same reason: the document's listener closes every dropdown, and
-           the click that opened this one would be the click that closed it.
-           The element is handed over so the panel hangs off the clock that was
+         clock, which opens the calendar under itself. Stopped here so the
+         document's own listener — which closes every picker — does not close
+         the one this just opened. */
+      if (el._module === 'clock') {
+        /* The element is handed over so the panel hangs off the clock that was
            pressed, which on a two-monitor desk is not the same as the first
            one the shell knows about. */
         e.stopPropagation?.();
@@ -1238,12 +1212,6 @@ function wireWidget(el) {
       /* A click that missed the buttons — on the cover or the title — is the
          same as pressing play. */
       send({ type: 'mpris.control', action: 'play-pause' });
-    } else if (w.type === 'battery') {
-      /* Stopped for the same reason the network module above is: without it
-         the document's listener — the one that closes every picker — would
-         close the one this click just opened. */
-      e.stopPropagation?.();
-      togglePowerPicker();
     } else if (w.type === 'ai' && w.provider === 'openai') {
       const auth = aiAuth.get('openai');
       if (auth?.state === 'pending' && auth.url) {
@@ -1589,6 +1557,22 @@ function aiUsageTitle(provider) {
     .filter(Boolean).join('\n') || `${provider} usage`;
 }
 
+/* UPower's last sample, stored here for the battery widget, the low-battery
+ * warnings and extensions. The picker this used to draw is gone, so nothing
+ * but the bar and the warnings read it now. */
+function applyPower(snapshot) {
+  powerState = snapshot && typeof snapshot === 'object' ? snapshot : null;
+  /* The low-battery warnings ride this path, not the widget's paint: a
+     laptop with a lid policy and no battery widget on the bar still has a
+     battery to warn about, and the compositor sends the snapshot for it
+     (see `handle_power`). Driving the check from here — once per sample,
+     ahead of the paint — keeps the "no battery" re-arm in one place
+     (`checkLowBattery`) instead of duplicated in `batteryText`, which then
+     only formats the percentage. */
+  checkLowBattery();
+  renderBarsWidgets();
+}
+
 /* Charge and charging state, as UPower last reported them. Empty when there
  * is no battery — a desktop, or a laptop whose DisplayDevice has gone —
  * so the widget collapses through `.module:empty`. */
@@ -1617,7 +1601,7 @@ function batteryText() {
 /* ------------------------------------------------------------------------
  * Low battery warnings
  *
- * applyPower (power.js) runs this on every power sample, widget or not,
+ * applyPower (below) runs this on every power sample, widget or not,
  * which is exactly the tick a warning must not repeat on: UPower sends
  * `power.update` whenever the percentage moves, so a naive "warn at 15%"
  * would toast at 15, 14, 13 … until the machine died. Each threshold fires
@@ -1670,10 +1654,10 @@ function batteryTimeRemaining(seconds) {
   return rest ? `about ${hours}h ${rest}m` : `about ${hours}h`;
 }
 
-/* One check per power sample, driven by `applyPower` (power.js) rather
-   than by the widget's paint, so a laptop with no battery widget on the
-   bar still warns. Takes no argument: it reads `powerState` itself, which
-   is the sample `applyPower` has just stored, and folds the no-battery
+/* One check per power sample, driven by `applyPower` rather than by the
+   widget's paint, so a laptop with no battery widget on the bar still
+   warns. Takes no argument: it reads `powerState` itself, which is the
+   sample `applyPower` has just stored, and folds the no-battery
    case in here — forget every threshold and take their toasts down, so a
    battery that comes back starts unfired rather than carrying warnings
    from a previous device. That re-arm lived in `batteryText` while the
