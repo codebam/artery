@@ -15,6 +15,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -437,7 +438,13 @@ static void CEF_CALLBACK bph_on_context_initialized(cef_browser_process_handler_
 
     cef_string_t url_str;
     memset(&url_str, 0, sizeof(url_str));
-    cef_string_from_utf8(b->url, strlen(b->url), &url_str);
+    if (b->url == NULL || b->url[0] == '\0' ||
+        !cef_string_from_utf8(b->url, strlen(b->url), &url_str)) {
+        fprintf(stderr, "artery_cef_shim: failed to convert browser URL from UTF-8\n");
+        cef_string_clear(&url_str);
+        client->base.base.release(&client->base.base);
+        return;
+    }
     cef_browser_view_t *view = cef_browser_view_create(&client->base, &url_str, &bs, NULL, NULL, NULL);
     cef_string_clear(&url_str);
     if (view == NULL) {
@@ -517,10 +524,60 @@ static cef_browser_process_handler_t *CEF_CALLBACK app_get_bph(cef_app_t *self)
     return NULL;
 }
 
+static int artery_cef_check_api_abi(void)
+{
+    const char *hash = cef_api_hash(CEF_API_VERSION, 0);
+    if (hash == NULL || strcmp(hash, CEF_API_HASH_PLATFORM) != 0) {
+        fprintf(stderr,
+                "artery_cef_shim: CEF API hash mismatch (expected %s, got %s); refusing ABI-incompatible libcef\n",
+                CEF_API_HASH_PLATFORM,
+                hash != NULL ? hash : "(null)");
+        return -EPROTONOSUPPORT;
+    }
+    return 0;
+}
+
+static int artery_cef_validate_main_args(int argc, char **argv)
+{
+    if (argc < 0) {
+        return -EINVAL;
+    }
+    if (argc > 0 && argv == NULL) {
+        return -EINVAL;
+    }
+    for (int i = 0; i < argc; i++) {
+        if (argv[i] == NULL) {
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+static int artery_cef_no_sandbox_opt_in(int argc, char **argv)
+{
+    const char *env = getenv("VIEWPORT_CEF_NO_SANDBOX");
+    if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) {
+        return 1;
+    }
+    if (argv != NULL) {
+        for (int i = 0; i < argc; i++) {
+            if (strcmp(argv[i], "--no-sandbox") == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int artery_cef_execute_process(int argc, char **argv)
 {
-    if (cef_api_hash(CEF_API_VERSION_LAST, 0) == NULL) {
-        return -EIO;
+    int arc_rc = artery_cef_validate_main_args(argc, argv);
+    if (arc_rc != 0) {
+        return arc_rc;
+    }
+    int abi_rc = artery_cef_check_api_abi();
+    if (abi_rc != 0) {
+        return abi_rc;
     }
     cef_main_args_t args;
     args.argc = argc;
@@ -539,11 +596,16 @@ int artery_cef_run(
     ArteryCefRenderCrashCb on_crash,
     ArteryCefWindowClosedCb on_closed)
 {
-    if (url == NULL || cache_dir == NULL) {
+    if (url == NULL || url[0] == '\0' || cache_dir == NULL || cache_dir[0] == '\0') {
         return -EINVAL;
     }
-    if (cef_api_hash(CEF_API_VERSION_LAST, 0) == NULL) {
-        return -EIO;
+    int arc_rc = artery_cef_validate_main_args(argc, argv);
+    if (arc_rc != 0) {
+        return arc_rc;
+    }
+    int abi_rc = artery_cef_check_api_abi();
+    if (abi_rc != 0) {
+        return abi_rc;
     }
 
     ArteryCefBph *bph = (ArteryCefBph *)calloc(1, sizeof(*bph));
@@ -583,9 +645,22 @@ int artery_cef_run(
     cef_settings_t settings;
     memset(&settings, 0, sizeof(settings));
     settings.size = sizeof(settings);
-    settings.no_sandbox = 1;
-    cef_string_from_utf8(cache_dir, strlen(cache_dir), &settings.root_cache_path);
-    cef_string_from_utf8(cache_dir, strlen(cache_dir), &settings.cache_path);
+    /* Sandbox stays enabled unless explicitly opted out via VIEWPORT_CEF_NO_SANDBOX=1
+     * or an explicit --no-sandbox entry in argv. */
+    settings.no_sandbox = artery_cef_no_sandbox_opt_in(argc, argv);
+    if (!cef_string_from_utf8(cache_dir, strlen(cache_dir), &settings.root_cache_path)) {
+        fprintf(stderr, "artery_cef_shim: failed to convert root_cache_path from UTF-8\n");
+        cef_string_clear(&settings.root_cache_path);
+        app->base.base.release(&app->base.base);
+        return -EINVAL;
+    }
+    if (!cef_string_from_utf8(cache_dir, strlen(cache_dir), &settings.cache_path)) {
+        fprintf(stderr, "artery_cef_shim: failed to convert cache_path from UTF-8\n");
+        cef_string_clear(&settings.root_cache_path);
+        cef_string_clear(&settings.cache_path);
+        app->base.base.release(&app->base.base);
+        return -EINVAL;
+    }
 
     int ok = cef_initialize(&args, &settings, &app->base, NULL);
     cef_string_clear(&settings.root_cache_path);
