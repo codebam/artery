@@ -336,6 +336,26 @@ priv fn prs_assert_stack_order_consistent(state: artery.state.ArteryState, expec
     assert seen.len() == expected
 }
 
+/// Create a real socketpair client (server end registered on the display, peer end returned).
+priv fn prs_new_peer(mut rt: artery.runtime.ArteryRuntime) -> (u64, i32) needs { vein.VeinSys, artery.sys.ArterySys } {
+    let fds: [i32; 2] = [-1i32, -1i32]
+    assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+    let cid = rt.display.create_client_fd(fds[0], 0u32)
+    assert cid != 0u64
+    let _ = artery.sys.ArterySys.fd_set_nonblock(fds[1], 1i32)
+    (cid, fds[1])
+}
+
+priv fn prs_count_lines_containing(lines: [str], needle: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..lines.len() {
+        if lines[i].contains(needle) {
+            n += 1u64
+        }
+    }
+    n
+}
+
 test "sync_views converges 256 synthetic toplevels through unmap and close, sync_view_configures is idempotent" {
     provide {
         vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
@@ -1210,6 +1230,364 @@ test "runtime lifecycle: single-pixel mapping, lock grab release, and unmap/clos
         assert rt.syncobj_acquire_eventfds.is_empty()
         assert rt.pending_flip_releases.is_empty()
 
+        prs_destroy_runtime(move rt)
+    }
+}
+
+test "sync_views shell binding requires matching non-zero shell_pid and ignores app_id spoofing" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio,
+    } {
+        let rt = prs_new_runtime()?
+        let state = new_test_state()
+        let (cid_e, cfd_e) = prs_new_peer(mut rt)
+        let (cid_s, cfd_s) = prs_new_peer(mut rt)
+        let client_pid: i32 = 0i32
+        if vein.wl.client_creds(cid_e) is .Some(c) {
+            client_pid = c.pid
+        }
+        assert client_pid > 0i32
+
+        // Spoofed app_id from a client whose PID != state.ipc.shell_pid must leave
+        // existing shell bindings untouched and fall through as a normal view.
+        rt.shell_surface_id = 4242u64
+        rt.shell_toplevel_obj_id = 4243u64
+        rt.shell_xdg_surface_obj_id = 4244u64
+        state.ipc.shell_pid = client_pid + 1i32
+        let spoof_surf = 750_000u64
+        let spoof_win = 950_000u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid_e, spoof_surf, spoof_win, "evil-shell_index.html", "Spoof", 640u32, 480u32, true
+        )
+        prs_tick_views(mut rt, mut state, 1_000_000_000u64)
+        prs_drain_client(cfd_e)
+        assert rt.shell_surface_id == 4242u64
+        assert rt.shell_toplevel_obj_id == 4243u64
+        assert rt.shell_xdg_surface_obj_id == 4244u64
+        assert state.views.id_for_surface(spoof_surf).is_some()
+
+        // shell_pid == 0 cannot hijack a cleared shell slot either.
+        rt.shell_surface_id = 0u64
+        rt.shell_toplevel_obj_id = 0u64
+        rt.shell_xdg_surface_obj_id = 0u64
+        state.ipc.shell_pid = 0i32
+        let spoof2_surf = 750_001u64
+        let spoof2_win = 950_001u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid_e, spoof2_surf, spoof2_win, "viewport_shell_index.html", "Spoof2", 640u32, 480u32, true
+        )
+        prs_tick_views(mut rt, mut state, 1_016_000_000u64)
+        prs_drain_client(cfd_e)
+        assert rt.shell_surface_id == 0u64
+        assert rt.shell_toplevel_obj_id == 0u64
+        assert rt.shell_xdg_surface_obj_id == 0u64
+        assert state.views.id_for_surface(spoof2_surf).is_some()
+
+        // Positive control: client PID == non-zero state.ipc.shell_pid binds shell fields
+        // and is NOT registered in state.views.
+        rt.handlers.xdg.toplevels.clear()
+        rt.handlers.xdg.surfaces.clear()
+        state.ipc.shell_pid = client_pid
+        let shell_surf = 750_002u64
+        let shell_win = 950_002u64
+        let (shell_tl, shell_xdg) = prs_add_synthetic_toplevel(
+            mut rt, cid_s, shell_surf, shell_win, "shell_index.html", "Shell", 640u32, 480u32, true
+        )
+        prs_tick_views(mut rt, mut state, 1_032_000_000u64)
+        prs_drain_client(cfd_s)
+        assert rt.shell_surface_id == shell_surf
+        assert rt.shell_toplevel_obj_id == shell_tl
+        assert rt.shell_xdg_surface_obj_id == shell_xdg
+        assert state.views.id_for_surface(shell_surf).is_none()
+
+        let _ = artery.sys.ArterySys.fd_close(cfd_e)
+        let _ = artery.sys.ArterySys.fd_close(cfd_s)
+        prs_destroy_runtime(move rt)
+    }
+}
+
+test "sync_views map focus is gated while locked and restored after unlock" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio,
+    } {
+        let rt = prs_new_runtime()?
+        let state = new_test_state()
+        let ipc_id = add_mock_ipc_client(mut state, true, true)
+        let (cid, cfd) = prs_new_peer(mut rt)
+
+        let surf_a = 751_000u64
+        let win_a = 951_000u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid, surf_a, win_a, "focus.a", "Focus A", 64u32, 48u32, true
+        )
+        prs_tick_views(mut rt, mut state, 1_000_000_000u64)
+        prs_drain_client(cfd)
+        let vid_a = state.views.id_for_surface(surf_a) ?? 0u32
+        assert vid_a != 0u32
+        assert state.focused_view_id == vid_a
+        assert rt.focused_wl_surface == surf_a
+        state.input.keyboard_focus = artery.input.KeyboardFocus.Wayland { surface_id: surf_a, view_id: vid_a }
+        let _ = take_client_lines(mut state, ipc_id)
+
+        // Built-in lock: a newly mapped Wayland toplevel must not steal focus or emit view.focused.
+        state.lock_power.locked = true
+        let surf_b = 751_001u64
+        let win_b = 951_001u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid, surf_b, win_b, "focus.b", "Focus B", 64u32, 48u32, true
+        )
+        prs_tick_views(mut rt, mut state, 1_016_000_000u64)
+        prs_drain_client(cfd)
+        assert state.focused_view_id == vid_a
+        assert state.input.keyboard_focus == artery.input.KeyboardFocus.Wayland { surface_id: surf_a, view_id: vid_a }
+        assert rt.focused_wl_surface == surf_a
+        let lines_b = take_client_lines(mut state, ipc_id)
+        assert prs_count_lines_containing(lines_b.view_of(), "\"type\":\"view.focused\"") == 0u64
+        assert state.views.id_for_surface(surf_b).is_some()
+
+        // Clear the built-in lock state so the external lock check starts from a clean slate.
+        state.lock_power.locked = false
+        rt.handlers.session_lock.locked = false
+        rt.handlers.session_lock.builtin_locked = false
+
+        // External session lock: same focus isolation and silence.
+        rt.handlers.session_lock.locked = true
+        let surf_c = 751_002u64
+        let win_c = 951_002u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid, surf_c, win_c, "focus.c", "Focus C", 64u32, 48u32, true
+        )
+        prs_tick_views(mut rt, mut state, 1_032_000_000u64)
+        prs_drain_client(cfd)
+        assert state.focused_view_id == vid_a
+        assert state.input.keyboard_focus == artery.input.KeyboardFocus.Wayland { surface_id: surf_a, view_id: vid_a }
+        assert rt.focused_wl_surface == surf_a
+        let lines_c = take_client_lines(mut state, ipc_id)
+        assert prs_count_lines_containing(lines_c.view_of(), "\"type\":\"view.focused\"") == 0u64
+        assert state.views.id_for_surface(surf_c).is_some()
+
+        // Positive control: after unlock, a new toplevel takes focus and emits view.focused.
+        rt.handlers.session_lock.locked = false
+        rt.handlers.session_lock.builtin_locked = false
+        let surf_d = 751_003u64
+        let win_d = 951_003u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid, surf_d, win_d, "focus.d", "Focus D", 64u32, 48u32, true
+        )
+        prs_tick_views(mut rt, mut state, 1_048_000_000u64)
+        prs_drain_client(cfd)
+        let vid_d = state.views.id_for_surface(surf_d) ?? 0u32
+        assert vid_d != 0u32
+        assert state.focused_view_id == vid_d
+        assert state.focused_view_id != vid_a
+        assert rt.focused_wl_surface == surf_d
+        let lines_d = take_client_lines(mut state, ipc_id)
+        assert prs_count_lines_containing(lines_d.view_of(), "\"type\":\"view.focused\"") >= 1u64
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        prs_destroy_runtime(move rt)
+    }
+}
+
+test "sync_views single-pixel toplevels place with viewport_dst or 1x1 fallback and report overlapping output" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio,
+    } {
+        let rt = prs_new_runtime()?
+        let state = new_test_state()
+        let ipc_id = add_mock_ipc_client(mut state, true, true)
+        let (cid, cfd) = prs_new_peer(mut rt)
+
+        // LEFT-1 covers x=-800..0; MAIN-2 covers x=0..1920. Views placed at x=0 overlap MAIN-2.
+        state.outputs.list = [
+            artery.state.outputs.OutputInfo { name: "LEFT-1", width: 800u32, height: 600u32, x: -800i32, y: 0i32 },
+            artery.state.outputs.OutputInfo { name: "MAIN-2", width: 1920u32, height: 1080u32, x: 0i32, y: 0i32 },
+        ]
+
+        let sp_surf = 752_000u64
+        let sp_win = 952_000u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid, sp_surf, sp_win, "sp.viewport", "SP Viewport", 1u32, 1u32, false
+        )
+        let ss1 = vein.compositor.SurfaceState.new(sp_surf, cid)
+        ss1.current.viewport_dst = .Some(vein.util.SizeI32.new(64i32, 48i32))
+        rt.compositor.surfaces.insert(sp_surf, move ss1)
+        rt.single_pixel_surfaces.insert(sp_surf, (255u8, 0u8, 0u8, 255u8))
+
+        let fb_surf = 752_001u64
+        let fb_win = 952_001u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid, fb_surf, fb_win, "sp.fallback", "SP Fallback", 1u32, 1u32, false
+        )
+        rt.single_pixel_surfaces.insert(fb_surf, (0u8, 255u8, 0u8, 255u8))
+
+        prs_tick_views(mut rt, mut state, 1_000_000_000u64)
+        prs_drain_client(cfd)
+        assert state.views.items.len() == 2u64
+
+        let vid1 = state.views.id_for_surface(sp_surf) ?? 0u32
+        assert vid1 != 0u32
+        let idx1 = state.views.find_index(vid1) ?? 0u64
+        assert idx1 < state.views.items.len()
+        assert state.views.items[idx1].placed
+        assert state.views.items[idx1].box_rect.width == 64i32
+        assert state.views.items[idx1].box_rect.height == 48i32
+
+        let vid2 = state.views.id_for_surface(fb_surf) ?? 0u32
+        assert vid2 != 0u32
+        let idx2 = state.views.find_index(vid2) ?? 0u64
+        assert idx2 < state.views.items.len()
+        assert state.views.items[idx2].placed
+        assert state.views.items[idx2].box_rect.width == 1i32
+        assert state.views.items[idx2].box_rect.height == 1i32
+
+        let lines = take_client_lines(mut state, ipc_id)
+        assert prs_count_lines_containing(lines.view_of(), "\"type\":\"view.added\"") == 2u64
+        assert prs_count_lines_containing(lines.view_of(), "\"output\":\"MAIN-2\"") == 2u64
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        prs_destroy_runtime(move rt)
+    }
+}
+
+test "sync_views unmap and close clear matching interactive grab and release surface syncobj state" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio,
+    } {
+        let rt = prs_new_runtime()?
+        let state = new_test_state()
+        let _ipc_id = add_mock_ipc_client(mut state, true, true)
+        let (cid, cfd) = prs_new_peer(mut rt)
+
+        let surf_a = 753_000u64
+        let win_a = 953_000u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid, surf_a, win_a, "grab.a", "Grab A", 64u32, 48u32, true
+        )
+        let surf_b = 753_001u64
+        let win_b = 953_001u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid, surf_b, win_b, "grab.b", "Grab B", 64u32, 48u32, true
+        )
+        let surf_c = 753_002u64
+        let win_c = 953_002u64
+        let _ = prs_add_synthetic_toplevel(
+            mut rt, cid, surf_c, win_c, "grab.c", "Grab C", 64u32, 48u32, true
+        )
+        prs_tick_views(mut rt, mut state, 1_000_000_000u64)
+        prs_drain_client(cfd)
+        let vid_a = state.views.id_for_surface(surf_a) ?? 0u32
+        let vid_b = state.views.id_for_surface(surf_b) ?? 0u32
+        let vid_c = state.views.id_for_surface(surf_c) ?? 0u32
+        assert vid_a != 0u32 && vid_b != 0u32 && vid_c != 0u32
+
+        let tl_a = 91_001u64
+        let tl_b = 91_002u64
+        let tl_c = 91_003u64
+        rt.surface_active_release.push((surf_a, tl_a, 1u64))
+        rt.surface_active_release.push((surf_b, tl_b, 2u64))
+        rt.surface_active_release.push((surf_c, tl_c, 3u64))
+        rt.retired_syncobj_releases.push((surf_a, tl_a, 4u64))
+        rt.retired_syncobj_releases.push((surf_b, tl_b, 5u64))
+        rt.retired_syncobj_releases.push((surf_c, tl_c, 6u64))
+        rt.surface_pending_acquire.push((surf_a, tl_a, 7u64))
+        rt.surface_pending_acquire.push((surf_b, tl_b, 8u64))
+        rt.surface_pending_acquire.push((surf_c, tl_c, 9u64))
+        rt.syncobj_acquire_eventfds.push((surf_a, tl_a, 7u64, -1i32, 0u64))
+        rt.syncobj_acquire_eventfds.push((surf_b, tl_b, 8u64, -1i32, 0u64))
+        rt.syncobj_acquire_eventfds.push((surf_c, tl_c, 9u64, -1i32, 0u64))
+
+        // Unmap A while the grab belongs to B: grab must be preserved, A's syncobj state released.
+        rt.interactive_grab_kind = 1u32
+        rt.interactive_grab_view_id = vid_b
+        rt.interactive_grab_button = 272u32
+        rt.surface_pixels.retain { sp => sp.surface_id != surf_a }
+        prs_tick_views(mut rt, mut state, 1_016_000_000u64)
+        prs_drain_client(cfd)
+        assert state.views.id_for_surface(surf_a).is_none()
+        assert rt.interactive_grab_kind == 1u32
+        assert rt.interactive_grab_view_id == vid_b
+        assert rt.interactive_grab_button == 272u32
+        assert rt.surface_active_release.len() == 2u64
+        assert rt.retired_syncobj_releases.len() == 2u64
+        assert rt.surface_pending_acquire.len() == 2u64
+        assert rt.syncobj_acquire_eventfds.len() == 2u64
+        for i in 0..rt.surface_active_release.len() {
+            let s = rt.surface_active_release[i].0
+            assert s == surf_b || s == surf_c
+        }
+        for i in 0..rt.retired_syncobj_releases.len() {
+            let s = rt.retired_syncobj_releases[i].0
+            assert s == surf_b || s == surf_c
+        }
+        for i in 0..rt.surface_pending_acquire.len() {
+            let s = rt.surface_pending_acquire[i].0
+            assert s == surf_b || s == surf_c
+        }
+        for i in 0..rt.syncobj_acquire_eventfds.len() {
+            let s = rt.syncobj_acquire_eventfds[i].0
+            assert s == surf_b || s == surf_c
+        }
+
+        // Unmap C while the grab belongs to C: grab cleared and C's syncobj state released.
+        rt.interactive_grab_kind = 2u32
+        rt.interactive_grab_view_id = vid_c
+        rt.interactive_grab_button = 273u32
+        rt.surface_pixels.retain { sp => sp.surface_id != surf_c }
+        prs_tick_views(mut rt, mut state, 1_032_000_000u64)
+        prs_drain_client(cfd)
+        assert state.views.id_for_surface(surf_c).is_none()
+        assert rt.interactive_grab_kind == 0u32
+        assert rt.interactive_grab_view_id == 0u32
+        assert rt.interactive_grab_button == 0u32
+        assert rt.surface_active_release.len() == 1u64
+        assert rt.surface_active_release[0].0 == surf_b
+        assert rt.retired_syncobj_releases.len() == 1u64
+        assert rt.retired_syncobj_releases[0].0 == surf_b
+        assert rt.surface_pending_acquire.len() == 1u64
+        assert rt.surface_pending_acquire[0].0 == surf_b
+        assert rt.syncobj_acquire_eventfds.len() == 1u64
+        assert rt.syncobj_acquire_eventfds[0].0 == surf_b
+
+        // Close B (toplevel disappears) while the grab belongs to B: grab cleared and all state released.
+        rt.interactive_grab_kind = 1u32
+        rt.interactive_grab_view_id = vid_b
+        rt.interactive_grab_button = 272u32
+        let kept_tls: Vec<vein.handlers.XdgToplevelRecord> = []
+        for ti in 0..rt.handlers.xdg.toplevels.len() {
+            if rt.handlers.xdg.toplevels[ti].window_id != win_b {
+                kept_tls.push(rt.handlers.xdg.toplevels[ti].clone())
+            }
+        }
+        rt.handlers.xdg.toplevels = kept_tls
+        let kept_surfs: Vec<vein.handlers.XdgSurfaceRecord> = []
+        for si in 0..rt.handlers.xdg.surfaces.len() {
+            if rt.handlers.xdg.surfaces[si].surface_id != surf_b {
+                kept_surfs.push(rt.handlers.xdg.surfaces[si].clone())
+            }
+        }
+        rt.handlers.xdg.surfaces = kept_surfs
+        prs_tick_views(mut rt, mut state, 1_048_000_000u64)
+        prs_drain_client(cfd)
+        assert state.views.id_for_surface(surf_b).is_none()
+        assert rt.links.is_empty()
+        assert rt.interactive_grab_kind == 0u32
+        assert rt.interactive_grab_view_id == 0u32
+        assert rt.interactive_grab_button == 0u32
+        assert rt.surface_active_release.is_empty()
+        assert rt.retired_syncobj_releases.is_empty()
+        assert rt.surface_pending_acquire.is_empty()
+        assert rt.syncobj_acquire_eventfds.is_empty()
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
         prs_destroy_runtime(move rt)
     }
 }
