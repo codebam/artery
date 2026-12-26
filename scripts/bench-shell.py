@@ -137,30 +137,37 @@ def pss_kb(pids: list[int]) -> int:
 
 
 class Socket:
-    """The control socket, which is how the shell is driven."""
+    """Trusted control-socket client via `<binary> msg` so SO_PEERCRED matches self_exe."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, binary: str):
         self.path = path
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.connect(path)
-        self.sock.setblocking(False)
+        self.binary = binary
 
     def send(self, message: dict) -> None:
-        payload = (json.dumps(message) + "\n").encode()
+        payload = json.dumps(message)
         try:
-            self.sock.sendall(payload)
-        except BlockingIOError:
-            # The compositor is behind. Dropping a tick of load is better than
-            # blocking the sampler, which would show up as a gap in the CPU
-            # series and read as the desktop going quiet.
+            subprocess.run(
+                [
+                    self.binary,
+                    "msg",
+                    "--socket",
+                    self.path,
+                    "--timeout",
+                    "1",
+                    "--raw",
+                    payload,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            # Dropping a tick is better than blocking the sampler.
             pass
 
     def drain(self) -> None:
-        try:
-            while self.sock.recv(65536):
-                pass
-        except (BlockingIOError, OSError):
-            pass
+        pass
 
 
 def wait_for(log: pathlib.Path, needle: str, timeout: float) -> str | None:
@@ -263,7 +270,7 @@ def run(
             raise SystemExit("the shell never spoke; there is nothing to measure")
 
         runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-        control = Socket(f"{runtime}/viewport-{display}.sock")
+        control = Socket(f"{runtime}/viewport-{display}.sock", binary)
 
         # Windows for the shell to lay out across the scrolling strip. An empty
         # desktop has no columns to scroll or resize, so the load would only
