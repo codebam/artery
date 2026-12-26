@@ -24,6 +24,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -536,14 +537,64 @@ static int fill_sun_addr(struct sockaddr_un *addr, const char *path) {
     return 0;
 }
 
+/* Create missing parent directories of path with mode 0700. Existing directories
+ * are left untouched (never chmod system dirs such as /tmp or $XDG_RUNTIME_DIR). */
+static int ensure_parent_dirs_0700(const char *path) {
+    if (!path || !path[0]) {
+        return -EINVAL;
+    }
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path) {
+        return 0;
+    }
+    size_t dlen = (size_t)(slash - path);
+    char *dir = (char *)malloc(dlen + 1);
+    if (!dir) {
+        return -ENOMEM;
+    }
+    memcpy(dir, path, dlen);
+    dir[dlen] = '\0';
+    for (size_t i = 1; i <= dlen; i++) {
+        if (dir[i] == '/' || dir[i] == '\0') {
+            char saved = dir[i];
+            dir[i] = '\0';
+            if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+                int err = errno;
+                free(dir);
+                return -err;
+            }
+            struct stat st;
+            if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                free(dir);
+                return -ENOTDIR;
+            }
+            dir[i] = saved;
+        }
+    }
+    free(dir);
+    return 0;
+}
+
 int32_t artery_sys_unix_listen(const char *path, int32_t backlog, int32_t unlink_existing) {
     struct sockaddr_un addr;
     int rc = fill_sun_addr(&addr, path);
     if (rc < 0) {
         return rc;
     }
+    rc = ensure_parent_dirs_0700(path);
+    if (rc != 0) {
+        return rc;
+    }
     if (unlink_existing) {
-        if (unlink(path) != 0 && errno != ENOENT) {
+        struct stat st;
+        if (lstat(path, &st) == 0) {
+            if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) {
+                return S_ISSOCK(st.st_mode) ? -EPERM : -EEXIST;
+            }
+            if (unlink(path) != 0 && errno != ENOENT) {
+                return -errno;
+            }
+        } else if (errno != ENOENT) {
             return -errno;
         }
     }
@@ -852,17 +903,27 @@ static int32_t read_canonical_link(const char *link_path, char *out_buf, size_t 
     if (n < 0) {
         return -errno;
     }
-    raw[n] = '\0';
-    char resolved[PATH_MAX];
-    const char *src = realpath(raw, resolved);
-    if (!src) {
-        src = raw;
+    if ((size_t)n >= sizeof(raw) - 1) {
+        return -ENAMETOOLONG;
     }
-    size_t len = strlen(src);
+    raw[n] = '\0';
+    static const char deleted_suffix[] = " (deleted)";
+    const size_t suffix_len = sizeof(deleted_suffix) - 1;
+    size_t raw_len = (size_t)n;
+    if (raw_len >= suffix_len &&
+        memcmp(raw + raw_len - suffix_len, deleted_suffix, suffix_len) == 0) {
+        return -ENOENT;
+    }
+    char resolved[PATH_MAX];
+    if (!realpath(raw, resolved)) {
+        int err = errno;
+        return -(err != 0 ? err : ENOENT);
+    }
+    size_t len = strlen(resolved);
     if (len >= out_cap) {
         return -ENAMETOOLONG;
     }
-    memcpy(out_buf, src, len + 1);
+    memcpy(out_buf, resolved, len + 1);
     return (int32_t)len;
 }
 
@@ -1206,6 +1267,41 @@ int32_t artery_sys_pipe(int32_t *out_fds) {
     return 0;
 }
 
+static void close_non_stdio_fds_child(void) {
+#if defined(SYS_close_range)
+    if (syscall(SYS_close_range, 3UL, ~0UL, 0UL) == 0) {
+        return;
+    }
+#endif
+    DIR *dir = opendir("/proc/self/fd");
+    if (dir) {
+        int dfd = dirfd(dir);
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (ent->d_name[0] == '.') {
+                continue;
+            }
+            char *end = NULL;
+            long fd = strtol(ent->d_name, &end, 10);
+            if (!end || *end != '\0') {
+                continue;
+            }
+            if (fd >= 3 && fd != (long)dfd) {
+                close((int)fd);
+            }
+        }
+        closedir(dir);
+        return;
+    }
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    if (maxfd < 3 || maxfd > 1048576) {
+        maxfd = 1048576;
+    }
+    for (long fd = 3; fd < maxfd; fd++) {
+        close((int)fd);
+    }
+}
+
 int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid) {
     if (!cmd || !cmd[0] || !out_pid) return -EINVAL;
     pid_t pid = fork();
@@ -1216,6 +1312,7 @@ int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid) {
         sigset_t empty_mask;
         sigemptyset(&empty_mask);
         sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        close_non_stdio_fds_child();
         char *argv[] = { (char *)"sh", (char *)"-c", (char *)cmd, NULL };
         execv("/bin/sh", argv);
         execvp("sh", argv);
@@ -1259,20 +1356,72 @@ int32_t artery_sys_file_exists(const char *path) {
 
 int32_t artery_sys_write_file(const char *path, const uint8_t *buf, size_t len) {
     if (!path || !path[0]) return -EINVAL;
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return -errno;
+    if (!buf && len > 0) return -EINVAL;
+
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (S_ISLNK(st.st_mode)) return -ELOOP;
+    } else if (errno != ENOENT) {
+        return -errno;
+    }
+
+    size_t plen = strlen(path);
+    size_t tmp_cap = plen + 64;
+    char *tmp = (char *)malloc(tmp_cap);
+    if (!tmp) return -ENOMEM;
+
+    int fd = -1;
+    for (unsigned int attempt = 0; attempt < 128; attempt++) {
+        snprintf(tmp, tmp_cap, "%s.tmp.%ld.%u", path, (long)getpid(), attempt);
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) {
+            int err = errno;
+            free(tmp);
+            return -err;
+        }
+    }
+    if (fd < 0) {
+        free(tmp);
+        return -EEXIST;
+    }
+
+    int err = 0;
+    if (fchmod(fd, 0600) != 0) {
+        err = errno;
+    }
     size_t off = 0;
-    while (off < len) {
+    while (!err && off < len) {
         ssize_t n = write(fd, buf + off, len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
-            int err = errno;
-            close(fd);
-            return -err;
+            err = errno;
+            break;
+        }
+        if (n == 0) {
+            err = EIO;
+            break;
         }
         off += (size_t)n;
     }
-    close(fd);
+    if (!err && fsync(fd) != 0) {
+        err = errno;
+    }
+    if (close(fd) != 0 && !err) {
+        err = errno;
+    }
+    if (err != 0) {
+        unlink(tmp);
+        free(tmp);
+        return -err;
+    }
+    if (rename(tmp, path) != 0) {
+        err = errno;
+        unlink(tmp);
+        free(tmp);
+        return -err;
+    }
+    free(tmp);
     return 0;
 }
 

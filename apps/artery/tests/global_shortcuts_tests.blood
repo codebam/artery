@@ -72,3 +72,57 @@ test "global shortcut signal encoder emits session path, id, timestamp, and opti
     assert enc.arg_count == 4u32
     assert enc.buf.len() > 0
 }
+
+test "global shortcuts bind list and close enforce session owner" {
+    let gs = artery.services.GlobalShortcutsState.new(true)
+    assert gs.create_session("/gs/own", "org.example.owner", ":1.5") is .Ok(())
+    let reqs: Vec<artery.services.RequestedShortcut> = [artery.services.RequestedShortcut {
+        id: "ptt", description: "Push to talk", trigger: "CTRL+m",
+    }]
+
+    // Spoofed and empty senders cannot bind or list, and do not queue consents.
+    let spoof_bind = gs.bind_shortcuts("/gs/req-spoof", "/gs/own", ":1.99", reqs.view_of())
+    assert spoof_bind is .Err(e) && e == "caller does not own shortcut session"
+    let empty_bind = gs.bind_shortcuts("/gs/req-empty", "/gs/own", "", reqs.view_of())
+    assert empty_bind is .Err(e) && e == "caller does not own shortcut session"
+    assert gs.pending_consents.is_empty()
+    assert gs.list_shortcuts("/gs/own", ":1.99") is .Err(e) && e == "caller does not own shortcut session"
+    assert gs.list_shortcuts("/gs/own", "") is .Err(e) && e == "caller does not own shortcut session"
+    assert gs.close_session("/gs/own", ":1.99", 10u64) is .Err(_)
+    assert gs.close_session("/gs/own", "", 11u64) is .Err(_)
+
+    // Matching owner succeeds on bind, list, and close.
+    assert gs.bind_shortcuts("/gs/req-own", "/gs/own", ":1.5", reqs.view_of()) is .Ok(.Some(_))
+    let approved: Vec<artery.services.GrantedShortcut> = [artery.services.GrantedShortcut {
+        id: "ptt", description: "Push to talk", chord: "CTRL+m", has_command_mod: true,
+    }]
+    assert gs.resolve_consent("/gs/req-own", approved.view_of()) is .Ok(_)
+    assert gs.list_shortcuts("/gs/own", ":1.5") is .Ok(xs) && xs.len() == 1u64
+    assert gs.list_shortcuts("/gs/own", ":1.99") is .Err(_)
+
+    // Persisted-grant immediate bind path also rejects non-owners before mutating bound shortcuts.
+    gs.store.remember("org.example.owner", approved.view_of())
+    let other_req: Vec<artery.services.RequestedShortcut> = [artery.services.RequestedShortcut {
+        id: "mute", description: "Mute", trigger: "CTRL+u",
+    }]
+    assert gs.bind_shortcuts("/gs/req-other", "/gs/own", ":1.99", other_req.view_of()) is .Err(_)
+    assert gs.list_shortcuts("/gs/own", ":1.5") is .Ok(still) && still.len() == 1u64 && still[0].id == "ptt"
+    assert gs.bind_shortcuts("/gs/req-own2", "/gs/own", ":1.5", reqs.view_of()) is .Ok(.None)
+
+    assert gs.close_session("/gs/own", ":1.5", 20u64) is .Ok(_)
+    assert gs.list_shortcuts("/gs/own", ":1.5") is .Err(e) && e == "unknown shortcut session"
+}
+
+test "global shortcuts reject bind list and close on empty-owner sessions" {
+    let gs = artery.services.GlobalShortcutsState.new(true)
+    assert gs.create_session("/gs/anon", "org.example.anon", "") is .Ok(())
+    let reqs: Vec<artery.services.RequestedShortcut> = [artery.services.RequestedShortcut {
+        id: "ptt", description: "Push to talk", trigger: "CTRL+m",
+    }]
+    // Fail closed: session.owner must be non-empty and equal sender.
+    assert gs.bind_shortcuts("/gs/req-a", "/gs/anon", "", reqs.view_of()) is .Err(_)
+    assert gs.bind_shortcuts("/gs/req-b", "/gs/anon", ":1.5", reqs.view_of()) is .Err(_)
+    assert gs.list_shortcuts("/gs/anon", "") is .Err(_)
+    assert gs.list_shortcuts("/gs/anon", ":1.5") is .Err(_)
+    assert gs.close_session("/gs/anon", ":1.5", 30u64) is .Err(_)
+}
