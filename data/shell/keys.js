@@ -68,7 +68,7 @@ const KEY_CHORD_MODIFIERS = [
 ];
 const KEY_CHORD_MODIFIER_NAMES = new Map([
   ...KEY_CHORD_MODIFIERS.map(([flag, name]) => [name.toLowerCase(), name]),
-  ['mod4', 'Mod4'], ['super', 'Mod4'], ['command', 'Mod4'], ['win', 'Mod4'],
+  ['mod4', 'Mod4'], ['meta', 'Mod4'], ['super', 'Mod4'], ['command', 'Mod4'], ['win', 'Mod4'],
   ['control', 'Ctrl'],
 ]);
 
