@@ -109,8 +109,20 @@ test "gap_ipc_server listen and shutdown create private socket and reject bad pa
         if bad_res is .Err(e) { assert e.contains("NUL") }
         assert bad_server.listen_fd < 0
 
-        let missing_path = std.path.join(dir.path, "no-such-parent/missing.sock")
-        assert bad_server.listen(missing_path) is .Err(_)
+        // unix_listen creates missing parent directories (0700) and a private socket inside them.
+        let nested_server = artery.ipc.server.IpcServer.new()
+        let nested_path = std.path.join(dir.path, "created-parent/nested.sock")
+        assert nested_server.listen(nested_path) is .Ok(())
+        assert artery.msg.socket.validate_socket(nested_path) is .Ok(())
+        nested_server.shutdown()
+        assert nested_server.listen_fd == -1
+
+        // A regular file in the parent path cannot become a directory: listen must fail cleanly.
+        let blocker_file = std.path.join(dir.path, "not-a-dir")
+        std.sys.Fs.write(blocker_file, b"regular file")?
+        let block_res = bad_server.listen(std.path.join(blocker_file, "child.sock"))
+        assert block_res is .Err(_)
+        assert bad_server.listen_fd < 0
 
         server.shutdown()
         assert server.listen_fd == -1
@@ -242,16 +254,17 @@ test "gap_ipc_server flush_client handles partial writes EAGAIN stalls and peer 
         let server = artery.ipc.server.IpcServer.new()
         server.clients.push(artery.ipc.server.IpcClient { id: 1, fd: pair.a })
         let chunk: Vec<u8> = std.Vec.filled(65_536u64, 120u8)
-        for i in 0..40 {
+        for i in 0..128 {
             server.clients[0].tx_buf.push_bytes(chunk.view_of())
         }
         let initial = server.clients[0].tx_buf.len()
-        assert initial > artery.ipc.server.MAX_BACKLOG
+        assert initial > artery.ipc.server.MAX_BACKLOG * 4
 
+        // Partial writes advance tx_off rather than shrinking tx_buf until compaction.
         server.flush_client(0, 1000)
-        let after_first = server.clients[0].tx_buf.len()
-        assert after_first < initial
-        assert after_first > 0
+        let pending_after_first = server.clients[0].tx_buf.len() - server.clients[0].tx_off
+        assert pending_after_first < initial
+        assert pending_after_first > artery.ipc.server.MAX_BACKLOG
         assert server.clients[0].stalled_since_ms is .None
 
         for i in 0..2000 {
