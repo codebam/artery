@@ -711,7 +711,9 @@ pub fn exchange_fd(
                 }
             } else if rrc == artery.bridge.LINE_EOF {
                 eof = true
-            } else if rrc == artery.bridge.LINE_ERR || rrc == artery.bridge.LINE_OVERRUN {
+            } else if rrc == artery.bridge.LINE_OVERRUN {
+                return .Err("compositor reply exceeded maximum line length")
+            } else if rrc == artery.bridge.LINE_ERR {
                 return .Err("socket read failed from compositor")
             } else {
                 std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS))
@@ -927,8 +929,9 @@ priv fn handle_single_tools_call_line(
 }
 
 /// Handle one JSON-RPC 2.0 payload line (single object or batch array).
-/// Live `tools/call` executes against `socket_path`; non-`tools/call` items are parsed
-/// once by `server.handle_str` so lifecycle state (`initialize`) stays consistent.
+/// Live `tools/call` executes against `socket_path`; non-`tools/call` items are handed straight
+/// to `server.handle_str` (the only JSON-RPC parse for that line, preserving `-32700` parse
+/// errors and lifecycle state) instead of being parsed once by `parse_incoming` and discarded.
 pub fn handle_line(
     mut server: jsonrpc.Server<McpHandler>,
     line: str,
@@ -990,15 +993,48 @@ pub fn handle_line(
     server.handle_str(trimmed)
 }
 
-priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+/// Result of writing one newline-terminated JSON-RPC response to stdout.
+@derive(Copy, Eq)
+pub enum StdoutWrite {
+    Written
+    BrokenPipe
+    Failed
+}
+
+/// Writes `line` plus a newline to stdout. `std.sys.Stdio.write_out` writes every byte
+/// (continuing short writes and retrying `EINTR`); `write_out_or_broken_pipe` reports a closed
+/// reader as `.BrokenPipe` while any other `IoError` becomes `.Failed` so the caller can exit
+/// non-zero with a diagnostic on stderr.
+priv fn write_stdout_line(line: str) -> StdoutWrite needs { std.sys.Stdio } {
     let buf = std.bytes.Bytes.new()
     buf.push_str(line)
     buf.push_byte('\n')
-    std.sys.Stdio.write_out(buf.view_of()) catch { std.sys.IoError { .. } => () }
+    try {
+        if std.sys.Stdio.write_out_or_broken_pipe(buf.view_of())? {
+            .Written
+        } else {
+            .BrokenPipe
+        }
+    } catch {
+        std.sys.IoError { .. } => .Failed
+    }
+}
+
+/// Maps a stdout write outcome to a process exit code, reporting non-EPIPE failures on stderr.
+priv fn stdout_exit_code(outcome: StdoutWrite) -> u8 needs { std.sys.Stdio } {
+    match outcome {
+        .Written | .BrokenPipe => 0,
+        .Failed => {
+            std.sys.Stdio.eprintln("artery-mcp: stdout write failed")
+            1
+        },
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     provide { artery.bridge.BridgeSys } {
+        // Closed stdout pipes must surface as IoKind.BrokenPipe instead of killing the process.
+        std.sys.Process.ignore_sigpipe()
         let argv = std.os.args()
         let opts = match parse_cli(argv.view_of()) {
             .Ok(o) => o
@@ -1008,8 +1044,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             }
         }
         if opts.help {
-            write_stdout_line("usage: artery-mcp [--socket PATH] [--allow-write] [--help]")
-            return 0
+            return stdout_exit_code(write_stdout_line("usage: artery-mcp [--socket PATH] [--allow-write] [--help]"))
         }
         let socket_path = match resolve_socket_path(opts.socket) {
             .Ok(s) => s
@@ -1053,7 +1088,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
                 match reader.next_line(eof) {
                     .Line(line) => {
                         if handle_line(mut server, line, socket_path, DEFAULT_TIMEOUT_MS) is .Some(resp) {
-                            write_stdout_line(resp)
+                            let wrote = write_stdout_line(resp)
+                            if wrote is .BrokenPipe {
+                                return 0
+                            }
+                            let code = stdout_exit_code(wrote)
+                            if code != 0u8 {
+                                return code
+                            }
                         }
                     }
                     .Pending => break
@@ -1183,4 +1225,66 @@ test "mcp_rejects_trailing_garbage_in_tool_args_and_json_fields" {
     assert extract_json_str("{\"a\":1,\"type\":\"ok\"} [1,2]", "type") is .None
     assert extract_json_str("{\"type\":\"view.query\"} \r\n\t ", "type") == .Some("view.query")
     assert extract_json_str("{\"type\":\"view.query\"", "type") is .None
+}
+
+test "mcp_parse_tool_action_rejects_non_object_args_and_extra_keys" {
+    let non_objects: Vec<str> = ["[1,2]", "\"views\"", "42", "true", "null"]
+    for raw in non_objects {
+        let q = parse_tool_action("artery_query", raw)
+        assert q is .Err(m) && m.contains("must be a JSON object")
+        let s = parse_tool_action("artery_send", raw, true)
+        assert s is .Err(m) && m.contains("must be a JSON object")
+    }
+
+    let query_extra = parse_tool_action("artery_query", "{\"target\":\"views\",\"extra\":1}")
+    assert query_extra is .Err(m) && m.contains("additionalProperties: false")
+    let query_cross = parse_tool_action("artery_query", "{\"target\":\"views\",\"request\":{}}")
+    assert query_cross is .Err(m) && m.contains("additionalProperties: false")
+
+    let send_extra = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\"},\"extra\":1}", true)
+    assert send_extra is .Err(m) && m.contains("additionalProperties: false")
+    let send_cross = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\"},\"target\":\"views\"}", true)
+    assert send_cross is .Err(m) && m.contains("additionalProperties: false")
+
+    let query_ok = parse_tool_action("artery_query", "{\"target\":\"views\"}")
+    assert query_ok is .Ok(a) && a.req_json == "{\"type\":\"view.query\"}"
+    let send_ok = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\",\"id\":3}}", true)
+    assert send_ok is .Ok(a) && a.req_json == "{\"type\":\"view.focus\",\"id\":3}"
+}
+
+test "mcp_handle_line_non_tools_call_preserves_protocol_outputs" {
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        let server = jsonrpc.Server.new(McpHandler {})
+
+        let ping = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}", "/nonexistent.sock", 50)
+        assert ping == .Some("{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":9}")
+
+        let notif = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "/nonexistent.sock", 50)
+        assert notif is .None
+        assert server.handler().initialized
+
+        let malformed = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":", "/nonexistent.sock", 50)
+        assert malformed is .Some(s) && s.contains("-32700")
+
+        let trailing = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"} trailing", "/nonexistent.sock", 50)
+        assert trailing is .Some(s) && s.contains("-32700")
+
+        let invalid = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":12}", "/nonexistent.sock", 50)
+        assert invalid is .Some(s) && s.contains("-32600")
+    }
+}
+
+test "mcp_stdout_write_classifies_broken_pipe_and_failures" {
+    provide { std.sys.Stdio.Null } {
+        assert write_stdout_line("{\"ok\":true}") is .Written
+        assert stdout_exit_code(.Written) == 0u8
+        assert stdout_exit_code(.BrokenPipe) == 0u8
+        assert stdout_exit_code(.Failed) == 1u8
+    }
+    provide { std.sys.Stdio.BrokenPipe } {
+        assert write_stdout_line("{\"ok\":true}") is .BrokenPipe
+    }
+    provide { std.sys.Stdio.Full } {
+        assert write_stdout_line("{\"ok\":true}") is .Failed
+    }
 }
