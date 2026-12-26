@@ -62,7 +62,6 @@ function edgeSnapRect(left, top, width, height) {
 
 function makeEnv() {
   const sent = [];
-  const debug = [];
   const sandbox = {
     console,
     snapI32,
@@ -86,13 +85,12 @@ function makeEnv() {
     renderedIds: new Set(),
     overviewActive: false,
     send: (msg) => { sent.push(plain(msg)); },
-    vpdbg: (tag, info) => { debug.push({ tag, info: plain(info) }); },
   };
   vm.createContext(sandbox);
   vm.runInContext(GEOMETRY_SOURCE + EXPORT_SNIPPET, sandbox, {
     filename: GEOMETRY_PATH,
   });
-  return { ctx: sandbox, api: sandbox.__api, sent, debug };
+  return { ctx: sandbox, api: sandbox.__api, sent };
 }
 
 test('snapHoleAxis preserves exact integer extents across fractional translations', () => {
@@ -292,29 +290,26 @@ test('sameReportedGeometry dedups only when every reported field matches', () =>
 });
 
 test('retractVisibleOnce sends one visible:false on edge and clears box and measuredSize', () => {
-  const { api, sent, debug } = makeEnv();
+  const { api, sent } = makeEnv();
 
   const view = {
     box: { x: 0, y: 0, width: 100, height: 100, scale: 1 },
     measuredSize: { width: 100, height: 100 },
   };
 
-  assert.equal(api.retractVisibleOnce(7, view, 'zero-rect'), false);
+  assert.equal(api.retractVisibleOnce(7, view), false);
   assert.equal(view.box, null);
   assert.equal(view.measuredSize, null);
   assert.deepEqual(sent, [{ type: 'view.visible', id: 7, visible: false }]);
-  assert.equal(debug.length, 1);
-  assert.equal(debug[0].info.why, 'zero-rect');
 
   // Subsequent frames while still invisible do NOT re-send the retraction.
-  assert.equal(api.retractVisibleOnce(7, view, 'zero-rect'), false);
-  assert.equal(api.retractVisibleOnce(7, view, 'hidden'), false);
+  assert.equal(api.retractVisibleOnce(7, view), false);
+  assert.equal(api.retractVisibleOnce(7, view), false);
   assert.equal(sent.length, 1);
-  assert.equal(debug.length, 1);
 
   // Already invisible (box null) with measuredSize set: no IPC edge emitted.
   const view2 = { box: null, measuredSize: { width: 50, height: 40 } };
-  assert.equal(api.retractVisibleOnce(8, view2, 'off-screen'), false);
+  assert.equal(api.retractVisibleOnce(8, view2), false);
   assert.equal(sent.length, 1);
 });
 

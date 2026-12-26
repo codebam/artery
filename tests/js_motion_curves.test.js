@@ -4,9 +4,9 @@
  * bezierOf, springOf, resolveMotionLeaf, easeValue, springAdvance,
  * leafDurationMs and runMotion's MOTION_FRAME_CAP cutoff.
  *
- * Evaluates the real motion.js in a node:vm context with a tiny gsap object stub
- * (so motionReady is true), a controllable reducedMotion() stub, and a manual
- * requestAnimationFrame queue driven synchronously by the test.
+ * Evaluates the real motion.js in a node:vm context with a controllable
+ * reducedMotion() stub and a manual requestAnimationFrame queue driven
+ * synchronously by the test.
  *
  *   node tests/js_motion_curves.test.js
  *   node --test tests/js_motion_curves.test.js
@@ -36,10 +36,8 @@ function plain(value) {
 
 function makeEnv() {
   const queue = [];
-  const debug = [];
   const sandbox = {
     console,
-    gsap: { config() {} }, // motionReady = true so hand-driven tweens can run
     __reducedMotion: false,
     reducedMotion: () => sandbox.__reducedMotion,
     document: {
@@ -48,7 +46,6 @@ function makeEnv() {
         classList: { add() {}, remove() {} },
       },
     },
-    vpdbg: (tag, info) => { debug.push({ tag, info: plain(info) }); },
     requestAnimationFrame: (cb) => {
       queue.push(cb);
       return queue.length;
@@ -58,7 +55,7 @@ function makeEnv() {
   vm.runInContext(MOTION_SOURCE + EXPORT_SNIPPET, sandbox, {
     filename: MOTION_PATH,
   });
-  return { ctx: sandbox, api: sandbox.__api, queue, debug };
+  return { ctx: sandbox, api: sandbox.__api, queue };
 }
 
 test('bezierOf formats 4-tuples and rejects bad shapes and x1/x2 outside [0,1]', () => {
@@ -305,7 +302,7 @@ test('leafDurationMs honours configured leaf duration and zeroes under reduced m
 });
 
 test('runMotion samples exactly sample(1) on natural finish and on MOTION_FRAME_CAP cutoff', () => {
-  const { api, queue, debug } = makeEnv();
+  const { api, queue } = makeEnv();
 
   function drain(maxSteps = 5000) {
     let count = 0;
@@ -340,16 +337,12 @@ test('runMotion samples exactly sample(1) on natural finish and on MOTION_FRAME_
   assert.ok(samples[samples.length - 2] > 0);
   // ... and the cutoff appended an exact terminal sample(1).
   assert.equal(samples[samples.length - 1], 1);
-
-  const endLogs = debug.filter((d) => d.tag === 'motion-end');
-  assert.equal(endLogs.length, 1);
-  assert.equal(endLogs[0].info.capped, true);
-  assert.equal(endLogs[0].info.frames, api.MOTION_FRAME_CAP);
+  // The final capped sample(1) is a single extra emission past the last frame.
+  assert.equal(samples.filter((v) => v === 1).length, 1);
 
   // Natural completion at t=1 does NOT emit a duplicate sample(1).
   const naturalSamples = [];
   let naturalDone = 0;
-  debug.length = 0;
   const started2 = api.runMotion(
     { enabled: true, duration: 100, ease: 'linear' },
     (p) => naturalSamples.push(p),
@@ -360,7 +353,6 @@ test('runMotion samples exactly sample(1) on natural finish and on MOTION_FRAME_
   assert.equal(naturalSamples[naturalSamples.length - 1], 1);
   assert.equal(naturalSamples.filter((v) => v === 1).length, 1);
   assert.ok(naturalSamples[naturalSamples.length - 2] < 1);
-  assert.equal(debug.filter((d) => d.tag === 'motion-end')[0].info.capped, false);
 });
 
 test('runMotion falls back to immediate sample(1) when motion cannot animate', () => {
