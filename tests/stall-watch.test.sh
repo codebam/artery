@@ -13,7 +13,7 @@
 # as a stall that never happened.
 #
 #   tests/stall-watch.test.sh
-set -u
+set -uo pipefail
 
 case "$0" in
 */*) here=${0%/*} ;;
@@ -35,12 +35,22 @@ sock=
 link=
 compat=
 req=$runtime/artery-stall-capture.request.json
+req_backup=$work/request.backup
+req_touched=0
+req_preexisting=0
 
 cleanup() {
 	[ -n "$sock" ] && rm -f "$sock"
 	[ -n "$link" ] && rm -f "$link"
 	[ -n "$compat" ] && rm -f "$compat"
-	rm -f "$req"
+	if [ "$req_touched" -eq 1 ]; then
+		if [ "$req_preexisting" -eq 1 ]; then
+			cp -p "$req_backup" "$work/req.restore" &&
+				mv -f "$work/req.restore" "$req"
+		else
+			rm -f "$req"
+		fi
+	fi
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -200,9 +210,23 @@ pass "unit mode writes only in its StateDirectory="
 # a template unit's ExecStart= cannot take them and systemd must never read a
 # file a user controls as root. Unit mode has to pick them up, and refuse a
 # request file that is not this user's private one.
-printf '{"socket": "%s", "out": "%s", "threshold": 1.5}' \
-	"$sock" "$state/from-request.txt" >"$req"
-chmod 644 "$req"
+# Leave any pre-existing launcher request file exactly as we found it, and
+# replace $req by rename rather than writing through a possible symlink.
+if [ -e "$req" ] || [ -L "$req" ]; then
+	cp -p "$req" "$req_backup" ||
+		fail "cannot back up pre-existing request file $req"
+	req_preexisting=1
+fi
+write_request() {
+	printf '{"socket": "%s", "out": "%s", "threshold": 1.5}' \
+		"$sock" "$1" >"$work/request.json"
+	chmod "$2" "$work/request.json"
+	mv -f "$work/request.json" "$req" ||
+		fail "cannot place request file $req"
+	req_touched=1
+}
+
+write_request "$state/from-request.txt" 644
 if STATE_DIRECTORY=$state "$python" "$script" --inside-unit >"$work/out" 2>&1; then
 	fail "a world-readable request file was accepted"
 fi
@@ -211,9 +235,7 @@ grep -q "not private" "$work/out" ||
 pass "a request file other users can read is refused"
 
 rm -f "$req"
-printf '{"socket": "%s", "out": "%s", "threshold": 1.5}' \
-	"$sock" "$state/from-request.txt" >"$req"
-chmod 600 "$req"
+write_request "$state/from-request.txt" 600
 STATE_DIRECTORY=$state "$python" "$script" --inside-unit >"$work/out" 2>&1
 grep -Fq "# socket $sock" "$state/from-request.txt" ||
 	fail "unit mode ignored the socket in the request file"
