@@ -24,12 +24,17 @@
 strict_tests() {
 	case "${VIEWPORT_STRICT_TESTS:-}" in
 	"") ;;
-	0|false) return 1 ;;
-	*) return 0 ;;
+	*) case "${VIEWPORT_STRICT_TESTS,,}" in
+		0|false|no|off) return 1 ;;
+		*) return 0 ;;
+		esac ;;
 	esac
 	case "${CI:-}" in
-	""|0|false) return 1 ;;
-	*) return 0 ;;
+	"") return 1 ;;
+	*) case "${CI,,}" in
+		0|false|no|off) return 1 ;;
+		*) return 0 ;;
+		esac ;;
 	esac
 }
 
@@ -63,10 +68,17 @@ run() {
 	# dependency pass as a skip, which is the hole strict mode closes.
 	if [ "$status" -eq 0 ]; then
 		echo "=== $name: pass"
+	elif [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+		echo "=== $name: FAIL (timed out after ${VIEWPORT_TEST_TIMEOUT:-120s}, exit status $status)" >&2
+		failed=1
 	elif [ "$status" -eq 77 ]; then
-		local exempt=0
-		if [ "$name" = "window-rule-blur" ] && [ -n "${VIEWPORT_RULE_TEST_SKIP_SHELL:-}" ]; then
-			exempt=1
+		local exempt=0 skip_shell
+		skip_shell=${VIEWPORT_RULE_TEST_SKIP_SHELL:-}
+		if [ "$name" = "window-rule-blur" ] && [ -n "$skip_shell" ]; then
+			case "${skip_shell,,}" in
+			0|false|no|off) ;;
+			*) exempt=1 ;;
+			esac
 		fi
 		if strict_tests && [ "$exempt" -eq 0 ]; then
 			echo "=== $name: FAIL (skipped under VIEWPORT_STRICT_TESTS/CI — a dependency this run required was missing)" >&2
