@@ -1672,10 +1672,16 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     texts().length === 1 && texts()[0] === 'SELECT * FROM notes');
   before = sent.length;
   key(dialog(), 'Delete');
-  check('Delete forgets the entry the highlight is on, in the narrowed list',
-    sent.slice(before).some((m) => m.type === 'clipboard.forget' && m.id === 4));
+  check('Delete while editing a non-empty filter edits the filter rather than forgetting',
+    !sent.slice(before).some((m) => m.type === 'clipboard.forget'));
   check('and pastes nothing', !sent.slice(before)
     .some((m) => m.type === 'clipboard.paste'));
+  before = sent.length;
+  (dialog()?.listeners.keydown ?? []).forEach((fn) => fn({
+    key: 'Delete', target: rows()[0], preventDefault() {}, stopPropagation() {},
+  }));
+  check('Delete explicitly targeting a row still forgets the highlighted entry',
+    sent.slice(before).some((m) => m.type === 'clipboard.forget' && m.id === 4));
 
   /* Backspace in a text field is a character of what is being typed. The
      shared binding cannot tell the two apart — it treats Delete and Backspace
