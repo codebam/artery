@@ -209,6 +209,7 @@ pub struct DbusRuntimeState {
 
     // Screenshot reap bookkeeping
     pub screenshots_reaped_ms: u64 = 0u64
+    pub next_screenshot_seq: u64 = 1u64
 
     // System D-Bus (logind, UPower, power-profiles-daemon, NetworkManager, BlueZ)
     pub sys_conn: Option<artery_dbus.DbusConn> = .None
@@ -1896,9 +1897,9 @@ pub fn poll_dbus(
                 .None => break
             }
             if msg.kind == artery_dbus.EVENT_METHOD_CALL {
-                handle_method_call(mut rt, mut state, dc, msg, now_ms)
+                handle_method_call(mut rt, mut state, dc, mut msg, now_ms)
             } else if msg.kind == artery_dbus.EVENT_SIGNAL {
-                handle_signal(mut rt, mut state, dc, msg)
+                handle_signal(mut rt, mut state, dc, mut msg)
             } else {
                 close_msg_fds(msg)
             }
@@ -1937,12 +1938,12 @@ priv fn handle_signal(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
-    msg: artery_dbus.DbusMessage,
+    mut msg: artery_dbus.DbusMessage,
 ) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     defer close_msg_fds(msg)
 
     if msg.iface == "org.freedesktop.DBus" && msg.member == "NameOwnerChanged" {
-        let d = artery_dbus.TlvDecoder.new(msg.body.clone())
+        let d = artery_dbus.TlvDecoder.new(std.mem.take(mut msg.body))
         let name = try { d.read_str()? } catch { std.Malformed { .. } => return }
         let old_owner = try { d.read_str()? } catch { std.Malformed { .. } => return }
         let new_owner = try { d.read_str()? } catch { std.Malformed { .. } => return }
@@ -1959,14 +1960,14 @@ priv fn handle_signal(
 
         if new_owner.is_empty() && !old_owner.is_empty() {
             // Release idle inhibit holds belonging to departed unique name.
+            let old_holds = std.mem.take(mut rt.dbus_state.inhibit_holds)
             let keep: Vec<InhibitHold> = []
-            for i in 0..rt.dbus_state.inhibit_holds.len() {
-                let h = rt.dbus_state.inhibit_holds[i]
+            for h in move old_holds {
                 if h.owner == old_owner {
                     artery.sys.log_err("${h.app} went away; releasing its hold (${h.reason})")
                     state.input.idle.remove_inhibitor(h.cookie.to_u64())
                 } else {
-                    keep.push(h.clone())
+                    keep.push(move h)
                 }
             }
             rt.dbus_state.inhibit_holds = keep
@@ -1996,10 +1997,11 @@ priv fn handle_signal(
         if rt.dbus_state.mpris_enabled && artery.services.is_player_name(name) {
             note_mpris_owner_change(mut rt.dbus_state, name, old_owner, new_owner)
             if new_owner.is_empty() {
+                let old_players = std.mem.take(mut rt.dbus_state.mpris_players)
                 let keep_p: Vec<artery.services.MprisPlayer> = []
-                for i in 0..rt.dbus_state.mpris_players.len() {
-                    if rt.dbus_state.mpris_players[i].bus_name != name {
-                        keep_p.push(rt.dbus_state.mpris_players[i].clone())
+                for p in move old_players {
+                    if p.bus_name != name {
+                        keep_p.push(move p)
                     }
                 }
                 rt.dbus_state.mpris_players = keep_p
@@ -2132,7 +2134,7 @@ priv fn handle_method_call(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
-    msg: artery_dbus.DbusMessage,
+    mut msg: artery_dbus.DbusMessage,
     now_ms: u64,
 ) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     defer close_msg_fds(msg)
@@ -2166,12 +2168,12 @@ priv fn handle_method_call(
     }
 
     if msg.iface == artery.services.SCREENCAST_IFACE && msg.path == artery.services.PORTAL_OBJECT_PATH {
-        handle_portal_screencast(mut rt, mut state, dc, msg)
+        handle_portal_screencast(mut rt, mut state, dc, mut msg)
         return
     }
 
     if msg.iface == SCREENSHOT_IFACE && msg.path == artery.services.PORTAL_OBJECT_PATH {
-        handle_portal_screenshot(mut rt, state, dc, msg)
+        handle_portal_screenshot(mut rt, state, dc, mut msg)
         return
     }
 
@@ -2211,7 +2213,7 @@ priv fn handle_method_call(
                 reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "not the portal frontend")
                 return
             }
-            let d = artery_dbus.TlvDecoder.new(msg.body.clone())
+            let d = artery_dbus.TlvDecoder.new(std.mem.take(mut msg.body))
             let req_path = tlv_read_str(mut d) ?? ""
             let app_id = try { d.read_str()? } catch { std.Malformed { .. } => "app" }
             let _window = tlv_read_str(mut d) ?? ""
@@ -4354,7 +4356,7 @@ priv fn handle_portal_screencast(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
-    msg: artery_dbus.DbusMessage,
+    mut msg: artery_dbus.DbusMessage,
 ) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena, std.sys.Env } {
     if !is_authorized_portal_frontend(mut rt, dc, msg.sender) {
         if msg.member == "OpenPipeWireRemote" {
@@ -4364,7 +4366,7 @@ priv fn handle_portal_screencast(
         }
         return
     }
-    let d = artery_dbus.TlvDecoder.new(msg.body.clone())
+    let d = artery_dbus.TlvDecoder.new(std.mem.take(mut msg.body))
     if msg.member == "OpenPipeWireRemote" {
         let sess_path = tlv_read_str(mut d) ?? ""
         let in_cast = rt.dbus_state.cast_sessions.contains_str(sess_path)
@@ -6418,18 +6420,18 @@ pub fn handle_bluetooth_device(
 
 pub fn parse_approved_shortcuts_json(raw: [u8]) -> Option<Vec<artery.services.GrantedShortcut>> {
     let req = try { std.json.decode_bytes<ServiceIpcReq>(raw)? } catch { std.json.Bad { .. } => return .None }
-    convert_approved_shortcuts(req.approved)
+    convert_approved_shortcuts(move req.approved)
 }
 
-pub fn convert_approved_shortcuts(raw: Option<Vec<ApprovedShortcutWire>>) -> Option<Vec<artery.services.GrantedShortcut>> {
+pub fn convert_approved_shortcuts(move raw: Option<Vec<ApprovedShortcutWire>>) -> Option<Vec<artery.services.GrantedShortcut>> {
     let .Some(items) = raw else { return .None }
     let out: Vec<artery.services.GrantedShortcut> = []
-    for item in items {
+    for item in move items {
         if !item.id.is_empty() && !item.chord.is_empty() {
             out.push(artery.services.GrantedShortcut {
-                id: item.id.clone(),
-                description: item.description.clone(),
-                chord: item.chord.clone(),
+                id: move item.id,
+                description: move item.description,
+                chord: move item.chord,
                 has_command_mod: true,
             })
         }
@@ -6618,7 +6620,7 @@ pub fn handle_service_ipc(
         }
         if found is .Some(fi) {
             let pk = try { rt.dbus_state.pending_consent_picks.remove(fi)? } catch { std.NotFound { .. } => return }
-            let approved_opt = convert_approved_shortcuts(req.approved)
+            let approved_opt = convert_approved_shortcuts(move req.approved)
             if rt.dbus_session is .Some(dc) {
                 let _ = provide { std.mem.Arena } {
                     finish_consent_pick(mut rt, mut state, dc, pk, allow, 0u32, false, approved_opt)
@@ -7008,7 +7010,7 @@ priv fn handle_portal_screenshot(
     mut rt: artery.runtime.ArteryRuntime,
     state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
-    msg: artery_dbus.DbusMessage,
+    mut msg: artery_dbus.DbusMessage,
 ) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, vein.render.VeinRenderSys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     if !is_authorized_portal_frontend(mut rt, dc, msg.sender) {
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
@@ -7020,7 +7022,7 @@ priv fn handle_portal_screenshot(
     }
 
     // Parse (o handle, s app_id, s parent_window, a{sv} options); reject interactive = true.
-    let d = artery_dbus.TlvDecoder.new(msg.body.clone())
+    let d = artery_dbus.TlvDecoder.new(std.mem.take(mut msg.body))
     let _req = tlv_read_str(mut d) ?? ""
     let _app_id = tlv_read_str(mut d) ?? ""
     let _parent = tlv_read_str(mut d) ?? ""
@@ -7061,14 +7063,25 @@ priv fn handle_portal_screenshot(
     }
 
     let rgba: Vec<u8> = std.Vec.filled(total, 0u8)
-    let px: u64 = 0u64
-    while px + 3u64 < total {
-        rgba[px] = rt.framebuffer[px + 2u64]
-        rgba[px + 1u64] = rt.framebuffer[px + 1u64]
-        rgba[px + 2u64] = rt.framebuffer[px]
-        rgba[px + 3u64] = 0xffu8
-        px += 4u64
-    }
+    let rgba_len = rgba.len()
+    let fb_len = rt.framebuffer.len()
+    let fb_w_i = w.to_i32()
+    let fb_h_i = h.to_i32()
+    // Reuse the C region converter (swaps bytes 0<->2 and forces alpha=0xff) to turn the
+    // BGRA/XRGB framebuffer into top-down RGBA at full stride (offset 0, no vertical flip).
+    artery.sys.ArterySys.rgba_to_bgra_region(
+        mut rgba.slice_mut(0u64, rgba_len),
+        rgba_len,
+        fb_w_i,
+        fb_h_i,
+        rt.framebuffer.view_of(),
+        fb_len,
+        0i32,
+        0i32,
+        fb_w_i,
+        fb_h_i,
+        0i32,
+    )
 
     let png = try {
         image.png_encode(image.Image {
@@ -7094,10 +7107,12 @@ priv fn handle_portal_screenshot(
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
         return
     }
-    reap_old_screenshots()
 
+    let seq = rt.dbus_state.next_screenshot_seq
+    rt.dbus_state.next_screenshot_seq = seq.wrapping_add(1u64)
+    let pid = artery.sys.ArterySys.getpid()
     let ts = artery.sys.ArterySys.monotonic_ns()
-    let path = "$dir/artery-portal-shot-$ts.png"
+    let path = "$dir/artery-portal-shot-${pid}-${seq}-${ts}.png"
     let rc = artery.sys.write_file_exclusive(path, png.view_of())
     if rc != 0i32 {
         artery.sys.log_err("portal screenshot: failed to write $path (rc=$rc)")
@@ -7106,7 +7121,7 @@ priv fn handle_portal_screenshot(
     }
 
     let results = artery_dbus.TlvEncoder.new()
-    push_dict_str(mut results, "uri", "file://$path")
+    push_dict_str(mut results, "uri", artery_ipc.file_url(path))
     reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_SUCCESS, results)
 }
 
@@ -7561,13 +7576,28 @@ pub fn push_screencast_frames(
         if rt.dbus_state.cast_buf.len() < out_bytes {
             rt.dbus_state.cast_buf = std.Vec.filled(out_bytes, 0u8)
         }
-        for row in 0..copy_h.to_u64() {
-            let src_off = ((cy.to_u64() + row) * rt.fb_width.to_u64() + cx.to_u64()) * 4u64
-            let dst_off = row * row_bytes
-            for b in 0..row_bytes {
-                rt.dbus_state.cast_buf[dst_off + b] = rt.framebuffer[src_off + b]
-            }
-        }
+        // Bulk row-copy via the C blitter (fmt 1 = XRGB8888 opaque memcpy rows, no channel swap).
+        let copy_w_i = copy_w.to_i32()
+        let copy_h_i = copy_h.to_i32()
+        let fb_w_i = rt.fb_width.to_i32()
+        let fb_h_i = rt.fb_height.to_i32()
+        let src_len = rt.framebuffer.len()
+        artery.sys.ArterySys.blit_surface(
+            mut rt.dbus_state.cast_buf.slice_mut(0u64, out_bytes),
+            out_bytes,
+            copy_w_i,
+            copy_h_i,
+            rt.framebuffer.view_of(),
+            src_len,
+            fb_w_i,
+            fb_h_i,
+            fb_stride.to_u32(),
+            1u32,
+            0i32,
+            0i32,
+            cx.to_i32(),
+            cy.to_i32(),
+        )
         // Redact private (!capture_allowed) windows, their subsurfaces, and their popups in the shared region.
         let cw_i = copy_w.to_i32()
         let ch_i = copy_h.to_i32()
@@ -9925,7 +9955,7 @@ test "screencast lifecycle rejects duplicate sessions, started SelectSources, st
         c1.push_str("/req/sc_create")
         c1.push_str("/sess/sc_guard")
         c1.push_str("org.test.SC")
-        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("CreateSession", 901u32, sender.clone(), c1))
+        handle_portal_screencast(mut rt, mut state, dc, mut test_sc_portal_msg("CreateSession", 901u32, sender.clone(), c1))
         assert rt.dbus_state.cast_sessions.contains_str("/sess/sc_guard")
         if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
             assert cs.app_id == "org.test.SC"
@@ -9939,7 +9969,7 @@ test "screencast lifecycle rejects duplicate sessions, started SelectSources, st
         c2.push_str("/req/sc_create_dup")
         c2.push_str("/sess/sc_guard")
         c2.push_str("org.evil.Other")
-        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("CreateSession", 902u32, sender.clone(), c2))
+        handle_portal_screencast(mut rt, mut state, dc, mut test_sc_portal_msg("CreateSession", 902u32, sender.clone(), c2))
         assert rt.dbus_state.cast_sessions.len() == 1u64
         if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
             assert cs.app_id == "org.test.SC"
@@ -9948,25 +9978,25 @@ test "screencast lifecycle rejects duplicate sessions, started SelectSources, st
         }
 
         // Multi-bit cursor masks (7 = HIDDEN|EMBEDDED|METADATA, 3 = HIDDEN|EMBEDDED) clamp to EMBEDDED.
-        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("SelectSources", 903u32, sender.clone(), test_sc_select_body("/sess/sc_guard", 7u32, artery.services.SOURCE_MONITOR)))
+        handle_portal_screencast(mut rt, mut state, dc, mut test_sc_portal_msg("SelectSources", 903u32, sender.clone(), test_sc_select_body("/sess/sc_guard", 7u32, artery.services.SOURCE_MONITOR)))
         if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
             assert cs.cursor_mode == artery.services.CURSOR_MODE_EMBEDDED
         } else {
             assert false
         }
-        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("SelectSources", 904u32, sender.clone(), test_sc_select_body("/sess/sc_guard", artery.services.CURSOR_MODE_METADATA, artery.services.SOURCE_MONITOR)))
+        handle_portal_screencast(mut rt, mut state, dc, mut test_sc_portal_msg("SelectSources", 904u32, sender.clone(), test_sc_select_body("/sess/sc_guard", artery.services.CURSOR_MODE_METADATA, artery.services.SOURCE_MONITOR)))
         if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
             assert cs.cursor_mode == artery.services.CURSOR_MODE_METADATA
         } else {
             assert false
         }
-        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("SelectSources", 905u32, sender.clone(), test_sc_select_body("/sess/sc_guard", 3u32, artery.services.SOURCE_MONITOR)))
+        handle_portal_screencast(mut rt, mut state, dc, mut test_sc_portal_msg("SelectSources", 905u32, sender.clone(), test_sc_select_body("/sess/sc_guard", 3u32, artery.services.SOURCE_MONITOR)))
         if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
             assert cs.cursor_mode == artery.services.CURSOR_MODE_EMBEDDED
         } else {
             assert false
         }
-        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("SelectSources", 906u32, sender.clone(), test_sc_select_body("/sess/sc_guard", artery.services.CURSOR_MODE_HIDDEN, artery.services.SOURCE_MONITOR)))
+        handle_portal_screencast(mut rt, mut state, dc, mut test_sc_portal_msg("SelectSources", 906u32, sender.clone(), test_sc_select_body("/sess/sc_guard", artery.services.CURSOR_MODE_HIDDEN, artery.services.SOURCE_MONITOR)))
         if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
             assert cs.cursor_mode == artery.services.CURSOR_MODE_HIDDEN
         } else {
@@ -9980,7 +10010,7 @@ test "screencast lifecycle rejects duplicate sessions, started SelectSources, st
             cs.cursor_mode = artery.services.CURSOR_MODE_EMBEDDED
             rt.dbus_state.cast_sessions.insert("/sess/sc_guard", cs)
         }
-        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("SelectSources", 907u32, sender.clone(), test_sc_select_body("/sess/sc_guard", artery.services.CURSOR_MODE_METADATA, artery.services.SOURCE_WINDOW)))
+        handle_portal_screencast(mut rt, mut state, dc, mut test_sc_portal_msg("SelectSources", 907u32, sender.clone(), test_sc_select_body("/sess/sc_guard", artery.services.CURSOR_MODE_METADATA, artery.services.SOURCE_WINDOW)))
         if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
             assert cs.started
             assert cs.source_types == artery.services.SOURCE_MONITOR
@@ -9994,7 +10024,7 @@ test "screencast lifecycle rejects duplicate sessions, started SelectSources, st
         sb.push_str("/req/sc_start")
         sb.push_str("/sess/sc_guard")
         sb.push_str("org.test.SC")
-        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("Start", 908u32, sender.clone(), sb))
+        handle_portal_screencast(mut rt, mut state, dc, mut test_sc_portal_msg("Start", 908u32, sender.clone(), sb))
         assert rt.dbus_state.pending_pick is .None
         assert rt.dbus_state.pending_consent_picks.is_empty()
         assert rt.dbus_state.pw_streams.is_empty()
