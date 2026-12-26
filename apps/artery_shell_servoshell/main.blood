@@ -397,6 +397,9 @@ priv fn dispatch_bridge_request(
     }
 
     if req.method == "POST" && req.path == "/send" {
+        if body.len() != declared {
+            return (BridgeResponse { status: 400, content_type: "text/plain", body: "body length does not match content-length", keep_alive: false }, sent)
+        }
         if query_value(req.query, "batch") == .Some("1") {
             let lines = body.split("\n")
             for raw_line in lines {
@@ -415,8 +418,14 @@ priv fn dispatch_bridge_request(
     }
 
     if req.method == "GET" && req.path == "/events" {
-        let after_str = query_value(req.query, "after") ?? "0"
-        let after = std.num.parse_u64(after_str) ?? 0
+        let after: u64 = match query_value(req.query, "after") {
+            .None => 0
+            .Some(after_str) => std.num.parse_u64(after_str) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    return (BridgeResponse { status: 400, content_type: "text/plain", body: "after must be an unsigned integer", keep_alive: false }, sent)
+                }
+            }
+        }
         let fresh = query_value(req.query, "fresh") == .Some("1")
         // Single-shot entry point evaluates with timed_out = true. The live socket driver
         // calls poll_events_response with timed_out = false and holds the connection open
@@ -459,7 +468,9 @@ pub fn format_http_response(resp: BridgeResponse) -> str {
     out.push_str("Access-Control-Allow-Headers: X-Viewport-Token, Content-Type\r\n")
     out.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
     out.push_str("Access-Control-Max-Age: 86400\r\n")
-    out.push_str("Content-Length: ${resp.body.len()}\r\n")
+    if resp.status != 204 {
+        out.push_str("Content-Length: ${resp.body.len()}\r\n")
+    }
     out.push_str("Connection: close\r\n")
     out.push_str(ct_header)
     out.push_str("\r\n")
@@ -498,6 +509,7 @@ pub fn bridge_script(port: u16, token: str) -> str {
     tail_b.push_str("      .then(function (r) {\n")
     tail_b.push_str("        if (r.status === 403 || r.status === 503) { stopped = true; return null; }\n")
     tail_b.push_str("        if (r.status === 200) return r.json();\n")
+    tail_b.push_str("        if (r.ok === false) { throw new Error('viewport: bridge returned ' + r.status); }\n")
     tail_b.push_str("        return r.status === 204 ? null : 'retry-later';\n")
     tail_b.push_str("      })\n")
     tail_b.push_str("      .then(function (batch) {\n")
@@ -509,7 +521,11 @@ pub fn bridge_script(port: u16, token: str) -> str {
     tail_b.push_str("          for (var i = 0; i < batch.items.length; i++) {\n")
     tail_b.push_str("            var item = batch.items[i];\n")
     tail_b.push_str("            if (item.kind === 'reload') { window.location.reload(); return; }\n")
-    tail_b.push_str("            window.dispatchEvent(new CustomEvent('viewport', { detail: JSON.parse(item.data) }));\n")
+    tail_b.push_str("            try {\n")
+    tail_b.push_str("              window.dispatchEvent(new CustomEvent('viewport', { detail: JSON.parse(item.data) }));\n")
+    tail_b.push_str("            } catch (e) {\n")
+    tail_b.push_str("              console.error('viewport: dropped malformed event', e);\n")
+    tail_b.push_str("            }\n")
     tail_b.push_str("          }\n")
     tail_b.push_str("        }\n")
     tail_b.push_str("        pump();\n")
@@ -788,10 +804,19 @@ priv fn finish_http_conn(
     sent: Vec<str>,
     mut outbound: artery.bridge.Outbound,
 ) needs { ServoshellSys, artery.bridge.BridgeSys } {
+    let queue_failed = false
     for i in 0..sent.len() {
-        let _ = outbound.send(sent[i])
+        if !outbound.send(sent[i]) {
+            queue_failed = true
+            break
+        }
     }
-    let wire = std.bytes.of_str(format_http_response(resp))
+    let resp_text = if queue_failed {
+        format_http_response(BridgeResponse { status: 503, content_type: "text/plain", body: "outbound queue unavailable", keep_alive: false })
+    } else {
+        format_http_response(resp)
+    }
+    let wire = std.bytes.of_str(resp_text)
     let _ = ServoshellSys.send_all(fd, SOCKET_TIMEOUT_MS.to_i32(), wire.view_of())
     artery.bridge.close_fd(fd)
 }
@@ -864,8 +889,15 @@ pub fn process_http_conn(
                 return (.None, true)
             }
             if req.method == "GET" && req.path == "/events" && token_matches(req.token, token) {
-                let after_str = query_value(req.query, "after") ?? "0"
-                let after = std.num.parse_u64(after_str) ?? 0
+                let after: u64 = match query_value(req.query, "after") {
+                    .None => 0
+                    .Some(after_str) => std.num.parse_u64(after_str) catch {
+                        std.Malformed { .. } | std.Overflow { .. } => {
+                            finish_http_conn(conn.fd, text_response(400, "after must be an unsigned integer", acao), [], mut outbound)
+                            return (.None, true)
+                        }
+                    }
+                }
                 let fresh = query_value(req.query, "fresh") == .Some("1")
                 match poll_events_response(mut log, after, fresh, false, acao) {
                     .Some(resp) => {
@@ -980,7 +1012,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pro
             }
         }
 
-        let bin = std.sys.Env.var("VIEWPORT_SERVOSHELL_BIN") ?? "servoshell"
+        let bin = match std.sys.Env.var("VIEWPORT_SERVOSHELL_BIN") {
+            .Some(v) if !v.is_empty() => v
+            _ => "servoshell"
+        }
         let extra = artery.bridge.extra_args_env("VIEWPORT_SERVOSHELL_ARGS")
         let cmd_args = build_servoshell_args(opts, dir.path, extra.view_of())
         let spawn_argv: Vec<str> = [bin.clone(), "--window-size=${win_size.width}x${win_size.height}"]
@@ -1114,33 +1149,65 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pro
 
 test "POST /send rejects empty bodies and CR/LF NDJSON injection" {
     let log = EventLog.new()
-    let req = BridgeRequest {
+    let req_empty = BridgeRequest {
         method: "POST"
         path: "/send"
         query: ""
         token: .Some("secret")
-        content_length: .Some(10)
+        content_length: .Some(0)
         keep_alive: true
     }
 
-    let (r_empty, s_empty) = handle_bridge_request(req, "", "secret", mut log)
+    let (r_empty, s_empty) = handle_bridge_request(req_empty, "", "secret", mut log)
     assert r_empty.status == 400
     assert s_empty.is_empty()
 
-    let (r_lf, s_lf) = handle_bridge_request(req, "{\"a\":1}\n{\"cmd\":\"evil\"}", "secret", mut log)
+    let req_lf = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: ""
+        token: .Some("secret")
+        content_length: .Some(22)
+        keep_alive: true
+    }
+    let (r_lf, s_lf) = handle_bridge_request(req_lf, "{\"a\":1}\n{\"cmd\":\"evil\"}", "secret", mut log)
     assert r_lf.status == 400
     assert !r_lf.keep_alive
     assert s_lf.is_empty()
 
-    let (r_cr, s_cr) = handle_bridge_request(req, "{\"a\":1}\r\n{\"cmd\":\"evil\"}", "secret", mut log)
+    let req_cr = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: ""
+        token: .Some("secret")
+        content_length: .Some(23)
+        keep_alive: true
+    }
+    let (r_cr, s_cr) = handle_bridge_request(req_cr, "{\"a\":1}\r\n{\"cmd\":\"evil\"}", "secret", mut log)
     assert r_cr.status == 400
     assert s_cr.is_empty()
 
-    let (r_bare_cr, s_bare_cr) = handle_bridge_request(req, "{\"a\":\"x\ry\"}", "secret", mut log)
+    let req_bare_cr = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: ""
+        token: .Some("secret")
+        content_length: .Some(11)
+        keep_alive: true
+    }
+    let (r_bare_cr, s_bare_cr) = handle_bridge_request(req_bare_cr, "{\"a\":\"x\ry\"}", "secret", mut log)
     assert r_bare_cr.status == 400
     assert s_bare_cr.is_empty()
 
-    let (r_ok, s_ok) = handle_bridge_request(req, "{\"a\":1}", "secret", mut log)
+    let req_ok = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: ""
+        token: .Some("secret")
+        content_length: .Some(7)
+        keep_alive: true
+    }
+    let (r_ok, s_ok) = handle_bridge_request(req_ok, "{\"a\":1}", "secret", mut log)
     assert r_ok.status == 204
     assert s_ok.len() == 1
     assert s_ok[0] == "{\"a\":1}"
@@ -1153,7 +1220,7 @@ test "POST /send batch=1 strips CR and skips empty lines" {
         path: "/send"
         query: "batch=1"
         token: .Some("secret")
-        content_length: .Some(20)
+        content_length: .Some(27)
         keep_alive: true
     }
 
@@ -1165,7 +1232,15 @@ test "POST /send batch=1 strips CR and skips empty lines" {
     assert !sent[0].contains("\r")
     assert !sent[1].contains("\r")
 
-    let (r_blank, s_blank) = handle_bridge_request(req, "\r\n\n\r\n", "secret", mut log)
+    let req_blank = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: "batch=1"
+        token: .Some("secret")
+        content_length: .Some(5)
+        keep_alive: true
+    }
+    let (r_blank, s_blank) = handle_bridge_request(req_blank, "\r\n\n\r\n", "secret", mut log)
     assert r_blank.status == 204
     assert s_blank.is_empty()
 }
