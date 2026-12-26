@@ -342,29 +342,58 @@ pub fn InputCaptureState.start_session(
     }
 }
 
-/// Validate a barrier lies on a zone boundary and is purely horizontal or vertical.
+/// Validate a barrier lies on an outer zone boundary and is purely horizontal or vertical.
+/// Interior seams shared by two adjacent zones on both sides are rejected.
 pub fn is_valid_barrier(b: CaptureBarrier, zones: [CaptureZone]) -> bool {
     let horiz = b.y1 == b.y2 && b.x1 != b.x2
     let vert = b.x1 == b.x2 && b.y1 != b.y2
     if !horiz && !vert { return false }
     for z in zones {
-        let left = z.x
-        let top = z.y
-        let right = z.x + z.width.to_i32()
-        let bottom = z.y + z.height.to_i32()
+        let left = z.x.to_i64()
+        let top = z.y.to_i64()
+        let right = left + z.width.to_i64()
+        let bottom = top + z.height.to_i64()
         if horiz {
-            let min_x = if b.x1 < b.x2 { b.x1 } else { b.x2 }
-            let max_x = if b.x1 > b.x2 { b.x1 } else { b.x2 }
-            let on_edge = b.y1 == top || b.y1 == bottom
+            let by = b.y1.to_i64()
+            let x1 = b.x1.to_i64()
+            let x2 = b.x2.to_i64()
+            let min_x = if x1 < x2 { x1 } else { x2 }
+            let max_x = if x1 > x2 { x1 } else { x2 }
+            let on_edge = by == top || by == bottom
             if on_edge && min_x >= left && max_x <= right {
-                return true
+                let seam = false
+                for other in zones {
+                    let o_left = other.x.to_i64()
+                    let o_top = other.y.to_i64()
+                    let o_right = o_left + other.width.to_i64()
+                    let o_bottom = o_top + other.height.to_i64()
+                    if o_left <= min_x && o_right >= max_x {
+                        if by == bottom && o_top == by { seam = true; break }
+                        if by == top && o_bottom == by { seam = true; break }
+                    }
+                }
+                if !seam { return true }
             }
         } else {
-            let min_y = if b.y1 < b.y2 { b.y1 } else { b.y2 }
-            let max_y = if b.y1 > b.y2 { b.y1 } else { b.y2 }
-            let on_edge = b.x1 == left || b.x1 == right
+            let bx = b.x1.to_i64()
+            let y1 = b.y1.to_i64()
+            let y2 = b.y2.to_i64()
+            let min_y = if y1 < y2 { y1 } else { y2 }
+            let max_y = if y1 > y2 { y1 } else { y2 }
+            let on_edge = bx == left || bx == right
             if on_edge && min_y >= top && max_y <= bottom {
-                return true
+                let seam = false
+                for other in zones {
+                    let o_left = other.x.to_i64()
+                    let o_top = other.y.to_i64()
+                    let o_right = o_left + other.width.to_i64()
+                    let o_bottom = o_top + other.height.to_i64()
+                    if o_top <= min_y && o_bottom >= max_y {
+                        if bx == right && o_left == bx { seam = true; break }
+                        if bx == left && o_right == bx { seam = true; break }
+                    }
+                }
+                if !seam { return true }
             }
         }
     }
@@ -372,6 +401,8 @@ pub fn is_valid_barrier(b: CaptureBarrier, zones: [CaptureZone]) -> bool {
 }
 
 /// Install up to `MAX_BARRIERS_PER_REQUEST` valid barriers; returns failed barrier IDs.
+/// Refuses mutation while capture is active, caps raw candidate scanning at
+/// `MAX_BARRIERS_PER_REQUEST * 4`, and routes duplicate barrier IDs to `failed`.
 pub fn InputCaptureState.set_barriers(
     mut state: InputCaptureState,
     path: str,
@@ -387,9 +418,24 @@ pub fn InputCaptureState.set_barriers(
     if !s.started {
         return .Err("session not started")
     }
+    let is_active = match state.active {
+        .Some(a) => a.session_handle == path,
+        .None => false,
+    }
+    if is_active {
+        return .Err("cannot change barriers while capture is active")
+    }
     let accepted: Vec<CaptureBarrier> = []
     let failed: Vec<u32> = []
-    for b in candidates {
+    let seen_ids: Set<u32> = Set.new<u32>()
+    let max_scan = MAX_BARRIERS_PER_REQUEST * 4
+    let scan_count = if candidates.len() < max_scan { candidates.len() } else { max_scan }
+    for i in 0..scan_count {
+        let b = candidates[i]
+        if !seen_ids.insert(b.id) {
+            failed.push(b.id)
+            continue
+        }
         if accepted.len() < MAX_BARRIERS_PER_REQUEST && is_valid_barrier(b, state.zones.view_of()) {
             accepted.push(b)
         } else {
@@ -416,6 +462,12 @@ pub fn InputCaptureState.set_barriers_for(
 
 /// Test whether pointer segment `(x0, y0) -> (x1, y1)` crosses barrier `b`.
 pub fn barrier_crossed(b: CaptureBarrier, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    if x0.is_nan() || y0.is_nan() || x1.is_nan() || y1.is_nan() {
+        return false
+    }
+    if x0.is_infinite() || y0.is_infinite() || x1.is_infinite() || y1.is_infinite() {
+        return false
+    }
     if b.y1 == b.y2 {
         let by = b.y1.to_f64()
         let lo_x = (if b.x1 < b.x2 { b.x1 } else { b.x2 }).to_f64()
@@ -631,7 +683,7 @@ pub fn InputCaptureState.record_captured_key(mut state: InputCaptureState, keyco
     let old = std.mem.replace(mut state.active, .None)
     let .Some(a) = old else { return }
     if pressed {
-        if !a.held_keys.contains(keycode) {
+        if !a.held_keys.contains(keycode) && a.held_keys.len() < 256u64 {
             a.held_keys.push(keycode)
         }
     } else {
@@ -645,7 +697,7 @@ pub fn InputCaptureState.record_captured_button(mut state: InputCaptureState, bu
     let old = std.mem.replace(mut state.active, .None)
     let .Some(a) = old else { return }
     if pressed {
-        if !a.held_buttons.contains(button) {
+        if !a.held_buttons.contains(button) && a.held_buttons.len() < 256u64 {
             a.held_buttons.push(button)
         }
     } else {
