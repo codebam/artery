@@ -358,12 +358,6 @@ const launcherEl = new El('div');
    behind is only visible if the element the shell drew into is the one the
    test reads back. */
 const notificationCentreEl = new El('div');
-const powerEl = new El('div');
-/* And the two radio pickers, which are one element each for the same reason:
-   what a click on a row left behind is only visible if the element the shell
-   drew into is the one the test reads back. */
-const networkEl = new El('div');
-const bluetoothEl = new El('div');
 /* And the settings panel, on the same terms: what a switch was drawn in — and
    what a click on it sent — is only visible if the element the shell drew into
    is the one the test reads back. */
@@ -418,8 +412,8 @@ Object.defineProperty(documentElement, 'offsetWidth', {
    `El.focus()` refuse a node that has not been appended to one of them. */
 for (const root of [
   documentElement, headEl, outputsEl, screencastEl, notificationsEl,
-  trayMenuEl, clipboardEl, launcherEl, notificationCentreEl, powerEl,
-  networkEl, bluetoothEl, settingsEl, calendarEl, lockEl, wallpaperMediaEl,
+  trayMenuEl, clipboardEl, launcherEl, notificationCentreEl, settingsEl,
+  calendarEl, lockEl, wallpaperMediaEl,
 ]) {
   root._connected = true;
 }
@@ -439,9 +433,6 @@ global.document = {
     clipboard: clipboardEl,
     launcher: launcherEl,
     'notification-centre': notificationCentreEl,
-    'power-picker': powerEl,
-    'network-picker': networkEl,
-    'bluetooth-picker': bluetoothEl,
     settings: settingsEl,
     calendar: calendarEl,
     lock: lockEl,
@@ -698,15 +689,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' get notificationDndForTest() { return notificationDndManual; },'
   + ' batteryTimeRemainingForTest: typeof batteryTimeRemaining !== "undefined" ? batteryTimeRemaining : undefined,'
   + ' get dndAnnouncerForTest() { return dndAnnouncerEl; },'
-  + ' get powerEl() { return powerEl; },'
-  /* The power picker's two pure helpers: the duration the battery line is
-     drawn from and the sentence each profile gets. The mapping and the
-     rounding are answers a test can state exactly, which a rendered row is
-     not — the row is checked by what it carries, these by what they say. */
-  + ' powerForTest: { duration: formatBatteryDuration,'
-  + '   describe: powerProfileDescription, text: batteryTimeText },'
-  + ' get networkEl() { return networkEl; },'
-  + ' get bluetoothEl() { return bluetoothEl; },'
   + ' get settingsEl() { return settingsEl; },'
   /* The calendar's element, and the two pure functions under the clock: what
      the module says for a given moment, and which day the locale starts its
@@ -750,8 +732,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' edgeSnapRectForTest: edgeSnapRect,'
   + ' sanitizeWireRectForTest: sanitizeWireRect,'
   + ' sanitizeInboundForTest: sanitizeInbound,'
-  + ' get networkStateForTest() { return networkState; },'
-  + ' get bluetoothStateForTest() { return bluetoothState; },'
   + ' sanitizePartialWireRectForTest: sanitizePartialWireRect,'
   + ' setOverlayForTest: setOverlay, overlaysForTest: overlays,'
   + ' intersectClipRectForTest: typeof intersectClipRect !== "undefined" ? intersectClipRect : undefined,'
@@ -2557,8 +2537,8 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     title() === thisMonth);
   fire('click');
 
-  /* The keyboard's way in, for a desk with no pointer on the bar — the pair
-     the network and power pickers each have. */
+  /* The keyboard's way in, for a desk with no pointer on the bar — the same
+     pair the calendar has with the clock. */
   emit({ type: 'shell.command', command: 'calendar', args: [] });
   check('the shell verb opens it as well', calendar().hidden === false);
   emit({ type: 'shell.command', command: 'calendar', args: [] });
@@ -2909,432 +2889,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   ] });
 }
 
-/* The two radio pickers. NetworkManager and BlueZ are on the system bus, which
- * the page cannot reach; the compositor reads them and sends a snapshot, and
- * everything here is what the shell does with one. What is worth checking is
- * that a row sends the verb the compositor accepts and nothing else — a picker
- * that names an access point by object path, or asks to connect to a network
- * it should be asking for a passphrase for, is a picker that does nothing at
- * all on a real desktop. */
-{
-  const picker = () => globalThis.__shell.networkEl;
-  /* The docking box `picker()` names to the compositor is only ever the
-     output-sized frame the dialog is centred in — see renderNetworkPicker's
-     own comment for why. Everything actually drawn is one level in, inside
-     the `.radio-dialog` that box holds. */
-  const dialog = () => picker().children[0];
-  const rows = () => (dialog()?.children[1]?.children ?? [])
-    .map((item) => item.children[0]);
-  const click = (el, event = {}) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
-  const key = (el, k) => (el.listeners.keydown ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, key: k }));
-  const fire = (type) => (documentListeners[type] ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-
-  const snapshot = (extra = {}) => ({
-    type: 'network.update',
-    available: true,
-    wireless: true,
-    enabled: true,
-    state: 'connected',
-    ssid: 'kitchen',
-    access_points: [
-      { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-      { ssid: 'office', strength: 70, security: 'wpa2', known: true, active: false },
-      { ssid: 'neighbour', strength: 61, security: 'wpa2', known: false, active: false },
-      { ssid: 'cafe', strength: 40, security: '', known: false, active: false },
-      { ssid: 'campus', strength: 30, security: 'enterprise', known: false, active: false },
-      { ssid: 'library', strength: 24, security: 'owe', known: false, active: false },
-    ],
-    ...extra,
-  });
-
-  /* Where every open actually starts. `networkState` is null until the
-     worker's first D-Bus read comes back, and the picker is on screen before
-     that — so this is the first frame somebody sees, and it has to say it is
-     looking rather than accuse a NetworkManager that has not been asked. */
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('a picker opened before the first snapshot says it is looking',
-    dialog().children[1].children[0].textContent === 'Looking…');
-  emit({ type: 'shell.command', command: 'network', args: [] });
-
-  emit(snapshot());
-  check('a snapshot is kept but nothing is drawn until the picker is asked for',
-    picker().children.length === 0);
-
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('the binding opens the picker', picker().hidden === false);
-  /* Absent `enabled` is the open: a scan is the radio transmitting, so the
-     compositor does not start one until something says it is being looked
-     at. */
-  check('and says it is open, which is what starts the scan',
-    sent.slice(before).some((m) => m.type === 'network.scan' &&
-      m.enabled === undefined));
-  check('every access point the compositor listed is a row',
-    rows().length === 6);
-  check('the one in use says so',
-    rows()[0]._classes.has('active') &&
-    rows()[0].children[2].textContent === 'connected');
-  check('a network with a saved connection is marked as one',
-    rows()[1].children[2].textContent === 'saved');
-  check('an open one says that rather than nothing',
-    rows()[3].children[2].textContent === 'open');
-  /* The one word that changes what the row does: a passphrase is the wrong
-     question for an enterprise network, and the picker has to know before it
-     offers a box. */
-  check('and an enterprise one is named as what it is',
-    rows()[4].children[2].textContent === 'enterprise');
-  /* Enhanced Open is encrypted, and has no credential: a lock on the row —
-     before the compositor classified it, this was drawn as open — and a click
-     that joins it with no passphrase box, because there is nothing to type
-     into one. */
-  check('an Enhanced Open network is drawn as secured rather than open',
-    rows()[5].children[2].textContent === '' &&
-    rows()[5].children.some((c) => c._classes.has('radio-lock')));
-
-  before = sent.length;
-  click(rows()[0]);
-  check('clicking the network in use leaves it',
-    sent.slice(before).some((m) => m.type === 'network.disconnect'));
-
-  before = sent.length;
-  click(rows()[1]);
-  check('a saved network is joined with no passphrase asked for',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'office' && m.passphrase === undefined));
-
-  before = sent.length;
-  click(rows()[3]);
-  check('and so is an open one',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'cafe' && m.passphrase === undefined));
-
-  before = sent.length;
-  click(rows()[4]);
-  check('an enterprise network is not offered a passphrase box it cannot use',
-    !sent.slice(before).some((m) => m.type === 'network.connect') &&
-    dialog().children[2]?._classes.has('radio-error') === true);
-
-  before = sent.length;
-  click(rows()[5]);
-  check('and Enhanced Open joins from the click, with no box to type in',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'library' && m.passphrase === undefined) &&
-    dialog().children[1].children.length === 6);
-
-  /* The passphrase box, which is the one part of this shell that receives real
-     typed text. The out-of-process shell is a Wayland client, so keys reach it
-     the way they reach any client — once something moves the keyboard, which
-     is what `shell.focus` is for. */
-  emit({ type: 'view.focused', id: 3 });
-  emit(snapshot());
-  before = sent.length;
-  click(rows()[2]);
-  check('an unknown secured network asks for a passphrase rather than joining',
-    !sent.slice(before).some((m) => m.type === 'network.connect'));
-
-  const box = () => dialog().children[1].children[2].children[1];
-  check('the box is under the row it belongs to',
-    box()?._classes.has('radio-passphrase') === true);
-  const input = () => box().children[0];
-  check('and it is a password field, not a plain one',
-    input().type === 'password');
-
-  before = sent.length;
-  key(input(), 'Enter');
-  check('an empty passphrase sends nothing at all',
-    !sent.slice(before).some((m) => m.type === 'network.connect'));
-  /* And it says why, rather than returning silently: a submit that does
-     nothing visible is indistinguishable from a frozen picker, which is
-     the one reading the settings fields never leave available — each of
-     theirs states its refusal under the row it belongs to. */
-  check('and the refusal is explained in the box instead',
-    box().querySelector('.radio-passphrase-error')?.textContent ===
-      'Enter a passphrase to join.' &&
-    input().getAttribute('aria-invalid') === 'true');
-  /* Typing again takes the refusal away, the way a settings field's
-     clears once the value is one that will be sent. The harness sets
-     `value` directly rather than firing an `input` event for it, so the
-     event is fired here the way a browser would after a keystroke. */
-  input().value = 'x';
-  (input().listeners.input ?? []).forEach((fn) => fn({}));
-  check('and typing takes the explanation away',
-    box().querySelector('.radio-passphrase-error') === null &&
-    input().getAttribute('aria-invalid') === null);
-  input().value = '';
-
-  /* A snapshot arrives several times a second while the radio scans, and a
-     redraw rebuilds the picker from nothing — which would throw away a
-     half-typed passphrase on a message nobody sent. */
-  input().value = 'part';
-  emit(snapshot({ scanning: true }));
-  check('a snapshot arriving mid-passphrase does not rebuild the box under it',
-    input().value === 'part');
-
-  input().value = 'hunter2';
-  before = sent.length;
-  key(input(), 'Enter');
-  check('Enter joins the network with what was typed',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'neighbour' && m.passphrase === 'hunter2'));
-  /* Joining takes seconds and fails often — a mistyped passphrase is the usual
-     reason — and a picker that closed on submit would take the answer with
-     it. */
-  check('and the picker stays up to show what came of it',
-    picker().hidden === false);
-  /* The keyboard stays with it. It used to go back to the window here, which
-     was right when the box was the only part of this picker a keyboard could
-     reach; now the rows can be steered, and handing the keyboard away while
-     the list is still on screen would put it back out of reach. */
-  check('and keeps the keyboard, because the list is still there to steer',
-    !sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 3));
-
-  click(rows()[2]);
-  before = sent.length;
-  key(input(), 'Escape');
-  check('Escape abandons the box without joining anything',
-    !sent.slice(before).some((m) => m.type === 'network.connect') &&
-    dialog().children[1].children[2].children.length === 1);
-  check('and leaves the picker up rather than taking it down with the box',
-    picker().hidden === false);
-
-  before = sent.length;
-  click(dialog().children[0].children[1]);
-  /* Absent `enabled` rather than the opposite of what was drawn: the snapshot
-     the picker drew from may already be stale, and a computed opposite would
-     turn the radio back on a moment after somebody turned it off. */
-  check('the header switch toggles the radio without saying which way',
-    sent.slice(before).some((m) => m.type === 'network.radio' &&
-      m.enabled === undefined));
-
-  emit(snapshot({ error: 'Secrets were required, but not provided' }));
-  check('and what NetworkManager said about a refusal is drawn on the picker',
-    dialog().children.at(-1).textContent.includes('Secrets were required'));
-
-  before = sent.length;
-  fire('click');
-  check('a click that missed takes the picker down', picker().hidden === true);
-  check('and stops the scan, which is a radio nobody is looking at',
-    sent.slice(before).some((m) => m.type === 'network.scan' &&
-      m.enabled === false));
-
-  emit({ type: 'network.update', available: false });
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('no NetworkManager is said rather than drawn as an empty list',
-    dialog().children[1].children[0].textContent.includes('NetworkManager'));
-  emit({ type: 'network.update', available: true, wireless: true, enabled: false });
-  check('and a radio that is switched off says that instead',
-    dialog().children[1].children[0].textContent.includes('switched off'));
-  emit({ type: 'shell.command', command: 'network', args: [] });
-}
-
-/* An SSID is drawn sanitized: control, bidi-override and zero-width
- * characters are stripped where a name is shown — the row, the spoken
- * name, the passphrase prompt — so a neighbouring broadcaster cannot draw
- * a trusted name reordered or invisible-spoofed. The name a join is asked
- * for keeps its exact characters: that is what the compositor matches
- * against the radio's. */
-{
-  const picker = () => globalThis.__shell.networkEl;
-  const dialog = () => picker().children[0];
-  const rows = () => (dialog()?.children[1]?.children ?? [])
-    .map((item) => item.children[0]);
-  const click = (el, event = {}) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
-
-  /* U+202E (right-to-left override) reorders what follows it; U+200B is
-   * an invisible zero-width space. Drawn, the first would show the
-   * trusted name backwards-ish and the second would compare visually
-   * equal to it — both stripped before either is shown. */
-  const spoof = 'kit\u202Echen\u200B';
-  emit({
-    type: 'network.update',
-    available: true,
-    wireless: true,
-    enabled: true,
-    state: 'connected',
-    ssid: spoof,
-    access_points: [
-      { ssid: spoof, strength: 90, security: 'wpa2', known: false, active: false },
-    ],
-  });
-  emit({ type: 'shell.command', command: 'network', args: [] });
-
-  /* Row shape: [icon, label, detail] — the label child is index 1. */
-  check('a row draws the SSID without its spoofing characters',
-    rows()[0].children[1].textContent === 'kitchen');
-  /* The spoken name is the sanitized one too: a screen reader reordering
-   * bidi text says the spoofed name just as a drawing does. */
-  check('and the row is named without them',
-    rows()[0].getAttribute('aria-label') === 'kitchen, secured, signal 3 of 4');
-
-  /* The passphrase box opens for the spoofed name, and its prompt — where
-   * the name is trusted most, being the name a secret is about to be typed
-   * for — shows the sanitized form, while the join it submits carries the
-   * exact SSID the compositor sent. */
-  let before = sent.length;
-  click(rows()[0]);
-  check('clicking the spoofed secured network asks for a passphrase',
-    !sent.slice(before).some((m) => m.type === 'network.connect'));
-  const box = () => dialog().children[1].children[0].children[1];
-  const input = () => box().children[0];
-  check('and the prompt names the sanitized SSID',
-    input().placeholder === 'Passphrase for kitchen');
-
-  input().value = 'correct horse';
-  (input().listeners.keydown ?? []).forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {}, key: 'Enter' }));
-  check('but the join is asked for under the exact SSID',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === spoof && m.passphrase === 'correct horse'));
-
-  emit({ type: 'shell.command', command: 'network', args: [] });
-}
-
-/* Placement on a two-monitor desk — see the clipboard's own placement test
- * above for why 50%/50% is the wrong centre and what the harness can check
- * about the fix instead. This is the bug as it was actually reported: the
- * Wi-Fi picker opened from the bar's `net` module landing between two
- * monitors rather than on the one that was clicked. */
-{
-  const picker = () => globalThis.__shell.networkEl;
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 2560, height: 1440,
-      usable_x: 0, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-    { name: 'DP-2', x: 2560, y: 0, width: 2560, height: 1440,
-      usable_x: 2560, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-  emit({ type: 'shell.command', command: 'output.focus', args: ['DP-2'] });
-
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('the docking box sits over the active output, not the middle of the page',
-    picker().style.left === '2560px' && picker().style.top === '0px' &&
-    picker().style.width === '2560px' && picker().style.height === '1440px');
-  emit({ type: 'shell.command', command: 'network', args: [] });
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
-
-/* The Bluetooth picker, which is the same overlay with different verbs. */
-{
-  const picker = () => globalThis.__shell.bluetoothEl;
-  /* The docking box `picker()` names to the compositor is only ever the
-     output-sized frame the dialog is centred in — see renderBluetoothPicker's
-     own comment for why. Everything actually drawn is one level in, inside
-     the `.radio-dialog` that box holds. */
-  const dialog = () => picker().children[0];
-  const rows = () => dialog()?.children[1]?.children ?? [];
-  const click = (el, event = {}) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
-  const fire = (type) => (documentListeners[type] ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('a Bluetooth picker opened before the first snapshot says it is looking',
-    dialog().children[1].children[0].textContent === 'Looking…');
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-
-  emit({ type: 'bluetooth.update', available: true, powered: true,
-    discovering: true, adapter: 'thinkpad', devices: [
-      { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', icon: 'input-mouse',
-        paired: true, trusted: true, connected: true },
-      { address: 'AA:BB:CC:DD:EE:02', name: 'headset', icon: 'audio-headset',
-        paired: true, trusted: true, connected: false },
-      { address: 'AA:BB:CC:DD:EE:03', name: 'speaker', icon: '',
-        paired: false, trusted: false, connected: false, rssi: -74 },
-    ] });
-  check('a snapshot is kept but nothing is drawn until the picker is asked for',
-    picker().children.length === 0);
-
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('the binding opens the picker', picker().hidden === false);
-  check('and starts the discovery, which is the radio transmitting',
-    sent.slice(before).some((m) => m.type === 'bluetooth.scan' &&
-      m.enabled === undefined));
-  check('every device is a row', rows().length === 3);
-  check('a device the adapter can hear says how loudly',
-    rows()[2].children[2].textContent === '-74 dBm');
-
-  before = sent.length;
-  click(rows()[2]);
-  /* One verb for a row somebody tapped. The compositor pairs, trusts and
-     connects in that order — doing it here would be three messages and an
-     order the shell has no reason to know. */
-  check('tapping a device that is not connected connects it, by address',
-    sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-      m.address === 'AA:BB:CC:DD:EE:03' && m.action === 'connect'));
-
-  before = sent.length;
-  click(rows()[0]);
-  check('and tapping the one that is disconnects it',
-    sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-      m.address === 'AA:BB:CC:DD:EE:01' && m.action === 'disconnect'));
-
-  before = sent.length;
-  click(rows()[1], { target: rows()[1].children[3] });
-  check('the cross on a paired device forgets it rather than connecting',
-    sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-      m.address === 'AA:BB:CC:DD:EE:02' && m.action === 'forget') &&
-    !sent.slice(before).some((m) => m.action === 'connect'));
-
-  before = sent.length;
-  click(dialog().children[0].children[1]);
-  check('the header switch toggles the adapter without saying which way',
-    sent.slice(before).some((m) => m.type === 'bluetooth.power' &&
-      m.enabled === undefined));
-
-  before = sent.length;
-  fire('click');
-  check('a click that missed takes the picker down', picker().hidden === true);
-  check('and stops the discovery with it',
-    sent.slice(before).some((m) => m.type === 'bluetooth.scan' &&
-      m.enabled === false));
-
-  emit({ type: 'bluetooth.update', available: false });
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('no adapter is said rather than drawn as an empty list',
-    dialog().children[1].children[0].textContent.includes('No Bluetooth'));
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-}
-
-/* Placement on a two-monitor desk — see the clipboard's own placement test
- * above for why 50%/50% is the wrong centre and what the harness can check
- * about the fix instead. */
-{
-  const picker = () => globalThis.__shell.bluetoothEl;
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 2560, height: 1440,
-      usable_x: 0, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-    { name: 'DP-2', x: 2560, y: 0, width: 2560, height: 1440,
-      usable_x: 2560, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-  emit({ type: 'shell.command', command: 'output.focus', args: ['DP-2'] });
-
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('the docking box sits over the active output, not the middle of the page',
-    picker().style.left === '2560px' && picker().style.top === '0px' &&
-    picker().style.width === '2560px' && picker().style.height === '1440px');
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
 
 /* Notifications are the compositor's on D-Bus and the shell's on screen, and
  * each one is drawn over the output of the app that sent it. 'test' matches no
@@ -3631,23 +3185,18 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
      `dnd` off this one and putting `net` (or `clock`) on it reuses the same
      node — and `wireDndToggle`'s bound-once guard means the toggle handler
      is still on it. Without the module gate, every click on the reused
-     element would toggle DND beside opening the network picker. */
+     element would toggle DND. */
   const reused = spanToggle();
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
     bar_items: ['net', 'clock'] });
   check('the reused element now stands for the network module',
     out().modules.net === reused && reused._module === 'net');
-  const beforeReuse = sent.length;
   reused.click();
   check('clicking the reused element does not toggle DND',
     globalThis.__shell.notificationDndForTest === false);
-  check('and it still opens the picker it now stands for',
-    globalThis.__shell.networkEl.hidden === false
-    && sent.slice(beforeReuse).some((m) => m.type === 'network.scan'));
   keyOn(reused, 'Enter');
   check('and Enter on the reused element does not toggle DND either',
     globalThis.__shell.notificationDndForTest === false);
-  emit({ type: 'shell.command', command: 'network', args: [] });
 
   /* Back to the shipped markup: its toggle is a real `<button>`, whose
      activation the engine supplies, so it must not also carry a keydown
@@ -6344,7 +5893,7 @@ if (mode === 'scrolling') {
   }
 
   /* Battery widget. The compositor reads UPower; the page draws the
-     percentage and opens the profile picker. */
+     percentage. */
   {
     emit({ type: 'config', layout: mode, bar_widgets: [{ type: 'battery' }] });
     const el = wout.widgetsEls[0];
@@ -6363,174 +5912,11 @@ if (mode === 'scrolling') {
     check('a charging battery keeps showing the percentage',
       el.textContent.includes('40%'));
 
-    let before = sent.length;
-    (el.listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('clicking it opens the profile picker',
-      globalThis.__shell.powerEl.hidden === false);
-    check('and names the overlay so it draws over the windows',
-      sent.slice(before).some((m) => m.type === 'shell.overlay'));
-
-    /* `powerEl` is only the docking box; the dialog centred inside it —
-       `.power-dialog`, the same split renderPowerPicker's own comment
-       explains for the reason — is where the rows actually live. */
-    const rows = globalThis.__shell.powerEl.children[0]?.children[0]?.children ?? [];
-    check('every profile the compositor listed is a row',
-      rows.length === 3 && rows[1].children[0].textContent === 'balanced');
-
-    before = sent.length;
-    (rows[0].listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('choosing a row asks the compositor to switch profile',
-      sent.slice(before).some((m) => m.type === 'power.profile' &&
-        m.profile === 'power-saver'));
-    check('and takes the picker down',
-      globalThis.__shell.powerEl.hidden === true);
-
-    /* Placement on a two-monitor desk — see the clipboard picker's own
-       placement test for why 50%/50% is the wrong centre and what the
-       harness can check about the fix instead. `powerEl` is the docking box
-       renderPowerPicker sizes and positions from the active output's rect. */
-    emit({ type: 'output.layout', outputs: [
-      { name: 'DP-1', x: 0, y: 0, width: 2560, height: 1440,
-        usable_x: 0, usable_y: 30, usable_width: 2560, usable_height: 1410,
-        scale: 1, transform: 'normal', modes: [], enabled: true },
-      { name: 'DP-2', x: 2560, y: 0, width: 2560, height: 1440,
-        usable_x: 2560, usable_y: 30, usable_width: 2560, usable_height: 1410,
-        scale: 1, transform: 'normal', modes: [], enabled: true },
-    ] });
-    emit({ type: 'shell.command', command: 'output.focus', args: ['DP-2'] });
-    (el.listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('the docking box sits over the active output, not the middle of the page',
-      globalThis.__shell.powerEl.style.left === '2560px' &&
-      globalThis.__shell.powerEl.style.top === '0px' &&
-      globalThis.__shell.powerEl.style.width === '2560px' &&
-      globalThis.__shell.powerEl.style.height === '1440px');
-    (el.listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    emit({ type: 'output.layout', outputs: [
-      { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-        usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-        scale: 1, transform: 'normal', modes: [], enabled: true },
-    ] });
-
     emit({ type: 'power.update', batteries: [], on_battery: false,
       lid_closed: false });
     check('and no battery takes the widget off the bar',
       el.textContent === '');
     emit({ type: 'config', layout: mode });
-  }
-
-  /* Time remaining and profile descriptions. The battery line is a fact
-     about the battery, drawn once above the verbs; the descriptions are
-     facts about the choice, drawn on the row. Both are absent when there is
-     nothing truthful to say — an unknown duration, a battery UPower declined
-     to estimate, a profile name this page has no sentence for. */
-  {
-    const power = globalThis.__shell.powerForTest;
-    /* The em dash the battery line is built around, named as a code point
-       rather than copied from power.js: a literal here cannot drift from the
-       source only by accident, and one written out as hex digits states what
-       the character is without relying on this file and that one sharing an
-       encoding. */
-    const dash = String.fromCodePoint(0x2014);
-
-    /* The duration formatter, stated exactly: seconds never reach the page,
-       a sub-minute remainder rounds up rather than down to nothing, and an
-       unknown estimate is empty rather than a guess. */
-    check('a duration under an hour is minutes',
-      power.duration(45 * 60) === '45m');
-    check('and an hour and a quarter is hours and minutes',
-      power.duration(2 * 3600 + 15 * 60) === '2h 15m');
-    check('and whole hours drop the minutes',
-      power.duration(2 * 3600) === '2h');
-    check('and a remainder under a minute rounds up, not down to nothing',
-      power.duration(30) === '1m');
-    check('and no estimate formats as nothing',
-      power.duration(undefined) === '' && power.duration(0) === '' &&
-        power.duration(-60) === '' && power.duration(NaN) === '');
-
-    check('a discharging battery quotes its time to empty',
-      power.text({ percentage: 87, state: 'discharging', time_to_empty: 8100 }) ===
-        `87% ${dash} about 2h 15m left`);
-    check('a charging battery quotes its time to full',
-      power.text({ percentage: 40, state: 'charging', time_to_full: 2700 }) ===
-        `40% ${dash} about 45m to full`);
-    /* A discharging battery with no estimate draws no line at all — the
-       percentage is already on the bar, and a bare `87%` in the picker would
-       say nothing but take a row to say it. A charging one still says so: the
-       bar shows a bolt or its own glyph for that, but the words are the
-       picker's whole job here. */
-    check('a battery with no estimate to quote draws no line',
-      power.text({ percentage: 87, state: 'discharging' }) === '' &&
-        power.text({ percentage: 40, state: 'charging' }) ===
-          `40% ${dash} charging`);
-    check('a battery with no time to empty does not quote its time to full',
-      power.text({ percentage: 87, state: 'discharging', time_to_full: 2700 }) ===
-        '');
-    check('and no battery, or no percentage, draws no line at all',
-      power.text(null) === '' && power.text({ state: 'discharging' }) === '');
-
-    /* The descriptions, stated exactly. A name the daemon defines today gets
-       its sentence; a name it does not — a vendor profile, a typo — gets
-       nothing rather than a wrong explanation. */
-    check('each known profile is explained in one line',
-      power.describe('power-saver') === 'Saves battery, at some speed' &&
-        power.describe('balanced') === 'A balance of speed and battery' &&
-        power.describe('performance') === 'Full speed, uses more battery');
-    check('and an unknown profile gets no explanation',
-      power.describe('vendor-boost') === '');
-
-    /* The same facts, as drawn. The profile rows carry name and description
-       as separate children (the way network.js splits a row), so the name is
-       still the row's first child and the description its second; a name
-       with no sentence draws no second child at all. The battery line is one
-       `.power-time` over the separator, present only when there is an
-       estimate to quote. */
-    emit({ type: 'power.update',
-      batteries: [{ percentage: 87, state: 'discharging', time_to_empty: 8100 }],
-      on_battery: true, lid_closed: false, profile: 'balanced',
-      profiles: ['power-saver', 'balanced', 'performance', 'vendor-boost'] });
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const dialog = globalThis.__shell.powerEl.children[0];
-    const list = dialog.children.find((c) => c._classes.has('power-list'));
-    const rows = list.children;
-    check('a profile row carries its one-line description',
-      rows[0].children.length === 2 &&
-        rows[0].children[0].textContent === 'power-saver' &&
-        rows[0].children[1].textContent === 'Saves battery, at some speed');
-    check('and the keyboard reader hears the name and its meaning',
-      rows[1].attrs['aria-label'] ===
-        'balanced, A balance of speed and battery' &&
-        rows[1].attrs['aria-checked'] === 'true');
-    check('t_cb0d37f1: the profiles are a radiogroup of radios, not a listbox '
-      + 'of options carrying a checked state they cannot validly hold',
-      list.getAttribute('role') === 'radiogroup' &&
-        rows.every((r) => r.getAttribute('role') === 'radio') &&
-        rows.every((r) => r.getAttribute('aria-selected') === null));
-    check('t_cb0d37f1: exactly the in-force profile is checked, '
-      + 'and a profile with no sentence still carries its row',
-      rows[1].getAttribute('aria-checked') === 'true' &&
-        rows[0].getAttribute('aria-checked') === 'false' &&
-        rows[3].getAttribute('aria-checked') === 'false');
-    check('an unknown profile draws no description',
-      rows[3].children.length === 1 &&
-        rows[3].children[0].textContent === 'vendor-boost' &&
-        rows[3].attrs['aria-label'] === 'vendor-boost');
-    const time = dialog.children.find((c) => c._classes.has('power-time'));
-    check('and the picker carries the time remaining over the verbs',
-      !!time && time.textContent ===
-        `87% ${dash} about 2h 15m left`);
-
-    /* And the other half of "hide it when unknown": a battery with no
-       estimate draws no line at all, rather than an empty row. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    emit({ type: 'power.update',
-      batteries: [{ percentage: 87, state: 'discharging' }],
-      on_battery: true, lid_closed: false, profile: 'balanced',
-      profiles: ['balanced'] });
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const bare = globalThis.__shell.powerEl.children[0];
-    check('a battery with no estimate draws no time line',
-      !bare.children.some((c) => c._classes.has('power-time')));
-    emit({ type: 'shell.command', command: 'power', args: [] });
   }
 
   /* Low battery warnings. One toast per threshold per discharge — a toast
@@ -6678,95 +6064,6 @@ if (mode === 'scrolling') {
       remaining(undefined) === '' && remaining(0) === '');
 
     power(90, 'charging');
-    emit({ type: 'config', layout: mode });
-  }
-
-  /* The power rows. The four that sit below any profiles — suspend, power
-     off, reboot, quit — and the two of them this compositor is the session
-     for. Drawn with no profiles on offer, because that is the desk that has
-     nothing to choose but a verb: a lid set to off and no battery daemon is
-     still a machine. */
-  {
-    emit({ type: 'config', layout: mode, bar_widgets: [{ type: 'battery' }] });
-    emit({ type: 'power.update', batteries: [], on_battery: false,
-      lid_closed: false, profiles: [] });
-
-    /* From a shell command, the verb the battery module click sends — so a
-       desk that has no touch screen can bring the picker up the same way. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    check('a "power" shell command opens the picker',
-      globalThis.__shell.powerEl.hidden === false);
-
-    /* The profile rows (when any) live inside the `.power-list` the dialog
-       holds; the action rows are the dialog's own `.power-row` children,
-       drawn after the divider. */
-    const dialog = globalThis.__shell.powerEl.children[0];
-    const actions = dialog.children.filter((el) => el._classes.has('power-row'));
-    check('below the profiles it always draws the five power rows',
-      actions.length === 5 &&
-        actions.map((r) => r.textContent).join(' ') ===
-          'Lock Suspend Power Off Reboot Quit');
-    check('the ones that end the machine wear their colour, and only those',
-      actions.filter((r) => r._classes.has('danger'))
-        .map((r) => r.textContent).join(' ') ===
-        'Power Off Reboot Quit' &&
-        !actions[0]._classes.has('danger') &&
-        !actions[1]._classes.has('danger'));
-    /* Verbs are commands, not choices between options: they sit outside the
-       profile listbox and must not carry the list-shaped role the keyboard
-       helper puts on every row it touches. A reader told "Suspend, option
-       4 of 8" has been told a thing the markup contradicts. */
-    check('t_cb0d37f1: the action rows are plain buttons, not options '
-      + 'outside any listbox',
-      actions.every((r) => r.getAttribute('role') === null) &&
-        actions.every((r) => r.getAttribute('aria-selected') === null) &&
-        actions.every((r) => r.getAttribute('aria-checked') === null));
-    check('t_cb0d37f1: the action rows are still keyboard stops',
-      actions.every((r) => r._classes.has('kbd-row')));
-
-    /* Lock is not a logind verb. What locking means is the compositor's
-       answer — a locker named in the config file, or the shell's own lock
-       screen — and this row says nothing about which. */
-    let before = sent.length;
-    (actions[0].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('lock asks the compositor to lock, not logind to do something',
-      sent.slice(before).some((m) => m.type === 'session.lock') &&
-        !sent.slice(before).some((m) => m.type === 'power.action'));
-    check('and it takes the picker down',
-      globalThis.__shell.powerEl.hidden === true);
-
-    emit({ type: 'shell.command', command: 'power', args: [] });
-
-    before = sent.length;
-    (actions[1].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('suspend hands its verb to the compositor',
-      sent.slice(before).some((m) => m.type === 'power.action' &&
-        m.action === 'suspend'));
-    check('and it takes the picker down too',
-      globalThis.__shell.powerEl.hidden === true);
-
-    before = sent.length;
-    (actions[2].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('power off is the same row, second word',
-      sent.slice(before).some((m) => m.type === 'power.action' &&
-        m.action === 'poweroff'));
-
-    before = sent.length;
-    (actions[3].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('reboot goes out the same way',
-      sent.slice(before).some((m) => m.type === 'power.action' &&
-        m.action === 'reboot'));
-
-    before = sent.length;
-    (actions[4].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('quit is a message of its own, not a fifth power verb',
-      sent.slice(before).some((m) => m.type === 'quit') &&
-        !sent.slice(before).some((m) => m.type === 'power.action'));
     emit({ type: 'config', layout: mode });
   }
 
@@ -7184,6 +6481,9 @@ if (mode === 'scrolling') {
     volume: -1, muted: false });
   check('an override widget renders from the status sample',
     wout.barItemsEls[1].textContent.includes('/games'));
+  check('and the net module still renders RX/TX telemetry',
+    wout.barItemsEls[0].textContent.includes('10B/s')
+    && wout.barItemsEls[0].textContent.includes('20B/s'));
 
   /* The keys on an empty desktop, drawn from what the compositor says is
      really bound.
@@ -9891,166 +9191,38 @@ if (mode === 'scrolling') {
       sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
   }
 
-  /* --- the power menu --- */
+  /* A pending arrangement change is flushed when the page goes away. */
   {
-    const dialog = () => globalThis.__shell.powerEl.children[0];
-    const rows = () => stops(dialog());
-
-    emit({ type: 'power.update', profiles: ['power-saver', 'balanced',
-      'performance'], profile: 'balanced', percentage: 80 });
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    check('opening the power menu asks for the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    /* Three profiles and five verbs, in the order they are drawn: a keyboard
-       that could reach the profiles and not Suspend would be a power menu a
-       keyboard could not use for the thing it is mostly used for. Lock is the
-       fifth, and the one this matters most for — the desk that cannot use a
-       pointer is the desk that cannot use an external locker either. */
-    check('every profile and every verb is a stop', rows().length === 8);
-    check('and it opens on the first', here(rows()) === 0);
-
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    /* `balanced` is the profile in force in this snapshot, and Enter on it
-       is now a no-op close rather than a re-send (t_cb0d37f1) — so this
-       check names the behaviour it can still prove through the keyboard:
-       the row is reached, activated, and the menu goes. The live send on a
-       non-current row is proved by the pointer check above (`power-saver`
-       is not in force) and by Settings' equivalent skip. */
-    check('Enter on the in-force profile row reaches its handler and the menu goes',
-      !sent.slice(before).some((m) => m.type === 'power.profile' &&
-        m.profile === 'balanced') &&
-      globalThis.__shell.powerEl.hidden === true);
-
-    /* The profile already in force is not a change, whichever finger asks:
-       a re-send would tell the daemon to set what it already has set, and
-       the keyboard reaches the same handler the pointer does, so the skip
-       is in the row's click and both inputs inherit it. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    check('t_cb0d37f1: Enter on the in-force profile sends no power.profile',
-      !sent.slice(before).some((m) => m.type === 'power.profile'));
-    check('t_cb0d37f1: and the menu goes anyway',
-      globalThis.__shell.powerEl.hidden === true);
-
-    /* The pointer travels the same row handler, so it inherits the skip. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    before = sent.length;
-    (rows()[1].listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('t_cb0d37f1: clicking the in-force profile sends no power.profile',
-      !sent.slice(before).some((m) => m.type === 'power.profile'));
-    check('t_cb0d37f1: and the menu goes anyway',
-      globalThis.__shell.powerEl.hidden === true);
-
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    key(dialog(), 'End');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    /* The last row is Quit, which goes out as its own message rather than as
-       a fourth power verb — see power.js. Reaching it from the keyboard is
-       the point: it is the row furthest from where the highlight starts. */
-    check('End reaches the last row and Enter takes it',
-      sent.slice(before).some((m) => m.type === 'quit'));
-
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape takes the power menu down without doing anything',
-      globalThis.__shell.powerEl.hidden === true &&
-      !sent.slice(before).some((m) => m.type === 'power.action'));
-
-    /* Opening the power menu takes the two radio pickers down with it, the
-       way each of them takes the other down: all three dock to the same
-       output, and the newest taking the keyboard would strand the older
-       listed and scanning, reachable by neither the arrows nor Escape.
-       What is checked is the whole close, not only the hidden flag — the
-       scan stops are what make a stranded picker harmless rather than
-       merely invisible, and the hand-back must not arrive after the power
-       menu's own request for the keyboard. */
-    emit({ type: 'shell.focus', accepted: true });
-    emit({ type: 'view.focused', id: 90 });
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('the network picker is up, for the strand below to strand',
-      globalThis.__shell.networkEl.hidden === false);
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const opened = sent.slice(before);
-    const focusAt = opened.findIndex((m) => m.type === 'shell.focus');
-    check('opening the power menu takes the network picker down',
-      globalThis.__shell.networkEl.hidden === true &&
-      opened.some((m) => m.type === 'network.scan' && m.enabled === false) &&
-      focusAt >= 0 &&
-      opened.findIndex((m) => m.type === 'network.scan' && m.enabled === false) < focusAt);
-    check('and the power menu is the one left up',
-      globalThis.__shell.powerEl.hidden === false);
-    emit({ type: 'shell.command', command: 'power', args: [] });
-
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    check('and the Bluetooth picker is up, for the same strand',
-      globalThis.__shell.bluetoothEl.hidden === false);
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const openedBt = sent.slice(before);
-    const btFocusAt = openedBt.findIndex((m) => m.type === 'shell.focus');
-    check('opening the power menu takes the Bluetooth picker down',
-      globalThis.__shell.bluetoothEl.hidden === true &&
-      openedBt.some((m) => m.type === 'bluetooth.scan' && m.enabled === false) &&
-      btFocusAt >= 0 &&
-      openedBt.findIndex((m) => m.type === 'bluetooth.scan' && m.enabled === false) < btFocusAt);
-    check('and the power menu is still the one left up',
-      globalThis.__shell.powerEl.hidden === false);
-    emit({ type: 'shell.command', command: 'power', args: [] });
-
-    /* Quitting with an arrangement change still inside the one-second save
-       debounce. Nothing flushes it at quit, so the last second of arrangement
-       is lost: a window closed in it comes back as an unclaimed slot, one
-       opened comes back unplaced. */
-    emit({ type: 'view.added', id: 7901, title: 'quitprobe',
-      app_id: 'quitprobe', output: 'DP-1', min_width: 0, min_height: 0,
-      floating: true, width: 300, height: 200 });
-    emit({ type: 'view.focused', id: 7901 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
-    const quitRect = globalThis.__shell.floatingForTest(7901);
-
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    key(dialog(), 'End');
-    key(dialog(), 'Enter');
-    const afterQuit = sent.slice(before);
-    const savedAt = afterQuit.findIndex((m) => m.type === 'session.save');
-    const quitAt = afterQuit.findIndex((m) => m.type === 'quit');
-    let savedSlots = [];
-    try {
-      savedSlots = JSON.parse(afterQuit[savedAt]?.state ?? '{}').floating ?? [];
-    } catch (_) { savedSlots = []; }
-    const savedSlot = savedSlots.find((slot) => slot.app === 'quitprobe');
-    check('quitting sends the pending arrangement before it goes',
-      savedAt >= 0 && quitAt >= 0 && savedAt < quitAt);
-    check('with the rect the window was just moved to',
-      savedSlot?.x === quitRect?.x && savedSlot?.y === quitRect?.y);
-    check('and only that one change is written',
-      afterQuit.filter((m) => m.type === 'session.save').length === 1);
-
-    /* A page going away is the same loss, so it takes the same path. */
-    emit({ type: 'view.added', id: 7902, title: 'pagehideprobe',
+    emit({ type: 'view.added', id: 7901, title: 'pagehideprobe',
       app_id: 'pagehideprobe', output: 'DP-1', min_width: 0,
       min_height: 0, floating: true, width: 300, height: 200 });
-    before = sent.length;
+    emit({ type: 'view.focused', id: 7901 });
+    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
+    const movedRect = globalThis.__shell.floatingForTest(7901);
+
+    let before = sent.length;
     for (const fn of windowListeners.pagehide ?? []) fn({ type: 'pagehide' });
-    check('and the page going away flushes it too',
-      sent.slice(before).some((m) => m.type === 'session.save'));
+    const after = sent.slice(before);
+    const savedAt = after.findIndex((m) => m.type === 'session.save');
+    let savedSlots = [];
+    try {
+      savedSlots = JSON.parse(after[savedAt]?.state ?? '{}').floating ?? [];
+    } catch (_) { savedSlots = []; }
+    const savedSlot = savedSlots.find((slot) => slot.app === 'pagehideprobe');
+    check('the page going away flushes a pending arrangement change',
+      savedAt >= 0);
+    check('with the rect the window was just moved to',
+      savedSlot?.x === movedRect?.x && savedSlot?.y === movedRect?.y);
+    check('and only that one change is written',
+      after.filter((m) => m.type === 'session.save').length === 1);
 
     /* The layout is JSON inside a JSON field, so every quote in it is escaped
-       again on the way out: a layout the compositor's own 1 MiB state-file cap
-       would accept can still be nearly twice that on the wire, and the control
-       socket answers a line past MAX_PENDING by dropping the whole shell
-       connection rather than the one message. A save that cannot be framed
-       must therefore be refused in the shell, where the previous layout
-       survives, instead of sent and paid for with the desktop.
+     * again on the way out: a layout the compositor's own 1 MiB state-file cap
+     * would accept can still be nearly twice that on the wire, and the control
+     * socket answers a line past MAX_PENDING by dropping the whole shell
+     * connection rather than the one message. A save that cannot be framed
+     * must therefore be refused in the shell, where the previous layout
+     * survives, instead of sent and paid for with the desktop.
      *
      * The probe is sized from what the state actually charges for a quote
      * rather than from a guess, because that price is not the same on every
@@ -10097,9 +9269,7 @@ if (mode === 'scrolling') {
     check('and the shell says it is too large instead of losing the connection',
       warned.some((line) => /too large/.test(line)));
     emit({ type: 'view.removed', id: 7903 });
-
     emit({ type: 'view.removed', id: 7901 });
-    emit({ type: 'view.removed', id: 7902 });
   }
 
   /* --- the notification centre --- */
@@ -10326,267 +9496,6 @@ if (mode === 'scrolling') {
     emit({ type: 'tray.update', items: [] });
     /* Whatever runs after this expects the window it focused to have it. */
     emit({ type: 'view.focused', id: 90 });
-  }
-
-  /* --- the wireless picker --- */
-  {
-    const dialog = () => globalThis.__shell.networkEl.children[0];
-    const rows = () => stops(dialog());
-
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, state: 'connected', ssid: 'kitchen', access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-        { ssid: 'office', strength: 70, security: 'wpa2', known: true, active: false },
-      ] });
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    /* The list used to be readable and not steerable: only the passphrase box
-       asked for the keyboard, and the box is under a row somebody had to
-       click to get. */
-    check('opening the wireless picker asks for the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    /* The radio switch and two networks. The switch is a stop because it is
-       the only control on a picker whose radio is off — a keyboard that could
-       not reach it could not turn the radio back on. */
-    check('the switch is a stop as well as the networks', rows().length === 3);
-    check('and it opens on the switch', here(rows()) === 0);
-
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    check('Enter on a saved network joins it',
-      sent.slice(before).some((m) => m.type === 'network.connect' &&
-        m.ssid === 'office'));
-
-    /* Named for a reader rather than left to the row's own text: the strength
-       is four bars in a private-use codepoint and the lock is another one. */
-    check('a network row is named in words',
-      rows()[1].getAttribute('aria-label') ===
-        'kitchen, connected, secured, signal 3 of 4');
-
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape closes the picker and gives the keyboard back',
-      globalThis.__shell.networkEl.hidden === true &&
-      sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
-  }
-
-  /* --- the wireless picker: Tab, the switch, and the box's own keys --- */
-  {
-    const dialog = () => globalThis.__shell.networkEl.children[0];
-    const rows = () => stops(dialog());
-    /* Tab is the same movement as an arrow here (see keys.js's keyNavKey): the
-       two pickers are modal, so a Tab that walked out of the dialog would
-       leave a highlight on a list nobody could steer and no way back in but
-       Escape. */
-    const tab = (el, shiftKey = false) => (el.listeners.keydown ?? [])
-      .forEach((fn) => fn({ key: 'Tab', shiftKey,
-        preventDefault() {}, stopPropagation() {} }));
-    /* A key with the two handlers it may call recorded, so that "this key is
-       text and not a chord" is a thing the harness can see: the field stops a
-       press from travelling on, and must not swallow the character itself. */
-    const typed = (el, k) => {
-      const seen = { prevented: 0, stopped: 0 };
-      (el.listeners.keydown ?? []).forEach((fn) => fn({ key: k,
-        preventDefault() { seen.prevented++; },
-        stopPropagation() { seen.stopped++; } }));
-      return seen;
-    };
-
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-        { ssid: 'office', strength: 70, security: 'wpa2', known: true, active: false },
-      ] });
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('the picker opens on the switch', here(rows()) === 0);
-
-    tab(dialog());
-    check('Tab moves the highlight down the list, the way Down does',
-      here(rows()) === 1);
-    tab(dialog(), true);
-    check('and Shift-Tab moves it back up', here(rows()) === 0);
-    tab(dialog(), true);
-    check('wrapping past the switch to the last row', here(rows()) === 2);
-    tab(dialog());
-    check('and round again to the radio switch', here(rows()) === 0);
-
-    let before = sent.length;
-    key(dialog(), ' ');
-    /* Absent `enabled` rather than the opposite of what was drawn: the switch
-       that the ring is on may already be a snapshot out of date. */
-    check('Space on the switch toggles the radio without saying which way',
-      sent.slice(before).some((m) => m.type === 'network.radio' &&
-        m.enabled === undefined));
-
-    tab(dialog());
-    tab(dialog());
-    check('the ring is on the second network', here(rows()) === 2);
-    before = sent.length;
-    key(dialog(), ' ');
-    check('and Space on a network row does what Enter does',
-      sent.slice(before).some((m) => m.type === 'network.connect' &&
-        m.ssid === 'office'));
-
-    /* The box, which is the one place in either picker where a key is text. */
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-        { ssid: 'neighbour', strength: 60, security: 'wpa2', known: false },
-      ] });
-    key(dialog(), 'Home');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'Enter');
-    const input = () => dialog().querySelector('.radio-input');
-    const join = () => dialog().querySelector('.radio-join');
-    check('the box takes the caret when it appears', input()?._focused === true);
-
-    const ringBefore = here(rows());
-    const typedIn = typed(input(), 'a');
-    check('a typed character is a character, not a chord',
-      typedIn.prevented === 0 && typedIn.stopped === 1);
-    key(input(), 'ArrowDown');
-    check('and neither moves the highlight out from under the box',
-      here(rows()) === ringBefore);
-
-    tab(input());
-    check('Tab from the field goes to Join rather than out of the picker',
-      join()?._focused === true);
-    tab(join());
-    check('and Tab there comes back to the field', input()?._focused === true);
-    check('with the highlight still on the row the box belongs to',
-      here(rows()) === ringBefore);
-
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape with the box up still closes the whole picker',
-      globalThis.__shell.networkEl.hidden === true &&
-      !sent.slice(before).some((m) => m.type === 'network.connect'));
-  }
-
-  /* --- the Bluetooth picker --- */
-  {
-    const dialog = () => globalThis.__shell.bluetoothEl.children[0];
-    const rows = () => stops(dialog());
-    const tab = (el, shiftKey = false) => (el.listeners.keydown ?? [])
-      .forEach((fn) => fn({ key: 'Tab', shiftKey,
-        preventDefault() {}, stopPropagation() {} }));
-
-    emit({ type: 'bluetooth.update', available: true, powered: true,
-      discovering: true, adapter: 'thinkpad', devices: [
-        { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', icon: 'input-mouse',
-          paired: true, trusted: true, connected: true },
-        { address: 'AA:BB:CC:DD:EE:02', name: 'headset', icon: 'audio-headset',
-          paired: true, trusted: true, connected: false },
-        { address: 'AA:BB:CC:DD:EE:03', name: 'speaker', icon: '',
-          paired: false, trusted: false, connected: false, rssi: -74 },
-      ] });
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    check('opening the Bluetooth picker asks for the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    check('its switch and every device are stops', rows().length === 4);
-    check('and it opens on the switch', here(rows()) === 0);
-
-    tab(dialog());
-    check('Tab reaches the first device', here(rows()) === 1);
-    tab(dialog(), true);
-    check('and Shift-Tab comes back to the switch', here(rows()) === 0);
-
-    before = sent.length;
-    key(dialog(), ' ');
-    check('Space on the switch toggles the adapter without saying which way',
-      sent.slice(before).some((m) => m.type === 'bluetooth.power' &&
-        m.enabled === undefined));
-
-    key(dialog(), 'Home');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    check('the ring is on the device that is only heard', here(rows()) === 3);
-    before = sent.length;
-    key(dialog(), ' ');
-    check('Space on a device connects it', sent.slice(before).some((m) =>
-      m.type === 'bluetooth.device' && m.address === 'AA:BB:CC:DD:EE:03' &&
-      m.action === 'connect'));
-
-    /* The cross on a paired device is the only way out of a pairing that went
-       wrong, and it used to be a control only a pointer could reach. */
-    key(dialog(), 'Home');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Delete');
-    check('Delete forgets the paired device the keyboard is on',
-      sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-        m.address === 'AA:BB:CC:DD:EE:02' && m.action === 'forget'));
-    check('and does not connect it in the same breath',
-      !sent.slice(before).some((m) => m.action === 'connect'));
-
-    before = sent.length;
-    key(dialog(), 'Home');
-    key(dialog(), 'Delete');
-    check('while Delete on the switch forgets nothing',
-      !sent.slice(before).some((m) => m.type === 'bluetooth.device'));
-
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape closes the Bluetooth picker and gives the keyboard back',
-      globalThis.__shell.bluetoothEl.hidden === true &&
-      sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
-  }
-
-  /* --- opening one radio picker closes the other ----------------------
-   * The two are one surface twice, and they dock to the same output: two of
-   * them up is one dialog drawn over another, with both radios transmitting
-   * for a list the older of the two no longer lets anybody read — the newer
-   * one took the keyboard, so the arrows do not steer the older and Escape
-   * never reaches it. The settings panel and the launcher close what they
-   * are drawn over; these two closing each other is the same rule applied
-   * between the pair that has no other way in.
-   * ------------------------------------------------------------------- */
-  {
-    const netEl = () => globalThis.__shell.networkEl;
-    const btEl = () => globalThis.__shell.bluetoothEl;
-
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-      ] });
-    emit({ type: 'bluetooth.update', available: true, powered: true,
-      discovering: true, adapter: 'thinkpad', devices: [] });
-
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('the wireless picker is up before the other is asked for',
-      netEl().hidden === false && netEl().children.length === 1);
-
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    check('opening the Bluetooth picker takes the wireless one down',
-      netEl().hidden === true && netEl().children.length === 0);
-    check('and stops the scan it had running',
-      sent.slice(before).some((m) => m.type === 'network.scan' &&
-        m.enabled === false));
-    check('while the Bluetooth picker is the one on screen',
-      btEl().hidden === false && stops(btEl().children[0]).length > 0);
-    check('and the one the keyboard is on',
-      stops(btEl().children[0])[0]._focused === true);
-
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('opening the wireless picker takes the Bluetooth one down',
-      btEl().hidden === true && btEl().children.length === 0);
-    check('and stops the discovery it had running',
-      sent.slice(before).some((m) => m.type === 'bluetooth.scan' &&
-        m.enabled === false));
-    check('and keeps the keyboard on itself',
-      stops(netEl().children[0] ?? null)[0]?._focused === true);
-
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('and the toggle still closes the surface it opened',
-      netEl().hidden === true);
   }
 
   /* --- the two surfaces whose keyboard is a text field --- */
@@ -11019,8 +9928,7 @@ if (mode === 'scrolling') {
      * background of its own, and `.launcher-row` did until the rule that did
      * it was folded into this one. */
     for (const [what, cls] of [['a clipboard row', 'clipboard-row'],
-      ['a launcher row', 'launcher-row'], ['a power row', 'power-row'],
-      ['a tray menu row', 'tray-menu-row'], ['a network row', 'radio-row']]) {
+      ['a launcher row', 'launcher-row'], ['a tray menu row', 'tray-menu-row']]) {
       const row = new El('button');
       row.className = cls;
       const plain = sheet.value(row, 'outline-style');
@@ -11803,12 +10711,6 @@ if (mode === 'scrolling') {
     check('the row being shared is Highlight-filled',
       sheet.value(screencast, 'background-color', fc) === 'Highlight'
       && sheet.value(screencast, 'border-top-color', fc) === 'Highlight');
-    for (const cls of ['power-row active', 'radio-row active']) {
-      const row = syn(cls, 'button');
-      check(`a ${cls} row is Highlight-filled under forced colours`,
-        sheet.value(row, 'background-color', fc) === 'Highlight'
-        && sheet.value(row, 'color', fc) === 'HighlightText');
-    }
     const spots = syn('workspaces');
     const spot = syn('active', 'button');
     spots.append(spot);
@@ -14846,123 +13748,6 @@ emit({ type: 'view.removed', id: 4 });
     } catch { threw = true; }
     check('a throwing bridge handler does not propagate out of send()',
       !threw && warns >= 1);
-  }
-
-  /* 7. Radio snapshots are sanitised like every other list: a non-array
-     *    `access_points`/`devices` refuses the message (the picker keeps the
-     *    last good snapshot instead of throwing mid-render), each row's fields
-     *    are clamped/typed so a bad strength paints a real bar rather than
-     *    'undefined', and a row with no name/address to act on is dropped. */
-  {
-    const sanitize = sh.sanitizeInboundForTest;
-    const baseNet = { type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [] };
-    check('network.update with a non-array access_points is refused',
-      sanitize({ ...baseNet, access_points: 42 }) === null
-      && sanitize({ ...baseNet, access_points: 'junk' }) === null);
-    check('network.update rows are kept only with a string ssid, strength clamped 0-100',
-      (() => {
-        const clean = sanitize({ ...baseNet, access_points: [
-          { ssid: 'good', strength: 88, security: 'wpa2', known: true, active: true },
-          null, 'str', { strength: 50 }, { ssid: 'over', strength: 500 },
-          { ssid: 'under', strength: -50 }, { ssid: 'bad', strength: 'hi' },
-          { ssid: 'nan', strength: NaN },
-        ] });
-        return clean && clean.access_points.length === 5
-          && clean.access_points.map((p) => p.ssid).join(',') === 'good,over,under,bad,nan'
-          && clean.access_points[0].strength === 88
-          && clean.access_points[1].strength === 100
-          && clean.access_points[2].strength === 0
-          && clean.access_points[3].strength === 0
-          && clean.access_points[4].strength === 0;
-      })());
-    check('network row text fields are typed, not painted verbatim',
-      (() => {
-        const clean = sanitize({ ...baseNet, access_points: [
-          { ssid: 'x', strength: 10, security: 42, known: 'yes', active: 1 },
-        ] });
-        const row = clean?.access_points?.[0];
-        return row && row.security === '' && row.known === false
-          && row.active === false;
-      })());
-    /* The live path: a refused snapshot leaves the last good one in place, and
-       a clamped one renders rows whose bars/labels are real text. */
-    emit({ ...baseNet, access_points: [
-      { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-    ] });
-    const quietNet = (fn) => {
-      const errors = []; const warnings = [];
-      const realError = console.error; const realWarn = console.warn;
-      console.error = (...a) => errors.push(a.join(' '));
-      console.warn = (...a) => warnings.push(a.join(' '));
-      try { fn(); } finally { console.error = realError; console.warn = realWarn; }
-      return { errors, warnings };
-    };
-    const refused = quietNet(() => emit({ ...baseNet, access_points: 42 }));
-    check('a refused network.update keeps the last snapshot and never throws in the handler',
-      sh.networkStateForTest?.access_points?.[0]?.ssid === 'kitchen'
-      && refused.errors.length === 0
-      && refused.warnings.some((l) => l.includes('network.update')));
-    emit({ ...baseNet, access_points: [{ ssid: 'wobbly', strength: 'hi' }] });
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    const netDialog = globalThis.__shell.networkEl.children[0];
-    const wobblyLabel = netDialog?.children[1]?.children[0]?.children[0]?.children[1]?.textContent;
-    check('a network row with a bad strength still draws its name and a bar',
-      wobblyLabel === 'wobbly');
-    emit({ type: 'shell.command', command: 'network', args: [] });
-
-    const baseBt = { type: 'bluetooth.update', available: true, powered: true,
-      devices: [] };
-    check('bluetooth.update with a non-array devices is refused',
-      sanitize({ ...baseBt, devices: 42 }) === null
-      && sanitize({ ...baseBt, devices: 'junk' }) === null);
-    check('bluetooth rows are kept only with a string address, rssi clamped to i16',
-      (() => {
-        const clean = sanitize({ ...baseBt, devices: [
-          { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', icon: 'input-mouse',
-            paired: true, trusted: true, connected: true, rssi: -74 },
-          null, 'str', { name: 'no-address' },
-          { address: 'AA:BB:CC:DD:EE:02', rssi: 99999 },
-          { address: 'AA:BB:CC:DD:EE:03', rssi: NaN },
-          { address: 'AA:BB:CC:DD:EE:04', rssi: 'loud' },
-        ] });
-        return clean && clean.devices.length === 4
-          && clean.devices.map((d) => d.address).join(',').includes('EE:01')
-          && clean.devices[0].rssi === -74
-          && clean.devices[1].rssi === 32767
-          && !('rssi' in clean.devices[2]) && !('rssi' in clean.devices[3]);
-      })());
-    check('bluetooth row text/flag fields are typed, not painted verbatim',
-      (() => {
-        const clean = sanitize({ ...baseBt, devices: [
-          { address: 'AA:BB:CC:DD:EE:09', name: 42, icon: {}, paired: 'yes',
-            trusted: 1, connected: 1 },
-        ] });
-        const row = clean?.devices?.[0];
-        return row && row.name === '' && row.icon === ''
-          && row.paired === false && row.trusted === false && row.connected === false;
-      })());
-    emit({ ...baseBt, devices: [
-      { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', paired: true, connected: true },
-    ] });
-    const refusedBt = quietNet(() => emit({ ...baseBt, devices: 42 }));
-    check('a refused bluetooth.update keeps the last snapshot and never throws in the handler',
-      sh.bluetoothStateForTest?.devices?.[0]?.address === 'AA:BB:CC:DD:EE:01'
-      && refusedBt.errors.length === 0
-      && refusedBt.warnings.some((l) => l.includes('bluetooth.update')));
-    emit({ ...baseBt, devices: [
-      { address: 'AA:BB:CC:DD:EE:07', name: '', rssi: 99999 },
-      { address: 'AA:BB:CC:DD:EE:08', name: 'quiet', rssi: NaN },
-    ] });
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    const btDialog = globalThis.__shell.bluetoothEl.children[0];
-    const btRows = btDialog?.children[1]?.children ?? [];
-    check('bluetooth rows draw address fallback and a clamped/absent rssi, never NaN dBm',
-      btRows.length === 2
-      && btRows[0].children[1].textContent === 'AA:BB:CC:DD:EE:07'
-      && btRows[0].children[2].textContent === '32767 dBm'
-      && btRows[1].children[2].textContent === '');
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
   }
 
   /* 8. A notification is validated at ingestion. `urgency` past critical

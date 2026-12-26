@@ -139,9 +139,6 @@ function redockOpenOverlays() {
     if (typeof closeClipboard === 'function') closeClipboard();
     if (typeof closeLauncher === 'function') closeLauncher();
     if (typeof closeNotificationCentre === 'function') closeNotificationCentre();
-    if (typeof closePowerPicker === 'function') closePowerPicker();
-    if (typeof closeNetworkPicker === 'function') closeNetworkPicker();
-    if (typeof closeBluetoothPicker === 'function') closeBluetoothPicker();
     if (typeof closeSettings === 'function') closeSettings();
     if (typeof hideScreencastPicker === 'function' && typeof screencastPick !== 'undefined'
         && screencastPick) {
@@ -166,9 +163,6 @@ function redockOpenOverlays() {
     [clipboardEl, 'clipboard'],
     [launcherEl, 'launcher'],
     [notificationCentreEl, 'notifications-centre'],
-    [powerEl, 'power'],
-    [networkEl, 'network'],
-    [bluetoothEl, 'bluetooth'],
     [settingsEl, 'settings'],
     [screencastEl, 'screencast'],
   ]) {
@@ -291,20 +285,8 @@ function syncOutputs(list) {
          one, and the record reads the longer spelling of what it is. */
       output.wallpaperMediaEl = output.wallpaperEl;
       el.dataset.output = info.name;
-      /* The network module answers a click by opening the network picker, the
-         way the battery widget opens the profile list. Wired here because this
-         is the shipped markup's own element — a `bar_items` override builds its
-         own and wires them through `wireWidget`, which does the same thing.
-         The click is stopped so that the document listener that closes every
-         picker does not close the one it just opened. */
-      if (output.modules.net) {
-        output.modules.net.addEventListener('click', (e) => {
-          e.stopPropagation?.();
-          toggleNetworkPicker();
-        });
-      }
-      /* And the clock answers a click by opening the calendar under itself,
-         wired here for the same reason and on the same terms — a `bar_items`
+      /* The clock answers a click by opening the calendar under itself, wired
+         here because this is the shipped markup's own element — a `bar_items`
          override builds its own clock and wires it through `wireWidget`. The
          element goes with the call so the panel hangs off this output's clock:
          the shell is one page across every monitor, and "the clock" is not a
