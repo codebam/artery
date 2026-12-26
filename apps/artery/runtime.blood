@@ -253,6 +253,7 @@ pub struct ArteryRuntime {
     pub xwayland: Option<vein.xwayland.XwaylandProcess> = .None
     pub x11wm: Option<vein.xwayland.X11Wm> = .None
     pub surface_pixels: Vec<ShmSurfacePixels> = []
+    pub surface_pixels_idx: Map<u64, u64> = Map.new()
     pub framebuffer: Vec<u8> = []
     pub fb_width: u32 = 1920
     pub fb_height: u32 = 1080
@@ -6814,21 +6815,66 @@ priv fn ArteryRuntime.send_keyboard_keymap(rt: ArteryRuntime, kbd_obj: u64) need
     }
 }
 
-priv fn ArteryRuntime.upsert_surface_pixels(mut rt: ArteryRuntime, surface_id: u64, w: u32, h: u32, stride: u32, fmt: u32, move pixels: Vec<u8>) {
+priv fn ArteryRuntime.rebuild_surface_pixels_idx(mut rt: ArteryRuntime) {
+    rt.surface_pixels_idx.clear()
     for i in 0..rt.surface_pixels.len() {
-        if rt.surface_pixels[i].surface_id == surface_id {
-            rt.surface_pixels[i].width = w
-            rt.surface_pixels[i].height = h
-            rt.surface_pixels[i].stride = stride
-            rt.surface_pixels[i].format = fmt
-            rt.surface_pixels[i].pixels = move pixels
+        rt.surface_pixels_idx.insert(rt.surface_pixels[i].surface_id, i)
+    }
+}
+
+priv fn ArteryRuntime.remove_surface_pixels(mut rt: ArteryRuntime, surface_id: u64) {
+    if rt.surface_pixels.is_empty() {
+        rt.surface_pixels_idx.clear()
+        return
+    }
+    let before = rt.surface_pixels.len()
+    rt.surface_pixels.retain { sp => sp.surface_id != surface_id }
+    if rt.surface_pixels.len() != before || rt.surface_pixels_idx.len() != rt.surface_pixels.len() {
+        rt.rebuild_surface_pixels_idx()
+    }
+}
+
+priv fn ArteryRuntime.upsert_surface_pixels(mut rt: ArteryRuntime, surface_id: u64, w: u32, h: u32, stride: u32, fmt: u32, move pixels: Vec<u8>) {
+    if rt.surface_pixels_idx.len() != rt.surface_pixels.len() {
+        rt.rebuild_surface_pixels_idx()
+    }
+    let existing_opt = rt.surface_pixels_idx.lookup(surface_id)
+    if existing_opt is .Some(pi) {
+        if pi < rt.surface_pixels.len() && rt.surface_pixels[pi].surface_id == surface_id {
+            rt.surface_pixels[pi].width = w
+            rt.surface_pixels[pi].height = h
+            rt.surface_pixels[pi].stride = stride
+            rt.surface_pixels[pi].format = fmt
+            rt.surface_pixels[pi].pixels = move pixels
             return
+        }
+        // Stale index entry: rebuild once and retry before appending a duplicate.
+        rt.rebuild_surface_pixels_idx()
+        if rt.surface_pixels_idx.lookup(surface_id) is .Some(pj) {
+            if pj < rt.surface_pixels.len() && rt.surface_pixels[pj].surface_id == surface_id {
+                rt.surface_pixels[pj].width = w
+                rt.surface_pixels[pj].height = h
+                rt.surface_pixels[pj].stride = stride
+                rt.surface_pixels[pj].format = fmt
+                rt.surface_pixels[pj].pixels = move pixels
+                return
+            }
         }
     }
     rt.surface_pixels.push(ShmSurfacePixels { surface_id, width: w, height: h, stride, format: fmt, pixels: move pixels })
+    rt.surface_pixels_idx.insert(surface_id, rt.surface_pixels.len() - 1)
 }
 
 pub fn ArteryRuntime.find_surface_pixels(rt: ArteryRuntime, surface_id: u64) -> Option<u64> {
+    if rt.surface_pixels_idx.len() == rt.surface_pixels.len() {
+        if rt.surface_pixels_idx.lookup(surface_id) is .Some(i) {
+            if i < rt.surface_pixels.len() && rt.surface_pixels[i].surface_id == surface_id {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    // Index out of sync (e.g. direct Vec mutation in tests/legacy paths): fall back to scan.
     for i in 0..rt.surface_pixels.len() {
         if rt.surface_pixels[i].surface_id == surface_id {
             return .Some(i)
@@ -6838,16 +6884,54 @@ pub fn ArteryRuntime.find_surface_pixels(rt: ArteryRuntime, surface_id: u64) -> 
 }
 
 priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, artery.sys.ArterySys } {
-    // Sync newly mapped / updated xdg toplevels into ArteryState.views.
+    // Pre-index per-tick lookup tables so the toplevel loop stays O(T + L + W).
+    let surf_by_xdg_obj: Map<u64, u64> = Map.new()
+    for si in 0..rt.handlers.xdg.surfaces.len() {
+        surf_by_xdg_obj.insert(rt.handlers.xdg.surfaces[si].obj_id, rt.handlers.xdg.surfaces[si].surface_id)
+    }
+    let live_windows: Map<u64, bool> = Map.new()
     for ti in 0..rt.handlers.xdg.toplevels.len() {
-        let tl = rt.handlers.xdg.toplevels[ti].clone()
-        let surf_id: u64 = 0u64
-        for si in 0..rt.handlers.xdg.surfaces.len() {
-            if rt.handlers.xdg.surfaces[si].obj_id == tl.xdg_surface_id {
-                surf_id = rt.handlers.xdg.surfaces[si].surface_id
-                break
+        live_windows.insert(rt.handlers.xdg.toplevels[ti].window_id, true)
+    }
+    let link_by_win: Map<u64, u64> = Map.new()
+    for li in 0..rt.links.len() {
+        let wid = rt.links[li].wl_win_id
+        if !link_by_win.contains(wid) {
+            link_by_win.insert(wid, li)
+        }
+    }
+    let win_idx_by_id: Map<u64, u64> = Map.new()
+    for wi in 0..rt.space.windows.len() {
+        let wid = rt.space.windows[wi].id
+        if !win_idx_by_id.contains(wid) {
+            win_idx_by_id.insert(wid, wi)
+        }
+    }
+    let dead_links: Map<u64, bool> = Map.new()
+    let scrolling_max_right: i32 = 0i32
+    if state.active_layout == "scrolling" {
+        for oi in 0..state.views.items.len() {
+            if state.views.items[oi].placed {
+                let right = state.views.items[oi].box_rect.x + state.views.items[oi].box_rect.width
+                if right > scrolling_max_right {
+                    scrolling_max_right = right
+                }
             }
         }
+    }
+    // Sync newly mapped / updated xdg toplevels into ArteryState.views.
+    for ti in 0..rt.handlers.xdg.toplevels.len() {
+        let tl_obj_id = rt.handlers.xdg.toplevels[ti].obj_id
+        let tl_xdg_surface_id = rt.handlers.xdg.toplevels[ti].xdg_surface_id
+        let tl_window_id = rt.handlers.xdg.toplevels[ti].window_id
+        let tl_min_w = rt.handlers.xdg.toplevels[ti].min_w
+        let tl_min_h = rt.handlers.xdg.toplevels[ti].min_h
+        let tl_fullscreen = rt.handlers.xdg.toplevels[ti].fullscreen
+        let tl_maximized = rt.handlers.xdg.toplevels[ti].maximized
+        let tl_minimized = rt.handlers.xdg.toplevels[ti].minimized
+        let tl_parent_toplevel_id = rt.handlers.xdg.toplevels[ti].parent_toplevel_id
+        let tl_modal = rt.handlers.xdg.toplevels[ti].modal
+        let surf_id: u64 = surf_by_xdg_obj.lookup(tl_xdg_surface_id) ?? 0u64
         let pix_idx = rt.find_surface_pixels(surf_id)
         let has_buffer = pix_idx.is_some()
             || rt.dmabuf_surfaces.get_cloned(surf_id).is_some()
@@ -6862,21 +6946,21 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                 shell_pid_matches = creds.pid == state.ipc.shell_pid
             }
         }
-        let is_shell_win = (tl.app_id.contains("viewport_shell_index.html")
-            || tl.app_id.contains("shell_index.html")
+        let is_shell_win = (rt.handlers.xdg.toplevels[ti].app_id.contains("viewport_shell_index.html")
+            || rt.handlers.xdg.toplevels[ti].app_id.contains("shell_index.html")
             || (rt.shell_surface_id != 0u64 && surf_id == rt.shell_surface_id))
             && shell_pid_matches
         if is_shell_win {
             let newly_bound = rt.shell_surface_id != surf_id
             rt.shell_surface_id = surf_id
-            rt.shell_toplevel_obj_id = tl.obj_id
-            rt.shell_xdg_surface_obj_id = tl.xdg_surface_id
+            rt.shell_toplevel_obj_id = tl_obj_id
+            rt.shell_xdg_surface_obj_id = tl_xdg_surface_id
             let sw = rt.fb_width.to_i32()
             let sh = rt.fb_height.to_i32()
             if rt.shell_cfg_w != sw || rt.shell_cfg_h != sh {
                 rt.shell_cfg_w = sw
                 rt.shell_cfg_h = sh
-                rt.configure_toplevel_for_view(tl.obj_id, tl.xdg_surface_id, sw, sh, sw, sh, true, false, false, false)
+                rt.configure_toplevel_for_view(tl_obj_id, tl_xdg_surface_id, sw, sh, sw, sh, true, false, false, false)
             }
             if newly_bound && has_buffer {
                 rt.mark_all_outputs_dirty()
@@ -6886,49 +6970,45 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
         }
         if !has_buffer {
             // Unmapped (or never attached): omit from ArteryState.views & emit view.removed if previously mapped.
-            let keep_l: Vec<ViewLink> = []
-            for li in 0..rt.links.len() {
-                if rt.links[li].wl_win_id == tl.window_id {
-                    let vid = rt.links[li].view_id
-                    rt.compositor.presentation.discard_surface(rt.links[li].surface_id)
-                    rt.handlers.foreign_toplevel.notify_window_closed(tl.window_id)
-                    rt.handlers.screencopy.notify_toplevel_closed(tl.window_id)
-                    if rt.links[li].logged_map {
-                        artery.handlers.policy.on_view_closed(mut state, vid, now_ms)
-                        state.ipc.broadcast("{\"type\":\"view.removed\",\"id\":$vid}", false)
-                        rt.configures_dirty = true
-                        rt.mark_all_outputs_dirty()
-                    }
-                    vein.VeinSys.wl_remove_toplevel_snap(rt.display.handle, tl.window_id)
-                } else {
-                    keep_l.push(rt.links[li].clone())
+            // Side effects stay in outer-loop order; the link Vec rebuild is deferred to one filter pass.
+            if link_by_win.lookup(tl_window_id) is .Some(li) {
+                let vid_l = rt.links[li].view_id
+                let link_surf_l = rt.links[li].surface_id
+                let link_logged_l = rt.links[li].logged_map
+                rt.compositor.presentation.discard_surface(link_surf_l)
+                rt.handlers.foreign_toplevel.notify_window_closed(tl_window_id)
+                rt.handlers.screencopy.notify_toplevel_closed(tl_window_id)
+                if link_logged_l {
+                    artery.handlers.policy.on_view_closed(mut state, vid_l, now_ms)
+                    state.ipc.broadcast("{\"type\":\"view.removed\",\"id\":$vid_l}", false)
+                    rt.configures_dirty = true
+                    rt.mark_all_outputs_dirty()
                 }
+                vein.VeinSys.wl_remove_toplevel_snap(rt.display.handle, tl_window_id)
+                dead_links.insert(tl_window_id, true)
+                let _ = link_by_win.remove(tl_window_id)
             }
-            rt.links = keep_l
             continue
         }
-        let link_idx: Option<u64> = .None
-        for li in 0..rt.links.len() {
-            if rt.links[li].wl_win_id == tl.window_id {
-                link_idx = .Some(li)
-                break
-            }
-        }
+        let link_idx: Option<u64> = link_by_win.lookup(tl_window_id)
         let vid: u32 = 0u32
         let newly_created_view = false
         if link_idx is .Some(li) {
             vid = rt.links[li].view_id
         } else {
-            vid = artery.handlers.on_xdg_toplevel_mapped(mut state, surf_id, tl.app_id, tl.title, .None)
+            let new_app_id = rt.handlers.xdg.toplevels[ti].app_id.clone()
+            let new_title = rt.handlers.xdg.toplevels[ti].title.clone()
+            vid = artery.handlers.on_xdg_toplevel_mapped(mut state, surf_id, new_app_id, new_title, .None)
             newly_created_view = true
             rt.links.push(ViewLink {
                 view_id: vid,
-                wl_win_id: tl.window_id,
+                wl_win_id: tl_window_id,
                 surface_id: surf_id,
-                last_title: tl.title.clone(),
-                last_app_id: tl.app_id.clone(),
+                last_title: move new_title,
+                last_app_id: move new_app_id,
             })
             link_idx = .Some(rt.links.len() - 1)
+            link_by_win.insert(tl_window_id, rt.links.len() - 1)
         }
         let v_idx_opt = state.views.find_index(vid)
         if v_idx_opt is .Some(vidx) {
@@ -6947,78 +7027,77 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
             } else if rt.handlers.xdg.take_fullscreen_commit_change(surf_id) is .Some(acked_fs) {
                 artery.handlers.policy.on_client_fullscreen_commit(mut state, vid, acked_fs)
             }
-            let changed_props = state.views.items[vidx].title != tl.title || state.views.items[vidx].app_id != tl.app_id
-            state.views.items[vidx].app_id = tl.app_id.clone()
-            state.views.items[vidx].title = tl.title.clone()
-            state.views.items[vidx].min_width = tl.min_w
-            state.views.items[vidx].min_height = tl.min_h
+            let changed_props = state.views.items[vidx].title != rt.handlers.xdg.toplevels[ti].title || state.views.items[vidx].app_id != rt.handlers.xdg.toplevels[ti].app_id
+            state.views.items[vidx].app_id = rt.handlers.xdg.toplevels[ti].app_id.clone()
+            state.views.items[vidx].title = rt.handlers.xdg.toplevels[ti].title.clone()
+            state.views.items[vidx].min_width = tl_min_w
+            state.views.items[vidx].min_height = tl_min_h
             if link_idx is .Some(li_s) {
-                if rt.links[li_s].last_wl_fullscreen != tl.fullscreen {
-                    rt.links[li_s].last_wl_fullscreen = tl.fullscreen
-                    state.views.items[vidx].fullscreen = tl.fullscreen
-                    if rt.handlers.xdg.surface_committed_fullscreen(surf_id) == tl.fullscreen {
-                        artery.handlers.policy.on_client_fullscreen_commit(mut state, vid, tl.fullscreen)
+                if rt.links[li_s].last_wl_fullscreen != tl_fullscreen {
+                    rt.links[li_s].last_wl_fullscreen = tl_fullscreen
+                    state.views.items[vidx].fullscreen = tl_fullscreen
+                    if rt.handlers.xdg.surface_committed_fullscreen(surf_id) == tl_fullscreen {
+                        artery.handlers.policy.on_client_fullscreen_commit(mut state, vid, tl_fullscreen)
                     } else {
                         state.auto_hdr_pending = true
                     }
                     if rt.links[li_s].logged_map {
-                        let fs_s = if tl.fullscreen { "1" } else { "0" }
+                        let fs_s = if tl_fullscreen { "1" } else { "0" }
                         state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.fullscreen.set\",\"args\":[\"$vid\",\"$fs_s\"]}", false)
                     }
                     state.needs_render = true
                 }
-                if rt.links[li_s].last_wl_maximized != tl.maximized {
-                    rt.links[li_s].last_wl_maximized = tl.maximized
-                    state.views.items[vidx].maximized = tl.maximized
+                if rt.links[li_s].last_wl_maximized != tl_maximized {
+                    rt.links[li_s].last_wl_maximized = tl_maximized
+                    state.views.items[vidx].maximized = tl_maximized
                     if rt.links[li_s].logged_map {
-                        let mx_s = if tl.maximized { "1" } else { "0" }
+                        let mx_s = if tl_maximized { "1" } else { "0" }
                         state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.maximized.set\",\"args\":[\"$vid\",\"$mx_s\"]}", false)
                     }
                     state.needs_render = true
                 }
-                if rt.links[li_s].last_wl_minimized != tl.minimized {
-                    rt.links[li_s].last_wl_minimized = tl.minimized
-                    state.views.items[vidx].minimized = tl.minimized
+                if rt.links[li_s].last_wl_minimized != tl_minimized {
+                    rt.links[li_s].last_wl_minimized = tl_minimized
+                    state.views.items[vidx].minimized = tl_minimized
                     if rt.links[li_s].logged_map {
-                        let mn_s = if tl.minimized { "1" } else { "0" }
+                        let mn_s = if tl_minimized { "1" } else { "0" }
                         state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.minimized.set\",\"args\":[\"$vid\",\"$mn_s\"]}", false)
                     }
                     state.needs_render = true
                 }
             }
-            artery.runtime_lock_clip.sync_window_rules(mut rt.lc, mut state, vidx, vid, tl.app_id, tl.title, now_ms)
+            artery.runtime_lock_clip.sync_window_rules(mut rt.lc, mut state, vidx, vid, rt.handlers.xdg.toplevels[ti].app_id, rt.handlers.xdg.toplevels[ti].title, now_ms)
             // Sync decoration policy (rule_decorate or default server decorations).
             let want_ssd = state.views.items[vidx].rule_decorate ?? rt.handlers.xdg.default_server_decorations
             rt.handlers.xdg.set_surface_decoration_policy(surf_id, want_ssd)
             // Keep vein.desktop.Window metadata synchronized for foreign-toplevel & capture queries.
-            for wi in 0..rt.space.windows.len() {
-                if rt.space.windows[wi].id == tl.window_id {
-                    let ft_changed = changed_props
-                        || rt.space.windows[wi].fullscreen != state.views.items[vidx].fullscreen
-                        || rt.space.windows[wi].maximized != state.views.items[vidx].maximized
-                        || rt.space.windows[wi].minimized != state.views.items[vidx].minimized
-                    rt.space.windows[wi].app_id = tl.app_id.clone()
-                    rt.space.windows[wi].title = tl.title.clone()
-                    rt.space.windows[wi].fullscreen = state.views.items[vidx].fullscreen
-                    rt.space.windows[wi].maximized = state.views.items[vidx].maximized
-                    rt.space.windows[wi].minimized = state.views.items[vidx].minimized
-                    rt.space.windows[wi].mapped = has_buffer || rt.space.windows[wi].mapped
-                    let vr = state.views.items[vidx].box_rect
-                    if vr.width > 0i32 && vr.height > 0i32 {
-                        rt.space.windows[wi].bbox = vein.desktop.Rect.new(vr.x, vr.y, vr.width, vr.height)
+            if win_idx_by_id.lookup(tl_window_id) is .Some(wi) {
+                let ft_changed = changed_props
+                    || rt.space.windows[wi].fullscreen != state.views.items[vidx].fullscreen
+                    || rt.space.windows[wi].maximized != state.views.items[vidx].maximized
+                    || rt.space.windows[wi].minimized != state.views.items[vidx].minimized
+                let win_app_id = rt.handlers.xdg.toplevels[ti].app_id.clone()
+                let win_title = rt.handlers.xdg.toplevels[ti].title.clone()
+                rt.space.windows[wi].app_id = move win_app_id
+                rt.space.windows[wi].title = move win_title
+                rt.space.windows[wi].fullscreen = state.views.items[vidx].fullscreen
+                rt.space.windows[wi].maximized = state.views.items[vidx].maximized
+                rt.space.windows[wi].minimized = state.views.items[vidx].minimized
+                rt.space.windows[wi].mapped = has_buffer || rt.space.windows[wi].mapped
+                let vr = state.views.items[vidx].box_rect
+                if vr.width > 0i32 && vr.height > 0i32 {
+                    rt.space.windows[wi].bbox = vein.desktop.Rect.new(vr.x, vr.y, vr.width, vr.height)
+                }
+                if ft_changed {
+                    rt.handlers.foreign_toplevel.notify_window_changed(rt.space.windows[wi])
+                }
+                if has_buffer {
+                    rt.handlers.foreign_toplevel.notify_window_mapped(rt.space.windows[wi])
+                    provide { std.mem.Arena } {
+                        let ca = std.ffi.CStr.from_str(rt.handlers.xdg.toplevels[ti].app_id) catch { std.Malformed { .. } => c"" }
+                        let ct = std.ffi.CStr.from_str(rt.handlers.xdg.toplevels[ti].title) catch { std.Malformed { .. } => c"" }
+                        vein.VeinSys.wl_upsert_toplevel_snap(rt.display.handle, tl_window_id, ca, ct)
                     }
-                    if ft_changed {
-                        rt.handlers.foreign_toplevel.notify_window_changed(rt.space.windows[wi])
-                    }
-                    if has_buffer {
-                        rt.handlers.foreign_toplevel.notify_window_mapped(rt.space.windows[wi])
-                        provide { std.mem.Arena } {
-                            let ca = std.ffi.CStr.from_str(tl.app_id) catch { std.Malformed { .. } => c"" }
-                            let ct = std.ffi.CStr.from_str(tl.title) catch { std.Malformed { .. } => c"" }
-                            vein.VeinSys.wl_upsert_toplevel_snap(rt.display.handle, tl.window_id, ca, ct)
-                        }
-                    }
-                    break
                 }
             }
             if has_buffer {
@@ -7036,12 +7115,7 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                     if nat_w > 0i32 && nat_h > 0i32 && !state.views.items[vidx].placed {
                         let x_pos: i32 = 0
                         if state.active_layout == "scrolling" {
-                            for oi in 0..state.views.items.len() {
-                                if state.views.items[oi].id != vid && state.views.items[oi].placed {
-                                    let right = state.views.items[oi].box_rect.x + state.views.items[oi].box_rect.width
-                                    if right > x_pos { x_pos = right }
-                                }
-                            }
+                            x_pos = scrolling_max_right
                         }
                         state.views.items[vidx].box_rect = artery.state.views.Rect { x: x_pos, y: 0, width: nat_w, height: nat_h }
                         state.views.items[vidx].placed = true
@@ -7052,6 +7126,12 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                         state.restack()
                         if !locked_any {
                             state.focused_view_id = vid
+                        }
+                        if state.active_layout == "scrolling" {
+                            let new_right = x_pos + nat_w
+                            if new_right > scrolling_max_right {
+                                scrolling_max_right = new_right
+                            }
                         }
                     }
                     if !rt.links[li].logged_map {
@@ -7065,8 +7145,8 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                             let sp = rt.surface_pixels[pi]
                             artery.sys.log_err("view $vid: painted ${sp.width}x${sp.height}")
                         }
-                        artery.sys.log_err("view $vid: ${tl.app_id} \"${tl.title}\"")
-                        if (tl.parent_toplevel_id != 0u64 || tl.modal) && !state.views.items[vidx].floating {
+                        artery.sys.log_err("view $vid: ${rt.handlers.xdg.toplevels[ti].app_id} \"${rt.handlers.xdg.toplevels[ti].title}\"")
+                        if (tl_parent_toplevel_id != 0u64 || tl_modal) && !state.views.items[vidx].floating {
                             state.views.items[vidx].floating = true
                         }
                         let cap = if state.views.items[vidx].capture_allowed { "true" } else { "false" }
@@ -7085,7 +7165,7 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                             ""
                         }
                         state.ipc.broadcast(
-                            "{\"type\":\"view.added\",\"id\":$vid,\"app_id\":\"${escape_json(tl.app_id)}\",\"title\":\"${escape_json(tl.title)}\",\"output\":\"$out_name\",\"visible\":true,\"minimized\":false,\"capture\":$cap,\"floating\":$fl,\"width\":$vw_add,\"height\":$vh_add$icon_json$tag_json}",
+                            "{\"type\":\"view.added\",\"id\":$vid,\"app_id\":\"${escape_json(rt.handlers.xdg.toplevels[ti].app_id)}\",\"title\":\"${escape_json(rt.handlers.xdg.toplevels[ti].title)}\",\"output\":\"$out_name\",\"visible\":true,\"minimized\":false,\"capture\":$cap,\"floating\":$fl,\"width\":$vw_add,\"height\":$vh_add$icon_json$tag_json}",
                             false
                         )
                         if state.views.items[vidx].fullscreen {
@@ -7103,15 +7183,15 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                             rt.refresh_pointer_constraints(mut state)
                         }
                         let vr_map = state.views.items[vidx].box_rect
-                        rt.sync_surface_outputs(state, surf_id, tl.window_id, vr_map.x, vr_map.y, vr_map.width, vr_map.height)
+                        rt.sync_surface_outputs(state, surf_id, tl_window_id, vr_map.x, vr_map.y, vr_map.width, vr_map.height)
                     }
                     if state.views.items[vidx].placed {
                         let r = state.views.items[vidx].box_rect
-                        rt.sync_surface_outputs(state, surf_id, tl.window_id, r.x, r.y, r.width, r.height)
+                        rt.sync_surface_outputs(state, surf_id, tl_window_id, r.x, r.y, r.width, r.height)
                         if r.width > 0 && r.height > 0 && (rt.links[li].last_cfg_w != r.width || rt.links[li].last_cfg_h != r.height) {
                             rt.links[li].last_cfg_w = r.width
                             rt.links[li].last_cfg_h = r.height
-                            rt.configure_toplevel_with_state(state, tl.obj_id, tl.xdg_surface_id, vid, r.width, r.height)
+                            rt.configure_toplevel_with_state(state, tl_obj_id, tl_xdg_surface_id, vid, r.width, r.height)
                         }
                     }
                     if !rt.links[li].logged_place && state.views.items[vidx].placed {
@@ -7122,8 +7202,10 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                         artery.sys.log_err("view $vid: placed at ${r.width}x${r.height}$sx$sy")
                     }
                     if changed_props && rt.links[li].logged_map {
-                        rt.links[li].last_title = tl.title.clone()
-                        rt.links[li].last_app_id = tl.app_id.clone()
+                        let last_title = rt.handlers.xdg.toplevels[ti].title.clone()
+                        let last_app_id = rt.handlers.xdg.toplevels[ti].app_id.clone()
+                        rt.links[li].last_title = move last_title
+                        rt.links[li].last_app_id = move last_app_id
                         let icon_json = if state.views.items[vidx].icon is .Some(ic) {
                             if !ic.is_empty() { ",\"icon\":\"${escape_json(ic)}\"" } else { "" }
                         } else {
@@ -7135,7 +7217,7 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                             ""
                         }
                         state.ipc.broadcast(
-                            "{\"type\":\"view.props\",\"id\":$vid,\"app_id\":\"${escape_json(tl.app_id)}\",\"title\":\"${escape_json(tl.title)}\"$icon_json$tag_json}",
+                            "{\"type\":\"view.props\",\"id\":$vid,\"app_id\":\"${escape_json(rt.handlers.xdg.toplevels[ti].app_id)}\",\"title\":\"${escape_json(rt.handlers.xdg.toplevels[ti].title)}\"$icon_json$tag_json}",
                             false
                         )
                     }
@@ -7144,35 +7226,52 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
         }
     }
 
-    // Remove closed views whose xdg toplevel is gone.
-    let keep_links: Vec<ViewLink> = []
-    for li in 0..rt.links.len() {
-        let wl_wid = rt.links[li].wl_win_id
-        let alive = for ti in 0..rt.handlers.xdg.toplevels.len() {
-            if rt.handlers.xdg.toplevels[ti].window_id == wl_wid {
-                break true
+    // Remove closed views whose xdg toplevel is gone. Skip the rebuild entirely when
+    // every link is still live, so the common per-tick path allocates/copies nothing.
+    let any_dead = !dead_links.is_empty()
+    let any_orphan = false
+    if rt.links.len() > 0u64 && !any_dead {
+        for li in 0..rt.links.len() {
+            if !live_windows.contains(rt.links[li].wl_win_id) {
+                any_orphan = true
+                break
             }
-        } else {
-            false
-        }
-        if alive {
-            keep_links.push(rt.links[li].clone())
-        } else {
-            let vid = rt.links[li].view_id
-            rt.compositor.presentation.discard_surface(rt.links[li].surface_id)
-            rt.handlers.foreign_toplevel.notify_window_closed(wl_wid)
-            rt.handlers.screencopy.notify_toplevel_closed(wl_wid)
-            vein.VeinSys.wl_remove_toplevel_snap(rt.display.handle, wl_wid)
-            artery.handlers.policy.on_view_closed(mut state, vid, now_ms)
-            state.ipc.broadcast("{\"type\":\"view.removed\",\"id\":$vid}", false)
-            rt.configures_dirty = true
-            rt.mark_all_outputs_dirty()
         }
     }
-    rt.links = keep_links
+    if any_dead || any_orphan {
+        let keep_links: Vec<ViewLink> = []
+        for li in 0..rt.links.len() {
+            let wl_wid = rt.links[li].wl_win_id
+            if dead_links.contains(wl_wid) {
+                continue
+            }
+            if live_windows.contains(wl_wid) {
+                keep_links.push(rt.links[li].clone())
+            } else {
+                let vid = rt.links[li].view_id
+                let link_surf = rt.links[li].surface_id
+                rt.compositor.presentation.discard_surface(link_surf)
+                rt.handlers.foreign_toplevel.notify_window_closed(wl_wid)
+                rt.handlers.screencopy.notify_toplevel_closed(wl_wid)
+                vein.VeinSys.wl_remove_toplevel_snap(rt.display.handle, wl_wid)
+                artery.handlers.policy.on_view_closed(mut state, vid, now_ms)
+                state.ipc.broadcast("{\"type\":\"view.removed\",\"id\":$vid}", false)
+                rt.configures_dirty = true
+                rt.mark_all_outputs_dirty()
+            }
+        }
+        rt.links = keep_links
+    }
 }
 
 pub fn ArteryRuntime.sync_view_configures(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    let tl_by_win: Map<u64, u64> = Map.new()
+    for ti in 0..rt.handlers.xdg.toplevels.len() {
+        let wid = rt.handlers.xdg.toplevels[ti].window_id
+        if !tl_by_win.contains(wid) {
+            tl_by_win.insert(wid, ti)
+        }
+    }
     for li in 0..rt.links.len() {
         let vid = rt.links[li].view_id
         if state.views.find_index(vid) is .Some(vidx) {
@@ -7180,24 +7279,22 @@ pub fn ArteryRuntime.sync_view_configures(mut rt: ArteryRuntime, state: artery.s
             if v.placed {
                 let r = v.box_rect
                 let wl_wid = rt.links[li].wl_win_id
-                for ti in 0..rt.handlers.xdg.toplevels.len() {
-                    let tl = rt.handlers.xdg.toplevels[ti].clone()
-                    if tl.window_id == wl_wid {
-                        let fs_changed = tl.fullscreen != v.fullscreen
-                        let mx_changed = tl.maximized != v.maximized
-                        let size_changed = r.width > 0 && r.height > 0 && (rt.links[li].last_cfg_w != r.width || rt.links[li].last_cfg_h != r.height)
-                        if fs_changed || mx_changed || size_changed {
-                            rt.handlers.xdg.toplevels[ti].fullscreen = v.fullscreen
-                            rt.handlers.xdg.toplevels[ti].maximized = v.maximized
-                            rt.links[li].last_wl_fullscreen = v.fullscreen
-                            rt.links[li].last_wl_maximized = v.maximized
-                            let cw = if r.width > 0 { r.width } else { rt.links[li].last_cfg_w }
-                            let ch = if r.height > 0 { r.height } else { rt.links[li].last_cfg_h }
-                            rt.links[li].last_cfg_w = cw
-                            rt.links[li].last_cfg_h = ch
-                            rt.configure_toplevel_with_state(state, tl.obj_id, tl.xdg_surface_id, vid, cw, ch)
-                        }
-                        break
+                if tl_by_win.lookup(wl_wid) is .Some(ti) {
+                    let fs_changed = rt.handlers.xdg.toplevels[ti].fullscreen != v.fullscreen
+                    let mx_changed = rt.handlers.xdg.toplevels[ti].maximized != v.maximized
+                    let size_changed = r.width > 0 && r.height > 0 && (rt.links[li].last_cfg_w != r.width || rt.links[li].last_cfg_h != r.height)
+                    if fs_changed || mx_changed || size_changed {
+                        let tl_obj_id = rt.handlers.xdg.toplevels[ti].obj_id
+                        let tl_xdg_surface_id = rt.handlers.xdg.toplevels[ti].xdg_surface_id
+                        rt.handlers.xdg.toplevels[ti].fullscreen = v.fullscreen
+                        rt.handlers.xdg.toplevels[ti].maximized = v.maximized
+                        rt.links[li].last_wl_fullscreen = v.fullscreen
+                        rt.links[li].last_wl_maximized = v.maximized
+                        let cw = if r.width > 0 { r.width } else { rt.links[li].last_cfg_w }
+                        let ch = if r.height > 0 { r.height } else { rt.links[li].last_cfg_h }
+                        rt.links[li].last_cfg_w = cw
+                        rt.links[li].last_cfg_h = ch
+                        rt.configure_toplevel_with_state(state, tl_obj_id, tl_xdg_surface_id, vid, cw, ch)
                     }
                 }
             }
@@ -7219,6 +7316,13 @@ priv fn ArteryRuntime.sync_x11_view_configures_with_wm(
     state: artery.state.ArteryState,
     mut wm: vein.xwayland.X11Wm,
 ) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    let x11_idx_by_win: Map<u32, u64> = Map.new()
+    for wi in 0..wm.windows.len() {
+        let xwin_k = wm.windows[wi].x11_win
+        if !x11_idx_by_win.contains(xwin_k) {
+            x11_idx_by_win.insert(xwin_k, wi)
+        }
+    }
     for li in 0..rt.x11_links.len() {
         let vid = rt.x11_links[li].view_id
         if state.views.find_index(vid) is .Some(vidx) {
@@ -7239,11 +7343,8 @@ priv fn ArteryRuntime.sync_x11_view_configures_with_wm(
             }
             if want_flags != cur_flags {
                 rt.x11_links[li].last_state_flags = want_flags
-                for wi in 0..wm.windows.len() {
-                    if wm.windows[wi].x11_win == xwin {
-                        wm.windows[wi].state_flags = want_flags
-                        break
-                    }
+                if x11_idx_by_win.lookup(xwin) is .Some(wi) {
+                    wm.windows[wi].state_flags = want_flags
                 }
                 let _ = vein.xwayland.VeinXwaylandSys.wm_set_net_wm_state(wm.handle, xwin, want_flags)
             }
@@ -9642,9 +9743,7 @@ priv fn ArteryRuntime.destroy_surface_shm_resources(mut rt: ArteryRuntime, surf_
             gles.destroy_texture(vein.render.TextureId.new(old_t))
         }
     }
-    if rt.find_surface_pixels(surf_id).is_some() {
-        rt.surface_pixels.retain { sp => sp.surface_id != surf_id }
-    }
+    rt.remove_surface_pixels(surf_id)
 }
 
 priv fn ArteryRuntime.destroy_cached_dmabuf_client(mut rt: ArteryRuntime, client_id: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys } {
@@ -9684,6 +9783,7 @@ priv fn ArteryRuntime.destroy_cached_dmabuf_client(mut rt: ArteryRuntime, client
     }
     if !drop_px_set.is_empty() {
         rt.surface_pixels.retain { sp => !drop_px_set.contains(sp.surface_id) }
+        rt.rebuild_surface_pixels_idx()
     }
     let drop_sp_surfs: Vec<u64> = []
     for k in rt.single_pixel_surfaces.keys_view() {
@@ -9982,7 +10082,7 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
         }
     }
     if !is_lock_surf && null_attach && copied_opt.is_none() && !committed_sp && !committed_dmabuf {
-        rt.surface_pixels.retain { sp => sp.surface_id != surf_id }
+        rt.remove_surface_pixels(surf_id)
         let _ = rt.single_pixel_surfaces.remove(surf_id)
         let _ = rt.surface_buf_id.remove(surf_id)
         let _ = rt.dmabuf_surfaces.remove(surf_id)
