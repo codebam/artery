@@ -14,6 +14,8 @@ pub const STUCK_TIMEOUT_MS: u64 = 5_000
 pub const MAX_SESSION_SAVE_BYTES: u64 = 1_048_576
 /// Maximum accepted `bind.add` chord length in bytes.
 pub const MAX_BIND_CHORD_LEN: u64 = 128
+/// Maximum `shell.exec` command length in bytes.
+pub const MAX_SHELL_EXEC_BYTES: u64 = 4_096
 
 /// Connected IPC client tracked by the compositor control socket server.
 pub struct IpcClient {
@@ -78,6 +80,10 @@ pub struct IpcServer {
     pub shell_exe: Option<str> = .None
     /// PID that `shell_exe` was pinned for; mismatch means `shell_exe` must not be used as-is.
     pub shell_exe_pid: i32 = -1
+    /// `/proc/<pid>/stat` starttime (field 22) pinned for `shell_start_time_pid` to defeat PID reuse.
+    pub shell_start_time: u64 = 0
+    /// PID that `shell_start_time` was recorded for.
+    pub shell_start_time_pid: i32 = -1
     pub next_client_id: u64 = 1
     pub clients: Vec<IpcClient> = []
 }
@@ -238,11 +244,35 @@ priv fn shell_liveness_stale(cur_exe: Option<str>, pinned_exe: Option<str>, pinn
     }
 }
 
+/// True when `/proc/<pid>/stat` starttime is unreadable or differs from the pinned starttime.
+priv fn shell_start_time_stale(cur_start: Option<u64>, pinned_start: u64, pinned_pid_matches: bool) -> bool {
+    if !pinned_pid_matches {
+        return false
+    }
+    match cur_start {
+        .Some(st) => st != pinned_start,
+        .None => true,
+    }
+}
+
+/// Read field 22 (`starttime`) from `/proc/<pid>/stat`, tolerating spaces/`)` in `comm`.
+priv fn read_pid_start_time(pid: i32) -> Option<u64> needs { std.sys.Fs } {
+    if pid <= 0 {
+        return .None
+    }
+    let text = std.sys.Fs.read_text("/proc/$pid/stat") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    artery.state.views.parse_process_stat_start_time(text)
+}
+
 priv fn clear_shell_identity(mut s: IpcServer, old_pid: i32) {
     if s.shell_pid == old_pid {
         s.shell_pid = -1
         s.shell_exe = .None
         s.shell_exe_pid = -1
+        s.shell_start_time = 0u64
+        s.shell_start_time_pid = -1
     }
     for i in 0..s.clients.len() {
         if s.clients[i].pid == old_pid {
@@ -251,9 +281,10 @@ priv fn clear_shell_identity(mut s: IpcServer, old_pid: i32) {
     }
 }
 
-/// Clear `shell_pid` when the tracked shell process is gone/zombie or its exe changed.
-/// Never calls waitpid here: ShellLifecycle owns reaping and restart backoff.
-priv fn refresh_shell_liveness(mut s: IpcServer) needs { artery.sys.ArterySys } {
+/// Clear `shell_pid` when the tracked shell process is gone/zombie, its exe changed,
+/// or its `/proc/<pid>/stat` starttime no longer matches the recorded shell start-time
+/// (PID recycled after child exit). Never calls waitpid here: ShellLifecycle owns reaping.
+priv fn refresh_shell_liveness(mut s: IpcServer) needs { artery.sys.ArterySys, std.sys.Fs } {
     if s.shell_pid <= 0 {
         return
     }
@@ -261,6 +292,58 @@ priv fn refresh_shell_liveness(mut s: IpcServer) needs { artery.sys.ArterySys } 
     if shell_liveness_stale(cur_exe, s.shell_exe, s.shell_exe_pid == s.shell_pid) {
         let old_pid = s.shell_pid
         clear_shell_identity(mut s, old_pid)
+        return
+    }
+    let cur_start = read_pid_start_time(s.shell_pid)
+    if s.shell_start_time_pid != s.shell_pid {
+        if cur_start is .Some(st) {
+            s.shell_start_time = st
+            s.shell_start_time_pid = s.shell_pid
+        } else {
+            let old_pid = s.shell_pid
+            clear_shell_identity(mut s, old_pid)
+        }
+        return
+    }
+    if shell_start_time_stale(cur_start, s.shell_start_time, true) {
+        let old_pid = s.shell_pid
+        clear_shell_identity(mut s, old_pid)
+    }
+}
+
+/// Idle untrusted client with no buffered input or unsent output (oldest-first eviction candidate).
+priv fn client_is_idle_untrusted(c: IpcClient) -> bool {
+    !c.dead && !c.trusted && !c.is_shell && c.rx_buf.is_empty() && client_tx_pending(c) == 0u64
+}
+
+priv fn find_idle_untrusted(s: IpcServer) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if client_is_idle_untrusted(s.clients[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_oldest_untrusted(s: IpcServer) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if !s.clients[i].dead && !s.clients[i].trusted && !s.clients[i].is_shell {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Drop a client slot immediately, closing its socket fd so it cannot linger or receive frames.
+priv fn close_and_remove_client(mut s: IpcServer, idx: u64) needs { artery.sys.ArterySys } {
+    if idx >= s.clients.len() {
+        return
+    }
+    let removed = std.Vec.try_remove(mut s.clients, idx)
+    if removed is .Some(c) {
+        if c.fd >= 0 {
+            let _ = artery.sys.ArterySys.fd_close(c.fd)
+        }
     }
 }
 
@@ -305,7 +388,7 @@ priv fn reap_dead_clients(mut s: IpcServer) needs { artery.sys.ArterySys } {
     }
 }
 
-pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.ArterySys } {
+pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.ArterySys, std.sys.Fs } {
     if r#self.listen_fd < 0 {
         return
     }
@@ -315,9 +398,6 @@ pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.Artery
     loop {
         if r#self.clients.len() >= MAX_CLIENTS {
             reap_dead_clients(mut r#self)
-            if r#self.clients.len() >= MAX_CLIENTS {
-                break
-            }
         }
         let fd = artery.sys.ArterySys.unix_accept(r#self.listen_fd)
         if fd < 0 {
@@ -348,9 +428,32 @@ pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.Artery
             let _ = artery.sys.ArterySys.fd_close(fd)
             continue
         }
+        if r#self.clients.len() >= MAX_CLIENTS {
+            // DoS guard: never let untrusted clients wedge MAX_CLIENTS against shell/trusted
+            // reconnects. Prefer evicting the oldest idle untrusted slot; for a trusted/shell
+            // peer fall back to the oldest untrusted client. Never evict trusted/shell slots.
+            let victim: Option<u64> = match find_idle_untrusted(r#self) {
+                .Some(i) => .Some(i),
+                .None => if cls.trusted { find_oldest_untrusted(r#self) } else { .None },
+            }
+            match victim {
+                .Some(idx) => close_and_remove_client(mut r#self, idx),
+                .None => {
+                    artery.sys.log_err("control socket at MAX_CLIENTS and no untrusted slot evictable; dropping new peer")
+                    let _ = artery.sys.ArterySys.fd_close(fd)
+                    continue
+                },
+            }
+        }
         if cls.pin_shell_exe {
             r#self.shell_exe = exe.clone()
             r#self.shell_exe_pid = r#self.shell_pid
+        }
+        if cls.is_shell && r#self.shell_start_time_pid != r#self.shell_pid {
+            if read_pid_start_time(r#self.shell_pid) is .Some(st) {
+                r#self.shell_start_time = st
+                r#self.shell_start_time_pid = r#self.shell_pid
+            }
         }
         let id = r#self.next_client_id
         r#self.next_client_id += 1
@@ -946,10 +1049,16 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             }
         }
     } else if req_type == "shell.exec" {
-        if (cur.opt_str("command") catch { std.json.Bad { .. } => .None }) is .Some(cmd) {
-            if !cmd.is_empty() {
-                let _ = artery.sys.spawn_sh(cmd)
-            }
+        let cmd = (cur.opt_str("command") catch { std.json.Bad { .. } => .None }) ?? ""
+        if cmd.is_empty() {
+            send_err(mut state, client_id, "shell.exec", "shell.exec: missing command")
+        } else if cmd.len() > MAX_SHELL_EXEC_BYTES || cmd.contains("\0") {
+            // Audit length/client only: never log command bodies which may carry secrets.
+            artery.sys.log_err("audit: shell.exec rejected client_id=$client_id bytes=${cmd.len()} reason=oversized_or_nul")
+            send_err(mut state, client_id, "shell.exec", "shell.exec: command exceeds maximum size or contains NUL")
+        } else {
+            artery.sys.log_err("audit: shell.exec client_id=$client_id bytes=${cmd.len()}")
+            let _ = artery.sys.spawn_sh(cmd)
         }
     } else if req_type == "shell.focus" {
         state.focused_view_id = 0
@@ -1002,7 +1111,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         let app_id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? ""
         if !valid_desktop_app_id(app_id) {
             send_err(mut state, client_id, "launcher.launch", "no such application")
-        } else if req_gen != state.launcher_gen {
+        } else if req_gen == 0 || req_gen != state.launcher_gen {
             send_err(mut state, client_id, "launcher.launch", "the list $req_gen is no longer current")
         } else {
             let lrc = provide { std.mem.Arena } {
@@ -1049,7 +1158,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             state.input.release_grabs()
             let gen = state.lock_power.lock_generation
             state.lock_power.lock_broadcast_generation = gen
-            state.ipc.broadcast("{\"locked\":true,\"generation\":$gen,\"can_unlock\":true,\"can_authenticate\":true,\"type\":\"session.lock\"}", false)
+            state.ipc.broadcast("{\"locked\":true,\"generation\":$gen,\"can_unlock\":true,\"can_authenticate\":true,\"type\":\"session.lock\"}", true)
         }
         state.needs_render = true
     } else if req_type == "session.lock.query" {
@@ -1197,7 +1306,7 @@ priv fn wait_for_io(s: IpcServer, timeout_ms: i32) -> bool needs { artery.sys.Ar
     }
 }
 
-pub fn IpcServer.accept_and_read(mut r#self: IpcServer, timeout_ms: i32) -> Vec<(u64, str)> needs { artery.sys.ArterySys } {
+pub fn IpcServer.accept_and_read(mut r#self: IpcServer, timeout_ms: i32) -> Vec<(u64, str)> needs { artery.sys.ArterySys, std.sys.Fs } {
     reap_dead_clients(mut r#self)
     if timeout_ms > 0 {
         let _ = wait_for_io(r#self, timeout_ms)
@@ -1257,16 +1366,17 @@ pub fn IpcServer.accept_and_read(mut r#self: IpcServer, timeout_ms: i32) -> Vec<
     pending_lines
 }
 
-pub fn IpcServer.flush_and_reap(mut r#self: IpcServer, now_ms: u64) needs { artery.sys.ArterySys } {
+pub fn IpcServer.flush_and_reap(mut r#self: IpcServer, now_ms: u64) needs { artery.sys.ArterySys, std.sys.Fs } {
     for i in 0..r#self.clients.len() {
         if !r#self.clients[i].dead {
             r#self.flush_client(i, now_ms)
         }
     }
     reap_dead_clients(mut r#self)
+    refresh_shell_liveness(mut r#self)
 }
 
-pub fn IpcServer.poll_once(mut r#self: IpcServer, mut state: artery.state.ArteryState, timeout_ms: i32) needs { artery.sys.ArterySys } {
+pub fn IpcServer.poll_once(mut r#self: IpcServer, mut state: artery.state.ArteryState, timeout_ms: i32) needs { artery.sys.ArterySys, std.sys.Fs } {
     let pending_lines = r#self.accept_and_read(timeout_ms)
     for i in 0..pending_lines.len() {
         let pair = pending_lines[i]
@@ -1284,6 +1394,8 @@ pub fn IpcServer.shutdown(mut r#self: IpcServer) needs { artery.sys.ArterySys } 
     r#self.shell_pid = -1
     r#self.shell_exe = .None
     r#self.shell_exe_pid = -1
+    r#self.shell_start_time = 0u64
+    r#self.shell_start_time_pid = -1
     if r#self.listen_fd >= 0 {
         let _ = artery.sys.ArterySys.fd_close(r#self.listen_fd)
         r#self.listen_fd = -1
@@ -1322,7 +1434,7 @@ priv fn take_test_ipc_lines(mut state: artery.state.ArteryState, client_id: u64)
 }
 
 test "control_socket error replies escape attacker type and target fields" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let state = artery.state.ArteryState.new(1920, 1080)
         add_test_ipc_client(mut state, 1, true, false)
 
@@ -1383,7 +1495,7 @@ test "control_socket error replies escape attacker type and target fields" {
 }
 
 test "control_socket rejects duplicate type keys multi-frame lines and deep nesting" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let state = artery.state.ArteryState.new(1920, 1080)
         add_test_ipc_client(mut state, 1, true, false)
         add_test_ipc_client(mut state, 2, false, false)
@@ -1422,7 +1534,7 @@ test "control_socket rejects duplicate type keys multi-frame lines and deep nest
 }
 
 test "control_socket enforces artery_ipc array config and explicit null caps" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let state = artery.state.ArteryState.new(1920, 1080)
         add_test_ipc_client(mut state, 1, true, true)
         add_test_ipc_client(mut state, 2, false, false)
@@ -1464,7 +1576,7 @@ test "control_socket enforces artery_ipc array config and explicit null caps" {
 }
 
 test "control_socket launcher list sanitizes apps json and launch string ids" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let ok_reply = encode_launcher_list(3, "[{\"id\":\"a.desktop\"}]")
         assert !ok_reply.contains("\n")
         let ok_val = std.json.Value.parse(ok_reply)?
@@ -1520,7 +1632,7 @@ test "control_socket launcher list sanitizes apps json and launch string ids" {
 }
 
 test "control_socket session lock drawn requires shell and explicit generation" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let state = artery.state.ArteryState.new(1920, 1080)
         add_test_ipc_client(mut state, 1, true, true)
         add_test_ipc_client(mut state, 2, true, false)
@@ -1562,7 +1674,7 @@ test "control_socket session lock drawn requires shell and explicit generation" 
 }
 
 test "control_socket session unlock requires explicit generation and zeroizes secret" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let state = artery.state.ArteryState.new(1920, 1080)
         add_test_ipc_client(mut state, 1, true, true)
 
@@ -1614,7 +1726,7 @@ test "control_socket session unlock requires explicit generation and zeroizes se
 }
 
 test "control_socket session save enforces size cap and keeps previous layout" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let state = artery.state.ArteryState.new(1920, 1080)
         add_test_ipc_client(mut state, 1, true, true)
 
@@ -1659,7 +1771,7 @@ test "control_socket session save enforces size cap and keeps previous layout" {
 }
 
 test "control_socket clipboard forget honors optional id instead of wiping all" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let state = artery.state.ArteryState.new(1920, 1080)
         add_test_ipc_client(mut state, 1, true, false)
         add_test_ipc_client(mut state, 2, false, false)
@@ -1698,7 +1810,7 @@ test "control_socket clipboard forget honors optional id instead of wiping all" 
 }
 
 test "control_socket flush_client uses read offset partial writes and never kills on EINTR/EAGAIN" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         // EINTR (4) and EAGAIN (11) are retryable; EBADF (9), EIO (5), EPIPE (32), ECONNRESET (104) are fatal.
         assert is_retryable_io_errno(4)
         assert is_retryable_io_errno(11)
@@ -1787,7 +1899,7 @@ test "control_socket flush_client uses read offset partial writes and never kill
 }
 
 test "control_socket accept_and_read marks fatal read errors dead and reaps closed fds" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let fds: [i32; 2] = [-1i32, -1i32]
         assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
         assert artery.sys.ArterySys.fd_set_nonblock(fds[0], 1i32) == 0i32
@@ -1830,7 +1942,7 @@ test "control_socket accept_and_read marks fatal read errors dead and reaps clos
 }
 
 test "control_socket backlog caps bound memory and reap dead clients before MAX_CLIENTS" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         assert HARD_BACKLOG <= 4_194_304
         assert HARD_BACKLOG * MAX_CLIENTS <= 268_435_456
         assert MAX_TOTAL_TX_BACKLOG <= 67_108_864
@@ -1900,7 +2012,7 @@ test "control_socket backlog caps bound memory and reap dead clients before MAX_
 }
 
 test "control_socket accept_and_read fd_poll wakes on listen client and HUP without 16ms sleep" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let path = "/tmp/art-ipc-poll-${artery.sys.ArterySys.monotonic_ns()}.sock"
         let srv = IpcServer.new()
         let lr = srv.listen(path)
@@ -1960,7 +2072,7 @@ test "control_socket accept_and_read fd_poll wakes on listen client and HUP with
 }
 
 test "control_socket cursor.warp rejects non-finite coordinates" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let state = artery.state.ArteryState.new(1920, 1080)
         add_test_ipc_client(mut state, 1, true, false)
 
@@ -1992,7 +2104,7 @@ test "control_socket cursor.warp rejects non-finite coordinates" {
 }
 
 test "control_socket input.config rejects non-finite floats and clamps integer fields" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let state = artery.state.ArteryState.new(1920, 1080)
         add_test_ipc_client(mut state, 1, true, true)
 
@@ -2043,7 +2155,7 @@ test "control_socket input.config rejects non-finite floats and clamps integer f
 }
 
 test "control_socket bind.add rejects control characters tabs newlines and oversized chords" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         assert validate_bind_chord("Mod4+Shift+Return")
         assert !validate_bind_chord("")
         assert !validate_bind_chord("Mod4+Return ")
@@ -2111,7 +2223,7 @@ test "control_socket bind.add rejects control characters tabs newlines and overs
 }
 
 test "control_socket status.volume clamps wide delta before narrowing" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         assert clamp_i64_to_i32(9_223_372_036_854_775_807i64) == 2_147_483_647
         assert clamp_i64_to_i32(-9_223_372_036_854_775_808i64) == -2_147_483_648
         assert clamp_i64_to_i32(4_294_967_296i64) == 2_147_483_647
@@ -2131,7 +2243,7 @@ test "control_socket status.volume clamps wide delta before narrowing" {
 }
 
 test "control_socket launcher rejects traversal non-desktop ids and NUL query filters" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         assert valid_desktop_app_id("foo.desktop")
         assert valid_desktop_app_id("org.example.App.desktop")
         for bad_id in [
@@ -2216,7 +2328,7 @@ test "control_socket launcher rejects traversal non-desktop ids and NUL query fi
 }
 
 test "control_socket peer uid must equal euid and shell requires matching exe" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let uid: u32 = 1000u32
         let other_uid: u32 = 1001u32
         let shell_exe: Option<str> = .Some("/usr/bin/artery-shell-gtk")
@@ -2284,7 +2396,7 @@ test "control_socket peer uid must equal euid and shell requires matching exe" {
 }
 
 test "control_socket shell_pid clears on disconnect and refuses reused PID mismatch" {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let path = "/tmp/art-ipc-shellpid-${artery.sys.ArterySys.monotonic_ns()}.sock"
         let srv = IpcServer.new()
         assert srv.listen(path) is .Ok(_)
@@ -2364,5 +2476,257 @@ test "control_socket shell_pid clears on disconnect and refuses reused PID misma
         let _ = artery.sys.ArterySys.fd_close(cfd4)
 
         srv.shutdown()
+    }
+}
+
+test "control_socket MAX_CLIENTS eviction of idle untrusted permits trusted shell reconnect" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        assert MAX_CLIENTS == 64u64
+        let idle_u = IpcClient { id: 1, fd: -1, trusted: false, is_shell: false }
+        let trusted_c = IpcClient { id: 2, fd: -1, trusted: true, is_shell: false }
+        let shell_c = IpcClient { id: 3, fd: -1, trusted: true, is_shell: true }
+        assert client_is_idle_untrusted(idle_u)
+        assert !client_is_idle_untrusted(trusted_c)
+        assert !client_is_idle_untrusted(shell_c)
+        let dead_u = IpcClient { id: 4, fd: -1, trusted: false, is_shell: false, dead: true }
+        assert !client_is_idle_untrusted(dead_u)
+
+        // Pure selection: oldest idle untrusted wins; busy untrusted is skipped when idle exists.
+        let sel = IpcServer.new()
+        for i in 0..4u64 {
+            sel.clients.push(IpcClient { id: i + 1, fd: -1, trusted: false })
+        }
+        sel.clients[0].rx_buf.push_str("x")
+        sel.clients[1].tx_buf.push_str("y")
+        assert find_idle_untrusted(sel) == .Some(2u64)
+        assert find_oldest_untrusted(sel) == .Some(0u64)
+        sel.clients[2].rx_buf.push_str("z")
+        sel.clients[3].rx_buf.push_str("z")
+        assert find_idle_untrusted(sel).is_none()
+        assert find_oldest_untrusted(sel) == .Some(0u64)
+
+        // Live socket: 64 idle untrusted clients cannot block a trusted/shell peer.
+        let path = "/tmp/art-ipc-evict-${artery.sys.ArterySys.monotonic_ns()}.sock"
+        let srv = IpcServer.new()
+        assert srv.listen(path) is .Ok(_)
+        for i in 0..MAX_CLIENTS {
+            srv.clients.push(IpcClient { id: 10_000 + i, fd: -1, trusted: false })
+        }
+        assert srv.clients.len() == MAX_CLIENTS
+        assert find_idle_untrusted(srv) == .Some(0u64)
+
+        let my_pid = artery.sys.ArterySys.getpid()
+        srv.shell_pid = my_pid
+        let cfd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd >= 0
+        srv.accept_pending()
+        assert srv.clients.len() == MAX_CLIENTS
+        // Oldest idle untrusted (10_000) was evicted; the other 63 remain.
+        let kept_oldest = for i in 0..srv.clients.len() {
+            if srv.clients[i].id == 10_000 { break true }
+        } else {
+            false
+        }
+        assert !kept_oldest
+        assert srv.clients[srv.clients.len() - 1].is_shell
+        assert srv.is_client_trusted(srv.clients[srv.clients.len() - 1].id)
+        assert srv.is_client_shell(srv.clients[srv.clients.len() - 1].id)
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        srv.shutdown()
+
+        // Live socket: even non-idle untrusted clients cannot block a trusted peer reconnect.
+        let path2 = "/tmp/art-ipc-evict-busy-${artery.sys.ArterySys.monotonic_ns()}.sock"
+        let srv2 = IpcServer.new()
+        assert srv2.listen(path2) is .Ok(_)
+        for i in 0..MAX_CLIENTS {
+            srv2.clients.push(IpcClient { id: 20_000 + i, fd: -1, trusted: false })
+            srv2.clients[i].tx_buf.push_str("pending-output")
+        }
+        assert find_idle_untrusted(srv2).is_none()
+        let cfd2 = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path2) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd2 >= 0
+        srv2.accept_pending()
+        assert srv2.clients.len() == MAX_CLIENTS
+        assert srv2.clients[srv2.clients.len() - 1].trusted
+        assert !srv2.clients[srv2.clients.len() - 1].is_shell
+        let _ = artery.sys.ArterySys.fd_close(cfd2)
+        srv2.shutdown()
+    }
+}
+
+test "control_socket shell_pid start-time mismatch or cleared shell_pid never grants is_shell" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        assert !shell_start_time_stale(.Some(100u64), 100u64, true)
+        assert shell_start_time_stale(.Some(101u64), 100u64, true)
+        assert shell_start_time_stale(.None, 100u64, true)
+        assert !shell_start_time_stale(.Some(101u64), 100u64, false)
+
+        let my_pid = artery.sys.ArterySys.getpid()
+        let st_opt = read_pid_start_time(my_pid)
+        assert st_opt is .Some(_)
+        let st = st_opt ?? 0u64
+        assert st > 0u64
+
+        let path = "/tmp/art-ipc-stime-${artery.sys.ArterySys.monotonic_ns()}.sock"
+        let srv = IpcServer.new()
+        assert srv.listen(path) is .Ok(_)
+        srv.self_exe = .None
+        srv.shell_pid = my_pid
+        srv.shell_exe = .None
+        srv.shell_exe_pid = -1
+        srv.shell_start_time = 0u64
+        srv.shell_start_time_pid = -1
+
+        let cfd1 = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd1 >= 0
+        srv.accept_pending()
+        assert srv.clients.len() == 1
+        assert srv.is_client_shell(srv.clients[0].id)
+        assert srv.shell_start_time_pid == my_pid
+        assert srv.shell_start_time == st
+
+        // Disconnect clears shell_pid and the pinned start-time; next peer at same PID is not shell.
+        let _ = artery.sys.ArterySys.fd_close(cfd1)
+        let _ = srv.accept_and_read(0)
+        srv.flush_and_reap(0)
+        assert srv.shell_pid == -1
+        assert srv.shell_start_time_pid == -1
+
+        // Simulate PID reuse after child exit: shell_pid points at my_pid, exe matches,
+        // but the recorded start-time differs from /proc/<pid>/stat starttime.
+        srv.shell_pid = my_pid
+        srv.shell_exe = artery.sys.read_peer_exe(my_pid)
+        srv.shell_exe_pid = my_pid
+        srv.shell_start_time = st + 1u64
+        srv.shell_start_time_pid = my_pid
+        let cfd2 = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd2 >= 0
+        srv.accept_pending()
+        assert srv.shell_pid == -1
+        assert srv.shell_start_time_pid == -1
+        assert srv.clients.len() == 1
+        assert !srv.is_client_shell(srv.clients[0].id)
+        assert !srv.is_client_trusted(srv.clients[0].id)
+        let _ = artery.sys.ArterySys.fd_close(cfd2)
+        srv.shutdown()
+    }
+}
+
+test "control_socket session.lock broadcast hides generation from untrusted clients" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        add_test_ipc_client(mut state, 2, false, false)
+        add_test_ipc_client(mut state, 3, true, false)
+
+        dispatch_line(mut state, 1, "{\"type\":\"session.lock\"}")
+        assert state.lock_power.locked
+        assert state.lock_power.lock_generation > 0u64
+        let gen = state.lock_power.lock_generation
+
+        let shell_lines = take_test_ipc_lines(mut state, 1)
+        let shell_got_lock = shell_lines.filter { l => l.contains("\"type\":\"session.lock\"") && l.contains("\"generation\":$gen") }.len() > 0
+        assert shell_got_lock
+
+        let trusted_lines = take_test_ipc_lines(mut state, 3)
+        let trusted_got_lock = trusted_lines.filter { l => l.contains("\"type\":\"session.lock\"") && l.contains("\"generation\":$gen") }.len() > 0
+        assert trusted_got_lock
+
+        let untrusted_lines = take_test_ipc_lines(mut state, 2)
+        for l in untrusted_lines {
+            assert !l.contains("\"type\":\"session.lock\"")
+            assert !l.contains("\"generation\":$gen")
+        }
+    }
+}
+
+test "control_socket shell.exec rejects oversized command and NUL via send_err" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        assert MAX_SHELL_EXEC_BYTES == 4_096u64
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+
+        let big_bytes: Vec<u8> = std.Vec.filled(MAX_SHELL_EXEC_BYTES + 1, 0x61u8)
+        let big_cmd = std.text.from_utf8(big_bytes)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "shell.exec")
+        w.field_str("command", big_cmd)
+        w.end_object()
+        dispatch_line(mut state, 1, w.finish())
+        let lines = take_test_ipc_lines(mut state, 1)
+        assert lines.len() == 1
+        assert lines[0].contains("\"error\"")
+        assert lines[0].contains("shell.exec")
+        assert !lines[0].contains(big_cmd[0..64].clone())
+
+        // At-cap boundary string length check.
+        assert big_cmd.len() == MAX_SHELL_EXEC_BYTES + 1
+
+        for bad_line in [
+            "{\"type\":\"shell.exec\"}",
+            "{\"type\":\"shell.exec\",\"command\":\"\"}",
+        ] {
+            dispatch_line(mut state, 1, bad_line)
+            let err_lines = take_test_ipc_lines(mut state, 1)
+            assert err_lines.len() == 1
+            assert err_lines[0].contains("\"error\"")
+            assert err_lines[0].contains("shell.exec")
+        }
+
+        let wnul = std.json.Writer.new()
+        wnul.begin_object()
+        wnul.field_str("type", "shell.exec")
+        wnul.field_str("command", "echo\0secret")
+        wnul.end_object()
+        dispatch_line(mut state, 1, wnul.finish())
+        let nul_lines = take_test_ipc_lines(mut state, 1)
+        assert nul_lines.len() == 1
+        assert nul_lines[0].contains("\"error\"")
+        assert !nul_lines[0].contains("secret")
+    }
+}
+
+test "control_socket launcher.launch rejects generation zero and separator traversal ids" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+
+        // generation == 0 must be rejected even when state.launcher_gen == 0.
+        state.launcher_gen = 0
+        dispatch_line(mut state, 1, "{\"type\":\"launcher.launch\",\"id\":\"foo.desktop\",\"generation\":0}")
+        let g0_lines = take_test_ipc_lines(mut state, 1)
+        assert g0_lines.len() == 1
+        assert g0_lines[0].contains("\"error\"")
+        assert g0_lines[0].contains("launcher.launch")
+
+        state.launcher_gen = 7
+        for bad_id in [
+            "",
+            "sub/app.desktop",
+            "a\\b.desktop",
+            "../foo.desktop",
+            "..\\foo.desktop",
+            "foo\0bar.desktop",
+            "foo",
+        ] {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("type", "launcher.launch")
+            w.field_str("id", bad_id)
+            w.field_u64("generation", 7)
+            w.end_object()
+            dispatch_line(mut state, 1, w.finish())
+            let lines = take_test_ipc_lines(mut state, 1)
+            assert lines.len() == 1
+            assert lines[0].contains("\"error\"")
+            assert lines[0].contains("launcher.launch")
+        }
+
+        // Stale zero generation also rejected when state.launcher_gen > 0.
+        dispatch_line(mut state, 1, "{\"type\":\"launcher.launch\",\"id\":\"foo.desktop\",\"generation\":0}")
+        let lines0 = take_test_ipc_lines(mut state, 1)
+        assert lines0.len() == 1
+        assert lines0[0].contains("\"error\"")
     }
 }
