@@ -431,6 +431,24 @@ let pumpRemaining = 0;
 let pumpDeadline = 0;
 let pumpLastStep = 0;
 let pumping = false;
+/* The watchdog and the one-shot post-ceiling look are module-scope timers so
+   stopping or re-arming a bout can cancel the previous chain: rapid
+   stop/restart cycles used to leave overlapping watchdogs and redundant
+   reportAllGeometry sweeps behind them. `null` means no pending timer; keep
+   the test stubs in mind, which may hand out 0 as a timer id. */
+let pumpWatchdogTimer = null;
+let pumpFinalTimer = null;
+
+function clearPumpTimers() {
+  if (pumpWatchdogTimer !== null) {
+    clearTimeout(pumpWatchdogTimer);
+    pumpWatchdogTimer = null;
+  }
+  if (pumpFinalTimer !== null) {
+    clearTimeout(pumpFinalTimer);
+    pumpFinalTimer = null;
+  }
+}
 
 /* Whether a transition is still running on something whose rectangle the
    compositor is told about: the strip's scroll and the windows' FLIP. Idle
@@ -642,6 +660,9 @@ function pumpGeometry() {
   pumpArmedAt = pumpNow();
   pumpDeadline = pumpArmedAt + PUMP_MAX_MS;
   if (pumping) return;
+  /* A fresh bout replaces any stale watchdog or fallback timer left by the
+     previous one rather than stacking another chain beside it. */
+  clearPumpTimers();
   pumping = true;
 
   let frames = 0;
@@ -665,23 +686,37 @@ function pumpGeometry() {
       requestAnimationFrame(step);
     } else {
       pumping = false;
+      /* Cancelling here, on the transition to stopped, is what keeps a late
+         watchdog tick from starting a second chain when the next bout arms. */
+      clearPumpTimers();
       /* One last look after the ceiling, for the transition that lands just
          past it: cheap, deduplicated, and the difference between a settled
          desktop and a window drawn where it was a second ago. */
-      if (inFlight) setTimeout(() => reportAllGeometry(), 250);
+      if (inFlight) {
+        pumpFinalTimer = setTimeout(() => {
+          pumpFinalTimer = null;
+          reportAllGeometry();
+        }, 250);
+      }
     }
   };
   /* The watchdog steps the pump when frames stop arriving. It reschedules
      only while a pump is running, so an idle desktop pays one timer tick per
-     bout, not a permanent loop. */
+     bout, not a permanent loop. Its id lives at module scope so stopping (or
+     the next arm) can cancel the pending tick. */
   const watchdog = () => {
+    pumpWatchdogTimer = null;
     if (!pumping) return;
     if (pumpNow() - pumpLastStep >= PUMP_WATCHDOG_MS) step();
-    setTimeout(watchdog, PUMP_WATCHDOG_MS);
+    /* step may just have stopped the pump and cleared the timers; do not
+       schedule the next tick after it has. */
+    if (pumping) pumpWatchdogTimer = setTimeout(watchdog, PUMP_WATCHDOG_MS);
   };
 
   requestAnimationFrame(step);
-  setTimeout(watchdog, PUMP_WATCHDOG_MS);
+  /* requestAnimationFrame may run synchronously in tests and finish the bout
+     before returning; only arm the watchdog if a pump is really running. */
+  if (pumping) pumpWatchdogTimer = setTimeout(watchdog, PUMP_WATCHDOG_MS);
 }
 
 /* A gesture in progress: a window being dragged or resized by hand, or the
