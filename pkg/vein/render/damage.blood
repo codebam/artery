@@ -7,6 +7,7 @@ pub struct DamageTracker {
     pub max_age: u64
     pub pending: Vec<vein.desktop.Rect>
     pub history: Vec<Vec<vein.desktop.Rect>>
+    pub head: u64
     pub full_reset: bool
 }
 
@@ -18,6 +19,7 @@ pub fn DamageTracker.new(width: i32, height: i32, max_age: u64) -> DamageTracker
         max_age: cap,
         pending: [],
         history: [],
+        head: 0u64,
         full_reset: true,
     }
 }
@@ -37,6 +39,7 @@ pub fn DamageTracker.resize(mut dt: DamageTracker, width: i32, height: i32) {
 pub fn DamageTracker.reset(mut dt: DamageTracker) {
     dt.pending = []
     dt.history = []
+    dt.head = 0u64
     dt.full_reset = true
 }
 
@@ -50,19 +53,46 @@ pub fn union_rects(a: vein.desktop.Rect, b: vein.desktop.Rect) -> vein.desktop.R
     vein.desktop.Rect.new(x0, y0, x1 - x0, y1 - y0)
 }
 
+// True when two rects overlap or touch along an edge/corner.
+pub fn rects_touch(a: vein.desktop.Rect, b: vein.desktop.Rect) -> bool {
+    a.width > 0i32 && a.height > 0i32
+        && b.width > 0i32 && b.height > 0i32
+        && a.x <= b.x + b.width && a.x + a.width >= b.x
+        && a.y <= b.y + b.height && a.y + a.height >= b.y
+}
+
 pub fn DamageTracker.add_damage(mut dt: DamageTracker, r: vein.desktop.Rect) {
     if r.width <= 0i32 || r.height <= 0i32 { return }
     let bounds = dt.output_rect()
     if bounds.intersection(r) is .Some(clipped) {
-        // Merge overlapping/adjacent rects into existing entry to keep the list compact.
-        for i in 0..dt.pending.len() {
-            let cur = dt.pending[i]
-            if cur.intersects(clipped) {
-                dt.pending[i] = union_rects(cur, clipped)
-                return
-            }
-        }
         dt.pending.push(clipped)
+        // Fixed-point compaction: touching/adjacent rects collapse transitively.
+        let changed = true
+        while changed {
+            changed = false
+            let next: Vec<vein.desktop.Rect> = []
+            let i = 0u64
+            while i < dt.pending.len() {
+                let cur = dt.pending[i]
+                i = i + 1u64
+                let merged = false
+                let k = 0u64
+                while k < next.len() {
+                    let prev = next[k]
+                    if rects_touch(prev, cur) {
+                        next[k] = union_rects(prev, cur)
+                        merged = true
+                        changed = true
+                        break
+                    }
+                    k = k + 1u64
+                }
+                if !merged {
+                    next.push(cur)
+                }
+            }
+            dt.pending = next
+        }
     }
 }
 
@@ -80,7 +110,9 @@ pub fn DamageTracker.damage_for_age(dt: DamageTracker, age: u64) -> Vec<vein.des
     let lookback = if age > 0u64 { age - 1u64 } else { 0u64 }
     for step in 0..lookback {
         if step >= hist_len { break }
-        let idx = hist_len - 1u64 - step
+        // Ring buffer: head is the oldest slot, logical index grows toward newest.
+        let logical = hist_len - 1u64 - step
+        let idx = (dt.head + logical) % hist_len
         let frame_dmg = dt.history[idx]
         for r in frame_dmg {
             out.push(r)
@@ -103,13 +135,16 @@ pub fn DamageTracker.commit_frame(mut dt: DamageTracker) -> Vec<vein.desktop.Rec
     let committed: Vec<vein.desktop.Rect> = if dt.full_reset {
         [dt.output_rect()]
     } else {
-        dt.pending.clone()
-    }
-    dt.history.push(committed.clone())
-    if dt.history.len() > dt.max_age {
-        let _ = (try dt.history.remove(0u64)).ok()
+        std.mem.take(mut dt.pending)
     }
     dt.pending = []
+    let cap = dt.max_age
+    if dt.history.len() < cap {
+        dt.history.push(committed.clone())
+    } else {
+        dt.history[dt.head] = committed.clone()
+        dt.head = (dt.head + 1u64) % cap
+    }
     dt.full_reset = false
     committed
 }

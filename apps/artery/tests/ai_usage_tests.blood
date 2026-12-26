@@ -1,0 +1,389 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for `apps/artery/services/ai_usage.blood`:
+/// provider metadata, bounded credential reads, usage JSON parsing, and
+/// token resolution / header-injection guards.
+namespace artery.tests
+
+priv fn ai_usage_set_env(key: str, value: str) -> bool needs { std.mem.Arena, artery.sys.ArterySys } {
+    let k = try { std.ffi.CStr.from_str(key)? } catch { std.Malformed { .. } => return false }
+    let v = try { std.ffi.CStr.from_str(value)? } catch { std.Malformed { .. } => return false }
+    artery.sys.ArterySys.setenv(k, v) == 0
+}
+
+test "ai_usage provider metadata exposes names, usage urls, and token env names" {
+    let claude = artery.services.AiProvider.Claude
+    let openai = artery.services.AiProvider.Openai
+    let openrouter = artery.services.AiProvider.Openrouter
+
+    assert claude.name() == "claude"
+    assert openai.name() == "openai"
+    assert openrouter.name() == "openrouter"
+
+    assert claude.usage_url() == "https://api.anthropic.com/api/oauth/usage"
+    assert openai.usage_url() == "https://chatgpt.com/backend-api/wham/usage"
+    assert openrouter.usage_url() == "https://openrouter.ai/api/v1/credits"
+
+    assert claude.token_env() == "CLAUDE_OAUTH_TOKEN"
+    assert openai.token_env() == "OPENAI_ACCESS_TOKEN"
+    assert openrouter.token_env() == "OPENROUTER_API_KEY"
+}
+
+test "ai_usage read_bounded_credential accepts valid files and rejects oversized or invalid UTF-8" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("ai-usage-cred")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+
+        let valid_path = std.r#test.TempDir.join(td, "valid.txt")?
+        std.sys.Fs.write(valid_path, std.bytes.of_str("claude-token\n"))?
+        assert artery.services.read_bounded_credential(valid_path) == .Some("claude-token\n")
+
+        // Empty file content is still valid UTF-8 and under the byte cap.
+        let empty_path = std.r#test.TempDir.join(td, "empty.txt")?
+        std.sys.Fs.write(empty_path, [])?
+        assert artery.services.read_bounded_credential(empty_path) == .Some("")
+
+        // Invalid UTF-8 bytes are rejected.
+        let bad_utf8_path = std.r#test.TempDir.join(td, "bad-utf8.bin")?
+        std.sys.Fs.write(bad_utf8_path, [0xFFu8, 0xFEu8])?
+        assert artery.services.read_bounded_credential(bad_utf8_path) is .None
+
+        // Files over MAX_AI_CREDENTIAL_BYTES are rejected before decoding.
+        let oversized_path = std.r#test.TempDir.join(td, "oversized.txt")?
+        let oversized = std.Vec.filled(artery.services.MAX_AI_CREDENTIAL_BYTES + 1u64, 65u8)
+        std.sys.Fs.write(oversized_path, oversized)?
+        assert artery.services.read_bounded_credential(oversized_path) is .None
+
+        // Missing paths fail closed.
+        let missing_path = std.r#test.TempDir.join(td, "missing.txt")?
+        assert artery.services.read_bounded_credential(missing_path) is .None
+    }
+}
+
+test "ai_usage read_bounded_credential rejects pseudo-filesystem and noncanonical paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        // Pseudo-filesystem paths are refused before any open/read.
+        assert artery.services.read_bounded_credential("/proc/self/environ") is .None
+        assert artery.services.read_bounded_credential("/proc") is .None
+        assert artery.services.read_bounded_credential("/sys/kernel") is .None
+        assert artery.services.read_bounded_credential("/sys") is .None
+        assert artery.services.read_bounded_credential("/dev/zero") is .None
+        assert artery.services.read_bounded_credential("/dev") is .None
+
+        // Empty, NUL, duplicate-slash, dot-segment, and parent-traversal paths are refused.
+        assert artery.services.read_bounded_credential("") is .None
+        assert artery.services.read_bounded_credential("/tmp/cred\u{0}tail") is .None
+        assert artery.services.read_bounded_credential("//etc/passwd") is .None
+        assert artery.services.read_bounded_credential("/tmp/./credential") is .None
+        assert artery.services.read_bounded_credential("/tmp/../etc/passwd") is .None
+        assert artery.services.read_bounded_credential("/tmp/..") is .None
+        assert artery.services.read_bounded_credential("/tmp/dir/../credential") is .None
+    }
+}
+
+test "ai_usage parse_ai_usage decodes Claude, OpenAI, and OpenRouter payloads" {
+    let claude = artery.services.parse_ai_usage(
+        .Claude,
+        "{\"five_hour\":{\"utilization\":42.5},\"seven_day\":{\"utilization\":10.0}}",
+    )
+    assert claude is .Some(_)
+    if claude is .Some(s) {
+        assert s.provider == "claude"
+        assert s.label == "Claude"
+        assert s.primary_pct == .Some(42.5)
+        assert s.secondary_pct == .Some(10.0)
+        assert s.remaining_usd is .None
+    }
+
+    let openai = artery.services.parse_ai_usage(
+        .Openai,
+        "{\"rate_limit\":{\"primary_window\":{\"used_percent\":73.25}}}",
+    )
+    assert openai is .Some(_)
+    if openai is .Some(s) {
+        assert s.provider == "openai"
+        assert s.label == "OpenAI"
+        assert s.primary_pct == .Some(73.25)
+        assert s.secondary_pct is .None
+        assert s.remaining_usd is .None
+    }
+
+    let openrouter = artery.services.parse_ai_usage(
+        .Openrouter,
+        "{\"data\":{\"total_credits\":100.0,\"total_usage\":25.5}}",
+    )
+    assert openrouter is .Some(_)
+    if openrouter is .Some(s) {
+        assert s.provider == "openrouter"
+        assert s.label == "OpenRouter"
+        assert s.primary_pct is .None
+        assert s.secondary_pct is .None
+        assert s.remaining_usd == .Some(74.5)
+    }
+}
+
+test "ai_usage parse_ai_usage handles partial and null nested windows" {
+    // Claude: one missing or null window leaves only the other populated.
+    let claude_partial = artery.services.parse_ai_usage(
+        .Claude,
+        "{\"five_hour\":{\"utilization\":15.0}}",
+    )
+    assert claude_partial is .Some(_)
+    if claude_partial is .Some(s) {
+        assert s.primary_pct == .Some(15.0)
+        assert s.secondary_pct is .None
+    }
+
+    let claude_null = artery.services.parse_ai_usage(
+        .Claude,
+        "{\"five_hour\":null,\"seven_day\":{\"utilization\":20.0}}",
+    )
+    assert claude_null is .Some(_)
+    if claude_null is .Some(s) {
+        assert s.primary_pct is .None
+        assert s.secondary_pct == .Some(20.0)
+    }
+
+    let claude_empty = artery.services.parse_ai_usage(.Claude, "{}")
+    assert claude_empty is .Some(_)
+    if claude_empty is .Some(s) {
+        assert s.primary_pct is .None
+        assert s.secondary_pct is .None
+        assert s.remaining_usd is .None
+    }
+
+    // OpenAI: missing/null rate_limit or primary_window yields a sample with no percentage.
+    let openai_null_rl = artery.services.parse_ai_usage(.Openai, "{\"rate_limit\":null}")
+    assert openai_null_rl is .Some(_)
+    if openai_null_rl is .Some(s) {
+        assert s.primary_pct is .None
+        assert s.label == "OpenAI"
+    }
+
+    let openai_null_window = artery.services.parse_ai_usage(
+        .Openai,
+        "{\"rate_limit\":{\"primary_window\":null}}",
+    )
+    assert openai_null_window is .Some(_)
+    if openai_null_window is .Some(s) {
+        assert s.primary_pct is .None
+    }
+
+    let openai_null_pct = artery.services.parse_ai_usage(
+        .Openai,
+        "{\"rate_limit\":{\"primary_window\":{\"used_percent\":null}}}",
+    )
+    assert openai_null_pct is .Some(_)
+    if openai_null_pct is .Some(s) {
+        assert s.primary_pct is .None
+    }
+
+    // OpenRouter: partial credits or null data leaves remaining_usd absent.
+    let openrouter_partial = artery.services.parse_ai_usage(
+        .Openrouter,
+        "{\"data\":{\"total_credits\":50.0}}",
+    )
+    assert openrouter_partial is .Some(_)
+    if openrouter_partial is .Some(s) {
+        assert s.remaining_usd is .None
+        assert s.label == "OpenRouter"
+    }
+
+    let openrouter_null = artery.services.parse_ai_usage(.Openrouter, "{\"data\":null}")
+    assert openrouter_null is .Some(_)
+    if openrouter_null is .Some(s) {
+        assert s.remaining_usd is .None
+    }
+}
+
+test "ai_usage parse_ai_usage rejects malformed JSON and oversized bodies" {
+    assert artery.services.parse_ai_usage(.Claude, "{") is .None
+    assert artery.services.parse_ai_usage(.Openai, "not-json") is .None
+    assert artery.services.parse_ai_usage(.Openrouter, "[1,2,") is .None
+    assert artery.services.parse_ai_usage(.Claude, "") is .None
+
+    let oversized = "x".repeat(artery.services.MAX_AI_HTTP_BODY + 1u64)
+    assert oversized.len() == artery.services.MAX_AI_HTTP_BODY + 1u64
+    assert artery.services.parse_ai_usage(.Claude, oversized) is .None
+    assert artery.services.parse_ai_usage(.Openai, oversized) is .None
+    assert artery.services.parse_ai_usage(.Openrouter, oversized) is .None
+}
+
+test "ai_usage resolve_ai_token reads default and override env vars" {
+    provide { std.sys.SystemEnv, artery.sys.ArterySys, std.mem.Arena } {
+        assert ai_usage_set_env("CLAUDE_OAUTH_TOKEN", "  claude-default-token  ")
+        assert ai_usage_set_env("OPENAI_ACCESS_TOKEN", "openai-default-token")
+        assert ai_usage_set_env("OPENROUTER_API_KEY", "openrouter-default-token")
+
+        let claude_default = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .None,
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(claude_default) == .Some("claude-default-token")
+
+        let openai_default = artery.services.AiAccount {
+            provider: .Openai,
+            token_env: .None,
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(openai_default) == .Some("openai-default-token")
+
+        let openrouter_default = artery.services.AiAccount {
+            provider: .Openrouter,
+            token_env: .None,
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(openrouter_default) == .Some("openrouter-default-token")
+
+        // Explicit token_env overrides the provider default.
+        assert ai_usage_set_env("ARTERY_TEST_AI_OVERRIDE_TOKEN", "  override-token  ")
+        let claude_override = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some("ARTERY_TEST_AI_OVERRIDE_TOKEN"),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(claude_override) == .Some("override-token")
+
+        // A missing override does not fall back to the provider default.
+        let missing_override = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some("ARTERY_TEST_AI_MISSING_TOKEN"),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(missing_override) is .None
+    }
+}
+
+test "ai_usage resolve_ai_token rejects blank, whitespace, and invalid env names" {
+    provide { std.sys.SystemEnv, artery.sys.ArterySys, std.mem.Arena } {
+        assert ai_usage_set_env("ARTERY_TEST_AI_BLANK", "")
+        assert ai_usage_set_env("ARTERY_TEST_AI_SPACES", "   ")
+
+        let blank = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some("ARTERY_TEST_AI_BLANK"),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(blank) is .None
+
+        let spaces = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some("ARTERY_TEST_AI_SPACES"),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(spaces) is .None
+
+        // Invalid POSIX env names are rejected without consulting the environment.
+        let empty_name = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some(""),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(empty_name) is .None
+
+        let leading_digit = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some("1BAD_NAME"),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(leading_digit) is .None
+
+        let dash = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some("BAD-NAME"),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(dash) is .None
+
+        let space = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some("BAD NAME"),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(space) is .None
+
+        let dot = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some("BAD.NAME"),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(dot) is .None
+
+        let newline = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some("BAD\nNAME"),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(newline) is .None
+
+        // Mixed-case letters, underscores, and digits after the first byte are valid.
+        assert ai_usage_set_env("_ARTERY_TEST_AI_Valid_1", "valid-name-token")
+        let valid = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some("_ARTERY_TEST_AI_Valid_1"),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(valid) == .Some("valid-name-token")
+    }
+}
+
+test "ai_usage resolve_ai_token rejects CRLF, control chars, and DEL in token values" {
+    provide { std.sys.SystemEnv, artery.sys.ArterySys, std.mem.Arena } {
+        let bad_values: [str] = [
+            "abc\rdef",
+            "abc\ndef",
+            "abc\r\ndef",
+            "token\r\nX-Injected: 1",
+            "abc\u{1}def",
+            "abc\u{1f}def",
+            "abc\u{7f}def",
+            "\u{7f}",
+            "\t",
+        ]
+        let i = 0u64
+        while i < bad_values.len() {
+            let name = "ARTERY_TEST_AI_UNSAFE_${i}"
+            assert ai_usage_set_env(name, bad_values[i])
+            let account = artery.services.AiAccount {
+                provider: .Claude,
+                token_env: .Some(name),
+                account_id_env: .None,
+            }
+            assert artery.services.resolve_ai_token(account) is .None
+            i = i + 1u64
+        }
+
+        // Printable tokens with surrounding spaces still trim cleanly.
+        assert ai_usage_set_env("ARTERY_TEST_AI_SAFE", "  valid-token  ")
+        let safe = artery.services.AiAccount {
+            provider: .Claude,
+            token_env: .Some("ARTERY_TEST_AI_SAFE"),
+            account_id_env: .None,
+        }
+        assert artery.services.resolve_ai_token(safe) == .Some("valid-token")
+    }
+}
+
+test "ai_usage parse_ai_usage rejects non-finite percentages and credit overflow" {
+    // Subtraction 1e308 - (-1e308) overflows finite f64 inputs to +Inf; must become .None.
+    let overflow_json = "{\"data\":{\"total_credits\":1e308,\"total_usage\":-1e308}}"
+    let overflow = artery.services.parse_ai_usage(.Openrouter, overflow_json)
+    assert overflow is .Some(_)
+    if overflow is .Some(s) {
+        assert s.remaining_usd is .None
+    }
+
+    // Huge magnitudes must never surface NaN or Inf in returned fields.
+    let huge_claude = artery.services.parse_ai_usage(.Claude, "{\"five_hour\":{\"utilization\":1e308},\"seven_day\":{\"utilization\":-1e308}}")
+    if huge_claude is .Some(s) {
+        if s.primary_pct is .Some(v) { assert !v.is_nan() && !v.is_infinite() }
+        if s.secondary_pct is .Some(v) { assert !v.is_nan() && !v.is_infinite() }
+        if s.remaining_usd is .Some(v) { assert !v.is_nan() && !v.is_infinite() }
+    }
+    let huge_openai = artery.services.parse_ai_usage(.Openai, "{\"rate_limit\":{\"primary_window\":{\"used_percent\":1e308}}}")
+    if huge_openai is .Some(s) {
+        if s.primary_pct is .Some(v) { assert !v.is_nan() && !v.is_infinite() }
+        if s.secondary_pct is .Some(v) { assert !v.is_nan() && !v.is_infinite() }
+        if s.remaining_usd is .Some(v) { assert !v.is_nan() && !v.is_infinite() }
+    }
+}

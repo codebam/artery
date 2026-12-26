@@ -7,15 +7,28 @@ pub const MAX_ICON_FILE: u64 = 524_288
 pub const MAX_ART_FILE: u64 = 8_388_608
 pub const MAX_ICON_URL: u64 = 32_768
 pub const MAX_ICON_DEPTH: u64 = 3
+pub const MAX_FTYP_SCAN: u64 = 4_096
+pub const MAX_ICON_DATA_DIRS: u64 = 32
+pub const MAX_ICON_DIM: u32 = 512
+pub const MAX_PNG_RAW_FOR_URL: u64 = ((MAX_ICON_URL - 22u64) / 4u64) * 3u64
 
 /// Validate that a theme name is a single safe path component.
 pub fn safe_theme(theme: str) -> bool {
-    !theme.is_empty()
-        && theme != "."
-        && theme != ".."
-        && !theme.contains("/")
-        && !theme.contains("\\")
-        && !theme.starts_with("/")
+    if theme.is_empty()
+        || theme == "."
+        || theme == ".."
+        || theme.contains("/")
+        || theme.contains("\\")
+        || theme.starts_with("/") {
+        return false
+    }
+    let i: u64 = 0
+    while i < theme.len() {
+        let b = theme.byte(i)
+        if b < 0x20 || b == 0x7f { return false }
+        i += 1
+    }
+    true
 }
 
 /// Check file magic bytes against the claimed image extension.
@@ -51,12 +64,20 @@ priv fn avif_magic(bytes: [u8]) -> bool {
     if bytes.len() < 16 || !bytes[4..8].eq(b"ftyp") {
         return false
     }
+    let box_size = (bytes[0].to_u64() << 24)
+        | (bytes[1].to_u64() << 16)
+        | (bytes[2].to_u64() << 8)
+        | bytes[3].to_u64()
+    if box_size < 16 || box_size > bytes.len() {
+        return false
+    }
     let major = bytes[8..12]
     if major.eq(b"avif") || major.eq(b"avis") {
         return true
     }
+    let scan_end = if box_size < MAX_FTYP_SCAN { box_size } else { MAX_FTYP_SCAN }
     let i: u64 = 16
-    while i + 4 <= bytes.len() {
+    while i + 4 <= scan_end {
         let b = bytes[i..i + 4]
         if b.eq(b"avif") || b.eq(b"avis") {
             return true
@@ -66,30 +87,69 @@ priv fn avif_magic(bytes: [u8]) -> bool {
     false
 }
 
+priv fn is_svg_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn is_svg_root_at(head: [u8]) -> bool {
+    if head.len() < 5 || !head[0..4].eq(b"<svg") {
+        return false
+    }
+    let c = head[4]
+    is_svg_ws(c) || c == '>' || c == '/'
+}
+
+/// Validate SVG root after an optional UTF-8 BOM and bounded XML prologue.
+/// Only whitespace, comments, processing instructions, and DOCTYPE declarations
+/// may precede `<svg` followed by a tag-name boundary byte.
 priv fn svg_magic(bytes: [u8]) -> bool {
     let start: u64 = 0
     if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
         start = 3
     }
-    while start < bytes.len() {
-        let c = bytes[start]
-        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { break }
-        start += 1
-    }
-    if start >= bytes.len() { return false }
-    let head = bytes[start..]
-    if head.len() >= 4 && head[0..4].eq(b"<svg") {
-        return true
-    }
-    let is_xml_prologue = (head.len() >= 5 && head[0..5].eq(b"<?xml"))
-        || (head.len() >= 9 && head[0..9].eq(b"<!DOCTYPE"))
-        || (head.len() >= 4 && head[0..4].eq(b"<!--"))
-    if is_xml_prologue {
-        let limit = if head.len() < 4096 { head.len() } else { 4096 }
-        let i: u64 = 0
-        while i + 4 <= limit {
-            if head[i..i + 4].eq(b"<svg") { return true }
-            i += 1
+    let rem = bytes.len() - start
+    let limit = if rem < 4096 { rem } else { 4096 }
+    let end = start + limit
+    let pos: u64 = start
+    while pos < end {
+        while pos < end && is_svg_ws(bytes[pos]) {
+            pos += 1
+        }
+        if pos >= end || end - pos < 5 {
+            return false
+        }
+        if bytes[pos..pos + 4].eq(b"<svg") {
+            return is_svg_root_at(bytes[pos..end])
+        }
+        if pos + 4 <= end && bytes[pos..pos + 4].eq(b"<!--") {
+            let j: u64 = pos + 4
+            while j + 3 <= end && !bytes[j..j + 3].eq(b"-->") {
+                j += 1
+            }
+            if j + 3 > end {
+                return false
+            }
+            pos = j + 3
+        } else if pos + 2 <= end && bytes[pos..pos + 2].eq(b"<?") {
+            let j: u64 = pos + 2
+            while j + 2 <= end && !bytes[j..j + 2].eq(b"?>") {
+                j += 1
+            }
+            if j + 2 > end {
+                return false
+            }
+            pos = j + 2
+        } else if pos + 9 <= end && bytes[pos..pos + 9].eq(b"<!DOCTYPE") {
+            let j: u64 = pos + 9
+            while j < end && bytes[j] != '>' {
+                j += 1
+            }
+            if j >= end {
+                return false
+            }
+            pos = j + 1
+        } else {
+            return false
         }
     }
     false
@@ -103,7 +163,7 @@ pub fn file_ext_lower(path: str) -> str {
         i -= 1
         let b = path.byte(i)
         if b == '/' { break }
-        if b == '.' {
+        if b == '.' && i > 0 && path.byte(i - 1) != '/' {
             dot = i
             break
         }
@@ -115,6 +175,9 @@ pub fn file_ext_lower(path: str) -> str {
     let j = dot + 1
     while j < path.len() {
         let b = path.byte(j)
+        if b >= 0x80u8 {
+            return ""
+        }
         let lo = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
         out.push_byte(lo)
         j += 1
@@ -152,7 +215,7 @@ pub fn base64_encode(input: [u8]) -> str {
 
 /// Convert raw PNG bytes into a bounded `data:image/png;base64,...` URL.
 pub fn png_data_url(bytes: [u8]) -> Option<str> {
-    if bytes.len() < 8 || !bytes[0..8].eq(b"\x89PNG\r\n\x1a\n") || bytes.len() > MAX_ICON_FILE {
+    if bytes.len() < 8 || !bytes[0..8].eq(b"\x89PNG\r\n\x1a\n") || bytes.len() > MAX_PNG_RAW_FOR_URL {
         return .None
     }
     let url = "data:image/png;base64,${base64_encode(bytes)}"
@@ -161,8 +224,11 @@ pub fn png_data_url(bytes: [u8]) -> Option<str> {
 
 /// Convert network-byte-order ARGB32 pixmap to straight RGBA8 pixels.
 pub fn argb32_be_to_rgba8(width: u32, height: u32, argb: [u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > MAX_ICON_DIM || height > MAX_ICON_DIM {
+        return .None
+    }
     let need = width.to_u64() * height.to_u64() * 4
-    if width == 0 || height == 0 || argb.len() < need {
+    if argb.len() < need {
         return .None
     }
     let rgba: Vec<u8> = Vec.with_capacity(need)
@@ -183,6 +249,9 @@ pub fn argb32_be_to_rgba8(width: u32, height: u32, argb: [u8]) -> Option<Vec<u8>
 
 /// Convert raw ARGB32 network-byte-order pixmap into a PNG data URL via `pkg/image`.
 pub fn pixmap_data_url(width: u32, height: u32, argb: [u8]) -> Option<str> {
+    if width == 0 || height == 0 || width > MAX_ICON_DIM || height > MAX_ICON_DIM {
+        return .None
+    }
     let rgba = argb32_be_to_rgba8(width, height, argb)?
     let png = try {
         image.png_encode(image.Image {
@@ -198,11 +267,14 @@ pub fn pixmap_data_url(width: u32, height: u32, argb: [u8]) -> Option<str> {
 
 /// Rasterize an SVG document to a PNG data URL using `pkg/svg` + `pkg/image`.
 pub fn svg_to_png_data_url(doc: [u8], size: u64) -> Option<str> {
-    if !svg_magic(doc) || size == 0 || size > 512 {
+    if doc.len() > MAX_ICON_FILE || !svg_magic(doc) || size == 0 || size > 512 {
         return .None
     }
     let surf = try { svg.render(doc, size, size)? } catch {
         svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None,
+    }
+    if surf.width < 1u64 || surf.width > 512u64 || surf.height < 1u64 || surf.height > 512u64 {
+        return .None
     }
     let png = try {
         image.png_encode(image.Image {
@@ -218,7 +290,25 @@ pub fn svg_to_png_data_url(doc: [u8], size: u64) -> Option<str> {
 
 /// Safe cover-art data URL loader: raster formats ONLY (no SVG/HTML), 8 MiB cap.
 pub fn art_data_url(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") { return .None }
+    for seg in path.split("/") {
+        if seg == ".." { return .None }
+    }
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b < 0x20 || b == 0x7f { return .None }
+        i += 1
+    }
     if in_pseudo_filesystem(path) { return .None }
+    // Resolve symlinks first so links into pseudo-filesystems are refused and
+    // metadata describes the real target rather than a link or special node.
+    let resolved = try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => return .None }
+    if in_pseudo_filesystem(resolved) { return .None }
+    let st = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != std.sys.FileKind.File || st.len > MAX_ART_FILE {
+        return .None
+    }
     let ext = file_ext_lower(path)
     let mime = if ext == "png" { "image/png" }
         else if ext == "jpg" || ext == "jpeg" { "image/jpeg" }
@@ -235,21 +325,29 @@ pub fn art_data_url(path: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Build the XDG icon base directories in priority order.
+/// Relative paths in XDG variables are ignored per the XDG Base Directory spec.
 pub fn icon_bases_from(home: Option<str>, data_home: Option<str>, data_dirs: str) -> Vec<str> {
     let dirs: Vec<str> = []
-    if data_home is .Some(dh) && !dh.is_empty() {
-        dirs.push(std.path.join(dh, "icons"))
-    } else if home is .Some(h) && !h.is_empty() {
-        dirs.push(std.path.join(h, ".local/share/icons"))
+    if data_home is .Some(dh) && !dh.is_empty() && std.path.is_abs(dh) {
+        let p = std.path.join(dh, "icons")
+        if !dirs.contains(p) { dirs.push(move p) }
+    } else if home is .Some(h) && !h.is_empty() && std.path.is_abs(h) {
+        let p = std.path.join(h, ".local/share/icons")
+        if !dirs.contains(p) { dirs.push(move p) }
     }
-    if home is .Some(h) && !h.is_empty() {
-        dirs.push(std.path.join(h, ".icons"))
+    if home is .Some(h) && !h.is_empty() && std.path.is_abs(h) {
+        let p = std.path.join(h, ".icons")
+        if !dirs.contains(p) { dirs.push(move p) }
     }
+    let count: u64 = 0
     for d in data_dirs.split(":") {
-        if !d.is_empty() {
-            dirs.push(std.path.join(d, "icons"))
-            dirs.push(std.path.join(d, "pixmaps"))
-        }
+        if count >= MAX_ICON_DATA_DIRS { break }
+        count += 1
+        if d.is_empty() || !std.path.is_abs(d) { continue }
+        let di = std.path.join(d, "icons")
+        if !dirs.contains(di) { dirs.push(move di) }
+        let dp = std.path.join(d, "pixmaps")
+        if !dirs.contains(dp) { dirs.push(move dp) }
     }
     dirs
 }

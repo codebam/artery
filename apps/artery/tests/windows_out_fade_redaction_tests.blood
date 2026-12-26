@@ -1,0 +1,138 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Regression coverage for `windowsOut` ghost redaction, opacity clamping,
+/// overlay passthrough hit-testing, per-output layer hit-testing, and capture queue caps.
+namespace artery.tests
+
+test "windows_out_fade: private closing windows are redacted during capture pass" {
+    let state = new_test_state()
+    let motion = artery.state.ghost.GhostMotion {
+        duration_ms: 200,
+        style: .Fade,
+        curve: .Linear,
+    }
+    let private_ghost = artery.state.ghost.Ghost {
+        view_id: 7,
+        output_name: "HEADLESS-1",
+        rect: artery.state.views.Rect { x: 10, y: 20, width: 100, height: 80 },
+        started_ms: 1000,
+        motion,
+        capture_allowed: false,
+    }
+    let public_ghost = artery.state.ghost.Ghost {
+        view_id: 8,
+        output_name: "HEADLESS-1",
+        rect: artery.state.views.Rect { x: 200, y: 20, width: 100, height: 80 },
+        started_ms: 1000,
+        motion,
+        capture_allowed: true,
+    }
+    let ghosts: Vec<artery.state.ghost.Ghost> = [private_ghost, public_ghost]
+    let frame = artery.state.render_frame.frame_for(
+        state.outputs.list[0],
+        state.views.items.view_of(),
+        state.stack_order.view_of(),
+        state.layers.view_of(),
+        state.overlays.view_of(),
+        ghosts.view_of(),
+        artery.state.views.NO_VIEW,
+        state.config.opacity,
+        state.corner_radius,
+        false,
+        false,
+        0,
+        true,
+        .None,
+        true,
+        .None,
+        1.0,
+        1100,
+    )
+    let saw_public_ghost = false
+    let saw_private_ghost = false
+    let saw_private_redaction = false
+    for i in 0..frame.elements.len() {
+        let el = frame.elements[i]
+        if el.band == .Ghost && el.target_id == 8 {
+            saw_public_ghost = true
+        }
+        if el.band == .Ghost && el.target_id == 7 {
+            saw_private_ghost = true
+        }
+        if el.band == .WindowRedaction && el.target_id == 7 && el.redacted {
+            saw_private_redaction = true
+        }
+    }
+    assert saw_public_ghost
+    assert !saw_private_ghost
+    assert saw_private_redaction
+}
+
+test "windows_out_fade: negative opacity clamps to zero" {
+    let policy = artery.config.OpacityConfig {}
+    assert artery.state.render_frame.effective_opacity(-0.5, 1.0, true, false, policy) == 0.0
+    assert artery.state.render_frame.effective_opacity(1.0, -0.25, true, false, policy) == 0.0
+    assert artery.state.render_frame.effective_opacity(0.5, 0.5, true, false, policy) == 0.25
+}
+
+test "windows_out_fade: passthrough overlays, output-filtered layers, and capture caps" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 100, y: 100, width: 300, height: 200 }
+    let vid = add_placed_view(mut state, 900, "test.app", "Target", rect, false)
+    state.overlays.push(artery.state.render_frame.ShellOverlayRect {
+        rect,
+        passthrough: true,
+    })
+    let hit_view = artery.state.capture.surface_under(
+        150.0, 150.0, false, .None,
+        state.layers.view_of(), state.overlays.view_of(),
+        state.views.items.view_of(), state.stack_order.view_of(),
+    )
+    assert hit_view.kind == .View && hit_view.id == vid.to_u64()
+
+    state.overlays.push(artery.state.render_frame.ShellOverlayRect {
+        rect,
+        passthrough: false,
+    })
+    let hit_overlay = artery.state.capture.surface_under(
+        150.0, 150.0, false, .None,
+        state.layers.view_of(), state.overlays.view_of(),
+        state.views.items.view_of(), state.stack_order.view_of(),
+    )
+    assert hit_overlay.kind == .ShellOverlay
+
+    let layer_rect = artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 32 }
+    state.layers.push(artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 1002,
+        output_name: "DP-1",
+        namespace_name: "bar",
+        level: 2,
+        rect: layer_rect,
+        blur: false,
+        mapped: true,
+    })
+    state.layers.push(artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 1001,
+        output_name: "HDMI-A-1",
+        namespace_name: "bar",
+        level: 2,
+        rect: layer_rect,
+        blur: false,
+        mapped: true,
+    })
+    let hit_layer = artery.state.capture.surface_under(
+        150.0, 10.0, false, .None,
+        state.layers.view_of(), state.overlays.view_of(),
+        state.views.items.view_of(), state.stack_order.view_of(),
+        "DP-1",
+    )
+    assert hit_layer.kind == .LayerTop && hit_layer.id == 1002
+
+    let cap_region = artery.state.views.Rect { x: 0, y: 0, width: 10, height: 10 }
+    state.capture.live_encoders = artery.state.capture.MAX_SCREENSHOT_ENCODERS
+    assert state.capture.enqueue(.Screenshot, "HEADLESS-1", cap_region, 1000, false) == .None
+    state.capture.live_encoders = 0
+    for i in 0..artery.state.capture.MAX_PENDING_CAPTURES {
+        assert state.capture.enqueue(.Screencopy, "HEADLESS-1", cap_region, 1000 + i, false).is_some()
+    }
+    assert state.capture.enqueue(.Screencopy, "HEADLESS-1", cap_region, 9999, false) == .None
+}

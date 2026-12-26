@@ -89,6 +89,7 @@ typedef struct {
 typedef struct {
     int32_t fd;
     int32_t atomic_ok;
+    uint32_t gen;
     uint8_t restored;
     PropSnap snaps[VEIN_MAX_PROP_SNAP];
     uint32_t snap_count;
@@ -111,21 +112,49 @@ typedef struct {
 typedef struct {
     struct gbm_device *dev;
     uint64_t next_bo_id;
+    uint32_t gen;
     GbmBoEntry bos[VEIN_MAX_GBM_BOS];
 } VeinGbmCtx;
 
 static VeinDrmCtx *g_drms[VEIN_MAX_DRM_CTXS];
 static VeinGbmCtx *g_gbms[VEIN_MAX_GBM_DEVS];
-static VeinDrmCtx *g_active_flip_ctx = NULL;
+static uint32_t g_drm_gens[VEIN_MAX_DRM_CTXS];
+static uint32_t g_gbm_gens[VEIN_MAX_GBM_DEVS];
+static _Thread_local VeinDrmCtx *g_active_flip_ctx = NULL;
+
+static uint32_t next_handle_gen(uint32_t *counter) {
+    uint32_t gen = *counter + 1u;
+    if (gen == 0u) gen = 1u;
+    *counter = gen;
+    return gen;
+}
+
+// libdrm functions return either -1 with errno set or a negative errno directly
+// (sometimes without setting errno). Prefer an explicit negative rc so a zero
+// errno can never masquerade as success.
+static inline int32_t drm_neg_err(int rc, int err) {
+    if (rc < 0 && !(rc == -1 && err != 0)) {
+        return (int32_t)rc;
+    }
+    return -(err ? err : EIO);
+}
 
 static VeinDrmCtx *drm_lookup(uint64_t drm_id) {
-    if (drm_id == 0 || drm_id > VEIN_MAX_DRM_CTXS) return NULL;
-    return g_drms[drm_id - 1u];
+    uint32_t slot = (uint32_t)(drm_id & 0xFFFFFFFFull);
+    uint32_t gen = (uint32_t)(drm_id >> 32);
+    if (gen == 0u || slot == 0u || slot > VEIN_MAX_DRM_CTXS) return NULL;
+    VeinDrmCtx *ctx = g_drms[slot - 1u];
+    if (!ctx || ctx->gen != gen) return NULL;
+    return ctx;
 }
 
 static VeinGbmCtx *gbm_lookup(uint64_t gbm_id) {
-    if (gbm_id == 0 || gbm_id > VEIN_MAX_GBM_DEVS) return NULL;
-    return g_gbms[gbm_id - 1u];
+    uint32_t slot = (uint32_t)(gbm_id & 0xFFFFFFFFull);
+    uint32_t gen = (uint32_t)(gbm_id >> 32);
+    if (gen == 0u || slot == 0u || slot > VEIN_MAX_GBM_DEVS) return NULL;
+    VeinGbmCtx *ctx = g_gbms[slot - 1u];
+    if (!ctx || ctx->gen != gen) return NULL;
+    return ctx;
 }
 
 static void copy_str_z(uint8_t *dst, size_t cap, const char *src) {
@@ -221,18 +250,33 @@ static uint32_t hdr_luma_code_to_cdm2(uint8_t code) {
     return (uint32_t)(val + 0.5);
 }
 
+static int edid_block_checksum_ok(const uint8_t *block) {
+    uint8_t sum = 0u;
+    for (size_t i = 0; i < 128u; i++) sum = (uint8_t)(sum + block[i]);
+    return sum == 0u;
+}
+
 int32_t vein_drm_parse_edid(const uint8_t *edid, size_t len, VeinDrmConnectorInfo *out_info) {
-    if (!edid || len < 128u || !out_info) return -EINVAL;
-    // Check EDID header
+    if (!out_info) return -EINVAL;
+    memset(out_info, 0, sizeof(*out_info));
+    if (!edid || len < 128u) return -EINVAL;
+    // Check EDID header and base block checksum
     static const uint8_t hdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
     if (memcmp(edid, hdr, 8) != 0) return -EINVAL;
+    if (!edid_block_checksum_ok(edid)) return -EINVAL;
 
-    // Manufacturer PNP 3-letter ID (bytes 8..9)
+    // Manufacturer PNP 3-letter ID (bytes 8..9): each 5-bit code must be 1..26 (A..Z)
     uint16_t mfg = ((uint16_t)edid[8] << 8) | (uint16_t)edid[9];
+    uint32_t pnp0 = (uint32_t)((mfg >> 10) & 0x1Fu);
+    uint32_t pnp1 = (uint32_t)((mfg >> 5) & 0x1Fu);
+    uint32_t pnp2 = (uint32_t)(mfg & 0x1Fu);
+    if (pnp0 < 1u || pnp0 > 26u || pnp1 < 1u || pnp1 > 26u || pnp2 < 1u || pnp2 > 26u) {
+        return -EINVAL;
+    }
     char make[4] = {
-        (char)(((mfg >> 10) & 0x1Fu) + 'A' - 1),
-        (char)(((mfg >> 5) & 0x1Fu) + 'A' - 1),
-        (char)((mfg & 0x1Fu) + 'A' - 1),
+        (char)(pnp0 + 'A' - 1u),
+        (char)(pnp1 + 'A' - 1u),
+        (char)(pnp2 + 'A' - 1u),
         '\0',
     };
     copy_str_z(out_info->make, sizeof(out_info->make), make);
@@ -246,6 +290,20 @@ int32_t vein_drm_parse_edid(const uint8_t *edid, size_t len, VeinDrmConnectorInf
         size_t off = 54u + i * 18u;
         if (edid[off] == 0x00 && edid[off + 1u] == 0x00 && edid[off + 2u] == 0x00) {
             uint8_t tag = edid[off + 3u];
+            if (tag == 0xFCu || tag == 0xFFu) {
+                if (edid[off + 4u] != 0x00u) {
+                    memset(out_info, 0, sizeof(*out_info));
+                    return -EINVAL;
+                }
+                for (size_t j = 0; j < 13u; j++) {
+                    uint8_t c = edid[off + 5u + j];
+                    if (c == 0x0A || c == 0x00) break;
+                    if (c < 0x20u || c > 0x7Eu) {
+                        memset(out_info, 0, sizeof(*out_info));
+                        return -EINVAL;
+                    }
+                }
+            }
             char tmp[14];
             size_t tlen = 0u;
             for (size_t j = 0; j < 13u; j++) {
@@ -267,8 +325,15 @@ int32_t vein_drm_parse_edid(const uint8_t *edid, size_t len, VeinDrmConnectorInf
     uint8_t ext_count = edid[126];
     for (uint8_t b = 0; b < ext_count; b++) {
         size_t base = 128u + (size_t)b * 128u;
-        if (base + 128u > len) break;
+        if (base + 128u > len) {
+            memset(out_info, 0, sizeof(*out_info));
+            return -EINVAL;
+        }
         if (edid[base] != 0x02u) continue; // CTA-861 extension
+        if (!edid_block_checksum_ok(edid + base)) {
+            memset(out_info, 0, sizeof(*out_info));
+            return -EINVAL;
+        }
         uint8_t dtd = edid[base + 2u];
         if (dtd <= 4u || dtd > 127u) continue;
         size_t pos = base + 4u;
@@ -284,12 +349,15 @@ int32_t vein_drm_parse_edid(const uint8_t *edid, size_t len, VeinDrmConnectorInf
                     uint8_t eotf = edid[pos + 2u];
                     if (eotf & 0x04u) { // SMPTE ST 2084 (PQ)
                         out_info->has_hdr_metadata = 1u;
-                        if (dlen >= 4u) out_info->hdr_max_cll = hdr_luma_code_to_cdm2(edid[pos + 4u]);
-                        if (dlen >= 5u) out_info->hdr_max_fall = hdr_luma_code_to_cdm2(edid[pos + 5u]);
-                        if (dlen >= 6u && out_info->hdr_max_cll > 0u) {
-                            double min_norm = (double)edid[pos + 6u] / 255.0;
-                            double min_cdm2 = (double)out_info->hdr_max_cll * (min_norm * min_norm) / 100.0;
-                            out_info->hdr_min_luma_0001 = (uint32_t)(min_cdm2 * 10000.0 + 0.5);
+                        // Luminance fields are only valid when Static Metadata Type 1 (bit 0) is set
+                        if (edid[pos + 3u] & 0x01u) {
+                            if (dlen >= 4u) out_info->hdr_max_cll = hdr_luma_code_to_cdm2(edid[pos + 4u]);
+                            if (dlen >= 5u) out_info->hdr_max_fall = hdr_luma_code_to_cdm2(edid[pos + 5u]);
+                            if (dlen >= 6u && out_info->hdr_max_cll > 0u) {
+                                double min_norm = (double)edid[pos + 6u] / 255.0;
+                                double min_cdm2 = (double)out_info->hdr_max_cll * (min_norm * min_norm) / 100.0;
+                                out_info->hdr_min_luma_0001 = (uint32_t)(min_cdm2 * 10000.0 + 0.5);
+                            }
                         }
                     }
                 }
@@ -300,14 +368,26 @@ int32_t vein_drm_parse_edid(const uint8_t *edid, size_t len, VeinDrmConnectorInf
     return 0;
 }
 
-static void snap_object_props(VeinDrmCtx *ctx, uint32_t obj_id, uint32_t obj_type) {
+static int prop_is_transient(const char *name) {
+    return strcmp(name, "FB_ID") == 0
+        || strcmp(name, "MODE_ID") == 0
+        || strcmp(name, "IN_FENCE_FD") == 0
+        || strcmp(name, "OUT_FENCE_PTR") == 0;
+}
+
+static int snap_object_props(VeinDrmCtx *ctx, uint32_t obj_id, uint32_t obj_type) {
     drmModeObjectProperties *props = drmModeObjectGetProperties(ctx->fd, obj_id, obj_type);
-    if (!props) return;
+    if (!props) return 0;
+    int rc = 0;
     for (uint32_t i = 0; i < props->count_props; i++) {
-        if (ctx->snap_count >= VEIN_MAX_PROP_SNAP) break;
         drmModePropertyRes *p = drmModeGetProperty(ctx->fd, props->props[i]);
         if (!p) continue;
-        if (!(p->flags & DRM_MODE_PROP_IMMUTABLE)) {
+        if (!(p->flags & DRM_MODE_PROP_IMMUTABLE) && !prop_is_transient(p->name)) {
+            if (ctx->snap_count >= VEIN_MAX_PROP_SNAP) {
+                rc = -ENOSPC;
+                drmModeFreeProperty(p);
+                break;
+            }
             PropSnap *s = &ctx->snaps[ctx->snap_count++];
             s->obj_id = obj_id;
             s->obj_type = obj_type;
@@ -317,6 +397,7 @@ static void snap_object_props(VeinDrmCtx *ctx, uint32_t obj_id, uint32_t obj_typ
         drmModeFreeProperty(p);
     }
     drmModeFreeObjectProperties(props);
+    return rc;
 }
 
 int32_t vein_drm_snapshot_state(uint64_t drm_id) {
@@ -324,21 +405,31 @@ int32_t vein_drm_snapshot_state(uint64_t drm_id) {
     if (!ctx || ctx->fd < 0) return -EINVAL;
     ctx->snap_count = 0u;
     drmModeRes *res = drmModeGetResources(ctx->fd);
-    if (!res) return -errno;
-    for (int i = 0; i < res->count_connectors; i++) {
-        snap_object_props(ctx, res->connectors[i], DRM_MODE_OBJECT_CONNECTOR);
+    if (!res) return -(errno ? errno : EIO);
+    int src = 0;
+    for (int i = 0; i < res->count_connectors && src == 0; i++) {
+        src = snap_object_props(ctx, res->connectors[i], DRM_MODE_OBJECT_CONNECTOR);
     }
-    for (int i = 0; i < res->count_crtcs; i++) {
-        snap_object_props(ctx, res->crtcs[i], DRM_MODE_OBJECT_CRTC);
+    for (int i = 0; i < res->count_crtcs && src == 0; i++) {
+        src = snap_object_props(ctx, res->crtcs[i], DRM_MODE_OBJECT_CRTC);
     }
     drmModeFreeResources(res);
+    if (src != 0) {
+        ctx->snap_count = 0u;
+        return src;
+    }
 
     drmModePlaneRes *pres = drmModeGetPlaneResources(ctx->fd);
     if (pres) {
         for (uint32_t i = 0; i < pres->count_planes; i++) {
-            snap_object_props(ctx, pres->planes[i], DRM_MODE_OBJECT_PLANE);
+            src = snap_object_props(ctx, pres->planes[i], DRM_MODE_OBJECT_PLANE);
+            if (src != 0) break;
         }
         drmModeFreePlaneResources(pres);
+        if (src != 0) {
+            ctx->snap_count = 0u;
+            return src;
+        }
     }
     return (int32_t)ctx->snap_count;
 }
@@ -346,18 +437,32 @@ int32_t vein_drm_snapshot_state(uint64_t drm_id) {
 int32_t vein_drm_restore_state(uint64_t drm_id) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || ctx->fd < 0) return -EINVAL;
+    if (!ctx->atomic_ok) return -ENOTSUP;
+    if (ctx->snap_count > VEIN_MAX_PROP_SNAP) return -EINVAL;
     if (ctx->snap_count == 0u) return 0;
 
     drmModeAtomicReq *req = drmModeAtomicAlloc();
     if (!req) return -ENOMEM;
     for (uint32_t i = 0; i < ctx->snap_count; i++) {
         PropSnap *s = &ctx->snaps[i];
-        drmModeAtomicAddProperty(req, s->obj_id, s->prop_id, s->value);
+        if (s->prop_id == 0u) continue;
+        int arc = drmModeAtomicAddProperty(req, s->obj_id, s->prop_id, s->value);
+        if (arc < 0) {
+            int err = errno;
+            drmModeAtomicFree(req);
+            return drm_neg_err(arc, err);
+        }
     }
-    int rc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+    int rc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+    int err = errno;
+    if (rc == 0) {
+        rc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+        err = errno;
+    }
     drmModeAtomicFree(req);
+    if (rc < 0) return drm_neg_err(rc, err);
     ctx->restored = 1u;
-    return rc < 0 ? -errno : 0;
+    return 0;
 }
 
 uint64_t vein_drm_open_fd(int32_t fd) {
@@ -371,28 +476,42 @@ uint64_t vein_drm_open_fd(int32_t fd) {
     }
     if (slot == VEIN_MAX_DRM_CTXS) return 0u;
 
+    int owned_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (owned_fd < 0) return 0u;
+
     VeinDrmCtx *ctx = (VeinDrmCtx *)calloc(1, sizeof(VeinDrmCtx));
-    if (!ctx) return 0u;
-    ctx->fd = fd;
-    drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
-    if (drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0) {
+    if (!ctx) {
+        close(owned_fd);
+        return 0u;
+    }
+    ctx->fd = owned_fd;
+    ctx->gen = next_handle_gen(&g_drm_gens[slot]);
+    drmSetClientCap(owned_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+    if (drmSetClientCap(owned_fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0) {
         ctx->atomic_ok = 1;
     }
+    uint64_t drm_id = ((uint64_t)ctx->gen << 32) | (uint64_t)(slot + 1u);
     g_drms[slot] = ctx;
-    vein_drm_snapshot_state((uint64_t)(slot + 1u));
-    return (uint64_t)(slot + 1u);
+    if (vein_drm_snapshot_state(drm_id) < 0) {
+        vein_drm_close(drm_id);
+        return 0u;
+    }
+    return drm_id;
 }
 
 static void destroy_cursor_buf(int fd, CursorBuf *cb);
+static void destroy_dumb_buf(int fd, DumbBuf *b);
 
 void vein_drm_close(uint64_t drm_id) {
-    if (drm_id == 0 || drm_id > VEIN_MAX_DRM_CTXS) return;
-    VeinDrmCtx *ctx = g_drms[drm_id - 1u];
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx) return;
+    uint32_t slot = (uint32_t)(drm_id & 0xFFFFFFFFull) - 1u;
     if (!ctx->restored) {
         vein_drm_restore_state(drm_id);
     }
     for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        destroy_dumb_buf(ctx->fd, &ctx->dumb_outs[i].bufs[0]);
+        destroy_dumb_buf(ctx->fd, &ctx->dumb_outs[i].bufs[1]);
         destroy_cursor_buf(ctx->fd, &ctx->cursor_bufs[i]);
     }
     for (uint32_t i = 0; i < VEIN_MAX_DMABUF_FBS; i++) {
@@ -400,7 +519,11 @@ void vein_drm_close(uint64_t drm_id) {
             vein_drm_rm_fb(drm_id, ctx->dmabuf_fbs[i].fb_id);
         }
     }
-    g_drms[drm_id - 1u] = NULL;
+    g_drms[slot] = NULL;
+    if (ctx->fd >= 0) {
+        close(ctx->fd);
+        ctx->fd = -1;
+    }
     free(ctx);
 }
 
@@ -416,7 +539,7 @@ int32_t vein_drm_enum_connectors(uint64_t drm_id, VeinDrmConnectorInfo *out_conn
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || !out_conns || max_conns == 0) return -EINVAL;
     drmModeRes *res = drmModeGetResources(ctx->fd);
-    if (!res) return -errno;
+    if (!res) return -(errno ? errno : EIO);
 
     uint32_t count = 0u;
     for (int i = 0; i < res->count_connectors && count < max_conns; i++) {
@@ -471,7 +594,7 @@ int32_t vein_drm_get_connector_modes(uint64_t drm_id, uint32_t connector_id, Vei
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || !out_modes || max_modes == 0) return -EINVAL;
     drmModeConnector *c = drmModeGetConnector(ctx->fd, connector_id);
-    if (!c) return -errno;
+    if (!c) return -(errno ? errno : EIO);
     uint32_t count = 0u;
     for (int i = 0; i < c->count_modes && count < max_modes; i++) {
         drmModeModeInfo *m = &c->modes[i];
@@ -494,7 +617,7 @@ int32_t vein_drm_enum_crtcs(uint64_t drm_id, VeinDrmCrtcInfo *out_crtcs, uint32_
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || !out_crtcs || max_crtcs == 0) return -EINVAL;
     drmModeRes *res = drmModeGetResources(ctx->fd);
-    if (!res) return -errno;
+    if (!res) return -(errno ? errno : EIO);
     uint32_t count = 0u;
     for (int i = 0; i < res->count_crtcs && count < max_crtcs; i++) {
         drmModeCrtc *c = drmModeGetCrtc(ctx->fd, res->crtcs[i]);
@@ -519,7 +642,7 @@ int32_t vein_drm_enum_planes(uint64_t drm_id, VeinDrmPlaneInfo *out_planes, uint
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || !out_planes || max_planes == 0) return -EINVAL;
     drmModePlaneRes *pres = drmModeGetPlaneResources(ctx->fd);
-    if (!pres) return -errno;
+    if (!pres) return -(errno ? errno : EIO);
     uint32_t count = 0u;
     for (uint32_t i = 0; i < pres->count_planes && count < max_planes; i++) {
         drmModePlane *p = drmModeGetPlane(ctx->fd, pres->planes[i]);
@@ -555,6 +678,8 @@ int32_t vein_drm_enum_plane_formats(
         uint64_t fmts_end = (uint64_t)hdr->formats_offset + (uint64_t)hdr->count_formats * sizeof(uint32_t);
         uint64_t mods_end = (uint64_t)hdr->modifiers_offset + (uint64_t)hdr->count_modifiers * sizeof(struct drm_format_modifier);
         if (hdr->version == FORMAT_BLOB_CURRENT
+            && hdr->formats_offset >= sizeof(struct drm_format_modifier_blob)
+            && hdr->modifiers_offset >= sizeof(struct drm_format_modifier_blob)
             && fmts_end <= (uint64_t)blob_len
             && mods_end <= (uint64_t)blob_len
             && (hdr->formats_offset % sizeof(uint32_t)) == 0u
@@ -574,14 +699,14 @@ int32_t vein_drm_enum_plane_formats(
                     }
                 }
             }
+            free(blob_data);
+            return (int32_t)count;
         }
-        free(blob_data);
-        return (int32_t)count;
     }
     if (blob_data) free(blob_data);
 
     drmModePlane *p = drmModeGetPlane(ctx->fd, plane_id);
-    if (!p) return -errno;
+    if (!p) return -(errno ? errno : EIO);
     for (uint32_t i = 0; i < p->count_formats && count < max_pairs; i++) {
         out_fourccs[count] = p->formats[i];
         out_mods[count] = DRM_FORMAT_MOD_LINEAR;
@@ -593,16 +718,26 @@ int32_t vein_drm_enum_plane_formats(
 
 int32_t vein_drm_set_vrr(uint64_t drm_id, uint32_t crtc_id, uint32_t enabled) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
-    if (!ctx) return -EINVAL;
+    if (!ctx || ctx->fd < 0 || crtc_id == 0u) return -EINVAL;
+    if (!ctx->atomic_ok) return -ENOTSUP;
     uint32_t prop = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "VRR_ENABLED");
     if (prop == 0u) return -ENOTSUP;
     drmModeAtomicReq *req = drmModeAtomicAlloc();
     if (!req) return -ENOMEM;
-    drmModeAtomicAddProperty(req, crtc_id, prop, enabled ? 1u : 0u);
+    int arc = drmModeAtomicAddProperty(req, crtc_id, prop, enabled ? 1u : 0u);
+    if (arc < 0) {
+        int err = errno;
+        drmModeAtomicFree(req);
+        return drm_neg_err(arc, err);
+    }
     int rc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_TEST_ONLY, NULL);
-    if (rc == 0) rc = drmModeAtomicCommit(ctx->fd, req, 0, NULL);
+    int err = errno;
+    if (rc == 0) {
+        rc = drmModeAtomicCommit(ctx->fd, req, 0, NULL);
+        err = errno;
+    }
     drmModeAtomicFree(req);
-    return rc < 0 ? -errno : 0;
+    return rc < 0 ? drm_neg_err(rc, err) : 0;
 }
 
 static uint64_t find_enum_value(int fd, uint32_t obj_id, uint32_t obj_type, const char *prop_name, const char *enum_name, int *found) {
@@ -646,36 +781,48 @@ int32_t vein_drm_set_dpms(uint64_t drm_id, uint32_t connector_id, uint32_t crtc_
     if (!on) {
         // Drain any in-flight page flip briefly so atomic ACTIVE=0 never races a pending flip.
         if (slot && slot->flip_pending) {
-            struct pollfd pfd;
-            pfd.fd = ctx->fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            if (poll(&pfd, 1, 25) > 0 && (pfd.revents & POLLIN)) {
-                vein_drm_handle_events(drm_id);
+            struct pollfd pfd = { .fd = ctx->fd, .events = POLLIN, .revents = 0 };
+            int prc;
+            do {
+                pfd.revents = 0;
+                prc = poll(&pfd, 1, 25);
+            } while (prc < 0 && errno == EINTR);
+            if (prc > 0 && (pfd.revents & POLLIN)) {
+                (void)vein_drm_handle_events(drm_id);
             }
         }
-        if (ctx->atomic_ok && crtc_id != 0u) {
+        if (ctx->atomic_ok) {
+            if (crtc_id == 0u) return -EINVAL;
             drmModeAtomicReq *req = drmModeAtomicAlloc();
-            if (req) {
-                uint32_t p_crtc_active = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE");
-                if (p_crtc_active != 0u) {
-                    drmModeAtomicAddProperty(req, crtc_id, p_crtc_active, 0u);
-                    int arc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+            if (!req) return -ENOMEM;
+            uint32_t p_crtc_active = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE");
+            if (p_crtc_active != 0u) {
+                int add_rc = drmModeAtomicAddProperty(req, crtc_id, p_crtc_active, 0u);
+                if (add_rc < 0) {
                     int aerr = errno;
-                    rc = (arc == 0) ? 0 : -(aerr ? aerr : EIO);
+                    drmModeAtomicFree(req);
+                    return drm_neg_err(add_rc, aerr);
                 }
+                int arc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+                int aerr = errno;
                 drmModeAtomicFree(req);
+                rc = (arc == 0) ? 0 : drm_neg_err(arc, aerr);
+            } else {
+                drmModeAtomicFree(req);
+                rc = -ENOTSUP;
             }
-        }
-        if (rc != 0) {
+        } else {
             uint32_t dpms_prop = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "DPMS");
             if (dpms_prop != 0u) {
                 int lrc = drmModeConnectorSetProperty(ctx->fd, connector_id, dpms_prop, DRM_MODE_DPMS_OFF);
-                rc = (lrc == 0) ? 0 : -(errno ? errno : EIO);
+                int lerr = errno;
+                rc = (lrc == 0) ? 0 : drm_neg_err(lrc, lerr);
+            } else {
+                rc = -ENOTSUP;
             }
         }
-        if (slot) {
-            slot->flip_pending = 0u;
+        if (slot && rc == 0) {
+            if (!slot->flip_pending) slot->flip_pending = 0u;
             slot->modeset_done = 0u;
         }
         return rc;
@@ -686,11 +833,12 @@ int32_t vein_drm_set_dpms(uint64_t drm_id, uint32_t connector_id, uint32_t crtc_
     uint32_t dpms_prop = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "DPMS");
     if (dpms_prop != 0u) {
         int lrc = drmModeConnectorSetProperty(ctx->fd, connector_id, dpms_prop, DRM_MODE_DPMS_ON);
-        rc = (lrc == 0) ? 0 : -(errno ? errno : EIO);
+        int lerr = errno;
+        rc = (lrc == 0) ? 0 : drm_neg_err(lrc, lerr);
     } else {
         rc = 0;
     }
-    if (slot) {
+    if (slot && rc == 0) {
         slot->flip_pending = 0u;
         slot->modeset_done = 0u;
     }
@@ -699,7 +847,8 @@ int32_t vein_drm_set_dpms(uint64_t drm_id, uint32_t connector_id, uint32_t crtc_
 
 int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32_t colorspace, const VeinHdrStaticMeta *meta) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
-    if (!ctx) return -EINVAL;
+    if (!ctx || ctx->fd < 0 || connector_id == 0u) return -EINVAL;
+    if (!ctx->atomic_ok) return -ENOTSUP;
     uint32_t cs_prop = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "Colorspace");
     uint32_t hdr_prop = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "HDR_OUTPUT_METADATA");
     int want_hdr = (colorspace == VEIN_DRM_COLORSPACE_BT2020RGB && meta && meta->eotf != 0u) ? 1 : 0;
@@ -717,12 +866,16 @@ int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32
     }
     if (slot && slot->flip_pending) {
         for (int tries = 0; tries < 5 && slot->flip_pending; tries++) {
-            struct pollfd pfd;
-            pfd.fd = ctx->fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            if (poll(&pfd, 1, 12) > 0 && (pfd.revents & POLLIN)) {
-                vein_drm_handle_events(drm_id);
+            struct pollfd pfd = { .fd = ctx->fd, .events = POLLIN, .revents = 0 };
+            int prc;
+            do {
+                pfd.revents = 0;
+                prc = poll(&pfd, 1, 12);
+            } while (prc < 0 && errno == EINTR);
+            if (prc < 0) return -(errno ? errno : EIO);
+            if (prc > 0 && (pfd.revents & POLLIN)) {
+                int hrc = vein_drm_handle_events(drm_id);
+                if (hrc < 0) return hrc;
             }
         }
     }
@@ -741,7 +894,12 @@ int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32
             return -ENOTSUP;
         }
         if (cs_found) {
-            drmModeAtomicAddProperty(req, connector_id, cs_prop, want_cs_val);
+            int add_rc = drmModeAtomicAddProperty(req, connector_id, cs_prop, want_cs_val);
+            if (add_rc < 0) {
+                int aerr = errno;
+                drmModeAtomicFree(req);
+                return drm_neg_err(add_rc, aerr);
+            }
         }
     }
     if (hdr_prop != 0u) {
@@ -755,17 +913,31 @@ int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32
             hm.metadata_type = 0u; // HDMI_STATIC_METADATA_TYPE1
             hm.hdmi_metadata_type1.eotf = (uint8_t)meta->eotf;
             hm.hdmi_metadata_type1.metadata_type = 0u;
-            hm.hdmi_metadata_type1.max_display_mastering_luminance = (uint16_t)meta->max_luma;
-            hm.hdmi_metadata_type1.min_display_mastering_luminance = (uint16_t)meta->min_luma_0001;
-            hm.hdmi_metadata_type1.max_cll = (uint16_t)meta->max_cll;
-            hm.hdmi_metadata_type1.max_fall = (uint16_t)meta->max_fall;
-            if (drmModeCreatePropertyBlob(ctx->fd, &hm, sizeof(hm), &blob_id) != 0 || blob_id == 0u) {
+            hm.hdmi_metadata_type1.max_display_mastering_luminance = meta->max_luma > UINT16_MAX ? UINT16_MAX : (uint16_t)meta->max_luma;
+            hm.hdmi_metadata_type1.min_display_mastering_luminance = meta->min_luma_0001 > UINT16_MAX ? UINT16_MAX : (uint16_t)meta->min_luma_0001;
+            hm.hdmi_metadata_type1.max_cll = meta->max_cll > UINT16_MAX ? UINT16_MAX : (uint16_t)meta->max_cll;
+            hm.hdmi_metadata_type1.max_fall = meta->max_fall > UINT16_MAX ? UINT16_MAX : (uint16_t)meta->max_fall;
+            int brc = drmModeCreatePropertyBlob(ctx->fd, &hm, sizeof(hm), &blob_id);
+            int berr = errno;
+            if (brc != 0 || blob_id == 0u) {
+                if (blob_id != 0u) drmModeDestroyPropertyBlob(ctx->fd, blob_id);
                 drmModeAtomicFree(req);
-                return -ENOMEM;
+                return drm_neg_err(brc, berr);
             }
-            drmModeAtomicAddProperty(req, connector_id, hdr_prop, blob_id);
+            int add_rc = drmModeAtomicAddProperty(req, connector_id, hdr_prop, blob_id);
+            if (add_rc < 0) {
+                int aerr = errno;
+                drmModeDestroyPropertyBlob(ctx->fd, blob_id);
+                drmModeAtomicFree(req);
+                return drm_neg_err(add_rc, aerr);
+            }
         } else {
-            drmModeAtomicAddProperty(req, connector_id, hdr_prop, 0u);
+            int add_rc = drmModeAtomicAddProperty(req, connector_id, hdr_prop, 0u);
+            if (add_rc < 0) {
+                int aerr = errno;
+                drmModeAtomicFree(req);
+                return drm_neg_err(add_rc, aerr);
+            }
         }
     }
 
@@ -778,7 +950,7 @@ int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32
     drmModeAtomicFree(req);
     if (rc < 0) {
         if (blob_id != 0u) drmModeDestroyPropertyBlob(ctx->fd, blob_id);
-        return -(err ? err : EIO);
+        return drm_neg_err(rc, err);
     }
     uint64_t rb_cs = get_prop_val(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "Colorspace");
     uint64_t rb_hdr = get_prop_val(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "HDR_OUTPUT_METADATA");
@@ -797,22 +969,38 @@ int32_t vein_drm_set_hdr_metadata(uint64_t drm_id, uint32_t connector_id, uint32
 
 int32_t vein_drm_set_gamma_lut(uint64_t drm_id, uint32_t crtc_id, const uint16_t *rgb, uint32_t lut_size) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
-    if (!ctx || (!rgb && lut_size > 0u)) return -EINVAL;
+    if (!ctx || ctx->fd < 0 || crtc_id == 0u || (!rgb && lut_size > 0u)) return -EINVAL;
+    if (!ctx->atomic_ok) return -ENOTSUP;
     uint32_t prop = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "GAMMA_LUT");
     if (prop == 0u) return -ENOTSUP;
+    // Reject lut_size values whose byte size or interleaved RGB index would
+    // overflow uint32_t (blob size) or size_t (calloc).
+    if ((uint64_t)lut_size > (uint64_t)(SIZE_MAX / sizeof(struct drm_color_lut)) ||
+        (uint64_t)lut_size * sizeof(struct drm_color_lut) > (uint64_t)UINT32_MAX ||
+        (uint64_t)lut_size * 3u > (uint64_t)UINT32_MAX) {
+        return -EINVAL;
+    }
 
     uint32_t blob_id = 0u;
     if (lut_size > 0u) {
+        int32_t gamma_size = vein_drm_get_gamma_size(drm_id, crtc_id);
+        if (gamma_size <= 0) return gamma_size < 0 ? gamma_size : -ENOTSUP;
+        if (lut_size != (uint32_t)gamma_size) return -EINVAL;
         struct drm_color_lut *lut = (struct drm_color_lut *)calloc(lut_size, sizeof(struct drm_color_lut));
         if (!lut) return -ENOMEM;
         for (uint32_t i = 0; i < lut_size; i++) {
-            lut[i].red = rgb[i * 3u + 0u];
-            lut[i].green = rgb[i * 3u + 1u];
-            lut[i].blue = rgb[i * 3u + 2u];
+            size_t base = (size_t)i * 3u;
+            lut[i].red = rgb[base + 0u];
+            lut[i].green = rgb[base + 1u];
+            lut[i].blue = rgb[base + 2u];
         }
-        int brc = drmModeCreatePropertyBlob(ctx->fd, lut, lut_size * sizeof(struct drm_color_lut), &blob_id);
+        int brc = drmModeCreatePropertyBlob(ctx->fd, lut, (uint32_t)((uint64_t)lut_size * sizeof(struct drm_color_lut)), &blob_id);
+        int berr = errno;
         free(lut);
-        if (brc != 0) return -errno;
+        if (brc != 0 || blob_id == 0u) {
+            if (blob_id != 0u) drmModeDestroyPropertyBlob(ctx->fd, blob_id);
+            return drm_neg_err(brc, berr);
+        }
     }
 
     drmModeAtomicReq *req = drmModeAtomicAlloc();
@@ -820,16 +1008,28 @@ int32_t vein_drm_set_gamma_lut(uint64_t drm_id, uint32_t crtc_id, const uint16_t
         if (blob_id != 0u) drmModeDestroyPropertyBlob(ctx->fd, blob_id);
         return -ENOMEM;
     }
-    drmModeAtomicAddProperty(req, crtc_id, prop, blob_id);
-    int rc = drmModeAtomicCommit(ctx->fd, req, 0, NULL);
+    int arc = drmModeAtomicAddProperty(req, crtc_id, prop, blob_id);
+    if (arc < 0) {
+        int err = errno;
+        if (blob_id != 0u) drmModeDestroyPropertyBlob(ctx->fd, blob_id);
+        drmModeAtomicFree(req);
+        return drm_neg_err(arc, err);
+    }
+    int rc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_TEST_ONLY, NULL);
+    int err = errno;
+    if (rc == 0) {
+        rc = drmModeAtomicCommit(ctx->fd, req, 0, NULL);
+        err = errno;
+    }
     if (blob_id != 0u) drmModeDestroyPropertyBlob(ctx->fd, blob_id);
     drmModeAtomicFree(req);
-    return rc < 0 ? -errno : 0;
+    return rc < 0 ? drm_neg_err(rc, err) : 0;
 }
 
 int32_t vein_drm_set_ctm(uint64_t drm_id, uint32_t crtc_id, const int64_t *matrix9) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
-    if (!ctx || !matrix9) return -EINVAL;
+    if (!ctx || ctx->fd < 0 || crtc_id == 0u || !matrix9) return -EINVAL;
+    if (!ctx->atomic_ok) return -ENOTSUP;
     uint32_t prop = find_prop_id(ctx->fd, crtc_id, DRM_MODE_OBJECT_CRTC, "CTM");
     if (prop == 0u) return -ENOTSUP;
 
@@ -837,22 +1037,38 @@ int32_t vein_drm_set_ctm(uint64_t drm_id, uint32_t crtc_id, const int64_t *matri
     for (int i = 0; i < 9; i++) {
         // S31.32 sign-magnitude format
         int64_t v = matrix9[i];
-        if (v < 0) ctm.matrix[i] = ((uint64_t)(-v)) | (1ull << 63);
+        if (v < 0) ctm.matrix[i] = ((uint64_t)0u - (uint64_t)v) | (1ull << 63);
         else ctm.matrix[i] = (uint64_t)v;
     }
     uint32_t blob_id = 0u;
-    if (drmModeCreatePropertyBlob(ctx->fd, &ctm, sizeof(ctm), &blob_id) != 0) return -errno;
+    int brc = drmModeCreatePropertyBlob(ctx->fd, &ctm, sizeof(ctm), &blob_id);
+    int berr = errno;
+    if (brc != 0 || blob_id == 0u) {
+        if (blob_id != 0u) drmModeDestroyPropertyBlob(ctx->fd, blob_id);
+        return drm_neg_err(brc, berr);
+    }
 
     drmModeAtomicReq *req = drmModeAtomicAlloc();
     if (!req) {
         drmModeDestroyPropertyBlob(ctx->fd, blob_id);
         return -ENOMEM;
     }
-    drmModeAtomicAddProperty(req, crtc_id, prop, blob_id);
-    int rc = drmModeAtomicCommit(ctx->fd, req, 0, NULL);
+    int arc = drmModeAtomicAddProperty(req, crtc_id, prop, blob_id);
+    if (arc < 0) {
+        int err = errno;
+        drmModeDestroyPropertyBlob(ctx->fd, blob_id);
+        drmModeAtomicFree(req);
+        return drm_neg_err(arc, err);
+    }
+    int rc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_TEST_ONLY, NULL);
+    int err = errno;
+    if (rc == 0) {
+        rc = drmModeAtomicCommit(ctx->fd, req, 0, NULL);
+        err = errno;
+    }
     drmModeDestroyPropertyBlob(ctx->fd, blob_id);
     drmModeAtomicFree(req);
-    return rc < 0 ? -errno : 0;
+    return rc < 0 ? drm_neg_err(rc, err) : 0;
 }
 
 int32_t vein_drm_atomic_modeset_commit(
@@ -878,7 +1094,11 @@ int32_t vein_drm_atomic_modeset_commit(
     drmModeFreeConnector(conn);
 
     uint32_t mode_blob = 0u;
-    if (drmModeCreatePropertyBlob(ctx->fd, &mode, sizeof(mode), &mode_blob) != 0) return -errno;
+    int brc = drmModeCreatePropertyBlob(ctx->fd, &mode, sizeof(mode), &mode_blob);
+    if (brc != 0 || mode_blob == 0u) {
+        if (mode_blob != 0u) drmModeDestroyPropertyBlob(ctx->fd, mode_blob);
+        return drm_neg_err(brc, errno);
+    }
 
     drmModeAtomicReq *req = drmModeAtomicAlloc();
     if (!req) {
@@ -900,6 +1120,15 @@ int32_t vein_drm_atomic_modeset_commit(
     uint32_t p_plane_cw = find_prop_id(ctx->fd, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
     uint32_t p_plane_ch = find_prop_id(ctx->fd, plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
 
+    if (p_conn_crtc == 0u || p_crtc_active == 0u || p_crtc_mode == 0u ||
+        p_plane_fb == 0u || p_plane_crtc == 0u ||
+        p_plane_sx == 0u || p_plane_sy == 0u || p_plane_sw == 0u || p_plane_sh == 0u ||
+        p_plane_cx == 0u || p_plane_cy == 0u || p_plane_cw == 0u || p_plane_ch == 0u) {
+        drmModeDestroyPropertyBlob(ctx->fd, mode_blob);
+        drmModeAtomicFree(req);
+        return -ENOTSUP;
+    }
+
     drmModeAtomicAddProperty(req, connector_id, p_conn_crtc, crtc_id);
     drmModeAtomicAddProperty(req, crtc_id, p_crtc_active, 1u);
     drmModeAtomicAddProperty(req, crtc_id, p_crtc_mode, mode_blob);
@@ -918,15 +1147,17 @@ int32_t vein_drm_atomic_modeset_commit(
     uint32_t flags = DRM_MODE_ATOMIC_TEST_ONLY;
     if (allow_modeset) flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
     int rc = drmModeAtomicCommit(ctx->fd, req, flags, NULL);
+    int err = errno;
     if (rc == 0 && !test_only) {
         uint32_t commit_flags = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
         if (allow_modeset) commit_flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
         rc = drmModeAtomicCommit(ctx->fd, req, commit_flags, (void *)(uintptr_t)user_data);
+        err = errno;
     }
 
     drmModeDestroyPropertyBlob(ctx->fd, mode_blob);
     drmModeAtomicFree(req);
-    return rc < 0 ? -errno : 0;
+    return rc < 0 ? drm_neg_err(rc, err) : 0;
 }
 
 static void on_page_flip(int fd, unsigned int frame, unsigned int sec, unsigned int usec, unsigned int crtc_id, void *data) {
@@ -957,7 +1188,14 @@ int32_t vein_drm_handle_events(uint64_t drm_id) {
     if (!ctx || ctx->fd < 0) return -EINVAL;
     struct pollfd pfd = { .fd = ctx->fd, .events = POLLIN, .revents = 0 };
     int prc = poll(&pfd, 1, 0);
-    if (prc <= 0 || !(pfd.revents & POLLIN)) return 0;
+    if (prc < 0) {
+        if (errno == EINTR) return 0;
+        return -(errno ? errno : EIO);
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        return -(errno ? errno : EIO);
+    }
+    if (prc == 0 || !(pfd.revents & POLLIN)) return 0;
 
     drmEventContext evctx;
     memset(&evctx, 0, sizeof(evctx));
@@ -965,8 +1203,9 @@ int32_t vein_drm_handle_events(uint64_t drm_id) {
     evctx.page_flip_handler2 = on_page_flip;
     g_active_flip_ctx = ctx;
     int rc = drmHandleEvent(ctx->fd, &evctx);
+    int err = errno;
     g_active_flip_ctx = NULL;
-    return rc < 0 ? -errno : 1;
+    return rc != 0 ? (rc < 0 ? drm_neg_err(rc, err) : rc) : 1;
 }
 
 int32_t vein_drm_pop_flip_event(uint64_t drm_id, VeinDrmFlipEvent *out_ev) {
@@ -984,7 +1223,7 @@ int32_t vein_drm_create_lease(uint64_t drm_id, const uint32_t *object_ids, uint3
     if (!ctx || !object_ids || object_count == 0u || !out_lessee_id) return -EINVAL;
     uint32_t lessee_id = 0u;
     int lease_fd = drmModeCreateLease(ctx->fd, object_ids, (int)object_count, O_CLOEXEC, &lessee_id);
-    if (lease_fd < 0) return -errno;
+    if (lease_fd < 0) return drm_neg_err(lease_fd, errno);
     *out_lessee_id = lessee_id;
     return (int32_t)lease_fd;
 }
@@ -993,7 +1232,8 @@ int32_t vein_drm_revoke_lease(uint64_t drm_id, uint32_t lessee_id) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx) return -EINVAL;
     int rc = drmModeRevokeLease(ctx->fd, lessee_id);
-    return rc < 0 ? -errno : 0;
+    int err = errno;
+    return rc < 0 ? drm_neg_err(rc, err) : 0;
 }
 
 // Tolerates both EINVAL and EACCES on kernel 7.1+ amdgpu when dropping master.
@@ -1005,7 +1245,7 @@ int32_t vein_drm_drop_master_safe(uint64_t drm_id) {
     if (errno == EINVAL || errno == EACCES) {
         return VEIN_DRM_MASTER_DROP_DENIED;
     }
-    return -errno;
+    return drm_neg_err(rc, errno);
 }
 
 static void destroy_dumb_buf(int fd, DumbBuf *b) {
@@ -1031,8 +1271,9 @@ static int create_dumb_buf(int fd, uint32_t width, uint32_t height, DumbBuf *b) 
     creq.width = width;
     creq.height = height;
     creq.bpp = 32;
-    if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) {
-        return -errno;
+    int ioc_rc = drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq);
+    if (ioc_rc < 0) {
+        return drm_neg_err(ioc_rc, errno);
     }
     uint32_t fb_id = 0;
     if (drmModeAddFB(fd, width, height, 24, 32, creq.pitch, creq.handle, &fb_id) != 0) {
@@ -1088,11 +1329,13 @@ int32_t vein_drm_present_dumb_region(
     uint32_t out_h
 ) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
-    if (!ctx || ctx->fd < 0 || !bgra || out_w == 0 || out_h == 0 || fb_stride < fb_width * 4u) {
+    if (!ctx || ctx->fd < 0 || !bgra || fb_width == 0u || fb_height == 0u || out_w == 0 || out_h == 0 ||
+        (uint64_t)fb_stride < (uint64_t)fb_width * 4u) {
         return -EINVAL;
     }
 
     DumbOutSlot *slot = NULL;
+    int claimed_new_slot = 0;
     for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
         if (ctx->dumb_outs[i].in_use && ctx->dumb_outs[i].connector_id == connector_id && ctx->dumb_outs[i].crtc_id == crtc_id) {
             slot = &ctx->dumb_outs[i];
@@ -1107,6 +1350,7 @@ int32_t vein_drm_present_dumb_region(
                 slot->in_use = 1u;
                 slot->connector_id = connector_id;
                 slot->crtc_id = crtc_id;
+                claimed_new_slot = 1;
                 break;
             }
         }
@@ -1117,10 +1361,18 @@ int32_t vein_drm_present_dumb_region(
         destroy_dumb_buf(ctx->fd, &slot->bufs[0]);
         destroy_dumb_buf(ctx->fd, &slot->bufs[1]);
         int rc0 = create_dumb_buf(ctx->fd, out_w, out_h, &slot->bufs[0]);
-        if (rc0 != 0) return rc0;
+        if (rc0 != 0) {
+            if (claimed_new_slot) slot->in_use = 0u;
+            return rc0;
+        }
         int rc1 = create_dumb_buf(ctx->fd, out_w, out_h, &slot->bufs[1]);
         if (rc1 != 0) {
             destroy_dumb_buf(ctx->fd, &slot->bufs[0]);
+            slot->width = 0u;
+            slot->height = 0u;
+            slot->modeset_done = 0u;
+            slot->cur_buf = 0u;
+            if (claimed_new_slot) slot->in_use = 0u;
             return rc1;
         }
         slot->width = out_w;
@@ -1132,16 +1384,16 @@ int32_t vein_drm_present_dumb_region(
     uint32_t next = slot->cur_buf ^ 1u;
     DumbBuf *dst = &slot->bufs[next];
     uint32_t copy_w = out_w;
-    if (src_x >= fb_width) {
+    if ((uint64_t)src_x >= (uint64_t)fb_width) {
         copy_w = 0u;
-    } else if (src_x + copy_w > fb_width) {
+    } else if ((uint64_t)src_x + (uint64_t)copy_w > (uint64_t)fb_width) {
         copy_w = fb_width - src_x;
     }
     size_t copy_bytes = (size_t)copy_w * 4u;
     for (uint32_t y = 0; y < out_h; y++) {
         uint8_t *dst_row = dst->map + (size_t)y * dst->pitch;
-        if (copy_bytes > 0 && src_y + y < fb_height) {
-            const uint8_t *src_row = bgra + (size_t)(src_y + y) * fb_stride + (size_t)src_x * 4u;
+        if (copy_bytes > 0 && (uint64_t)src_y + (uint64_t)y < (uint64_t)fb_height) {
+            const uint8_t *src_row = bgra + (size_t)((uint64_t)src_y + (uint64_t)y) * fb_stride + (size_t)src_x * 4u;
             memcpy(dst_row, src_row, copy_bytes);
             if (copy_bytes < dst->pitch) {
                 memset(dst_row + copy_bytes, 0, dst->pitch - copy_bytes);
@@ -1180,13 +1432,19 @@ int32_t vein_drm_present_dumb_region(
     }
     /* Fallback to SetCrtc on drivers that reject async PageFlip without event */
     drmModeConnector *conn = drmModeGetConnector(ctx->fd, connector_id);
-    if (conn && conn->count_modes > 0) {
-        uint32_t mi = mode_index < (uint32_t)conn->count_modes ? mode_index : 0u;
-        uint32_t cid = connector_id;
-        (void)drmModeSetCrtc(ctx->fd, crtc_id, dst->fb_id, 0, 0, &cid, 1, &conn->modes[mi]);
-        slot->cur_buf = next;
+    if (!conn || conn->count_modes <= 0) {
+        if (conn) drmModeFreeConnector(conn);
+        return -ENODEV;
     }
-    if (conn) drmModeFreeConnector(conn);
+    uint32_t mi = mode_index < (uint32_t)conn->count_modes ? mode_index : 0u;
+    uint32_t cid = connector_id;
+    int src = drmModeSetCrtc(ctx->fd, crtc_id, dst->fb_id, 0, 0, &cid, 1, &conn->modes[mi]);
+    int serr = errno;
+    drmModeFreeConnector(conn);
+    if (src != 0) {
+        return drm_neg_err(src, serr);
+    }
+    slot->cur_buf = next;
     return 0;
 }
 
@@ -1323,6 +1581,13 @@ static CursorBuf *ensure_crtc_cursor(VeinDrmCtx *ctx, uint32_t crtc_id, int *out
     return cb;
 }
 
+static int32_t cursor_pos_minus_hot(int32_t pos, int32_t hot) {
+    int64_t d = (int64_t)pos - (int64_t)hot;
+    if (d < (int64_t)INT32_MIN) return INT32_MIN;
+    if (d > (int64_t)INT32_MAX) return INT32_MAX;
+    return (int32_t)d;
+}
+
 int32_t vein_drm_set_cursor_image(
     uint64_t drm_id,
     uint32_t crtc_id,
@@ -1334,6 +1599,7 @@ int32_t vein_drm_set_cursor_image(
 ) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || ctx->fd < 0 || crtc_id == 0u) return -EINVAL;
+    if (bgra && width != 0u && height != 0u && (size_t)width > SIZE_MAX / 4u) return -EINVAL;
     CursorBuf *cb = ensure_crtc_cursor(ctx, crtc_id, NULL);
     if (!cb) return -ENODEV;
 
@@ -1345,6 +1611,7 @@ int32_t vein_drm_set_cursor_image(
     } else {
         uint32_t cw = width < cb->w ? width : cb->w;
         uint32_t ch = height < cb->h ? height : cb->h;
+        if ((size_t)cw > SIZE_MAX / 4u || (size_t)width > SIZE_MAX / 4u) return -EINVAL;
         size_t copy_bytes = (size_t)cw * 4u;
         size_t src_stride = (size_t)width * 4u;
         for (uint32_t y = 0; y < ch; y++) {
@@ -1372,7 +1639,9 @@ int32_t vein_drm_set_cursor_image(
     }
     cursor_crtc_mark_set(ctx, crtc_id);
     if (cb->has_pos) {
-        (void)drmModeMoveCursor(ctx->fd, crtc_id, cb->last_x - cb->hot_x, cb->last_y - cb->hot_y);
+        (void)drmModeMoveCursor(ctx->fd, crtc_id,
+            cursor_pos_minus_hot(cb->last_x, cb->hot_x),
+            cursor_pos_minus_hot(cb->last_y, cb->hot_y));
     }
     return 0;
 }
@@ -1388,13 +1657,14 @@ int32_t vein_drm_move_cursor(uint64_t drm_id, uint32_t crtc_id, int32_t x, int32
     }
     if (!visible) {
         cursor_crtc_clear(ctx, crtc_id);
-        return drmModeSetCursor(ctx->fd, crtc_id, 0u, 0u, 0u) == 0 ? 0 : -errno;
+        int crc = drmModeSetCursor(ctx->fd, crtc_id, 0u, 0u, 0u);
+        return crc == 0 ? 0 : drm_neg_err(crc, errno);
     }
     cb->last_x = x;
     cb->last_y = y;
     cb->has_pos = 1;
-    int32_t mx = x - cb->hot_x;
-    int32_t my = y - cb->hot_y;
+    int32_t mx = cursor_pos_minus_hot(x, cb->hot_x);
+    int32_t my = cursor_pos_minus_hot(y, cb->hot_y);
     if (!cursor_crtc_is_set(ctx, crtc_id)) {
         int rc = drmModeSetCursor2(ctx->fd, crtc_id, cb->handle, cb->w, cb->h, cb->hot_x, cb->hot_y);
         if (rc != 0) {
@@ -1481,7 +1751,9 @@ uint32_t vein_drm_add_fb_from_dmabuf_planes(
     uint64_t mods[4] = { 0u, 0u, 0u, 0u };
     int has_mod = 0;
 
+    uint64_t first_mod = 0u;
     for (uint32_t p = 0; p < plane_count; p++) {
+        if (strides[p] == 0u) goto fail_close;
         if (fds[p] < 0) goto fail_close;
         if (drmPrimeFDToHandle(ctx->fd, fds[p], &handles[p]) != 0 || handles[p] == 0u) {
             goto fail_close;
@@ -1491,6 +1763,13 @@ uint32_t vein_drm_add_fb_from_dmabuf_planes(
         mods[p] = modifiers[p];
         if (mods[p] != 0u && mods[p] != DRM_FORMAT_MOD_INVALID) {
             has_mod = 1;
+        }
+        if (p == 0u) first_mod = mods[p];
+    }
+
+    if (has_mod) {
+        for (uint32_t p = 0; p < plane_count; p++) {
+            if (mods[p] == DRM_FORMAT_MOD_INVALID || mods[p] != first_mod) goto fail_close;
         }
     }
 
@@ -1502,7 +1781,7 @@ uint32_t vein_drm_add_fb_from_dmabuf_planes(
             handles, pitches, offs, mods,
             &fb_id, DRM_MODE_FB_MODIFIERS
         );
-        if (rc != 0 && (errno == EOPNOTSUPP || errno == ENOSYS)) {
+        if (rc != 0 && mods[0] == DRM_FORMAT_MOD_LINEAR && (errno == EOPNOTSUPP || errno == ENOSYS)) {
             rc = drmModeAddFB2(
                 ctx->fd, width, height, fourcc,
                 handles, pitches, offs,
@@ -1603,7 +1882,7 @@ static int ensure_primary_plane(VeinDrmCtx *ctx, FbOutSlot *slot) {
         if (res->crtcs[i] == slot->crtc_id) { crtc_idx = i; break; }
     }
     drmModeFreeResources(res);
-    if (crtc_idx < 0) return -1;
+    if (crtc_idx < 0 || crtc_idx >= 32) return -1;
     uint32_t crtc_bit = 1u << (uint32_t)crtc_idx;
     drmModePlaneRes *pres = drmModeGetPlaneResources(ctx->fd);
     if (!pres) return -1;
@@ -1671,6 +1950,7 @@ int32_t vein_drm_present_fb(
     }
 
     FbOutSlot *slot = NULL;
+    int claimed_new = 0;
     for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
         if (ctx->fb_outs[i].in_use && ctx->fb_outs[i].crtc_id == crtc_id) {
             slot = &ctx->fb_outs[i];
@@ -1690,6 +1970,7 @@ int32_t vein_drm_present_fb(
                 memset(slot, 0, sizeof(*slot));
                 slot->in_use = 1u;
                 slot->crtc_id = crtc_id;
+                claimed_new = 1;
                 break;
             }
         }
@@ -1715,6 +1996,20 @@ int32_t vein_drm_present_fb(
         }
     }
 
+    // Drain any in-flight page flip on this slot before modesetting so ALLOW_MODESET
+    // does not race a pending flip at high refresh rates.
+    if (slot->flip_pending) {
+        for (int tries = 0; tries < 5 && slot->flip_pending; tries++) {
+            struct pollfd pfd;
+            pfd.fd = ctx->fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 12) > 0 && (pfd.revents & POLLIN)) {
+                vein_drm_handle_events(drm_id);
+            }
+        }
+    }
+
     uint32_t dpms_prop = find_prop_id(ctx->fd, connector_id, DRM_MODE_OBJECT_CONNECTOR, "DPMS");
     if (dpms_prop != 0u) {
         (void)drmModeConnectorSetProperty(ctx->fd, connector_id, dpms_prop, DRM_MODE_DPMS_ON);
@@ -1722,6 +2017,7 @@ int32_t vein_drm_present_fb(
     drmModeConnector *conn = drmModeGetConnector(ctx->fd, connector_id);
     if (!conn || conn->count_modes <= 0) {
         if (conn) drmModeFreeConnector(conn);
+        if (claimed_new) slot->in_use = 0u;
         return -ENODEV;
     }
     uint32_t mi = mode_index < (uint32_t)conn->count_modes ? mode_index : 0u;
@@ -1762,7 +2058,11 @@ int32_t vein_drm_present_fb(
                 if (p_cw) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_cw, (uint64_t)mode.hdisplay);
                 if (p_ch) drmModeAtomicAddProperty(req, slot->primary_plane_id, p_ch, (uint64_t)mode.vdisplay);
 
-                int arc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+                int arc = -1;
+                uint32_t test_flags = DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET;
+                if (drmModeAtomicCommit(ctx->fd, req, test_flags, NULL) == 0) {
+                    arc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+                }
                 drmModeAtomicFree(req);
                 drmModeDestroyPropertyBlob(ctx->fd, mode_blob);
                 if (arc == 0) {
@@ -1782,6 +2082,7 @@ int32_t vein_drm_present_fb(
     int rc = drmModeSetCrtc(ctx->fd, crtc_id, fb_id, 0, 0, &cid, 1, &mode);
     int err = errno;
     if (rc != 0) {
+        if (claimed_new) slot->in_use = 0u;
         return -(err ? err : EIO);
     }
     slot->connector_id = connector_id;
@@ -1863,15 +2164,16 @@ uint64_t vein_gbm_create_device(int32_t drm_fd) {
     }
     ctx->dev = dev;
     ctx->next_bo_id = 1u;
+    ctx->gen = next_handle_gen(&g_gbm_gens[slot]);
     g_gbms[slot] = ctx;
-    return (uint64_t)(slot + 1u);
+    return ((uint64_t)ctx->gen << 32) | (uint64_t)(slot + 1u);
 }
 
 void vein_gbm_destroy_device(uint64_t gbm_id) {
-    if (gbm_id == 0 || gbm_id > VEIN_MAX_GBM_DEVS) return;
-    VeinGbmCtx *ctx = g_gbms[gbm_id - 1u];
+    VeinGbmCtx *ctx = gbm_lookup(gbm_id);
     if (!ctx) return;
-    g_gbms[gbm_id - 1u] = NULL;
+    uint32_t slot = (uint32_t)(gbm_id & 0xFFFFFFFFull) - 1u;
+    g_gbms[slot] = NULL;
     for (uint32_t i = 0; i < VEIN_MAX_GBM_BOS; i++) {
         if (ctx->bos[i].bo) {
             gbm_bo_destroy(ctx->bos[i].bo);
@@ -1915,7 +2217,41 @@ uint64_t vein_gbm_bo_create(
     memset(out_export, 0, sizeof(*out_export));
     for (uint32_t i = 0; i < VEIN_MAX_DMABUF_PLANES; i++) out_export->fds[i] = -1;
 
+    int nplanes = gbm_bo_get_plane_count(bo);
+    if (nplanes < 1 || nplanes > (int)VEIN_MAX_DMABUF_PLANES) {
+        gbm_bo_destroy(bo);
+        return 0u;
+    }
+
+    for (int i = 0; i < nplanes; i++) {
+        int fd = gbm_bo_get_fd_for_plane(bo, i);
+        uint32_t stride = gbm_bo_get_stride_for_plane(bo, i);
+        if (fd >= 0) {
+            int fflags = fcntl(fd, F_GETFD);
+            if (fflags < 0 || fcntl(fd, F_SETFD, fflags | FD_CLOEXEC) != 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+        if (fd < 0 || stride == 0u) {
+            if (fd >= 0) close(fd);
+            for (int j = 0; j < i; j++) {
+                if (out_export->fds[j] >= 0) close(out_export->fds[j]);
+                out_export->fds[j] = -1;
+            }
+            gbm_bo_destroy(bo);
+            memset(out_export, 0, sizeof(*out_export));
+            for (uint32_t j = 0; j < VEIN_MAX_DMABUF_PLANES; j++) out_export->fds[j] = -1;
+            return 0u;
+        }
+        out_export->fds[i] = (int32_t)fd;
+        out_export->strides[i] = stride;
+        out_export->offsets[i] = gbm_bo_get_offset(bo, i);
+    }
+
+    if (ctx->next_bo_id == 0u) ctx->next_bo_id = 1u;
     uint64_t handle = ctx->next_bo_id++;
+    if (ctx->next_bo_id == 0u) ctx->next_bo_id = 1u;
     ctx->bos[slot].id = handle;
     ctx->bos[slot].bo = bo;
 
@@ -1924,15 +2260,7 @@ uint64_t vein_gbm_bo_create(
     out_export->height = gbm_bo_get_height(bo);
     out_export->format = gbm_bo_get_format(bo);
     out_export->modifier = gbm_bo_get_modifier(bo);
-    int nplanes = gbm_bo_get_plane_count(bo);
-    if (nplanes < 0) nplanes = 0;
-    if (nplanes > (int)VEIN_MAX_DMABUF_PLANES) nplanes = (int)VEIN_MAX_DMABUF_PLANES;
     out_export->num_planes = (uint32_t)nplanes;
-    for (int i = 0; i < nplanes; i++) {
-        out_export->fds[i] = (int32_t)gbm_bo_get_fd_for_plane(bo, i);
-        out_export->strides[i] = gbm_bo_get_stride_for_plane(bo, i);
-        out_export->offsets[i] = gbm_bo_get_offset(bo, i);
-    }
     return handle;
 }
 
@@ -1997,11 +2325,22 @@ void vein_drm_syncobj_destroy(uint64_t drm_id, uint32_t handle) {
 int32_t vein_drm_syncobj_wait(uint64_t drm_id, uint32_t handle, uint64_t point, int64_t timeout_ms) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || ctx->fd < 0 || handle == 0u) return -1;
+    if (timeout_ms < 0) return -EINVAL;
     struct timespec ts;
     memset(&ts, 0, sizeof(ts));
     clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
-    int64_t deadline = timeout_ms > 0 ? (now_ns + timeout_ms * 1000000LL) : 0LL;
+    int64_t deadline = 0LL;
+    if (timeout_ms > 0) {
+        // Clamp timeout_ms before scaling to ns and saturate the addition
+        // against INT64_MAX so huge timeouts mean "effectively infinite".
+        int64_t max_ms = now_ns < 0 ? INT64_MAX / 1000000LL : (INT64_MAX - now_ns) / 1000000LL;
+        if (timeout_ms > max_ms) {
+            deadline = INT64_MAX;
+        } else {
+            deadline = now_ns + timeout_ms * 1000000LL;
+        }
+    }
     uint32_t h = handle;
     uint64_t p = point;
     int rc = drmSyncobjTimelineWait(
@@ -2014,8 +2353,8 @@ int32_t vein_drm_syncobj_wait(uint64_t drm_id, uint32_t handle, uint64_t point, 
         NULL
     );
     if (rc == 0) return 0;
-    if (errno == ETIME) return 1;
-    return -1;
+    if (rc == -ETIME || errno == ETIME) return 1;
+    return -(errno ? errno : EIO);
 }
 
 int32_t vein_drm_syncobj_wait_poll(uint64_t drm_id, uint32_t handle, uint64_t point) {
@@ -2033,8 +2372,8 @@ int32_t vein_drm_syncobj_wait_poll(uint64_t drm_id, uint32_t handle, uint64_t po
         NULL
     );
     if (rc == 0) return 1;
-    if (errno == ETIME) return 0;
-    return -(errno ? errno : EIO);
+    if (rc == -ETIME || (rc < 0 && errno == ETIME)) return 0;
+    return drm_neg_err(rc, errno);
 }
 
 int32_t vein_drm_syncobj_export_eventfd(uint64_t drm_id, uint32_t handle, uint64_t point) {

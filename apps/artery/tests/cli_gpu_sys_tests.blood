@@ -1,0 +1,513 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Consolidated pub-API tests for three artery subsystems:
+/// 1. `artery.parse_launch_options` CLI flags (backends, `=value` forms, bounds,
+///    missing values, unknown options, malformed durations, and log levels).
+/// 2. `artery.runtime_gpu_capture.redact_private_views_and_popups` (private views,
+///    extending child subsurfaces, and popups owned by private views vs public views).
+/// 3. `artery.sys` wrappers (pipe/socketpair round-trips, peercred, realpath,
+///    current user, self exe, and spawn_sh + try_wait_child reaping).
+/// Deliberately does not duplicate `--background-terminal` or `--wallpaper` tests.
+namespace artery.tests
+
+priv fn cgs_new_runtime() -> artery.runtime.ArteryRuntime
+    needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys }
+    fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-cli-gpu-sys",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 64u32,
+        fb_height: 64u32,
+        framebuffer: std.Vec.filled(64u64 * 64u64 * 4u64, 170u8),
+    }
+}
+
+priv fn cgs_destroy_runtime(move rt: artery.runtime.ArteryRuntime)
+    needs { vein.VeinSys, vein.loop.VeinLoopSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn cgs_pixel_is_black(fb: [u8], fw: i32, x: i32, y: i32) -> bool {
+    let off = (y.to_u64() * fw.to_u64() + x.to_u64()) * 4u64
+    fb[off] == 0u8 && fb[off + 1u64] == 0u8 && fb[off + 2u64] == 0u8 && fb[off + 3u64] == 255u8
+}
+
+priv fn cgs_pixel_is_bg(fb: [u8], fw: i32, x: i32, y: i32) -> bool {
+    let off = (y.to_u64() * fw.to_u64() + x.to_u64()) * 4u64
+    fb[off] == 170u8 && fb[off + 1u64] == 170u8 && fb[off + 2u64] == 170u8 && fb[off + 3u64] == 170u8
+}
+
+// ---- 1. CLI option parsing -------------------------------------------------
+
+test "cli launch options parse backend flags and explicit marker" {
+    let defaults = artery.parse_launch_options([])
+    assert defaults is .Ok(_)
+    if defaults is .Ok(o) {
+        assert o.backend == .Nested
+        assert !o.backend_explicit
+        assert o.width == 1920u32
+        assert o.height == 1080u32
+        assert o.log_level == .Info
+    }
+
+    let drm = artery.parse_launch_options(["--drm"])
+    assert drm is .Ok(_)
+    if drm is .Ok(o) {
+        assert o.backend == .Drm
+        assert o.backend_explicit
+    }
+
+    let nested = artery.parse_launch_options(["--nested"])
+    assert nested is .Ok(_)
+    if nested is .Ok(o) {
+        assert o.backend == .Nested
+        assert o.backend_explicit
+    }
+
+    let winit = artery.parse_launch_options(["--winit"])
+    assert winit is .Ok(_)
+    if winit is .Ok(o) {
+        assert o.backend == .Nested
+        assert o.backend_explicit
+    }
+
+    let headless = artery.parse_launch_options(["--headless"])
+    assert headless is .Ok(_)
+    if headless is .Ok(o) {
+        assert o.backend == .Headless
+        assert o.backend_explicit
+    }
+}
+
+test "cli launch options accept equals and space value forms" {
+    let eq = artery.parse_launch_options([
+        "--headless",
+        "--width=1280",
+        "--height=720",
+        "--config=/tmp/cgs.conf",
+        "--exit-after=5",
+        "--timeout=7",
+    ])
+    assert eq is .Ok(_)
+    if eq is .Ok(o) {
+        assert o.width == 1280u32
+        assert o.height == 720u32
+        assert o.config_path == .Some("/tmp/cgs.conf")
+        assert o.exit_after_secs == .Some(5u64)
+        assert o.timeout_secs == .Some(7u64)
+        assert o.backend == .Headless && o.backend_explicit
+    }
+
+    let spaced = artery.parse_launch_options(["--nested", "--width", "640", "--height", "480"])
+    assert spaced is .Ok(_)
+    if spaced is .Ok(o) {
+        assert o.width == 640u32
+        assert o.height == 480u32
+        assert o.backend == .Nested && o.backend_explicit
+    }
+}
+
+test "cli launch options enforce width and height bounds and numeric errors" {
+    // Valid edges: 1 and 32768 are accepted for both dimensions.
+    let wmin = artery.parse_launch_options(["--width", "1"])
+    assert wmin is .Ok(_)
+    if wmin is .Ok(o) {
+        assert o.width == 1u32
+    }
+    let wmax = artery.parse_launch_options(["--width=32768"])
+    assert wmax is .Ok(_)
+    if wmax is .Ok(o) {
+        assert o.width == 32768u32
+    }
+    let hmin = artery.parse_launch_options(["--height=1"])
+    assert hmin is .Ok(_)
+    if hmin is .Ok(o) {
+        assert o.height == 1u32
+    }
+    let hmax = artery.parse_launch_options(["--height", "32768"])
+    assert hmax is .Ok(_)
+    if hmax is .Ok(o) {
+        assert o.height == 32768u32
+    }
+
+    // Zero, one past max, non-numeric, and negative values are rejected.
+    assert artery.parse_launch_options(["--width=0"]) is .Err(_)
+    assert artery.parse_launch_options(["--width=32769"]) is .Err(_)
+    assert artery.parse_launch_options(["--width=abc"]) is .Err(_)
+    assert artery.parse_launch_options(["--width=-1"]) is .Err(_)
+    assert artery.parse_launch_options(["--height=0"]) is .Err(_)
+    assert artery.parse_launch_options(["--height=32769"]) is .Err(_)
+    assert artery.parse_launch_options(["--height", "nope"]) is .Err(_)
+    assert artery.parse_launch_options(["--height=-2"]) is .Err(_)
+}
+
+test "cli launch options reject missing values unknown flags and malformed durations" {
+    let miss_w = artery.parse_launch_options(["--width"])
+    assert miss_w is .Err(_)
+    if miss_w is .Err(msg) {
+        assert msg.contains("needs a value")
+    }
+    let miss_w_opt = artery.parse_launch_options(["--width", "--headless"])
+    assert miss_w_opt is .Err(_)
+    if miss_w_opt is .Err(msg) {
+        assert msg.contains("looks like another option")
+    }
+    assert artery.parse_launch_options(["--height"]) is .Err(_)
+    assert artery.parse_launch_options(["--config"]) is .Err(_)
+
+    let unk = artery.parse_launch_options(["--bogus"])
+    assert unk is .Err(_)
+    if unk is .Err(msg) {
+        assert msg.contains("unknown option")
+    }
+    assert artery.parse_launch_options(["--headless", "--no-such-flag=1"]) is .Err(_)
+
+    let bad_exit = artery.parse_launch_options(["--exit-after=nope"])
+    assert bad_exit is .Err(_)
+    if bad_exit is .Err(msg) {
+        assert msg.contains("invalid --exit-after")
+    }
+    assert artery.parse_launch_options(["--exit-after", "abc"]) is .Err(_)
+    assert artery.parse_launch_options(["--exit-after=-1"]) is .Err(_)
+    assert artery.parse_launch_options(["--exit-after"]) is .Err(_)
+
+    let bad_timeout = artery.parse_launch_options(["--timeout=xyz"])
+    assert bad_timeout is .Err(_)
+    if bad_timeout is .Err(msg) {
+        assert msg.contains("invalid --timeout")
+    }
+    assert artery.parse_launch_options(["--timeout", "-3"]) is .Err(_)
+}
+
+test "cli launch options parse debug and trace log levels" {
+    let dbg = artery.parse_launch_options(["--headless", "--debug"])
+    assert dbg is .Ok(_)
+    if dbg is .Ok(o) {
+        assert o.log_level == .Debug
+    }
+    let trc = artery.parse_launch_options(["--trace"])
+    assert trc is .Ok(_)
+    if trc is .Ok(o) {
+        assert o.log_level == .Trace
+    }
+    // Later flag wins when both are present.
+    let both = artery.parse_launch_options(["--debug", "--trace"])
+    assert both is .Ok(_)
+    if both is .Ok(o) {
+        assert o.log_level == .Trace
+    }
+}
+
+// ---- 2. GPU capture redaction ---------------------------------------------
+
+test "gpu capture redaction blacks private views subsurfaces and popups only" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        let rt = cgs_new_runtime()?
+        let state = artery.state.ArteryState.new(64u32, 64u32)
+
+        // Private mapped visible view (4,4 16x16) -> redacted.
+        let vid_private = add_placed_view(mut state, 101u64, "private", "Private", artery.state.views.Rect {
+            x: 4, y: 4, width: 16, height: 16,
+        }, false)
+        if state.views.find_index(vid_private) is .Some(idx) {
+            state.views.items[idx].capture_allowed = false
+        }
+
+        // Public mapped visible view (40,4 16x16) -> untouched.
+        let vid_public = add_placed_view(mut state, 102u64, "public", "Public", artery.state.views.Rect {
+            x: 40, y: 4, width: 16, height: 16,
+        }, false)
+        if state.views.find_index(vid_public) is .Some(idx) {
+            state.views.items[idx].capture_allowed = true
+        }
+
+        // Unmapped private view (4,30 10x10) -> skipped.
+        let vid_unmapped = add_placed_view(mut state, 103u64, "unmapped", "Unmapped", artery.state.views.Rect {
+            x: 4, y: 30, width: 10, height: 10,
+        }, false)
+        if state.views.find_index(vid_unmapped) is .Some(idx) {
+            state.views.items[idx].capture_allowed = false
+            state.views.items[idx].mapped = false
+        }
+
+        // Minimized private view (20,30 10x10) -> skipped.
+        let vid_min = add_placed_view(mut state, 104u64, "minimized", "Minimized", artery.state.views.Rect {
+            x: 20, y: 30, width: 10, height: 10,
+        }, false)
+        if state.views.find_index(vid_min) is .Some(idx) {
+            state.views.items[idx].capture_allowed = false
+            state.views.items[idx].minimized = true
+        }
+
+        // Invisible private view (36,30 10x10) -> skipped.
+        let vid_inv = add_placed_view(mut state, 105u64, "invisible", "Invisible", artery.state.views.Rect {
+            x: 36, y: 30, width: 10, height: 10,
+        }, false)
+        if state.views.find_index(vid_inv) is .Some(idx) {
+            state.views.items[idx].capture_allowed = false
+            state.views.items[idx].visible = false
+        }
+
+        // Extending child subsurface of the private view: positioned (20,20) relative
+        // to view origin (4,4) with size 12x10 -> redacted region (24,24)-(35,33).
+        assert rt.compositor.subcompositor.add_subsurface(9001u64, 201u64, 101u64)
+        rt.compositor.subcompositor.set_position(9001u64, 20i32, 20i32)
+        let _ = rt.compositor.subcompositor.apply_parent_commit(101u64)
+        rt.dmabuf_surface_dims.insert(201u64, (12u32, 10u32))
+
+        // XDG surface records mapping popup roots to view surfaces.
+        rt.handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+            obj_id: 7001u64,
+            surface_id: 101u64,
+            client_id: 1u64,
+            wm_base_id: 0u64,
+            window_id: 0u64,
+            pending_serial: 0u32,
+            acked_serial: 0u32,
+            sent_serials: [],
+            geometry: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
+            has_role: true,
+            role_obj_id: 0u64,
+            initial_configure_sent: false,
+        })
+        rt.handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+            obj_id: 7002u64,
+            surface_id: 102u64,
+            client_id: 1u64,
+            wm_base_id: 0u64,
+            window_id: 0u64,
+            pending_serial: 0u32,
+            acked_serial: 0u32,
+            sent_serials: [],
+            geometry: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
+            has_role: true,
+            role_obj_id: 0u64,
+            initial_configure_sent: false,
+        })
+
+        // Popup owned by private view at view+(20,2), size 10x8 -> (24,6)-(33,13) redacted.
+        rt.space.popups.popups.push(vein.desktop.Popup {
+            id: 8001u64,
+            surface_id: 301u64,
+            parent_surface_id: 7001u64,
+            positioner: vein.desktop.PositionerState.new(),
+            geometry: vein.desktop.Rect.new(20i32, 2i32, 10i32, 8i32),
+            grabbed: false,
+            grab_serial: 0u32,
+            mapped: true,
+        })
+        // Popup owned by public view at view+(2,2), size 8x8 -> untouched.
+        rt.space.popups.popups.push(vein.desktop.Popup {
+            id: 8002u64,
+            surface_id: 302u64,
+            parent_surface_id: 7002u64,
+            positioner: vein.desktop.PositionerState.new(),
+            geometry: vein.desktop.Rect.new(2i32, 2i32, 8i32, 8i32),
+            grabbed: false,
+            grab_serial: 0u32,
+            mapped: true,
+        })
+        // Unmapped popup owned by private view -> skipped.
+        rt.space.popups.popups.push(vein.desktop.Popup {
+            id: 8003u64,
+            surface_id: 303u64,
+            parent_surface_id: 7001u64,
+            positioner: vein.desktop.PositionerState.new(),
+            geometry: vein.desktop.Rect.new(34i32, 24i32, 6i32, 6i32),
+            grabbed: false,
+            grab_serial: 0u32,
+            mapped: false,
+        })
+
+        artery.runtime_gpu_capture.redact_private_views_and_popups(mut rt, state)
+
+        let fb = rt.framebuffer.view_of()
+        let fw = 64i32
+
+        // Private view interior black; pixels just outside stay background.
+        assert cgs_pixel_is_black(fb, fw, 5, 5)
+        assert cgs_pixel_is_black(fb, fw, 18, 18)
+        assert cgs_pixel_is_bg(fb, fw, 20, 5)
+
+        // Public view untouched.
+        assert cgs_pixel_is_bg(fb, fw, 42, 10)
+
+        // Unmapped, minimized, and invisible private views skipped.
+        assert cgs_pixel_is_bg(fb, fw, 7, 33)
+        assert cgs_pixel_is_bg(fb, fw, 23, 33)
+        assert cgs_pixel_is_bg(fb, fw, 39, 33)
+
+        // Child subsurface of private view redacted at its extended position.
+        assert cgs_pixel_is_black(fb, fw, 25, 25)
+        assert cgs_pixel_is_black(fb, fw, 35, 33)
+        assert cgs_pixel_is_bg(fb, fw, 36, 25)
+        assert cgs_pixel_is_bg(fb, fw, 24, 34)
+
+        // Private-owned popup redacted; public-owned and unmapped popups untouched.
+        assert cgs_pixel_is_black(fb, fw, 24, 6)
+        assert cgs_pixel_is_black(fb, fw, 33, 13)
+        assert cgs_pixel_is_bg(fb, fw, 23, 7)
+        assert cgs_pixel_is_bg(fb, fw, 34, 7)
+        assert cgs_pixel_is_bg(fb, fw, 44, 8)
+        assert cgs_pixel_is_bg(fb, fw, 40, 30)
+
+        cgs_destroy_runtime(move rt)
+    }
+}
+
+// ---- 3. artery.sys fd and process wrappers --------------------------------
+
+test "sys create_pipe is nonblocking round-trips bytes and closes both fds" {
+    provide { artery.sys.ArterySys } {
+        let pair = artery.sys.create_pipe()
+        assert pair is .Ok(_)
+        if pair is .Ok(fds) {
+            assert fds.a >= 0i32
+            assert fds.b >= 0i32
+            assert fds.a != fds.b
+
+            let payload = std.bytes.of_str("pipe-ok")
+            let raw = payload.view_of()
+            let wn = artery.sys.ArterySys.fd_write(fds.b, raw, raw.len())
+            assert wn == 7i64
+
+            let scratch: [u8; 16] = [0; 16]
+            let rn = artery.sys.ArterySys.fd_read(fds.a, mut scratch, 16u64)
+            assert rn == 7i64
+            assert scratch[0] == 112u8
+            assert scratch[3] == 101u8
+            assert scratch[6] == 107u8
+
+            // Empty nonblocking read returns -EAGAIN (-11).
+            let empty = artery.sys.ArterySys.fd_read(fds.a, mut scratch, 16u64)
+            assert empty == -11i64
+
+            assert artery.sys.ArterySys.fd_close(fds.a) == 0i32
+            assert artery.sys.ArterySys.fd_close(fds.b) == 0i32
+        }
+    }
+}
+
+test "sys create_socketpair round-trips peercred pid and closes both fds" {
+    provide { artery.sys.ArterySys } {
+        let sp = artery.sys.create_socketpair()
+        assert sp is .Ok(_)
+        if sp is .Ok(fds) {
+            assert fds.a >= 0i32
+            assert fds.b >= 0i32
+            assert fds.a != fds.b
+
+            let pid = artery.sys.ArterySys.getpid()
+            let euid = artery.sys.ArterySys.geteuid()
+            let cred_b = artery.sys.query_peercred(fds.b)
+            assert cred_b is .Some(_)
+            if cred_b is .Some(c) {
+                assert c.pid == pid
+                assert c.uid == euid
+            }
+            let cred_a = artery.sys.query_peercred(fds.a)
+            assert cred_a is .Some(_)
+            if cred_a is .Some(c) {
+                assert c.pid == pid
+            }
+            // Invalid fd has no peer credentials.
+            assert artery.sys.query_peercred(-1i32) is .None
+
+            let payload = std.bytes.of_str("sock-ok")
+            let raw = payload.view_of()
+            let wn = artery.sys.ArterySys.fd_write(fds.a, raw, raw.len())
+            assert wn == 7i64
+
+            let scratch: [u8; 16] = [0; 16]
+            let rn = artery.sys.ArterySys.fd_read(fds.b, mut scratch, 16u64)
+            assert rn == 7i64
+            assert scratch[0] == 115u8
+            assert scratch[6] == 107u8
+
+            assert artery.sys.ArterySys.fd_close(fds.a) == 0i32
+            assert artery.sys.ArterySys.fd_close(fds.b) == 0i32
+        }
+    }
+}
+
+test "sys resolve_realpath get_current_user and read_self_exe return existing paths" {
+    provide { artery.sys.ArterySys } {
+        let root = artery.sys.resolve_realpath("/")
+        assert root == .Some("/")
+        assert artery.sys.resolve_realpath("") is .None
+        assert artery.sys.resolve_realpath("/artery-cgs-missing-path-xyz") is .None
+
+        let tmp = artery.sys.resolve_realpath("/tmp")
+        assert tmp is .Some(_)
+        if tmp is .Some(tp) {
+            assert !tp.is_empty()
+            assert tp.starts_with("/")
+        }
+
+        let user = artery.sys.get_current_user()
+        assert user is .Some(_)
+        if user is .Some(name) {
+            assert !name.is_empty()
+        }
+
+        let exe = artery.sys.read_self_exe()
+        assert exe is .Some(_)
+        if exe is .Some(p) {
+            assert !p.is_empty()
+            assert p.starts_with("/")
+            assert artery.sys.resolve_realpath(p) == .Some(p)
+        }
+    }
+}
+
+test "sys spawn_sh reaps true and nonzero children through try_wait_child" {
+    provide { artery.sys.ArterySys } {
+        assert artery.sys.spawn_sh("") is .Err(_)
+
+        let true_res = artery.sys.spawn_sh("true")
+        assert true_res is .Ok(_)
+        if true_res is .Ok(pid) {
+            assert pid > 0i32
+            let state = 0i32
+            let status = 0i32
+            let deadline = artery.sys.ArterySys.monotonic_ns() + 5_000_000_000u64
+            loop {
+                let (rc, st) = artery.sys.try_wait_child(pid)
+                state = rc
+                status = st
+                if rc != 0i32 { break }
+                if artery.sys.ArterySys.monotonic_ns() >= deadline { break }
+                artery.sys.ArterySys.sleep_ms(10u32)
+            }
+            assert state == 1i32
+            assert status == 0i32
+        }
+
+        let err_res = artery.sys.spawn_sh("exit 7")
+        assert err_res is .Ok(_)
+        if err_res is .Ok(pid) {
+            assert pid > 0i32
+            let state = 0i32
+            let status = 0i32
+            let deadline = artery.sys.ArterySys.monotonic_ns() + 5_000_000_000u64
+            loop {
+                let (rc, st) = artery.sys.try_wait_child(pid)
+                state = rc
+                status = st
+                if rc != 0i32 { break }
+                if artery.sys.ArterySys.monotonic_ns() >= deadline { break }
+                artery.sys.ArterySys.sleep_ms(10u32)
+            }
+            assert state == 1i32
+            assert status == 7i32
+        }
+    }
+}

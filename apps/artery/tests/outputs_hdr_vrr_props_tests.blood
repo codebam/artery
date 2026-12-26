@@ -1,0 +1,826 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit and property tests for `apps/artery/state/outputs.blood`:
+/// VRR mode parsing/effective policy, auto-HDR backoff and planning,
+/// gamma temperature clamping, OutputManager mutators/mirror accounting,
+/// dynamic VRR selection, and provisional revert deadlines.
+namespace artery.tests
+
+priv fn ohv_full_rect() -> artery.state.views.Rect {
+    artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+}
+
+priv fn ohv_output(name: str) -> artery.state.outputs.OutputInfo {
+    artery.state.outputs.OutputInfo {
+        name: name.clone(),
+        width: 1920u32,
+        height: 1080u32,
+        enabled: true,
+        hdr_capable: true,
+    }
+}
+
+priv fn ohv_hdr_view(id: u32, rect: artery.state.views.Rect) -> artery.state.views.View {
+    artery.state.views.View {
+        id,
+        mapped: true,
+        placed: true,
+        visible: true,
+        acked_fullscreen: true,
+        is_hdr_content: true,
+        box_rect: rect,
+    }
+}
+
+priv fn ohv_vrr_view(id: u32, rect: artery.state.views.Rect, content: str) -> artery.state.views.View {
+    artery.state.views.View {
+        id,
+        mapped: true,
+        placed: true,
+        visible: true,
+        acked_fullscreen: true,
+        content: content.clone(),
+        box_rect: rect,
+    }
+}
+
+priv fn ohv_tracked(name: str, id: u32) -> Map<str, u32> {
+    let m: Map<str, u32> = Map.new()
+    m.insert(name.clone(), id)
+    m
+}
+
+priv fn ohv_plan_one(
+    view: artery.state.views.View,
+    outs: [artery.state.outputs.OutputInfo],
+    tracked: Map<str, u32>,
+) -> artery.state.outputs.AutoHdrPlan {
+    let views: Vec<artery.state.views.View> = []
+    views.push(view.clone())
+    artery.state.outputs.plan_auto_hdr(true, views.view_of(), outs, tracked)
+}
+
+priv fn ohv_desired_single(
+    mode: artery.state.outputs.VrrMode,
+    view: artery.state.views.View,
+) -> bool {
+    let mgr = artery.state.outputs.OutputManager.new(1920u32, 1080u32)
+    mgr.list[0].vrr = mode
+    let views: Vec<artery.state.views.View> = []
+    views.push(view.clone())
+    mgr.desired_vrr("HEADLESS-1", views.view_of())
+}
+
+test "outputs_hdr_vrr VrrMode from_str wire_name round-trips and aliases" {
+    let modes: Vec<artery.state.outputs.VrrMode> = [.Off, .Always, .Fullscreen, .GameOrVideo]
+    for i in 0..modes.len() {
+        let m = modes[i]
+        let wire = artery.state.outputs.VrrMode.wire_name(m)
+        assert !wire.is_empty()
+        assert artery.state.outputs.VrrMode.from_str(wire) == m
+    }
+    assert artery.state.outputs.VrrMode.wire_name(.Off) == "off"
+    assert artery.state.outputs.VrrMode.wire_name(.Always) == "always"
+    assert artery.state.outputs.VrrMode.wire_name(.Fullscreen) == "fullscreen"
+    assert artery.state.outputs.VrrMode.wire_name(.GameOrVideo) == "game-or-video"
+
+    assert artery.state.outputs.VrrMode.from_str("off") == .Off
+    assert artery.state.outputs.VrrMode.from_str("always") == .Always
+    assert artery.state.outputs.VrrMode.from_str("fullscreen") == .Fullscreen
+    assert artery.state.outputs.VrrMode.from_str("game-or-video") == .GameOrVideo
+    assert artery.state.outputs.VrrMode.from_str("on") == .Always
+    assert artery.state.outputs.VrrMode.from_str("true") == .Always
+    assert artery.state.outputs.VrrMode.from_str("1") == .Always
+    assert artery.state.outputs.VrrMode.from_str("2") == .Fullscreen
+    assert artery.state.outputs.VrrMode.from_str("game_or_video") == .GameOrVideo
+    assert artery.state.outputs.VrrMode.from_str("auto") == .GameOrVideo
+    assert artery.state.outputs.VrrMode.from_str("3") == .GameOrVideo
+    assert artery.state.outputs.VrrMode.from_str("") == .Off
+    assert artery.state.outputs.VrrMode.from_str("bogus") == .Off
+
+    let off = artery.state.outputs.VrrMode.Off
+    let always = artery.state.outputs.VrrMode.Always
+    let fullscreen = artery.state.outputs.VrrMode.Fullscreen
+    let game_or_video = artery.state.outputs.VrrMode.GameOrVideo
+    assert !off.is_enabled()
+    assert always.is_enabled()
+    assert fullscreen.is_enabled()
+    assert game_or_video.is_enabled()
+}
+
+test "outputs_hdr_vrr vrr_effective full truth table" {
+    // Off is never effective.
+    assert !artery.state.outputs.vrr_effective(.Off, false, false)
+    assert !artery.state.outputs.vrr_effective(.Off, false, true)
+    assert !artery.state.outputs.vrr_effective(.Off, true, false)
+    assert !artery.state.outputs.vrr_effective(.Off, true, true)
+    // Always is always effective.
+    assert artery.state.outputs.vrr_effective(.Always, false, false)
+    assert artery.state.outputs.vrr_effective(.Always, false, true)
+    assert artery.state.outputs.vrr_effective(.Always, true, false)
+    assert artery.state.outputs.vrr_effective(.Always, true, true)
+    // Fullscreen depends only on fullscreen coverage.
+    assert !artery.state.outputs.vrr_effective(.Fullscreen, false, false)
+    assert !artery.state.outputs.vrr_effective(.Fullscreen, false, true)
+    assert artery.state.outputs.vrr_effective(.Fullscreen, true, false)
+    assert artery.state.outputs.vrr_effective(.Fullscreen, true, true)
+    // GameOrVideo needs both fullscreen and game/video content.
+    assert !artery.state.outputs.vrr_effective(.GameOrVideo, false, false)
+    assert !artery.state.outputs.vrr_effective(.GameOrVideo, false, true)
+    assert !artery.state.outputs.vrr_effective(.GameOrVideo, true, false)
+    assert artery.state.outputs.vrr_effective(.GameOrVideo, true, true)
+}
+
+test "outputs_hdr_vrr auto_hdr_retry_delay_ms monotonic exponential cap" {
+    assert artery.state.outputs.AUTO_HDR_MAX_RETRIES == 8u32
+    assert artery.state.outputs.AUTO_HDR_RETRY_MAX_MS == 4000u64
+
+    let prev: u64 = 0u64
+    for attempt in 0..artery.state.outputs.AUTO_HDR_MAX_RETRIES {
+        let shift = if attempt < 4u32 { attempt } else { 4u32 }
+        let raw: u64 = 250u64 * (1u64 << shift)
+        let expected = std.num.min(raw, artery.state.outputs.AUTO_HDR_RETRY_MAX_MS)
+        match artery.state.outputs.auto_hdr_retry_delay_ms(attempt) {
+            .Some(delay) => {
+                assert delay == expected
+                assert delay >= prev
+                assert delay <= artery.state.outputs.AUTO_HDR_RETRY_MAX_MS
+                prev = delay
+            }
+            .None => assert false
+        }
+    }
+
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(0u32) == .Some(250u64)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(1u32) == .Some(500u64)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(2u32) == .Some(1000u64)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(3u32) == .Some(2000u64)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(4u32) == .Some(4000u64)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(5u32) == .Some(4000u64)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(6u32) == .Some(4000u64)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(7u32) == .Some(4000u64)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(7u32) == .Some(artery.state.outputs.AUTO_HDR_RETRY_MAX_MS)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(8u32) == .None
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(9u32) == .None
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(100u32) == .None
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(4294967295u32) == .None
+}
+
+test "outputs_hdr_vrr clamp_gamma_temp bounds and non-finite" {
+    assert artery.state.outputs.clamp_gamma_temp(0.0) == 1000.0
+    assert artery.state.outputs.clamp_gamma_temp(-1.0) == 1000.0
+    assert artery.state.outputs.clamp_gamma_temp(999.999) == 1000.0
+    assert artery.state.outputs.clamp_gamma_temp(1000.0) == 1000.0
+    assert artery.state.outputs.clamp_gamma_temp(1000.5) == 1000.5
+    assert artery.state.outputs.clamp_gamma_temp(6500.0) == 6500.0
+    assert artery.state.outputs.clamp_gamma_temp(25000.0) == 25000.0
+    assert artery.state.outputs.clamp_gamma_temp(25000.5) == 25000.0
+    assert artery.state.outputs.clamp_gamma_temp(99999.0) == 25000.0
+    assert artery.state.outputs.clamp_gamma_temp(100000.0) == 25000.0
+
+    let nan = std.f64.from_bits(0x7ff8000000000000u64)
+    let pos_inf = std.f64.from_bits(0x7ff0000000000000u64)
+    let neg_inf = std.f64.from_bits(0xfff0000000000000u64)
+    assert nan.is_nan()
+    assert artery.state.outputs.clamp_gamma_temp(nan) == 6500.0
+    assert artery.state.outputs.clamp_gamma_temp(pos_inf) == 25000.0
+    assert artery.state.outputs.clamp_gamma_temp(neg_inf) == 1000.0
+
+    // Property sweep: in-range samples are identity, out-of-range clamp to bounds.
+    let samples: Vec<f64> = [
+        0.0, 500.0, 999.0, 1000.0, 1500.0, 6500.0, 10000.0,
+        24999.0, 25000.0, 25001.0, 40000.0,
+    ]
+    for i in 0..samples.len() {
+        let k = samples[i]
+        let got = artery.state.outputs.clamp_gamma_temp(k)
+        let want = if k < 1000.0 { 1000.0 } else if k > 25000.0 { 25000.0 } else { k }
+        assert got == want
+        assert got >= 1000.0
+        assert got <= 25000.0
+    }
+}
+
+test "outputs_hdr_vrr OutputManager active_name fallbacks" {
+    let empty = artery.state.outputs.OutputManager {}
+    assert empty.list.is_empty()
+    assert empty.active_name() == .None
+    assert empty.enabled_count() == 0u64
+
+    let mgr = artery.state.outputs.OutputManager {}
+    let a = artery.state.outputs.OutputInfo { name: "A", active: false, primary: false }
+    let b = artery.state.outputs.OutputInfo { name: "B", active: false, primary: false }
+    mgr.list.push(move a)
+    mgr.list.push(move b)
+    // No active and no primary: first output wins.
+    assert mgr.active_name() == .Some("A")
+    // Primary fallback when none active.
+    mgr.list[1].primary = true
+    assert mgr.active_name() == .Some("B")
+    // Active takes precedence over primary even when later in list.
+    mgr.list[0].primary = true
+    mgr.list[1].active = true
+    assert mgr.active_name() == .Some("B")
+    // Clearing active falls back to first primary.
+    mgr.list[1].active = false
+    assert mgr.active_name() == .Some("A")
+}
+
+test "outputs_hdr_vrr OutputManager set_active power vrr hdr mutators" {
+    let mgr = artery.state.outputs.OutputManager.new(1920u32, 1080u32)
+    assert mgr.list.len() == 1u64
+    assert mgr.list[0].name == "HEADLESS-1"
+    assert mgr.list[0].active
+    assert mgr.list[0].primary
+    assert mgr.list[0].enabled
+    assert mgr.list[0].power
+    assert mgr.list[0].vrr == .Off
+    assert !mgr.list[0].hdr
+    assert mgr.list[0].gamma_temp == 6500.0
+    assert mgr.active_name() == .Some("HEADLESS-1")
+
+    mgr.list.push(ohv_output("DP-1"))
+    assert mgr.list.len() == 2u64
+    assert mgr.active_name() == .Some("HEADLESS-1")
+
+    assert mgr.set_active("DP-1")
+    assert !mgr.list[0].active
+    assert !mgr.list[0].primary
+    assert mgr.list[1].active
+    assert mgr.list[1].primary
+    assert mgr.active_name() == .Some("DP-1")
+    // Unknown output returns false and leaves flags untouched.
+    assert !mgr.set_active("NOPE")
+    assert mgr.active_name() == .Some("DP-1")
+    assert mgr.list[1].active
+    assert mgr.list[1].primary
+    assert !mgr.list[0].active
+
+    assert mgr.set_power("DP-1", false)
+    assert !mgr.list[1].power
+    assert mgr.list[0].power
+    assert !mgr.set_power("NOPE", false)
+    assert mgr.set_power("DP-1", true)
+    assert mgr.list[1].power
+
+    assert mgr.set_vrr("DP-1", .GameOrVideo)
+    assert mgr.list[1].vrr == .GameOrVideo
+    assert !mgr.set_vrr("NOPE", .Always)
+    assert mgr.list[1].vrr == .GameOrVideo
+
+    assert mgr.set_hdr("DP-1", true)
+    assert mgr.list[1].hdr
+    assert !mgr.set_hdr("NOPE", true)
+    assert mgr.list[1].hdr
+    assert mgr.set_hdr("DP-1", false)
+    assert !mgr.list[1].hdr
+}
+
+test "outputs_hdr_vrr OutputManager set_gamma_temp clamps and propagates" {
+    let mgr = artery.state.outputs.OutputManager.new(1920u32, 1080u32)
+    mgr.list.push(ohv_output("DP-1"))
+
+    let got = mgr.set_gamma_temp(500.0)
+    assert got == 1000.0
+    assert mgr.gamma_temp == 1000.0
+    assert mgr.list[0].gamma_temp == 1000.0
+    assert mgr.list[1].gamma_temp == 1000.0
+
+    let got2 = mgr.set_gamma_temp(9000.5)
+    assert got2 == 9000.5
+    assert mgr.gamma_temp == 9000.5
+    assert mgr.list[0].gamma_temp == 9000.5
+    assert mgr.list[1].gamma_temp == 9000.5
+
+    let got3 = mgr.set_gamma_temp(99999.0)
+    assert got3 == 25000.0
+    assert mgr.gamma_temp == 25000.0
+    assert mgr.list[0].gamma_temp == 25000.0
+    assert mgr.list[1].gamma_temp == 25000.0
+
+    let nan = std.f64.from_bits(0x7ff8000000000000u64)
+    let got4 = mgr.set_gamma_temp(nan)
+    assert got4 == 6500.0
+    assert mgr.gamma_temp == 6500.0
+    assert mgr.list[0].gamma_temp == 6500.0
+    assert mgr.list[1].gamma_temp == 6500.0
+}
+
+test "outputs_hdr_vrr OutputManager enabled_count excludes mirrors and disabled" {
+    let mgr = artery.state.outputs.OutputManager.new(1920u32, 1080u32)
+    assert mgr.enabled_count() == 1u64
+    mgr.list.push(ohv_output("DP-1"))
+    assert mgr.enabled_count() == 2u64
+
+    let mirror = artery.state.outputs.OutputInfo {
+        name: "DP-1-MIRROR",
+        enabled: true,
+        mirror_of: .Some("HEADLESS-1"),
+    }
+    mgr.list.push(move mirror)
+    assert mgr.list.len() == 3u64
+    assert mgr.enabled_count() == 2u64
+
+    mgr.list[1].enabled = false
+    assert mgr.enabled_count() == 1u64
+    mgr.list[0].enabled = false
+    assert mgr.enabled_count() == 0u64
+    // Mirror stays excluded even when enabled toggles.
+    mgr.list[0].enabled = true
+    assert mgr.enabled_count() == 1u64
+    mgr.list[2].enabled = false
+    mgr.list[2].enabled = true
+    assert mgr.enabled_count() == 1u64
+}
+
+test "outputs_hdr_vrr plan_auto_hdr engage adopt release and stable ownership" {
+    let outs: Vec<artery.state.outputs.OutputInfo> = []
+    let o = ohv_output("HEADLESS-1")
+    outs.push(move o)
+    let views: Vec<artery.state.views.View> = []
+    let v = ohv_hdr_view(7u32, ohv_full_rect())
+    views.push(move v)
+    let empty_tracked: Map<str, u32> = Map.new()
+
+    // Fresh HDR-capable output: engage and record view id.
+    let p_engage = artery.state.outputs.plan_auto_hdr(
+        true, views.view_of(), outs.view_of(), empty_tracked)
+    assert p_engage.release.is_empty()
+    assert p_engage.adopt.is_empty()
+    assert p_engage.engage.len() == 1u64
+    assert p_engage.engage[0].0 == "HEADLESS-1"
+    assert p_engage.engage[0].1 == 7u32
+
+    // User-enabled HDR is not claimed by auto-HDR engage.
+    outs[0].hdr = true
+    let p_user_hdr = artery.state.outputs.plan_auto_hdr(
+        true, views.view_of(), outs.view_of(), empty_tracked)
+    assert p_user_hdr.release.is_empty()
+    assert p_user_hdr.adopt.is_empty()
+    assert p_user_hdr.engage.is_empty()
+    outs[0].hdr = false
+
+    // Different recorded owner: adopt instead of re-engaging.
+    let tracked_other = ohv_tracked("HEADLESS-1", 3u32)
+    let p_adopt = artery.state.outputs.plan_auto_hdr(
+        true, views.view_of(), outs.view_of(), tracked_other)
+    assert p_adopt.release.is_empty()
+    assert p_adopt.engage.is_empty()
+    assert p_adopt.adopt.len() == 1u64
+    assert p_adopt.adopt[0].0 == "HEADLESS-1"
+    assert p_adopt.adopt[0].1 == 7u32
+
+    // Same recorded owner and still wanted: no transition.
+    let tracked_same = ohv_tracked("HEADLESS-1", 7u32)
+    let p_same = artery.state.outputs.plan_auto_hdr(
+        true, views.view_of(), outs.view_of(), tracked_same)
+    assert p_same.release.is_empty()
+    assert p_same.adopt.is_empty()
+    assert p_same.engage.is_empty()
+
+    // Disabling auto-HDR releases all compositor-owned outputs.
+    let p_disabled = artery.state.outputs.plan_auto_hdr(
+        false, views.view_of(), outs.view_of(), tracked_same)
+    assert p_disabled.release.len() == 1u64
+    assert p_disabled.release[0] == "HEADLESS-1"
+    assert p_disabled.adopt.is_empty()
+    assert p_disabled.engage.is_empty()
+
+    // Stale tracking for an output that no longer wants HDR is released selectively.
+    let tracked_mixed: Map<str, u32> = Map.new()
+    tracked_mixed.insert("HEADLESS-1", 7u32)
+    tracked_mixed.insert("GHOST-1", 2u32)
+    let p_mixed = artery.state.outputs.plan_auto_hdr(
+        true, views.view_of(), outs.view_of(), tracked_mixed)
+    assert p_mixed.release.len() == 1u64
+    assert p_mixed.release[0] == "GHOST-1"
+    assert p_mixed.adopt.is_empty()
+    assert p_mixed.engage.is_empty()
+}
+
+test "outputs_hdr_vrr plan_auto_hdr eligibility and capability filters" {
+    let outs: Vec<artery.state.outputs.OutputInfo> = []
+    let o = ohv_output("HEADLESS-1")
+    outs.push(move o)
+    let tracked = ohv_tracked("HEADLESS-1", 7u32)
+
+    // No views: tracked ownership is released.
+    let no_views: Vec<artery.state.views.View> = []
+    let p_none = artery.state.outputs.plan_auto_hdr(
+        true, no_views.view_of(), outs.view_of(), tracked)
+    assert p_none.release.len() == 1u64
+    assert p_none.release[0] == "HEADLESS-1"
+    assert p_none.adopt.is_empty()
+    assert p_none.engage.is_empty()
+
+    // Unmapped view is ignored.
+    let v_unmapped = ohv_hdr_view(7u32, ohv_full_rect())
+    v_unmapped.mapped = false
+    let p_unmapped = ohv_plan_one(v_unmapped, outs.view_of(), tracked)
+    assert p_unmapped.release.len() == 1u64
+    assert p_unmapped.adopt.is_empty()
+    assert p_unmapped.engage.is_empty()
+
+    // Hidden view is ignored.
+    let v_hidden = ohv_hdr_view(7u32, ohv_full_rect())
+    v_hidden.visible = false
+    let p_hidden = ohv_plan_one(v_hidden, outs.view_of(), tracked)
+    assert p_hidden.release.len() == 1u64
+    assert p_hidden.adopt.is_empty()
+    assert p_hidden.engage.is_empty()
+
+    // Minimized view is ignored.
+    let v_min = ohv_hdr_view(7u32, ohv_full_rect())
+    v_min.minimized = true
+    let p_min = ohv_plan_one(v_min, outs.view_of(), tracked)
+    assert p_min.release.len() == 1u64
+    assert p_min.adopt.is_empty()
+    assert p_min.engage.is_empty()
+
+    // Not acknowledged fullscreen is ignored.
+    let v_not_fs = ohv_hdr_view(7u32, ohv_full_rect())
+    v_not_fs.acked_fullscreen = false
+    let p_not_fs = ohv_plan_one(v_not_fs, outs.view_of(), tracked)
+    assert p_not_fs.release.len() == 1u64
+    assert p_not_fs.adopt.is_empty()
+    assert p_not_fs.engage.is_empty()
+
+    // Non-HDR content is ignored.
+    let v_not_hdr = ohv_hdr_view(7u32, ohv_full_rect())
+    v_not_hdr.is_hdr_content = false
+    let p_not_hdr = ohv_plan_one(v_not_hdr, outs.view_of(), tracked)
+    assert p_not_hdr.release.len() == 1u64
+    assert p_not_hdr.adopt.is_empty()
+    assert p_not_hdr.engage.is_empty()
+
+    // Window rule opting out of auto-HDR is ignored.
+    let v_rule = ohv_hdr_view(7u32, ohv_full_rect())
+    v_rule.rule_no_auto_hdr = true
+    let p_rule = ohv_plan_one(v_rule, outs.view_of(), tracked)
+    assert p_rule.release.len() == 1u64
+    assert p_rule.adopt.is_empty()
+    assert p_rule.engage.is_empty()
+
+    // Output with hdr_capable == false cannot be engaged or retained.
+    let outs_incapable: Vec<artery.state.outputs.OutputInfo> = []
+    let o_incapable = ohv_output("HEADLESS-1")
+    o_incapable.hdr_capable = false
+    outs_incapable.push(move o_incapable)
+    let v_ok = ohv_hdr_view(7u32, ohv_full_rect())
+    let p_incapable = ohv_plan_one(v_ok, outs_incapable.view_of(), tracked)
+    assert p_incapable.release.len() == 1u64
+    assert p_incapable.release[0] == "HEADLESS-1"
+    assert p_incapable.adopt.is_empty()
+    assert p_incapable.engage.is_empty()
+    let p_incapable_new = ohv_plan_one(v_ok, outs_incapable.view_of(), Map.new())
+    assert p_incapable_new.release.is_empty()
+    assert p_incapable_new.adopt.is_empty()
+    assert p_incapable_new.engage.is_empty()
+
+    // Disabled output cannot be engaged, even when hdr_capable.
+    let outs_disabled: Vec<artery.state.outputs.OutputInfo> = []
+    let o_disabled = ohv_output("HEADLESS-1")
+    o_disabled.enabled = false
+    outs_disabled.push(move o_disabled)
+    let p_disabled_out = ohv_plan_one(v_ok, outs_disabled.view_of(), tracked)
+    assert p_disabled_out.release.len() == 1u64
+    assert p_disabled_out.adopt.is_empty()
+    assert p_disabled_out.engage.is_empty()
+    let p_disabled_new = ohv_plan_one(v_ok, outs_disabled.view_of(), Map.new())
+    assert p_disabled_new.release.is_empty()
+    assert p_disabled_new.adopt.is_empty()
+    assert p_disabled_new.engage.is_empty()
+}
+
+test "outputs_hdr_vrr plan_auto_hdr scaled fullscreen preservation and multi-output" {
+    let outs: Vec<artery.state.outputs.OutputInfo> = []
+    let o = ohv_output("HEADLESS-1")
+    outs.push(move o)
+    let tracked_same = ohv_tracked("HEADLESS-1", 7u32)
+
+    // Scaled thumbnail does not cover output geometry; preserve prior owner.
+    let v_scaled = ohv_hdr_view(7u32, artery.state.views.Rect { x: 0, y: 0, width: 960, height: 540 })
+    v_scaled.scale = 2.0
+    let p_preserve = ohv_plan_one(v_scaled, outs.view_of(), tracked_same)
+    assert p_preserve.release.is_empty()
+    assert p_preserve.adopt.is_empty()
+    assert p_preserve.engage.is_empty()
+
+    // Scaled view whose tracked owner differs from its id is not preserved.
+    let tracked_old = ohv_tracked("HEADLESS-1", 3u32)
+    let v_scaled_mismatch = ohv_hdr_view(7u32, artery.state.views.Rect { x: 0, y: 0, width: 960, height: 540 })
+    v_scaled_mismatch.scale = 2.0
+    let p_scaled_mismatch = ohv_plan_one(v_scaled_mismatch, outs.view_of(), tracked_old)
+    assert p_scaled_mismatch.release.len() == 1u64
+    assert p_scaled_mismatch.release[0] == "HEADLESS-1"
+    assert p_scaled_mismatch.adopt.is_empty()
+    assert p_scaled_mismatch.engage.is_empty()
+
+    // Scaled view without prior tracking does not engage a fresh output.
+    let v_scaled_untracked = ohv_hdr_view(7u32, artery.state.views.Rect { x: 0, y: 0, width: 960, height: 540 })
+    v_scaled_untracked.scale = 2.0
+    let p_scaled_none = ohv_plan_one(v_scaled_untracked, outs.view_of(), Map.new())
+    assert p_scaled_none.release.is_empty()
+    assert p_scaled_none.adopt.is_empty()
+    assert p_scaled_none.engage.is_empty()
+
+    // Two outputs: adopt one tracked owner and engage the untracked one.
+    let outs2: Vec<artery.state.outputs.OutputInfo> = []
+    let o1 = artery.state.outputs.OutputInfo {
+        name: "DP-1", width: 1920u32, height: 1080u32, x: 0, y: 0,
+        enabled: true, hdr_capable: true,
+    }
+    let o2 = artery.state.outputs.OutputInfo {
+        name: "DP-2", width: 1920u32, height: 1080u32, x: 1920, y: 0,
+        enabled: true, hdr_capable: true,
+    }
+    outs2.push(move o1)
+    outs2.push(move o2)
+    let views2: Vec<artery.state.views.View> = []
+    let v_left = ohv_hdr_view(11u32, artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 })
+    let v_right = ohv_hdr_view(22u32, artery.state.views.Rect { x: 1920, y: 0, width: 1920, height: 1080 })
+    views2.push(move v_left)
+    views2.push(move v_right)
+    let tracked2 = ohv_tracked("DP-1", 99u32)
+    let p_multi = artery.state.outputs.plan_auto_hdr(
+        true, views2.view_of(), outs2.view_of(), tracked2)
+    assert p_multi.release.is_empty()
+    assert p_multi.adopt.len() == 1u64
+    assert p_multi.adopt[0].0 == "DP-1"
+    assert p_multi.adopt[0].1 == 11u32
+    assert p_multi.engage.len() == 1u64
+    assert p_multi.engage[0].0 == "DP-2"
+    assert p_multi.engage[0].1 == 22u32
+}
+
+test "outputs_hdr_vrr desired_vrr off always and unknown output" {
+    let mgr = artery.state.outputs.OutputManager.new(1920u32, 1080u32)
+    let no_views: Vec<artery.state.views.View> = []
+    assert !mgr.desired_vrr("NOPE", no_views.view_of())
+
+    assert mgr.set_vrr("HEADLESS-1", .Off)
+    assert !mgr.desired_vrr("HEADLESS-1", no_views.view_of())
+    assert mgr.set_vrr("HEADLESS-1", .Always)
+    assert mgr.desired_vrr("HEADLESS-1", no_views.view_of())
+
+    // Always ignores even hidden game views.
+    let views: Vec<artery.state.views.View> = []
+    let v = ohv_vrr_view(1u32, ohv_full_rect(), "game")
+    v.visible = false
+    views.push(move v)
+    assert mgr.desired_vrr("HEADLESS-1", views.view_of())
+
+    // Off ignores a fullscreen game view.
+    assert mgr.set_vrr("HEADLESS-1", .Off)
+    let views2: Vec<artery.state.views.View> = []
+    let v2 = ohv_vrr_view(2u32, ohv_full_rect(), "game")
+    views2.push(move v2)
+    assert !mgr.desired_vrr("HEADLESS-1", views2.view_of())
+    assert !mgr.desired_vrr("UNKNOWN-0", views2.view_of())
+}
+
+test "outputs_hdr_vrr desired_vrr fullscreen game_or_video filters and multi-view" {
+    // Fullscreen mode: fullscreen non-game view covering output triggers.
+    let full = ohv_full_rect()
+    let fs_plain = ohv_vrr_view(1u32, full, "")
+    assert ohv_desired_single(.Fullscreen, fs_plain)
+    assert !ohv_desired_single(.GameOrVideo, fs_plain)
+
+    // Fullscreen game/video content triggers both modes.
+    let fs_game = ohv_vrr_view(2u32, full, "game")
+    assert ohv_desired_single(.Fullscreen, fs_game)
+    assert ohv_desired_single(.GameOrVideo, fs_game)
+    let fs_video = ohv_vrr_view(3u32, full, "video")
+    assert ohv_desired_single(.Fullscreen, fs_video)
+    assert ohv_desired_single(.GameOrVideo, fs_video)
+
+    // Non-fullscreen game view does not trigger either mode.
+    let non_fs_game = ohv_vrr_view(4u32, full, "game")
+    non_fs_game.acked_fullscreen = false
+    assert !ohv_desired_single(.Fullscreen, non_fs_game)
+    assert !ohv_desired_single(.GameOrVideo, non_fs_game)
+
+    // Hidden, minimized, and unmapped views are ignored.
+    let hidden = ohv_vrr_view(5u32, full, "game")
+    hidden.visible = false
+    assert !ohv_desired_single(.Fullscreen, hidden)
+    assert !ohv_desired_single(.GameOrVideo, hidden)
+    let minimized = ohv_vrr_view(6u32, full, "game")
+    minimized.minimized = true
+    assert !ohv_desired_single(.Fullscreen, minimized)
+    assert !ohv_desired_single(.GameOrVideo, minimized)
+    let unmapped = ohv_vrr_view(7u32, full, "game")
+    unmapped.mapped = false
+    assert !ohv_desired_single(.Fullscreen, unmapped)
+    assert !ohv_desired_single(.GameOrVideo, unmapped)
+
+    // Off-output (unplaced/degenerate) geometry never intersects the output.
+    let off_output = ohv_vrr_view(8u32, artery.state.views.Rect { x: 3000, y: 0, width: 1920, height: 1080 }, "game")
+    assert !ohv_desired_single(.Fullscreen, off_output)
+    assert !ohv_desired_single(.GameOrVideo, off_output)
+    let zero_rect = ohv_vrr_view(9u32, artery.state.views.Rect { x: 0, y: 0, width: 0, height: 0 }, "game")
+    assert !ohv_desired_single(.Fullscreen, zero_rect)
+    assert !ohv_desired_single(.GameOrVideo, zero_rect)
+
+    // Partial coverage intersects but does not cover output fullscreen.
+    let partial = ohv_vrr_view(10u32, artery.state.views.Rect { x: 100, y: 100, width: 1000, height: 700 }, "game")
+    assert !ohv_desired_single(.Fullscreen, partial)
+    assert !ohv_desired_single(.GameOrVideo, partial)
+    // Oversized coverage still covers the output.
+    let oversized = ohv_vrr_view(11u32, artery.state.views.Rect { x: -100, y: -100, width: 2120, height: 1280 }, "game")
+    assert ohv_desired_single(.Fullscreen, oversized)
+    assert ohv_desired_single(.GameOrVideo, oversized)
+
+    // Multi-view: GameOrVideo requires game/video content on the SAME covering
+    // fullscreen view, not split across separate views.
+    let mgr = artery.state.outputs.OutputManager.new(1920u32, 1080u32)
+    mgr.list[0].vrr = .GameOrVideo
+    let multi: Vec<artery.state.views.View> = []
+    let v_fs = ohv_vrr_view(12u32, ohv_full_rect(), "")
+    let v_game = ohv_vrr_view(13u32, artery.state.views.Rect { x: 10, y: 10, width: 320, height: 200 }, "game")
+    v_game.acked_fullscreen = false
+    multi.push(move v_fs)
+    multi.push(move v_game)
+    assert !mgr.desired_vrr("HEADLESS-1", multi.view_of())
+
+    // A separate fullscreen game view alongside a plain fullscreen view does trigger.
+    let multi_fs_game: Vec<artery.state.views.View> = []
+    multi_fs_game.push(ohv_vrr_view(18u32, ohv_full_rect(), ""))
+    multi_fs_game.push(ohv_vrr_view(19u32, ohv_full_rect(), "game"))
+    assert mgr.desired_vrr("HEADLESS-1", multi_fs_game.view_of())
+
+    // The same game view on another output does not count for HEADLESS-1.
+    let multi_off: Vec<artery.state.views.View> = []
+    let v_fs2 = ohv_vrr_view(14u32, ohv_full_rect(), "")
+    let v_game_off = ohv_vrr_view(15u32, artery.state.views.Rect { x: 2500, y: 0, width: 320, height: 200 }, "game")
+    v_game_off.acked_fullscreen = false
+    multi_off.push(move v_fs2)
+    multi_off.push(move v_game_off)
+    assert !mgr.desired_vrr("HEADLESS-1", multi_off.view_of())
+
+    // Scaled output compares against logical geometry (3840x2160 @ 2.0 == 1920x1080).
+    mgr.list.push(artery.state.outputs.OutputInfo {
+        name: "DP-SCALED",
+        width: 3840u32,
+        height: 2160u32,
+        scale: 2.0,
+        enabled: true,
+    })
+    mgr.list[1].vrr = .Fullscreen
+    let scaled_views: Vec<artery.state.views.View> = []
+    let v_scaled = ohv_vrr_view(16u32, artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }, "game")
+    scaled_views.push(move v_scaled)
+    assert mgr.desired_vrr("DP-SCALED", scaled_views.view_of())
+    // Logical smaller box still counts as fullscreen after scaling.
+    let half_logical: Vec<artery.state.views.View> = []
+    let v_half = ohv_vrr_view(17u32, artery.state.views.Rect { x: 0, y: 0, width: 960, height: 540 }, "game")
+    half_logical.push(move v_half)
+    assert !mgr.desired_vrr("DP-SCALED", half_logical.view_of())
+}
+
+test "outputs_hdr_vrr provisional confirm boundaries" {
+    let mgr = artery.state.outputs.OutputManager.new(1920u32, 1080u32)
+    mgr.list.push(ohv_output("DP-1"))
+    assert mgr.set_active("DP-1")
+
+    // Unknown output does not enqueue a provisional change.
+    mgr.begin_provisional("NOPE", 100u64)
+    assert mgr.provisional.is_empty()
+    assert !mgr.confirm("")
+    assert !mgr.confirm("NOPE")
+
+    mgr.begin_provisional("HEADLESS-1", 1000u64)
+    mgr.begin_provisional("DP-1", 2000u64)
+    assert mgr.provisional.len() == 2u64
+    assert mgr.provisional[0].output_name == "HEADLESS-1"
+    assert mgr.provisional[0].deadline_ms == 1000u64 + artery.state.outputs.PROVISIONAL_REVERT_MS
+    assert mgr.provisional[1].output_name == "DP-1"
+    assert mgr.provisional[1].deadline_ms == 2000u64 + artery.state.outputs.PROVISIONAL_REVERT_MS
+    assert mgr.provisional[0].previous.width == 1920u32
+    assert mgr.provisional[1].previous.width == 1920u32
+
+    // Non-matching confirm is false and keeps both entries.
+    assert !mgr.confirm("OTHER")
+    assert mgr.provisional.len() == 2u64
+    // Confirm one output removes only its entry.
+    assert mgr.confirm("HEADLESS-1")
+    assert mgr.provisional.len() == 1u64
+    assert mgr.provisional[0].output_name == "DP-1"
+    // Confirming same name again finds nothing pending.
+    assert !mgr.confirm("HEADLESS-1")
+    assert mgr.provisional.len() == 1u64
+    // Empty name confirms all remaining entries.
+    assert mgr.confirm("")
+    assert mgr.provisional.is_empty()
+    assert !mgr.confirm("")
+}
+
+test "outputs_hdr_vrr provisional revert restores snapshot fields" {
+    let mgr = artery.state.outputs.OutputManager.new(1920u32, 1080u32)
+    mgr.list.push(ohv_output("DP-1"))
+    assert mgr.set_active("DP-1")
+    mgr.revert_ms = 2500u64
+    mgr.begin_provisional("HEADLESS-1", 0u64)
+    mgr.begin_provisional("DP-1", 100u64)
+    assert mgr.provisional[0].deadline_ms == 2500u64
+    assert mgr.provisional[1].deadline_ms == 2600u64
+
+    // Mutate every snapshot-tracked field on both outputs.
+    mgr.list[0].width = 1280u32
+    mgr.list[0].height = 720u32
+    mgr.list[0].refresh_mhz = 59940u32
+    mgr.list[0].scale = 1.5
+    mgr.list[0].transform = "90"
+    mgr.list[0].enabled = false
+    mgr.list[0].hdr = true
+    mgr.list[0].x = 10
+    mgr.list[0].y = 20
+    mgr.list[1].width = 2560u32
+    mgr.list[1].height = 1440u32
+    mgr.list[1].refresh_mhz = 144000u32
+    mgr.list[1].scale = 2.0
+    mgr.list[1].transform = "270"
+    mgr.list[1].enabled = false
+    mgr.list[1].hdr = true
+    mgr.list[1].x = 1920
+    mgr.list[1].y = 30
+
+    // Non-matching revert returns false and keeps entries.
+    assert !mgr.revert("GHOST")
+    assert mgr.provisional.len() == 2u64
+
+    // Matching revert restores only that output's snapshot fields.
+    assert mgr.revert("HEADLESS-1")
+    assert mgr.provisional.len() == 1u64
+    assert mgr.list[0].width == 1920u32
+    assert mgr.list[0].height == 1080u32
+    assert mgr.list[0].refresh_mhz == 60000u32
+    assert mgr.list[0].scale == 1.0
+    assert mgr.list[0].transform == "normal"
+    assert mgr.list[0].enabled
+    assert !mgr.list[0].hdr
+    assert mgr.list[0].x == 0
+    assert mgr.list[0].y == 0
+    // DP-1 remains mutated until reverted.
+    assert mgr.list[1].width == 2560u32
+    assert mgr.list[1].height == 1440u32
+    assert mgr.list[1].transform == "270"
+
+    // Empty name reverts all remaining entries.
+    assert mgr.revert("")
+    assert mgr.provisional.is_empty()
+    assert mgr.list[1].width == 1920u32
+    assert mgr.list[1].height == 1080u32
+    assert mgr.list[1].refresh_mhz == 60000u32
+    assert mgr.list[1].scale == 1.0
+    assert mgr.list[1].transform == "normal"
+    assert mgr.list[1].enabled
+    assert !mgr.list[1].hdr
+    assert mgr.list[1].x == 0
+    assert mgr.list[1].y == 0
+    assert !mgr.revert("DP-1")
+    assert !mgr.revert("")
+}
+
+test "outputs_hdr_vrr tick_provisional deadline boundaries and partial expiry" {
+    let mgr = artery.state.outputs.OutputManager.new(1920u32, 1080u32)
+    mgr.list.push(ohv_output("DP-1"))
+    mgr.revert_ms = 1000u64
+    mgr.begin_provisional("HEADLESS-1", 1000u64) // deadline 2000
+    mgr.list[0].width = 800u32
+    mgr.revert_ms = 500u64
+    mgr.begin_provisional("DP-1", 1000u64) // deadline 1500
+    mgr.list[1].width = 640u32
+
+    // Before either deadline: nothing expires, nothing restored.
+    let e0 = mgr.tick_provisional(1499u64)
+    assert e0.is_empty()
+    assert mgr.provisional.len() == 2u64
+    assert mgr.list[0].width == 800u32
+    assert mgr.list[1].width == 640u32
+
+    // At exact DP-1 deadline: boundary uses >= so DP-1 expires first.
+    let e1 = mgr.tick_provisional(1500u64)
+    assert e1.len() == 1u64
+    assert e1[0] == "DP-1"
+    assert mgr.provisional.len() == 1u64
+    assert mgr.provisional[0].output_name == "HEADLESS-1"
+    assert mgr.list[1].width == 1920u32
+    assert mgr.list[0].width == 800u32
+
+    // One ms before HEADLESS-1 deadline still does not expire.
+    let e2 = mgr.tick_provisional(1999u64)
+    assert e2.is_empty()
+    assert mgr.provisional.len() == 1u64
+    assert mgr.list[0].width == 800u32
+
+    // Exact HEADLESS-1 deadline expires and restores.
+    let e3 = mgr.tick_provisional(2000u64)
+    assert e3.len() == 1u64
+    assert e3[0] == "HEADLESS-1"
+    assert mgr.provisional.is_empty()
+    assert mgr.list[0].width == 1920u32
+
+    // Subsequent tick with no pending entries returns empty.
+    let e4 = mgr.tick_provisional(99999u64)
+    assert e4.is_empty()
+}

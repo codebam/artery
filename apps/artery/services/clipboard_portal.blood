@@ -10,13 +10,17 @@ namespace artery.services
 pub const CLIPBOARD_PORTAL_IFACE: str = "org.freedesktop.impl.portal.Clipboard"
 pub const CLIPBOARD_PORTAL_VERSION: u32 = 1u32
 pub const MAX_CLIPBOARD_READERS: u64 = 8u64
+pub const MAX_CLIPBOARD_SESSIONS: u64 = 32u64
 pub const CLIPBOARD_IDLE_MS: u64 = 5000u64
 pub const CLIPBOARD_TOTAL_MS: u64 = 30000u64
 pub const CLIPBOARD_TRANSFER_TTL_MS: u64 = 30000u64
 pub const MAX_CLIPBOARD_MIMES: u64 = 32u64
 pub const MAX_CLIPBOARD_MIME_LEN: u64 = 256u64
+/// In-process caller identity used when legacy internal callers omit `sender`.
+/// Never a D-Bus unique name (`:1.N`), so it cannot collide with a real peer sender.
+pub const CLIPBOARD_INTERNAL_SENDER: str = "artery.internal.clipboard"
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name, std.FromName)
 pub enum TransferAnswer {
     Ready
     Expired
@@ -24,6 +28,7 @@ pub enum TransferAnswer {
 }
 
 pub struct ClipboardSessionEntry {
+    pub owner: str = ""
     pub requested: bool = false
     pub enabled: bool = false
     pub started: bool = false
@@ -74,10 +79,17 @@ pub struct ClipboardPortalState {
     pub owners: Map<str, u32> = Map.new()
     pub next_serial: u32 = 1u32
     pub active_readers: u64 = 0u64
+    pub frontend_owner: str = ""
 }
 
 pub fn ClipboardPortalState.new() -> ClipboardPortalState {
     std.Default.default()
+}
+
+/// Normalize a MIME type by lowercasing ASCII and removing whitespace so common
+/// `text/plain; charset=UTF-8` variants compare equal to `text/plain;charset=utf-8`.
+priv fn normalize_mime(m: str) -> str {
+    std.text.ascii_lower_str(m).replace(" ", "").replace("\t", "")
 }
 
 /// Select the preferred text MIME type from a remote session's advertised list.
@@ -90,8 +102,9 @@ pub fn clipboard_text_mime(mimes: [str]) -> Option<str> {
         "TEXT",
     ]
     for p in preferred {
+        let np = normalize_mime(p)
         for m in mimes {
-            if m == p {
+            if !m.is_empty() && normalize_mime(m) == np {
                 return .Some(m.clone())
             }
         }
@@ -101,10 +114,18 @@ pub fn clipboard_text_mime(mimes: [str]) -> Option<str> {
 
 priv fn bound_mimes(mimes: [str]) -> Vec<str> {
     let out: Vec<str> = []
-    for m in mimes {
+    let raw_cap = MAX_CLIPBOARD_MIMES * 4u64
+    let scan = std.num.min(mimes.len(), raw_cap)
+    for i in 0..scan {
         if out.len() >= MAX_CLIPBOARD_MIMES { break }
+        let m = mimes[i]
         if !m.is_empty() && m.len() <= MAX_CLIPBOARD_MIME_LEN {
-            out.push(m.clone())
+            let dup = for j in 0..out.len() {
+                if out[j] == m { break true }
+            } else { false }
+            if !dup {
+                out.push(m.clone())
+            }
         }
     }
     out
@@ -123,20 +144,37 @@ priv fn ClipboardPortalState.alloc_serial(mut st: ClipboardPortalState) -> u32 {
     serial
 }
 
+/// True when `sender` is a non-empty portal frontend identity.
+pub fn ClipboardPortalState.is_frontend(st: ClipboardPortalState, sender: str) -> bool {
+    !sender.is_empty() && !st.frontend_owner.is_empty() && st.frontend_owner == sender
+}
+
+priv fn clipboard_owner_matches(st: ClipboardPortalState, entry: ClipboardSessionEntry, sender: str) -> bool {
+    if sender.is_empty() { return false }
+    if st.is_frontend(sender) { return true }
+    !entry.owner.is_empty() && entry.owner == sender
+}
+
 /// Record a `RequestClipboard` call for a RemoteDesktop or InputCapture session.
-/// Returns `false` if `session_handle` is empty or the session already started.
+/// Returns `false` if `session_handle` or `sender` is empty, the session already started,
+/// the new-session cap is reached, or `sender` does not own an existing pending session.
 pub fn ClipboardPortalState.request_clipboard(
     mut st: ClipboardPortalState,
     session_handle: str,
+    sender: str = CLIPBOARD_INTERNAL_SENDER,
 ) -> bool {
-    if session_handle.is_empty() { return false }
+    if session_handle.is_empty() || sender.is_empty() { return false }
     if st.sessions.get_cloned(session_handle) is .Some(entry) {
         if entry.started { return false }
+        if !clipboard_owner_matches(st, entry, sender) { return false }
         entry.requested = true
+        if entry.owner.is_empty() { entry.owner = sender.clone() }
         st.sessions.insert(session_handle.clone(), entry)
         true
     } else {
+        if st.sessions.len() >= MAX_CLIPBOARD_SESSIONS { return false }
         st.sessions.insert(session_handle.clone(), ClipboardSessionEntry {
+            owner: sender.clone(),
             requested: true,
             enabled: false,
             started: false,
@@ -155,6 +193,7 @@ pub fn ClipboardPortalState.grant_session(
 ) -> bool {
     if session_handle.is_empty() { return false }
     let entry = st.sessions.get_cloned(session_handle) ?? ClipboardSessionEntry {}
+    if entry.started { return entry.enabled }
     entry.started = true
     entry.enabled = entry.requested && granted
     let enabled = entry.enabled
@@ -215,10 +254,15 @@ priv fn ClipboardPortalState.drop_session_transfers(
 }
 
 /// Remove a closed session and all its transfers, returning an owner-lost signal if it owned the clipboard.
+/// Refuses (returning `.None`) when `sender` is empty or is not the session owner or portal frontend.
 pub fn ClipboardPortalState.close_session(
     mut st: ClipboardPortalState,
     session_handle: str,
+    sender: str = CLIPBOARD_INTERNAL_SENDER,
 ) -> Option<ClipboardOwnerSignal> {
+    if sender.is_empty() { return .None }
+    let .Some(entry) = st.sessions.get_cloned(session_handle) else { return .None }
+    if !clipboard_owner_matches(st, entry, sender) { return .None }
     let (_, fds) = st.drop_session_transfers(session_handle)
     let _ = fds
     if st.sessions.remove(session_handle) is .Some(entry) {
@@ -234,10 +278,15 @@ pub fn ClipboardPortalState.close_session(
 }
 
 /// Remove a closed session and close any pipe FDs owned by its pending transfers.
+/// Refuses (returning `.None`) when `sender` is empty or is not the session owner or portal frontend.
 pub fn ClipboardPortalState.close_session_fds(
     mut st: ClipboardPortalState,
     session_handle: str,
+    sender: str = CLIPBOARD_INTERNAL_SENDER,
 ) -> Option<ClipboardOwnerSignal> needs { artery.sys.ArterySys } {
+    if sender.is_empty() { return .None }
+    let .Some(entry) = st.sessions.get_cloned(session_handle) else { return .None }
+    if !clipboard_owner_matches(st, entry, sender) { return .None }
     let (_, fds) = st.drop_session_transfers(session_handle)
     for fd in fds {
         let _ = artery.sys.ArterySys.fd_close(fd)
@@ -329,7 +378,9 @@ pub fn ClipboardPortalState.set_selection_at(
     session_handle: str,
     mimes: Vec<str>,
     now_ms: u64,
+    sender: str = CLIPBOARD_INTERNAL_SENDER,
 ) -> Result<ClipboardSetSelectionResult, str> needs { artery.sys.ArterySys } {
+    if sender.is_empty() { return .Err("clipboard sender required") }
     let expired = st.reap_expired_transfers(now_ms)
     let owner_signals: Vec<ClipboardOwnerSignal> = []
     for gone in expired {
@@ -345,8 +396,15 @@ pub fn ClipboardPortalState.set_selection_at(
     if !entry.enabled {
         return .Err("clipboard not granted for session")
     }
+    if !clipboard_owner_matches(st, entry, sender) {
+        return .Err("caller does not own clipboard session")
+    }
+    let had_input = !mimes.is_empty()
     let clean = bound_mimes(mimes.view_of())
     if clean.is_empty() {
+        if had_input {
+            return .Err("invalid clipboard mime types")
+        }
         let was_owner = entry.owns_selection
         entry.owns_selection = false
         entry.mimes = []
@@ -370,15 +428,11 @@ pub fn ClipboardPortalState.set_selection_at(
             transfer_signal: .None,
         })
     }
-    // Supersede any previous outstanding transfer for this session.
-    if st.owners.get_cloned(session_handle) is .Some(prev_serial) {
-        if st.outstanding.remove(prev_serial) is .Some(prev_tr) {
-            if prev_tr.read_fd >= 0i32 {
-                let _ = artery.sys.ArterySys.fd_close(prev_tr.read_fd)
-            }
-            if prev_tr.write_fd >= 0i32 {
-                let _ = artery.sys.ArterySys.fd_close(prev_tr.write_fd)
-            }
+    // Supersede any previous outstanding or in-flight writing transfer for this session.
+    let (_, stale_fds) = st.drop_session_transfers(session_handle)
+    for fd in stale_fds {
+        if fd >= 0i32 {
+            let _ = artery.sys.ArterySys.fd_close(fd)
         }
     }
     entry.owns_selection = true
@@ -429,6 +483,12 @@ pub fn ClipboardPortalState.claim_selection_write(
     read_fd: i32,
     now_ms: u64,
 ) -> TransferAnswer {
+    if !st.is_enabled(session_handle) {
+        return .Unknown
+    }
+    if st.active_readers >= MAX_CLIPBOARD_READERS {
+        return .Unknown
+    }
     let .Some(tr) = st.outstanding.remove(serial) else {
         return .Unknown
     }
@@ -472,11 +532,16 @@ pub fn ClipboardPortalState.begin_selection_write_at(
     session_handle: str,
     serial: u32,
     now_ms: u64,
+    sender: str = CLIPBOARD_INTERNAL_SENDER,
 ) -> Result<i32, str> needs { artery.sys.ArterySys } {
+    if sender.is_empty() { return .Err("clipboard sender required") }
     if !st.is_enabled(session_handle) {
         return .Err("clipboard not granted for session")
     }
     if st.sessions.get_view(session_handle) is .Some(entry) {
+        if !clipboard_owner_matches(st, entry, sender) {
+            return .Err("caller does not own clipboard session")
+        }
         if !entry.owns_selection {
             return .Err("session does not own clipboard selection")
         }
@@ -514,9 +579,10 @@ pub fn ClipboardPortalState.begin_selection_write(
     mut st: ClipboardPortalState,
     session_handle: str,
     serial: u32,
+    sender: str = CLIPBOARD_INTERNAL_SENDER,
 ) -> Result<i32, str> needs { artery.sys.ArterySys } {
     let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000u64
-    st.begin_selection_write_at(session_handle, serial, now_ms)
+    st.begin_selection_write_at(session_handle, serial, now_ms, sender)
 }
 
 /// Finish an in-flight `SelectionWrite` (`SelectionWriteDone`).
@@ -526,9 +592,18 @@ pub fn ClipboardPortalState.finish_selection_write(
     session_handle: str,
     serial: u32,
     success: bool,
+    sender: str = CLIPBOARD_INTERNAL_SENDER,
 ) -> Result<bool, str> {
+    if sender.is_empty() { return .Err("clipboard sender required") }
     if !st.is_enabled(session_handle) {
         return .Err("clipboard not granted for session")
+    }
+    if st.sessions.get_view(session_handle) is .Some(entry) {
+        if !clipboard_owner_matches(st, entry, sender) {
+            return .Err("caller does not own clipboard session")
+        }
+    } else {
+        return .Err("unknown clipboard session")
     }
     let .Some(tr) = st.writing.remove(serial) else {
         return .Err("no active write for serial")
@@ -546,6 +621,7 @@ pub fn ClipboardPortalState.finish_selection_write(
         let _ = st.owners.remove(session_handle)
         if st.sessions.get_cloned(session_handle) is .Some(entry) {
             entry.owns_selection = false
+            entry.mimes = []
             st.sessions.insert(session_handle.clone(), entry)
         }
     }
@@ -558,12 +634,13 @@ pub fn ClipboardPortalState.finish_selection_write_close(
     session_handle: str,
     serial: u32,
     success: bool,
+    sender: str = CLIPBOARD_INTERNAL_SENDER,
 ) -> Result<bool, str> needs { artery.sys.ArterySys } {
     let read_fd = match st.writing.get_view(serial) {
         .Some(tr) => if tr.session_handle == session_handle { tr.read_fd } else { -1i32 },
         .None => -1i32,
     }
-    let res = st.finish_selection_write(session_handle, serial, success)?
+    let res = st.finish_selection_write(session_handle, serial, success, sender)?
     if read_fd >= 0i32 {
         let _ = artery.sys.ArterySys.fd_close(read_fd)
     }
@@ -584,9 +661,18 @@ pub fn ClipboardPortalState.begin_selection_read(
     st: ClipboardPortalState,
     session_handle: str,
     mime: str,
+    sender: str = CLIPBOARD_INTERNAL_SENDER,
 ) -> Result<ClipboardReadRequest, str> needs { artery.sys.ArterySys } {
+    if sender.is_empty() { return .Err("clipboard sender required") }
     if !st.is_enabled(session_handle) {
         return .Err("clipboard not granted for session")
+    }
+    if st.sessions.get_view(session_handle) is .Some(entry) {
+        if !clipboard_owner_matches(st, entry, sender) {
+            return .Err("caller does not own clipboard session")
+        }
+    } else {
+        return .Err("unknown clipboard session")
     }
     if mime.is_empty() || mime.len() > MAX_CLIPBOARD_MIME_LEN {
         return .Err("invalid clipboard mime type")
@@ -647,10 +733,19 @@ pub fn ClipboardPortalState.on_local_selection_changed(
     signals
 }
 
+/// True for a syntactically valid non-empty D-Bus object path prefix.
+priv fn valid_object_path(p: str) -> bool {
+    !p.is_empty() && p.starts_with("/")
+}
+
 /// Encode `SelectionOwnerChanged(o session_handle, a{sv} options)` signal body.
 pub fn encode_selection_owner_changed(sig: ClipboardOwnerSignal) -> artery_dbus.TlvEncoder {
     let enc = artery_dbus.TlvEncoder.new()
-    enc.push_path(sig.session_handle)
+    if valid_object_path(sig.session_handle) {
+        enc.push_path(sig.session_handle)
+    } else {
+        enc.push_path("/")
+    }
     let opts = artery_dbus.TlvEncoder.new()
     let k1 = artery_dbus.TlvEncoder.new()
     k1.push_str("mime_types")
@@ -676,10 +771,124 @@ pub fn encode_selection_owner_changed(sig: ClipboardOwnerSignal) -> artery_dbus.
 /// Encode `SelectionTransfer(o session_handle, s mime_type, u serial)` signal body.
 pub fn encode_selection_transfer(sig: ClipboardTransferSignal) -> artery_dbus.TlvEncoder {
     let enc = artery_dbus.TlvEncoder.new()
-    enc.push_path(sig.session_handle)
+    if valid_object_path(sig.session_handle) {
+        enc.push_path(sig.session_handle)
+    } else {
+        enc.push_path("/")
+    }
     enc.push_str(sig.mime_type)
     enc.push_u32(sig.serial)
     enc
+}
+
+test "clipboard portal sender ownership and session cap" {
+    provide { artery.sys.ArterySys } {
+    assert MAX_CLIPBOARD_SESSIONS == 32u64
+    let cb = ClipboardPortalState.new()
+    assert cb.sessions.len() == 0u64
+
+    // Empty sender is always rejected and never creates a session.
+    assert !cb.request_clipboard("/sess/empty", "")
+    assert cb.sessions.is_empty()
+
+    // Cap concurrent session entries at MAX_CLIPBOARD_SESSIONS.
+    for i in 0..MAX_CLIPBOARD_SESSIONS {
+        let handle = "/sess/cap/${i}"
+        let owner = ":1.${i}"
+        assert cb.request_clipboard(handle, owner)
+    }
+    assert cb.sessions.len() == MAX_CLIPBOARD_SESSIONS
+    assert !cb.request_clipboard("/sess/over-cap", ":1.999")
+    // Re-requesting an existing pending session by its owner works at cap; strangers cannot hijack.
+    assert cb.request_clipboard("/sess/cap/0", ":1.0")
+    assert !cb.request_clipboard("/sess/cap/0", ":1.stranger")
+    assert !cb.request_clipboard("/sess/cap/0", "")
+
+    let own = ClipboardPortalState.new()
+    own.frontend_owner = ":1.frontend"
+    assert own.request_clipboard("/sess/a", ":1.alice")
+    assert own.sessions.get_cloned("/sess/a") is .Some(e) && e.owner == ":1.alice"
+    assert own.grant_session("/sess/a", true)
+
+    // Another peer or empty sender cannot set the selection, read, or close the session.
+    assert own.set_selection_at("/sess/a", ["text/plain"], 10u64, ":1.mallory") is .Err(_)
+    assert own.set_selection_at("/sess/a", ["text/plain"], 10u64, "") is .Err(_)
+    let set_a = own.set_selection_at("/sess/a", ["text/plain"], 20u64, ":1.alice")
+    assert set_a is .Ok(_)
+    assert own.close_session("/sess/a", ":1.mallory") is .None
+    assert own.close_session("/sess/a", "") is .None
+    assert own.is_enabled("/sess/a")
+
+    // The matching owner gets the owner-lost signal on close.
+    let closed = own.close_session("/sess/a", ":1.alice")
+    assert closed is .Some(_)
+    assert !own.is_enabled("/sess/a")
+
+    // Frontend identity is authorized even when it is not the recorded session owner.
+    assert own.request_clipboard("/sess/b", ":1.bob")
+    assert own.grant_session("/sess/b", true)
+    assert own.set_selection_at("/sess/b", ["text/plain"], 30u64, ":1.frontend") is .Ok(_)
+    assert own.close_session("/sess/b", ":1.frontend") is .Some(_)
+    }
+}
+
+test "clipboard portal transfer ownership enforcement" {
+    provide { artery.sys.ArterySys } {
+        let cb = ClipboardPortalState.new()
+        assert cb.request_clipboard("/sess/w", ":1.alice")
+        assert cb.grant_session("/sess/w", true)
+        let .Ok(sr) = cb.set_selection_at("/sess/w", ["text/plain"], 100u64, ":1.alice") else {
+            assert false
+            return
+        }
+        let .Some(ts) = sr.transfer_signal else {
+            assert false
+            return
+        }
+
+        // Non-owner and empty sender cannot start a write for the serial.
+        assert cb.begin_selection_write_at("/sess/w", ts.serial, 200u64, ":1.mallory") is .Err(_)
+        assert cb.begin_selection_write_at("/sess/w", ts.serial, 200u64, "") is .Err(_)
+
+        let wfd_res = cb.begin_selection_write_at("/sess/w", ts.serial, 200u64, ":1.alice")
+        assert wfd_res is .Ok(_)
+        let .Ok(wfd) = wfd_res else { return }
+        let _ = artery.sys.ArterySys.fd_close(wfd)
+        assert cb.writing.contains(ts.serial)
+
+        // Non-owner finish does not consume the in-flight write or decrement reader count.
+        let before_readers = cb.active_readers
+        assert cb.finish_selection_write("/sess/w", ts.serial, true, ":1.mallory") is .Err(_)
+        assert cb.finish_selection_write("/sess/w", ts.serial, true, "") is .Err(_)
+        assert cb.finish_selection_write_close("/sess/w", ts.serial, true, ":1.mallory") is .Err(_)
+        assert cb.writing.contains(ts.serial)
+        assert cb.active_readers == before_readers
+        assert cb.finish_selection_write_close("/sess/w", ts.serial, true, ":1.alice") is .Ok(true)
+
+        // SelectionRead is likewise bound to the owning sender or frontend.
+        assert cb.begin_selection_read("/sess/w", "text/plain", ":1.mallory") is .Err(_)
+        assert cb.begin_selection_read("/sess/w", "text/plain", "") is .Err(_)
+        cb.frontend_owner = ":1.frontend"
+        let fe_rd = cb.begin_selection_read("/sess/w", "text/plain", ":1.frontend")
+        assert fe_rd is .Ok(_)
+        if fe_rd is .Ok(req) {
+            let _ = artery.sys.ArterySys.fd_close(req.read_fd)
+            let _ = artery.sys.ArterySys.fd_close(req.write_fd)
+        }
+        let rd = cb.begin_selection_read("/sess/w", "text/plain", ":1.alice")
+        assert rd is .Ok(_)
+        if rd is .Ok(req2) {
+            let _ = artery.sys.ArterySys.fd_close(req2.read_fd)
+            let _ = artery.sys.ArterySys.fd_close(req2.write_fd)
+        }
+
+        // close_session_fds also enforces ownership.
+        assert cb.close_session_fds("/sess/w", ":1.mallory") is .None
+        assert cb.is_enabled("/sess/w")
+        assert cb.close_session_fds("/sess/w", ":1.alice") is .None
+        assert cb.sessions.get_cloned("/sess/w") is .None
+        assert !cb.is_enabled("/sess/w")
+    }
 }
 
 test "clipboard portal non-text selection clears stale owner serial" {
@@ -827,4 +1036,80 @@ test "clipboard_read_slot_available combines pending SelectionRead pipes and act
     assert !clipboard_read_slot_available(18_446_744_073_709_551_615u64, 0u64)
     assert !clipboard_read_slot_available(18_446_744_073_709_551_000u64, 10_000u64)
     assert !clipboard_read_slot_available(1u64, 18_446_744_073_709_551_615u64)
+}
+
+test "clipboard portal grant_session freezes consent after Start" {
+    let cb = ClipboardPortalState.new()
+    assert cb.request_clipboard("/cp/freeze-denied")
+    assert !cb.grant_session("/cp/freeze-denied", false)
+    let denied_before = cb.sessions.get_cloned("/cp/freeze-denied") ?? ClipboardSessionEntry {}
+    let sessions_before = cb.sessions.len()
+    // Post-Start grant_session(true) must not flip a denied Start grant back on.
+    assert !cb.grant_session("/cp/freeze-denied", true)
+    assert !cb.is_enabled("/cp/freeze-denied")
+    let denied_after = cb.sessions.get_cloned("/cp/freeze-denied") ?? ClipboardSessionEntry {}
+    assert denied_after.started == denied_before.started
+    assert denied_after.enabled == denied_before.enabled
+    assert denied_after.requested == denied_before.requested
+    assert denied_after.owns_selection == denied_before.owns_selection
+    assert cb.sessions.len() == sessions_before
+
+    // Conversely, a granted session cannot be revoked or mutated after Start.
+    assert cb.request_clipboard("/cp/freeze-granted")
+    assert cb.grant_session("/cp/freeze-granted", true)
+    assert cb.grant_session("/cp/freeze-granted", false)
+    assert cb.is_enabled("/cp/freeze-granted")
+    let granted_after = cb.sessions.get_cloned("/cp/freeze-granted") ?? ClipboardSessionEntry {}
+    assert granted_after.started
+    assert granted_after.enabled
+    assert cb.sessions.len() == sessions_before + 1u64
+}
+
+test "clipboard portal claim_selection_write enforces grant and reader pool cap" {
+    provide { artery.sys.ArterySys } {
+        let cb = ClipboardPortalState.new()
+        assert cb.request_clipboard("/cp/claim")
+        assert cb.grant_session("/cp/claim", true)
+        let set1 = cb.set_selection_at("/cp/claim", ["text/plain"], 1000u64)
+        let .Ok(sr) = set1 else { assert false; return }
+        let .Some(ts) = sr.transfer_signal else { assert false; return }
+
+        // Revoke grant in state while an outstanding transfer exists: claim must refuse
+        // before touching outstanding/writing/active_readers.
+        if cb.sessions.get_cloned("/cp/claim") is .Some(entry) {
+            entry.enabled = false
+            cb.sessions.insert("/cp/claim", entry)
+        }
+        assert cb.claim_selection_write("/cp/claim", ts.serial, -1i32, -1i32, 1500u64) is .Unknown
+        assert cb.outstanding.contains(ts.serial)
+        assert !cb.writing.contains(ts.serial)
+        assert cb.active_readers == 0u64
+
+        // Restored grant at full reader pool must also refuse without consuming serial.
+        if cb.sessions.get_cloned("/cp/claim") is .Some(entry) {
+            entry.enabled = true
+            cb.sessions.insert("/cp/claim", entry)
+        }
+        cb.active_readers = MAX_CLIPBOARD_READERS
+        assert cb.claim_selection_write("/cp/claim", ts.serial, -1i32, -1i32, 1500u64) is .Unknown
+        assert cb.outstanding.contains(ts.serial)
+        assert cb.writing.is_empty()
+        assert cb.active_readers == MAX_CLIPBOARD_READERS
+        assert cb.begin_selection_write_at("/cp/claim", ts.serial, 1500u64) is .Err(_)
+
+        // Below cap, a direct claim succeeds and active_readers balances on finish.
+        cb.active_readers = MAX_CLIPBOARD_READERS - 1u64
+        assert cb.claim_selection_write("/cp/claim", ts.serial, -1i32, -1i32, 1500u64) is .Ready
+        assert cb.active_readers == MAX_CLIPBOARD_READERS
+        assert cb.finish_selection_write("/cp/claim", ts.serial, true) is .Ok(true)
+        assert cb.active_readers == MAX_CLIPBOARD_READERS - 1u64
+
+        // begin_selection_read must not leak active_readers on success.
+        let rr = cb.begin_selection_read("/cp/claim", "text/plain")
+        assert rr is .Ok(_)
+        let .Ok(req) = rr else { assert false; return }
+        let _ = artery.sys.ArterySys.fd_close(req.read_fd)
+        let _ = artery.sys.ArterySys.fd_close(req.write_fd)
+        assert cb.active_readers == MAX_CLIPBOARD_READERS - 1u64
+    }
 }

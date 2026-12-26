@@ -16,9 +16,8 @@
  * It draws only. The highlight moves and the choice is made in the compositor,
  * which sends the whole list again each time — the shell is a page the
  * compositor composites and it receives no input of its own, so a chooser that
- * handled its own keys would handle none. That is the same split the overview
- * runs on: the shell decides what it looks like, the compositor decides what
- * the keyboard does.
+ * handled its own keys would handle none: the shell decides what it looks
+ * like, the compositor decides what the keyboard does.
  *
  * One of the ordered scripts that make up the shell; see index.html for the
  * load order and shell.md for what the whole is meant to do.
@@ -45,14 +44,15 @@
  * it is reachable by script but not a Tab stop: there is one dialog and it
  * goes away when answered, and a Tab stop left behind is a place the caret
  * could land in an empty page. */
-function markScreencastDialog(dialog, title, help) {
+function markScreencastDialog(dialog, title, help, extraId) {
   dialog.setAttribute('role', 'dialog');
   dialog.setAttribute('aria-modal', 'true');
   dialog.tabIndex = -1;
   title.id = 'screencast-title';
   help.id = 'screencast-help';
   dialog.setAttribute('aria-labelledby', 'screencast-title');
-  dialog.setAttribute('aria-describedby', 'screencast-help');
+  dialog.setAttribute('aria-describedby',
+    extraId ? `screencast-help ${extraId}` : 'screencast-help');
 }
 
 /* Mark a row as one of the things being chosen between.
@@ -110,6 +110,9 @@ let screencastPick = null;
 let screencastPickId = 0;
 
 function showScreencastPicker(message) {
+  if (!message || typeof message !== 'object' || !Number.isFinite(message.id)) return;
+  shortcutsPick = null;
+  shortcutsPickId = 0;
   screencastPick = message;
   screencastPickId = message.id;
   renderScreencastPicker();
@@ -125,37 +128,18 @@ function hideScreencastPicker(id) {
 }
 
 function renderScreencastPicker() {
-  /* Whether this is the chooser appearing or the chooser being redrawn.
-   *
-   * The compositor owns the highlight and answers every arrow key by sending
-   * the whole list again, so this function runs once per keypress and builds a
-   * new dialog element every time. An entrance declared on the element — which
-   * is what this was — therefore played again on each move down the list.
-   * Asked before the rebuild, because afterwards there is nothing left to ask. */
-  const wasUp = !screencastEl.hidden;
-
-  /* replaceChildren rather than clearing textContent: the second draws over
+  /* replaceChildren happens inside showPickerSurface: the second draws over
      the first only if the first is really gone, and a chooser that stacked
      would keep the old highlight visible under the new one. */
-  screencastEl.replaceChildren();
   if (!screencastPick) {
-    screencastEl.hidden = true;
     /* Nothing above the windows any more. Without this the compositor keeps
        drawing the piece of the shell the chooser was in, over whatever is
        there now. */
-    reportScreencastRect(null);
+    showPickerSurface(screencastEl, 'screencast', null);
     return;
   }
-  screencastEl.hidden = false;
 
-  /* Over the monitor being looked at, rather than centred across all of them:
-     the shell is one page spanning the whole layout, so a dialog centred in it
-     lands in the middle of the desk — between two monitors, on the usual
-     two-monitor desk. */
-  dockToOutput(screencastEl);
-
-  const dialog = document.createElement('div');
-  dialog.className = 'screencast-dialog';
+  const dialog = createPickerDialog('screencast-dialog');
 
   /* What is being asked for. An empty list — or a compositor too old to send
      one — is the screen share this dialog has always been. */
@@ -192,7 +176,8 @@ function renderScreencastPicker() {
     ? 'An application is asking to use this desktop as if it were sitting here.'
     : 'An application is asking for a picture of this desktop.';
   dialog.append(help);
-  markScreencastDialog(dialog, title, help);
+  markScreencastDialog(dialog, title, help,
+    remote ? 'screencast-devices' : null);
 
   /* The device set, spelled out and marked as the warning it is.
    *
@@ -203,6 +188,7 @@ function renderScreencastPicker() {
    * words already in a fixed order, so this joins rather than sorts. */
   if (remote) {
     const grant = document.createElement('div');
+    grant.id = 'screencast-devices';
     grant.className = 'screencast-devices';
     grant.textContent = inputCapture
       ? `It would receive events from the ${listPhrase(devices)}. Press Ctrl+Alt+Escape to stop capture.`
@@ -216,7 +202,8 @@ function renderScreencastPicker() {
   list.setAttribute('aria-label', 'What to share');
 
   const sources = Array.isArray(screencastPick.sources)
-    ? screencastPick.sources
+    ? screencastPick.sources.filter((source) =>
+      source !== null && typeof source === 'object')
     : [];
   /* A remote session that also asked for a picture has rows to choose between,
      and without a word here the list reads as a second, unrelated question.
@@ -271,7 +258,19 @@ function renderScreencastPicker() {
     .join(' · ');
   dialog.append(keys);
 
-  screencastEl.append(dialog);
+  /* Whether this is the chooser appearing or the chooser being redrawn.
+   *
+   * The compositor owns the highlight and answers every arrow key by sending
+   * the whole list again, so this function runs once per keypress and builds a
+   * new dialog element every time. An entrance declared on the element — which
+   * is what this was — therefore played again on each move down the list.
+   * showPickerSurface reads the hidden flag before it clears the host.
+   *
+   * Over the monitor being looked at, rather than centred across all of them:
+   * the shell is one page spanning the whole layout, so a dialog centred in it
+   * lands in the middle of the desk — between two monitors, on the usual
+   * two-monitor desk. */
+  const wasUp = showPickerSurface(screencastEl, 'screencast', dialog);
   if (!wasUp) animateScreencastIn(dialog, [...list.children]);
 
   /* Keep the highlight in view. The list of windows is as long as the desktop
@@ -287,8 +286,6 @@ function renderScreencastPicker() {
      re-sends the list, the old row is destroyed, and without this the focus
      falls back to the page body and the selection is only a colour. */
   focusScreencastChoice(dialog, selected);
-
-  reportScreencastRect(dialog);
 }
 
 /* The third question: keys an application wants to hear without having focus.
@@ -303,6 +300,9 @@ let shortcutsPick = null;
 let shortcutsPickId = 0;
 
 function showShortcutsPicker(message) {
+  if (!message || typeof message !== 'object' || !Number.isFinite(message.id)) return;
+  screencastPick = null;
+  screencastPickId = 0;
   shortcutsPick = message;
   shortcutsPickId = message.id;
   renderShortcutsPicker();
@@ -320,19 +320,12 @@ function hideShortcutsPicker(id) {
  * the overlay bookkeeping honest: one dialog, one rectangle reported, one
  * piece of the shell drawn above the windows. */
 function renderShortcutsPicker() {
-  const wasUp = !screencastEl.hidden;
-  screencastEl.replaceChildren();
   if (!shortcutsPick) {
-    screencastEl.hidden = true;
-    reportScreencastRect(null);
+    showPickerSurface(screencastEl, 'screencast', null);
     return;
   }
-  screencastEl.hidden = false;
 
-  dockToOutput(screencastEl);
-
-  const dialog = document.createElement('div');
-  dialog.className = 'screencast-dialog';
+  const dialog = createPickerDialog('screencast-dialog');
 
   const title = document.createElement('div');
   title.className = 'screencast-title';
@@ -391,13 +384,12 @@ function renderShortcutsPicker() {
   keys.textContent = 'Enter allow · Esc cancel';
   dialog.append(keys);
 
-  screencastEl.append(dialog);
+  const wasUp = showPickerSurface(screencastEl, 'screencast', dialog);
   if (!wasUp) animateScreencastIn(dialog, [...list.children]);
   /* The question has no row to stand on, so it is the dialog that holds the
      page's focus: Enter allows the whole list and Escape refuses it, and both
      of those are said in the line under it. */
   focusScreencastChoice(dialog);
-  reportScreencastRect(dialog);
 }
 
 /* Tell the compositor where the dialog is, so it can draw that piece of the
@@ -415,109 +407,3 @@ function reportScreencastRect(dialog) {
   setOverlay('screencast', dialog);
 }
 
-/* The not-responding dialog (misc.enable_anr_dialog). The compositor pings
- * each window and sends view.anr when one goes quiet; this asks whether to
- * wait or force quit, and view.anr_resolve carries the answer back. The card
- * reuses the chooser's styling — it is the same kind of question, asked over
- * the windows rather than in the bar. */
-let anrId = 0;
-/* Simultaneous ANRs, first come first shown.
- *
- * Two clients can go quiet in the same ping round and the compositor sends
- * both at once. Showing the second over the first would drop the first
- * question entirely: its id is replaced, its late resolve is ignored as
- * stale, and it is silently auto-waited when its grace runs out without ever
- * having been asked about. So a dialog that arrives while one is up waits
- * here, and is shown when the one ahead of it is answered. A queued window
- * whose own grace expires underneath — or which pongs, or goes away — is
- * dropped from the queue by the same hideAnrDialog the open one answers to,
- * so nobody is asked about a window that is responding again or gone. */
-const anrQueue = [];
-
-function showAnrDialog(message) {
-  if (anrId !== 0) {
-    anrQueue.push(message);
-    return;
-  }
-  anrId = message.id;
-  dockToOutput(anrEl);
-  anrEl.hidden = false;
-  anrEl.replaceChildren();
-
-  const dialog = document.createElement('div');
-  dialog.className = 'screencast-dialog';
-  /* The compositor owns the screen-share chooser's keys, but this dialog is
-     the shell's own question and its rows are click-only divs — so it takes
-     the keyboard like every other picker here, with arrows and Enter over
-     its two rows and the first one lit. Wait is the safe answer and therefore
-     the first one: the selection opens where doing nothing would land. */
-  dialog.setAttribute('role', 'dialog');
-  dialog.setAttribute('aria-modal', 'true');
-  dialog.setAttribute('aria-label', 'Window not responding');
-  keyNavOpen('anr');
-
-  const title = document.createElement('div');
-  title.className = 'screencast-title';
-  title.textContent = 'Window not responding';
-  dialog.append(title);
-
-  const help = document.createElement('div');
-  help.className = 'screencast-help';
-  const name = message.title || message.app_id || 'A window';
-  help.textContent = `${name} has stopped responding. Wait for it to catch up, or force it closed.`;
-  dialog.append(help);
-
-  const list = document.createElement('div');
-  list.className = 'screencast-list';
-  for (const [action, label] of [['wait', 'Wait'], ['quit', 'Force Quit']]) {
-    const row = document.createElement('div');
-    row.className = 'screencast-source';
-    keyNavRowEl(row, label);
-    const labelEl = document.createElement('div');
-    labelEl.className = 'screencast-label';
-    labelEl.textContent = label;
-    row.append(labelEl);
-    row.addEventListener('click', () => {
-      send({ type: 'view.anr_resolve', id: anrId, action });
-      hideAnrDialog(anrId);
-    });
-    list.append(row);
-  }
-  dialog.append(list);
-
-  anrEl.append(dialog);
-  /* Escape is Wait: it is the answer doing nothing gives, and the only way
-     out of this dialog that does not force-quit a program somebody may only
-     have paused. */
-  bindKeyNav('anr', dialog, {
-    dismiss: () => {
-      send({ type: 'view.anr_resolve', id: anrId, action: 'wait' });
-      hideAnrDialog(anrId);
-    },
-  });
-  setOverlay('anr', dialog);
-}
-
-function hideAnrDialog(id) {
-  /* Only the one that is up: a late resolve for an earlier window must not
-     take down the dialog of the one that replaced it. One that is merely
-     queued is dropped from the queue instead — it was answered (or went
-     away) before it was ever shown, and the dialog that is up is not
-     answering for it. */
-  if (id !== undefined && id !== anrId) {
-    const queued = anrQueue.findIndex((message) => message.id === id);
-    if (queued !== -1) anrQueue.splice(queued, 1);
-    return;
-  }
-  const next = id === undefined ? null : anrQueue.shift() ?? null;
-  anrId = 0;
-  anrEl.hidden = true;
-  anrEl.replaceChildren();
-  setOverlay('anr', null);
-  keyNavClose('anr');
-  /* The next question takes the dialog straight away: re-showing through
-     showAnrDialog reopens the keyboard with the restore window this one
-     took still recorded, so the keyboard comes back once, at the end of
-     the queue, rather than between questions nobody asked for. */
-  if (next) showAnrDialog(next);
-}

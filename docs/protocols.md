@@ -51,10 +51,11 @@ the switch actually costs.
 Three things must be true, and the failure says which is missing: the display
 has to accept BT.2020 primaries, it has to accept the PQ transfer function, and
 the renderer has to support output colour transforms. That last one is the
-likeliest limit — the Vulkan renderer supports it and Smithay's GLES renderer
-does not, so HDR is offered only where the renderer can convert (`hdr_capable`
-in `state/output_controls.rs`), which is another reason this compositor
-defaults to Vulkan. It is reported at startup rather than left to be
+likeliest limit — the Vulkan renderer supports it (`pkg/vein/render/vulkan.blood`)
+and the GLES renderer (`pkg/vein/render/gles.blood`) has no output colour-transform
+path, while per-output HDR capability is `hdr_capable` on `OutputInfo`
+(`apps/artery/state/outputs.blood`, populated from the connector's metadata in
+`apps/artery/runtime_drm_ext.blood`). It is reported at startup rather than left to be
 discovered by a keypress that does nothing.
 
 Ten bits is a preference rather than a requirement. Which deep formats a plane
@@ -114,11 +115,12 @@ runs, and `Mod4+Shift+p` moves the screen into a colour space nothing on it
 knows about.
 
 The other direction is the surface's own description, and it reaches the shader
-through `ImportDmaWl`/`ImportMemWl` rather than `ImportDma`: those are the only
-import calls handed the surface the buffer came from, so they are the only
-place a description recorded against a surface can be attached to the texture
-made from its buffer. Recording it anywhere else means recording it and then
-decoding the buffer as sRGB anyway.
+on the frame's `vein.render.RenderElement.Texture` element: when building the
+element, `apps/artery/runtime.blood` reads
+`rt.handlers.color.surface_color_description(surf_id)` (in
+`pkg/vein/handlers/color.blood`) for the description recorded against that
+surface and sets `color_desc` on the element. Recording it anywhere else means
+recording it and then decoding the texture as sRGB anyway.
 
 Two of the descriptions are pre-defined rather than built from parameters, and
 this compositor implements both: `windows_scrgb` (sRGB primaries, extended
@@ -147,30 +149,30 @@ capability, is what a client is told.
 ### Verifying the auto-HDR transitions
 
 `render:cm_auto_hdr` switches an output into HDR for a fullscreen HDR window
-and back when the window stops qualifying. The switch runs off
-`auto_hdr_pending`, and every path that moves the filter's inputs — fullscreen,
-minimized, visible, and the box the output is found under — has to set it. The
-client-request paths do that through `notify_fullscreen`; the compositor-driven
-paths (the shell's `view.fullscreen`, a taskbar's foreign-toplevel request,
-`view.minimized`, `view.visible`) do it in the shared mutators. 0.10.0 fixed
-the paths that did not, so an HDR game put fullscreen by the shell or the
-taskbar no longer keeps the screen in SDR until something else happens to
-move. Two more move it anonymously: `view.layout` moves a window's box between
-monitors and is also what un-hides one after a workspace switch, and a head
-going away takes the record of the switch made for it — both arm the flag, so a
-fullscreen HDR game re-laid out after a hotplug follows its window onto the
-monitor that is left.
+and back when the window stops qualifying (`cm_auto_hdr` in
+`apps/artery/state/outputs.blood`, decided by `plan_auto_hdr` in the same file).
+The switch runs off `auto_hdr_pending`, and every path that moves the filter's
+inputs — fullscreen, minimized, visible, and the box the output is found under —
+has to set it. Those paths are listed in `apps/artery/handlers/policy.blood`:
+client acknowledged-fullscreen commit (`on_client_fullscreen_commit`),
+`view.fullscreen` (`apps/artery/apply/view.blood`), foreign-toplevel state
+(`on_foreign_toplevel_state`), `view.minimized`, `view.visible`, window close
+(`on_view_closed`), `view.layout` (`apps/artery/apply/view.blood`), and output
+hotplug (`apps/artery/apply/output.blood`). `plan_auto_hdr` only releases
+switches the compositor itself tracked, so a display somebody put into HDR by
+hand stays in HDR.
 
 Two of those inputs move without a request at all, and each has its own
 mark. The fullscreen half is read from the configure the client has
-**acknowledged** (`View::is_fullscreen`), not from the pending one it asked
-with: a pending bit is true before anything has been laid out, which named
-the screen the window was about to leave. An ack arrives on a commit, so
-`notice_fullscreen_commit` marks the turn. The other half is the window's
-rectangle, which is what says which screen it covers — a window carried to
-another monitor while fullscreen keeps its state and its switch's owner, so
-`view_layout` marks a turn when the rectangle moves. Neither is a request,
-so neither is on the lists above.
+**acknowledged** (`acked_fullscreen` on `View` in `apps/artery/state/views.blood`),
+not from the pending `fullscreen` bit it asked with: a pending bit is true
+before anything has been laid out, which named the screen the window was about
+to leave. An ack arrives on a commit, so `on_client_fullscreen_commit` updates
+`acked_fullscreen` and sets `auto_hdr_pending`. The other half is the window's
+rectangle (`box_rect`), which is what says which screen it covers — a window
+carried to another monitor while fullscreen keeps its state and its switch's
+owner, so `view.layout` in `apps/artery/apply/view.blood` sets `auto_hdr_pending`
+when the rectangle moves. Neither is a request, so neither is on the lists above.
 
 To verify on an HDR-capable screen, watch the `hdr` flag while driving the
 transitions — each should flip it within a second:
@@ -650,40 +652,34 @@ unmatched release across an activation boundary.
 
 ## wlr-layer-shell policy
 
-`wlr-layer-shell`'s client-provided namespace is retained on Smithay's mapped
-`LayerSurface` and resolved through the ordered `layer_rules` configuration.
-Resolved opacity, capture permission, blur intent and same-layer `z_index` are
-attached to that mapped object and copied into renderer-neutral `Frame` data.
-Configuration reload replaces the attachment in place; it does not unmap the
-surface, disturb its exclusive zone, or send a configure unrelated to protocol
-state.
+`wlr-layer-shell`'s client-provided namespace is kept as `namespace_name` on
+each mapped `LayerSurfaceItem` (`apps/artery/state/render_frame.blood`), alongside
+its `level` band (0 = Background, 1 = Bottom, 2 = Top, 3 = Overlay). When a layer
+surface maps, `on_layer_surface_mapped` (`apps/artery/handlers/mod.blood`) matches
+that namespace against the ordered `layer_rules` configuration
+(`layer_blur_for` in `apps/artery/config/rules.blood`) and sets the item's `blur`
+flag from the first matching rule. A namespace with no matching rule maps with
+`blur` unset.
 
-Protocol layers remain the hard stacking boundary: `overlay`, `top`, `bottom`
-and `background` keep that order, while `z_index` orders only peers. Pointer hit
-testing consumes the same resolved order. Session lock bypasses the ordinary
-frame entirely, so no layer rule can place a client over a lock screen.
+Protocol layers remain the hard stacking boundary: `Background`, `Bottom`,
+`Top` and `Overlay` keep that order (`level` on `LayerSurfaceItem`). Session lock
+bypasses the ordinary frame entirely (`lock_override` on `OutputFrame`), so no
+layer rule can place a client over a lock screen.
 
-Capture-denied layer trees are replaced with opaque black at their complete
-bounding rectangle, including subsurfaces and xdg popups. The deny state is
-resolved before mapping and refreshed synchronously on config reload, including
-maps retained by disabled outputs. A missing policy attachment is initialized
-from the active rules rather than an unrelated permissive default.
-
-`blur` runs wherever the renderer can draw it. GLES does it with the framebuffer
-effect described above — nested and headless backends prove it by blitting and
-compiling the blur shader before the global is created — and Vulkan has the
-capture and the pipeline built in, so the DRM backend advertises the global for
-either renderer that can run it (`crates/viewport/src/udev.rs:1496-1504`), a
-card that cannot draw it included. A renderer that cannot keeps
-`background_effects_available()` false, so its blur intent is a no-op rather
-than a promise it cannot render.
+`blur` runs wherever the renderer can draw it. GLES checks it through
+`GlesRenderer.background_effects_available()`, and Vulkan is treated as capable
+whenever `rt.vk` is present. Headless sessions create the global up front in
+`register_globals_ex` (`blur_enabled`); on DRM the global is gated after renderer
+setup by the `can_blur` check in `apps/artery/runtime.blood`, which only creates
+`ext_background_effect_manager_v1` when `can_blur` is true.
 
 ## Status
 
 The architecture is grounded in the real WPE 2.54.3 headers — the `WPEDisplay`
 and `WPEView` vfunc tables, `wpe_buffer_dma_buf_get_*`, and `WebKitWebView`'s
-`display` construct property — and in the Smithay revision `Cargo.toml` pins,
-whose renderers, `Space` and protocol objects the compositor is built on.
+`display` construct property — and in Vein, the Blood Wayland server library in
+`pkg/vein/` whose renderers, `vein.desktop.Space` and protocol modules the
+compositor is built on.
 
 **Built and running on real hardware** — DRM/KMS on an RX 7900 XTX (radv, Mesa
 26.1.5), dual 2560x1440, run from a TTY (`--drm`, or `XDG_VTNR` set). Confirmed
@@ -724,116 +720,144 @@ load-bearing rather than optional, each for a non-obvious reason:
 ### Versions
 
 An advertised version is a promise about which requests and events exist on the
-object a client gets back, and `wayland-info` prints it. It has to be the
-version the XML declares in the crate `Cargo.lock` pins — `wayland-protocols`
-0.32.13 and `wayland-protocols-wlr` 0.3.12, which is what the bindings on both
-sides of the socket were generated from. Bound lower, a client is denied a
-request that exists; bound higher, it is offered one the object does not have,
-which the server answers with a protocol error and a dropped connection rather
-than a missing feature.
+object a client gets back, and `wayland-info` prints it. It cannot exceed the
+version of the XML interface Vein's bindings were generated from. Those bindings
+are generated by `vein.scanner` into `pkg/vein/proto/protocols.gen.blood`
+(`IFACE_*` indices and `VERSION_*` maxima), `pkg/vein/c/vein_wl_protocols.gen.c`
+and `pkg/vein/c/vein_wl_protocols.gen.h` from the `wayland` and `wayland-protocols`
+XML directories exported in `flake.nix` (`WAYLAND_XML`,
+`WAYLAND_PROTOCOLS_DIR`). The C global helper (`vein_wl_global_create` in
+`pkg/vein/c/vein_wl_core.c`) also clamps a requested global version down to the
+generated interface's maximum. Bound lower than what the server actually
+implements, a client is denied a request that exists; bound higher than the
+object serves, it is offered one the object does not have.
 
 Every wayland-protocols interface this compositor advertises, and the version
-each is bound at. The core Wayland interfaces (`wl_compositor` at 5,
-`wl_seat` at 10, `wl_output`, `wl_shm`, `wl_data_device_manager`) are not
-listed: they are the protocol itself rather than wayland-protocols, and
-Smithay's state objects create them.
+each global is bound at. Unless a row says otherwise, the global is created by
+`register_globals_ex` in `apps/artery/runtime.blood` via
+`vein.wl.Display.add_global` (`pkg/vein/wl/display.blood`). In the third column,
+`no_sandbox` is the shorthand used in `runtime.blood` for forbidding
+`vein.wl.CAP_SANDBOXED` (`forbid_caps = CAP_SANDBOXED` in `pkg/vein/wl/types.blood`),
+which hides the global from sandboxed clients while showing it to native ones,
+and `xw_only` means `req_caps = CAP_XWAYLAND`, so only Xwayland's own connection
+sees the global. The core Wayland interfaces are also created there rather than
+by a framework: `wl_compositor` at 6, `wl_subcompositor` at 1, `wl_output` at 4
+(replaced on DRM by per-monitor `wl_output` globals via `wl_add_output_global`),
+`wl_seat` at 10, `wl_data_device_manager` at 3, and `wl_shm` via
+`vein.compositor.CompositorState.shm.init`.
 
-| Interface | Version | Global created by |
-| --- | --- | --- |
-| `ext-background-effect-v1` | 1 | Smithay, when the renderer can blur |
-| `ext-data-control-v1` | 1 | Smithay |
-| `ext-foreign-toplevel-list-v1` | 1 | Smithay |
-| `ext-idle-notify-v1` | 2 | Smithay |
-| `ext-image-copy-capture-v1` | 1 | Smithay |
-| `ext-image-capture-source-v1` | 1 | Smithay, output and foreign-toplevel sources |
-| `ext-session-lock-v1` | 1 | Smithay |
-| `ext-workspace-v1` | 1 | this crate, `workspace.rs` |
-| `linux-dmabuf-v1` | 6 | Smithay, with default feedback |
-| `org-kde-kwin-server-decoration` | 1 | Smithay |
-| `wp-alpha-modifier-v1` | 1 | Smithay |
-| `wp-color-management-v1` | 3 | this crate, `color_management.rs` |
-| `wp-color-representation-v1` | 1 | this crate, `color_representation.rs` |
-| `wp-commit-timing-v1` | 1 | Smithay |
-| `wp-content-type-v1` | 1 | Smithay |
-| `wp-cursor-shape-v1` | 2 | Smithay |
-| `wp-drm-lease-v1` | 1 | Smithay, one per card, DRM backend only |
-| `wp-fifo-v1` | 1 | Smithay |
-| `wp-fractional-scale-v1` | 1 | Smithay |
-| `wp-pointer-warp-v1` | 1 | Smithay |
-| `wp-presentation` | 2 | Smithay |
-| `wp-security-context-v1` | 1 | Smithay |
-| `wp-single-pixel-buffer-v1` | 1 | Smithay |
-| `wp-tearing-control-v1` | 1 | Smithay |
-| `wp-viewporter` | 1 | Smithay |
-| `xdg-activation-v1` | 1 | Smithay |
-| `xdg-decoration` | 2 | Smithay |
-| `xdg-dialog-v1` | 1 | Smithay |
-| `xdg-foreign-v2` | 1 | Smithay |
-| `xdg-output` | 3 | Smithay |
-| `xdg-system-bell-v1` | 1 | Smithay |
-| `xdg-toplevel-icon-v1` | 1 | Smithay |
-| `xdg-toplevel-tag-v1` | 1 | Smithay |
-| `xdg-shell` | 7 | Smithay |
-| `xwayland-shell-v1` | 1 | Smithay, Xwayland only |
-| `xwayland-keyboard-grab-v1` | 1 | Smithay, Xwayland only |
-| `wlr-data-control` | 2 | Smithay |
-| `wlr-foreign-toplevel-management` | 3 | this crate, `foreign_toplevel.rs` |
-| `wlr-gamma-control` | 1 | this crate, `gamma.rs` |
-| `wlr-layer-shell` | 5 | Smithay |
-| `wlr-output-management` | 4 | this crate, `output_management.rs` |
-| `wlr-output-power-management` | 1 | this crate, `output_power.rs` |
-| `wlr-screencopy` | 3 | this crate, `screencopy.rs` |
-| `wlr-virtual-pointer` | 2 | Smithay, native clients only (`trusted_native`) |
-| `wl-idle-inhibit` | 1 | Smithay |
-| `input-method-v2` | 1 | Smithay |
-| `keyboard-shortcuts-inhibit-v1` | 1 | Smithay |
-| `pointer-constraints-v1` | 1 | Smithay |
-| `pointer-gestures-v1` | 3 | Smithay |
-| `primary-selection` | 1 | Smithay |
-| `relative-pointer-v1` | 1 | Smithay |
-| `tablet-v2` | 1 of 2 | Smithay |
-| `text-input-v3` | 1 | Smithay |
-| `virtual-keyboard-v1` | 1 | Smithay |
+| Interface | Version | Global created by | Request handler |
+| --- | --- | --- | --- |
+| `ext-background-effect-v1` | 1 | `register_globals_ex` when `blur_enabled`, or DRM `can_blur` gate in `apps/artery/runtime.blood` | `pkg/vein/handlers/background_effect.blood` |
+| `ext-data-control-v1` | 1 | `register_globals_ex` (`no_sandbox`) | `pkg/vein/handlers/selection.blood` |
+| `ext-foreign-toplevel-list-v1` | 1 | `register_globals_ex` (`no_sandbox`) | `pkg/vein/handlers/foreign_toplevel.blood` |
+| `ext-idle-notify-v1` | 2 | `register_globals_ex` (`ext_idle_notifier_v1`) | `pkg/vein/handlers/input_ext.blood` |
+| `ext-image-copy-capture-v1` | 1 | `register_globals_ex` (`no_sandbox`) | `pkg/vein/handlers/screencopy.blood` |
+| `ext-image-capture-source-v1` | 1 | `register_globals_ex` (`no_sandbox`, output and foreign-toplevel managers) | `pkg/vein/handlers/screencopy.blood` |
+| `ext-session-lock-v1` | 1 | `register_globals_ex` (`no_sandbox`, manager global) | `pkg/vein/handlers/session_lock.blood` |
+| `ext-workspace-v1` | 1 | `register_globals_ex` (`no_sandbox`, `ext_workspace_manager_v1`) | `pkg/vein/handlers/workspace.blood`, relayed in `apps/artery/runtime.blood` |
+| `linux-dmabuf-v1` | 6 | `register_globals_ex` when `dmabuf_enabled`, or DRM renderer setup in `apps/artery/runtime.blood` | `pkg/vein/dmabuf/dmabuf.blood`, `pkg/vein/dmabuf/feedback.blood`, `apps/artery/runtime.blood` |
+| `wp-linux-drm-syncobj-v1` | 1 | DRM renderer setup when `has_syncobj_timeline()` in `apps/artery/runtime.blood` | `pkg/vein/dmabuf/syncobj.blood` |
+| `org-kde-kwin-server-decoration` | 1 | `register_globals_ex` | `pkg/vein/handlers/xdg_shell.blood` |
+| `wp-alpha-modifier-v1` | 1 | `register_globals_ex` | `pkg/vein/compositor/compositor.blood` |
+| `wp-color-management-v1` | 3 | `register_globals_ex` when `cm_enabled` (`wp_color_manager_v1`) | `pkg/vein/handlers/color.blood` |
+| `wp-color-representation-v1` | 1 | `register_globals_ex` (`wp_color_representation_manager_v1`) | `pkg/vein/handlers/color.blood` |
+| `wp-commit-timing-v1` | 1 | `register_globals_ex` when `fifo_enabled && timing_enabled` | `apps/artery/runtime.blood`, `pkg/vein/compositor/blockers.blood` |
+| `wp-content-type-v1` | 1 | `register_globals_ex` | `pkg/vein/compositor/compositor.blood` |
+| `wp-cursor-shape-v1` | 2 | `register_globals_ex` (`wp_cursor_shape_manager_v1`) | `pkg/vein/handlers/input_ext.blood` |
+| `wp-drm-lease-v1` | 1 | DRM init in `apps/artery/runtime.blood` (`wp_drm_lease_device_v1`, `no_sandbox`), `register_lease_card` for additional cards | `pkg/vein/handlers/output_mgmt.blood`, `apps/artery/runtime.blood` (`sync_drm_leases`) |
+| `wp-fifo-v1` | 1 | `register_globals_ex` when `fifo_enabled` | `apps/artery/runtime.blood`, `pkg/vein/compositor/blockers.blood` |
+| `wp-fractional-scale-v1` | 1 | `register_globals_ex` (`wp_fractional_scale_manager_v1`) | `pkg/vein/compositor/compositor.blood` |
+| `wp-pointer-warp-v1` | 1 | `register_globals_ex` (`wp_pointer_warp_v1`) | `pkg/vein/handlers/input_ext.blood`, `apps/artery/runtime_xwayland.blood` |
+| `wp-presentation` | 2 | `register_globals_ex` | `pkg/vein/compositor/presentation.blood` |
+| `wp-security-context-v1` | 1 | `register_globals_ex` (`no_sandbox` on manager global) | `pkg/vein/handlers/security_context.blood`, `apps/artery/runtime.blood` |
+| `wp-single-pixel-buffer-v1` | 1 | `register_globals_ex` (`wp_single_pixel_buffer_manager_v1`) | `pkg/vein/compositor/single_pixel.blood` |
+| `wp-tearing-control-v1` | 1 | `register_globals_ex` (`wp_tearing_control_manager_v1`) | `pkg/vein/compositor/compositor.blood` |
+| `wp-viewporter` | 1 | `register_globals_ex` | `pkg/vein/compositor/compositor.blood` |
+| `xdg-activation-v1` | 1 | `register_globals_ex` | `pkg/vein/handlers/xdg_shell.blood` |
+| `xdg-decoration` | 2 | `register_globals_ex` (`zxdg_decoration_manager_v1`) | `pkg/vein/handlers/xdg_shell.blood` |
+| `xdg-dialog-v1` | 1 | `register_globals_ex` (`xdg_wm_dialog_v1`) | `pkg/vein/handlers/xdg_shell.blood` |
+| `xdg-foreign-v2` | 1 | `register_globals_ex` (`zxdg_exporter_v2` and `zxdg_importer_v2`) | `pkg/vein/handlers/xdg_shell.blood` |
+| `xdg-output` | 3 | `register_globals_ex` (`zxdg_output_manager_v1`) | `pkg/vein/handlers/output_mgmt.blood`, `apps/artery/runtime.blood` |
+| `xdg-system-bell-v1` | 1 | `register_globals_ex` | `pkg/vein/handlers/xdg_shell.blood` |
+| `xdg-toplevel-icon-v1` | 1 | `register_globals_ex` (`xdg_toplevel_icon_manager_v1`) | `pkg/vein/handlers/xdg_shell.blood` |
+| `xdg-toplevel-tag-v1` | 1 | `register_globals_ex` (`xdg_toplevel_tag_manager_v1`) | `pkg/vein/handlers/xdg_shell.blood` |
+| `xdg-shell` | 7 | `register_globals_ex` (`xdg_wm_base`) | `pkg/vein/handlers/xdg_shell.blood` |
+| `xwayland-shell-v1` | 1 | `register_globals_ex` (`xw_only`, `xwayland_shell_v1`) | `apps/artery/runtime_xwayland.blood` |
+| `xwayland-keyboard-grab-v1` | 1 | `register_globals_ex` (`xw_only`) | `pkg/vein/handlers/input_ext.blood`, `apps/artery/runtime_xwayland.blood` |
+| `wlr-data-control` | 2 | `register_globals_ex` (`no_sandbox`, `zwlr_data_control_manager_v1`) | `pkg/vein/handlers/selection.blood` |
+| `wlr-foreign-toplevel-management` | 3 | `register_globals_ex` (`no_sandbox`, `zwlr_foreign_toplevel_manager_v1`) | `pkg/vein/handlers/foreign_toplevel.blood` |
+| `wlr-gamma-control` | 1 | `register_globals_ex` (`no_sandbox`, `zwlr_gamma_control_manager_v1`) | `pkg/vein/handlers/output_mgmt.blood`, LUT apply in `apps/artery/runtime.blood` |
+| `wlr-layer-shell` | 5 | `register_globals_ex` (`no_sandbox`, `zwlr_layer_shell_v1`) | `pkg/vein/handlers/layer_shell.blood` |
+| `wlr-output-management` | 4 | `register_globals_ex` (`no_sandbox`, `zwlr_output_manager_v1`) | `pkg/vein/handlers/output_mgmt.blood`, `apps/artery/runtime_drm_ext.blood` |
+| `wlr-output-power-management` | 1 | `register_globals_ex` (`no_sandbox`, `zwlr_output_power_manager_v1`) | `pkg/vein/handlers/output_mgmt.blood` |
+| `wlr-screencopy` | 3 | `register_globals_ex` (`no_sandbox`, `zwlr_screencopy_manager_v1`) | `pkg/vein/handlers/screencopy.blood` |
+| `wlr-virtual-pointer` | 2 | `register_globals_ex` (`no_sandbox`, `zwlr_virtual_pointer_manager_v1`) | `pkg/vein/handlers/input_ext.blood`, `apps/artery/runtime.blood` |
+| `wl-idle-inhibit` (`zwp_idle_inhibit_manager_v1`) | 1 | `register_globals_ex` | `pkg/vein/handlers/input_ext.blood` |
+| `input-method-v2` | 1 | `register_globals_ex` (`no_sandbox`, `zwp_input_method_manager_v2`) | `pkg/vein/handlers/input_ext.blood` |
+| `keyboard-shortcuts-inhibit-v1` | 1 | `register_globals_ex` (`zwp_keyboard_shortcuts_inhibit_manager_v1`) | `pkg/vein/handlers/input_ext.blood` |
+| `pointer-constraints-v1` | 1 | `register_globals_ex` (`zwp_pointer_constraints_v1`) | `pkg/vein/handlers/input_ext.blood` |
+| `pointer-gestures-v1` | 3 | `register_globals_ex` (`zwp_pointer_gestures_v1`) | `pkg/vein/handlers/input_ext.blood` |
+| `primary-selection` | 1 | `register_globals_ex` (`zwp_primary_selection_device_manager_v1`, plus `gtk_primary_selection_device_manager` at 1) | `pkg/vein/handlers/selection.blood` |
+| `relative-pointer-v1` | 1 | `register_globals_ex` (`zwp_relative_pointer_manager_v1`) | `pkg/vein/handlers/input_ext.blood` |
+| `tablet-v2` | 1 (of XML 2) | `register_globals_ex` (`zwp_tablet_manager_v2`) | `pkg/vein/handlers/input_ext.blood` |
+| `text-input-v3` | 1 (of XML 2) | `register_globals_ex` (`zwp_text_input_manager_v3`) | `pkg/vein/handlers/input_ext.blood` |
+| `virtual-keyboard-v1` | 1 | `register_globals_ex` (`no_sandbox`, `zwp_virtual_keyboard_manager_v1`) | `pkg/vein/handlers/input_ext.blood` |
 
 `wlr-virtual-pointer` is served for wlroots-native automation such as
-`cua-driver`'s native-Wayland backend. Its requests enter the same seat path
-as a physical pointer (`process_input_event`), so hit-testing, pointer
-constraints, drags, scroll factors and bindings apply identically. Like
-virtual-keyboard and data-control, the global is withheld from sandboxed
-clients (`trusted_native`), and a locked session refuses every synthetic
-pointer event; only device lifecycle events still run.
+`cua-driver`'s native-Wayland backend. Its requests are queued by
+`vein.handlers.input_ext` and drained by `ArteryRuntime.drain_virtual_input` in
+`apps/artery/runtime.blood` onto the same seat dispatch paths
+(`dispatch_pointer_motion` and button/axis handling) as a physical pointer, so
+hit-testing and pointer constraints apply. Like virtual-keyboard and
+data-control, the global is withheld from sandboxed clients (`no_sandbox`), and
+`drain_virtual_input` refuses synthetic events while the session is locked
+(`locked_any` skips the queued events).
 
-`tablet-v2` is the one entry below its XML, and deliberately so: version 2 adds
+Three entries are bound below the XML maximum in `protocols.gen.blood`:
+`tablet-v2` at 1 (XML 2), `text-input-v3` at 1 (XML 2), and `wp-presentation` at 2
+(XML 3). For `tablet-v2` the deliberate reason is that version 2 adds
 `zwp_tablet_tool_v2.bustype` and the pad's `dial`, neither of which this seat
-produces, and a client told it may wait for events that never come waits for
-them. The rest of the table is what the pinned XML declares.
+emits. `wp-presentation` uses `PresentationState` in
+`pkg/vein/compositor/presentation.blood` at version 2, and `input_ext.blood`
+serves the `text-input-v3` subset it implements.
 
-The eight globals this crate creates are pinned by a test in
-`crates/viewport/src/handlers/mod.rs`: it holds the version each module creates
-its global at against the audited number, so a bump that changes one without
-the other fails rather than shipping. The same test holds the XML copies under
-`protocols/` — the ones `scripts/integration.sh` generates its client from —
-against the version the server serves. `wlr-layer-shell` had drifted there:
-the copy sat at version 4 while the pinned `wayland-protocols-wlr` crate, and
-the global Smithay creates from it, had moved to 5, so the integration client
-was being compiled against a contract the compositor no longer served.
+The advertised global versions, sandbox denials and Xwayland visibility are
+pinned by the test `"wayland globals versions parity, sandbox denials, and
+xwayland isolation"` in `apps/artery/tests/protocol_parity_tests.blood`. That
+test registers globals through `register_globals_ex`, connects real clients
+with native, `CAP_SANDBOXED` and `CAP_XWAYLAND` capabilities, and asserts both
+the exact versions seen in the registry and which globals each client can see.
+The XML copies under `protocols/` used by `scripts/integration.sh` (including
+`wlr-layer-shell-unstable-v1.xml` at version 5) match the versions the server
+serves, while the rest of `scripts/integration.sh`'s client XML comes from
+`WAYLAND_PROTOCOLS_DIR`.
 
 ## ext-workspace-v1
 
-Implemented in `crates/viewport/src/workspace.rs`, and a relay rather than a
-source: the workspaces belong to the shell, arrive over `workspace.list`, and a
-client's request leaves as `workspace.request`. Wire bindings come from
-`wayland-protocols`' staging set, so there is no XML here for it.
+Implemented by `vein.handlers.workspace` (`WorkspaceState` in
+`pkg/vein/handlers/workspace.blood`), and a relay rather than a source: the
+workspaces belong to the shell, arrive over `workspace.list` and are applied by
+`ArteryRuntime.apply_workspace_list` (`reconcile_from_shell` in
+`pkg/vein/handlers/workspace.blood`, driven from `apps/artery/runtime.blood`), and a client's committed requests leave via
+`drain_workspace_requests` as `workspace.request` IPC broadcasts. Wire bindings
+are generated by `vein.scanner` into `pkg/vein/proto/protocols.gen.blood` and
+`pkg/vein/c/vein_wl_protocols.gen.c` from the staging `ext-workspace-v1.xml`, so
+there is no local XML copy under `protocols/` for it.
 
-`ext_workspace_manager_v1.commit` is honoured as a batch — requests are held
-against the manager that received them and forwarded in order — because a bar
-that assigns a workspace and activates it in one commit means both.
+`ext_workspace_manager_v1.commit` is honoured as a batch — each manager record
+(`WorkspaceMgrRecord.pending`) holds requests until `commit` flushes them into
+`committed_requests`, and `drain_workspace_requests` forwards them in order —
+because a bar that assigns a workspace and activates it in one commit means
+both.
 
-Group membership is tracked per handle rather than set once at creation: a
-workspace moves between monitors, and a client told only which group it was
-made in draws it on the wrong screen for the rest of the session. It leaves the
-old group before it enters the new one, since a handle in two groups at once is
-a workspace a bar draws twice.
+Group membership is reconciled per manager record (`WorkspaceMgrRecord.groups`
+and `WorkspaceMgrHandle.group_output` in `reconcile_from_shell` in
+`pkg/vein/handlers/workspace.blood`) rather than set
+once at creation: a workspace moves between monitors, and a client told only
+which group it was made in draws it on the wrong screen for the rest of the
+session. It leaves the old group before it enters the new one, since a handle
+in two groups at once is a workspace a bar draws twice.
 
 The shipped shell publishes its workspaces from `data/shell/outputs.js`; see
 [Workspaces](ipc.md#workspaces) for the list it sends and for the waybar module
@@ -841,99 +865,138 @@ that reads it, which is `ext/workspaces` and not `sway/workspaces`.
 
 ## linux-dmabuf-v1
 
-`ViewportState::advertise_dmabuf` in `state.rs` for the global, `udev.rs` for
-what each device and each output says, and `handlers/mod.rs` for what happens
-when a client hands a buffer over. What a client is told comes in three layers,
-and on a machine with more than one graphics card they do not all say the same
-thing:
+Global creation and DRM device feedback live in `apps/artery/runtime.blood`
+(`register_globals_ex` creates `zwp_linux_dmabuf_v1` at 6 when `dmabuf_enabled`,
+and DRM setup creates it once the renderer's feedback table is ready). Feedback
+tranches are built by `vein.dmabuf.DmabufFeedback`
+(`pkg/vein/dmabuf/feedback.blood`) and requests are handled by
+`vein.dmabuf.DmabufManager` (`pkg/vein/dmabuf/dmabuf.blood`) and
+`vein.compositor` (`pkg/vein/compositor/compositor.blood`).
 
-| Layer | What it names | Where from |
+The feedback a client receives is one `DmabufFeedback` value stored in
+`rt.compositor.dmabuf.feedback` and exported to the C Wayland server through
+`wl_set_dmabuf_feedback` with the encoded 16-byte-entry format table
+(`encode_format_table`) on a memfd:
+
+| Piece | What it names | Where built |
 | --- | --- | --- |
-| The global's default feedback | the primary card's render node, and a format list | `advertise_dmabuf`, once at startup |
-| Per device | that card's render node and everything its renderer can import | `device_feedback` |
-| Per output | the same, plus a `Scanout` tranche of the formats *this output's primary plane* accepts | `output_feedback`, per surface |
+| Default and surface feedback | the main render device (`rdev`) and the format/modifier table's tranches | `DmabufFeedback.build_default` (fallback) or `build_for_output` (DRM), sent by `DmabufManager.handle_request` via `feedback.send_to` |
 
-The per-output feedback is the one a mapped window actually gets, and it names
-the card the window is being shown on. That is what makes two cards work: a
-client that honours per-surface feedback — everything on Mesa does —
-reallocates when its window moves to a monitor on the other card. The scanout
-tranche is intersected with what the renderer can import, because a format the
-plane takes and the compositor cannot sample has nowhere to go the moment a
-notification overlaps that window.
+`build_default` puts all renderer pairs in `NativeScanout` and `NativeSampling`
+tranches and adds a `PortableCopy` tranche containing the `LINEAR` pairs.
+`build_for_output` (given `collect_primary_plane_formats` results on DRM)
+intersects the renderer's format/modifier pairs with what the primary plane
+accepts to build the `SCANOUT` tranche, and places the remaining renderer pairs
+in a sampling tranche — because a format the plane takes and the compositor
+cannot sample cannot be drawn once another surface overlaps it. Both
+`get_default_feedback` and `get_surface_feedback` answer with this same
+`DmabufFeedback` object; clients bound below version 4 receive `format` and
+`modifier` events from the supported format list instead.
 
-The default feedback can only name one device, because the protocol's default
-tranche is one device. Which formats it carries is a preference, and
-`cross_gpu` is it: `native` (the default) advertises everything the primary can
-read, `portable` only what every card can read. See
-[Graphics cards](configuration.md#graphics-cards).
+An incoming buffer is checked in `pkg/vein/dmabuf/dmabuf.blood`
+(`BufferParams.add_plane` and `Dmabuf.validate`: plane index, duplicate plane,
+fd bounds, dimensions, format and modifier) rather than being waved through to
+the driver. When a frame is built, `apps/artery/runtime.blood` imports the
+buffer into the active renderer (`vk.import_dmabuf_with_siting` on Vulkan or
+`gles.import_dmabuf_with_hints` on GLES), attaching the surface's YCbCr
+representation (`surface_color_representation` and `surface_ycbcr_siting_code`
+from `handlers.color`).
 
-**An import is judged by every card, not by the primary.** A buffer is accepted
-if any online card's renderer can read it, and refused only when none can — a
-refusal over `linux-dmabuf` is a protocol error, so getting this wrong
-disconnects clients. Judging by the primary alone did exactly that on a two-card
-machine: a window on the second card's monitor was told by its per-surface
-feedback to allocate for the second card, and the buffer that came back was
-handed to the first card's renderer to be approved. A buffer that some cards
-read and others do not is accepted; the screens on the cards that refused it
-show a copy (`crates/viewport/src/cross_gpu.rs`), or nothing if even the copy
-cannot be made. Either way it is logged once per format, modifier and card.
+The `cross_gpu` setting (`native`, the default, or `portable`, parsed by
+`parse_cross_gpu` in `apps/artery/state/multigpu.blood` and also accepted as
+`--cross-gpu` in `apps/artery/main.blood`) selects native or cross-GPU-intersected
+format policy. `MultiGpuState` in the same file tracks cross-GPU shadow copies
+and deduplicates `(src_gpu, dst_gpu, format)` reports via `record_shadow_copy`.
+See [Graphics cards](configuration.md#graphics-cards).
 
 ## wp-drm-lease-v1
 
-`crates/viewport/src/workspace.rs`'s neighbour, `crates/viewport/src/udev.rs`
-plus the handler in `handlers/mod.rs`. A connector with the `non-desktop`
-property is never made into an output: it is offered for lease, and a client
-that takes one is given the connector, a CRTC that is not driving a desktop
-output, and that CRTC's primary plane with a claim on it.
+Protocol state and lease bookkeeping live in `vein.handlers.output_mgmt`
+(`OutputMgmtState` in `pkg/vein/handlers/output_mgmt.blood`), with the global
+registered on DRM init in `apps/artery/runtime.blood` and leases granted by
+`ArteryRuntime.sync_drm_leases` in the same file. A connected connector with
+the `non-desktop` property is never made into a desktop output (the output scan
+skips `c.non_desktop`); instead it is advertised on `wp_drm_lease_device_v1`
+through `add_lease_connector`, and a client that takes a lease is granted a
+lease fd from `drmModeCreateLease` (`DrmDevice.create_lease` in
+`pkg/vein/backend/drm.blood`, `vein_drm_create_lease` in
+`pkg/vein/c/vein_drm_gbm.c`).
 
-One global per graphics card, not one per session. The global carries the DRM
-node the client should open, and the connector, CRTC and plane handles that
-travel through it only mean anything on the device that issued them — so a
-request is answered from the card whose node it names, and the free-CRTC search
-looks only at that card's CRTCs. Handles are small integers handed out per
-device, so a card mix-up would not fail cleanly: the "free" CRTC found on the
-wrong card is very likely a real one there, possibly one scanning out the
-desktop. A card that goes takes its global with it, and one that comes back gets
-a new one on whichever node it came back as.
+The global is `wp_drm_lease_device_v1` at version 1, created with
+`forbid_caps = CAP_SANDBOXED` so sandboxed clients do not see it. Lease cards
+are recorded per card index by `OutputMgmtState.register_lease_card`; on DRM
+startup Artery registers the primary card (`card_index` 0) and advertises its
+connected `non_desktop` connectors, and `apps/artery/runtime_drm_ext.blood`
+adds newly connected and withdraws unplugged lease connectors on hotplug. Each
+advertised connector carries its `name`, `description` and `connector_id` and
+ends with `done` (`om_emit_lease_connector`).
 
-Smithay's pre-flight for the global opens the primary node and drops master,
-tolerating EINVAL as "this fd never had master". On kernel 7.1 with amdgpu that
-case answers EACCES instead, so the fork widens it — without that, no lease
-global exists at all on this machine.
+`sync_drm_leases` runs from the main loop (`apps/artery/main.blood`) whenever
+`pending_lease_requests` or `revoked_lessees` are non-empty. For each grant it
+picks a CRTC not currently driving one of `rt.drm_outputs` and a primary plane
+(`plane_type == 1`) compatible with that CRTC, calls `d.create_lease` on the
+DRM card, and answers with `grant_lease` (which delivers the lease fd and lessee
+id) or `deny_lease` if no CRTC or lease could be obtained. Requests with no
+connectors are denied outright, revoked lessees are revoked with
+`d.revoke_lease`, and non-DRM sessions deny every pending request.
 
-Untested against a headset. `cargo run -p viewport --example leases` shows what
-a client sees: the DRM fd, and the connector list terminated with `done`.
+Untested against a headset. `wayland-info` on a DRM session shows
+`wp_drm_lease_device_v1` (version 1) to native clients; binding it yields the
+connector events above, and `create_vr_lease_for_non_desktop` in
+`apps/artery/runtime_drm_ext.blood` is a small helper that leases the first
+connected `non_desktop` connector's fd directly.
 
 ## wp-fifo-v1 and wp-commit-timing-v1
 
-`ViewportState::release_frame_barriers` and `arm_barrier_tick` in `state.rs`.
-Both block a client's commit until the compositor releases it, which is why
-they were withdrawn once: this compositor draws on damage, and a blocked commit
-makes none.
+Handled in `apps/artery/runtime.blood` (`release_fifo_barriers` and
+`sync_commit_timer`) and `pkg/vein/compositor/blockers.blood`
+(`vein.compositor.CommitBlockerQueue`), with pending flags and deadlines on
+`SurfaceState` (`fifo_set_barrier`, `fifo_wait_barrier`, `commit_target_ns` in
+`pkg/vein/compositor/surface.blood`). Both block a client's commit until the
+compositor releases it, which is why they have to be driven carefully: this
+compositor draws on damage, and a blocked commit makes none.
 
 Three things are needed to honour them, and missing any one of them freezes the
 client on its first frame:
 
-1. `CompositorClientState::blocker_cleared` after signalling. Signalling only
-   sets a flag; nothing re-examines the held commit until the compositor says
-   so.
-2. A CLOCK_MONOTONIC deadline for the commit timer. Time since the compositor
-   started is smaller by the machine's uptime, and every deadline stays in the
-   future for ever.
-3. A clock that runs while a barrier is outstanding, so a barrier is released
-   even on a frame with nothing to draw. It stops after a second of releasing
-   nothing.
+1. Releasing blockers re-examines the held commit. A surface whose FIFO barrier
+   or commit deadline is still pending is staged with `stage_to_cached()` and
+   queued into `rt.fifo_deferred` with a `FifoBarrier` or `CommitTiming` blocker
+   in `rt.compositor.blockers`. When `release_fifo_barriers` clears a barrier
+   (on DRM vblank or after the 1-second `BARRIER_IDLE_INTERVAL_NS` safety
+   timeout) it advances deferred commits whose barriers and deadlines are
+   clear, applying the staged surface state rather than dropping the commit.
+2. A `CLOCK_MONOTONIC` deadline for the commit timer. Deadlines are compared in
+   monotonic nanoseconds (`now_ns` against `target_ns` / `commit_target_ns`),
+   never time since the compositor started, which would stay in the past on a
+   long-running machine and release instantly.
+3. A clock that runs while a barrier is outstanding. `sync_commit_timer` arms a
+   timerfd for urgent commit-timing deadlines under 16 ms away (and restores a
+   16 ms periodic cadence otherwise), and `apps/artery/main.blood` keeps the
+   event-loop poll interval short while `fifo_deferred` is non-empty, calling
+   `release_fifo_barriers` on the fallback tick even on frames with nothing to
+   draw. (`FrameClock.release_frame_barriers` in
+   `apps/artery/state/frame_clock.blood` tracks the same per-output barrier
+   timing model.)
 
-`VIEWPORT_FIFO=0` withdraws both globals.
+`VIEWPORT_FIFO=0` (or `ARTERY_FIFO=0`) withdraws both globals: `fifo_enabled`
+gates `wp_fifo_manager_v1`, and `wp_commit_timing_manager_v1` requires both
+`fifo_enabled` and `timing_enabled` (`VIEWPORT_COMMIT_TIMING` /
+`ARTERY_COMMIT_TIMING`).
 
 ## The rest, by delegation
 
-`xdg-toplevel-icon` (the name reaches the shell on `view.props`),
-`xdg-foreign`, `security-context` (a client through a sandbox's socket is
-tagged, cannot create sandboxes of its own, and is not offered direct capture;
-it uses the consent-bearing portal instead) and `xwayland-keyboard-grab`
-(advertised only to Xwayland, by Smithay's own filter, so its absence from
-`wayland-info` is not a fault).
+`xdg-toplevel-icon-v1` and `xdg-foreign-v2` (`zxdg_exporter_v2` and
+`zxdg_importer_v2`) are handled by `pkg/vein/handlers/xdg_shell.blood`.
+`wp-security-context-v1` is handled by `pkg/vein/handlers/security_context.blood`
+and `apps/artery/runtime.blood` (`register_pending_security_contexts` and
+`handle_security_context_event`): clients accepted on a security-context
+socket are given `CAP_SANDBOXED`, and because the manager global itself is
+registered with `no_sandbox` they cannot create sandboxes of their own or see
+other sandboxed-off globals; they use the consent-bearing portal instead.
+`xwayland-keyboard-grab-v1` is registered with `req_caps = CAP_XWAYLAND` in
+`register_globals_ex`, so it is advertised only to Xwayland and its absence
+from native `wayland-info` is expected.
 
 ## xdg-toplevel-drag-v1
 
@@ -980,16 +1043,18 @@ twice per shifted character; a client that has just bound a keyboard is told
 the current state outright, since before that there was no device to tell.
 
 A remote-desktop client does not need either. `org.freedesktop.impl.portal.
-RemoteDesktop` is implemented at version 2, and it drives the one real seat:
+RemoteDesktop` is implemented at version 2 in `apps/artery/runtime_dbus.blood`
+and `apps/artery/services/screencast.blood`, and it drives the one real seat:
 the pointer, keyboard and touch a person is already using. There are two ways
-in and both end there. The Notify calls hand each event to the `inject_*` path
-in `crates/viewport/src/input.rs` that the control socket uses; ConnectToEIS
-hands the application a libei socket instead, and the events off it go through
-`process_input_event` — the same path libinput's do — because smithay's
-`backend_libei` presents an EI client as an `InputBackend`. Which devices that
-socket carries is decided when the client's devices are created, from what the
-person at the machine granted, and closing the session closes the socket. See
-`crates/viewport/src/libei.rs`. That is the
+in and both end there. The `Notify*` calls push `PortalInjectedInput` values
+onto `pending_injected_inputs` (drained by `drain_portal_injected_inputs` and
+dispatched onto the seat in `apps/artery/runtime.blood`); `ConnectToEIS` opens a
+libei socketpair with `vein.backend.EiServer.open_socketpair`
+(`pkg/vein/backend/ei.blood`), polled by `poll_ei_servers` in
+`apps/artery/runtime_dbus.blood`, which turns incoming EI events into the same
+`pending_injected_inputs` queue. Which devices that socket carries is decided
+from the granted capabilities when the session's EI server is created, and
+closing the session closes the socket. That is the
 whole reason a transient seat is not wanted here — a second seat exists so a
 remote session can have devices of its own, and a compositor that can inject
 into the first one has nothing to put on the second. What it costs is that a
@@ -1016,22 +1081,28 @@ compositor asks the Xwayland on `PATH` whether it advertises the option before
 passing it, because a server that does not know it refuses to start rather than
 ignoring it.
 
-**Xwayland is given the session bus.** Smithay spawns it with a cleared
-environment — `PATH`, `XDG_RUNTIME_DIR` and what the caller adds, nothing else
-— and the handshake is a D-Bus conversation with `org.freedesktop.portal.
-RemoteDesktop`. With no `DBUS_SESSION_BUS_ADDRESS` the server's liboeffis
-cannot reach the portal, the failure is a debug line on a stderr this
-compositor discards, and from the compositor's side nothing happens at all:
-no prompt, no error, no trace. Neither had ever been done here, and each one
-alone is enough to make the path dead while XTEST itself keeps working, which
-is why the failure looks like nothing at all from the X side.
+**Xwayland is given the session bus.** `XwaylandProcess.spawn` in
+`pkg/vein/xwayland/process.blood` only enables `-enable-ei-portal` when
+`DBUS_SESSION_BUS_ADDRESS` is set and non-empty (and `probe_ei_portal()`
+succeeds), and the C spawner (`vein_xw_spawn` in `pkg/vein/c/vein_xwayland.c`)
+builds a minimal environment that forwards `PATH`, `XDG_RUNTIME_DIR`,
+`DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_SOCKET` and an isolated `XCURSOR_SIZE`.
+The handshake is a D-Bus conversation with `org.freedesktop.portal.
+RemoteDesktop`: without `DBUS_SESSION_BUS_ADDRESS` in the compositor's
+environment the `-enable-ei-portal` flag is never passed, and an Xwayland
+without that variable cannot have its liboeffis reach the portal — the failure
+is a debug line on a stderr this compositor discards, and from the compositor's
+side nothing happens at all. Gating the flag on the bus address is what keeps
+a half-configured Xwayland from silently dropping XTEST onto its own sprite
+while everything else appears to work.
 
 **The offer is narrowed, and the prompt says what it is.** The request Xwayland
 sends asks for the keyboard and the mouse and to see nothing, and the cursor is
 the only part of that an X client cannot get any other way — its keystrokes
 already reach this seat through the uinput bridge the Deck runs, and a chord
 that arrives twice fires twice. So that shape is offered the pointer alone
-(`shape_grant` in `crates/viewport/src/screencast/remote.rs`), the chooser asks
+(`shape_grant` in `apps/artery/services/screencast.blood`, called from
+`apps/artery/runtime_dbus.blood`), the chooser asks
 whether an application may control the cursor, and the person's answer is the
 grant. It is deliberately narrow: a request that wants to watch as well — the
 remote-support shape — keeps the keyboard it asked for, and so does anything
@@ -1124,7 +1195,9 @@ wants it off, and there is no third answer this compositor can pick on their
 behalf.
 
 **Mixed DPI has no right answer.** There is one X screen behind every monitor,
-so there is one scale. `pick_xwayland_scale` takes the largest — a 2x laptop
+so there is one scale. The `xwayland_scale_auto` branch of
+`ArteryRuntime.configure_xwayland_from_config` in
+`apps/artery/runtime_xwayland.blood` takes the largest — a 2x laptop
 panel beside a 1x monitor picks 2, which makes the panel sharp and leaves an X
 window on the monitor drawing four times the pixels it needs into a rectangle
 of the right size. Picking the smallest would leave the blur on exactly the
@@ -1140,23 +1213,27 @@ window as it crosses a monitor edge, which the client is never told about.
   `-scale`), so it cannot be the mechanism here. It also moves the whole X
   coordinate space, which every compositor that uses it has to compensate for
   in its window manager. The client scale above is the same idea implemented
-  on this side of the socket, works on the Xwayland everyone has, and needs no
-  arithmetic in `handlers/xwayland.rs`.
+  on this side of the socket (`client_scale_for_obj` in
+  `apps/artery/runtime_xwayland.blood` and `scale_x11_to_logical` /
+  `scale_logical_to_x11` in `pkg/vein/xwayland/x11wm.blood`), works on the
+  Xwayland everyone has, and needs no
+  arithmetic in an X11 window-manager protocol handler.
 - **`_XWAYLAND_GLOBAL_OUTPUT_SCALE`.** The property the `hidpi-xprop` patch
   set uses. It requires a patched Xwayland *and* a patched compositor, which
   is two out-of-tree builds to ask a user for, and it is the same mechanism
   reached by a worse road.
 - **`GDK_SCALE`, `GDK_DPI_SCALE` and `QT_SCALE_FACTOR` in the child
   environment.** Refused, for two reasons that are each sufficient. The first
-  is reach: `child_display_env` is handed to programs this compositor spawns
-  and to nothing started from a terminal, an ssh session or a systemd unit,
+  is reach: the per-spawn environment passed to `artery_sys_spawn_child` in
+  `apps/artery/c/artery_sys.c` reaches only programs this compositor spawns
+  and nothing started from a terminal, an ssh session or a systemd unit,
   while a setting on the X server reaches every client that ever connects to
   it. The second is aim: nothing at spawn time knows whether the program about
   to start will turn out to be an X11 client or a Wayland one, and a Wayland
   toolkit that already scales itself from `wl_output` and then finds
   `GDK_SCALE=2` in its environment draws at four times. Writing them into this
-  process's own environment instead is the `setenv`-against-live-threads
-  hazard that `child_display_env` exists to avoid. The one environment
+  process's own environment with `setenv` instead risks mutating shared state
+  behind live threads. The one environment
   variable that *is* set is `XCURSOR_SIZE`, and only in Xwayland's own
   environment, where it cannot reach a Wayland client — an X cursor is loaded
   in X pixels and would otherwise be half the size on screen.

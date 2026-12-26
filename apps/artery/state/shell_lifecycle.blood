@@ -32,7 +32,7 @@ pub struct RestartDecision {
 /// caps delay at RESTART_SLOW_MS (< RESTART_WINDOW_MS so crashing loops stay slowed).
 pub fn compute_restart_backoff(prev_attempts: u32, last_crash_ms: u64, now_ms: u64) -> RestartDecision {
     let healthy_reset = last_crash_ms > 0 && now_ms > last_crash_ms && (now_ms - last_crash_ms) >= RESTART_WINDOW_MS
-    let attempt = if healthy_reset { 1 } else { prev_attempts + 1 }
+    let attempt = if healthy_reset { 1 } else if prev_attempts >= 4_294_967_295u32 { 4_294_967_295u32 } else { prev_attempts + 1 }
     let delay_ms: u64 = if attempt <= 1 {
         0
     } else if attempt >= RESTART_LIMIT {
@@ -64,6 +64,9 @@ pub struct ShellLifecycle {
     pub restart_attempts: u32 = 0
     pub last_crash_ms: u64 = 0
     pub next_restart_ms: u64 = 0
+    /// Distinguishes an armed restart scheduled at `now_ms == 0` (`next_restart_ms == 0`)
+    /// from an unarmed/disarmed supervisor (`next_restart_ms == 0` with `restart_armed == false`).
+    pub restart_armed: bool = false
     pub pacing_pending: bool = false
     pub last_frame_ms: u64 = 0
     pub reaping_pids: Vec<i32> = []
@@ -83,12 +86,24 @@ pub fn ShellLifecycle.set_backend_name(mut r#self: ShellLifecycle, name: str) {
 /// Returns the child-side fd to hand off via inherited env (`WAYLAND_SOCKET`).
 pub fn ShellLifecycle.open_wayland_socketpair(mut r#self: ShellLifecycle) -> Result<i32, i32> needs { artery.sys.ArterySys } {
     let pair = artery.sys.create_socketpair()?
+    if r#self.wayland_fd >= 0 {
+        let _ = artery.sys.ArterySys.fd_close(r#self.wayland_fd)
+    }
     r#self.wayland_fd = pair.a
     .Ok(pair.b)
 }
 
+/// Track a displaced shell child pid for nonblocking reaping, bounded by `REAPING_CAP`.
+pub fn ShellLifecycle.track_reaping(mut r#self: ShellLifecycle, pid: i32) {
+    if pid <= 0 || r#self.reaping_pids.contains(pid) || r#self.reaping_pids.len() >= REAPING_CAP {
+        return
+    }
+    r#self.reaping_pids.push(pid)
+}
+
 /// Supervise an exited child shell status.
-/// - `87` (`RETRY_WITHOUT_DMABUF`): immediately schedule restart with DMA-BUF disabled.
+/// - `87` (`RETRY_WITHOUT_DMABUF`): immediately schedule restart with DMA-BUF disabled on the
+///   first occurrence only; repeated 87 exits after DMA-BUF is already disabled fall through to backoff.
 /// - `88` (`DEGRADED_EXHAUSTED`): mark slot permanently exhausted; stop restarting.
 /// - Other: exponential backoff via `compute_restart_backoff`.
 pub fn ShellLifecycle.on_child_exit(mut r#self: ShellLifecycle, status: i32, now_ms: u64) {
@@ -96,23 +111,37 @@ pub fn ShellLifecycle.on_child_exit(mut r#self: ShellLifecycle, status: i32, now
     if status == EXIT_DEGRADED_EXHAUSTED {
         r#self.exhausted = true
         r#self.next_restart_ms = 0
+        r#self.restart_armed = false
         return
     }
-    if status == EXIT_RETRY_WITHOUT_DMABUF {
+    if status == EXIT_RETRY_WITHOUT_DMABUF && !r#self.disable_dmabuf {
         r#self.disable_dmabuf = true
         r#self.next_restart_ms = now_ms
+        r#self.restart_armed = true
         return
     }
-    let dec = compute_restart_backoff(r#self.restart_attempts, r#self.last_crash_ms, now_ms)
+    // Repeated exit 87 after DMA-BUF is already disabled starts at backoff attempt >= 2
+    // (non-zero delay) so a shell that also fails without DMA-BUF cannot spin at 0ms.
+    let prev = if status == EXIT_RETRY_WITHOUT_DMABUF && r#self.restart_attempts == 0 { 1u32 } else { r#self.restart_attempts }
+    let dec = compute_restart_backoff(prev, r#self.last_crash_ms, now_ms)
     r#self.restart_attempts = dec.attempt
     r#self.last_crash_ms = now_ms
-    r#self.next_restart_ms = now_ms + dec.delay_ms
+    r#self.next_restart_ms = if dec.delay_ms > 18_446_744_073_709_551_615u64 - now_ms {
+        18_446_744_073_709_551_615u64
+    } else {
+        now_ms + dec.delay_ms
+    }
+    r#self.restart_armed = true
 }
 
 /// Nonblocking reap of displaced/killed shell children (never blocks compositor event loop).
+/// Fires a due restart once and disarms it so it cannot re-fire without another exit.
 pub fn ShellLifecycle.tick_supervisor(mut r#self: ShellLifecycle, now_ms: u64) -> bool needs { artery.sys.ArterySys } {
     let keep: Vec<i32> = []
     for i in 0..r#self.reaping_pids.len() {
+        if keep.len() >= REAPING_CAP {
+            break
+        }
         let pid = r#self.reaping_pids[i]
         let (rc, _) = artery.sys.try_wait_child(pid)
         if rc == 0 {
@@ -128,7 +157,13 @@ pub fn ShellLifecycle.tick_supervisor(mut r#self: ShellLifecycle, now_ms: u64) -
         }
     }
 
-    !r#self.exhausted && r#self.child_pid < 0 && r#self.next_restart_ms > 0 && now_ms >= r#self.next_restart_ms
+    let armed = r#self.next_restart_ms > 0 || r#self.restart_armed
+    let fire = !r#self.exhausted && r#self.child_pid < 0 && armed && now_ms >= r#self.next_restart_ms
+    if fire {
+        r#self.next_restart_ms = 0
+        r#self.restart_armed = false
+    }
+    fire
 }
 
 /// Shell frame pacing: avoid flooding shell with resize/frame callbacks faster than vblank.

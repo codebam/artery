@@ -3,6 +3,9 @@ namespace artery.msg
 
 const DEFAULT_TIMEOUT_MS: i32 = 2000
 const IDLE_MS: u64 = 250
+const MAX_RX_BYTES: u64 = 4 * 1024 * 1024
+const ERRNO_EINTR: i32 = 4
+const ERRNO_EAGAIN: i32 = 11
 const BARRIER_JSON: str = "{\"type\":\"artery.msg.barrier\"}\n"
 const BARRIER_CONTEXT_ARTERY: str = "artery.msg.barrier"
 const BARRIER_CONTEXT_VIEWPORT: str = "viewport.msg.barrier"
@@ -62,20 +65,32 @@ priv fn looks_like_json_literal(s: str) -> bool {
     if s == "true" || s == "false" || s == "null" {
         return true
     }
-    if s.starts_with("{") || s.starts_with("[") || s.starts_with("\"") {
-        return true
-    }
     if s.is_empty() {
         return false
     }
     let first = s.byte(0)
-    if first == '-' || (first >= '0' && first <= '9') {
-        let parsed = std.num.parse_f64(s) catch {
-            std.Malformed { .. } => return false
-        }
-        return !parsed.is_nan()
+    let candidate = first == '-' || (first >= '0' && first <= '9') || s.starts_with("{") || s.starts_with("[") || s.starts_with("\"")
+    if !candidate {
+        return false
     }
-    false
+    let _ = std.json.Value.parse(s) catch {
+        std.json.Bad { .. } => return false
+    }
+    true
+}
+
+priv fn is_negative_numeric_token(s: str) -> bool {
+    if s.len() < 2 || !s.starts_with("-") {
+        return false
+    }
+    let b = s.byte(1)
+    if b < '0' || b > '9' {
+        return false
+    }
+    let parsed = std.num.parse_f64(s) catch {
+        std.Malformed { .. } => return false
+    }
+    !parsed.is_nan() && !parsed.is_infinite()
 }
 
 priv fn leaf_of(key: str) -> view str {
@@ -104,13 +119,52 @@ priv fn format_field_value(spec: Option<artery.msg.table.MsgTypeSpec>, key: str,
 
 priv fn required_fields(kind: str) -> Vec<str> {
     match kind {
-        "network.connect" => ["ssid"]
-        "bluetooth.device" => ["address", "action"]
+        "view.capture" => ["id", "capture"]
+        "view.tearing" => ["id", "tearing"]
+        "view.blur" => ["id", "blur"]
+        "view.idle_inhibit" => ["id", "inhibit"]
+        "view.confine_pointer" => ["id", "confine"]
+        "view.anr_resolve" => ["id", "action"]
+        "view.layout" | "view.visible" | "view.fullscreen" | "view.maximized" | "view.minimized" | "view.focus" | "view.close" | "view.opacity" | "view.opacity_rule" | "view.decorations" => ["id"]
+        "screencast.rect" => ["x", "y", "width", "height"]
+        "session.save" => ["state"]
+        "session.lock.drawn" => ["generation"]
+        "session.unlock" => ["password"]
+        "notification.action" => ["id"]
+        "notification.dismiss" => ["id"]
+        "notification.expire" => ["id"]
+        "tray.activate" => ["id"]
+        "tray.scroll" => ["id", "delta"]
+        "tray.menu.click" => ["id", "item"]
+        "tray.menu.closed" => ["id"]
+        "tray.menu.key" => ["id", "key"]
+        "clipboard.paste" => ["id"]
+        "launcher.launch" => ["id", "generation"]
+        "mpris.control" => ["action"]
+        "ai.login" => ["provider"]
         "power.profile" => ["profile"]
         "power.action" => ["action"]
-        "osk.key" => ["keysym"]
+        "osk.key" => ["keysym", "pressed"]
+        "network.connect" => ["ssid"]
+        "bluetooth.device" => ["address", "action"]
+        "output.configure" => ["name"]
+        "output.active" => ["name"]
+        "bind.add" => ["chord", "action"]
+        "shell.command" => ["command"]
+        "shell.exec" => ["command"]
+        "status.volume" => ["target"]
+        "input.pointer" => ["x", "y"]
+        "input.button" => ["button"]
+        "input.key" => ["keycode"]
         _ => []
     }
+}
+
+priv fn id_is_u32(kind: str) -> bool {
+    if kind.starts_with("view.") || kind.starts_with("notification.") || kind.starts_with("clipboard.") {
+        return true
+    }
+    false
 }
 
 priv fn build_message_json(kind: str, fields: Vec<FieldPair>) -> Result<str, str> {
@@ -139,10 +193,22 @@ priv fn build_message_json(kind: str, fields: Vec<FieldPair>) -> Result<str, str
     let nested_map: Map<str, Vec<(str, str)>> = Map.new()
     for i in 0..fields.len() {
         let pair = fields[i]
+        for j in 0..i {
+            if fields[j].key == pair.key {
+                return .Err("$kind: duplicate field --${pair.key}")
+            }
+        }
+        let dot = pair.key.find(".") catch { NotFound => pair.key.len() }
+        if dot < pair.key.len() {
+            let rest = pair.key[dot + 1..]
+            if rest.is_empty() || rest.contains(".") {
+                return .Err("$kind: invalid dotted field --${pair.key} (expected parent.child)")
+            }
+        }
         if !artery.msg.table.field_allowed(spec, pair.key) {
             return .Err("$kind has no field --${pair.key}")
         }
-        if pair.key == "id" && kind.starts_with("view.") {
+        if pair.key == "id" && id_is_u32(kind) {
             let rv = pair.raw_value ?? ""
             if rv.starts_with("-") {
                 return .Err("$kind: --id $rv is outside u32 range")
@@ -155,7 +221,6 @@ priv fn build_message_json(kind: str, fields: Vec<FieldPair>) -> Result<str, str
             }
         }
         let val_json = format_field_value(.Some(spec.clone()), pair.key, pair.raw_value)
-        let dot = pair.key.find(".") catch { NotFound => pair.key.len() }
         if dot < pair.key.len() {
             let parent = pair.key[0..dot].clone()
             let child = pair.key[dot + 1..].clone()
@@ -169,22 +234,23 @@ priv fn build_message_json(kind: str, fields: Vec<FieldPair>) -> Result<str, str
             out.push_str(val_json)
         }
     }
-    let keys = nested_map.keys_view()
+    let keys: Vec<str> = nested_map.keys_view().to_vec()
+    keys.sort()
     for i in 0..keys.len() {
         let parent = keys[i]
         out.push_byte(',')
         out.push_str(escape_json_str(parent))
         out.push_str(":{")
-        if nested_map.get_view(parent) is .Some(entries) {
-            for j in 0..entries.len() {
-                if j > 0 {
-                    out.push_byte(',')
-                }
-                let e = entries[j]
-                out.push_str(escape_json_str(e.0))
-                out.push_byte(':')
-                out.push_str(e.1)
+        let entries = nested_map.get_cloned(parent) ?? []
+        entries.sort_by { a, b => a.0.cmp(b.0) }
+        for j in 0..entries.len() {
+            if j > 0 {
+                out.push_byte(',')
             }
+            let e = entries[j]
+            out.push_str(escape_json_str(e.0))
+            out.push_byte(':')
+            out.push_str(e.1)
         }
         out.push_byte('}')
     }
@@ -224,26 +290,11 @@ priv fn validate_invocation_fields(chosen: str, fields: [FieldPair]) -> Result<(
     if (chosen == "session.query" || chosen == "shell.focus") && !fields.is_empty() {
         return .Err("$chosen takes no fields")
     }
-    if chosen == "bind.add" && !has_field(fields, "action") {
-        return .Err("bind.add: missing field --action")
-    }
-    if chosen == "shell.exec" && !has_field(fields, "command") {
-        return .Err("shell.exec: missing field --command")
-    }
-    if chosen == "status.volume" && !has_field(fields, "target") {
-        return .Err("status.volume: missing field --target")
-    }
-    if chosen == "launcher.launch" && !has_field(fields, "generation") {
-        return .Err("launcher.launch: missing field --generation")
-    }
-    if chosen == "session.save" && !has_field(fields, "state") {
-        return .Err("session.save: missing field --state")
-    }
-    if chosen == "session.unlock" && !has_field(fields, "password") {
-        return .Err("session.unlock: missing field --password")
-    }
-    if (chosen == "view.focus" || chosen == "view.close" || chosen == "view.layout" || chosen == "view.visible" || chosen == "view.fullscreen" || chosen == "view.maximized" || chosen == "view.minimized" || chosen == "view.opacity" || chosen == "view.capture") && !has_field(fields, "id") {
-        return .Err("$chosen: missing field --id")
+    let needs = required_fields(chosen)
+    for i in 0..needs.len() {
+        if !has_field(fields, needs[i]) {
+            return .Err("$chosen: missing field --${needs[i]}")
+        }
     }
     .Ok(())
 }
@@ -274,9 +325,15 @@ pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sy
 
         let take_val: Option<str> = .None
         let consumed: u64 = next_at
+        let next_short_opt: bool = if next_at < args.len() {
+            let nxt = args[next_at]
+            nxt.starts_with("-") && !nxt.starts_with("--") && nxt.len() > 1 && !is_negative_numeric_token(nxt)
+        } else {
+            false
+        }
         if joined is .Some(jv) {
-            take_val = .Some(jv)
-        } else if next_at < args.len() && !args[next_at].starts_with("--") {
+            take_val = .Some(jv.clone())
+        } else if next_at < args.len() && !args[next_at].starts_with("--") && !next_short_opt {
             take_val = .Some(args[next_at].clone())
             consumed = next_at + 1
         }
@@ -304,13 +361,21 @@ pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sy
                 .None => return .Err("--timeout needs a number of seconds")
             }
             let secs = std.num.parse_f64(v) catch {
-                std.Malformed { .. } => return .Err("--timeout is not a number: $v")
+                std.Malformed { .. } => return .Err("--timeout is not a number or overflows: $v")
             }
-            if secs < 0.0 || secs.is_nan() {
+            if secs.is_nan() || secs.is_infinite() {
+                return .Err("--timeout must be finite: $v")
+            }
+            if secs < 0.0 {
                 return .Err("--timeout must be non-negative: $v")
             }
-            let ms = (secs * 1000.0).to_i64()
-            timeout_ms = if ms <= 0 { 0 } else if ms > 2_000_000_000 { 2_000_000_000 } else { ms.to_i32() }
+            let ms_f = secs * 1000.0
+            if ms_f.is_infinite() || ms_f >= 2_000_000_000.0 {
+                timeout_ms = 2_000_000_000
+            } else {
+                let ms = ms_f.to_i64()
+                timeout_ms = if ms <= 0 { 0 } else { ms.to_i32() }
+            }
             continue(consumed)
         } else if name == "--pretty" {
             pretty = true
@@ -319,6 +384,9 @@ pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sy
             json_out = true
             continue(next_at)
         } else if name == "--raw" {
+            if raw.is_some() {
+                return .Err("--raw was given twice")
+            }
             let v = match take_val {
                 .Some(s) => s
                 .None => return .Err("--raw needs a JSON object")
@@ -329,6 +397,12 @@ pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sy
             let field_name = name[2..].clone()
             if field_name.is_empty() {
                 return .Err("`--` is not a field")
+            }
+            if next_short_opt && take_val is .None {
+                return .Err("--$field_name: unexpected option ${args[next_at]} where a value or new --flag was expected")
+            }
+            if has_field(fields.view_of(), field_name) {
+                return .Err("duplicate field --$field_name")
             }
             fields.push(FieldPair { key: field_name, raw_value: take_val })
             continue(consumed)
@@ -344,15 +418,30 @@ pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sy
         if kind.is_some() {
             return .Err("cannot combine --raw with -t")
         }
-        let msg_type = extract_json_type(raw_json) ?? "raw"
+        let trimmed = raw_json.trim()
+        if trimmed.is_empty() {
+            return .Err("--raw needs a JSON object")
+        }
+        if trimmed.contains("\n") || trimmed.contains("\r") {
+            return .Err("--raw must be a single-line JSON object")
+        }
+        let parsed = std.json.Value.parse(trimmed) catch {
+            b => return .Err("--raw is not valid JSON: ${b.format()}")
+        }
+        if !parsed.is_object() {
+            return .Err("--raw must be a JSON object")
+        }
+        let msg_type = match extract_json_type(trimmed) {
+            .Some(t) => t
+            .None => return .Err("--raw needs a string \"type\" field")
+        }
         if artery.msg.table.find_spec(msg_type).is_none() {
             return .Err("unknown message type $msg_type")
         }
-        if msg_type == "gesture.capture" && raw_json.contains("\"kind\":\"hover\"") {
+        if msg_type == "gesture.capture" && raw_gesture_has_hover(trimmed) {
             return .Err("gesture.capture: unknown gesture kind hover")
         }
-        let trimmed = raw_json.trim()
-        let line = if trimmed.ends_with("\n") { trimmed } else { "$trimmed\n" }
+        let line = "$trimmed\n"
         return .Ok(.Some(Invocation {
             message: .Some(line),
             watching: [],
@@ -370,6 +459,9 @@ pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sy
         .None => return .Err("missing -t TYPE (or --raw JSON)")
     }
     if chosen == "subscribe" {
+        if !fields.is_empty() {
+            return .Err("subscribe takes no fields (unexpected --${fields[0].key})")
+        }
         return .Ok(.Some(Invocation {
             message: .None,
             watching: positional,
@@ -432,9 +524,70 @@ priv fn extract_json_context(line: str) -> Option<str> {
     .Some(s)
 }
 
-priv fn write_all(fd: i32, data: str) -> Result<(), str> needs { artery.sys.ArterySys } {
+priv fn raw_gesture_has_hover(raw: str) -> bool {
+    let raw_b = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(raw_b.view_of())
+    let gestures = root.get_field("gestures") catch { std.json.Bad { .. } => return false }
+    let arr = match gestures {
+        .Some(a) => a
+        .None => return false
+    }
+    loop (elem: std.json.Cursor = arr) {
+        let next = elem.next_elem() catch { std.json.Bad { .. } => break false }
+        let item = match next {
+            .Some(i) => i
+            .None => break false
+        }
+        let kind = item.opt_str("kind") catch { std.json.Bad { .. } => break false }
+        if kind is .Some(k) {
+            if k == "hover" {
+                break true
+            }
+        }
+        continue(elem)
+    }
+}
+
+priv fn poll_fd(fd: i32, events: i32, timeout_ms: i32) -> i32 needs { artery.sys.ArterySys } {
+    if timeout_ms < 0 {
+        loop {
+            let rc = artery.sys.ArterySys.fd_poll(fd, events, -1)
+            if rc == 0 - ERRNO_EINTR {
+                continue
+            }
+            return rc
+        }
+    }
+    if timeout_ms == 0 {
+        loop {
+            let rc = artery.sys.ArterySys.fd_poll(fd, events, 0)
+            if rc == 0 - ERRNO_EINTR {
+                continue
+            }
+            return rc
+        }
+    }
+    let start_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+    loop {
+        let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+        let elapsed = if now_ms > start_ms { now_ms - start_ms } else { 0 }
+        if elapsed >= timeout_ms.to_u64() {
+            return 0
+        }
+        let rem = timeout_ms.to_u64() - elapsed
+        let poll_ms = if rem > 2_000_000_000u64 { 2_000_000_000 } else { rem.to_i32() }
+        let rc = artery.sys.ArterySys.fd_poll(fd, events, poll_ms)
+        if rc == 0 - ERRNO_EINTR {
+            continue
+        }
+        return rc
+    }
+}
+
+priv fn write_all(fd: i32, data: str, timeout_ms: i32) -> Result<(), str> needs { artery.sys.ArterySys } {
     let raw = std.bytes.of_str(data)
     let bytes = raw.view_of()
+    let start_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
     loop (off: u64 = 0) {
         if off >= bytes.len() {
             return .Ok(())
@@ -442,11 +595,38 @@ priv fn write_all(fd: i32, data: str) -> Result<(), str> needs { artery.sys.Arte
         let n = artery.sys.ArterySys.fd_write(fd, bytes[off..], bytes.len() - off)
         if n < 0 {
             let err = 0 - n
-            if err == 11 {
-                let _ = artery.sys.ArterySys.fd_poll(fd, artery.sys.POLL_OUT, 1000)
+            if err == ERRNO_EINTR.to_i64() {
+                continue(off)
+            }
+            if err == ERRNO_EAGAIN.to_i64() {
+                let wait_ms: i32 = if timeout_ms == 0 {
+                    -1
+                } else {
+                    let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+                    let elapsed = if now_ms > start_ms { now_ms - start_ms } else { 0 }
+                    if elapsed >= timeout_ms.to_u64() {
+                        return .Err("write timed out after ${timeout_ms}ms")
+                    }
+                    let rem = timeout_ms.to_u64() - elapsed
+                    if rem > 2_000_000_000u64 { 2_000_000_000 } else { rem.to_i32() }
+                }
+                let ready = poll_fd(fd, artery.sys.POLL_OUT, wait_ms)
+                if ready < 0 {
+                    return .Err("poll failed while writing (errno ${0 - ready})")
+                }
+                if ready == 0 && timeout_ms != 0 {
+                    let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+                    let elapsed = if now_ms > start_ms { now_ms - start_ms } else { 0 }
+                    if elapsed >= timeout_ms.to_u64() {
+                        return .Err("write timed out after ${timeout_ms}ms")
+                    }
+                }
                 continue(off)
             }
             return .Err("write failed (errno $err)")
+        }
+        if n == 0 {
+            return .Err("write failed (errno 5)")
         }
         continue(off + n.to_u64())
     }
@@ -466,6 +646,43 @@ priv fn print_line(line: str, pretty: bool) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(std.bytes.of_str("$formatted\n").view_of()) catch {
         std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("artery msg: write failed ($path)")
     }
+}
+
+priv fn json_line_or_escaped(line: str) -> str {
+    let _ = std.json.Value.parse(line) catch {
+        std.json.Bad { .. } => return escape_json_str(line)
+    }
+    line.clone()
+}
+
+priv fn build_reply_envelope(sent: str, failed: Option<str>, events: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    let kind_str = if failed.is_some() { "error" } else { "reply" }
+    out.push_str("{\"type\":\"$kind_str\",\"sent\":")
+    out.push_str(escape_json_str(sent))
+    if failed is .Some(err) {
+        out.push_str(",\"message\":")
+        out.push_str(escape_json_str(err))
+    }
+    out.push_str(",\"events\":[")
+    for i in 0..events.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(json_line_or_escaped(events[i]))
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"type\":\"error\"}"
+}
+
+priv fn emit_early_error(inv: Invocation, msg: str) -> i32 needs { std.sys.Stdio } {
+    if inv.json_out {
+        let rendered = build_reply_envelope(inv.sent, .Some(msg.clone()), [])
+        print_line(rendered, inv.pretty)
+    } else {
+        std.sys.Stdio.eprintln("artery msg: $msg")
+    }
+    1
 }
 
 priv fn watching_matches(watching: [str], ev_type: str) -> bool {
@@ -492,11 +709,10 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
         }
     }
 
-    let (sock_path, is_newest) = match inv.socket {
+    let (sock_path, is_newest) = match inv.socket.clone() {
         .Some(p) => {
             if artery.msg.socket.validate_socket(p) is .Err(detail) {
-                std.sys.Stdio.eprintln("artery msg: unusable socket $p: $detail")
-                return 1
+                return emit_early_error(inv, "unusable socket $p: $detail")
             }
             (p, false)
         }
@@ -504,33 +720,37 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
             .Ok(.Named(p)) => (p, false)
             .Ok(.Newest(p)) => (p, true)
             .Err(e) => {
-                std.sys.Stdio.eprintln("artery msg: $e")
-                return 1
+                return emit_early_error(inv, e)
             }
         }
     }
 
-    let fd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(sock_path) catch { std.Malformed { .. } => { std.sys.Stdio.eprintln("artery msg: socket path contains NUL"); return 1 } }; artery.sys.ArterySys.unix_connect(cp, 0) }
+    let fd = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(sock_path) catch {
+            std.Malformed { .. } => {
+                return emit_early_error(inv, "socket path contains NUL")
+            }
+        }
+        artery.sys.ArterySys.unix_connect(cp, 0)
+    }
     if fd < 0 {
-        std.sys.Stdio.eprintln("artery msg: connect($sock_path) failed (errno ${0 - fd})")
-        return 1
+        return emit_early_error(inv, "connect($sock_path) failed (errno ${0 - fd})")
     }
     defer artery.sys.ArterySys.fd_close(fd)
 
     if is_newest {
         if artery.msg.socket.authenticate_peer(fd) is .Err(e) {
-            std.sys.Stdio.eprintln("artery msg: $e")
-            return 1
+            return emit_early_error(inv, e)
         }
     }
 
     if inv.message is .Some(payload) {
-        if write_all(fd, payload) is .Err(e) {
+        if write_all(fd, payload, inv.timeout_ms) is .Err(e) {
             std.sys.Stdio.eprintln("artery msg: $e")
             return 1
         }
         if inv.reply is .None {
-            if write_all(fd, BARRIER_JSON) is .Err(e) {
+            if write_all(fd, BARRIER_JSON, inv.timeout_ms) is .Err(e) {
                 std.sys.Stdio.eprintln("artery msg: $e")
                 return 1
             }
@@ -567,16 +787,28 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
             }
         }
 
-        let ready = artery.sys.ArterySys.fd_poll(fd, artery.sys.POLL_IN, poll_ms)
+        let ready = poll_fd(fd, artery.sys.POLL_IN, poll_ms)
         if ready == 0 {
+            let after_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
             if inv.reply is .UntilSnapshot && seen_any {
-                break
+                let idle_ms = if after_ms > last_rx_ms { after_ms - last_rx_ms } else { 0 }
+                if idle_ms >= IDLE_MS {
+                    break
+                }
+                continue
             }
             if inv.reply is .Stream {
                 continue
             }
-            failed_msg = .Some("timed out waiting for reply to ${inv.sent}")
-            break
+            if inv.timeout_ms == 0 {
+                continue
+            }
+            let elapsed = if after_ms > start_ms { after_ms - start_ms } else { 0 }
+            if elapsed >= inv.timeout_ms.to_u64() {
+                failed_msg = .Some("timed out waiting for reply to ${inv.sent}")
+                break
+            }
+            continue
         }
         if ready < 0 {
             failed_msg = .Some("poll failed (errno ${0 - ready})")
@@ -584,6 +816,12 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
         }
 
         let n = artery.sys.ArterySys.fd_read(fd, mut scratch, 4096)
+        if n < 0 {
+            let err = 0 - n
+            if err == ERRNO_EINTR.to_i64() || err == ERRNO_EAGAIN.to_i64() {
+                continue
+            }
+        }
         if n <= 0 {
             if inv.reply is .Stream {
                 break
@@ -594,13 +832,22 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
             failed_msg = .Some("compositor closed connection")
             break
         }
-        buf.push_bytes(scratch[0..n.to_u64()])
+        let got = n.to_u64()
+        if buf.len() + got > MAX_RX_BYTES {
+            failed_msg = .Some("reply exceeded maximum buffered size (${MAX_RX_BYTES} bytes)")
+            break
+        }
+        buf.push_bytes(scratch[0..got])
         last_rx_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
 
         let done: bool = false
+        let rx_start: u64 = 0
         loop {
             let view_b = buf.view_of()
-            let nl = loop (i: u64 = 0) {
+            if rx_start >= view_b.len() {
+                break
+            }
+            let nl = loop (i: u64 = rx_start) {
                 if i >= view_b.len() { break view_b.len() }
                 if view_b[i] == '\n' { break i }
                 continue(i + 1)
@@ -608,9 +855,8 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
             if nl >= view_b.len() {
                 break
             }
-            let line = std.text.from_utf8_lossy(view_b[0..nl])
-            let tail = view_b[nl + 1..].to_vec()
-            buf = std.bytes.Bytes.from_vec(move tail)
+            let line = std.text.from_utf8_lossy(view_b[rx_start..nl])
+            rx_start = nl + 1
             if line.is_empty() {
                 continue
             }
@@ -655,35 +901,34 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
                 }
                 .Stream => {
                     if watching_matches(inv.watching.view_of(), ev_type) {
-                        if inv.json_out { events.push(line) } else { print_line(line, inv.pretty) }
+                        if inv.json_out {
+                            print_line(json_line_or_escaped(line), inv.pretty)
+                        } else {
+                            print_line(line, inv.pretty)
+                        }
                     }
                 }
             }
         }
-        let _ = last_rx_ms
+        if rx_start > 0 {
+            let tail = {
+                let vb = buf.view_of()
+                vb[rx_start..].to_vec()
+            }
+            buf = std.bytes.Bytes.from_vec(move tail)
+        }
         if done {
             break
         }
     }
 
     if inv.json_out {
-        let out = std.bytes.Bytes.new()
-        let kind_str = if failed_msg.is_some() { "error" } else { "reply" }
-        out.push_str("{\"type\":\"$kind_str\",\"sent\":")
-        out.push_str(escape_json_str(inv.sent))
-        if failed_msg is .Some(err) {
-            out.push_str(",\"message\":")
-            out.push_str(escape_json_str(err))
+        let failed_now = failed_msg.is_some()
+        if !(inv.reply is .Stream) || failed_now {
+            let rendered = build_reply_envelope(inv.sent, failed_msg, events.view_of())
+            print_line(rendered, inv.pretty)
         }
-        out.push_str(",\"events\":[")
-        for i in 0..events.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_str(events[i])
-        }
-        out.push_str("]}")
-        let rendered = out.to_str() ?? "{\"type\":\"error\"}"
-        print_line(rendered, inv.pretty)
-        return if failed_msg.is_some() { 1 } else { 0 }
+        return if failed_now { 1 } else { 0 }
     }
 
     if failed_msg is .Some(err) {
@@ -691,4 +936,151 @@ pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.
         return 1
     }
     0
+}
+
+test "msg looks_like_json_literal validates candidates strictly" {
+    assert looks_like_json_literal("true")
+    assert looks_like_json_literal("false")
+    assert looks_like_json_literal("null")
+    assert looks_like_json_literal("42")
+    assert looks_like_json_literal("-3.5")
+    assert looks_like_json_literal("{\"a\":1}")
+    assert looks_like_json_literal("[1,2]")
+    assert looks_like_json_literal("\"hi\"")
+
+    assert !looks_like_json_literal("-inf")
+    assert !looks_like_json_literal("-Infinity")
+    assert !looks_like_json_literal("inf")
+    assert !looks_like_json_literal("01")
+    assert !looks_like_json_literal("-01")
+    assert !looks_like_json_literal("{bad")
+    assert !looks_like_json_literal("[bad")
+    assert !looks_like_json_literal("\"bad")
+    assert !looks_like_json_literal("{\"a\":}")
+    assert !looks_like_json_literal("NaN")
+    assert !looks_like_json_literal("")
+    assert !looks_like_json_literal("hello")
+    assert !looks_like_json_literal("123abc")
+    assert !looks_like_json_literal("truex")
+    assert !looks_like_json_literal("{\"a\":1}extra")
+}
+
+test "msg parse_args rejects non-finite timeouts duplicate raw short option values and bad raw" {
+    provide { std.sys.Stdio.Null } {
+        assert parse_args(["-t", "quit", "--timeout", "inf"]) is .Err(_)
+        assert parse_args(["-t", "quit", "--timeout", "1e999"]) is .Err(_)
+        assert parse_args(["-t", "quit", "--timeout", "-inf"]) is .Err(_)
+
+        let overflow_ms = parse_args(["-t", "quit", "--timeout", "1e308"])
+        assert overflow_ms is .Ok(.Some(_))
+        if overflow_ms is .Ok(.Some(inv)) {
+            assert inv.timeout_ms == 2_000_000_000
+        }
+
+        assert parse_args(["--raw", "{\"type\":\"quit\"}", "--raw", "{\"type\":\"quit\"}"]) is .Err(_)
+        assert parse_args(["-t", "-h"]) is .Err(_)
+        assert parse_args(["-t", "-t"]) is .Err(_)
+        assert parse_args(["--raw", "-t", "quit"]) is .Err(_)
+
+        if parse_args(["--raw", "{bad"]) is .Err(msg) {
+            assert !msg.contains("unknown message type")
+        } else {
+            assert false
+        }
+        if parse_args(["--raw", "{}"]) is .Err(msg) {
+            assert !msg.contains("unknown message type")
+            assert msg.contains("type")
+        } else {
+            assert false
+        }
+        if parse_args(["-t", "-h"]) is .Err(msg) {
+            assert msg.contains("-t")
+        } else {
+            assert false
+        }
+
+        // Escaped unicode (\u0068over -> hover) and spaced hover must both be caught.
+        assert parse_args(["--raw", "{\"type\":\"gesture.capture\",\"gestures\":[{\"kind\":\"\\u0068over\",\"fingers\":3}]}"]) is .Err(_)
+        assert parse_args(["--raw", "{\"type\" : \"gesture.capture\", \"gestures\" : [ { \"kind\" : \"hover\" } ] }"]) is .Err(_)
+
+        assert parse_args(["-t", "subscribe", "--foo", "1"]) is .Err(_)
+
+        // Valid negative numeric literals still pass as values.
+        let neg = parse_args(["-t", "input.pointer", "--x", "-1.5", "--y", "-2"])
+        assert neg is .Ok(.Some(_))
+    }
+}
+
+test "msg parse_args enforces duplicate keys single-dot keys id scopes and sorted nested keys" {
+    provide { std.sys.Stdio.Null } {
+        assert parse_args(["-t", "view.layout", "--id", "1", "--id", "2"]) is .Err(_)
+        assert parse_args(["-t", "output.configure", "--name", "DP-1", "--mode.width", "1", "--mode.width", "2"]) is .Err(_)
+        assert parse_args(["-t", "output.configure", "--name", "DP-1", "--mode.a.b", "1"]) is .Err(_)
+        assert parse_args(["-t", "output.configure", "--name", "DP-1", "--mode."]) is .Err(_)
+
+        assert parse_args(["-t", "notification.expire", "--id", "4294967296"]) is .Err(_)
+        assert parse_args(["-t", "notification.dismiss", "--id", "seven"]) is .Err(_)
+        assert parse_args(["-t", "clipboard.paste", "--id", "4294967295"]) is .Ok(.Some(_))
+
+        // launcher.launch keeps string desktop IDs (never u32-checked).
+        let desktop = parse_args(["-t", "launcher.launch", "--id", "firefox.desktop", "--generation", "3"])
+        assert desktop is .Ok(.Some(_))
+        if desktop is .Ok(.Some(inv)) {
+            if inv.message is .Some(m) {
+                assert m.contains("\"id\":\"firefox.desktop\"")
+            } else {
+                assert false
+            }
+        }
+
+        assert parse_args(["-t", "bind.add", "--action", "exec foot"]) is .Err(_)
+        assert parse_args(["-t", "view.anr_resolve", "--id", "1"]) is .Err(_)
+        assert parse_args(["-t", "tray.menu.closed"]) is .Err(_)
+
+        let sorted = parse_args(["-t", "view.layout", "--id", "1", "--frame.y", "2", "--clip.height", "10", "--frame.x", "1", "--clip.width", "5"])
+        assert sorted is .Ok(.Some(_))
+        if sorted is .Ok(.Some(inv)) {
+            if inv.message is .Some(m) {
+                assert m.contains("\"clip\":{\"height\":10,\"width\":5}")
+                assert m.contains("\"frame\":{\"x\":1,\"y\":2}")
+                let ci = m.find("\"clip\":") ?? 9999
+                let fi = m.find("\"frame\":") ?? 0
+                assert ci < fi
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "msg reply envelope escapes malformed event lines and stays strict JSON" {
+    assert json_line_or_escaped("{\"type\":\"ok\"}") == "{\"type\":\"ok\"}"
+    assert json_line_or_escaped("{broken") == escape_json_str("{broken")
+
+    let events = ["{\"type\":\"a\"}", "{broken", "not json"]
+    let env = build_reply_envelope("output.query", .None, events)
+    let parsed = std.json.Value.parse(env)?
+    assert parsed.is_object()
+    assert env.contains("{\"type\":\"a\"}")
+    assert env.contains(escape_json_str("{broken"))
+    assert !env.contains("{broken}")
+
+    let err_env = build_reply_envelope("quit", .Some("connect refused"), [])
+    let ep = std.json.Value.parse(err_env)?
+    assert ep.is_object()
+    assert err_env.contains("\"type\":\"error\"")
+    assert err_env.contains("\"events\":[]")
+}
+
+test "msg run_main emits JSON error envelope on early socket failure under --json" {
+    let out = provide { artery.sys.ArterySys, std.sys.Stdio.Capture, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rc = run_main(["-t", "output.query", "--json", "--socket", "/nonexistent/artery-msg-test.sock"])
+        assert rc == 1
+        std.sys.Stdio.Capture.stdout_text() ?? ""
+    }
+    assert out.contains("\"type\":\"error\"")
+    assert out.contains("\"sent\":\"output.query\"")
+    assert out.contains("\"events\":[]")
+    let parsed = std.json.Value.parse(out.trim())?
+    assert parsed.is_object()
 }

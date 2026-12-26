@@ -34,49 +34,70 @@ let clipboardDialogEl = null;
 let clipboardInputEl = null;
 let clipboardListEl = null;
 
+/* The picker's open/close lifecycle — including closing the competing
+ * launcher and notification centre first, taking the keyboard on the way up,
+ * handing it back on the way down and clearing the overlay rectangle. */
+const clipboardPicker = createPicker({
+  name: 'clipboard',
+  host: clipboardEl,
+  isOpen: () => clipboardOpen,
+  setOpen: (open) => { clipboardOpen = open; },
+  onOpen: () => {
+    /* Asked for on open rather than kept up to date: the compositor sends the
+       history whenever it changes anyway, and a picker that is not on screen
+       has no use for it. */
+    send({ type: 'clipboard.query' });
+    renderClipboard();
+  },
+  onClose: () => {
+    clipboardFilter = '';
+    clipboardDialogEl = null;
+    clipboardInputEl = null;
+    clipboardListEl = null;
+  },
+});
+
 /* Open it, or take it down. Bound to Mod4+Shift+v by default, which arrives
  * here as a shell command — the compositor routes the chord, so opening is
  * never a key handler. Steering inside it is: the picker takes the keyboard
  * on the way up so that the arrow keys reach the rows rather than the window
  * underneath, and hands it back on the way down. See keys.js. */
 function toggleClipboard() {
-  if (clipboardOpen) {
-    closeClipboard();
-    return;
-  }
-  clipboardOpen = true;
-  keyNavOpen('clipboard');
-  /* Asked for on open rather than kept up to date: the compositor sends the
-     history whenever it changes anyway, and a picker that is not on screen has
-     no use for it. */
-  send({ type: 'clipboard.query' });
-  renderClipboard();
+  clipboardPicker.toggle();
 }
 
 function closeClipboard() {
-  if (!clipboardOpen) return;
-  clipboardOpen = false;
-  clipboardFilter = '';
-  keyNavClose('clipboard');
-  clipboardDialogEl = null;
-  clipboardInputEl = null;
-  clipboardListEl = null;
-  clipboardEl.replaceChildren();
-  clipboardEl.hidden = true;
-  setOverlay('clipboard', null);
+  clipboardPicker.close();
 }
 
 /* What the compositor last sent. Drawn only if the picker is open — the
  * message arrives on every copy, and redrawing a hidden element would be a
  * composited frame of the whole desktop per copy. */
 function applyClipboard(entries) {
+  /* Identity, not position, across a redraw: the highlighted row's id is
+     what the keyboard is on, and a copy arriving at the top of the history
+     shifts every row below it by one. Keeping the numeric index would leave
+     the highlight on whatever slid into that slot rather than on the entry
+     somebody was looking at. Captured from the filtered list because that is
+     the list the keyboard is steering, and followed in the new filtered list
+     after the update. */
+  const wasOpen = clipboardOpen;
+  const selectedId = wasOpen
+    ? clipboardEntries.filter(clipboardMatches)[keyNavIndex('clipboard')]?.id
+    : undefined;
   clipboardEntries = (Array.isArray(entries) ? entries : [])
     .filter((e) => e && typeof e === 'object' && !Array.isArray(e)
       && Number.isInteger(e.id) && e.id >= 0 && e.id <= 0xffffffff
       && typeof e.text === 'string')
     .slice(0, 64)
     .map((e) => ({ id: e.id, text: e.text.slice(0, 4096) }));
-  if (clipboardOpen) renderClipboardList();
+  if (!wasOpen) return;
+  const follow = selectedId === undefined
+    ? -1
+    : clipboardEntries.filter(clipboardMatches)
+      .findIndex((entry) => entry.id === selectedId);
+  if (follow >= 0) keyNavSelect('clipboard', follow);
+  renderClipboardList();
 }
 
 /* The one line a row draws for an entry: whitespace collapsed, because a
@@ -114,21 +135,12 @@ function renderClipboard() {
      box, the same way renderScreencastPicker positions `#screencast`. */
   dockToOutput(clipboardEl);
 
-  const dialog = document.createElement('div');
-  dialog.className = 'clipboard-dialog';
   /* A dialog says so, and says what it is for. Nothing in the shell is a
      document landmark an assistive client can arrive at by wandering — every
      one of these surfaces appears in answer to a chord — so the label is the
-     only thing that will be read when it does. */
-  dialog.setAttribute('role', 'dialog');
-  dialog.setAttribute('aria-modal', 'true');
-  dialog.setAttribute('aria-label', 'Clipboard history');
-
-  /* A click inside the dialog must not reach the document listener that
-     closes pickers — it only ever sees the clicks that missed one, and a click
-     in the filter field is how somebody puts the caret back where they left
-     it. The rows stop their own clicks; this is the frame around them. */
-  dialog.addEventListener('click', (e) => e.stopPropagation?.());
+     only thing that will be read when it does. createPickerDialog gives it
+     the role, the modal flag and the click stopper a picker frame needs. */
+  const dialog = createPickerDialog('clipboard-dialog', 'Clipboard history');
 
   const input = document.createElement('input');
   input.type = 'text';
@@ -141,6 +153,8 @@ function renderClipboard() {
   input.setAttribute('role', 'combobox');
   input.setAttribute('aria-label', 'Filter clipboard history');
   input.setAttribute('aria-expanded', 'true');
+  input.setAttribute('aria-controls', 'clipboard-list');
+  input.setAttribute('aria-autocomplete', 'list');
   input.addEventListener('input', () => {
     const filter = String(input.value ?? '');
     if (filter === clipboardFilter) return;
@@ -165,6 +179,7 @@ function renderClipboard() {
 
   const list = document.createElement('div');
   list.className = 'clipboard-list';
+  list.id = 'clipboard-list';
   list.setAttribute('role', 'listbox');
   list.setAttribute('aria-label', 'Copied items');
   dialog.append(list);
@@ -215,6 +230,22 @@ function renderClipboard() {
 
   dialog.addEventListener('keydown', (e) => {
     if (e.key !== 'Delete') return;
+    /* A held Delete is the same press repeating; it must not walk down the
+       history forgetting one entry after another. */
+    if (isRepeatKeydown(e)) return;
+    const input = clipboardInputEl;
+    const editing = !!input
+      && (document.activeElement === input || input._focused === true);
+    const filterText = clipboardFilter || String(input?.value ?? '');
+    const hasCaretSelection = typeof input?.selectionStart === 'number'
+      && typeof input?.selectionEnd === 'number'
+      && input.selectionStart !== input.selectionEnd;
+    /* Deleting a character out of a typed filter is text editing, not
+       forgetting the row that happens to be highlighted under it. Only a
+       key event explicitly targeting a row may forget one while the field is
+       active and non-empty. */
+    const targetsRow = e.target?.classList?.contains?.('clipboard-row') === true;
+    if (editing && !targetsRow && (filterText !== '' || hasCaretSelection)) return;
     const row = keyNavRow('clipboard');
     if (!row?._keyRemove) return;
     e.preventDefault?.();
@@ -237,35 +268,43 @@ function renderClipboardList() {
   const shown = clipboardEntries.filter(clipboardMatches);
 
   if (shown.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'clipboard-empty';
     /* Two reasons for an empty list and the shell can tell them apart here,
        unlike at the last copy: something was typed, so say what found
        nothing — a picker that answered "nothing copied yet" to a filter would
        read as though the history had been emptied. */
-    empty.textContent = clipboardFilter
+    list.append(createPickerEmpty('clipboard-empty', clipboardFilter
       ? `Nothing matches “${clipboardFilter}”.`
-      : 'Nothing copied yet.';
-    list.append(empty);
+      : 'Nothing copied yet.'));
   }
 
   for (const entry of shown) {
-    const row = document.createElement('button');
+    const row = document.createElement('div');
     row.className = 'clipboard-row';
     keyNavRowEl(row);
 
-    const text = document.createElement('span');
-    text.className = 'clipboard-text';
+    /* The paste and forget controls are siblings rather than a clickable
+       element nested in another: a button inside a button is invalid markup
+       and an assistive client has no unambiguous thing to announce when the
+       nested control has no role, label or focus of its own. The row keeps
+       the keyboard-nav row and its chosen actions so arrows, Enter and Delete
+       behave exactly as before. */
+    const pasteButton = document.createElement('button');
+    pasteButton.type = 'button';
+    pasteButton.setAttribute('type', 'button');
+    pasteButton.className = 'clipboard-paste clipboard-text';
+    pasteButton.tabIndex = -1;
     /* Whitespace collapsed for the row only: what is pasted is what was
        copied, and a multi-line entry drawn as it stands would make one row as
        tall as the screen. */
-    text.textContent = clipboardRowText(entry.text);
-    row.append(text);
+    pasteButton.textContent = clipboardRowText(entry.text);
 
-    const forget = document.createElement('span');
-    forget.className = 'clipboard-forget';
-    forget.textContent = '✕';
-    row.append(forget);
+    const forgetButton = document.createElement('button');
+    forgetButton.type = 'button';
+    forgetButton.setAttribute('type', 'button');
+    forgetButton.className = 'clipboard-forget';
+    forgetButton.setAttribute('aria-label', 'Forget entry');
+    forgetButton.tabIndex = -1;
+    forgetButton.textContent = '✕';
 
     /* What it means to have chosen this row, on either input device. Written
        on the element rather than kept beside the list, because the list is
@@ -275,22 +314,32 @@ function renderClipboardList() {
       send({ type: 'clipboard.paste', id: entry.id });
       closeClipboard();
     };
+    const remove = () => send({ type: 'clipboard.forget', id: entry.id });
     row._keyPaste = paste;
     /* And what Delete does on it. */
-    row._keyRemove = () => send({ type: 'clipboard.forget', id: entry.id });
+    row._keyRemove = remove;
 
+    pasteButton.addEventListener('click', (e) => {
+      e.stopPropagation?.();
+      paste();
+    });
+    forgetButton.addEventListener('click', (e) => {
+      e.stopPropagation?.();
+      remove();
+    });
+    /* Kept as a row-level handler too, so a click delivered to the row itself
+       (or a target inside it that did not stop propagation) still means what
+       it did when the whole row was one button. The two controls stop their
+       own clicks, so a real pointer press never runs both paths. */
     row.addEventListener('click', (e) => {
       e.stopPropagation?.();
-      /* The ✕ forgets the entry; anywhere else on the row pastes it. One
-         listener, because the target says which was hit — and a second
-         element with its own listener would be a second thing to keep in step
-         with the row it belongs to. */
-      if (e.target === forget) {
-        send({ type: 'clipboard.forget', id: entry.id });
+      if (e.target === forgetButton) {
+        remove();
         return;
       }
       paste();
     });
+    row.append(pasteButton, forgetButton);
     list.append(row);
   }
 

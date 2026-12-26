@@ -61,18 +61,34 @@ pub fn is_quit_event(json: str) -> bool {
     is_event_type(json, "quit")
 }
 
-/// Flush all queued outbound batches to `ipc_fd`. Returns `false` on write failure.
+/// Maximum number of non-blocking read chunks drained per `read_ipc_lines` call.
+pub const MAX_READ_CHUNKS: u64 = 64
+
+/// Maximum total bytes drained per `read_ipc_lines` call before yielding (4 MiB).
+pub const MAX_READ_BYTES: u64 = 4 * 1024 * 1024
+
+/// Flush queued outbound batches to `ipc_fd`, retaining unwritten tail bytes on
+/// partial writes or EAGAIN (`write_fd == 0`). Returns `true` while the connection
+/// remains usable (including when bytes stay queued for a later writable tick),
+/// and `false` when `outbound` is closed or a write fails (`rc < 0`).
 pub fn flush_outbound(ipc_fd: i32, mut outbound: Outbound) -> bool needs { BridgeSys } {
+    if outbound.is_closed() {
+        return false
+    }
     loop {
-        match outbound.take_batch() {
-            .Some(buf) => {
-                let rc = write_fd(ipc_fd, buf.view_of())
-                if rc < 0 {
-                    return false
-                }
-            }
-            .None => return true
+        if !outbound.fill_pending() {
+            return !outbound.is_closed()
         }
+        let view = outbound.pending_slice()
+        let rc = write_fd(ipc_fd, view)
+        if rc < 0 {
+            return false
+        }
+        if rc == 0 {
+            // EAGAIN / EWOULDBLOCK: retain unwritten bytes in outbound.pending.
+            return true
+        }
+        outbound.advance_pending(rc.to_u64())
     }
 }
 
@@ -100,28 +116,46 @@ pub fn read_ipc_lines(
     mut buf: [u8],
 ) -> IpcRead needs { BridgeSys } {
     let lines: Vec<str> = []
-    let got_n = std.ffi.CSize.from_u64(0u64)
-    let rrc = read_fd_chunk(ipc_fd, mut buf, mut got_n)
-    if rrc == LINE_EOF || rrc == LINE_ERR || rrc == LINE_OVERRUN {
-        return .Closed
+    if buf.is_empty() {
+        return .Lines(move lines)
     }
-    if rrc == LINE_OK {
-        let n = got_n.to_u64()
-        if n > 0u64 {
-            if !reader.feed(buf[0..n]) {
-                return .Closed
-            }
-            loop {
-                match reader.next_line(false) {
-                    .Line(ln) => {
-                        if is_quit_event(ln) {
-                            return .Quit
-                        }
-                        lines.push(move ln)
+    let iters: u64 = 0
+    let total: u64 = 0u64
+    loop {
+        if iters >= MAX_READ_CHUNKS || total >= MAX_READ_BYTES {
+            break
+        }
+        let got_n = std.ffi.CSize.from_u64(0u64)
+        let rrc = read_fd_chunk(ipc_fd, mut buf, mut got_n)
+        iters += 1
+        if rrc == LINE_AGAIN {
+            break
+        }
+        if rrc == LINE_EOF || rrc == LINE_ERR || rrc == LINE_OVERRUN {
+            return .Closed
+        }
+        if rrc != LINE_OK {
+            break
+        }
+        let raw_n = got_n.to_u64()
+        if raw_n == 0u64 {
+            break
+        }
+        let n = if raw_n < buf.len() { raw_n } else { buf.len() }
+        total += n
+        if !reader.feed(buf[0..n]) {
+            return .Closed
+        }
+        loop {
+            match reader.next_line(false) {
+                .Line(ln) => {
+                    if is_quit_event(ln) {
+                        return .Quit
                     }
-                    .Eof | .Overrun => return .Closed
-                    .Pending => break
+                    lines.push(move ln)
                 }
+                .Eof | .Overrun => return .Closed
+                .Pending => break
             }
         }
     }

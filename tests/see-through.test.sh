@@ -16,7 +16,7 @@
 # and says so, an impossible crop heals and says so, and a crop the shell means
 # (empty, a column scrolled out of its strip) hides the window rather than
 # painting it over the monitor beside it.
-set -u
+set -uo pipefail
 
 viewport=$(realpath "${1:?usage: see-through.test.sh VIEWPORT PAINT-CLIENT CAPTURE-CLIENT}")
 paint_client=$(realpath "${2:?}")
@@ -30,7 +30,7 @@ body=ffff0000
 edge=ff0000ff
 body_rgb=${body#ff}
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 paint_pid=
 
@@ -43,7 +43,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-printf '{ "layout": "tiling" }\n' >"$workdir/config.json"
+printf '{ "layout": "scrolling" }\n' >"$workdir/config.json"
 
 unset WAYLAND_DISPLAY
 mkdir -p "$workdir/runtime"
@@ -58,7 +58,7 @@ viewport_pid=$!
 display=
 for _ in $(seq 1 100); do
 	display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' "$workdir/viewport.log" \
-		| head -1 | cut -d= -f2)
+		| head -1 | cut -d= -f2 || true)
 	[ -n "$display" ] && break
 	kill -0 "$viewport_pid" 2>/dev/null || break
 	sleep 0.1
@@ -80,7 +80,7 @@ paint_pid=$!
 placed=
 for _ in $(seq 1 150); do
 	placed=$(grep -Eo 'view [0-9]+: placed at [0-9]+x[0-9]+[+-][0-9]+[+-][0-9]+' \
-		"$workdir/viewport.log" | tail -1)
+		"$workdir/viewport.log" | tail -1 || true)
 	[ -n "$placed" ] && break
 	kill -0 "$paint_pid" 2>/dev/null || break
 	sleep 0.1

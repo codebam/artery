@@ -72,6 +72,8 @@ typedef struct {
     uint32_t data_len;
 } VeinShmCopyMeta;
 
+typedef VeinShmCopyMeta VeinWlShmCopyMeta;
+
 // Display & protocol core
 uint64_t vein_wl_display_create(void);
 void     vein_wl_display_destroy(uint64_t disp_id);
@@ -108,8 +110,12 @@ uint32_t vein_wl_obj_version(uint64_t obj_id);
 uint32_t vein_wl_obj_iface(uint64_t obj_id);
 uint64_t vein_wl_obj_client(uint64_t obj_id);
 int32_t  vein_wl_shm_copy_buffer(uint64_t buffer_obj_id, uint8_t *dst, size_t dst_cap, VeinShmCopyMeta *out_meta);
+int32_t  vein_wl_shm_buffer_meta(uint64_t buffer_obj_id, VeinWlShmCopyMeta *out_meta);
 uint32_t vein_wl_shm_buffer_size(uint64_t buffer_obj_id);
 int32_t  vein_wl_shm_write_buffer(uint64_t buffer_obj_id, const uint8_t *src, size_t src_len, uint32_t src_w, uint32_t src_h, uint32_t src_stride, int32_t reg_x, int32_t reg_y);
 int32_t  vein_wl_shm_init(uint64_t disp_id);
 int32_t  vein_wl_create_memfd_with_bytes(const uint8_t *data, size_t len);
+int32_t  vein_wl_fd_is_unix_listening_socket(int32_t fd);
+int32_t  vein_wl_fd_is_watchable_close_fd(int32_t fd);
 void     vein_wl_close_fd(int32_t fd);
+int32_t  vein_test_socketpair_client_run(uint64_t disp_id, uint32_t cap_mask);

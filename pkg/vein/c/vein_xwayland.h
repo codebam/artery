@@ -124,6 +124,7 @@ int32_t  vein_xw_spawn(
 int32_t  vein_xw_read_display_fd(int32_t read_fd, int32_t timeout_ms, uint8_t *out_buf, size_t out_cap);
 int32_t  vein_xw_waitpid(int32_t pid, int32_t nohang, int32_t *out_status);
 int32_t  vein_xw_kill(int32_t pid, int32_t sig);
+void     vein_xw_sleep_ms(int32_t ms);
 void     vein_xw_close_fd(int32_t fd);
 
 // libxcb + xcb-ewmh + xcb-icccm X11 window manager bridge

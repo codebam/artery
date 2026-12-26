@@ -1,0 +1,445 @@
+namespace vein
+
+priv struct PresWireMsg {
+    obj: u32
+    opcode: u16
+    size: u32
+    words: Vec<u32>
+}
+
+priv fn pres_wire_read_u32(buf: Vec<u8>, off: u64) -> u32 {
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1u64].to_u32()
+    let b2 = buf[off + 2u64].to_u32()
+    let b3 = buf[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn pres_read_wire_msgs(fd: i32) -> Vec<PresWireMsg> needs { backend.VeinBackendSys } {
+    let out: Vec<PresWireMsg> = []
+    let cap: u64 = 8192u64
+    let buf: Vec<u8> = std.Vec.filled(cap, 0u8)
+    let n = backend.VeinBackendSys.seat_fd_read(
+        fd,
+        mut buf.slice_mut(0u64, cap),
+        std.ffi.CSize.from_u64(cap),
+    )
+    if n <= 0i32 { return out }
+    let got = std.num.min(n.to_u64(), cap)
+    let pos: u64 = 0u64
+    while pos + 8u64 <= got {
+        let obj = pres_wire_read_u32(buf, pos)
+        let hdr = pres_wire_read_u32(buf, pos + 4u64)
+        let opcode = (hdr & 0xFFFFu32).to_u16()
+        let size = hdr >> 16u32
+        if size < 8u32 || pos + size.to_u64() > got { break }
+        let words: Vec<u32> = []
+        let end = pos + size.to_u64()
+        let off: u64 = pos + 8u64
+        while off + 4u64 <= end {
+            words.push(pres_wire_read_u32(buf, off))
+            off += 4u64
+        }
+        out.push(PresWireMsg { obj, opcode, size, words: move words })
+        pos += size.to_u64()
+    }
+    out
+}
+
+priv fn pres_wire_count(msgs: Vec<PresWireMsg>, opcode: u16, size: u32) -> u64 {
+    let count: u64 = 0u64
+    for m in msgs {
+        if m.opcode == opcode && m.size == size {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn pres_wire_words(msgs: Vec<PresWireMsg>, opcode: u16, size: u32) -> Option<Vec<u32>> {
+    for m in msgs {
+        if m.opcode == opcode && m.size == size {
+            return .Some(m.words.clone())
+        }
+    }
+    .None
+}
+
+test "presentation unit: defaults and zero or duplicate feedback rejected" {
+    provide { VeinSys } {
+        let p = compositor.PresentationState.new()
+        assert p.clock_id == compositor.CLOCK_MONOTONIC_ID
+        assert p.pending_count() == 0u64
+
+        // Zero feedback object ids are always rejected.
+        p.queue_feedback_for_output(0u64, 1u64, 2u64, 3u64, 4u64)
+        p.queue_feedback(0u64, 1u64, 2u64, 3u64)
+        assert p.pending_count() == 0u64
+
+        p.queue_feedback_for_output(42u64, 7u64, 11u64, 5u64, 99u64)
+        assert p.pending_count() == 1u64
+
+        // Duplicate feedback_obj_id is rejected and leaves the original entry intact.
+        p.queue_feedback_for_output(42u64, 8u64, 12u64, 6u64, 100u64)
+        p.queue_feedback(42u64, 9u64, 13u64, 7u64)
+        assert p.pending_count() == 1u64
+
+        let e = p.pending[0]
+        assert e.feedback_obj_id == 42u64
+        assert e.surface_id == 7u64
+        assert e.client_id == 11u64
+        assert e.commit_seq == 5u64
+        assert e.output_id == 99u64
+    }
+}
+
+test "presentation unit: queue_feedback vs queue_feedback_for_output and set_surface_output" {
+    provide { VeinSys } {
+        let p = compositor.PresentationState.new()
+        p.queue_feedback(101u64, 5u64, 1u64, 1u64)
+        p.queue_feedback_for_output(102u64, 5u64, 2u64, 2u64, 77u64)
+        p.queue_feedback_for_output(103u64, 6u64, 3u64, 3u64, 88u64)
+        assert p.pending_count() == 3u64
+
+        assert p.pending[0].feedback_obj_id == 101u64
+        assert p.pending[0].surface_id == 5u64
+        assert p.pending[0].client_id == 1u64
+        assert p.pending[0].commit_seq == 1u64
+        assert p.pending[0].output_id == 0u64
+
+        assert p.pending[1].feedback_obj_id == 102u64
+        assert p.pending[1].output_id == 77u64
+        assert p.pending[2].feedback_obj_id == 103u64
+        assert p.pending[2].output_id == 88u64
+
+        // Updating a surface's output rewrites every pending entry for that surface only.
+        p.set_surface_output(5u64, 42u64)
+        assert p.pending[0].output_id == 42u64
+        assert p.pending[1].output_id == 42u64
+        assert p.pending[2].output_id == 88u64
+
+        p.set_surface_output(999u64, 55u64)
+        assert p.pending[0].output_id == 42u64
+        assert p.pending[1].output_id == 42u64
+        assert p.pending[2].output_id == 88u64
+    }
+}
+
+test "presentation unit: pending cap rejects overflow and frees slots on destroy" {
+    provide { VeinSys } {
+        let p = compositor.PresentationState.new()
+        let cap = compositor.MAX_PENDING_FEEDBACKS
+        let i: u64 = 0u64
+        while i < cap {
+            p.queue_feedback_for_output(i + 1u64, 1u64, 1u64, i, 0u64)
+            i = i + 1u64
+        }
+        assert p.pending_count() == cap
+        assert p.pending[cap - 1u64].feedback_obj_id == cap
+
+        // Overflow beyond the cap is not appended.
+        p.queue_feedback_for_output(999_999u64, 2u64, 2u64, 7u64, 0u64)
+        assert p.pending_count() == cap
+        assert p.pending[cap - 1u64].feedback_obj_id == cap
+
+        // Removing one entry frees exactly one slot for a new feedback.
+        p.on_obj_destroy(10u64)
+        assert p.pending_count() == cap - 1u64
+        p.queue_feedback_for_output(999_999u64, 2u64, 2u64, 7u64, 0u64)
+        assert p.pending_count() == cap
+        assert p.pending[cap - 1u64].feedback_obj_id == 999_999u64
+    }
+}
+
+test "presentation unit: on_obj_destroy and on_client_disconnect cleanup" {
+    provide { VeinSys } {
+        let p = compositor.PresentationState.new()
+        p.queue_feedback_for_output(1u64, 10u64, 100u64, 1u64, 0u64)
+        p.queue_feedback_for_output(2u64, 10u64, 200u64, 2u64, 0u64)
+        p.queue_feedback_for_output(3u64, 11u64, 100u64, 3u64, 0u64)
+        p.queue_feedback_for_output(4u64, 11u64, 200u64, 4u64, 0u64)
+        assert p.pending_count() == 4u64
+
+        p.on_obj_destroy(2u64)
+        assert p.pending_count() == 3u64
+        assert p.pending[0].feedback_obj_id == 1u64
+        assert p.pending[1].feedback_obj_id == 3u64
+        assert p.pending[2].feedback_obj_id == 4u64
+
+        p.on_client_disconnect(100u64)
+        assert p.pending_count() == 1u64
+        assert p.pending[0].feedback_obj_id == 4u64
+        assert p.pending[0].client_id == 200u64
+
+        p.on_obj_destroy(999u64)
+        p.on_client_disconnect(999u64)
+        assert p.pending_count() == 1u64
+        assert p.pending[0].feedback_obj_id == 4u64
+    }
+}
+
+test "presentation unit: real display handle_bind emits clock_id" {
+    provide { VeinSys, vein.loop.VeinLoopSys, backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let srv = -1i32
+        let cli = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv, mut cli) == 0i32
+        let cid = disp.create_client_fd(srv, wl.CAP_DEFAULT)
+        assert cid != 0u64
+
+        let pres_obj = wl.create_server_resource(cid, proto.IFACE_WP_PRESENTATION, 1u32)
+        assert pres_obj != 0u64
+        assert VeinSys.wl_obj_client(pres_obj) == cid
+
+        let p = compositor.PresentationState.new()
+        assert p.clock_id == compositor.CLOCK_MONOTONIC_ID
+        p.clock_id = 7u32
+        p.handle_bind(pres_obj)
+        disp.flush()
+
+        let opcode = proto.EV_WP_PRESENTATION_CLOCK_ID.to_u16()
+        let msgs = pres_read_wire_msgs(cli)
+        assert pres_wire_count(msgs, opcode, 12u32) == 1u64
+        let .Some(words) = pres_wire_words(msgs, opcode, 12u32) else {
+            assert false
+            return
+        }
+        assert words.len() == 1u64
+        assert words[0] == 7u32
+
+        VeinSys.wl_close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "presentation unit: real display discard_surface destroys matching feedbacks" {
+    provide { VeinSys, vein.loop.VeinLoopSys, backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let srv = -1i32
+        let cli = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv, mut cli) == 0i32
+        let cid = disp.create_client_fd(srv, wl.CAP_DEFAULT)
+        assert cid != 0u64
+
+        let fb1 = wl.create_server_resource(cid, proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        let fb2 = wl.create_server_resource(cid, proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        let fb_other = wl.create_server_resource(cid, proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        assert fb1 != 0u64 && fb2 != 0u64 && fb_other != 0u64
+
+        let p = compositor.PresentationState.new()
+        p.queue_feedback_for_output(fb1, 10u64, cid, 1u64, 0u64)
+        p.queue_feedback_for_output(fb2, 10u64, cid, 2u64, 0u64)
+        p.queue_feedback_for_output(fb_other, 11u64, cid, 3u64, 0u64)
+        assert p.pending_count() == 3u64
+
+        p.discard_surface(10u64)
+        assert p.pending_count() == 1u64
+        assert p.pending[0].feedback_obj_id == fb_other
+        assert VeinSys.wl_obj_client(fb1) == 0u64
+        assert VeinSys.wl_obj_client(fb2) == 0u64
+        assert VeinSys.wl_obj_client(fb_other) == cid
+
+        disp.flush()
+        let msgs = pres_read_wire_msgs(cli)
+        assert pres_wire_count(msgs, proto.EV_WP_PRESENTATION_FEEDBACK_DISCARDED.to_u16(), 8u32) == 2u64
+        assert pres_wire_count(msgs, proto.EV_WP_PRESENTATION_FEEDBACK_PRESENTED.to_u16(), 36u32) == 0u64
+        assert pres_wire_count(msgs, proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT.to_u16(), 12u32) == 0u64
+
+        p.pending.clear()
+        VeinSys.wl_close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "presentation unit: real display mark_presented output matching and payload" {
+    provide { VeinSys, vein.loop.VeinLoopSys, backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let srv = -1i32
+        let cli = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv, mut cli) == 0i32
+        let cid = disp.create_client_fd(srv, wl.CAP_DEFAULT)
+        assert cid != 0u64
+
+        let out_same = wl.create_server_resource(cid, proto.IFACE_WL_OUTPUT, 4u32)
+        assert out_same != 0u64
+        VeinSys.wl_set_surface_output(out_same, 55u64)
+        assert VeinSys.wl_obj_output_id(out_same) == 55u64
+        assert VeinSys.wl_obj_client(out_same) == cid
+
+        let fb_match = wl.create_server_resource(cid, proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        let fb_mismatch = wl.create_server_resource(cid, proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        let fb_surface11 = wl.create_server_resource(cid, proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        assert fb_match != 0u64 && fb_mismatch != 0u64 && fb_surface11 != 0u64
+
+        let p = compositor.PresentationState.new()
+        p.queue_feedback_for_output(fb_match, 10u64, cid, 1u64, 55u64)
+        p.queue_feedback_for_output(fb_mismatch, 10u64, cid, 2u64, 66u64)
+        p.queue_feedback_for_output(fb_surface11, 11u64, cid, 3u64, 55u64)
+
+        let when = util.MonotonicTime.from_sec_nsec(2u32, 3u32, 123_456_789u32)
+        let seq = (5u64 << 32u64) | 7u64
+        p.mark_presented(10u64, out_same, when, 16_666_666u32, seq, 9u32)
+
+        // Only the entry whose output matches the resolved wl_output completes.
+        assert p.pending_count() == 2u64
+        assert p.pending[0].feedback_obj_id == fb_mismatch
+        assert p.pending[1].feedback_obj_id == fb_surface11
+        assert VeinSys.wl_obj_client(fb_match) == 0u64
+        assert VeinSys.wl_obj_client(fb_mismatch) == cid
+        assert VeinSys.wl_obj_client(fb_surface11) == cid
+
+        disp.flush()
+        let msgs = pres_read_wire_msgs(cli)
+        assert pres_wire_count(msgs, proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT.to_u16(), 12u32) == 1u64
+        let presented_op = proto.EV_WP_PRESENTATION_FEEDBACK_PRESENTED.to_u16()
+        assert pres_wire_count(msgs, presented_op, 36u32) == 1u64
+        let .Some(words) = pres_wire_words(msgs, presented_op, 36u32) else {
+            assert false
+            return
+        }
+        assert words.len() == 7u64
+        assert words[0] == 2u32
+        assert words[1] == 3u32
+        assert words[2] == 123_456_789u32
+        assert words[3] == 16_666_666u32
+        assert words[4] == 5u32
+        assert words[5] == 7u32
+        assert words[6] == 9u32
+
+        // With no output object id (0), all remaining entries for the surface complete.
+        let when2 = util.MonotonicTime.from_sec_nsec(0u32, 4u32, 5u32)
+        p.mark_presented(10u64, 0u64, when2, 16_666_666u32, 8u64, 0u32)
+        assert p.pending_count() == 1u64
+        assert p.pending[0].feedback_obj_id == fb_surface11
+        assert VeinSys.wl_obj_client(fb_mismatch) == 0u64
+        assert VeinSys.wl_obj_client(fb_surface11) == cid
+
+        disp.flush()
+        let msgs2 = pres_read_wire_msgs(cli)
+        assert pres_wire_count(msgs2, proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT.to_u16(), 12u32) == 0u64
+        assert pres_wire_count(msgs2, presented_op, 36u32) == 1u64
+
+        p.pending.clear()
+        VeinSys.wl_close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "presentation unit: real display present_for_output_with_flags matching has no wildcard" {
+    provide { VeinSys, vein.loop.VeinLoopSys, backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let srv = -1i32
+        let cli = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv, mut cli) == 0i32
+        let cid = disp.create_client_fd(srv, wl.CAP_DEFAULT)
+        assert cid != 0u64
+
+        let fb_unassigned = wl.create_server_resource(cid, proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        let fb_100 = wl.create_server_resource(cid, proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        let fb_200 = wl.create_server_resource(cid, proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        assert fb_unassigned != 0u64 && fb_100 != 0u64 && fb_200 != 0u64
+
+        let p = compositor.PresentationState.new()
+        p.queue_feedback_for_output(fb_unassigned, 1u64, cid, 1u64, 0u64)
+        p.queue_feedback_for_output(fb_100, 1u64, cid, 2u64, 100u64)
+        p.queue_feedback_for_output(fb_200, 1u64, cid, 3u64, 200u64)
+
+        let seq = (5u64 << 32u64) | 7u64
+        p.present_for_output_with_flags(100u64, 0u64, 10u64, 123u32, 16_666_666u32, seq, 0u32)
+
+        // Unassigned output_id == 0 is not a wildcard for a specific-output present.
+        assert p.pending_count() == 2u64
+        assert p.pending[0].feedback_obj_id == fb_unassigned
+        assert p.pending[1].feedback_obj_id == fb_200
+        assert VeinSys.wl_obj_client(fb_100) == 0u64
+        assert VeinSys.wl_obj_client(fb_unassigned) == cid
+        assert VeinSys.wl_obj_client(fb_200) == cid
+
+        disp.flush()
+        let msgs = pres_read_wire_msgs(cli)
+        let presented_op = proto.EV_WP_PRESENTATION_FEEDBACK_PRESENTED.to_u16()
+        assert pres_wire_count(msgs, presented_op, 36u32) == 1u64
+        assert pres_wire_count(msgs, proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT.to_u16(), 12u32) == 0u64
+        let .Some(words) = pres_wire_words(msgs, presented_op, 36u32) else {
+            assert false
+            return
+        }
+        assert words.len() == 7u64
+        assert words[0] == 0u32
+        assert words[1] == 10u32
+        assert words[2] == 123u32
+        assert words[3] == 16_666_666u32
+        assert words[4] == 5u32
+        assert words[5] == 7u32
+        assert words[6] == 0u32
+
+        // Broadcast output_id == 0 completes every remaining entry.
+        p.present_for_output_with_flags(0u64, 0u64, 11u64, 124u32, 16_666_666u32, 9u64, 0u32)
+        assert p.pending_count() == 0u64
+        assert VeinSys.wl_obj_client(fb_unassigned) == 0u64
+        assert VeinSys.wl_obj_client(fb_200) == 0u64
+
+        disp.flush()
+        let msgs2 = pres_read_wire_msgs(cli)
+        assert pres_wire_count(msgs2, presented_op, 36u32) == 2u64
+
+        p.pending.clear()
+        VeinSys.wl_close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "presentation unit: real display cross-client sync_output is refused" {
+    provide { VeinSys, vein.loop.VeinLoopSys, backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let srv1 = -1i32
+        let cli1 = -1i32
+        let srv2 = -1i32
+        let cli2 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv1, mut cli1) == 0i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv2, mut cli2) == 0i32
+        let cid1 = disp.create_client_fd(srv1, wl.CAP_DEFAULT)
+        let cid2 = disp.create_client_fd(srv2, wl.CAP_DEFAULT)
+        assert cid1 != 0u64 && cid2 != 0u64 && cid1 != cid2
+
+        let out_foreign = wl.create_server_resource(cid2, proto.IFACE_WL_OUTPUT, 4u32)
+        assert out_foreign != 0u64
+        assert VeinSys.wl_obj_client(out_foreign) == cid2
+
+        let fb1 = wl.create_server_resource(cid1, proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        assert fb1 != 0u64
+        let p = compositor.PresentationState.new()
+        p.queue_feedback_for_output(fb1, 50u64, cid1, 1u64, 100u64)
+
+        let presented_op = proto.EV_WP_PRESENTATION_FEEDBACK_PRESENTED.to_u16()
+        let sync_op = proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT.to_u16()
+        p.present_for_output_with_flags(100u64, out_foreign, 10u64, 1u32, 16_666_666u32, 1u64, 0u32)
+        assert p.pending_count() == 0u64
+        assert VeinSys.wl_obj_client(fb1) == 0u64
+
+        // PRESENTED still reaches the owner, but SYNC_OUTPUT with a foreign wl_output is refused.
+        disp.flush()
+        let msgs_foreign = pres_read_wire_msgs(cli1)
+        assert pres_wire_count(msgs_foreign, presented_op, 36u32) == 1u64
+        assert pres_wire_count(msgs_foreign, sync_op, 12u32) == 0u64
+
+        // Same-client wl_output posts SYNC_OUTPUT followed by PRESENTED.
+        let out_own = wl.create_server_resource(cid1, proto.IFACE_WL_OUTPUT, 4u32)
+        let fb2 = wl.create_server_resource(cid1, proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        assert out_own != 0u64 && fb2 != 0u64
+        p.queue_feedback_for_output(fb2, 51u64, cid1, 1u64, 101u64)
+        p.present_for_output_with_flags(101u64, out_own, 12u64, 2u32, 16_666_666u32, 2u64, 0u32)
+        assert p.pending_count() == 0u64
+        assert VeinSys.wl_obj_client(fb2) == 0u64
+
+        disp.flush()
+        let msgs_own = pres_read_wire_msgs(cli1)
+        assert pres_wire_count(msgs_own, sync_op, 12u32) == 1u64
+        assert pres_wire_count(msgs_own, presented_op, 36u32) == 1u64
+
+        p.pending.clear()
+        VeinSys.wl_close_fd(cli1)
+        VeinSys.wl_close_fd(cli2)
+        disp.destroy()
+    }
+}

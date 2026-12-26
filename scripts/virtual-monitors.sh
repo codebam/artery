@@ -12,7 +12,7 @@
 #
 # Why this exists: most of what goes wrong in this compositor goes wrong on the
 # second output or the second GPU, and neither is reachable from the test
-# suite. `control_socket.rs` churns hotplug against the *headless* backend,
+# suite. `control_socket_tests.blood` churns hotplug against the *headless* backend,
 # which has its own output code — so a DRM-only fault reads as a passing test.
 # Ten bugs were found in one afternoon by running the real compositor against
 # the screens this makes, including a monitor that was never released when
@@ -133,7 +133,13 @@ trap cleanup EXIT
 # copying it is the way that works through both run0 and sudo.
 write() { printf '%s' "$2" >"$tmp/v"; as_root cp "$tmp/v" "$1"; }
 
-cards() { ls -d /sys/class/drm/card[0-9]*/ 2>/dev/null | xargs -n1 basename; }
+cards() {
+    local card
+    for card in /sys/class/drm/card[0-9]*; do
+        [ -d "$card" ] || continue
+        printf '%s\n' "${card##*/}"
+    done
+}
 
 status() {
     echo "cards:"
@@ -162,7 +168,7 @@ status() {
 
 up() {
     local count=${1:-2}
-    if [ "$count" -lt 1 ] || [ "$count" -gt 8 ]; then
+    if [[ ! "$count" =~ ^[1-8]$ ]] || [ "$count" -lt 1 ] || [ "$count" -gt 8 ]; then
         echo "between one and eight, please." >&2
         exit 2
     fi
@@ -258,7 +264,7 @@ have. Borrow the active one:
       | while read i; do [ "$(loginctl show-session $i -p Active --value)" = yes ] \
       && echo $i; done | head -1)
   nix develop -c env XDG_SESSION_ID=$s XDG_VTNR=$(loginctl show-session $s -p VTNr --value) \
-      XDG_SEAT=seat0 ./target/release/viewport --drm --exit-after 30
+      XDG_SEAT=seat0 ./build/artery --drm --exit-after 30
 
 Two things these cannot do
 --------------------------
@@ -290,8 +296,32 @@ NOTES
 #
 # The values are the DRM enum: 1 connected, 2 disconnected. 0 is rejected.
 # ---------------------------------------------------------------------------
-plug()   { write "$CONFIGFS/connectors/connector${1:-0}/status" 1; echo "connector${1:-0} plugged in"; }
-unplug() { write "$CONFIGFS/connectors/connector${1:-0}/status" 2; echo "connector${1:-0} unplugged"; }
+plug() {
+    if [ "$#" -gt 1 ]; then
+        echo "error: plug takes at most one connector index (0-7)" >&2
+        exit 2
+    fi
+    local idx=${1:-0}
+    if [[ ! $idx =~ ^[0-7]$ ]]; then
+        echo "error: connector index must be an integer 0-7, got '$idx'" >&2
+        exit 2
+    fi
+    write "$CONFIGFS/connectors/connector$idx/status" 1
+    echo "connector$idx plugged in"
+}
+unplug() {
+    if [ "$#" -gt 1 ]; then
+        echo "error: unplug takes at most one connector index (0-7)" >&2
+        exit 2
+    fi
+    local idx=${1:-0}
+    if [[ ! $idx =~ ^[0-7]$ ]]; then
+        echo "error: connector index must be an integer 0-7, got '$idx'" >&2
+        exit 2
+    fi
+    write "$CONFIGFS/connectors/connector$idx/status" 2
+    echo "connector$idx unplugged"
+}
 
 down() {
     local failed=0
@@ -316,7 +346,7 @@ case "${1:-}" in
     up) shift; up "${1:-2}" ;;
     down) down ;;
     status) status ;;
-    plug) shift; plug "${1:-0}" ;;
-    unplug) shift; unplug "${1:-0}" ;;
+    plug) shift; plug "$@" ;;
+    unplug) shift; unplug "$@" ;;
     *) sed -n '3,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

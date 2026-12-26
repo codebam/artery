@@ -1,0 +1,184 @@
+namespace vein
+
+priv fn dmf_fmt(fourcc: u32, modifier: u64) -> dmabuf.FormatModifier {
+    dmabuf.FormatModifier { fourcc, modifier }
+}
+
+test "dmabuf feedback encode_dev_t emits 8 little-endian bytes" {
+    let bytes = dmabuf.DmabufFeedback.encode_dev_t(0x1122_3344_5566_7788u64)
+    assert bytes.len() == 8u64
+    assert bytes[0] == 0x88u8
+    assert bytes[1] == 0x77u8
+    assert bytes[2] == 0x66u8
+    assert bytes[3] == 0x55u8
+    assert bytes[4] == 0x44u8
+    assert bytes[5] == 0x33u8
+    assert bytes[6] == 0x22u8
+    assert bytes[7] == 0x11u8
+
+    let zero = dmabuf.DmabufFeedback.encode_dev_t(0u64)
+    assert zero.len() == 8u64
+    for i in 0..8u64 {
+        assert zero[i] == 0u8
+    }
+
+    let top = dmabuf.DmabufFeedback.encode_dev_t(0x0000_0001_0000_0000u64)
+    assert top[3] == 0u8
+    assert top[4] == 0x01u8
+}
+
+test "dmabuf feedback FeedbackTranche.encode_indices_le emits u16 LE pairs" {
+    let indices: Vec<u16> = [0u16, 1u16, 0x1234u16, 0xFFFFu16]
+    let t = dmabuf.FeedbackTranche.new(.NativeScanout, 42u64, 1u32, indices)
+    let bytes = t.encode_indices_le()
+    assert bytes.len() == 8u64
+    assert bytes[0] == 0x00u8
+    assert bytes[1] == 0x00u8
+    assert bytes[2] == 0x01u8
+    assert bytes[3] == 0x00u8
+    assert bytes[4] == 0x34u8
+    assert bytes[5] == 0x12u8
+    assert bytes[6] == 0xFFu8
+    assert bytes[7] == 0xFFu8
+
+    let empty_indices: Vec<u16> = []
+    let empty = dmabuf.FeedbackTranche.new(.PortableCopy, 42u64, 0u32, empty_indices)
+    let empty_bytes = empty.encode_indices_le()
+    assert empty_bytes.is_empty()
+}
+
+test "dmabuf feedback table_byte_len is 16 bytes per entry" {
+    let none: Vec<dmabuf.FormatModifier> = []
+    let fb_empty = dmabuf.DmabufFeedback.build_default(7u64, none.view_of())
+    assert fb_empty.table.len() == 0u64
+    assert fb_empty.table_byte_len() == 0u32
+
+    let first = dmf_fmt(dmabuf.FOURCC_XRGB8888, dmabuf.MOD_LINEAR)
+    let second = dmf_fmt(dmabuf.FOURCC_ARGB8888, 0x0200_0000_0000_0001u64)
+    let third = dmf_fmt(dmabuf.FOURCC_ABGR8888, dmabuf.MOD_LINEAR)
+    let formats: Vec<dmabuf.FormatModifier> = [first, second, third]
+    let fb = dmabuf.DmabufFeedback.build_default(7u64, formats.view_of())
+    assert fb.table.len() == 3u64
+    assert fb.table_byte_len() == 48u32
+    assert fb.table_byte_len() == (fb.table.len() * 16u64).to_u32()
+}
+
+test "dmabuf feedback build_default empty formats produces no table or tranches" {
+    let none: Vec<dmabuf.FormatModifier> = []
+    let fb = dmabuf.DmabufFeedback.build_default(0x0000_0003_0000_0000u64, none.view_of())
+    assert fb.main_device == 0x0000_0003_0000_0000u64
+    assert fb.table.len() == 0u64
+    assert fb.tranches.len() == 0u64
+    assert fb.table_byte_len() == 0u32
+}
+
+test "dmabuf feedback build_default mixed linear and non-linear formats" {
+    let linear_a = dmf_fmt(dmabuf.FOURCC_XRGB8888, dmabuf.MOD_LINEAR)
+    let tiled = dmf_fmt(dmabuf.FOURCC_XRGB8888, 0x0200_0000_0000_0001u64)
+    let linear_b = dmf_fmt(dmabuf.FOURCC_ARGB8888, dmabuf.MOD_LINEAR)
+    let formats: Vec<dmabuf.FormatModifier> = [linear_a, tiled, linear_b]
+    let dev: u64 = 0x0000_00E2_8000_0000u64
+    let fb = dmabuf.DmabufFeedback.build_default(dev, formats.view_of())
+
+    assert fb.main_device == dev
+    assert fb.table.len() == 3u64
+    assert fb.table[0].fourcc == dmabuf.FOURCC_XRGB8888
+    assert fb.table[1].modifier == 0x0200_0000_0000_0001u64
+    assert fb.table[2].modifier == dmabuf.MOD_LINEAR
+
+    // NativeScanout + PortableCopy carry only linear formats; NativeSampling carries all.
+    assert fb.tranches.len() == 3u64
+    assert fb.tranches[0].kind == dmabuf.TrancheKind.NativeScanout
+    assert fb.tranches[0].target_device == dev
+    assert fb.tranches[0].flags == proto.ENUM_ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT
+    assert fb.tranches[0].indices.len() == 2u64
+    assert fb.tranches[0].indices[0] == 0u16
+    assert fb.tranches[0].indices[1] == 2u16
+
+    assert fb.tranches[1].kind == dmabuf.TrancheKind.NativeSampling
+    assert fb.tranches[1].flags == 0u32
+    assert fb.tranches[1].indices.len() == 3u64
+
+    assert fb.tranches[2].kind == dmabuf.TrancheKind.PortableCopy
+    assert fb.tranches[2].flags == 0u32
+    assert fb.tranches[2].indices.len() == 2u64
+    assert fb.tranches[2].indices[0] == 0u16
+    assert fb.tranches[2].indices[1] == 2u16
+
+    // Only non-linear formats -> no linear scanout or PortableCopy tranche.
+    let only_nonlinear: Vec<dmabuf.FormatModifier> = [tiled]
+    let fb_nl = dmabuf.DmabufFeedback.build_default(dev, only_nonlinear.view_of())
+    assert fb_nl.table.len() == 1u64
+    assert fb_nl.tranches.len() == 1u64
+    assert fb_nl.tranches[0].kind == dmabuf.TrancheKind.NativeSampling
+    assert fb_nl.tranches[0].indices.len() == 1u64
+}
+
+test "dmabuf feedback build_for_output dedupes duplicate render pairs" {
+    let tiled: u64 = 0x0200_0000_0000_0001u64
+    let a = dmf_fmt(dmabuf.FOURCC_XRGB8888, tiled)
+    let b = dmf_fmt(dmabuf.FOURCC_ARGB8888, dmabuf.MOD_LINEAR)
+    let render: Vec<dmabuf.FormatModifier> = [a, b, a, b, a]
+    let plane: Vec<dmabuf.FormatModifier> = [a]
+    let fb = dmabuf.DmabufFeedback.build_for_output(9u64, render.view_of(), plane.view_of())
+
+    assert fb.table.len() == 2u64
+    assert fb.table[0].fourcc == dmabuf.FOURCC_XRGB8888
+    assert fb.table[1].fourcc == dmabuf.FOURCC_ARGB8888
+    assert fb.tranches.len() == 2u64
+    assert fb.tranches[0].kind == dmabuf.TrancheKind.NativeScanout
+    assert fb.tranches[0].indices.len() == 1u64
+    assert fb.tranches[0].indices[0] == 0u16
+    assert fb.tranches[1].kind == dmabuf.TrancheKind.NativeSampling
+    assert fb.tranches[1].indices.len() == 1u64
+    assert fb.tranches[1].indices[0] == 1u16
+}
+
+test "dmabuf feedback build_for_output disjoint scanout and render sets stay sampling-only" {
+    let tiled: u64 = 0x0200_0000_0000_0001u64
+    let render: Vec<dmabuf.FormatModifier> = [
+        dmf_fmt(dmabuf.FOURCC_ARGB8888, dmabuf.MOD_LINEAR),
+        dmf_fmt(dmabuf.FOURCC_ARGB8888, tiled),
+    ]
+    let plane: Vec<dmabuf.FormatModifier> = [
+        dmf_fmt(dmabuf.FOURCC_XBGR8888, dmabuf.MOD_LINEAR),
+        dmf_fmt(dmabuf.FOURCC_XRGB8888, tiled),
+    ]
+    let fb = dmabuf.DmabufFeedback.build_for_output(11u64, render.view_of(), plane.view_of())
+
+    assert fb.table.len() == 2u64
+    assert fb.tranches.len() == 1u64
+    assert fb.tranches[0].kind == dmabuf.TrancheKind.NativeSampling
+    assert fb.tranches[0].flags == 0u32
+    assert fb.tranches[0].indices.len() == 2u64
+    assert fb.tranches[0].indices[0] == 0u16
+    assert fb.tranches[0].indices[1] == 1u16
+}
+
+test "dmabuf feedback build_for_output empty primary_plane_pairs yields no scanout tranche" {
+    let render: Vec<dmabuf.FormatModifier> = [
+        dmf_fmt(dmabuf.FOURCC_XRGB8888, dmabuf.MOD_LINEAR),
+        dmf_fmt(dmabuf.FOURCC_ABGR8888, 0x0100_0000_0000_0002u64),
+    ]
+    let plane: Vec<dmabuf.FormatModifier> = []
+    let fb = dmabuf.DmabufFeedback.build_for_output(13u64, render.view_of(), plane.view_of())
+
+    assert fb.main_device == 13u64
+    assert fb.table.len() == 2u64
+    assert fb.tranches.len() == 2u64
+    assert fb.tranches[0].kind == dmabuf.TrancheKind.NativeSampling
+    assert fb.tranches[0].indices.len() == 2u64
+    assert fb.tranches[0].indices[0] == 0u16
+    assert fb.tranches[0].indices[1] == 1u16
+
+    // Linear formats still get a PortableCopy fallback tranche.
+    assert fb.tranches[1].kind == dmabuf.TrancheKind.PortableCopy
+    assert fb.tranches[1].indices.len() == 1u64
+    assert fb.tranches[1].indices[0] == 0u16
+
+    // Empty renderer set produces an empty feedback object.
+    let empty_render: Vec<dmabuf.FormatModifier> = []
+    let empty_fb = dmabuf.DmabufFeedback.build_for_output(13u64, empty_render.view_of(), plane.view_of())
+    assert empty_fb.table.len() == 0u64
+    assert empty_fb.tranches.len() == 0u64
+}

@@ -3,6 +3,11 @@ namespace artery
 
 pub const VERSION: str = "0.13.0"
 
+/// Largest `--exit-after` value whose millisecond conversion (`limit_s * 1000`) cannot overflow `u64`.
+pub const MAX_EXIT_AFTER_SECS: u64 = 18_446_744_073_709_551u64
+/// Largest `VIEWPORT_OUTPUT_REVERT_SECS` accepted before converting to milliseconds.
+pub const MAX_OUTPUT_REVERT_SECS: f64 = 1_000_000_000.0
+
 /// Single source of truth for compositor CLI options (feeds --help & unknown-flag validation).
 pub struct CliOpt {
     pub flag: str
@@ -41,14 +46,14 @@ pub const OPTIONS: [CliOpt; 28] = [
     CliOpt { flag: "--version", value: "", what: "print version and exit" },
 ]
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name, std.FromName)
 pub enum BackendKind {
     Nested
     Drm
     Headless
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name, std.FromName)
 pub enum LogLevel {
     Info
     Debug
@@ -71,6 +76,7 @@ pub struct LaunchOptions {
     pub url_span: bool = false
     pub watch_shell: bool = false
     pub watch_config: bool = false
+    pub background_terminal: Option<str> = .None
     pub wallpaper: Option<str> = .None
     pub wallpaper_mode: Option<str> = .None
     pub socket_path: Option<str> = .None
@@ -165,16 +171,17 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
             }
             "--config" | "-c" => opts.config_path = val
             "--layout" => opts.layout = val
-            "--renderer" => opts.renderer = val
+            "--renderer" => return .Err("--renderer is not supported by this build (renderer selection is automatic)"),
             "--pixel-format" => opts.pixel_format = val
-            "--gpu" => opts.gpu = val
+            "--gpu" => return .Err("--gpu is not supported by this build (no GPU selector)"),
             "--cross-gpu" => opts.cross_gpu = val
             "--shell-backend" => opts.shell_backend = val
             "--no-shell" => opts.no_shell = true
             "--url" => opts.url = val
-            "--url-span" => opts.url_span = true
+            "--url-span" => return .Err("--url-span is not supported by this build"),
             "--watch-shell" => opts.watch_shell = true
             "--watch-config" => opts.watch_config = true
+            "--background-terminal" => opts.background_terminal = .Some(val ?? ""),
             "--wallpaper" => opts.wallpaper = val
             "--wallpaper-mode" => opts.wallpaper_mode = val
             "--socket" => opts.socket_path = val
@@ -182,6 +189,9 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
                 let s = val ?? "0"
                 let secs = std.num.parse_u64(s) catch {
                     std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid --exit-after: $s")
+                }
+                if secs > MAX_EXIT_AFTER_SECS {
+                    return .Err("--exit-after out of range (max $MAX_EXIT_AFTER_SECS): $s")
                 }
                 opts.exit_after_secs = .Some(secs)
             }
@@ -194,12 +204,33 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
             }
             "--debug" => opts.log_level = .Debug
             "--trace" => opts.log_level = .Trace
-            "--background-terminal" => {}
             "--version" => {}
             _ => {}
         }
         continue(next_i)
     }
+}
+
+/// Build the background shell pipeline that exports the active session environment to
+/// systemd + D-Bus, starts `viewport-session.target`, and try-restarts stale live portal
+/// daemons once the compositor's own portal backend is registered on D-Bus.
+pub fn build_session_portal_sync_cmd(has_display: bool, has_xcursor_theme: bool, has_xcursor_size: bool) -> str {
+    let vars = "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE"
+    if has_display {
+        vars = "$vars DISPLAY"
+    }
+    if has_xcursor_theme {
+        vars = "$vars XCURSOR_THEME"
+    }
+    if has_xcursor_size {
+        vars = "$vars XCURSOR_SIZE"
+    }
+    let unset_step = if has_display {
+        ""
+    } else {
+        "systemctl --user unset-environment DISPLAY 2>/dev/null || true; "
+    }
+    "{ ${unset_step}systemctl --user import-environment ${vars} 2>/dev/null || true; dbus-update-activation-environment --systemd ${vars} 2>/dev/null || true; systemctl --user start viewport-session.target 2>/dev/null || true; systemctl --user try-restart xdg-desktop-portal.service xdg-desktop-portal-wlr.service xdg-desktop-portal-gtk.service 2>/dev/null || true; } >/dev/null 2>&1"
 }
 
 priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
@@ -225,10 +256,21 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     // Raise soft RLIMIT_NOFILE early so multi-client DMA-BUF/syncobj sessions never hit the 1024 default.
     let _ = artery.sys.ArterySys.raise_nofile(65536u32)
 
-    if opts.cross_gpu is .Some(cg) {
-        if artery.state.multigpu.parse_cross_gpu(cg) is .Err(e) {
-            std.sys.Stdio.eprintln("artery: $e")
-            return 2
+    if opts.background_terminal is .Some(_) {
+        std.sys.Stdio.eprintln("artery: --background-terminal is not supported by this build")
+        return 2
+    }
+    if opts.log_level != .Info {
+        let lvl_name = match opts.log_level {
+            .Info => "info"
+            .Debug => "debug"
+            .Trace => "trace"
+        }
+        artery.sys.log_err("artery: log level $lvl_name")
+        if opts.log_level == .Trace {
+            let _ = artery.sys.ArterySys.setenv(c"VIEWPORT_LOG", c"trace")
+        } else {
+            let _ = artery.sys.ArterySys.setenv(c"VIEWPORT_LOG", c"debug")
         }
     }
 
@@ -257,9 +299,28 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     let state = artery.state.ArteryState.new(opts.width, opts.height)
     state.config_path = cfg_path.clone()
     artery.apply.config.apply_config(mut state, cfg)
+    if opts.wallpaper is .Some(wp) {
+        state.config.wallpaper = .Some(wp.clone())
+    }
+    if opts.wallpaper_mode is .Some(wm) {
+        state.config.wallpaper_mode = .Some(wm.clone())
+    }
+    if opts.cross_gpu is .Some(cg) {
+        match artery.state.multigpu.parse_cross_gpu(cg) {
+            .Ok(mode) => { state.multigpu.mode = mode }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("artery: $e")
+                return 2
+            }
+        }
+    }
     if std.sys.Env.var("VIEWPORT_OUTPUT_REVERT_SECS") is .Some(rs) {
         let secs = std.num.parse_f64(rs) catch { std.Malformed { .. } => 0.0 }
-        if secs > 0.0 && !secs.is_nan() {
+        if secs > 0.0
+            && !secs.is_nan()
+            && !secs.is_infinite()
+            && secs <= MAX_OUTPUT_REVERT_SECS
+        {
             state.outputs.revert_ms = (secs * 1000.0).round().to_u64()
         }
     }
@@ -374,10 +435,6 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     rt.configure_xwayland_from_config(state.config)
     rt.try_start_xwayland()
 
-    if want_drm {
-        let _ = artery.sys.spawn_sh("dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE >/dev/null 2>&1")
-    }
-
     let sock: Option<str> = match opts.socket_path {
         .Some(p) => Option<str>.Some(p.clone())
         .None => artery.ipc.server.default_socket_path()
@@ -420,6 +477,13 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     rt.sync_ei_loop_fds()
     artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
     rt.sync_portal_cursor_from_config(state)
+    if want_drm {
+        let has_display = std.sys.Env.var("DISPLAY").is_some()
+        let has_xcursor_theme = std.sys.Env.var("XCURSOR_THEME").is_some()
+        let has_xcursor_size = std.sys.Env.var("XCURSOR_SIZE").is_some()
+        let sync_cmd = build_session_portal_sync_cmd(has_display, has_xcursor_theme, has_xcursor_size)
+        let _ = artery.sys.spawn_sh(sync_cmd)
+    }
     rt.last_portals_locked = state.lock_power.locked || rt.handlers.session_lock.locked
 
     // Launch out-of-process shell (explicit VIEWPORT_SHELL_BIN or sibling artery-shell-<backend>).
@@ -462,8 +526,8 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
     let start_ns = artery.sys.ArterySys.monotonic_ns()
     let start_ms = start_ns / 1_000_000
-    rt.shell_rate_verbose = std.sys.Env.var("VIEWPORT_SHELL_RATE").is_some()
-    rt.drm_trace = std.sys.Env.var("VIEWPORT_DRM_TRACE").is_some()
+    rt.shell_rate_verbose = std.sys.Env.var("VIEWPORT_SHELL_RATE").is_some() || opts.log_level != .Info
+    rt.drm_trace = std.sys.Env.var("VIEWPORT_DRM_TRACE").is_some() || opts.log_level == .Trace
     rt.shell_rate_mark_ns = start_ns
     let last_vblank_ms: u64 = start_ms
     let last_status_ms: u64 = 0u64
@@ -501,6 +565,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             || !rt.dbus_state.pw_streams.is_empty()
             || !state.fade.ghosts.is_empty()
             || !state.fade.popup_fades.is_empty()
+            || !rt.xw.pending_writes.is_empty()
         {
             4i32
         } else if state.lock_power.auth.in_flight() {
@@ -633,15 +698,23 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         for i in 0..pending.len() {
             let pair = pending[i]
             artery.ipc.server.dispatch_line(mut state, pair.0, pair.1)
+            // `server.blood` filters `clipboard_history_json` for per-id `clipboard.forget`
+            // without setting `pending_clip_forget`; queue the matching removal from
+            // runtime `rt.lc.clip_history` for authorized, unlocked requests here.
+            if pair.1.contains("clipboard.forget") && state.ipc.is_client_trusted(pair.0) && !state.lock_power.locked {
+                if artery.runtime_lock_clip.parse_clipboard_forget_target(pair.1) is .Some(target_opt) {
+                    if target_opt is .Some(forget_id) {
+                        state.pending_clip_forget_id = .Some(forget_id)
+                    }
+                }
+            }
             if pair.1.contains("\"shell.focus\"") {
                 if rt.shell_surface_id != 0u64 {
                     rt.focus_wl_surface(rt.shell_surface_id)
                 }
                 if rt.x11wm.is_some() {
-                    let taken = rt.x11wm.clone()
-                    rt.x11wm = .None
-                    if taken is .Some(wm_in) {
-                        let wm = wm_in.clone()
+                    let taken = std.mem.replace(mut rt.x11wm, .None)
+                    if taken is .Some(wm) {
                         wm.set_focus(vein.xwayland.FocusTarget.None, 0u32)
                         rt.x11wm = .Some(move wm)
                     }
@@ -690,7 +763,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         if state.pending_clip_paste_id is .Some(cid) {
             state.pending_clip_paste_id = .None
             if artery.runtime_lock_clip.paste_history_entry(mut rt.lc, mut rt.handlers.selection, cid) {
-                rt.publish_clipboard_bytes(false, rt.lc.internal_clip_mimes.clone(), rt.lc.internal_clip_bytes.clone(), false)
+                rt.publish_clipboard_bytes(false, rt.lc.internal_clip_mimes.clone(), rt.lc.internal_clip_bytes.clone(), false, state.lock_power.locked || rt.handlers.session_lock.locked)
             }
             state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
             rt.last_clip_id_formatted = rt.lc.next_clip_id
@@ -698,12 +771,20 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
         if state.pending_clip_forget {
             state.pending_clip_forget = false
+            state.pending_clip_forget_id = .None
             artery.runtime_lock_clip.forget_clipboard(mut rt.lc, mut rt.handlers.selection)
             rt.clear_clipboard(false)
+            rt.clear_clipboard(true)
             rt.xw.clip_history = []
             state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
             rt.last_clip_id_formatted = rt.lc.next_clip_id
             rt.display.flush()
+        }
+        if state.pending_clip_forget_id is .Some(forget_id) {
+            state.pending_clip_forget_id = .None
+            let _ = artery.runtime_lock_clip.forget_clipboard_entry(mut rt.lc, forget_id)
+            state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
+            rt.last_clip_id_formatted = rt.lc.next_clip_id
         }
         if !state.pending_close_view_ids.is_empty() {
             let close_ids = state.pending_close_view_ids.clone()
@@ -731,10 +812,8 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                         if rt.x11_links[li].view_id == cvid {
                             let xid = rt.x11_links[li].x11_win
                             if rt.x11wm.is_some() {
-                                let taken = rt.x11wm.clone()
-                                rt.x11wm = .None
-                                if taken is .Some(wm_in) {
-                                    let wm = wm_in.clone()
+                                let taken = std.mem.replace(mut rt.x11wm, .None)
+                                if taken is .Some(wm) {
                                     wm.close_window(xid)
                                     rt.x11wm = .Some(move wm)
                                     sent_x11 = true
@@ -766,7 +845,10 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             state.ipc.flush_and_reap(now_ms)
         }
         if !rt.xw.pending_reads.is_empty() {
-            rt.poll_xw_pending_reads(now_ms)
+            rt.poll_xw_pending_reads(now_ms, state.lock_power.locked || rt.handlers.session_lock.locked)
+        }
+        if !rt.xw.pending_writes.is_empty() {
+            rt.poll_xw_pending_writes(now_ms)
         }
         let pam_verdict: Option<artery.state.lock_power.PamVerdict> = .None
         if state.pending_unlock.clone() is .Some((ugen, upw)) {
@@ -791,10 +873,8 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                             if fv.mapped && fv.visible && !fv.minimized && fv.surface_id != 0u64 {
                                 rt.focus_wl_surface(fv.surface_id)
                                 if rt.x11wm.is_some() {
-                                    let taken = rt.x11wm.clone()
-                                    rt.x11wm = .None
-                                    if taken is .Some(wm_in) {
-                                        let wm = wm_in.clone()
+                                    let taken = std.mem.replace(mut rt.x11wm, .None)
+                                    if taken is .Some(wm) {
                                         if fv.is_x11 && fv.x11_win != 0u32 {
                                             wm.set_focus(vein.xwayland.FocusTarget.X11 { window: fv.x11_win }, 0u32)
                                         } else {
@@ -821,10 +901,8 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         if rt.x11wm.is_some() && (woke_x11 || rt.x11_dirty || now_ms >= last_x11_ms + 8u64) {
             last_x11_ms = now_ms
             let x11_had_events = false
-            let taken = rt.x11wm.clone()
-            rt.x11wm = .None
-            if taken is .Some(wm_inner) {
-                let wm = wm_inner.clone()
+            let taken = std.mem.replace(mut rt.x11wm, .None)
+            if taken is .Some(wm) {
                 if !wm.poll_events().is_empty() {
                     x11_had_events = true
                     rt.mark_all_outputs_dirty()
@@ -834,7 +912,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             }
             if x11_had_events || rt.x11_dirty {
                 rt.x11_dirty = false
-                rt.sync_x11_selections()
+                rt.sync_x11_selections(state.lock_power.locked || rt.handlers.session_lock.locked)
                 rt.sync_x11_views(mut state, now_ms)
                 rt.configures_dirty = true
             }

@@ -1,0 +1,362 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Property and boundary tests for the bounded `EventQueue` FIFO.
+namespace artery.bridge;
+
+priv fn qp_repeat(byte: u8, n: u64) -> str {
+    let v: Vec<u8> = std.Vec.filled(n, byte)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+priv fn qp_vec_eq(got: Vec<str>, want: Vec<str>) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if got[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "EventQueue limit zero drops every push and requeue" {
+    let q = EventQueue.new(0)
+    assert q.is_empty()
+    assert q.len() == 0
+    assert q.push("alpha")
+    assert q.len() == 0
+    assert q.byte_len() == 0
+    assert q.dropped() == 1
+    assert q.push("beta")
+    assert q.dropped() == 2
+    q.requeue("gamma")
+    assert q.dropped() == 3
+    assert q.len() == 0
+    assert (q.pop() is .None)
+    assert q.take_dropped() == 3
+    assert q.dropped() == 0
+
+    let qz = EventQueue.with_limits(0, 0)
+    assert qz.push("")
+    assert qz.dropped() == 1
+    assert qz.is_empty()
+    assert qz.byte_len() == 0
+}
+
+test "EventQueue bytes_limit zero disables byte cap" {
+    let q = EventQueue.with_limits(3, 0)
+    let big1 = qp_repeat(97u8, 5000u64)
+    let big2 = qp_repeat(98u8, 5000u64)
+    let big3 = qp_repeat(99u8, 5000u64)
+    assert !q.push(big1)
+    assert !q.push(big2)
+    assert !q.push(big3)
+    assert q.len() == 3
+    assert q.byte_len() == 15000u64
+    assert q.dropped() == 0
+
+    assert q.push(big1)
+    assert q.len() == 3
+    assert q.byte_len() == 15000u64
+    assert q.dropped() == 1
+    assert q.pop() == .Some(big2)
+    assert q.byte_len() == 10000u64
+}
+
+test "EventQueue requeue at capacity sheds newest and keeps FIFO order" {
+    let q = EventQueue.new(3)
+    assert !q.push("a")
+    assert !q.push("b")
+    assert !q.push("c")
+    assert q.pop() == .Some("a")
+    assert !q.push("d")
+    assert q.len() == 3
+    assert q.dropped() == 0
+
+    q.requeue("a")
+    assert q.len() == 3
+    assert q.dropped() == 1
+    assert q.byte_len() == 3u64
+    assert q.pop() == .Some("a")
+    assert q.pop() == .Some("b")
+    assert q.pop() == .Some("c")
+    assert (q.pop() is .None)
+    assert q.len() == 0
+    assert q.byte_len() == 0
+
+    // Requeue into a queue with room preserves the front position.
+    let q2 = EventQueue.new(4)
+    assert !q2.push("x")
+    assert !q2.push("y")
+    assert q2.pop() == .Some("x")
+    q2.requeue("x")
+    assert q2.len() == 2
+    assert q2.byte_len() == 2u64
+    assert q2.dropped() == 0
+    assert q2.pop() == .Some("x")
+    assert q2.pop() == .Some("y")
+
+    // An oversized requeue sheds newest arrivals until it can be admitted.
+    let q3 = EventQueue.with_limits(5, 10)
+    assert !q3.push("aaa")
+    assert !q3.push("bbb")
+    assert !q3.push("cccc")
+    assert q3.len() == 3
+    assert q3.byte_len() == 10u64
+    let big = qp_repeat(120u8, 16u64)
+    q3.requeue(big)
+    assert q3.len() == 1
+    assert q3.byte_len() == 16u64
+    assert q3.dropped() == 3
+    assert q3.pop() == .Some(big)
+}
+
+test "EventQueue dropped and take_dropped accounting is monotonic" {
+    let q = EventQueue.new(2)
+    assert !q.push("a")
+    assert !q.push("b")
+    assert q.dropped() == 0
+    assert q.push("c")
+    assert q.dropped() == 1
+    assert q.dropped() == 1
+    assert q.push("d")
+    assert q.dropped() == 2
+    assert q.take_dropped() == 2
+    assert q.dropped() == 0
+    assert q.take_dropped() == 0
+    assert q.len() == 2
+
+    // clear never resets the drop counter.
+    assert q.push("e")
+    assert q.dropped() == 1
+    q.clear()
+    assert q.is_empty()
+    assert q.len() == 0
+    assert q.byte_len() == 0
+    assert q.dropped() == 1
+    assert q.take_dropped() == 1
+    assert q.dropped() == 0
+
+    assert !q.push("x")
+    assert q.len() == 1
+    assert q.pop() == .Some("x")
+}
+
+test "EventQueue head cursor compaction preserves order and bytes" {
+    let q = EventQueue.new(64)
+    let expected: Vec<str> = []
+    let expected_bytes: u64 = 0
+    let i: u64 = 0
+    while i < 64u64 {
+        let item = "n$i"
+        assert !q.push(item)
+        expected.push(item.clone())
+        expected_bytes = expected_bytes + item.len()
+        i += 1
+    }
+    assert q.len() == 64
+    assert q.byte_len() == expected_bytes
+
+    // Pop 40, crossing compaction thresholds repeatedly.
+    let j: u64 = 0
+    while j < 40u64 {
+        let want = expected[0].clone()
+        expected.drop_front(1u64)
+        expected_bytes = expected_bytes - want.len()
+        assert q.pop() == .Some(want)
+        assert q.len() == expected.len()
+        assert q.byte_len() == expected_bytes
+        j += 1
+    }
+    assert q.len() == 24
+
+    // Push 10 more at cap 64 (no drops).
+    while i < 74u64 {
+        let item = "n$i"
+        assert !q.push(item)
+        expected.push(item.clone())
+        expected_bytes = expected_bytes + item.len()
+        i += 1
+    }
+    assert q.len() == 34
+    assert q.byte_len() == expected_bytes
+
+    // Interleave pops and fresh pushes across the half-consumed threshold.
+    let k: u64 = 0
+    while k < 20u64 {
+        let want = expected[0].clone()
+        expected.drop_front(1u64)
+        expected_bytes = expected_bytes - want.len()
+        assert q.pop() == .Some(want)
+        let item = "p$k"
+        assert !q.push(item)
+        expected.push(item.clone())
+        expected_bytes = expected_bytes + item.len()
+        k += 1
+    }
+    assert q.len() == 34
+    assert q.byte_len() == expected_bytes
+
+    let drained = q.drain_all()
+    assert qp_vec_eq(drained, expected)
+    assert q.is_empty()
+    assert q.len() == 0
+    assert q.byte_len() == 0
+    assert q.dropped() == 0
+
+    // Fresh push after head reset works.
+    assert !q.push("fresh")
+    assert q.pop() == .Some("fresh")
+    assert (q.pop() is .None)
+
+    // Clear after partial pops resets the head cleanly.
+    assert !q.push("m1")
+    assert !q.push("m2")
+    assert q.pop() == .Some("m1")
+    q.clear()
+    assert q.is_empty()
+    assert q.len() == 0
+    assert q.byte_len() == 0
+    assert !q.push("after")
+    assert q.pop() == .Some("after")
+}
+
+test "EventQueue oversized item admission and eviction cycles" {
+    let q = EventQueue.with_limits(2u64, 8u64)
+    let big = qp_repeat(120u8, 20u64)
+    assert !q.push(big)
+    assert q.len() == 1
+    assert q.byte_len() == 20u64
+    assert q.dropped() == 0
+
+    // A small push evicts the oversized item even though count cap has room.
+    assert q.push("aaa")
+    assert q.len() == 1
+    assert q.byte_len() == 3u64
+    assert q.dropped() == 1
+    assert q.pop() == .Some("aaa")
+    assert q.len() == 0
+    assert q.byte_len() == 0
+
+    // Two fitting small events, then an oversized admission evicts both.
+    assert !q.push("aaa")
+    assert !q.push("bbb")
+    assert q.len() == 2
+    assert q.byte_len() == 6u64
+    assert q.push(big)
+    assert q.len() == 1
+    assert q.byte_len() == 20u64
+    assert q.dropped() == 3
+
+    // Another oversized push evicts the previous oversized item.
+    let big2 = qp_repeat(121u8, 24u64)
+    assert q.push(big2)
+    assert q.len() == 1
+    assert q.byte_len() == 24u64
+    assert q.dropped() == 4
+    assert q.pop() == .Some(big2)
+    assert q.byte_len() == 0
+
+    // An empty event sheds an over-budget item when bytes > bytes_limit.
+    assert !q.push(big)
+    assert q.dropped() == 4
+    assert q.push("")
+    assert q.len() == 1
+    assert q.byte_len() == 0
+    assert q.dropped() == 5
+    assert q.pop() == .Some("")
+}
+
+test "EventQueue interleaved push pop requeue clear matches FIFO model" {
+    let q = EventQueue.with_limits(4u64, 24u64)
+    let model: Vec<str> = []
+    let mbytes: u64 = 0
+    let mdropped: u64 = 0
+    let state: u64 = 987654321u64
+
+    for step in 0..300u64 {
+        state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+        let choice = (state / 65536u64) % 6u64
+        if choice == 0u64 || choice == 1u64 || choice == 4u64 {
+            let item = if choice == 4u64 {
+                "oversized-item-bigger-than-budget-$step"
+            } else {
+                "e$step"
+            }
+            let size = item.len()
+            let did_drop = false
+            while model.len() > 0u64 && (model.len() >= 4u64 || (mbytes + size > 24u64)) {
+                let old = model[0].clone()
+                model.drop_front(1u64)
+                mbytes = mbytes - old.len()
+                mdropped += 1
+                did_drop = true
+            }
+            mbytes += size
+            model.push(item.clone())
+            let got_drop = q.push(item)
+            assert got_drop == did_drop
+        } else if choice == 2u64 {
+            let popped = q.pop()
+            if model.len() == 0u64 {
+                assert (popped is .None)
+            } else {
+                let want = model[0].clone()
+                model.drop_front(1u64)
+                mbytes = mbytes - want.len()
+                if popped is .Some(s) {
+                    assert s == want
+                } else {
+                    assert false
+                }
+                // Requeue immediately (simulated failed delivery).
+                let size = want.len()
+                while model.len() > 0u64 && (model.len() >= 4u64 || (mbytes + size > 24u64)) {
+                    let removed = model.pop()?
+                    mbytes = mbytes - removed.len()
+                    mdropped += 1
+                }
+                mbytes += size
+                model.insert(0u64, want.clone()) catch {
+                    std.NotFound {} => model.push(want.clone())
+                }
+                q.requeue(want)
+            }
+        } else if choice == 3u64 {
+            let popped = q.pop()
+            if model.len() == 0u64 {
+                assert (popped is .None)
+            } else {
+                let want = model[0].clone()
+                model.drop_front(1u64)
+                mbytes = mbytes - want.len()
+                if popped is .Some(s) {
+                    assert s == want
+                } else {
+                    assert false
+                }
+            }
+        } else {
+            if (state / 1024u64) % 2u64 == 0u64 {
+                q.clear()
+                model.clear()
+                mbytes = 0
+            } else {
+                let taken = q.take_dropped()
+                assert taken == mdropped
+                mdropped = 0
+            }
+        }
+        assert q.len() == model.len()
+        assert q.byte_len() == mbytes
+        assert q.dropped() == mdropped
+    }
+
+    let drained = q.drain_all()
+    assert qp_vec_eq(drained, model)
+    assert q.is_empty()
+    assert q.len() == 0
+    assert q.byte_len() == 0
+    assert q.dropped() == mdropped
+}

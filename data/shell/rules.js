@@ -100,6 +100,7 @@ function ruleRegexIsSafe(source) {
  * bound, so a bad pattern is neither recompiled nor re-logged on every title
  * change, and cannot grow the map past the cap either. */
 const MAX_RULE_REGEX_CACHE = 128;
+const MAX_RULE_REGEX_SOURCE = 512;
 const ruleRegexCache = new Map();
 
 function compiledRuleRegex(condition) {
@@ -116,15 +117,16 @@ function compiledRuleRegex(condition) {
     return compiled;
   }
   let compiled = null;
-  try {
-    const regex = new RegExp(source, flags);
-    if (ruleRegexIsSafe(source)) {
-      compiled = regex;
-    } else {
-      console.error(`window rule regex refused (nested quantifiers): ${source}`);
+  if (source.length > MAX_RULE_REGEX_SOURCE) {
+    console.error(`window rule regex refused (source too long, ${source.length} > ${MAX_RULE_REGEX_SOURCE}): ${source.slice(0, 64)}...`);
+  } else if (!ruleRegexIsSafe(source)) {
+    console.error(`window rule regex refused (nested quantifiers): ${source}`);
+  } else {
+    try {
+      compiled = new RegExp(source, flags);
+    } catch (_) {
+      compiled = null;
     }
-  } catch (_) {
-    compiled = null;
   }
   ruleRegexCache.set(key, compiled);
   while (ruleRegexCache.size > MAX_RULE_REGEX_CACHE) {

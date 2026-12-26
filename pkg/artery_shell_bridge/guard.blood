@@ -83,7 +83,7 @@ pub fn json_path_bool(json: str, path: [str]) -> Option<bool> {
 pub fn json_path_is_null(json: str, path: [str]) -> bool {
     match json_cursor_at(json, path) {
         .Some(c) => (try { c.as_null()?; true } catch { std.json.Bad { .. } => false })
-        .None => true
+        .None => false
     }
 }
 
@@ -95,8 +95,19 @@ pub fn is_frame_tree(json: str) -> bool {
 pub fn is_top_frame_navigated(json: str) -> bool {
     match json_method(json) {
         .Some("Page.frameNavigated") => {
+            let frame_path: Vec<str> = ["params", "frame"]
+            let frame_is_obj = match json_cursor_at(json, frame_path.view_of()) {
+                .Some(c) => (try { c.kind()? == .Object } catch { std.json.Bad { .. } => false })
+                .None => false
+            }
+            if !frame_is_obj {
+                return false
+            }
             let p: Vec<str> = ["params", "frame", "parentId"]
-            json_path_is_null(json, p.view_of())
+            match json_cursor_at(json, p.view_of()) {
+                .Some(_) => json_path_is_null(json, p.view_of())
+                .None => true
+            }
         }
         _ => false
     }
@@ -177,6 +188,16 @@ priv fn FrameGuard.remove_context_for_frame(mut g: FrameGuard, frame_id: str) {
     let kept: Vec<ContextEntry> = []
     for i in 0..g.contexts.len() {
         if g.contexts[i].frame_id != frame_id {
+            kept.push(g.contexts[i].clone())
+        }
+    }
+    g.contexts = move kept
+}
+
+priv fn FrameGuard.remove_context_by_id(mut g: FrameGuard, context_id: i64) {
+    let kept: Vec<ContextEntry> = []
+    for i in 0..g.contexts.len() {
+        if g.contexts[i].context_id != context_id {
             kept.push(g.contexts[i].clone())
         }
     }
@@ -276,6 +297,19 @@ pub fn FrameGuard.note(mut g: FrameGuard, json: str) -> bool {
             }
             return true
         }
+        .Some("Runtime.executionContextDestroyed") => {
+            let p_ctx: Vec<str> = ["params", "executionContextId"]
+            match json_path_i64(json, p_ctx.view_of()) {
+                .Some(ctx_id) => {
+                    g.remove_context_by_id(ctx_id)
+                    if g.main_context == .Some(ctx_id) {
+                        g.main_context = .None
+                    }
+                }
+                .None => ()
+            }
+            return true
+        }
         .Some("Runtime.executionContextsCleared") => {
             g.contexts.clear()
             g.main_context = .None
@@ -287,6 +321,14 @@ pub fn FrameGuard.note(mut g: FrameGuard, json: str) -> bool {
 
 pub fn FrameGuard.forget_url(mut g: FrameGuard) {
     g.main_url = .None
+}
+
+/// Clear all cached main-frame and execution-context state on CDP disconnect.
+pub fn FrameGuard.reset_for_disconnect(mut g: FrameGuard) {
+    g.main_url = .None
+    g.main_frame = .None
+    g.main_context = .None
+    g.contexts.clear()
 }
 
 pub fn FrameGuard.context_allows(g: FrameGuard, context: Option<i64>) -> bool {
@@ -303,12 +345,13 @@ pub fn FrameGuard.url_allows(g: FrameGuard) -> bool {
     }
 }
 
-/// Before frame tree arrives (`None`), queued events are allowed (startup URL already checked).
+/// Before frame tree arrives (`None`), events fail closed (`false`) at this gate;
+/// `CdpSession.handle_compositor_event` queues them until origin is confirmed.
 /// Once a URL is known, navigation off-origin blocks outbound events immediately.
 pub fn FrameGuard.events_allowed(g: FrameGuard) -> bool {
     match g.main_url {
         .Some(url) => artery_ipc.shell_url_allowed(url)
-        .None => true
+        .None => false
     }
 }
 
@@ -327,28 +370,35 @@ pub fn DocumentGuard.note(mut d: DocumentGuard, json: str) -> bool {
     let frame_tree = is_frame_tree(json)
     let main_nav = is_top_frame_navigated(json)
     let prev_ctx = d.guard.main_context
+    let prev_frame = d.guard.main_frame.clone()
     let ctx_cleared = json_method(json) == .Some("Runtime.executionContextsCleared")
     if !d.guard.note(json) {
         return false
     }
     if main_nav {
-        d.gate.frame_navigated(d.guard.main_url.clone())
+        let p_id: Vec<str> = ["params", "frame", "id"]
+        if json_path_str(json, p_id.view_of()).is_some() {
+            d.gate.frame_navigated(d.guard.main_url.clone())
+        } else {
+            d.gate.frame_navigated(.None)
+        }
     } else if frame_tree {
         d.gate.url_seen(d.guard.main_url.clone())
     }
-    if ctx_cleared || (prev_ctx.is_some() && d.guard.main_context != prev_ctx) {
+    if ctx_cleared || (prev_ctx.is_some() && d.guard.main_context != prev_ctx) || d.guard.main_frame != prev_frame {
         d.gate.context_created()
     }
     true
 }
 
 /// Whether a DevTools message is frame-guard critical (frame tree, top-frame nav,
-/// or contexts cleared).
+/// context destroyed, or contexts cleared).
 pub fn is_guard_critical(json: str) -> bool {
     if is_frame_tree(json) || is_top_frame_navigated(json) {
         return true
     }
-    json_method(json) == .Some("Runtime.executionContextsCleared")
+    let m = json_method(json)
+    m == .Some("Runtime.executionContextsCleared") || m == .Some("Runtime.executionContextDestroyed")
 }
 
 pub fn DocumentGuard.load_event_fired(mut d: DocumentGuard) -> bool {

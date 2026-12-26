@@ -1,0 +1,332 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Fuzz-style boundary tests for `LineReader` and `Outbound` framing.
+namespace artery.bridge;
+
+priv fn sf_feed_chunks(mut r: LineReader, data: [u8], chunk: u64) -> bool {
+    if chunk == 0u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < data.len() {
+        let end = if i + chunk < data.len() { i + chunk } else { data.len() }
+        if !r.feed(data[i..end]) {
+            return false
+        }
+        i = end
+    }
+    true
+}
+
+priv fn sf_drain(mut r: LineReader, eof: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    loop {
+        match r.next_line(eof) {
+            .Line(s) => out.push(move s)
+            .Pending => break
+            .Eof => break
+            .Overrun => break
+        }
+    }
+    out
+}
+
+priv fn sf_lines_eq(got: Vec<str>, want: Vec<str>) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if got[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sf_repeat(byte: u8, n: u64) -> str {
+    let v: Vec<u8> = std.Vec.filled(n, byte)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+priv fn sf_slice_str(b: [u8]) -> str {
+    let v: Vec<u8> = []
+    for i in 0..b.len() {
+        v.push(b[i])
+    }
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+test "LineReader one-byte chunks split CRLF across chunks" {
+    let raw = "alpha\r\nbeta\n\ngamma\r\nlast"
+    let data = std.bytes.of_str(raw)
+    let r = LineReader.new()
+    assert sf_feed_chunks(mut r, data.view_of(), 1u64)
+    let lines = sf_drain(mut r, false)
+    let want: Vec<str> = ["alpha", "beta", "", "gamma"]
+    assert sf_lines_eq(lines, want)
+    let tail = sf_drain(mut r, true)
+    let want_tail: Vec<str> = ["last"]
+    assert sf_lines_eq(tail, want_tail)
+    assert r.close_reason() == .Eof
+    assert r.next_line(false) == .Eof
+    assert r.next_line(true) == .Eof
+    assert line_from_read(r.next_line(true)) == .Some(.Closed)
+    assert !r.feed(std.bytes.of_str("\n").view_of())
+}
+
+test "LineReader chunk sizes preserve CRLF and blank lines" {
+    let raw = "one\r\ntwo\r\n\r\nthree\nfour\r\nfive"
+    let data = std.bytes.of_str(raw)
+    let sizes: Vec<u64> = [1u64, 2u64, 3u64, 4u64, 5u64, 7u64]
+    for chunk in sizes {
+        let r = LineReader.new()
+        assert sf_feed_chunks(mut r, data.view_of(), chunk)
+        let lines = sf_drain(mut r, false)
+        let want: Vec<str> = ["one", "two", "", "three", "four"]
+        assert sf_lines_eq(lines, want)
+        let tail = sf_drain(mut r, true)
+        let want_tail: Vec<str> = ["five"]
+        assert sf_lines_eq(tail, want_tail)
+        assert r.close_reason() == .Eof
+        for _ in 0..2 {
+            assert r.next_line(false) == .Eof
+            assert r.next_line(true) == .Eof
+        }
+    }
+}
+
+test "LineReader splits CRLF with lone CR preserved mid-line" {
+    let r = LineReader.new()
+    assert r.feed(std.bytes.of_str("payload\r").view_of())
+    assert r.next_line(false) == .Pending
+    assert r.feed(std.bytes.of_str("\nnext\r").view_of())
+    assert r.next_line(false) == .Line("payload")
+    assert r.next_line(false) == .Pending
+    assert r.feed(std.bytes.of_str("\n").view_of())
+    assert r.next_line(false) == .Line("next")
+    assert r.feed(std.bytes.of_str("\r").view_of())
+    assert r.next_line(false) == .Pending
+    assert r.feed(std.bytes.of_str("\n").view_of())
+    assert r.next_line(false) == .Line("")
+    assert r.feed(std.bytes.of_str("a\rb\r\n").view_of())
+    assert r.next_line(false) == .Line("a\rb")
+    assert r.next_line(false) == .Pending
+}
+
+test "LineReader exact max_line boundary and max_line plus one overrun" {
+    let r = LineReader.new(8)
+    assert r.feed(std.bytes.of_str("12345678").view_of())
+    assert r.next_line(false) == .Pending
+    assert r.feed(std.bytes.of_str("\n").view_of())
+    assert r.next_line(false) == .Line("12345678")
+    assert r.close_reason() == .Open
+
+    let r2 = LineReader.new(8)
+    assert sf_feed_chunks(mut r2, std.bytes.of_str("12345678\n").view_of(), 1u64)
+    assert r2.next_line(false) == .Line("12345678")
+    assert !r2.is_closed()
+
+    let r3 = LineReader.new(8)
+    assert !sf_feed_chunks(mut r3, std.bytes.of_str("123456789").view_of(), 1u64)
+    assert r3.is_closed()
+    assert r3.close_reason() == .Overrun
+    assert r3.next_line(false) == .Overrun
+    assert r3.next_line(true) == .Overrun
+    assert line_from_read(r3.next_line(false)) == .Some(.Closed)
+    assert !r3.feed(std.bytes.of_str("\n").view_of())
+
+    let r4 = LineReader.new(8)
+    assert !r4.feed(std.bytes.of_str("123456789\n").view_of())
+    assert r4.close_reason() == .Overrun
+
+    // Two lines of exactly max_line each are both accepted.
+    let r5 = LineReader.new(8)
+    assert r5.feed(std.bytes.of_str("12345678\nabcdefgh\n").view_of())
+    assert r5.next_line(false) == .Line("12345678")
+    assert r5.next_line(false) == .Line("abcdefgh")
+    assert r5.next_line(false) == .Pending
+
+    // max_line = 0 admits only empty lines.
+    let r6 = LineReader.new(0)
+    assert r6.feed(std.bytes.of_str("\n\n").view_of())
+    assert r6.next_line(false) == .Line("")
+    assert r6.next_line(false) == .Line("")
+    assert r6.next_line(false) == .Pending
+    assert !r6.feed(std.bytes.of_str("x").view_of())
+    assert r6.close_reason() == .Overrun
+}
+
+test "LineReader rejects invalid UTF-8 with InvalidUtf8 reason" {
+    let r = LineReader.new()
+    let bad: Vec<u8> = [0xffu8, 0xfeu8, 10u8]
+    assert r.feed(bad.view_of())
+    assert r.next_line(false) == .Eof
+    assert r.is_closed()
+    assert r.close_reason() == .InvalidUtf8
+    assert r.next_line(false) == .Eof
+    assert r.next_line(true) == .Eof
+    assert line_from_read(r.next_line(false)) == .Some(.Closed)
+    assert !r.feed(std.bytes.of_str("ok\n").view_of())
+
+    let r2 = LineReader.new()
+    assert r2.feed(std.bytes.of_str("ok\n").view_of())
+    let lead: Vec<u8> = [0xc3u8, 0x28u8, 10u8]
+    assert r2.feed(lead.view_of())
+    assert r2.next_line(false) == .Line("ok")
+    assert r2.next_line(false) == .Eof
+    assert r2.close_reason() == .InvalidUtf8
+    assert r2.next_line(true) == .Eof
+
+    let r3 = LineReader.new()
+    let trunc: Vec<u8> = [0xe2u8, 0x82u8]
+    assert r3.feed(trunc.view_of())
+    assert r3.next_line(false) == .Pending
+    assert r3.next_line(true) == .Eof
+    assert r3.close_reason() == .InvalidUtf8
+    assert r3.next_line(false) == .Eof
+
+    // Valid multi-byte UTF-8 split byte-by-byte decodes cleanly.
+    let r4 = LineReader.new()
+    assert sf_feed_chunks(mut r4, std.bytes.of_str("café\n").view_of(), 1u64)
+    assert r4.next_line(false) == .Line("café")
+    assert r4.close_reason() == .Open
+}
+
+test "LineReader repeats Eof persistently after clean EOF" {
+    let r = LineReader.new()
+    assert r.feed(std.bytes.of_str("tail").view_of())
+    assert r.next_line(false) == .Pending
+    assert r.next_line(true) == .Line("tail")
+    assert r.is_closed()
+    assert r.close_reason() == .Eof
+    for _ in 0..5 {
+        assert r.next_line(true) == .Eof
+        assert r.next_line(false) == .Eof
+    }
+    assert r.close_reason() == .Eof
+    assert line_from_read(r.next_line(false)) == .Some(.Closed)
+    assert !r.feed(std.bytes.of_str("\n").view_of())
+
+    let e = LineReader.new()
+    assert e.next_line(true) == .Eof
+    assert e.close_reason() == .Eof
+    for _ in 0..3 {
+        assert e.next_line(true) == .Eof
+        assert e.next_line(false) == .Eof
+    }
+    assert line_from_read(e.next_line(false)) == .Some(.Closed)
+}
+
+test "Outbound exact MAX_QUEUED boundary and overflow latch" {
+    let o = Outbound.new()
+    let max_msg = sf_repeat(120u8, MAX_QUEUED - 1u64)
+    assert o.send(max_msg)
+    assert !o.is_closed()
+    assert o.queued_bytes() == MAX_QUEUED
+    assert o.queued_len() == 1
+
+    assert !o.send("x")
+    assert o.is_closed()
+    assert o.queued_len() == 0
+    assert o.queued_bytes() == 0
+    assert (o.take_batch() is .None)
+    assert !o.send("y")
+    assert (o.take_batch() is .None)
+    assert !o.fill_pending()
+
+    let o2 = Outbound.new()
+    let too_big = sf_repeat(121u8, MAX_QUEUED)
+    assert !o2.send(too_big)
+    assert o2.is_closed()
+    assert o2.queued_len() == 0
+    assert o2.queued_bytes() == 0
+}
+
+test "Outbound MAX_BATCH slicing keeps exact fit and isolates oversized message" {
+    let o = Outbound.new()
+    let msg1 = sf_repeat(97u8, MAX_BATCH - 7u64)
+    assert o.send(msg1)
+    assert o.send("hello")
+    assert o.send("tail")
+    assert o.queued_len() == 3
+    assert o.queued_bytes() == MAX_BATCH + 5u64
+
+    let .Some(batch1) = o.take_batch() else { assert false; return }
+    assert batch1.len() == MAX_BATCH
+    assert o.queued_len() == 1
+    assert o.queued_bytes() == 5u64
+
+    let .Some(batch2) = o.take_batch() else { assert false; return }
+    let t2 = batch2.to_str() catch { e => { assert "$e" == ""; return } }
+    assert t2 == "tail\n"
+    assert (o.take_batch() is .None)
+
+    // A single message above MAX_BATCH is still emitted alone.
+    let big_o = Outbound.new()
+    let big = sf_repeat(98u8, MAX_BATCH + 10u64)
+    assert big_o.send(big)
+    let .Some(solo) = big_o.take_batch() else { assert false; return }
+    assert solo.len() == MAX_BATCH + 11u64
+    assert (big_o.take_batch() is .None)
+}
+
+test "Outbound close clears pending tail and rejects sends" {
+    let o = Outbound.new()
+    assert o.send("alpha")
+    assert o.send("beta")
+    assert o.fill_pending()
+    assert o.has_pending()
+    assert o.queued_bytes() == 11u64
+    o.advance_pending(4u64)
+    assert o.queued_bytes() == 7u64
+
+    o.close()
+    assert o.is_closed()
+    assert !o.has_pending()
+    assert o.queued_bytes() == 0
+    assert o.queued_len() == 0
+    assert o.pending_slice().len() == 0u64
+    assert !o.send("gamma")
+    assert !o.fill_pending()
+    assert (o.take_batch() is .None)
+}
+
+test "Outbound pending cursor retains unwritten tail across partial writes" {
+    let o = Outbound.new()
+    assert !o.has_pending()
+    assert o.pending_slice().len() == 0u64
+    assert o.send("alpha")
+    assert o.send("beta")
+    assert o.fill_pending()
+    assert o.has_pending()
+    assert sf_slice_str(o.pending_slice()) == "alpha\nbeta\n"
+    assert o.queued_len() == 0
+    assert o.queued_bytes() == 11u64
+
+    // Partial write of the first 6 bytes ("alpha\n") leaves "beta\n" retained.
+    o.advance_pending(6u64)
+    assert o.has_pending()
+    assert o.pending_slice().len() == 5u64
+    assert sf_slice_str(o.pending_slice()) == "beta\n"
+    assert o.queued_bytes() == 5u64
+
+    // fill_pending must not overwrite the retained tail with a new batch.
+    assert o.fill_pending()
+    assert sf_slice_str(o.pending_slice()) == "beta\n"
+
+    // Advancing past the end clamps and clears the pending buffer.
+    o.advance_pending(99u64)
+    assert !o.has_pending()
+    assert o.pending_slice().len() == 0u64
+    assert o.queued_bytes() == 0u64
+
+    // Advancing with nothing pending is a no-op.
+    o.advance_pending(10u64)
+    assert !o.has_pending()
+
+    // Once drained, the next fill_pending pulls fresh queued messages.
+    assert o.send("gamma")
+    assert o.fill_pending()
+    assert sf_slice_str(o.pending_slice()) == "gamma\n"
+    assert o.queued_bytes() == 6u64
+}

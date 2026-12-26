@@ -1,0 +1,267 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Regression tests for config.save overlay persistence/error reporting and
+/// format_config_event JSON merging and file:// URL encoding.
+namespace artery.tests
+
+priv fn cfg_j_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let s = f.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+priv fn cfg_j_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let b = f.as_bool() catch { std.json.Bad { .. } => return .None }
+    .Some(b)
+}
+
+priv fn cfg_j_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_i64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn cfg_j_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_f64() catch { std.json.Bad { .. } => return .None }
+    if v.is_nan() { return .None }
+    .Some(v)
+}
+
+priv fn cfg_j_obj(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    .Some(f)
+}
+
+test "config save persists full runtime settings and reports ok" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        if create_runtime_dir("cfgsave") is .Ok(rt) {
+            let cp = std.path.join(rt.path, "config.json")
+            let sp = std.path.join(rt.path, "settings.json")
+            let parsed = artery.config.parse_config_json(
+                r#"{"layout":"scrolling","wallpaper":"/tmp/wall.png","wallpaper_mode":"fit","dark_mode":false,"adaptive_sync":true,"cm_auto_hdr":false,"keyboard":{"layout":"us","variant":"dvorak","repeat_rate":42},"motion":{"enabled":true,"duration":260.5},"opacity":{"active":0.95,"inactive":0.75,"fullscreen":1.0},"gaps":{"inner":4,"outer":6,"smart":false}}"#
+            )
+            assert parsed is .Ok(_)
+            if parsed is .Ok(cfg) {
+                let state = new_test_state()
+                artery.apply.config.apply_config(mut state, cfg)
+                state.config_path = .Some(cp)
+                let shell = add_mock_ipc_client(mut state, true, true)
+                dispatch_json(mut state, shell, "{\"type\":\"config.gaps\",\"inner\":18,\"outer\":24,\"smart\":true}")
+                dispatch_json(mut state, shell, "{\"type\":\"config.border\",\"radius\":13,\"width\":3,\"smart\":false}")
+                dispatch_json(mut state, shell, "{\"type\":\"config.cursor\",\"theme\":\"Bibata\",\"size\":32,\"hide_after_ms\":1500}")
+                dispatch_json(mut state, shell, "{\"type\":\"config.idle\",\"blank_after\":120,\"lock_after\":300}")
+                let _ = take_client_lines(mut state, shell)
+
+                dispatch_json(mut state, shell, "{\"type\":\"config.save\"}")
+                let reply_lines = take_client_lines(mut state, shell)
+                assert reply_lines.len() == 1
+                let rb = std.bytes.of_str(reply_lines[0])
+                let root = std.json.Cursor.new(rb.view_of())
+                assert cfg_j_str(root, "type") == .Some("config.saved")
+                assert cfg_j_bool(root, "ok") == .Some(true)
+                assert cfg_j_str(root, "path") == .Some(sp.clone())
+
+                if std.sys.Fs.exists(sp)? {
+                    let body = std.sys.Fs.read_text(sp)?
+                    let bbytes = std.bytes.of_str(body)
+                    let sroot = std.json.Cursor.new(bbytes.view_of())
+                    let gaps_obj = cfg_j_obj(sroot, "gaps") ?? sroot
+                    assert cfg_j_i64(gaps_obj, "inner") == .Some(18)
+                    assert cfg_j_i64(gaps_obj, "outer") == .Some(24)
+                    assert cfg_j_bool(gaps_obj, "smart") == .Some(true)
+                    let border_obj = cfg_j_obj(sroot, "border") ?? sroot
+                    assert cfg_j_i64(border_obj, "radius") == .Some(13)
+                    assert cfg_j_i64(border_obj, "width") == .Some(3)
+                    assert cfg_j_str(sroot, "layout") == .Some("scrolling")
+                    assert cfg_j_str(sroot, "wallpaper") == .Some("/tmp/wall.png")
+                    assert cfg_j_bool(sroot, "dark_mode") == .Some(false)
+                    assert cfg_j_bool(sroot, "adaptive_sync") == .Some(true)
+                    assert cfg_j_bool(sroot, "cm_auto_hdr") == .Some(false)
+                    assert cfg_j_str(sroot, "cursor_theme") == .Some("Bibata")
+                    assert cfg_j_i64(sroot, "cursor_size") == .Some(32)
+                    if cfg_j_obj(sroot, "cursor") is .Some(cc) {
+                        assert cfg_j_str(cc, "theme") == .Some("Bibata")
+                        assert cfg_j_i64(cc, "size") == .Some(32)
+                    } else {
+                        assert false
+                    }
+                    if cfg_j_obj(sroot, "idle") is .Some(ic) {
+                        assert cfg_j_i64(ic, "blank_after") == .Some(120)
+                        assert cfg_j_i64(ic, "lock_after") == .Some(300)
+                    } else {
+                        assert false
+                    }
+                    if cfg_j_obj(sroot, "keyboard") is .Some(kc) {
+                        assert cfg_j_str(kc, "layout") == .Some("us")
+                        assert cfg_j_str(kc, "variant") == .Some("dvorak")
+                        assert cfg_j_i64(kc, "repeat_rate") == .Some(42)
+                    } else {
+                        assert false
+                    }
+                    if cfg_j_obj(sroot, "motion") is .Some(mc) {
+                        assert cfg_j_bool(mc, "enabled") == .Some(true)
+                        assert cfg_j_f64(mc, "duration") == .Some(260.5) || cfg_j_f64(mc, "duration_ms") == .Some(260.5)
+                    } else {
+                        assert false
+                    }
+                    if cfg_j_obj(sroot, "opacity") is .Some(oc) {
+                        assert cfg_j_f64(oc, "inactive") == .Some(0.75)
+                    } else {
+                        assert false
+                    }
+                    let ov = artery.config.settings.parse_overlay(body)
+                    assert ov is .Ok(_)
+                    if ov is .Ok(o) {
+                        assert o.layout == .Some("scrolling")
+                        assert o.cursor_theme == .Some("Bibata")
+                        assert o.kb_layout == .Some("us")
+                        assert o.idle_blank_after == .Some(120)
+                        assert o.motion_enabled == .Some(true)
+                        assert o.adaptive_sync == .Some(true)
+                    }
+                    std.sys.Fs.remove(sp)?
+                } else {
+                    assert false
+                }
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "config save reports not ok when config_path is None or write fails" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let state = new_test_state()
+        state.config_path = .None
+        let shell = add_mock_ipc_client(mut state, true, true)
+        dispatch_json(mut state, shell, "{\"type\":\"config.save\"}")
+        let l1 = take_client_lines(mut state, shell)
+        assert l1.len() == 1
+        let b1 = std.bytes.of_str(l1[0])
+        assert cfg_j_bool(std.json.Cursor.new(b1.view_of()), "ok") == .Some(false)
+
+        state.config_path = .Some("/nonexistent-artery-dir-t26372633/config.json")
+        dispatch_json(mut state, shell, "{\"type\":\"config.save\"}")
+        let l2 = take_client_lines(mut state, shell)
+        assert l2.len() == 1
+        let b2 = std.bytes.of_str(l2[0])
+        assert cfg_j_bool(std.json.Cursor.new(b2.view_of()), "ok") == .Some(false)
+
+        if create_runtime_dir("cfgsave2") is .Ok(rt) {
+            let sp = std.path.join(rt.path, "settings.json")
+            state.config_path = .Some(std.path.join(rt.path, "config.json"))
+            dispatch_json(mut state, shell, "{\"type\":\"config.save\"}")
+            let l3 = take_client_lines(mut state, shell)
+            assert l3.len() == 1
+            let b3 = std.bytes.of_str(l3[0])
+            let root3 = std.json.Cursor.new(b3.view_of())
+            assert cfg_j_bool(root3, "ok") == .Some(true)
+            assert cfg_j_str(root3, "path") == .Some(sp.clone())
+            std.sys.Fs.remove(sp)?
+        } else {
+            assert false
+        }
+    }
+}
+
+test "config event merges raw json without duplicates and escapes urls and separators" {
+    let json_bytes = std.bytes.Bytes.new()
+    json_bytes.push_str("{\"label\":\"x\\u0001")
+    json_bytes.push_byte(0xE2)
+    json_bytes.push_byte(0x80)
+    json_bytes.push_byte(0xA8)
+    json_bytes.push_byte(0xE2)
+    json_bytes.push_byte(0x80)
+    json_bytes.push_byte(0xA9)
+    json_bytes.push_str("y\",\"layout\":\"tiling\",\"corner_radius\":99,\"gaps\":{\"inner\":1},\"wallpaper\":\"/raw/old.png\",\"wallpaper_extensions\":{\"old\":\"/raw/old.js\"},\"theme\":\"dracula\"}")
+    let raw_text = json_bytes.to_str() ?? ""
+    let parsed = artery.config.parse_config_json(raw_text)
+    assert parsed is .Ok(_)
+    let state = new_test_state()
+    if parsed is .Ok(cfg) {
+        artery.apply.config.apply_config(mut state, cfg)
+    }
+    state.active_layout = "scrolling"
+    state.corner_radius = 7
+    state.config.gaps_inner = 16
+    state.config.wallpaper = .Some("/tmp/wall paper#1.png")
+    state.config.wallpaper_extensions = [("main", "sub dir/wall #1.js"), ("abs", "/tmp/ext 2.js"), ("web", "https://example.com/a.js")]
+    state.config_path = .Some("/tmp/cfg dir/config.json")
+
+    let msg = artery.apply.config.format_config_event(state)
+    assert !msg.contains("\n")
+    assert !msg.contains("\r")
+    let raw_ls = std.bytes.Bytes.new()
+    raw_ls.push_byte(0xE2)
+    raw_ls.push_byte(0x80)
+    raw_ls.push_byte(0xA8)
+    let raw_ps = std.bytes.Bytes.new()
+    raw_ps.push_byte(0xE2)
+    raw_ps.push_byte(0x80)
+    raw_ps.push_byte(0xA9)
+    assert !msg.contains(raw_ls.to_str() ?? "u2028")
+    assert !msg.contains(raw_ps.to_str() ?? "u2029")
+
+    let mb = std.bytes.of_str(msg)
+    let mv = mb.view_of()
+    for i in 0..mv.len() {
+        assert mv[i] >= 0x20
+    }
+
+    let iter = std.json.Cursor.new(mv)
+    let seen: Set<str> = Set.new()
+    loop {
+        let nf = iter.next_field() catch { std.json.Bad { .. } => .None }
+        match nf {
+            .Some(f) => {
+                let k = f.key_str() catch { std.json.Bad { .. } => break }
+                let is_new = seen.insert(k.clone())
+                assert is_new
+            }
+            .None => break,
+        }
+    }
+
+    let root = std.json.Cursor.new(mv)
+    assert cfg_j_str(root, "type") == .Some("config")
+    assert cfg_j_str(root, "layout") == .Some("scrolling")
+    assert cfg_j_i64(root, "corner_radius") == .Some(7)
+    assert cfg_j_str(root, "theme") == .Some("dracula")
+    assert cfg_j_str(root, "wallpaper") == .Some("file:///tmp/wall%20paper%231.png")
+
+    let expected = std.bytes.Bytes.new()
+    expected.push_byte('x')
+    expected.push_byte(0x01)
+    expected.push_byte(0xE2)
+    expected.push_byte(0x80)
+    expected.push_byte(0xA8)
+    expected.push_byte(0xE2)
+    expected.push_byte(0x80)
+    expected.push_byte(0xA9)
+    expected.push_byte('y')
+    assert cfg_j_str(root, "label") == .Some(expected.to_str() ?? "")
+
+    let ext_opt = cfg_j_obj(root, "wallpaper_extensions")
+    assert ext_opt is .Some(_)
+    if ext_opt is .Some(arr0) {
+        let arr = arr0
+        let urls: Vec<str> = []
+        loop {
+            let ne = arr.next_elem() catch { std.json.Bad { .. } => .None }
+            match ne {
+                .Some(el) => {
+                    if cfg_j_str(el, "url") is .Some(u) { urls.push(u.clone()) }
+                }
+                .None => break,
+            }
+        }
+        assert urls.len() == 3
+        assert urls[0] == "file:///tmp/cfg%20dir/sub%20dir/wall%20%231.js"
+        assert urls[1] == "file:///tmp/ext%202.js"
+        assert urls[2] == "https://example.com/a.js"
+    } else {
+        assert false
+    }
+}

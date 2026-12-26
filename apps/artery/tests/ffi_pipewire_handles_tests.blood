@@ -1,0 +1,128 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for `apps/artery/services/ffi.blood`:
+/// PipeWire handle nullness/Copy semantics, PwDamageRaw C layout and field
+/// handling, and bounds-checked wrapper rejection paths (no C FFI entered).
+namespace artery.tests
+
+test "pipewire handles expose null, is_null, and Copy semantics" {
+    let video = artery.services.PwVideoHandle.null()
+    assert video.is_null()
+    let video_copy = video
+    assert video.is_null() && video_copy.is_null()
+
+    let audio = artery.services.PwAudioHandle.null()
+    assert audio.is_null()
+    let audio_copy = audio
+    assert audio.is_null() && audio_copy.is_null()
+
+    // Both handles are @repr(transparent) over a u64 raw pointer.
+    assert std.mem.size_of<artery.services.PwVideoHandle>() == 8u64
+    assert std.mem.align_of<artery.services.PwVideoHandle>() == 8u64
+    assert std.mem.size_of<artery.services.PwAudioHandle>() == 8u64
+    assert std.mem.align_of<artery.services.PwAudioHandle>() == 8u64
+}
+
+test "pipewire PwDamageRaw keeps negative and zero fields with C layout and Copy semantics" {
+    let damage = artery.services.PwDamageRaw { x: -5, y: 0, w: 0, h: -3 }
+    assert damage.x == -5
+    assert damage.y == 0
+    assert damage.w == 0
+    assert damage.h == -3
+
+    // Copy semantics: using the source after copying must remain valid.
+    let copied = damage
+    assert damage.x == -5 && damage.h == -3
+    assert copied.x == -5 && copied.y == 0 && copied.w == 0 && copied.h == -3
+
+    let positive = artery.services.PwDamageRaw { x: 10, y: 20, w: 640, h: 480 }
+    assert positive.x == 10 && positive.y == 20 && positive.w == 640 && positive.h == 480
+
+    // Matches ArteryPwDamage (four i32 fields) in artery_pipewire.h.
+    assert std.mem.size_of<artery.services.PwDamageRaw>() == 16u64
+    assert std.mem.align_of<artery.services.PwDamageRaw>() == 4u64
+}
+
+test "pipewire checked wrappers reject zero dimensions and undersized slices before FFI" {
+    provide { artery.services.ArteryPwSys } {
+        let stream_name = c"artery-test-stream"
+
+        // video_create rejects zero width/height and zero fps denominator.
+        let zero_w = artery.services.pw_video_create_checked(stream_name, 0u32, 480u32, 30u32, 30u32, 1u32)
+        assert zero_w.is_null()
+        let zero_h = artery.services.pw_video_create_checked(stream_name, 640u32, 0u32, 30u32, 30u32, 1u32)
+        assert zero_h.is_null()
+        let zero_fps_den = artery.services.pw_video_create_checked(stream_name, 640u32, 480u32, 30u32, 0u32, 1u32)
+        assert zero_fps_den.is_null()
+
+        let video = artery.services.PwVideoHandle.null()
+        assert artery.services.PW_MAX_CURSOR_DIM == 128u32
+
+        // set_cursor rejects oversized cursor dimensions before slice math.
+        let no_bgra: Vec<u8> = []
+        artery.services.pw_video_set_cursor_checked(
+            video, 0, 0, 0, 0, 1, no_bgra.view_of(), 129u32, 1u32,
+        )
+        artery.services.pw_video_set_cursor_checked(
+            video, 0, 0, 0, 0, 1, no_bgra.view_of(), 1u32, 129u32,
+        )
+
+        // set_cursor rejects undersized BGRA slices (needs cw * ch * 4 bytes).
+        let short_bgra = std.Vec.filled(15u64, 0u8)
+        artery.services.pw_video_set_cursor_checked(
+            video, 0, 0, 0, 0, 1, short_bgra.view_of(), 2u32, 2u32,
+        )
+
+        // push_shm rejects zero geometry, stride < width * 4, and undersized pixels.
+        let no_damage: Vec<artery.services.PwDamageRaw> = []
+        let no_pixels: Vec<u8> = []
+        assert artery.services.pw_video_push_shm_checked(
+            video, no_pixels.view_of(), 0u32, 0u32, 1u32, no_damage.view_of(), 0u64,
+        ) == -1
+        assert artery.services.pw_video_push_shm_checked(
+            video, no_pixels.view_of(), 0u32, 1u32, 0u32, no_damage.view_of(), 0u64,
+        ) == -1
+        let small_pixels = std.Vec.filled(8u64, 0u8)
+        assert artery.services.pw_video_push_shm_checked(
+            video, small_pixels.view_of(), 7u32, 2u32, 1u32, no_damage.view_of(), 0u64,
+        ) == -1
+        let sixteen_pixels = std.Vec.filled(15u64, 0u8)
+        assert artery.services.pw_video_push_shm_checked(
+            video, sixteen_pixels.view_of(), 8u32, 2u32, 2u32, no_damage.view_of(), 0u64,
+        ) == -1
+    }
+}
+
+test "pipewire checked wrappers reject overflow-sized and negative dmabuf inputs before FFI" {
+    provide { artery.services.ArteryPwSys } {
+        let video = artery.services.PwVideoHandle.null()
+        let no_damage: Vec<artery.services.PwDamageRaw> = []
+        let no_pixels: Vec<u8> = []
+
+        // Overflow-sized stride*height has absurdly too few pixels for shm upload.
+        assert artery.services.pw_video_push_shm_checked(
+            video,
+            no_pixels.view_of(),
+            std.u32.MAX,
+            1u32,
+            std.u32.MAX,
+            no_damage.view_of(),
+            0u64,
+        ) == -1
+
+        // dmabuf rejects negative fds before layout/FFI.
+        assert artery.services.pw_video_push_dmabuf_checked(
+            video, -1i32, 0u32, 4u32, 1u32, 1u32, no_damage.view_of(), 0u64,
+        ) == -1
+
+        // dmabuf rejects zero geometry and stride < width * 4.
+        assert artery.services.pw_video_push_dmabuf_checked(
+            video, 0i32, 0u32, 4u32, 0u32, 1u32, no_damage.view_of(), 0u64,
+        ) == -1
+        assert artery.services.pw_video_push_dmabuf_checked(
+            video, 0i32, 0u32, 4u32, 1u32, 0u32, no_damage.view_of(), 0u64,
+        ) == -1
+        assert artery.services.pw_video_push_dmabuf_checked(
+            video, 0i32, 0u32, 3u32, 1u32, 1u32, no_damage.view_of(), 0u64,
+        ) == -1
+    }
+}

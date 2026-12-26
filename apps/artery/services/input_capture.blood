@@ -89,6 +89,7 @@ pub struct InputCaptureSession {
 pub struct InputCaptureState {
     pub sessions: Map<str, InputCaptureSession> = Map.new()
     pub pending_consents: Vec<PendingCaptureConsent> = []
+    pub cancelled_consents: Map<str, str> = Map.new()
     pub active: Option<ActiveCapture> = .None
     pub next_activation_id: u32 = 1u32
     pub zones: Vec<CaptureZone> = []
@@ -242,6 +243,7 @@ pub fn InputCaptureState.request_start(
         clipboard_requested: s.clipboard_requested,
     }
     state.pending_consents.retain { c => c.req_path != req_path && c.session_handle != path }
+    let _ = state.cancelled_consents.remove(req_path)
     state.pending_consents.push(consent.clone())
     .Ok(consent)
 }
@@ -276,7 +278,10 @@ pub fn InputCaptureState.resolve_consent(
         }
     }
     let .Some(idx) = found_idx else {
-        return .Err("unknown capture consent request")
+        match state.cancelled_consents.remove(req_path) {
+            .Some(session_path) => return .Ok((session_path, PORTAL_RESPONSE_CANCELLED, 0u32, false)),
+            .None => return .Err("unknown capture consent request"),
+        }
     }
     let consent = try { state.pending_consents.remove(idx)? } catch { std.NotFound { .. } => return .Err("consent disappeared") }
     let path = consent.session_handle.clone()
@@ -683,6 +688,16 @@ pub fn InputCaptureState.on_emergency_release(
     }
 }
 
+/// Drop pending consent prompts and record one-shot cancellation markers so a late
+/// `resolve_consent` for an already-cancelled prompt replies CANCELLED (never grants caps).
+priv fn InputCaptureState.cancel_pending_consents(mut state: InputCaptureState) {
+    for c in state.pending_consents {
+        if state.cancelled_consents.len() >= MAX_PORTAL_SESSIONS { break }
+        state.cancelled_consents.insert(c.req_path.clone(), c.session_handle.clone())
+    }
+    state.pending_consents.clear()
+}
+
 /// Update screen-lock state; locking immediately disables all enabled capture sessions.
 pub fn InputCaptureState.set_locked(
     mut state: InputCaptureState,
@@ -690,7 +705,7 @@ pub fn InputCaptureState.set_locked(
 ) -> (Option<CaptureDeactivatedEvent>, Vec<str>) {
     state.locked = locked
     if locked {
-        state.pending_consents.clear()
+        state.cancel_pending_consents()
         state.disable_all_enabled()
     } else {
         (.None, [])
@@ -704,7 +719,7 @@ pub fn InputCaptureState.set_suspended(
 ) -> (Option<CaptureDeactivatedEvent>, Vec<str>) {
     state.suspended = suspended
     if suspended {
-        state.pending_consents.clear()
+        state.cancel_pending_consents()
         state.disable_all_enabled()
     } else {
         (.None, [])
@@ -887,7 +902,8 @@ test "input_capture encode_capture_activated includes cursor_position dd" {
     let enc = encode_capture_activated(ev)
     let dec = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
     let ok = try {
-        let p = dec.read_str()?
+        let ptag = dec.read_u8()?
+        let p = if ptag == artery_dbus.TAG_PATH { dec.read_raw_str()? } else { "" }
         let _arr = dec.enter_array()?
         let found = false
         let cx = 0.0
@@ -911,7 +927,7 @@ test "input_capture encode_capture_activated includes cursor_position dd" {
                 let _ = dec.skip_one()?
             }
         }
-        p == "/s/a" && found && cx == 123.5 && cy == -42.25 && aid == 7u32 && bid == 3u32 && dec.remaining() == 0
+        ptag == artery_dbus.TAG_PATH && p == "/s/a" && found && cx == 123.5 && cy == -42.25 && aid == 7u32 && bid == 3u32 && dec.remaining() == 0
     } catch {
         std.Malformed { .. } => false
     }

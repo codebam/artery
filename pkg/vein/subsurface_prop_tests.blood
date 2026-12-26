@@ -1,0 +1,525 @@
+namespace vein
+
+priv fn ssp_order_eq(order: Vec<u64>, expected: Vec<u64>) -> bool {
+    if order.len() != expected.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < order.len() {
+        if order[i] != expected[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ssp_node_children(sc: compositor.SubcompositorState, surface_id: u64) -> Vec<u64> {
+    if sc.nodes.get_cloned(surface_id) is .Some(node) {
+        return node.children.clone()
+    }
+    []
+}
+
+priv fn ssp_node_pending_children(sc: compositor.SubcompositorState, surface_id: u64) -> Vec<u64> {
+    if sc.nodes.get_cloned(surface_id) is .Some(node) {
+        return node.pending_children.clone()
+    }
+    []
+}
+
+priv fn ssp_node_has_pending_order(sc: compositor.SubcompositorState, surface_id: u64) -> bool {
+    if sc.nodes.get_cloned(surface_id) is .Some(node) {
+        return node.has_pending_order
+    }
+    false
+}
+
+priv fn ssp_node_pos_x(sc: compositor.SubcompositorState, surface_id: u64) -> i32 {
+    if sc.nodes.get_cloned(surface_id) is .Some(node) {
+        return node.pos_x
+    }
+    0i32
+}
+
+priv fn ssp_node_pos_y(sc: compositor.SubcompositorState, surface_id: u64) -> i32 {
+    if sc.nodes.get_cloned(surface_id) is .Some(node) {
+        return node.pos_y
+    }
+    0i32
+}
+
+priv fn ssp_node_has_pending_pos(sc: compositor.SubcompositorState, surface_id: u64) -> bool {
+    if sc.nodes.get_cloned(surface_id) is .Some(node) {
+        return node.has_pending_pos
+    }
+    false
+}
+
+test "subsurface cycle detection self-parent and depth 64" {
+    let sc = compositor.SubcompositorState.new()
+    let root: u64 = 1u64
+
+    // Self-parent is rejected before any node is created.
+    assert sc.would_create_cycle(10u64, 10u64)
+    assert !sc.add_subsurface(100u64, 10u64, 10u64)
+    assert !sc.is_subsurface(10u64)
+    assert sc.obj_to_surface.get_cloned(100u64).is_none()
+
+    // A 63-node chain still reaches the missing root surface without cycling.
+    let sc63 = compositor.SubcompositorState.new()
+    for i in 0..63u64 {
+        let surf = 100u64 + i
+        let obj = 2000u64 + i
+        let parent = if i == 0u64 { root } else { 100u64 + (i - 1u64) }
+        assert sc63.add_subsurface(obj, surf, parent)
+    }
+    assert !sc63.would_create_cycle(999u64, 162u64)
+
+    // Adding one more node creates a 64-deep chain, which fails closed as a cycle.
+    assert sc63.add_subsurface(2063u64, 163u64, 162u64)
+    assert sc63.is_subsurface(163u64)
+    assert sc63.would_create_cycle(999u64, 163u64)
+    assert !sc63.add_subsurface(9999u64, 9999u64, 163u64)
+    assert !sc63.is_subsurface(9999u64)
+    assert sc63.obj_to_surface.get_cloned(9999u64).is_none()
+
+    // Explicit ancestor and direct-parent cycles are also detected.
+    assert sc63.would_create_cycle(100u64, 163u64)
+    assert sc63.would_create_cycle(162u64, 163u64)
+}
+
+test "subsurface is_effectively_sync fail closed across chains and depth 64" {
+    let sc = compositor.SubcompositorState.new()
+    let root: u64 = 1u64
+    let a_s: u64 = 10u64
+    let a_obj: u64 = 100u64
+    let b_s: u64 = 11u64
+    let b_obj: u64 = 101u64
+    let c_s: u64 = 12u64
+    let c_obj: u64 = 102u64
+    assert sc.add_subsurface(a_obj, a_s, root)
+    assert sc.add_subsurface(b_obj, b_s, a_s)
+    assert sc.add_subsurface(c_obj, c_s, b_s)
+    sc.set_mode(b_obj, .Desync)
+    sc.set_mode(c_obj, .Desync)
+
+    // Own Sync mode and an ancestor Sync both synchronize descendants.
+    assert sc.is_effectively_sync(a_s)
+    assert sc.is_effectively_sync(b_s)
+    assert sc.is_effectively_sync(c_s)
+    assert !sc.is_effectively_sync(9999u64)
+
+    // A short all-Desync chain rooted outside the subcompositor is not synchronized.
+    let sc2 = compositor.SubcompositorState.new()
+    let d_s: u64 = 20u64
+    let d_obj: u64 = 200u64
+    let e_s: u64 = 21u64
+    let e_obj: u64 = 201u64
+    assert sc2.add_subsurface(d_obj, d_s, root)
+    sc2.set_mode(d_obj, .Desync)
+    assert sc2.add_subsurface(e_obj, e_s, d_s)
+    sc2.set_mode(e_obj, .Desync)
+    assert !sc2.is_effectively_sync(d_s)
+    assert !sc2.is_effectively_sync(e_s)
+    // Making the highest ancestor Sync makes the whole chain effectively Sync.
+    sc2.set_mode(d_obj, .Sync)
+    assert sc2.is_effectively_sync(e_s)
+
+    // Depth 63 all-Desync chain is not effectively Sync; depth 64 fails closed true.
+    let deep = compositor.SubcompositorState.new()
+    for i in 0..63u64 {
+        let surf = 100u64 + i
+        let obj = 3000u64 + i
+        let parent = if i == 0u64 { root } else { 100u64 + (i - 1u64) }
+        assert deep.add_subsurface(obj, surf, parent)
+        deep.set_mode(obj, .Desync)
+    }
+    assert !deep.is_effectively_sync(162u64)
+    assert deep.add_subsurface(3063u64, 163u64, 162u64)
+    deep.set_mode(3063u64, .Desync)
+    assert deep.is_effectively_sync(163u64)
+    assert !deep.is_effectively_sync(162u64)
+}
+
+test "subsurface duplicate obj id rejection and parent children sync" {
+    let sc = compositor.SubcompositorState.new()
+    let root: u64 = 1u64
+    let p_s: u64 = 10u64
+    let p_obj: u64 = 100u64
+    let a_s: u64 = 11u64
+    let a_obj: u64 = 101u64
+    let b_s: u64 = 12u64
+    let b_obj: u64 = 102u64
+
+    assert sc.add_subsurface(p_obj, p_s, root)
+    assert ssp_node_children(sc, p_s).is_empty()
+    assert sc.add_subsurface(a_obj, a_s, p_s)
+    assert ssp_order_eq(sc.children_z_order(p_s), [a_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [a_s])
+    assert sc.add_subsurface(b_obj, b_s, p_s)
+    assert ssp_order_eq(sc.children_z_order(p_s), [a_s, b_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [a_s, b_s])
+
+    // Duplicate obj_id with a different surface is rejected without mutation.
+    assert !sc.add_subsurface(a_obj, 13u64, p_s)
+    assert !sc.is_subsurface(13u64)
+    if sc.obj_to_surface.get_cloned(a_obj) is .Some(mapped) {
+        assert mapped == a_s
+    } else {
+        assert false
+    }
+    assert ssp_order_eq(sc.children_z_order(p_s), [a_s, b_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [a_s, b_s])
+
+    // Duplicate surface_id with a fresh obj_id is also rejected.
+    assert !sc.add_subsurface(103u64, a_s, p_s)
+    assert sc.obj_to_surface.get_cloned(103u64).is_none()
+    assert ssp_order_eq(sc.children_z_order(p_s), [a_s, b_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [a_s, b_s])
+
+    // Immediate reorders also keep the parent node's children cached list in sync.
+    assert sc.place_above(b_obj, a_s)
+    assert ssp_order_eq(sc.children_z_order(p_s), [a_s, b_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [a_s, b_s])
+    assert sc.place_below(b_obj, a_s)
+    assert ssp_order_eq(sc.children_z_order(p_s), [b_s, a_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [b_s, a_s])
+    assert !sc.place_below(b_obj, 9999u64)
+    assert ssp_order_eq(sc.children_z_order(p_s), [b_s, a_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [b_s, a_s])
+}
+
+test "subsurface immediate vs deferred place above below and failed reorders" {
+    let root: u64 = 1u64
+    let p_s: u64 = 10u64
+    let p_obj: u64 = 100u64
+    let a_s: u64 = 11u64
+    let a_obj: u64 = 101u64
+    let b_s: u64 = 12u64
+    let b_obj: u64 = 102u64
+    let c_s: u64 = 13u64
+    let c_obj: u64 = 103u64
+
+    // Immediate operations mutate children_of and node.children at once.
+    let sc = compositor.SubcompositorState.new()
+    assert sc.add_subsurface(p_obj, p_s, root)
+    assert sc.add_subsurface(a_obj, a_s, p_s)
+    assert sc.add_subsurface(b_obj, b_s, p_s)
+    assert sc.add_subsurface(c_obj, c_s, p_s)
+    assert ssp_order_eq(sc.children_z_order(p_s), [a_s, b_s, c_s])
+
+    assert sc.place_above(c_obj, a_s)
+    assert ssp_order_eq(sc.children_z_order(p_s), [a_s, c_s, b_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [a_s, c_s, b_s])
+
+    assert sc.place_below(a_obj, b_s)
+    assert ssp_order_eq(sc.children_z_order(p_s), [c_s, a_s, b_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [c_s, a_s, b_s])
+
+    // Sibling == parent surface places at bottom/top respectively.
+    assert sc.place_below(a_obj, p_s)
+    assert ssp_order_eq(sc.children_z_order(p_s), [a_s, c_s, b_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [a_s, c_s, b_s])
+    assert sc.place_above(c_obj, p_s)
+    assert ssp_order_eq(sc.children_z_order(p_s), [a_s, b_s, c_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [a_s, b_s, c_s])
+
+    // Failed immediate calls leave live and cached order untouched and create no pending state.
+    assert !sc.place_above(a_obj, 9999u64)
+    assert !sc.place_below(c_obj, 9999u64)
+    assert !sc.place_above(9999u64, a_s)
+    assert ssp_order_eq(sc.children_z_order(p_s), [a_s, b_s, c_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [a_s, b_s, c_s])
+    assert !sc.pending_children_of.contains(p_s)
+    assert ssp_node_pending_children(sc, p_s).is_empty()
+    assert !ssp_node_has_pending_order(sc, p_s)
+
+    // Deferred operations stage into pending_children_of until parent commit.
+    let sc2 = compositor.SubcompositorState.new()
+    assert sc2.add_subsurface(p_obj, p_s, root)
+    assert sc2.add_subsurface(a_obj, a_s, p_s)
+    assert sc2.add_subsurface(b_obj, b_s, p_s)
+    assert sc2.add_subsurface(c_obj, c_s, p_s)
+
+    assert sc2.place_above_deferred(c_obj, a_s)
+    assert ssp_order_eq(sc2.children_z_order(p_s), [a_s, b_s, c_s])
+    assert ssp_order_eq(ssp_node_children(sc2, p_s), [a_s, b_s, c_s])
+    assert ssp_order_eq(sc2.pending_children_of.get_cloned(p_s) ?? [], [a_s, c_s, b_s])
+    assert ssp_order_eq(ssp_node_pending_children(sc2, p_s), [a_s, c_s, b_s])
+    assert ssp_node_has_pending_order(sc2, p_s)
+
+    assert sc2.place_below_deferred(c_obj, a_s)
+    assert ssp_order_eq(sc2.children_z_order(p_s), [a_s, b_s, c_s])
+    assert ssp_order_eq(ssp_node_children(sc2, p_s), [a_s, b_s, c_s])
+    assert ssp_order_eq(sc2.pending_children_of.get_cloned(p_s) ?? [], [c_s, a_s, b_s])
+    assert ssp_order_eq(ssp_node_pending_children(sc2, p_s), [c_s, a_s, b_s])
+    assert ssp_node_has_pending_order(sc2, p_s)
+
+    // A failed deferred call while pending state exists preserves the existing pending order.
+    assert !sc2.place_above_deferred(c_obj, 9999u64)
+    assert !sc2.place_below_deferred(c_obj, 9999u64)
+    assert !sc2.place_above_deferred(9999u64, a_s)
+    assert ssp_order_eq(sc2.pending_children_of.get_cloned(p_s) ?? [], [c_s, a_s, b_s])
+    assert ssp_order_eq(ssp_node_pending_children(sc2, p_s), [c_s, a_s, b_s])
+    assert ssp_order_eq(sc2.children_z_order(p_s), [a_s, b_s, c_s])
+
+    let promoted = sc2.apply_parent_commit(p_s)
+    assert ssp_order_eq(promoted, [c_s, a_s, b_s])
+    assert ssp_order_eq(sc2.children_z_order(p_s), [c_s, a_s, b_s])
+    assert ssp_order_eq(ssp_node_children(sc2, p_s), [c_s, a_s, b_s])
+    assert !sc2.pending_children_of.contains(p_s)
+    assert ssp_node_pending_children(sc2, p_s).is_empty()
+    assert !ssp_node_has_pending_order(sc2, p_s)
+
+    // A failed deferred call on a fresh parent must not create pending_children_of.
+    let sc3 = compositor.SubcompositorState.new()
+    assert sc3.add_subsurface(p_obj, p_s, root)
+    assert sc3.add_subsurface(a_obj, a_s, p_s)
+    assert sc3.add_subsurface(b_obj, b_s, p_s)
+    assert sc3.add_subsurface(c_obj, c_s, p_s)
+    assert !sc3.place_above_deferred(c_obj, 9999u64)
+    assert !sc3.place_below_deferred(c_obj, 9999u64)
+    assert !sc3.pending_children_of.contains(p_s)
+    assert ssp_node_pending_children(sc3, p_s).is_empty()
+    assert !ssp_node_has_pending_order(sc3, p_s)
+    assert ssp_order_eq(sc3.children_z_order(p_s), [a_s, b_s, c_s])
+    assert ssp_order_eq(ssp_node_children(sc3, p_s), [a_s, b_s, c_s])
+}
+
+test "subsurface apply_parent_commit bfs promotion positions and pending order" {
+    let sc = compositor.SubcompositorState.new()
+    let root: u64 = 1u64
+    let p_s: u64 = 10u64
+    let p_obj: u64 = 100u64
+    let a_s: u64 = 11u64
+    let a_obj: u64 = 101u64
+    let b_s: u64 = 12u64
+    let b_obj: u64 = 102u64
+    let c_s: u64 = 13u64
+    let c_obj: u64 = 103u64
+    let a1_s: u64 = 21u64
+    let a1_obj: u64 = 201u64
+    let a2_s: u64 = 22u64
+    let a2_obj: u64 = 202u64
+    let a11_s: u64 = 31u64
+    let a11_obj: u64 = 301u64
+    let c1_s: u64 = 32u64
+    let c1_obj: u64 = 302u64
+    let b1_s: u64 = 41u64
+    let b1_obj: u64 = 401u64
+
+    assert sc.add_subsurface(p_obj, p_s, root)
+    assert sc.add_subsurface(a_obj, a_s, p_s)
+    assert sc.add_subsurface(b_obj, b_s, p_s)
+    assert sc.add_subsurface(c_obj, c_s, p_s)
+    assert sc.add_subsurface(a1_obj, a1_s, a_s)
+    assert sc.add_subsurface(a2_obj, a2_s, a_s)
+    assert sc.add_subsurface(a11_obj, a11_s, a1_s)
+    assert sc.add_subsurface(c1_obj, c1_s, c_s)
+    assert sc.add_subsurface(b1_obj, b1_s, b_s)
+    sc.set_mode(b_obj, .Desync)
+    sc.set_mode(a2_obj, .Desync)
+
+    // Stage deferred z-orders on both the root parent and a nested parent.
+    assert sc.place_below_deferred(c_obj, a_s)
+    assert sc.place_below_deferred(a2_obj, a1_s)
+    assert ssp_order_eq(sc.children_z_order(p_s), [a_s, b_s, c_s])
+    assert ssp_order_eq(sc.children_z_order(a_s), [a1_s, a2_s])
+    assert ssp_order_eq(ssp_node_pending_children(sc, p_s), [c_s, a_s, b_s])
+    assert ssp_order_eq(ssp_node_pending_children(sc, a_s), [a2_s, a1_s])
+    assert ssp_node_has_pending_order(sc, p_s)
+    assert ssp_node_has_pending_order(sc, a_s)
+
+    sc.set_position(a_obj, 5i32, 6i32)
+    sc.set_position(b_obj, 7i32, 8i32)
+    sc.set_position(c_obj, 9i32, 10i32)
+    sc.set_position(a1_obj, 11i32, 12i32)
+    sc.set_position(a2_obj, 13i32, 14i32)
+    sc.set_position(a11_obj, 15i32, 16i32)
+    sc.set_position(b1_obj, 17i32, 18i32)
+    sc.set_position(c1_obj, 19i32, 20i32)
+    assert ssp_node_pos_x(sc, a_s) == 0i32
+    assert ssp_node_has_pending_pos(sc, a_s)
+
+    let promoted = sc.apply_parent_commit(p_s)
+    // BFS visits C then A, then C1 then A1, then A11 (Sync nodes only, in queued order).
+    assert ssp_order_eq(promoted, [c_s, a_s, c1_s, a1_s, a11_s])
+
+    // Pending z-orders are applied to both maps and node caches.
+    assert ssp_order_eq(sc.children_z_order(p_s), [c_s, a_s, b_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [c_s, a_s, b_s])
+    assert ssp_order_eq(sc.children_z_order(a_s), [a2_s, a1_s])
+    assert ssp_order_eq(ssp_node_children(sc, a_s), [a2_s, a1_s])
+    assert !sc.pending_children_of.contains(p_s)
+    assert !sc.pending_children_of.contains(a_s)
+    assert ssp_node_pending_children(sc, p_s).is_empty()
+    assert ssp_node_pending_children(sc, a_s).is_empty()
+    assert !ssp_node_has_pending_order(sc, p_s)
+    assert !ssp_node_has_pending_order(sc, a_s)
+
+    // Positions committed for every visited direct/grandchild, including Desync nodes.
+    assert ssp_node_pos_x(sc, a_s) == 5i32
+    assert ssp_node_pos_y(sc, a_s) == 6i32
+    assert !ssp_node_has_pending_pos(sc, a_s)
+    assert ssp_node_pos_x(sc, b_s) == 7i32
+    assert ssp_node_pos_y(sc, b_s) == 8i32
+    assert !ssp_node_has_pending_pos(sc, b_s)
+    assert ssp_node_pos_x(sc, c_s) == 9i32
+    assert ssp_node_pos_y(sc, c_s) == 10i32
+    assert !ssp_node_has_pending_pos(sc, c_s)
+    assert ssp_node_pos_x(sc, a2_s) == 13i32
+    assert ssp_node_pos_y(sc, a2_s) == 14i32
+    assert !ssp_node_has_pending_pos(sc, a2_s)
+    assert ssp_node_pos_x(sc, c1_s) == 19i32
+    assert ssp_node_pos_y(sc, c1_s) == 20i32
+    assert !ssp_node_has_pending_pos(sc, c1_s)
+    assert ssp_node_pos_x(sc, a1_s) == 11i32
+    assert ssp_node_pos_y(sc, a1_s) == 12i32
+    assert !ssp_node_has_pending_pos(sc, a1_s)
+    assert ssp_node_pos_x(sc, a11_s) == 15i32
+    assert ssp_node_pos_y(sc, a11_s) == 16i32
+    assert !ssp_node_has_pending_pos(sc, a11_s)
+
+    // B is Desync so its subtree (B1) is neither promoted nor visited.
+    assert ssp_node_pos_x(sc, b1_s) == 0i32
+    assert ssp_node_pos_y(sc, b1_s) == 0i32
+    assert ssp_node_has_pending_pos(sc, b1_s)
+}
+
+test "subsurface remove_subsurface_obj keeps descendants while cleaning parent caches" {
+    let sc = compositor.SubcompositorState.new()
+    let root: u64 = 1u64
+    let p_s: u64 = 10u64
+    let p_obj: u64 = 100u64
+    let a_s: u64 = 11u64
+    let a_obj: u64 = 101u64
+    let b_s: u64 = 12u64
+    let b_obj: u64 = 102u64
+    let a1_s: u64 = 21u64
+    let a1_obj: u64 = 201u64
+    let a11_s: u64 = 31u64
+    let a11_obj: u64 = 301u64
+    let b1_s: u64 = 22u64
+    let b1_obj: u64 = 202u64
+
+    assert sc.add_subsurface(p_obj, p_s, root)
+    assert sc.add_subsurface(a_obj, a_s, p_s)
+    assert sc.add_subsurface(b_obj, b_s, p_s)
+    assert sc.add_subsurface(a1_obj, a1_s, a_s)
+    assert sc.add_subsurface(a11_obj, a11_s, a1_s)
+    assert sc.add_subsurface(b1_obj, b1_s, b_s)
+
+    // Stage a deferred order on P so pending lists must also be updated.
+    assert sc.place_above_deferred(a_obj, b_s)
+    assert ssp_order_eq(sc.pending_children_of.get_cloned(p_s) ?? [], [b_s, a_s])
+    assert ssp_order_eq(ssp_node_pending_children(sc, p_s), [b_s, a_s])
+
+    sc.remove_subsurface_obj(a_obj)
+    assert !sc.is_subsurface(a_s)
+    assert sc.obj_to_surface.get_cloned(a_obj).is_none()
+    // Descendants are intentionally untouched by remove_subsurface_obj.
+    assert sc.children_of.contains(a_s)
+    assert sc.is_subsurface(a1_s)
+    assert sc.is_subsurface(a11_s)
+    assert sc.is_subsurface(b_s)
+    assert sc.is_subsurface(b1_s)
+    if sc.obj_to_surface.get_cloned(a1_obj) is .Some(mapped) {
+        assert mapped == a1_s
+    } else {
+        assert false
+    }
+    if sc.obj_to_surface.get_cloned(a11_obj) is .Some(mapped) {
+        assert mapped == a11_s
+    } else {
+        assert false
+    }
+    assert ssp_order_eq(sc.children_of.get_cloned(a_s) ?? [], [a1_s])
+
+    // Parent children caches and pending lists drop only the removed surface.
+    assert ssp_order_eq(sc.children_z_order(p_s), [b_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [b_s])
+    assert ssp_order_eq(sc.pending_children_of.get_cloned(p_s) ?? [], [b_s])
+    assert ssp_order_eq(ssp_node_pending_children(sc, p_s), [b_s])
+    assert ssp_node_has_pending_order(sc, p_s)
+
+    // Removing an unknown object id is a no-op.
+    sc.remove_subsurface_obj(9999u64)
+    assert ssp_order_eq(sc.children_z_order(p_s), [b_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [b_s])
+}
+
+test "subsurface remove_surface recursively removes descendant subsurfaces" {
+    let sc = compositor.SubcompositorState.new()
+    let root: u64 = 1u64
+    let p_s: u64 = 10u64
+    let p_obj: u64 = 100u64
+    let a_s: u64 = 11u64
+    let a_obj: u64 = 101u64
+    let b_s: u64 = 12u64
+    let b_obj: u64 = 102u64
+    let a1_s: u64 = 21u64
+    let a1_obj: u64 = 201u64
+    let a11_s: u64 = 31u64
+    let a11_obj: u64 = 301u64
+    let b1_s: u64 = 22u64
+    let b1_obj: u64 = 202u64
+
+    assert sc.add_subsurface(p_obj, p_s, root)
+    assert sc.add_subsurface(a_obj, a_s, p_s)
+    assert sc.add_subsurface(b_obj, b_s, p_s)
+    assert sc.add_subsurface(a1_obj, a1_s, a_s)
+    assert sc.add_subsurface(a11_obj, a11_s, a1_s)
+    assert sc.add_subsurface(b1_obj, b1_s, b_s)
+
+    // Deferred orders on both P and the destroyed subtree.
+    assert sc.place_above_deferred(a_obj, b_s)
+    assert sc.place_above_deferred(a1_obj, a_s)
+    assert ssp_order_eq(sc.pending_children_of.get_cloned(p_s) ?? [], [b_s, a_s])
+    assert sc.pending_children_of.contains(a_s)
+
+    sc.remove_surface(a_s)
+    // A and all descendants across children_of are removed from both maps.
+    assert !sc.is_subsurface(a_s)
+    assert !sc.is_subsurface(a1_s)
+    assert !sc.is_subsurface(a11_s)
+    assert sc.obj_to_surface.get_cloned(a_obj).is_none()
+    assert sc.obj_to_surface.get_cloned(a1_obj).is_none()
+    assert sc.obj_to_surface.get_cloned(a11_obj).is_none()
+    assert !sc.children_of.contains(a_s)
+    assert !sc.children_of.contains(a1_s)
+    assert !sc.pending_children_of.contains(a_s)
+
+    // Siblings outside the destroyed subtree remain and parent caches are synced.
+    assert sc.is_subsurface(b_s)
+    assert sc.is_subsurface(b1_s)
+    assert sc.obj_to_surface.get_cloned(b1_obj).is_some()
+    assert ssp_order_eq(sc.children_z_order(p_s), [b_s])
+    assert ssp_order_eq(ssp_node_children(sc, p_s), [b_s])
+    assert ssp_order_eq(sc.pending_children_of.get_cloned(p_s) ?? [], [b_s])
+    assert ssp_order_eq(ssp_node_pending_children(sc, p_s), [b_s])
+
+    // Destroying a non-subsurface parent surface recursively removes all its child subsurfaces.
+    let sc2 = compositor.SubcompositorState.new()
+    assert sc2.add_subsurface(p_obj, p_s, root)
+    assert sc2.add_subsurface(a_obj, a_s, p_s)
+    assert sc2.add_subsurface(b_obj, b_s, p_s)
+    assert sc2.add_subsurface(a1_obj, a1_s, a_s)
+    assert sc2.add_subsurface(a11_obj, a11_s, a1_s)
+    assert sc2.add_subsurface(b1_obj, b1_s, b_s)
+    sc2.remove_surface(root)
+    assert !sc2.is_subsurface(p_s)
+    assert !sc2.is_subsurface(a_s)
+    assert !sc2.is_subsurface(b_s)
+    assert !sc2.is_subsurface(a1_s)
+    assert !sc2.is_subsurface(a11_s)
+    assert !sc2.is_subsurface(b1_s)
+    assert sc2.obj_to_surface.get_cloned(p_obj).is_none()
+    assert sc2.obj_to_surface.get_cloned(a_obj).is_none()
+    assert sc2.obj_to_surface.get_cloned(b_obj).is_none()
+    assert sc2.obj_to_surface.get_cloned(a1_obj).is_none()
+    assert sc2.obj_to_surface.get_cloned(a11_obj).is_none()
+    assert sc2.obj_to_surface.get_cloned(b1_obj).is_none()
+    assert !sc2.children_of.contains(root)
+    assert !sc2.children_of.contains(p_s)
+}

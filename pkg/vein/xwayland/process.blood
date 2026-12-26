@@ -40,11 +40,61 @@ pub fn probe_ei_portal() -> bool needs { VeinXwaylandSys } {
     VeinXwaylandSys.probe_ei_portal() == 1i32
 }
 
+priv fn text_contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+priv fn terminate_and_reap(pid: i32) needs { VeinXwaylandSys } {
+    if pid <= 0i32 {
+        return
+    }
+    let status: i32 = 0i32
+    let _ = VeinXwaylandSys.kill(pid, 15i32)
+    let reaped = loop (attempt: u64 = 0u64, delay_ms: i32 = 2i32) {
+        if VeinXwaylandSys.waitpid(pid, 1i32, mut status) != 0i32 {
+            break true
+        }
+        if attempt >= 10u64 {
+            break false
+        }
+        VeinXwaylandSys.sleep_ms(delay_ms)
+        let next_delay = if delay_ms < 32i32 { delay_ms * 2i32 } else { 32i32 }
+        continue(attempt + 1u64, next_delay)
+    }
+    if !reaped {
+        let _ = VeinXwaylandSys.kill(pid, 9i32)
+        let _ = VeinXwaylandSys.waitpid(pid, 0i32, mut status)
+    }
+}
+
+priv fn cleanup_spawn_failure(wm_fd: i32, client_id: u64, pid: i32) needs { vein.VeinSys, VeinXwaylandSys } {
+    if wm_fd >= 0i32 {
+        VeinXwaylandSys.close_fd(wm_fd)
+    }
+    if client_id != 0u64 {
+        vein.VeinSys.wl_client_destroy(client_id)
+    }
+    terminate_and_reap(pid)
+}
+
 pub fn XwaylandProcess.spawn(
     disp: vein.wl.Display,
     cfg: XwaylandConfig,
     timeout_ms: i32,
 ) -> XwaylandProcess needs { vein.VeinSys, VeinXwaylandSys, std.sys.Env } fails { XwaylandError } {
+    if timeout_ms < 0i32 {
+        fail XwaylandError.DisplayFdFailed
+    }
+    if text_contains_nul(cfg.xwayland_bin) {
+        fail XwaylandError.SpawnFailed { msg: "xwayland_bin contains NUL" }
+    }
+
     let wm_parent: i32 = -1i32
     let wm_child: i32 = -1i32
     if VeinXwaylandSys.socketpair(mut wm_parent, mut wm_child) < 0i32 {
@@ -77,7 +127,11 @@ pub fn XwaylandProcess.spawn(
     let pid: i32 = 0i32
     let spawn_rc: i32 = -1i32
     provide { std.mem.Arena } {
-        let bin_cs = std.ffi.CStr.from_str(cfg.xwayland_bin) ?? c"Xwayland"
+        let bin_cs = try {
+            std.ffi.CStr.from_str(cfg.xwayland_bin)?
+        } catch {
+            std.Malformed { .. } => fail XwaylandError.SpawnFailed { msg: "xwayland_bin contains NUL" },
+        }
         spawn_rc = VeinXwaylandSys.spawn(
             wm_child,
             wl_child,
@@ -105,10 +159,9 @@ pub fn XwaylandProcess.spawn(
 
     let client_id = disp.create_client_fd(wl_parent, vein.wl.CAP_DEFAULT | vein.wl.CAP_XWAYLAND)
     if client_id == 0u64 {
-        VeinXwaylandSys.close_fd(wm_parent)
         VeinXwaylandSys.close_fd(wl_parent)
         VeinXwaylandSys.close_fd(disp_read)
-        let _ = VeinXwaylandSys.kill(pid, 15i32)
+        cleanup_spawn_failure(wm_parent, 0u64, pid)
         fail .ClientAttachFailed
     }
 
@@ -116,12 +169,22 @@ pub fn XwaylandProcess.spawn(
     let n = VeinXwaylandSys.read_display_fd(disp_read, timeout_ms, mut dbuf.slice_mut(0u64, 32u64), std.ffi.CSize.from_u64(32u64))
     VeinXwaylandSys.close_fd(disp_read)
     if n <= 0i32 {
-        VeinXwaylandSys.close_fd(wm_parent)
-        let _ = VeinXwaylandSys.kill(pid, 15i32)
+        cleanup_spawn_failure(wm_parent, client_id, pid)
         fail .DisplayFdFailed
     }
-    let len = std.num.max(n.to_i64(), 0i64).to_u64()
-    let display_num = std.text.from_utf8_slice(dbuf.view_of()[0..len]) ?? "0"
+    let len = std.num.min(std.num.max(n.to_i64(), 0i64).to_u64(), dbuf.len())
+    let display_num = try {
+        std.text.from_utf8_slice(dbuf.view_of()[0..len])?
+    } catch {
+        std.Malformed { .. } => {
+            cleanup_spawn_failure(wm_parent, client_id, pid)
+            fail XwaylandError.DisplayFdFailed
+        },
+    }
+    if display_num.is_empty() {
+        cleanup_spawn_failure(wm_parent, client_id, pid)
+        fail XwaylandError.DisplayFdFailed
+    }
 
     XwaylandProcess {
         pid,
@@ -134,26 +197,16 @@ pub fn XwaylandProcess.spawn(
 }
 
 pub fn XwaylandProcess.is_alive(p: XwaylandProcess) -> bool needs { VeinXwaylandSys } {
+    if p.pid <= 0i32 {
+        return false
+    }
     let status: i32 = 0i32
     VeinXwaylandSys.waitpid(p.pid, 1i32, mut status) == 0i32
 }
 
 pub fn XwaylandProcess.terminate(mut p: XwaylandProcess) needs { VeinXwaylandSys } {
     if p.pid > 0i32 {
-        let _ = VeinXwaylandSys.kill(p.pid, 15i32)
-        let status: i32 = 0i32
-        let reaped = for _ in 0..20 {
-            let r = VeinXwaylandSys.waitpid(p.pid, 1i32, mut status)
-            if r != 0i32 {
-                break true
-            }
-        } else {
-            false
-        }
-        if !reaped {
-            let _ = VeinXwaylandSys.kill(p.pid, 9i32)
-            let _ = VeinXwaylandSys.waitpid(p.pid, 1i32, mut status)
-        }
+        terminate_and_reap(p.pid)
         p.pid = 0i32
     }
     if p.wm_fd >= 0i32 {
