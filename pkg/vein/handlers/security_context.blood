@@ -111,12 +111,7 @@ pub fn SecurityContextState.tag_accepted_client(client_id: u64) needs { vein.Vei
 
 priv fn close_uncommitted_fds(l: SecurityContextListener) needs { vein.VeinSys } {
     if !l.committed {
-        if l.listen_fd >= 0i32 {
-            vein.VeinSys.wl_close_fd(l.listen_fd)
-        }
-        if l.close_fd >= 0i32 {
-            vein.VeinSys.wl_close_fd(l.close_fd)
-        }
+        close_fd_pair(l.listen_fd, l.close_fd)
     }
 }
 
@@ -214,6 +209,18 @@ pub fn SecurityContextState.handle_event(mut s: SecurityContextState, ev: vein.w
                 )
                 return true
             }
+            // listen_fd must be an AF_UNIX listening stream socket (SO_ACCEPTCONN == 1)
+            // and close_fd must be a non-regular FD (pipe/socket/eventfd), never a file.
+            if vein.VeinSys.wl_fd_is_unix_listening_socket(lfd) != 1i32
+                || vein.VeinSys.wl_fd_is_watchable_close_fd(cfd) != 1i32 {
+                close_fd_pair(lfd, cfd)
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD,
+                    "listen_fd must be an AF_UNIX listening socket and close_fd a non-regular fd",
+                )
+                return true
+            }
             if s.listener_count_for_client(r.client_id) >= MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT {
                 close_fd_pair(lfd, cfd)
                 vein.wl.post_error(
@@ -249,10 +256,7 @@ pub fn SecurityContextState.handle_event(mut s: SecurityContextState, ev: vein.w
             if s.listeners[i].obj_id == r.obj_id && s.listeners[i].client_id == r.client_id {
                 if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY {
                     if !s.listeners[i].committed {
-                        let lfd = s.listeners[i].listen_fd
-                        let cfd = s.listeners[i].close_fd
-                        if lfd >= 0i32 { vein.VeinSys.wl_close_fd(lfd) }
-                        if cfd >= 0i32 { vein.VeinSys.wl_close_fd(cfd) }
+                        close_fd_pair(s.listeners[i].listen_fd, s.listeners[i].close_fd)
                     }
                     s.listeners.retain { l => l.obj_id != r.obj_id }
                     vein.wl.destroy_resource(r.obj_id)
@@ -400,27 +404,58 @@ priv fn sc_test_make_client(disp_id: u64, cap_mask: u32) -> u64 needs { vein.Vei
     cid
 }
 
-priv fn sc_test_fd_open(fd: i32) -> bool needs { vein.loop.VeinLoopSys } {
+priv fn sc_test_fd_open(fd: i32) -> bool needs { std.os.Libc } {
     if fd < 0i32 {
         return false
     }
-    vein.loop.VeinLoopSys.test_memfd_truncate(fd, 4u64) == 0i32
+    let rc = std.os.Libc.fcntl(fd, 1i32, 0i32) catch {
+        std.os.Errno { .. } => -1i32
+    }
+    rc >= 0i32
+}
+
+/// Fresh AF_UNIX listening socket fd (bound path unlinked immediately).
+priv fn sc_test_new_listen_socket() -> i32 needs { vein.loop.VeinLoopSys, std.os.Libc } {
+    let ns = vein.loop.VeinLoopSys.clock_monotonic_ns()
+    let path = "/tmp/artery-sc-test-$ns.sock"
+    let _ = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => -1i32 }
+    let fd_os = std.os.unix_listen(path, 16i32) catch {
+        std.os.Errno { .. } => { return -1i32 }
+    }
+    let _ = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => -1i32 }
+    std.os.into_raw(move fd_os)
+}
+
+/// Connected AF_UNIX socket fd, valid as a watchable non-regular close_fd.
+priv fn sc_test_new_close_socket() -> i32 needs { vein.VeinSys, vein.loop.VeinLoopSys } {
+    let a: i32 = -1i32
+    let b: i32 = -1i32
+    if vein.loop.VeinLoopSys.test_socketpair(mut a, mut b) != 0i32 {
+        return -1i32
+    }
+    vein.VeinSys.wl_close_fd(b)
+    a
+}
+
+priv fn sc_test_valid_fd_pair() -> (i32, i32) needs { vein.VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+    let lfd = sc_test_new_listen_socket()
+    let cfd = sc_test_new_close_socket()
+    (lfd, cfd)
 }
 
 test "security_context duplicate FD rejection and per-client listener cap" {
-    provide { vein.VeinSys, vein.loop.VeinLoopSys } {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
         let disp = vein.VeinSys.wl_display_create()
         assert disp != 0u64
         let c1 = sc_test_make_client(disp, vein.wl.CAP_DEFAULT)
         let c2 = sc_test_make_client(disp, vein.wl.CAP_DEFAULT)
         assert c1 != 0u64 && c2 != 0u64 && c1 != c2
         let sc = SecurityContextState.new()
-        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
         let miface = vein.proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1
         let cop = vein.proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER
 
         // Duplicate listen_fd == close_fd is rejected and never tracked.
-        let dupfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let dupfd = sc_test_new_listen_socket()
         assert dupfd >= 0i32
         assert sc.handle_event(sc_test_mk_req(c1, 90u64, miface, cop, 900u64, [
             vein.wl.RawArg.empty(),
@@ -432,8 +467,7 @@ test "security_context duplicate FD rejection and per-client listener cap" {
 
         // Client c1 can create up to MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT.
         for i in 0..MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT {
-            let lfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-            let cfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+            let (lfd, cfd) = sc_test_valid_fd_pair()
             assert lfd >= 0i32 && cfd >= 0i32 && lfd != cfd
             let new_id = 1000u64 + i
             assert sc.handle_event(sc_test_mk_req(c1, 90u64, miface, cop, new_id, [
@@ -446,8 +480,7 @@ test "security_context duplicate FD rejection and per-client listener cap" {
         assert sc.listener_count_for_client(c1) == MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT
 
         // Next create_listener for c1 is refused; FDs are closed by handler.
-        let xlfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        let xcfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let (xlfd, xcfd) = sc_test_valid_fd_pair()
         assert sc.handle_event(sc_test_mk_req(c1, 90u64, miface, cop, 1999u64, [
             vein.wl.RawArg.empty(),
             vein.wl.RawArg.fd(xlfd),
@@ -458,8 +491,7 @@ test "security_context duplicate FD rejection and per-client listener cap" {
         assert !sc_test_fd_open(xcfd)
 
         // Cap is per-client: c2 is unaffected.
-        let ylfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        let ycfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let (ylfd, ycfd) = sc_test_valid_fd_pair()
         assert sc.handle_event(sc_test_mk_req(c2, 91u64, miface, cop, 2000u64, [
             vein.wl.RawArg.empty(),
             vein.wl.RawArg.fd(ylfd),
@@ -487,19 +519,17 @@ test "security_context duplicate FD rejection and per-client listener cap" {
 }
 
 test "security_context metadata byte caps and undrained shutdown cleanup" {
-    provide { vein.VeinSys, vein.loop.VeinLoopSys } {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
         let disp = vein.VeinSys.wl_display_create()
         assert disp != 0u64
         let cid = sc_test_make_client(disp, vein.wl.CAP_DEFAULT)
         assert cid != 0u64
         let sc = SecurityContextState.new()
-        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
         let miface = vein.proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1
         let cop = vein.proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER
         let viface = vein.proto.IFACE_WP_SECURITY_CONTEXT_V1
 
-        let lfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        let cfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let (lfd, cfd) = sc_test_valid_fd_pair()
         assert sc.handle_event(sc_test_mk_req(cid, 90u64, miface, cop, 600u64, [
             vein.wl.RawArg.empty(),
             vein.wl.RawArg.fd(lfd),
@@ -540,7 +570,7 @@ test "security_context metadata byte caps and undrained shutdown cleanup" {
 }
 
 test "security_context create_listener checks arg_count, missing creds, and nested creds" {
-    provide { vein.VeinSys, vein.loop.VeinLoopSys } {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
         let disp = vein.VeinSys.wl_display_create()
         assert disp != 0u64
         let c_ok = sc_test_make_client(disp, vein.wl.CAP_DEFAULT)
@@ -599,8 +629,7 @@ test "security_context create_listener checks arg_count, missing creds, and nest
         assert !sc_test_fd_open(onefd)
 
         // Legitimate non-sandboxed client with credentials is still accepted.
-        let glfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        let gcfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let (glfd, gcfd) = sc_test_valid_fd_pair()
         assert sc.handle_event(sc_test_mk_req(c_ok, 90u64, miface, cop, 505u64, [
             vein.wl.RawArg.empty(),
             vein.wl.RawArg.fd(glfd),
@@ -618,21 +647,19 @@ test "security_context create_listener checks arg_count, missing creds, and nest
 }
 
 test "security_context enforces listener ownership and rejects NUL/control metadata" {
-    provide { vein.VeinSys, vein.loop.VeinLoopSys } {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
         let disp = vein.VeinSys.wl_display_create()
         assert disp != 0u64
         let owner = sc_test_make_client(disp, vein.wl.CAP_DEFAULT)
         let other = sc_test_make_client(disp, vein.wl.CAP_DEFAULT)
         assert owner != 0u64 && other != 0u64 && owner != other
         let sc = SecurityContextState.new()
-        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
         let miface = vein.proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1
         let cop = vein.proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER
         let viface = vein.proto.IFACE_WP_SECURITY_CONTEXT_V1
         let obj = 700u64
 
-        let lfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        let cfd = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let (lfd, cfd) = sc_test_valid_fd_pair()
         assert sc.handle_event(sc_test_mk_req(owner, 90u64, miface, cop, obj, [
             vein.wl.RawArg.empty(),
             vein.wl.RawArg.fd(lfd),
@@ -693,6 +720,80 @@ test "security_context enforces listener ownership and rejects NUL/control metad
 
         vein.VeinSys.wl_client_destroy(owner)
         vein.VeinSys.wl_client_destroy(other)
+        vein.VeinSys.wl_display_destroy(disp)
+    }
+}
+
+test "security_context validates listen_fd listening AF_UNIX socket and non-regular close_fd" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.VeinSys.wl_display_create()
+        assert disp != 0u64
+        let cid = sc_test_make_client(disp, vein.wl.CAP_DEFAULT)
+        assert cid != 0u64
+        let sc = SecurityContextState.new()
+        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        let miface = vein.proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1
+        let cop = vein.proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER
+
+        // 1. Regular memfd as listen_fd rejected, both FDs closed.
+        let bad_l1 = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let good_c1 = sc_test_new_close_socket()
+        assert bad_l1 >= 0i32 && good_c1 >= 0i32
+        assert sc.handle_event(sc_test_mk_req(cid, 90u64, miface, cop, 1501u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.fd(bad_l1),
+            vein.wl.RawArg.fd(good_c1),
+        ]))
+        assert sc.listeners.is_empty()
+        assert !sc_test_fd_open(bad_l1)
+        assert !sc_test_fd_open(good_c1)
+
+        // 2. Connected (non-listening) AF_UNIX socketpair as listen_fd rejected.
+        let conn_a: i32 = -1i32
+        let conn_b: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut conn_a, mut conn_b) == 0i32
+        let good_c2 = sc_test_new_close_socket()
+        assert sc.handle_event(sc_test_mk_req(cid, 90u64, miface, cop, 1502u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.fd(conn_a),
+            vein.wl.RawArg.fd(good_c2),
+        ]))
+        assert sc.listeners.is_empty()
+        assert !sc_test_fd_open(conn_a)
+        assert !sc_test_fd_open(good_c2)
+        vein.VeinSys.wl_close_fd(conn_b)
+
+        // 3. Valid listening socket with regular memfd close_fd rejected.
+        let good_l3 = sc_test_new_listen_socket()
+        let bad_c3 = vein.VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert good_l3 >= 0i32 && bad_c3 >= 0i32
+        assert sc.handle_event(sc_test_mk_req(cid, 90u64, miface, cop, 1503u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.fd(good_l3),
+            vein.wl.RawArg.fd(bad_c3),
+        ]))
+        assert sc.listeners.is_empty()
+        assert !sc_test_fd_open(good_l3)
+        assert !sc_test_fd_open(bad_c3)
+
+        // 4. Valid listening socket with eventfd (anon-inode, non-regular) accepted.
+        let good_l4 = sc_test_new_listen_socket()
+        let ev_c4 = vein.loop.VeinLoopSys.waker_create()
+        assert good_l4 >= 0i32 && ev_c4 >= 0i32
+        assert sc.handle_event(sc_test_mk_req(cid, 90u64, miface, cop, 1504u64, [
+            vein.wl.RawArg.empty(),
+            vein.wl.RawArg.fd(good_l4),
+            vein.wl.RawArg.fd(ev_c4),
+        ]))
+        assert sc.listeners.len() == 1u64
+        assert sc_test_fd_open(good_l4)
+        assert sc_test_fd_open(ev_c4)
+        sc.on_client_disconnect(cid)
+        assert sc.listeners.is_empty()
+        assert !sc_test_fd_open(good_l4)
+        assert !sc_test_fd_open(ev_c4)
+
+        vein.VeinSys.wl_client_destroy(cid)
         vein.VeinSys.wl_display_destroy(disp)
     }
 }
