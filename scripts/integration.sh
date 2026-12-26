@@ -50,7 +50,21 @@ export PATH="$root/build:$PATH"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
+missing_tools=0
+for tool in pkg-config wayland-scanner cc; do
+	if ! command -v "$tool" >/dev/null 2>&1; then
+		echo "preflight: required build tool '$tool' not found in PATH" >&2
+		missing_tools=1
+	fi
+done
+if [ "$missing_tools" -ne 0 ]; then
+	exit 2
+fi
+
+protocols=$(pkg-config --variable=pkgdatadir wayland-protocols) || {
+	echo "preflight: pkg-config could not find wayland-protocols" >&2
+	exit 2
+}
 
 # The same list meson.build builds these clients from. Client side, so both
 # halves: the header to compile against and the marshalling code to link.
@@ -118,6 +132,12 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
 	mkdir -p "$XDG_RUNTIME_DIR"
 	chmod 700 "$XDG_RUNTIME_DIR"
 	export XDG_RUNTIME_DIR
+elif [ ! -d "$XDG_RUNTIME_DIR" ]; then
+	echo "invalid XDG_RUNTIME_DIR '$XDG_RUNTIME_DIR': does not exist or is not a directory" >&2
+	exit 2
+elif [ ! -w "$XDG_RUNTIME_DIR" ]; then
+	echo "invalid XDG_RUNTIME_DIR '$XDG_RUNTIME_DIR': not writable" >&2
+	exit 2
 fi
 
 failed=0
@@ -139,8 +159,11 @@ failed=0
 # documented way out for a run that cannot have the package.
 if [ -z "${VIEWPORT_STRICT_TESTS:-}" ]; then
 	case "${CI:-}" in
-	""|0|false) ;;
-	*) export VIEWPORT_STRICT_TESTS=1 ;;
+	"") ;;
+	*) case "${CI,,}" in
+		0|false|no|off) ;;
+		*) export VIEWPORT_STRICT_TESTS=1 ;;
+		esac ;;
 	esac
 fi
 
@@ -216,11 +239,21 @@ build_helper() {
 			return 1
 		fi
 	fi
-	cat > "$wrapper" <<EOF
+	local tmp
+	tmp=$(mktemp "$root/build/.${helper}.XXXXXX") || return 1
+	if ! cat > "$tmp" <<EOF
 #!/bin/sh
-exec "\$(dirname "\$0")/artery-test-helpers" --helper $helper "\$@"
+exec "\$(dirname "\$0")/artery-test-helpers" --helper "$helper" "\$@"
 EOF
-	chmod 755 "$wrapper"
+	then
+		rm -f "$tmp"
+		return 1
+	fi
+	if ! chmod 755 "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	mv -f "$tmp" "$wrapper"
 }
 
 frontend=$root/build/portal-frontend
