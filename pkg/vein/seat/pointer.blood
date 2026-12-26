@@ -43,6 +43,8 @@ pub const PTR_LOG_LEAVE: u32 = 2u32
 pub const PTR_LOG_MOTION: u32 = 3u32
 pub const PTR_LOG_BUTTON: u32 = 4u32
 pub const PTR_LOG_REFRESH: u32 = 5u32
+pub const PTR_EVENT_LOG_CAP: u64 = 256u64
+pub const PTR_PENDING_CMDS_CAP: u64 = 1024u64
 
 pub struct PointerHandle {
     pub focus: FocusTarget
@@ -72,11 +74,32 @@ pub fn PointerHandle.new() -> PointerHandle {
     }
 }
 
-pub fn PointerHandle.queue_command(mut p: PointerHandle, cmd: SeatCommand) {
+priv fn ptr_log_push(mut p: PointerHandle, ev: PointerEventLog) {
+    p.event_log.push(ev)
+    if p.event_log.len() > PTR_EVENT_LOG_CAP {
+        let _ = (try p.event_log.remove(0u64)).ok()
+    }
+}
+
+priv fn ptr_queue_cmd(mut p: PointerHandle, cmd: SeatCommand) {
+    if p.pending_cmds.len() >= PTR_PENDING_CMDS_CAP {
+        let _ = (try p.pending_cmds.remove(0u64)).ok()
+    }
     p.pending_cmds.push(cmd)
 }
 
+pub fn PointerHandle.queue_command(mut p: PointerHandle, cmd: SeatCommand) {
+    ptr_queue_cmd(mut p, cmd)
+}
+
 pub fn PointerHandle.set_grab(mut p: PointerHandle, grab: PointerGrab) {
+    let replacing_active = match p.grab {
+        .Some(old) => old.active,
+        .None => false,
+    }
+    if replacing_active {
+        let _ = p.release_grab()
+    }
     p.grab = .Some(grab)
 }
 
@@ -91,7 +114,7 @@ pub fn PointerHandle.is_grabbed(p: PointerHandle) -> bool {
 /// Caller invokes flush_pending() after the grab step returns.
 pub fn PointerHandle.release_grab(mut p: PointerHandle) -> Option<PointerGrab> {
     if std.mem.take(mut p.grab) is .Some(g) {
-        p.pending_cmds.push(.RefreshFocus)
+        ptr_queue_cmd(mut p, SeatCommand.RefreshFocus)
         .Some(g)
     } else {
         .None
@@ -120,7 +143,7 @@ pub fn PointerHandle.button_step(mut p: PointerHandle, button: u32, pressed: boo
     if release_now {
         let _ = p.release_grab()
     }
-    p.event_log.push(PointerEventLog {
+    ptr_log_push(mut p, PointerEventLog {
         kind: PTR_LOG_BUTTON,
         surface_id: p.focus.surface_id(),
         serial,
@@ -134,9 +157,9 @@ pub fn PointerHandle.motion_step(mut p: PointerHandle, x: f64, y: f64, time_msec
     p.x = x
     p.y = y
     if p.is_grabbed() {
-        p.pending_cmds.push(SeatCommand.Motion { x, y, time_msec })
+        ptr_queue_cmd(mut p, SeatCommand.Motion { x, y, time_msec })
     } else {
-        p.event_log.push(PointerEventLog {
+        ptr_log_push(mut p, PointerEventLog {
             kind: PTR_LOG_MOTION,
             surface_id: p.focus.surface_id(),
             serial: time_msec,
@@ -150,7 +173,7 @@ pub fn PointerHandle.set_focus(mut p: PointerHandle, target: FocusTarget, serial
     let old = p.focus
     if old.surface_id() != target.surface_id() {
         if old.is_some() {
-            p.event_log.push(PointerEventLog {
+            ptr_log_push(mut p, PointerEventLog {
                 kind: PTR_LOG_LEAVE,
                 surface_id: old.surface_id(),
                 serial,
@@ -160,7 +183,7 @@ pub fn PointerHandle.set_focus(mut p: PointerHandle, target: FocusTarget, serial
         }
         p.focus = target
         if target.is_some() {
-            p.event_log.push(PointerEventLog {
+            ptr_log_push(mut p, PointerEventLog {
                 kind: PTR_LOG_ENTER,
                 surface_id: target.surface_id(),
                 serial,
@@ -183,13 +206,16 @@ pub fn PointerHandle.flush_pending(mut p: PointerHandle, fallback_target: FocusT
     while p.pending_cmds.len() > 0u64 && processed < limit {
         let batch = move p.pending_cmds
         p.pending_cmds = []
-        for cmd in batch {
+        let idx: u64 = 0u64
+        let batch_len = batch.len()
+        while idx < batch_len && processed < limit {
+            let cmd = batch[idx]
             processed += 1u32
             match cmd {
                 .RefreshFocus => {
                     p.refresh_count += 1u32
                     p.set_focus(fallback_target, serial)
-                    p.event_log.push(PointerEventLog {
+                    ptr_log_push(mut p, PointerEventLog {
                         kind: PTR_LOG_REFRESH,
                         surface_id: fallback_target.surface_id(),
                         serial,
@@ -197,10 +223,8 @@ pub fn PointerHandle.flush_pending(mut p: PointerHandle, fallback_target: FocusT
                         state: 0u32,
                     })
                 },
-                .Motion { x, y, time_msec } => {
-                    p.x = x
-                    p.y = y
-                    p.event_log.push(PointerEventLog {
+                .Motion { time_msec, .. } => {
+                    ptr_log_push(mut p, PointerEventLog {
                         kind: PTR_LOG_MOTION,
                         surface_id: p.focus.surface_id(),
                         serial: time_msec,
@@ -213,6 +237,12 @@ pub fn PointerHandle.flush_pending(mut p: PointerHandle, fallback_target: FocusT
                     p.y = y
                     p.set_focus(target, s)
                 },
+            }
+            idx += 1u64
+        }
+        if idx < batch_len {
+            for j in idx..batch_len {
+                ptr_queue_cmd(mut p, batch[j])
             }
         }
     }
