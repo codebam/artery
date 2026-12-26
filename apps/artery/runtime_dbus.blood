@@ -153,6 +153,7 @@ pub struct DbusRuntimeState {
     pub open_submenus: Map<str, Vec<i32>> = Map.new()
     pub mpris_players: Vec<artery.services.MprisPlayer> = []
     pub active_mpris_bus: str = ""
+    pub pending_mpris_art: Map<str, str> = Map.new()
     pub next_restore_seq: u64 = 1u64
     pub restore_entries: Vec<RestoreEntry> = []
     pub restore_dirty: bool = false
@@ -1414,6 +1415,7 @@ pub fn on_dbus_connected(
             discover_mpris_players(mut rt, mut state, dc)
         }
     }
+    apply_pending_mpris_art(mut rt, mut state)
 }
 
 priv fn add_match_logged(
@@ -1597,6 +1599,9 @@ pub fn poll_dbus(
         }
     }
 
+    // Resolve deferred MPRIS file:// cover art (filesystem leaf) and broadcast.
+    apply_pending_mpris_art(mut rt, mut state)
+
     // Flush signals emitted while handling this batch.
     flush_queued_portal_signals(mut rt.dbus_state, dc)
 }
@@ -1610,7 +1615,7 @@ priv fn handle_signal(
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
     msg: artery_dbus.DbusMessage,
-) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, std.mem.Arena, std.sys.Fs } {
+) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, std.mem.Arena } {
     defer close_msg_fds(msg)
 
     if msg.iface == "org.freedesktop.DBus" && msg.member == "NameOwnerChanged" {
@@ -1709,6 +1714,7 @@ priv fn handle_signal(
                     }
                 }
                 rt.dbus_state.mpris_players = keep_p
+                let _ = rt.dbus_state.pending_mpris_art.remove(name.clone())
                 repick_active_mpris(mut rt.dbus_state)
                 broadcast_mpris_update(mut rt, mut state)
             } else {
@@ -2813,7 +2819,7 @@ priv fn discover_mpris_players(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
-) needs { artery_dbus.ArteryDbusSys, std.mem.Arena, std.sys.Fs } {
+) needs { artery_dbus.ArteryDbusSys, std.mem.Arena } {
     let args = artery_dbus.TlvEncoder.new()
     let reply = dc.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", args, 2000i32) catch {
         artery_dbus.DbusError { .. } => return
@@ -2838,8 +2844,9 @@ priv fn refresh_mpris_player(
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
     bus_name: str,
-) needs { artery_dbus.ArteryDbusSys, std.mem.Arena, std.sys.Fs } {
+) needs { artery_dbus.ArteryDbusSys, std.mem.Arena } {
     if !artery.services.is_player_name(bus_name) { return }
+    let _ = rt.dbus_state.pending_mpris_art.remove(bus_name.clone())
     let args = artery_dbus.TlvEncoder.new()
     args.push_str(artery.services.MPRIS_PLAYER_IFACE)
     let reply = dc.call(bus_name, artery.services.MPRIS_PATH, "org.freedesktop.DBus.Properties", "GetAll", args, 2000i32) catch {
@@ -2852,7 +2859,7 @@ priv fn refresh_mpris_player(
     let title = ""
     let artist = ""
     let album = ""
-    let art_url = ""
+    let raw_art = ""
     let can_next = false
     let can_prev = false
     let can_play = true
@@ -2882,8 +2889,7 @@ priv fn refresh_mpris_player(
                 } else if mk == "xesam:album" && mvs == "s" {
                     album = tlv_read_str(mut d) ?? ""
                 } else if mk == "mpris:artUrl" && mvs == "s" {
-                    let raw_u = tlv_read_str(mut d) ?? ""
-                    art_url = artery.services.safe_art_url(raw_u)
+                    raw_art = tlv_read_str(mut d) ?? ""
                 } else if mk == "xesam:artist" && mvs == "as" {
                     let ac = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0u32 }
                     let ab = std.bytes.Bytes.new()
@@ -2901,6 +2907,10 @@ priv fn refresh_mpris_player(
             let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
         }
     }
+    let deferred_art = !raw_art.is_empty()
+    if deferred_art {
+        rt.dbus_state.pending_mpris_art.insert(bus_name.clone(), raw_art)
+    }
     let player = artery.services.MprisPlayer {
         id: artery.services.player_id(bus_name),
         bus_name: bus_name.clone(),
@@ -2908,7 +2918,7 @@ priv fn refresh_mpris_player(
         title,
         artist,
         album,
-        art_url,
+        art_url: "",
         can_go_next: can_next,
         can_go_previous: can_prev,
         can_pause: can_pause,
@@ -2924,6 +2934,34 @@ priv fn refresh_mpris_player(
     }
     if !found {
         rt.dbus_state.mpris_players.push(player)
+    }
+    repick_active_mpris(mut rt.dbus_state)
+    if !deferred_art {
+        broadcast_mpris_update(mut rt, mut state)
+    }
+}
+
+/// Resolve deferred MPRIS cover-art URLs through `safe_art_url` (the only
+/// filesystem-touching part of player refresh) and broadcast once.
+priv fn apply_pending_mpris_art(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+) needs { std.sys.Fs } {
+    if rt.dbus_state.pending_mpris_art.is_empty() { return }
+    let keys: Vec<str> = []
+    rt.dbus_state.pending_mpris_art.for_each { k, _ => keys.push(k.clone()) }
+    for ki in 0..keys.len() {
+        let bus = keys[ki]
+        let resolved = ""
+        if rt.dbus_state.pending_mpris_art.remove(bus.clone()) is .Some(raw) {
+            resolved = artery.services.safe_art_url(raw)
+        }
+        for i in 0..rt.dbus_state.mpris_players.len() {
+            if rt.dbus_state.mpris_players[i].bus_name == bus {
+                rt.dbus_state.mpris_players[i].art_url = resolved.clone()
+                break
+            }
+        }
     }
     repick_active_mpris(mut rt.dbus_state)
     broadcast_mpris_update(mut rt, mut state)
@@ -4305,7 +4343,7 @@ priv fn handle_portal_shortcuts(
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
     msg: artery_dbus.DbusMessage,
-) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
+) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, std.mem.Arena } {
     if !is_authorized_portal_frontend(mut rt, dc, msg.sender) {
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
         return
@@ -4387,8 +4425,8 @@ priv fn handle_portal_shortcuts(
                     let approved = pk.shortcuts.clone()
                     match rt.dbus_state.shortcuts_portal.resolve_consent(pk.req_path, approved.view_of()) {
                         .Ok(granted) => {
+                            // Persisted by poll_dbus on its next tick.
                             rt.dbus_state.shortcuts_dirty = true
-                            flush_persisted_state(mut rt.dbus_state)
                             let out = artery_dbus.TlvEncoder.new()
                             encode_shortcuts_variant_entry(mut out, granted.view_of())
                             reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_SUCCESS, out)
@@ -5369,11 +5407,6 @@ priv fn handle_bluetooth_device(
 // Service IPC verbs called from main loop
 // ---------------------------------------------------------------------------
 
-priv fn parse_approved_shortcuts_json(raw: [u8]) -> Option<Vec<artery.services.GrantedShortcut>> {
-    let req = try { std.json.decode_bytes<ServiceIpcReq>(raw)? } catch { std.json.Bad { .. } => return .None }
-    convert_approved_shortcuts(req.approved)
-}
-
 priv fn convert_approved_shortcuts(raw: Option<Vec<ApprovedShortcutWire>>) -> Option<Vec<artery.services.GrantedShortcut>> {
     let .Some(items) = raw else { return .None }
     let out: Vec<artery.services.GrantedShortcut> = []
@@ -5395,7 +5428,8 @@ pub fn handle_service_ipc(
     mut state: artery.state.ArteryState,
     client_id: u64,
     line: str,
-) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.sys.Env, std.sys.Fs } {
+) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys } {
+    // Persistence-dirty flags set below are flushed by poll_dbus on its next tick.
     let req = std.json.decode<ServiceIpcReq>(line) catch { std.json.Bad { .. } => return }
     let req_type = req.kind
 
@@ -5431,7 +5465,6 @@ pub fn handle_service_ipc(
                     }
                 }
             }
-            flush_persisted_state(mut rt.dbus_state)
             return
         }
         if !rt.dbus_state.pending_consent_picks.is_empty() {
@@ -5460,7 +5493,6 @@ pub fn handle_service_ipc(
                         finish_consent_pick(mut rt, mut state, dc, pk, allow, devs, clip, .None)
                     }
                 }
-                flush_persisted_state(mut rt.dbus_state)
             }
         }
         return
@@ -5515,7 +5547,6 @@ pub fn handle_service_ipc(
                     finish_consent_pick(mut rt, mut state, dc, pk, allow, 0u32, false, approved_opt)
                 }
             }
-            flush_persisted_state(mut rt.dbus_state)
         }
         return
     }
@@ -6435,7 +6466,7 @@ test "input capture hooks cross barrier, forward input, emergency release, and l
     }
 }
 
-test "sync_portal_cursor, parse_approved_shortcuts_json, and sleep pending flags" {
+test "sync_portal_cursor, approved shortcut decoding, and sleep pending flags" {
     let d = DbusRuntimeState.new()
     sync_portal_cursor(mut d, "Bibata-Modern-Ice", 0u32)
     assert d.portal_cursor_synced
@@ -6447,14 +6478,27 @@ test "sync_portal_cursor, parse_approved_shortcuts_json, and sleep pending flags
     assert d.pending_setting_signals.len() == 2u64
 
     let json = std.bytes.of_str("{\"approved\":[{\"id\":\"mute\",\"description\":\"Toggle mute\",\"chord\":\"CTRL+m\"}]}")
-    let parsed = parse_approved_shortcuts_json(json.view_of())
-    assert parsed is .Some(_)
-    if parsed is .Some(list) {
-        assert list.len() == 1u64
-        assert list[0].id == "mute"
-        assert list[0].chord == "CTRL+m"
+    let decoded: Option<ServiceIpcReq> = try {
+        Option<ServiceIpcReq>.Some(std.json.decode_bytes<ServiceIpcReq>(json.view_of())?)
+    } catch {
+        std.json.Bad { .. } => Option<ServiceIpcReq>.None
     }
-    assert parse_approved_shortcuts_json(std.bytes.of_str("{bad json").view_of()) is .None
+    assert decoded is .Some(_)
+    if decoded is .Some(req) {
+        let parsed = convert_approved_shortcuts(req.approved)
+        assert parsed is .Some(_)
+        if parsed is .Some(list) {
+            assert list.len() == 1u64
+            assert list[0].id == "mute"
+            assert list[0].chord == "CTRL+m"
+        }
+    }
+    let bad: Option<ServiceIpcReq> = try {
+        Option<ServiceIpcReq>.Some(std.json.decode_bytes<ServiceIpcReq>(std.bytes.of_str("{bad json").view_of())?)
+    } catch {
+        std.json.Bad { .. } => Option<ServiceIpcReq>.None
+    }
+    assert bad is .None
 
     d.sleep_lock_pending = true
     assert take_sleep_lock_pending(mut d)
