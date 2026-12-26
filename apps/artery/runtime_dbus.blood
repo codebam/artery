@@ -5204,7 +5204,7 @@ priv fn refresh_power_snapshot(
     )
 }
 
-priv fn decode_ssid_bytes(mut d: artery_dbus.TlvDecoder) -> str {
+pub fn decode_ssid_bytes(mut d: artery_dbus.TlvDecoder) -> str {
     let bytes = std.bytes.Bytes.new()
     let len = try { d.enter_array()?.1 } catch { std.Malformed { .. } => return "" }
     let cap = if len > 32u32 { 32u64 } else { len.to_u64() }
@@ -5218,7 +5218,7 @@ priv fn decode_ssid_bytes(mut d: artery_dbus.TlvDecoder) -> str {
     bytes.to_str() ?? ""
 }
 
-priv fn handle_network_scan(
+pub fn handle_network_scan(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     request_rescan: bool,
@@ -5365,7 +5365,7 @@ priv fn handle_network_scan(
     }
 }
 
-priv fn handle_network_connect(
+pub fn handle_network_connect(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     client_id: u64,
@@ -5441,7 +5441,7 @@ priv fn handle_network_connect(
     }
 }
 
-priv fn handle_bluetooth_scan(
+pub fn handle_bluetooth_scan(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     enabled_opt: Option<bool>,
@@ -5584,14 +5584,61 @@ priv fn handle_bluetooth_scan(
     }
 }
 
-priv fn handle_bluetooth_device(
+/// Normalize the legacy `remove` Bluetooth device verb to `forget`.
+pub fn normalize_bluetooth_verb(verb: str) -> str {
+    if verb == "remove" { "forget" } else { verb.clone() }
+}
+
+/// Update tray submenu bookkeeping for a `tray.menu.key` request and return the
+/// menu `(item_id, event_id)` notifications to dispatch plus whether the whole
+/// menu closed (caller must broadcast `tray.menu.closed`).
+pub fn tray_menu_key_result(
+    mut d: DbusRuntimeState,
+    id: str,
+    key: str,
+    item_id: i32,
+) -> (Vec<(i32, str)>, bool) {
+    let events: Vec<(i32, str)> = []
+    let close_all = false
+    if key == "down" || key == "up" {
+        events.push((item_id, "hovered"))
+    } else if key == "right" {
+        let stack = d.open_submenus.get_cloned(id) ?? []
+        stack.push(item_id)
+        d.open_submenus.insert(id.clone(), stack)
+        events.push((item_id, "opened"))
+    } else if key == "left" {
+        let stack = d.open_submenus.get_cloned(id) ?? []
+        if !stack.is_empty() {
+            let last = stack[stack.len() - 1]
+            let _ = try { let _r = stack.remove(stack.len() - 1)?; true } catch { std.NotFound { .. } => false }
+            d.open_submenus.insert(id.clone(), stack)
+            events.push((last, "closed"))
+        }
+    } else if key == "escape" {
+        let stack = d.open_submenus.get_cloned(id) ?? []
+        let idx = stack.len()
+        while idx > 0 {
+            idx -= 1
+            events.push((stack[idx], "closed"))
+        }
+        d.open_submenus.remove(id)
+        events.push((0i32, "closed"))
+        close_all = true
+    } else if key == "return" || key == "enter" || key == "space" {
+        events.push((item_id, "clicked"))
+    }
+    (events, close_all)
+}
+
+pub fn handle_bluetooth_device(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     address: str,
     dev_path_in: str,
     verb: str,
 ) needs { artery_dbus.ArteryDbusSys } {
-    let norm_verb = if verb == "remove" { "forget" } else { verb }
+    let norm_verb = normalize_bluetooth_verb(verb)
     let .Some(action) = artery.services.BtDeviceAction.parse(norm_verb) else { return }
     let sc = match rt.dbus_state.sys_conn {
         .Some(c) => c
@@ -5951,33 +5998,13 @@ pub fn handle_service_ipc(
         if rt.dbus_session is .Some(dc) {
             if rt.tray.items.get_view(id) is .Some(item) {
                 let _ = provide { std.mem.Arena } {
-                    if key == "down" || key == "up" {
-                        send_menu_event(dc, item, item_id, "hovered")
-                    } else if key == "right" {
-                        let stack = rt.dbus_state.open_submenus.get_cloned(id) ?? []
-                        stack.push(item_id)
-                        rt.dbus_state.open_submenus.insert(id.clone(), stack)
-                        send_menu_event(dc, item, item_id, "opened")
-                    } else if key == "left" {
-                        let stack = rt.dbus_state.open_submenus.get_cloned(id) ?? []
-                        if !stack.is_empty() {
-                            let last = stack[stack.len() - 1]
-                            let _ = try { let _r = stack.remove(stack.len() - 1)?; true } catch { std.NotFound { .. } => false }
-                            rt.dbus_state.open_submenus.insert(id.clone(), stack)
-                            send_menu_event(dc, item, last, "closed")
-                        }
-                    } else if key == "escape" {
-                        let stack = rt.dbus_state.open_submenus.get_cloned(id) ?? []
-                        let idx = stack.len()
-                        while idx > 0 {
-                            idx -= 1
-                            send_menu_event(dc, item, stack[idx], "closed")
-                        }
-                        rt.dbus_state.open_submenus.remove(id)
-                        send_menu_event(dc, item, 0i32, "closed")
+                    let (key_events, close_all) = tray_menu_key_result(mut rt.dbus_state, id, key, item_id)
+                    for i in 0..key_events.len() {
+                        let ev = key_events[i]
+                        send_menu_event(dc, item, ev.0, ev.1)
+                    }
+                    if close_all {
                         state.ipc.broadcast(std.json.encode(TrayMenuClosedMsg { id }), false)
-                    } else if key == "return" || key == "enter" || key == "space" {
-                        send_menu_event(dc, item, item_id, "clicked")
                     }
                 }
             }
