@@ -7,6 +7,10 @@ pub const SERVER_NAME: str = "artery-mcp"
 pub const SERVER_VERSION: str = "0.13.0"
 pub const PROTOCOL_VERSION: str = "2025-06-18"
 pub const DEFAULT_TIMEOUT_MS: i32 = 2000
+pub const MAX_MCP_REQUEST_BYTES: u64 = 1024 * 1024
+pub const SERVER_NOT_INITIALIZED_CODE: i32 = -32002
+const TOOL_KEY_TARGET: u32 = 1u32
+const TOOL_KEY_REQUEST: u32 = 2u32
 const POLL_SLEEP_MS: i64 = 5
 const BARRIER_JSON: str = "{\"type\":\"artery.msg.barrier\"}\n"
 
@@ -135,6 +139,7 @@ pub struct EmptyObject {}
 pub struct CliOptions {
     pub socket: Option<str> = .None
     pub help: bool = false
+    pub allow_write: bool = false
 }
 
 pub fn parse_cli(args: [str]) -> Result<CliOptions, str> {
@@ -144,6 +149,9 @@ pub fn parse_cli(args: [str]) -> Result<CliOptions, str> {
         let arg = args[i]
         if arg == "--help" || arg == "-h" {
             opts.help = true
+            i += 1
+        } else if arg == "--allow-write" {
+            opts.allow_write = true
             i += 1
         } else if arg == "--socket" {
             if i + 1 >= args.len() {
@@ -208,18 +216,20 @@ pub fn initialize_result() -> InitializeResult {
     }
 }
 
-pub fn tools_list_result() -> ToolsListResult {
+pub fn tools_list_result(allow_write: bool = false) -> ToolsListResult {
     let tools: Vec<ToolDef> = []
     tools.push(ToolDef {
         name: "artery_query"
         description: "Query live Artery compositor state (views, outputs, config, lock, session)."
         input_schema: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"enum\":[\"views\",\"outputs\",\"config\",\"lock\",\"session\"]}},\"required\":[\"target\"],\"additionalProperties\":false}"
     })
-    tools.push(ToolDef {
-        name: "artery_send"
-        description: "Send an Artery IPC JSON request object with a \"type\" field and return the reply."
-        input_schema: "{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"}},\"required\":[\"type\"]}},\"required\":[\"request\"],\"additionalProperties\":false}"
-    })
+    if allow_write {
+        tools.push(ToolDef {
+            name: "artery_send"
+            description: "Send an Artery IPC JSON request object with a \"type\" field and return the reply (requires --allow-write)."
+            input_schema: "{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"}},\"required\":[\"type\"]}},\"required\":[\"request\"],\"additionalProperties\":false}"
+        })
+    }
     ToolsListResult { tools }
 }
 
@@ -251,8 +261,63 @@ priv fn extract_json_str(json: str, key: str) -> Option<str> {
     cur.opt_str(key) catch { std.json.Bad { .. } => .None }
 }
 
-pub fn parse_tool_action(name: str, args_json: str) -> Result<ToolAction, str> {
+/// Returns true iff `text` is a single well-formed JSON object with nothing after `}`.
+pub fn is_json_object_text(text: str) -> bool {
+    let trimmed = text.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = cur.kind() catch { std.json.Bad { .. } => return false }
+    if !(kind is .Object) {
+        return false
+    }
+    loop {
+        let next = cur.next_field() catch { std.json.Bad { .. } => return false }
+        if next is .None {
+            break
+        }
+    }
+    cur.at_end()
+}
+
+/// Validates `args_json` is a complete JSON object carrying only the allowed top-level keys
+/// (`additionalProperties: false`), within `MAX_MCP_REQUEST_BYTES`.
+priv fn validate_arg_keys(args_json: str, allowed_mask: u32, tool_label: str) -> Result<(), str> {
+    if args_json.len() > MAX_MCP_REQUEST_BYTES {
+        return .Err("$tool_label arguments exceed maximum size ($MAX_MCP_REQUEST_BYTES bytes)")
+    }
+    let trimmed = args_json.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = cur.kind() catch { std.json.Bad { .. } => return .Err("$tool_label arguments must be valid JSON") }
+    if !(kind is .Object) {
+        return .Err("$tool_label arguments must be a JSON object")
+    }
+    loop {
+        let next = cur.next_field() catch { std.json.Bad { .. } => return .Err("malformed JSON in $tool_label arguments") }
+        match next {
+            .None => break,
+            .Some(f) => {
+                let allowed = (f.key_eq("target") && (allowed_mask & TOOL_KEY_TARGET) != 0u32)
+                    || (f.key_eq("request") && (allowed_mask & TOOL_KEY_REQUEST) != 0u32)
+                if !allowed {
+                    let k = f.key_str() catch { std.json.Bad { .. } => return .Err("invalid argument key in $tool_label arguments") }
+                    return .Err("unknown argument key \"$k\" for $tool_label (additionalProperties: false)")
+                }
+            },
+        }
+    }
+    if !cur.at_end() {
+        return .Err("trailing data after $tool_label arguments object")
+    }
+    .Ok(())
+}
+
+pub fn parse_tool_action(name: str, args_json: str, allow_write: bool = false) -> Result<ToolAction, str> {
+    if args_json.len() > MAX_MCP_REQUEST_BYTES {
+        return .Err("request exceeds maximum size ($MAX_MCP_REQUEST_BYTES bytes)")
+    }
     if name == "artery_query" {
+        validate_arg_keys(args_json, TOOL_KEY_TARGET, "artery_query")?
         let target_str = match extract_json_str(args_json, "target") {
             .Some(s) => s
             .None => return .Err("artery_query requires string argument \"target\" (views, outputs, config, lock, session)")
@@ -265,10 +330,11 @@ pub fn parse_tool_action(name: str, args_json: str) -> Result<ToolAction, str> {
         return .Ok(ToolAction { req_json: target.request_json(), mode: target.reply_mode() })
     }
     if name == "artery_send" {
-        let trimmed = args_json.trim()
-        if !trimmed.starts_with("{") {
-            return .Err("artery_send arguments must be a JSON object with \"request\"")
+        if !allow_write {
+            return .Err("artery_send is disabled: restart artery-mcp with --allow-write to enable IPC send commands")
         }
+        validate_arg_keys(args_json, TOOL_KEY_REQUEST, "artery_send")?
+        let trimmed = args_json.trim()
         let bytes = std.bytes.of_str(trimmed)
         let cur = std.json.Cursor.new(bytes.view_of())
         let req_cur = match (cur.opt_field("request") catch { std.json.Bad { .. } => .None }) {
@@ -285,6 +351,9 @@ pub fn parse_tool_action(name: str, args_json: str) -> Result<ToolAction, str> {
         }
         let raw_bytes = req_cur.raw() catch { std.json.Bad { .. } => return .Err("failed to read \"request\" JSON") }
         let req_json = std.bytes.to_str(raw_bytes) catch { std.Malformed { .. } => return .Err("invalid UTF-8 in \"request\"") }
+        if req_json.len() > MAX_MCP_REQUEST_BYTES {
+            return .Err("\"request\" exceeds maximum size ($MAX_MCP_REQUEST_BYTES bytes)")
+        }
         return .Ok(ToolAction { req_json, mode: reply_mode_for(req_type) })
     }
     .Err("unknown tool: $name")
@@ -418,6 +487,9 @@ pub fn send_to_socket(
     mode: ReplyMode,
     timeout_ms: i32,
 ) -> Result<str, str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    if req_json.len() > MAX_MCP_REQUEST_BYTES {
+        return .Err("IPC request exceeds maximum size ($MAX_MCP_REQUEST_BYTES bytes)")
+    }
     let fd = artery.bridge.connect_socket(socket_path)
     if fd < 0 {
         return .Err("failed to connect to compositor socket $socket_path (errno ${0 - fd})")
@@ -429,6 +501,7 @@ pub fn send_to_socket(
 /// Pure JSON-RPC 2.0 handler for MCP lifecycle and tool discovery methods.
 pub struct McpHandler {
     pub initialized: bool = false
+    pub allow_write: bool = false
 }
 
 impl jsonrpc.Handler for McpHandler {
@@ -443,7 +516,10 @@ impl jsonrpc.Handler for McpHandler {
             return
         }
         if req.method_eq("tools/list") {
-            out.value(tools_list_result())
+            if !h.initialized {
+                fail jsonrpc.RpcError.new(SERVER_NOT_INITIALIZED_CODE, "Server not initialized")
+            }
+            out.value(tools_list_result(h.allow_write))
             return
         }
         let method = req.method_str() catch { _ => "unknown" }
@@ -461,6 +537,7 @@ priv fn handle_tools_call_req(
     req: jsonrpc.Request,
     socket_path: str,
     timeout_ms: i32,
+    allow_write: bool,
 ) -> str needs { artery.bridge.BridgeSys, std.sys.Clock } {
     let out = std.bytes.Bytes.new()
     let params = try {
@@ -471,7 +548,15 @@ priv fn handle_tools_call_req(
             return out.into_str_lossy()
         }
     }
-    let result = match parse_tool_action(params.name, params.arguments) {
+    if params.arguments.len() > MAX_MCP_REQUEST_BYTES {
+        jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.invalid_params("params.arguments exceeds maximum size"), mut out)
+        return out.into_str_lossy()
+    }
+    if !is_json_object_text(params.arguments) {
+        jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.invalid_params("params.arguments must be a JSON object"), mut out)
+        return out.into_str_lossy()
+    }
+    let result = match parse_tool_action(params.name, params.arguments, allow_write) {
         .Err(msg) => tool_err(msg)
         .Ok(action) => match send_to_socket(socket_path, action.req_json, action.mode, timeout_ms) {
             .Ok(reply) => tool_ok(reply)
@@ -493,6 +578,11 @@ pub fn handle_line(
     if trimmed.is_empty() {
         return .None
     }
+    if trimmed.len() > MAX_MCP_REQUEST_BYTES {
+        let out = std.bytes.Bytes.new()
+        jsonrpc.encode_error_into(jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request_msg("request exceeds maximum size"), mut out)
+        return .Some(out.into_str_lossy())
+    }
     if trimmed.starts_with("{") {
         let parsed = try {
             Result<jsonrpc.Incoming, ()>.Ok(jsonrpc.parse_incoming(trimmed)?)
@@ -501,7 +591,12 @@ pub fn handle_line(
         }
         if parsed is .Ok(.Single { item: .Request { request } }) {
             if request.method == "tools/call" {
-                return .Some(handle_tools_call_req(request, socket_path, timeout_ms))
+                if !server.handler().initialized {
+                    let out = std.bytes.Bytes.new()
+                    jsonrpc.encode_error_into(request.id, jsonrpc.RpcError.new(SERVER_NOT_INITIALIZED_CODE, "Server not initialized"), mut out)
+                    return .Some(out.into_str_lossy())
+                }
+                return .Some(handle_tools_call_req(request, socket_path, timeout_ms, server.handler().allow_write))
             }
         }
     }
@@ -526,15 +621,16 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             }
         }
         if opts.help {
-            write_stdout_line("usage: artery-mcp [--socket PATH] [--help]")
+            write_stdout_line("usage: artery-mcp [--socket PATH] [--allow-write] [--help]")
             return 0
         }
         let socket_path = match resolve_socket_path(opts.socket) {
             .Ok(s) => s
             .Err(_) => ""
         }
-        let server = jsonrpc.Server.new(McpHandler {})
-        let reader = artery.bridge.LineReader.new()
+        let limits = jsonrpc.Options { max_payload_bytes: MAX_MCP_REQUEST_BYTES }
+        let server = jsonrpc.Server.with_config(McpHandler { allow_write: opts.allow_write }, jsonrpc.Server.Config { limits: limits })
+        let reader = artery.bridge.LineReader.new(MAX_MCP_REQUEST_BYTES)
         let chunk = std.bytes.Bytes.new()
         let eof = false
         loop {
