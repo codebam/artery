@@ -962,12 +962,24 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
         vkDestroyInstance(c->inst, NULL);
         return 0u;
     }
-    VkPhysicalDevice *devs = (VkPhysicalDevice *)calloc(dev_count, sizeof(VkPhysicalDevice));
+    uint32_t dev_cap = dev_count;
+    VkPhysicalDevice *devs = (VkPhysicalDevice *)calloc(dev_cap, sizeof(VkPhysicalDevice));
     if (!devs) {
         vkDestroyInstance(c->inst, NULL);
         return 0u;
     }
-    vkEnumeratePhysicalDevices(c->inst, &dev_count, devs);
+    VkResult dev_enum_res = VK_INCOMPLETE;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        dev_count = dev_cap;
+        dev_enum_res = vkEnumeratePhysicalDevices(c->inst, &dev_count, devs);
+        if (dev_enum_res != VK_INCOMPLETE) break;
+    }
+    if (dev_enum_res != VK_SUCCESS) {
+        free(devs);
+        vkDestroyInstance(c->inst, NULL);
+        return 0u;
+    }
+    if (dev_count > dev_cap) dev_count = dev_cap;
 
     VkPhysicalDevice chosen = VK_NULL_HANDLE;
     int chosen_score = -1;
@@ -975,10 +987,19 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
     uint32_t req_min = (drm_dev_t != 0u) ? (uint32_t)minor((dev_t)drm_dev_t) : 0u;
 
     for (uint32_t i = 0; i < dev_count; i++) {
+        if (devs[i] == VK_NULL_HANDLE) continue;
         uint32_t ec = 0;
-        vkEnumerateDeviceExtensionProperties(devs[i], NULL, &ec, NULL);
+        if (vkEnumerateDeviceExtensionProperties(devs[i], NULL, &ec, NULL) != VK_SUCCESS) continue;
+        uint32_t ec_cap = ec;
         VkExtensionProperties *ep = ec ? (VkExtensionProperties *)calloc(ec, sizeof(VkExtensionProperties)) : NULL;
-        if (ep) vkEnumerateDeviceExtensionProperties(devs[i], NULL, &ec, ep);
+        if (ec && !ep) continue;
+        if (ep) {
+            if (vkEnumerateDeviceExtensionProperties(devs[i], NULL, &ec, ep) != VK_SUCCESS) {
+                free(ep);
+                continue;
+            }
+            if (ec > ec_cap) ec = ec_cap;
+        }
 
         VkPhysicalDeviceProperties2 p2;
         memset(&p2, 0, sizeof(p2));
@@ -1372,14 +1393,29 @@ static int create_image_2d(
 }
 
 uint64_t vein_vk_create_target(uint64_t ctx_id, int32_t width, int32_t height, uint32_t fourcc) {
-    (void)fourcc;
     VkCtx *c = get_vk(ctx_id);
     if (!c || width <= 0 || height <= 0) return 0u;
+
+    VkFormat vk_fmt = (fourcc != 0u) ? fourcc_to_vk(fourcc) : c->rp_format;
+    int fi = vk_fmt_to_target_idx(vk_fmt);
+    if (vk_fmt == VK_FORMAT_UNDEFINED || fi < 0 || fi >= (int)VK_TARGET_FMT_COUNT) {
+        return 0u;
+    }
+    uint8_t fmt_idx = (uint8_t)fi;
+    if (!c->rp_clear[fmt_idx] || !c->rp_load[fmt_idx]) {
+        return 0u;
+    }
+
     uint32_t idx = MAX_VK_TARGETS;
     for (uint32_t i = 0; i < MAX_VK_TARGETS; i++) {
         if (!c->targets[i].in_use) { idx = i; break; }
     }
     if (idx >= MAX_VK_TARGETS) return 0u;
+
+    int64_t cap_w64 = ((int64_t)width + 3) / 4;
+    int64_t cap_h64 = ((int64_t)height + 3) / 4;
+    if (cap_w64 < 1) cap_w64 = 1;
+    if (cap_h64 < 1) cap_h64 = 1;
 
     VkTargetSlot *t = &c->targets[idx];
     uint32_t old_gen = t->gen;
@@ -1387,14 +1423,12 @@ uint64_t vein_vk_create_target(uint64_t ctx_id, int32_t width, int32_t height, u
     t->gen = old_gen;
     t->width = width;
     t->height = height;
-    t->cap_w = (width + 3) / 4;
-    t->cap_h = (height + 3) / 4;
-    if (t->cap_w < 1) t->cap_w = 1;
-    if (t->cap_h < 1) t->cap_h = 1;
-    t->format = c->rp_format;
+    t->cap_w = (int32_t)cap_w64;
+    t->cap_h = (int32_t)cap_h64;
+    t->format = vk_fmt;
     t->current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     t->fourcc = fourcc;
-    t->fmt_idx = 0u;
+    t->fmt_idx = fmt_idx;
     t->is_scanout = 0u;
 
     if (create_image_2d(c, (uint32_t)width, (uint32_t)height, t->format,
@@ -1414,7 +1448,7 @@ uint64_t vein_vk_create_target(uint64_t ctx_id, int32_t width, int32_t height, u
     VkFramebufferCreateInfo fci;
     memset(&fci, 0, sizeof(fci));
     fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fci.renderPass = c->rp_clear[0];
+    fci.renderPass = c->rp_clear[fmt_idx];
     fci.attachmentCount = 1;
     fci.pAttachments = &t->view;
     fci.width = (uint32_t)width;
