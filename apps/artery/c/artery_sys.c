@@ -1507,6 +1507,62 @@ int32_t artery_sys_write_file(const char *path, const uint8_t *buf, size_t len) 
     return 0;
 }
 
+/* Ensure path is a non-symlink directory owned by getuid() with exact mode 0700.
+ * Creates it with 0700 if missing; refuses pre-existing symlinks, non-directories,
+ * wrong owners, or group/world permissions. Returns 0 or negative errno. */
+int32_t artery_sys_ensure_private_dir_0700(const char *path) {
+    if (!path || !path[0]) return -EINVAL;
+    int created = 0;
+    if (mkdir(path, 0700) != 0) {
+        if (errno != EEXIST) return -errno;
+    } else {
+        created = 1;
+    }
+    if (created && chmod(path, 0700) != 0) return -errno;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    struct stat st;
+    int32_t rc = 0;
+    if (fstat(fd, &st) != 0) {
+        rc = -errno;
+    } else if (!S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+        rc = -EPERM;
+    } else if ((st.st_mode & 07777) != 0700) {
+        rc = -EPERM;
+    }
+    if (close(fd) != 0 && rc == 0) rc = -errno;
+    return rc;
+}
+
+/* Write a brand-new file exclusively with O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC
+ * mode 0600. Never follows symlinks or overwrites an existing path; on any write/fsync/close
+ * error unlinks the partial file. Returns 0 or negative errno. */
+int32_t artery_sys_write_file_exclusive(const char *path, const uint8_t *buf, size_t len) {
+    if (!path || !path[0] || (!buf && len > 0)) return -EINVAL;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    size_t off = 0;
+    int32_t rc = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            rc = -errno;
+            break;
+        }
+        if (n == 0) {
+            rc = -EIO;
+            break;
+        }
+        off += (size_t)n;
+    }
+    if (rc == 0 && fchmod(fd, 0600) != 0) rc = -errno;
+    if (rc == 0 && fsync(fd) != 0) rc = -errno;
+    if (close(fd) != 0 && rc == 0) rc = -errno;
+    if (rc != 0) (void)unlink(path);
+    return rc;
+}
+
 void artery_sys_blit_surface_alpha(
     uint8_t *dst,
     size_t dst_len,

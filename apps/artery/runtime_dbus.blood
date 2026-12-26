@@ -717,9 +717,15 @@ priv fn effective_appearance(rt: artery.runtime.ArteryRuntime) -> artery.service
     }
 }
 
+/// True when either the built-in power/lockscreen path or ext_session_lock_v1 holds a lock.
+/// Consent overrides (VIEWPORT_UNSAFE_NO_CONSENT) must never bypass this.
+priv fn is_locked_any(rt: artery.runtime.ArteryRuntime, state: artery.state.ArteryState) -> bool {
+    state.lock_power.locked || rt.handlers.session_lock.locked
+}
+
 priv fn sync_portal_live_flags(mut rt: artery.runtime.ArteryRuntime, state: artery.state.ArteryState) {
     let live = rt.shell_surface_id != 0u64 || rt.dbus_state.unsafe_no_consent
-    let locked_any = state.lock_power.locked || rt.handlers.session_lock.locked
+    let locked_any = is_locked_any(rt, state)
     rt.dbus_state.rd_portal.shell_live = live
     rt.dbus_state.rd_portal.set_locked(locked_any)
     rt.dbus_state.shortcuts_portal.shell_live = live
@@ -731,7 +737,7 @@ priv fn sync_portal_live_and_lock(
     state: artery.state.ArteryState,
 ) needs { vein.backend.VeinBackendSys } {
     sync_portal_live_flags(mut rt, state)
-    set_portals_locked(mut rt.dbus_state, state.lock_power.locked || rt.handlers.session_lock.locked)
+    set_portals_locked(mut rt.dbus_state, is_locked_any(rt, state))
 }
 
 pub fn rd_devices_to_ei_caps(devices: u32) -> u32 {
@@ -3767,6 +3773,13 @@ priv fn handle_portal_screencast(
         return
     }
     if msg.member == "Start" {
+        // Fail closed before any start path (including restore-token fast path) while locked
+        // (either lock mechanism, never bypassed by unsafe_no_consent) or headless without override.
+        if is_locked_any(rt, state) || (rt.shell_surface_id == 0u64 && !rt.dbus_state.unsafe_no_consent) {
+            artery.sys.log_err("portal screencast: Start refused (locked or headless without consent override)")
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            return
+        }
         let req_path = tlv_read_str(mut d) ?? ""
         let sess_path = tlv_read_str(mut d) ?? ""
         let _app_id = tlv_read_str(mut d) ?? ""
@@ -3855,13 +3868,14 @@ priv fn handle_portal_screencast(
             }
         }
 
+        // Fail closed check above also covers the restore-token fast path.
         let sources = collect_pick_sources(rt, state, cs.source_types)
         if sources.is_empty() {
             reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_CANCELLED, artery_dbus.TlvEncoder.new())
             return
         }
 
-        if !rt.dbus_state.unsafe_no_consent && rt.shell_surface_id != 0u64 && !state.lock_power.locked {
+        if !rt.dbus_state.unsafe_no_consent && rt.shell_surface_id != 0u64 {
             if rt.dbus_state.pending_pick.is_some() || !rt.dbus_state.pending_consent_picks.is_empty() {
                 artery.sys.log_err("portal screencast: Start refused (picker already open)")
                 reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_CANCELLED, artery_dbus.TlvEncoder.new())
@@ -3973,8 +3987,8 @@ priv fn handle_portal_remote_desktop(
         let req_path = tlv_read_str(mut d) ?? ""
         let sess_path = tlv_read_str(mut d) ?? ""
         let app_id = tlv_read_str(mut d) ?? ""
-        // Fail closed when headless or locked (never bypass unless debug VIEWPORT_UNSAFE_NO_CONSENT=1).
-        if !rt.dbus_state.unsafe_no_consent && (rt.shell_surface_id == 0u64 || state.lock_power.locked) {
+        // Fail closed when locked (even with unsafe_no_consent) or headless without debug override.
+        if is_locked_any(rt, state) || (!rt.dbus_state.unsafe_no_consent && rt.shell_surface_id == 0u64) {
             artery.sys.log_err("no desktop page is drawing, so refusing")
             reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
             return
@@ -4505,6 +4519,12 @@ priv fn handle_portal_input_capture(
     }
 
     if msg.member == "CreateSession" || msg.member == "Start" {
+        // Fail closed before creating any session state when locked (even with unsafe_no_consent)
+        // or headless without the explicit debug override.
+        if is_locked_any(rt, state) || (!rt.dbus_state.unsafe_no_consent && rt.shell_surface_id == 0u64) {
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            return
+        }
         let is_create = msg.member == "CreateSession"
         let req_path = tlv_read_str(mut d) ?? ""
         let sess_path = tlv_read_str(mut d) ?? ""
@@ -4527,10 +4547,6 @@ priv fn handle_portal_input_capture(
                 reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
                 return
             }
-        }
-        if !rt.dbus_state.unsafe_no_consent && (rt.shell_surface_id == 0u64 || state.lock_power.locked) {
-            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
-            return
         }
         let consent = match rt.dbus_state.input_capture.request_start(req_path, sess_path, app_id, wanted_caps) {
             .Ok(c) => c
@@ -5980,6 +5996,14 @@ priv fn handle_portal_screenshot(
         return
     }
 
+    // Never capture the framebuffer while locked (either lock mechanism, no consent bypass)
+    // or headless without explicit debug override.
+    if is_locked_any(rt, state) || (rt.shell_surface_id == 0u64 && !rt.dbus_state.unsafe_no_consent) {
+        artery.sys.log_err("portal screenshot: refusing while locked or headless without consent override")
+        reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        return
+    }
+
     rt.capture_framebuffer(state, true)
     let w = rt.fb_width
     let h = rt.fb_height
@@ -6015,8 +6039,8 @@ priv fn handle_portal_screenshot(
     }
 
     let dir = screenshot_dir()
-    if !ensure_private_dir(dir) {
-        artery.sys.log_err("portal screenshot: failed to create $dir")
+    if !artery.sys.ensure_private_dir_0700(dir) {
+        artery.sys.log_err("portal screenshot: refusing unsafe screenshot directory $dir")
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
         return
     }
@@ -6024,15 +6048,7 @@ priv fn handle_portal_screenshot(
 
     let ts = artery.sys.ArterySys.monotonic_ns()
     let path = "$dir/artery-portal-shot-$ts.png"
-    let cpath = try {
-        std.ffi.CStr.from_str(path)?
-    } catch {
-        std.Malformed { .. } => {
-            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
-            return
-        }
-    }
-    let rc = artery.sys.ArterySys.write_file(cpath, png.view_of(), png.len())
+    let rc = artery.sys.write_file_exclusive(path, png.view_of())
     if rc != 0i32 {
         artery.sys.log_err("portal screenshot: failed to write $path (rc=$rc)")
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
@@ -6063,7 +6079,7 @@ priv fn push_stream_cursor(
     }
     let cx = state.input.pointer_x.to_i32() - origin_x
     let cy = state.input.pointer_y.to_i32() - origin_y
-    let visible = if cx >= 0i32 && cy >= 0i32 && cx < cw && cy < ch && !state.lock_power.locked { 1i32 } else { 0i32 }
+    let visible = if cx >= 0i32 && cy >= 0i32 && cx < cw && cy < ch && !is_locked_any(rt, state) { 1i32 } else { 0i32 }
     let empty_px: [u8; 0] = []
     artery.services.ArteryPwSys.pw_video_set_cursor(
         st.handle,
@@ -6982,5 +6998,80 @@ test "screencast redacts private subsurface trees and private popups and checks 
 
         rt.event_loop.destroy()
         rt.display.destroy()
+    }
+}
+
+test "is_locked_any covers both lock_power and ext_session_lock_v1" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let display = vein.wl.Display.create()?
+        let comp = vein.compositor.CompositorState.new(0u64)
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let rt = artery.runtime.ArteryRuntime {
+            display,
+            socket_name: "wayland-test-is-locked-any",
+            space,
+            compositor: comp,
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+            fb_width: 1920u32,
+            fb_height: 1080u32,
+        }
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        assert !is_locked_any(rt, state)
+
+        state.lock_power.locked = true
+        assert is_locked_any(rt, state)
+        state.lock_power.locked = false
+        assert !is_locked_any(rt, state)
+
+        rt.handlers.session_lock.locked = true
+        assert is_locked_any(rt, state)
+        state.lock_power.locked = true
+        assert is_locked_any(rt, state)
+
+        cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "screenshot private dir and exclusive 0600 file helpers refuse symlinks and overwrite" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let base = "/tmp/artery-shot-sec-${artery.sys.ArterySys.getpid()}-${artery.sys.ArterySys.monotonic_ns()}"
+        std.sys.Fs.create_dir_mode(base, 0o700u32)?
+        let dir = "$base/shots"
+        assert artery.sys.ensure_private_dir_0700(dir)
+        assert artery.sys.ensure_private_dir_0700(dir)
+        let st = std.sys.Fs.lstat(dir)?
+        assert (st.mode & 0o7777u16) == 0o700u16
+
+        let dir_link = "$base/dir-link"
+        std.sys.Fs.symlink(dir, dir_link)?
+        assert !artery.sys.ensure_private_dir_0700(dir_link)
+        assert !artery.sys.ensure_private_dir_0700("$base/missing-parent/shots")
+
+        let shot = "$dir/shot.png"
+        assert artery.sys.write_file_exclusive(shot, [1u8, 2u8, 3u8]) == 0i32
+        let fst = std.sys.Fs.lstat(shot)?
+        assert (fst.mode & 0o7777u16) == 0o600u16
+        assert fst.len == 3u64
+
+        // O_EXCL refuses overwriting an existing file and leaves contents untouched.
+        assert artery.sys.write_file_exclusive(shot, [9u8, 9u8]) != 0i32
+        let fst2 = std.sys.Fs.lstat(shot)?
+        assert fst2.len == 3u64
+
+        // O_NOFOLLOW refuses a pre-planted symlink even to an owned file in the same dir.
+        let sym = "$dir/planted.png"
+        std.sys.Fs.symlink(shot, sym)?
+        assert artery.sys.write_file_exclusive(sym, [7u8]) != 0i32
+        assert std.sys.Fs.lstat(shot)?.len == 3u64
+
+        let _ = (try std.sys.Fs.remove(sym)).ok()
+        let _ = (try std.sys.Fs.remove(shot)).ok()
+        let _ = (try std.sys.Fs.remove(dir_link)).ok()
+        let _ = (try std.sys.Fs.remove(dir)).ok()
+        let _ = (try std.sys.Fs.remove(base)).ok()
     }
 }
