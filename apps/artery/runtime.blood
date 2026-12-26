@@ -206,6 +206,7 @@ pub struct ArteryRuntime {
     pub bg_effect_global_id: u32 = 0u32
     pub commit_timer_armed_once: bool = false
     pub last_synced_output_scales: Map<u64, i32> = Map.new()
+    pub active_lease_crtcs: Vec<(u32, u32)> = []
     pub shm_tex_cache: Map<u64, u64> = Map.new()
     pub single_pixel_surfaces: Map<u64, (u8, u8, u8, u8)> = Map.new()
     pub cursor_surface_id: u64 = 0
@@ -287,6 +288,7 @@ pub struct ArteryRuntime {
     pub wl_touches: Vec<u64> = []
     pub default_output_global_id: u32 = 0
     pub pending_frame_cbs: Vec<u64> = []
+    pub pending_frame_cb_surfaces: Map<u64, u64> = Map.new()
     pub pending_buffer_by_surface: Map<u64, u64> = Map.new()
     pub pending_cb_by_surface: Map<u64, Vec<u64>> = Map.new()
     pub bg_blur_regions: Map<u64, vein.compositor.WlRegion> = Map.new()
@@ -1420,6 +1422,34 @@ pub fn ArteryRuntime.all_drm_outputs_blanked(rt: ArteryRuntime) -> bool {
         }
     }
     true
+}
+
+/// Compute the frame-callback fallback interval from the lowest active DRM refresh
+/// rate (mHz), clamped to at least 16ms so 24Hz/30Hz panels are not driven too fast.
+pub fn drm_callback_fallback_ms_for_outputs(drm_outputs: [DrmOutputSlot], is_drm: bool) -> u64 {
+    if !is_drm {
+        return 16u64
+    }
+    let min_mhz: u64 = 0u64
+    for oi in 0..drm_outputs.len() {
+        let o = drm_outputs[oi]
+        if !o.dpms_on || o.refresh_mhz <= 0i32 {
+            continue
+        }
+        let m = o.refresh_mhz.to_u64()
+        if min_mhz == 0u64 || m < min_mhz {
+            min_mhz = m
+        }
+    }
+    if min_mhz == 0u64 {
+        return 33u64
+    }
+    let period_ms = (1_000_000u64 + min_mhz - 1u64) / min_mhz
+    if period_ms < 16u64 { 16u64 } else { period_ms }
+}
+
+pub fn ArteryRuntime.drm_callback_fallback_ms(rt: ArteryRuntime) -> u64 {
+    drm_callback_fallback_ms_for_outputs(rt.drm_outputs.view_of(), rt.drm.is_some())
 }
 
 pub fn ArteryRuntime.has_dirty_awake_drm_output(rt: ArteryRuntime) -> bool {
@@ -9816,6 +9846,57 @@ priv fn ArteryRuntime.apply_x11_focus_window(mut rt: ArteryRuntime, x11_win: u32
     }
 }
 
+/// Output id used for runtime output maps; mirrors the DRM slot fallback id.
+pub fn ArteryRuntime.drm_output_id_for_index(rt: ArteryRuntime, oi: u64) -> u64 {
+    if oi >= rt.drm_outputs.len() {
+        return 0u64
+    }
+    if rt.drm_outputs[oi].output_id != 0u64 {
+        rt.drm_outputs[oi].output_id
+    } else {
+        oi + 1u64
+    }
+}
+
+/// True when a surface should have its frame callback / FIFO barrier released by a flip
+/// on one of `flipped_output_indices` (DRM slot indices). Unknown surfaces are never starved.
+pub fn ArteryRuntime.surface_flush_matches_outputs(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    surf_id: u64,
+    flipped_output_indices: [u64],
+) -> bool {
+    if flipped_output_indices.is_empty() {
+        return true
+    }
+    let entered = rt.surface_entered_outputs.get_cloned(surf_id) ?? []
+    if !entered.is_empty() {
+        for fi in 0..flipped_output_indices.len() {
+            let oid = rt.drm_output_id_for_index(flipped_output_indices[fi])
+            if oid != 0u64 && entered.contains(oid) {
+                return true
+            }
+        }
+        return false
+    }
+    let mapped = rt.handlers.color.surface_outputs.get_cloned(surf_id) ?? 0u64
+    if mapped != 0u64 {
+        for fi in 0..flipped_output_indices.len() {
+            if rt.drm_output_id_for_index(flipped_output_indices[fi]) == mapped {
+                return true
+            }
+        }
+        return false
+    }
+    // No explicit output membership recorded: fall back to geometry/visibility matching.
+    for fi in 0..flipped_output_indices.len() {
+        if rt.surface_intersects_output(state, surf_id, flipped_output_indices[fi]) {
+            return true
+        }
+    }
+    false
+}
+
 /// Fire queued `wl_surface.frame` callbacks on the 16ms vblank cadence (avoids
 /// busy-spinning clients starving IPC).
 /// Flush pending wl_surface.frame callbacks at vblank cadence.
@@ -9826,8 +9907,45 @@ pub fn ArteryRuntime.flush_frame_callbacks(mut rt: ArteryRuntime, now_ms: u64) n
             let cb_id = rt.pending_frame_cbs[ci]
             vein.wl.post_event(cb_id, vein.proto.EV_WL_CALLBACK_DONE, [vein.wl.RawArg.uint(time_ms)], [])
             vein.wl.destroy_resource(cb_id)
+            let _ = rt.pending_frame_cb_surfaces.remove(cb_id)
         }
         rt.pending_frame_cbs = []
+        rt.display.flush()
+    }
+}
+
+/// Flush only frame callbacks owned by surfaces intersecting the flipped outputs.
+pub fn ArteryRuntime.flush_frame_callbacks_for_outputs(
+    mut rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    now_ms: u64,
+    flipped_output_indices: [u64],
+) needs { vein.VeinSys } {
+    if rt.pending_frame_cbs.is_empty() {
+        return
+    }
+    let time_ms = now_ms.to_u32()
+    let kept: Vec<u64> = []
+    let any_flushed = false
+    for ci in 0..rt.pending_frame_cbs.len() {
+        let cb_id = rt.pending_frame_cbs[ci]
+        let surf_id = rt.pending_frame_cb_surfaces.get_cloned(cb_id) ?? 0u64
+        let should_flush = if surf_id == 0u64 {
+            true
+        } else {
+            rt.surface_flush_matches_outputs(state, surf_id, flipped_output_indices)
+        }
+        if should_flush {
+            vein.wl.post_event(cb_id, vein.proto.EV_WL_CALLBACK_DONE, [vein.wl.RawArg.uint(time_ms)], [])
+            vein.wl.destroy_resource(cb_id)
+            let _ = rt.pending_frame_cb_surfaces.remove(cb_id)
+            any_flushed = true
+        } else {
+            kept.push(cb_id)
+        }
+    }
+    rt.pending_frame_cbs = move kept
+    if any_flushed {
         rt.display.flush()
     }
 }
@@ -10468,6 +10586,7 @@ priv fn ArteryRuntime.clear_fifo_surface(mut rt: ArteryRuntime, surf_id: u64) ne
             }
             for ci in 0..dc.frame_cbs.len() {
                 rt.pending_frame_cbs.push(dc.frame_cbs[ci])
+                rt.pending_frame_cb_surfaces.insert(dc.frame_cbs[ci], surf_id)
             }
         } else {
             keep.push(move dc)
@@ -10883,6 +11002,7 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
     if !is_lock_surf || active_lock_surf {
         for ci in 0..cbs.len() {
             rt.pending_frame_cbs.push(cbs[ci])
+            rt.pending_frame_cb_surfaces.insert(cbs[ci], surf_id)
         }
     }
     if set_barrier {
@@ -10941,11 +11061,30 @@ pub fn ArteryRuntime.release_fifo_barriers(
     now_ns: u64,
     timeout_only: bool,
 ) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    let no_outputs: Vec<u64> = []
+    rt.release_fifo_barriers_for_outputs(mut state, now_ns, no_outputs.view_of(), timeout_only)
+}
+
+/// Scoped variant of `release_fifo_barriers`: when `flipped_output_indices` is non-empty,
+/// only barriers belonging to surfaces on those flipped outputs are released before the timeout.
+pub fn ArteryRuntime.release_fifo_barriers_for_outputs(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    now_ns: u64,
+    flipped_output_indices: [u64],
+    timeout_only: bool,
+) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
     let cleared: Vec<u64> = []
     for entry in rt.fifo_barrier_active.entries() {
         let sid = entry.0
         let armed_ns = entry.1
-        if !timeout_only || (now_ns > armed_ns && (now_ns - armed_ns) >= vein.compositor.BARRIER_IDLE_INTERVAL_NS) {
+        if timeout_only {
+            if now_ns > armed_ns && (now_ns - armed_ns) >= vein.compositor.BARRIER_IDLE_INTERVAL_NS {
+                cleared.push(sid)
+            }
+        } else if flipped_output_indices.is_empty()
+            || rt.surface_flush_matches_outputs(state, sid, flipped_output_indices)
+        {
             cleared.push(sid)
         }
     }
@@ -11407,63 +11546,180 @@ pub fn ArteryRuntime.sync_commit_timer(mut rt: ArteryRuntime, now_ns: u64) needs
     }
 }
 
+priv fn raw_drm_crtc_zero() -> vein.backend.RawDrmCrtcInfo {
+    vein.backend.RawDrmCrtcInfo { crtc_id: 0u32, active: 0u32, mode_valid: 0u32, width: 0u32, height: 0u32, refresh_mhz: 0u32 }
+}
+
+priv fn raw_drm_plane_zero() -> vein.backend.RawDrmPlaneInfo {
+    vein.backend.RawDrmPlaneInfo { plane_id: 0u32, possible_crtcs: 0u32, plane_type: 0u32, crtc_id: 0u32 }
+}
+
+/// Enumerate DRM CRTCs, growing the buffer until the result fits (handles >16 CRTCs).
+pub fn enum_drm_crtcs_for_lease(d: vein.backend.DrmDevice) -> Vec<vein.backend.RawDrmCrtcInfo> needs { vein.backend.VeinBackendSys } {
+    let cap: u64 = 16u64
+    while cap <= 4096u64 {
+        let buf: Vec<vein.backend.RawDrmCrtcInfo> = std.Vec.filled(cap, raw_drm_crtc_zero())
+        let n = vein.backend.VeinBackendSys.drm_enum_crtcs(d.handle, mut buf.slice_mut(0u64, cap), cap.to_u32())
+        if n < 0i32 {
+            return []
+        }
+        let count = n.to_u64()
+        if count < cap || cap == 4096u64 {
+            let out: Vec<vein.backend.RawDrmCrtcInfo> = []
+            for i in 0..count {
+                out.push(buf[i])
+            }
+            return out
+        }
+        cap *= 2u64
+    }
+    []
+}
+
+/// Enumerate DRM planes, growing the buffer until the result fits (handles >64 planes).
+pub fn enum_drm_planes_for_lease(d: vein.backend.DrmDevice) -> Vec<vein.backend.RawDrmPlaneInfo> needs { vein.backend.VeinBackendSys } {
+    let cap: u64 = 64u64
+    while cap <= 8192u64 {
+        let buf: Vec<vein.backend.RawDrmPlaneInfo> = std.Vec.filled(cap, raw_drm_plane_zero())
+        let n = vein.backend.VeinBackendSys.drm_enum_planes(d.handle, mut buf.slice_mut(0u64, cap), cap.to_u32())
+        if n < 0i32 {
+            return []
+        }
+        let count = n.to_u64()
+        if count < cap || cap == 8192u64 {
+            let out: Vec<vein.backend.RawDrmPlaneInfo> = []
+            for i in 0..count {
+                out.push(buf[i])
+            }
+            return out
+        }
+        cap *= 2u64
+    }
+    []
+}
+
+priv fn lease_slice_contains_u32(xs: [u32], v: u32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == v {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_lease_primary_plane(planes: [vein.backend.RawDrmPlaneInfo], crtc_idx: u64) -> u32 {
+    if crtc_idx >= 32u64 {
+        return 0u32
+    }
+    let bit = 1u32 << crtc_idx.to_u32()
+    for pi in 0..planes.len() {
+        let p = planes[pi]
+        if p.plane_id != 0u32 && p.plane_type == 1u32 && (p.possible_crtcs & bit) != 0u32 {
+            return p.plane_id
+        }
+    }
+    0u32
+}
+
+/// Pick a free CRTC that is compatible with a primary plane (`possible_crtcs`) and not
+/// already used by active outputs or granted to another lessee. When `preferred_crtc_id`
+/// is non-zero and still free/compatible it is preferred.
+pub fn select_drm_lease_crtc_plane(
+    crtcs: [vein.backend.RawDrmCrtcInfo],
+    planes: [vein.backend.RawDrmPlaneInfo],
+    busy_crtcs: [u32],
+    leased_crtcs: [u32],
+    preferred_crtc_id: u32,
+) -> Option<(u32, u32)> {
+    if preferred_crtc_id != 0u32
+        && !lease_slice_contains_u32(busy_crtcs, preferred_crtc_id)
+        && !lease_slice_contains_u32(leased_crtcs, preferred_crtc_id)
+    {
+        for ci in 0..crtcs.len() {
+            if ci >= 32u64 {
+                break
+            }
+            if crtcs[ci].crtc_id == preferred_crtc_id {
+                let plane = find_lease_primary_plane(planes, ci)
+                if plane != 0u32 {
+                    return .Some((preferred_crtc_id, plane))
+                }
+            }
+        }
+    }
+    for ci in 0..crtcs.len() {
+        if ci >= 32u64 {
+            break
+        }
+        let crtc_id = crtcs[ci].crtc_id
+        if crtc_id == 0u32
+            || lease_slice_contains_u32(busy_crtcs, crtc_id)
+            || lease_slice_contains_u32(leased_crtcs, crtc_id)
+        {
+            continue
+        }
+        let plane = find_lease_primary_plane(planes, ci)
+        if plane != 0u32 {
+            return .Some((crtc_id, plane))
+        }
+    }
+    .None
+}
+
 /// Drain `wp_drm_lease_device_v1` pending grant requests and revoked lessees.
 pub fn ArteryRuntime.sync_drm_leases(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.backend.VeinBackendSys } {
     let revokes = rt.handlers.output_mgmt.take_revoked_lessees()
     if rt.drm is .Some(d) {
         for ri in 0..revokes.len() {
-            let _ = d.revoke_lease(revokes[ri].lessee_id)
+            let lessee = revokes[ri].lessee_id
+            let _ = d.revoke_lease(lessee)
+            let kept: Vec<(u32, u32)> = []
+            for li in 0..rt.active_lease_crtcs.len() {
+                let entry = rt.active_lease_crtcs[li]
+                if entry.0 != lessee {
+                    kept.push(entry)
+                }
+            }
+            rt.active_lease_crtcs = move kept
         }
         let reqs = rt.handlers.output_mgmt.take_pending_lease_requests()
         if !reqs.is_empty() {
-            let cbuf: Vec<vein.backend.RawDrmCrtcInfo> = std.Vec.filled(
-                16u64,
-                vein.backend.RawDrmCrtcInfo { crtc_id: 0u32, active: 0u32, mode_valid: 0u32, width: 0u32, height: 0u32, refresh_mhz: 0u32 }
-            )
-            let nc = vein.backend.VeinBackendSys.drm_enum_crtcs(d.handle, mut cbuf.slice_mut(0u64, 16u64), 16u32)
-            let pbuf: Vec<vein.backend.RawDrmPlaneInfo> = std.Vec.filled(
-                64u64,
-                vein.backend.RawDrmPlaneInfo { plane_id: 0u32, possible_crtcs: 0u32, plane_type: 0u32, crtc_id: 0u32 }
-            )
-            let np = vein.backend.VeinBackendSys.drm_enum_planes(d.handle, mut pbuf.slice_mut(0u64, 64u64), 64u32)
+            let cbuf = enum_drm_crtcs_for_lease(d)
+            let pbuf = enum_drm_planes_for_lease(d)
+            let busy_crtcs: Vec<u32> = []
+            for oi in 0..rt.drm_outputs.len() {
+                let cid = rt.drm_outputs[oi].crtc_id
+                if cid != 0u32 && !busy_crtcs.contains(cid) {
+                    busy_crtcs.push(cid)
+                }
+            }
             for qi in 0..reqs.len() {
                 let req = reqs[qi]
                 if req.connector_ids.is_empty() {
                     rt.handlers.output_mgmt.deny_lease(req.lease_obj_id)
                     continue
                 }
-                let free_crtc: u32 = 0u32
-                let free_crtc_idx: u32 = 0u32
-                if nc > 0i32 {
-                    for ci in 0..nc.to_u64() {
-                        let cand = cbuf[ci].crtc_id
-                        let in_use = for oi in 0..rt.drm_outputs.len() {
-                            if rt.drm_outputs[oi].crtc_id == cand { break true }
-                        } else {
-                            false
-                        }
-                        if !in_use && cand != 0u32 {
-                            free_crtc = cand
-                            free_crtc_idx = ci.to_u32()
-                            break
-                        }
-                    }
+                let leased_crtcs: Vec<u32> = []
+                for li in 0..rt.active_lease_crtcs.len() {
+                    leased_crtcs.push(rt.active_lease_crtcs[li].1)
                 }
-                let free_plane: u32 = 0u32
-                if free_crtc != 0u32 && np > 0i32 {
-                    for pi in 0..np.to_u64() {
-                        let p = pbuf[pi]
-                        if p.plane_type == 1u32 && (p.possible_crtcs & (1u32 << free_crtc_idx)) != 0u32 {
-                            free_plane = p.plane_id
-                            break
-                        }
+                let picked = select_drm_lease_crtc_plane(
+                    cbuf.view_of(),
+                    pbuf.view_of(),
+                    busy_crtcs.view_of(),
+                    leased_crtcs.view_of(),
+                    0u32,
+                )
+                if picked is .Some((crtc_id, plane_id)) {
+                    let objs: Vec<u32> = req.connector_ids.clone()
+                    objs.push(crtc_id)
+                    objs.push(plane_id)
+                    if d.create_lease(objs.view_of()) is .Some((lfd, lessee_id)) {
+                        rt.handlers.output_mgmt.grant_lease(req.lease_obj_id, lessee_id, lfd)
+                        rt.active_lease_crtcs.push((lessee_id, crtc_id))
+                    } else {
+                        rt.handlers.output_mgmt.deny_lease(req.lease_obj_id)
                     }
-                }
-                let objs: Vec<u32> = req.connector_ids.clone()
-                if free_crtc != 0u32 { objs.push(free_crtc) }
-                if free_plane != 0u32 { objs.push(free_plane) }
-                if free_crtc != 0u32 && d.create_lease(objs.view_of()) is .Some((lfd, lessee_id)) {
-                    rt.handlers.output_mgmt.grant_lease(req.lease_obj_id, lessee_id, lfd)
                 } else {
                     rt.handlers.output_mgmt.deny_lease(req.lease_obj_id)
                 }
@@ -14273,6 +14529,142 @@ test "syncobj reconcile enqueues every matching CRTC and direct scanout blocks I
         state.input.pointer_y = 50.0
         assert !rt.direct_scanout_im_dnd_blocked(state, 0i32, 0i32, 800i32, 600i32)
         assert rt.direct_scanout_im_dnd_blocked(state, 800i32, 0i32, 800i32, 600i32)
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "DRM lease selection validates possible CRTCs, active leases, and grows beyond legacy caps" {
+    let crtcs: Vec<vein.backend.RawDrmCrtcInfo> = []
+    for i in 0..20u64 {
+        crtcs.push(vein.backend.RawDrmCrtcInfo {
+            crtc_id: 101u32 + i.to_u32(),
+            active: 0u32,
+            mode_valid: 0u32,
+            width: 0u32,
+            height: 0u32,
+            refresh_mhz: 0u32,
+        })
+    }
+    let planes: Vec<vein.backend.RawDrmPlaneInfo> = []
+    for i in 0..70u64 {
+        planes.push(vein.backend.RawDrmPlaneInfo {
+            plane_id: 700u32 + i.to_u32(),
+            possible_crtcs: 0u32,
+            plane_type: if i == 66u64 || i == 68u64 { 1u32 } else { 0u32 },
+            crtc_id: 0u32,
+        })
+    }
+    // Primary plane for CRTC index 17 (crtc 118) sits beyond the legacy 64-plane cap.
+    planes[66u64].possible_crtcs = 1u32 << 17u32
+    planes[66u64].plane_id = 966u32
+    // Primary plane for leased CRTC index 18 (crtc 119) must never be selected.
+    planes[68u64].possible_crtcs = 1u32 << 18u32
+    planes[68u64].plane_id = 968u32
+
+    let busy: Vec<u32> = []
+    for i in 0..17u64 {
+        busy.push(101u32 + i.to_u32())
+    }
+    let leased: Vec<u32> = [119u32]
+    let picked = select_drm_lease_crtc_plane(crtcs.view_of(), planes.view_of(), busy.view_of(), leased.view_of(), 0u32)
+    if picked is .Some((crtc_id, plane_id)) {
+        assert crtc_id == 118u32
+        assert plane_id == 966u32
+    } else {
+        assert false
+    }
+
+    // Preferred leased or busy CRTCs are ignored in favor of a free compatible CRTC.
+    let pref_leased = select_drm_lease_crtc_plane(crtcs.view_of(), planes.view_of(), busy.view_of(), leased.view_of(), 119u32)
+    if pref_leased is .Some((c2, p2)) {
+        assert c2 == 118u32 && p2 == 966u32
+    } else {
+        assert false
+    }
+    let pref_busy = select_drm_lease_crtc_plane(crtcs.view_of(), planes.view_of(), busy.view_of(), leased.view_of(), 101u32)
+    if pref_busy is .Some((c3, p3)) {
+        assert c3 == 118u32 && p3 == 966u32
+    } else {
+        assert false
+    }
+
+    // With no remaining compatible primary plane, no CRTC/plane pair is offered.
+    let more_leased: Vec<u32> = [118u32, 119u32]
+    let none = select_drm_lease_crtc_plane(crtcs.view_of(), planes.view_of(), busy.view_of(), more_leased.view_of(), 0u32)
+    assert none is .None
+}
+
+test "DRM callback fallback tracks lowest active refresh rate and clamps at 16ms" {
+    let outs: Vec<DrmOutputSlot> = []
+    outs.push(DrmOutputSlot {
+        connector_id: 1u32, crtc_id: 1u32, mode_idx: 0u32,
+        x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32, name: "DP-1",
+    })
+    outs.push(DrmOutputSlot {
+        connector_id: 2u32, crtc_id: 2u32, mode_idx: 0u32,
+        x: 1920u32, y: 0u32, width: 2560u32, height: 1440u32, refresh_mhz: 24000i32, name: "DP-2",
+    })
+    assert drm_callback_fallback_ms_for_outputs(outs.view_of(), true) == 42u64
+
+    let outs_30: Vec<DrmOutputSlot> = []
+    outs_30.push(DrmOutputSlot {
+        connector_id: 1u32, crtc_id: 1u32, mode_idx: 0u32,
+        x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 30000i32, name: "HDMI-A-1",
+    })
+    assert drm_callback_fallback_ms_for_outputs(outs_30.view_of(), true) == 34u64
+
+    let outs_240: Vec<DrmOutputSlot> = []
+    outs_240.push(DrmOutputSlot {
+        connector_id: 1u32, crtc_id: 1u32, mode_idx: 0u32,
+        x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 240000i32, name: "DP-1",
+    })
+    assert drm_callback_fallback_ms_for_outputs(outs_240.view_of(), true) == 16u64
+
+    // DPMS-off 24Hz output is ignored; active 60Hz output determines 17ms.
+    let outs_blank: Vec<DrmOutputSlot> = []
+    outs_blank.push(DrmOutputSlot {
+        connector_id: 1u32, crtc_id: 1u32, mode_idx: 0u32,
+        x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32, name: "DP-1",
+    })
+    let out_off = DrmOutputSlot {
+        connector_id: 2u32, crtc_id: 2u32, mode_idx: 0u32,
+        x: 1920u32, y: 0u32, width: 3840u32, height: 2160u32, refresh_mhz: 24000i32, name: "DP-2",
+    }
+    out_off.dpms_on = false
+    outs_blank.push(move out_off)
+    assert drm_callback_fallback_ms_for_outputs(outs_blank.view_of(), true) == 17u64
+
+    let empty_outs: Vec<DrmOutputSlot> = []
+    assert drm_callback_fallback_ms_for_outputs(empty_outs.view_of(), true) == 33u64
+    assert drm_callback_fallback_ms_for_outputs(outs.view_of(), false) == 16u64
+}
+
+test "frame callback and fifo flush output scoping targets only flipped outputs" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let rt = new_security_test_runtime()?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 1u32, crtc_id: 1u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32,
+            name: "DP-1", output_id: 11u64,
+        })
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 2u32, crtc_id: 2u32, mode_idx: 0u32,
+            x: 1920u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32,
+            name: "DP-2", output_id: 22u64,
+        })
+        let entered_50: Vec<u64> = [11u64]
+        rt.surface_entered_outputs.insert(50u64, move entered_50)
+        rt.handlers.color.set_surface_output(51u64, 22u64)
+
+        assert rt.surface_flush_matches_outputs(state, 50u64, [0u64])
+        assert !rt.surface_flush_matches_outputs(state, 50u64, [1u64])
+        assert !rt.surface_flush_matches_outputs(state, 51u64, [0u64])
+        assert rt.surface_flush_matches_outputs(state, 51u64, [1u64])
+        let empty_filter: Vec<u64> = []
+        assert rt.surface_flush_matches_outputs(state, 50u64, empty_filter.view_of())
 
         rt.event_loop.destroy()
         rt.display.destroy()
