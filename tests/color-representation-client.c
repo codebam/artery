@@ -173,30 +173,32 @@ static const struct wl_registry_listener registry_listener = {
 static int attach_rgb_buffer(struct state *state)
 {
 	const int32_t width = 16, height = 16, stride = width * 4;
-	char path[] = "/tmp/color-representation-shm-XXXXXX";
-	int fd = mkstemp(path);
-	if (fd < 0) {
-		perror("mkstemp");
+	if (stride <= 0 || height <= 0 || height > INT32_MAX / stride) {
+		fputs("buffer size out of range\n", stderr);
 		return -1;
 	}
-	if (ftruncate(fd, (size_t)stride * height) != 0) {
+	const size_t size = (size_t)stride * (size_t)height;
+	int fd = memfd_create("color-representation-client", MFD_CLOEXEC);
+	if (fd < 0) {
+		perror("memfd_create");
+		return -1;
+	}
+	if (ftruncate(fd, (off_t)size) != 0) {
 		perror("ftruncate");
-		unlink(path);
 		close(fd);
 		return -1;
 	}
-	unlink(path);
-	void *memory = mmap(NULL, (size_t)stride * height,
+	void *memory = mmap(NULL, size,
 		PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (memory == MAP_FAILED) {
 		perror("mmap");
 		close(fd);
 		return -1;
 	}
-	state->pool = wl_shm_create_pool(state->shm, fd, (int32_t)stride * height);
+	state->pool = wl_shm_create_pool(state->shm, fd, (int32_t)size);
 	if (state->pool == NULL) {
 		close(fd);
-		munmap(memory, (size_t)stride * height);
+		munmap(memory, size);
 		return -1;
 	}
 	state->buffer = wl_shm_pool_create_buffer(state->pool, 0,
@@ -205,12 +207,12 @@ static int attach_rgb_buffer(struct state *state)
 		wl_shm_pool_destroy(state->pool);
 		state->pool = NULL;
 		close(fd);
-		munmap(memory, (size_t)stride * height);
+		munmap(memory, size);
 		return -1;
 	}
 	wl_surface_attach(state->surface, state->buffer, 0, 0);
 	close(fd);
-	munmap(memory, (size_t)stride * height);
+	munmap(memory, size);
 	return 0;
 }
 
