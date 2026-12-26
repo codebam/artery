@@ -1,0 +1,193 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Gap coverage for LockMode, LidAction, LockPowerState delay/sleep/generation
+/// transitions, and stray_shell verdicts in apps/artery/state/lock_power.blood.
+namespace artery.tests
+
+test "LockMode from_command trims command strings and defaults to built-in" {
+    let none_mode = artery.state.lock_power.LockMode.from_command(.None)
+    assert none_mode.is_built_in()
+
+    let empty_mode = artery.state.lock_power.LockMode.from_command(.Some(""))
+    assert empty_mode.is_built_in()
+    let ws_mode = artery.state.lock_power.LockMode.from_command(.Some("   \t  "))
+    assert ws_mode.is_built_in()
+
+    let cmd_mode = artery.state.lock_power.LockMode.from_command(.Some("  swaylock -f  "))
+    assert !cmd_mode.is_built_in()
+    if cmd_mode is .Command(cmd) {
+        assert cmd == "swaylock -f"
+    } else {
+        assert false
+    }
+}
+
+test "LidAction from_str parses known actions and falls back to ignore" {
+    assert artery.state.lock_power.LidAction.from_str("ignore") == .Ignore
+    assert artery.state.lock_power.LidAction.from_str("lock") == .Lock
+    assert artery.state.lock_power.LidAction.from_str("blank") == .Blank
+    assert artery.state.lock_power.LidAction.from_str("suspend") == .Suspend
+    assert artery.state.lock_power.LidAction.from_str("") == .Ignore
+    assert artery.state.lock_power.LidAction.from_str("hibernate") == .Ignore
+}
+
+test "stray_shell restarts only when desktop shell draws lock and loses connection" {
+    assert artery.state.lock_power.stray_shell(true, true, true, true, false) == .Restart
+    assert artery.state.lock_power.stray_shell(true, true, true, true, true) == .Leave
+    assert artery.state.lock_power.stray_shell(true, true, false, true, false) == .Leave
+    assert artery.state.lock_power.stray_shell(false, true, true, true, false) == .Leave
+    assert artery.state.lock_power.stray_shell(true, false, true, true, false) == .Leave
+    assert artery.state.lock_power.stray_shell(true, true, true, false, false) == .Leave
+    assert artery.state.lock_power.stray_shell(false, false, false, false, false) == .Leave
+}
+
+test "request_lock arms delay once, consumes stay-blanked flag, and is idempotent" {
+    let lp = artery.state.lock_power.LockPowerState.new()
+    lp.lock_delay_ms = 2000u64
+    lp.lock_next_stays_blanked = true
+
+    lp.request_lock(1000u64)
+    assert !lp.locked
+    assert lp.lock_delay_deadline_ms == .Some(3000u64)
+    assert lp.lock_delay_keep_blanked
+    assert !lp.lock_next_stays_blanked
+    assert lp.outputs_blanked
+    assert lp.lock_generation == 0u64
+
+    // A second request while a delay window is armed must not extend the deadline
+    // or clobber the already-captured keep-blanked flag.
+    lp.request_lock(2500u64)
+    assert lp.lock_delay_deadline_ms == .Some(3000u64)
+    assert lp.lock_delay_keep_blanked
+    assert !lp.locked
+    assert lp.lock_generation == 0u64
+
+    // With zero delay and no stay-blanked request, lock engages immediately.
+    let immediate = artery.state.lock_power.LockPowerState.new()
+    immediate.lock_delay_ms = 0u64
+    immediate.request_lock(500u64)
+    assert immediate.locked
+    assert immediate.lock_delay_deadline_ms == .None
+    assert immediate.lock_generation == 1u64
+}
+
+test "lock_before_sleep bypasses lock_delay_ms and honors lock_enabled=false" {
+    let disabled = artery.state.lock_power.LockPowerState.new()
+    disabled.lock_enabled = false
+    disabled.lock_delay_ms = 5000u64
+    disabled.request_lock(100u64)
+    assert disabled.lock_delay_deadline_ms == .Some(5100u64)
+    disabled.lock_before_sleep()
+    assert !disabled.locked
+    assert disabled.lock_delay_deadline_ms == .Some(5100u64)
+    assert disabled.lock_generation == 0u64
+
+    let lp = artery.state.lock_power.LockPowerState.new()
+    lp.lock_enabled = true
+    lp.lock_delay_ms = 5000u64
+    lp.lock_next_stays_blanked = true
+    lp.request_lock(100u64)
+    assert lp.lock_delay_deadline_ms == .Some(5100u64)
+
+    lp.lock_before_sleep()
+    assert lp.locked
+    assert lp.lock_delay_deadline_ms == .None
+    assert !lp.lock_next_stays_blanked
+    assert lp.lock_generation == 1u64
+
+    // Already locked and drawing: repeated sleep hook must not bump generation.
+    lp.mark_drawn(lp.lock_generation)
+    lp.on_frame_presented()
+    assert lp.is_drawing()
+    lp.lock_before_sleep()
+    assert lp.lock_generation == 1u64
+}
+
+test "tick_delay fires at deadline not before and honors keep_blanked" {
+    let lp = artery.state.lock_power.LockPowerState.new()
+    assert !lp.tick_delay(0u64)
+
+    lp.lock_delay_ms = 1000u64
+    lp.request_lock(100u64)
+    assert !lp.tick_delay(1099u64)
+    assert !lp.locked
+    assert lp.lock_delay_deadline_ms == .Some(1100u64)
+    assert lp.outputs_blanked
+
+    assert lp.tick_delay(1100u64)
+    assert lp.locked
+    assert lp.lock_delay_deadline_ms == .None
+    assert !lp.lock_delay_keep_blanked
+    assert !lp.outputs_blanked
+    assert !lp.tick_delay(1200u64)
+
+    let stay = artery.state.lock_power.LockPowerState.new()
+    stay.lock_delay_ms = 500u64
+    stay.lock_next_stays_blanked = true
+    stay.request_lock(10u64)
+    assert stay.lock_delay_keep_blanked
+    assert stay.tick_delay(510u64)
+    assert stay.locked
+    assert stay.outputs_blanked
+    assert !stay.lock_delay_keep_blanked
+    assert stay.lock_delay_deadline_ms == .None
+}
+
+test "mark_drawn ignores stale generation and tracks built-in vs external drawing" {
+    let lp = artery.state.lock_power.LockPowerState.new()
+    assert !lp.is_drawing()
+
+    // External lock drawing depends solely on presence of external surface.
+    lp.locked = true
+    lp.lock_owned_by_shell = false
+    lp.mark_drawn(lp.lock_generation)
+    assert !lp.is_drawing()
+    lp.external_lock_surface_id = .Some(42u64)
+    assert lp.is_drawing()
+    lp.external_lock_surface_id = .None
+    assert !lp.is_drawing()
+
+    // Built-in shell lock requires mark_drawn for current generation AND a presented frame.
+    lp.mode = .BuiltIn
+    lp.perform_lock_now()
+    assert lp.locked
+    assert lp.lock_owned_by_shell
+    assert lp.lock_generation == 1u64
+    lp.external_lock_surface_id = .Some(99u64)
+    assert !lp.is_drawing()
+
+    lp.mark_drawn(0u64)
+    lp.on_frame_presented()
+    assert lp.lock_drawn_generation != lp.lock_generation
+    assert lp.lock_drawn_frames == 0u64
+    assert !lp.is_drawing()
+
+    lp.mark_drawn(lp.lock_generation)
+    assert !lp.is_drawing()
+    lp.on_frame_presented()
+    assert lp.lock_drawn_frames == 1u64
+    assert lp.is_drawing()
+}
+
+test "unlock resets lock state, external surface, delay, and blank flags" {
+    let lp = artery.state.lock_power.LockPowerState.new()
+    lp.lock_delay_ms = 1000u64
+    lp.lock_next_stays_blanked = true
+    lp.request_lock(50u64)
+    lp.locked = true
+    lp.lock_owned_by_shell = true
+    lp.external_lock_surface_id = .Some(7u64)
+    lp.mark_drawn(lp.lock_generation)
+    lp.on_frame_presented()
+    assert lp.lock_delay_deadline_ms != .None
+
+    lp.unlock()
+    assert !lp.locked
+    assert !lp.lock_owned_by_shell
+    assert lp.lock_drawn_frames == 0u64
+    assert lp.external_lock_surface_id == .None
+    assert lp.lock_delay_deadline_ms == .None
+    assert !lp.lock_delay_keep_blanked
+    assert !lp.lock_next_stays_blanked
+    assert !lp.outputs_blanked
+    assert !lp.is_drawing()
+}
