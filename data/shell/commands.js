@@ -274,31 +274,20 @@ function handleShellCommand(command, args) {
  * Inbound message checks
  *
  * The compositor is a peer on the other end of a socket, not this page: a
- * message can arrive that the shell's model of the protocol never described —
- * a newer compositor, a truncated line, a peer that got the shape wrong. None
- * of it may take the desktop down with it.
+ * message can arrive that the shell's protocol model never described. None of
+ * it may take the desktop down with it.
  *
- * Three rules, and the reason for each:
- *
- *  - A type the shell does not handle is ignored. A shell one release behind
- *    the compositor has to survive the first thing it has never heard of, and
- *    `dispatchViewport`'s default case does nothing for exactly that reason.
- *  - A message of a type the shell does handle, whose members are missing or
- *    of the wrong JSON type, is dropped before its handler runs — and dropped
- *    while it is still *queued*, before the config gate, so a bad message
- *    cannot be replayed later either. A throwing handler is already contained;
- *    a handler that half-applied something because `args` was a string has
- *    already damaged the desktop by the time the throw happens. `output.layout`
- *    with no list is the clearest of these: read as "no outputs", it tears
- *    every output down, and every window with them.
- *  - A number is snapped into the range it can mean, not trusted. Identities
- *    are the exception: rounding 7.4 onto window 7 would address a *different*
- *    window, so an id that is not a whole number the shell could have been
- *    given is refused rather than rounded.
+ *  - A type the shell does not handle is ignored; `sanitizeInbound` passes it
+ *    straight through and `dispatchViewport` drops what it does not know.
+ *  - A handled type whose members are missing or of the wrong JSON type is
+ *    dropped, before dispatch and before the queue, so a bad message cannot
+ *    be replayed later either.
+ *  - A number is snapped into the range it can mean. Identities are the
+ *    exception: rounding 7.4 onto window 7 would address a different window,
+ *    so an id that is not whole is refused rather than rounded.
  * --------------------------------------------------------------------- */
 
-/* Wider than any output anyone will plug in, and the bound for every
-   coordinate and length taken off the wire: 1 MiB is two 8K-wide screens. */
+/* 1 MiB is two 8K-wide screens: the bound for every coordinate off the wire. */
 const MAX_INBOUND_PX = 1 << 20;
 
 /* A u32 identity, or null. Never rounded; see above. */
@@ -307,14 +296,9 @@ function inboundId(value) {
     && value >= 0 && value <= 0xffffffff ? value : null;
 }
 
-/* A signed identity the shell's own maps can hold, or null: the same
-   whole-number rule, with the magnitude bounded the same way a u32 is, so an
-   absurd number is still refused. A notification id is a popup key the page
-   holds for itself, and the shell's own toasts are negative
-   (`lowBatteryToastId` counts down from -1) exactly so they can never collide
-   with a compositor id, which starts at 1 and climbs; only the sign is allowed
-   to be negative. Never rounded, for the same reason — a fraction names nothing
-   anyone was handed. */
+/* A signed identity the shell's own maps can hold: the same whole-number
+   rule, bounded at a u32's magnitude. The shell's own toasts use negative ids
+   so they never collide with compositor ids, which start at 1. */
 function inboundSignedId(value) {
   return typeof value === 'number' && Number.isInteger(value)
     && Math.abs(value) <= 0xffffffff ? value : null;
@@ -326,33 +310,10 @@ function inboundAmount(value, min, max) {
   return Math.min(max, Math.max(min, Math.round(value)));
 }
 
-/* A delta or ratio in [min, max], where the fraction is the whole point. */
-function inboundRatio(value, min, max) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-  return Math.min(max, Math.max(min, value));
-}
-
-/* Whether an optional member is absent (fine) or of the given shape. */
-function inboundOptional(message, field, test) {
-  const value = message[field];
-  return value === undefined || value === null || test(value);
-}
-
-/* A workspace reference from an external bar: the protocol spells one as a
-   string, and a number is read the same way by `workspaceRequested`. */
-function inboundWorkspaceRef(value) {
-  if (typeof value === 'string') return true;
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
-}
-
-/* One notification's `actions` as its readers may see it: a list of rows the
-   popup and the centre draw and click. A row with no string `key` to name an
-   action or a (string) `label` to draw is dropped — a null row threw reading
-   `.key` off it, and a numeric one drew a button that sent back `undefined`
-   as the action. A non-array `actions` reads as no actions rather than
-   refusing the whole notification: the readers do `(actions ?? []).filter`
-   which throws on a string, and a notification with no buttons is still one
-   worth showing. Mirrors the radio-row rebuild below. */
+/* One notification's `actions`: a non-array reads as none; rows without a
+   string `key` are dropped and `label` is typed. A notification's `urgency`
+   is snapped into 0..2 (only those have styling; >= 2 never expires, so 255
+   was a permanent, unstyled popup). Non-objects are refused. */
 function inboundNotificationActions(value) {
   if (!Array.isArray(value)) return [];
   return value
@@ -364,11 +325,6 @@ function inboundNotificationActions(value) {
     }));
 }
 
-/* One notification as its readers may see it: `urgency` snapped into the
-   three values that mean something (0 low, 1 normal, 2 critical — the only
-   ones with styling, and anything at or above 2 never expires, so 255 was a
-   permanent, unstyled popup), and `actions` rebuilt row by row. A
-   notification that is not an object at all is not one the page can draw. */
 function inboundNotification(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const urgency = inboundAmount(value.urgency, 0, 2);
@@ -379,226 +335,118 @@ function inboundNotification(value) {
   };
 }
 
+/* Field cleaners: return the stored value, or null when unusable. Optional
+   members skip null/undefined before the cleaner; required ones must pass. */
+const INBOUND_STR = (v) => (typeof v === 'string' ? v : null);
+const INBOUND_NONEMPTY = (v) => (typeof v === 'string' && v !== '' ? v : null);
+const INBOUND_ARR = (v) => (Array.isArray(v) ? v : null);
+const INBOUND_OBJ = (v) => (v !== null && typeof v === 'object'
+  && !Array.isArray(v) ? v : null);
+const INBOUND_AMOUNT = (lo, hi) => (v) => inboundAmount(v, lo, hi);
+const INBOUND_PX = INBOUND_AMOUNT(0, MAX_INBOUND_PX);
+const INBOUND_POS = INBOUND_AMOUNT(-MAX_INBOUND_PX, MAX_INBOUND_PX);
+const INBOUND_GEN = INBOUND_AMOUNT(0, Number.MAX_SAFE_INTEGER);
+const INBOUND_WS_REF = (v) => (typeof v === 'string'
+  || (typeof v === 'number' && Number.isInteger(v) && v >= 0) ? v : null);
+const INBOUND_ARGS = (v) => {
+  if (!Array.isArray(v)) return null;
+  const args = v.filter((a) => typeof a === 'string'
+    || typeof a === 'number' || typeof a === 'boolean');
+  return args.length === v.length ? args : null;
+};
+
+/* Per-type field schema. `id` is 'u32' or 'signed'; `idNullable` lets an
+   absent id through (`view.focused`). `default` fills missing members with a
+   fresh value; `required`/`optional`/`clamp` act on one member each; `drop`
+   snaps or removes size members; `ref`/`ids` check id references; `rows`
+   rebuilds list entries; `notification` cleans the whole message. */
+const INBOUND_SCHEMA = {
+  'view.added': { id: 'u32', optional: { title: INBOUND_STR, app_id: INBOUND_STR, output: INBOUND_STR, tag: INBOUND_STR, content: INBOUND_STR }, drop: ['width', 'height', 'min_width', 'min_height'], ref: ['parent'], ids: ['ancestors'] },
+  'view.removed': { id: 'u32' },
+  'notification.close': { id: 'signed' },
+  'view.focused': { id: 'u32', idNullable: true },
+  'view.props': { id: 'u32', optional: { title: INBOUND_STR, app_id: INBOUND_STR, tag: INBOUND_STR, icon: INBOUND_STR, content: INBOUND_STR } },
+  'view.parent': { id: 'u32', ref: ['parent'] },
+  'view.configured': { id: 'u32', required: { width: INBOUND_PX, height: INBOUND_PX } },
+  'notification.add': { id: 'u32', notification: true },
+  'output.layout': { required: { outputs: INBOUND_ARR } },
+  'workspace.request': { required: { action: INBOUND_NONEMPTY }, optional: { id: INBOUND_WS_REF, name: INBOUND_STR, output: INBOUND_STR } },
+  'status.update': { optional: { osd: INBOUND_STR } },
+  'clipboard.history': { optional: { entries: INBOUND_ARR } },
+  'notification.history': { optional: { entries: INBOUND_ARR }, rows: { entries: inboundNotification } },
+  'launcher.list': { optional: { apps: INBOUND_ARR }, clamp: { generation: INBOUND_GEN } },
+  'tray.update': { optional: { items: INBOUND_ARR } },
+  'tray.menu': { optional: { items: INBOUND_ARR }, clamp: { x: INBOUND_POS, y: INBOUND_POS } },
+  'session.restore': { required: { state: INBOUND_STR } },
+  'session.lock': { required: { generation: INBOUND_GEN }, optional: { message: INBOUND_STR } },
+  'session.lock.error': { required: { generation: INBOUND_GEN }, optional: { message: INBOUND_STR } },
+  'shell.command': { required: { command: INBOUND_NONEMPTY }, default: { args: () => [] }, optional: { args: INBOUND_ARGS } },
+  /* `typeof [] === 'object'`, so player needs INBOUND_OBJ rather than a bare type check. */
+  'mpris.update': { optional: { player: INBOUND_OBJ } },
+};
+
 /* The message as the handlers may see it, or null when it is not one the page
  * can act on. A type this does not name is passed straight through: whether
  * the shell handles it is the dispatch's question, and the dispatch ignores
  * what it does not know. */
 function sanitizeInbound(message) {
-  switch (message.type) {
-    case 'view.added': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      if (!inboundOptional(message, 'title', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'app_id', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'output', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'tag', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'content', (v) => typeof v === 'string')) {
-        return null;
-      }
-      const out = { ...message, id };
-      /* A size or a minimum is a quantity: an absurd one is snapped into the
-         range it can mean, because the layout would carry it into every
-         rectangle computed from it. One that is not a number at all is not a
-         window's size either, so the field goes and `addView`'s own default
-         answers — the window is still a window, which is the difference
-         between a bad member and a bad message. */
-      for (const field of ['width', 'height', 'min_width', 'min_height']) {
-        if (out[field] === undefined) continue;
-        const amount = inboundAmount(out[field], 0, MAX_INBOUND_PX);
-        if (amount === null) delete out[field];
-        else out[field] = amount;
-      }
-      if (out.parent !== undefined && out.parent !== null) {
-        const parent = inboundId(out.parent);
-        if (parent === null) return null;
-        out.parent = parent;
-      }
-      if (out.ancestors !== undefined && out.ancestors !== null) {
-        if (!Array.isArray(out.ancestors)) return null;
-        const ancestors = out.ancestors.map(inboundId);
-        if (ancestors.includes(null)) return null;
-        out.ancestors = ancestors;
-      }
-      return out;
-    }
-
-    case 'view.removed': {
-      const id = inboundId(message.id);
-      return id === null ? null : { ...message, id };
-    }
-
-    /* A notification identity is the one signed identity on the wire: the
-       compositor's D-Bus ids are u32 and climb from 1, but the shell draws
-       its own toasts — the low battery warning, from bar.js — under a
-       negative id so one can never be mistaken for an application's, and
-       they live in the same `notifications` map. `dropNotification` looks it
-       up in the page's own map, so the `>= 0` rule (there to stop a rounded
-       id addressing a neighbouring window) has nothing to protect here. A
-       close naming one is that toast being taken down; refusing the negative
-       id would leave a popup in the map that no message could ever remove. */
-    case 'notification.close': {
-      const id = inboundSignedId(message.id);
-      return id === null ? null : { ...message, id };
-    }
-
-    /* Focus is allowed to be cleared, which the wire spells as no id at all;
-       `dispatchViewport` reads that as null. */
-    case 'view.focused': {
-      if (message.id === undefined || message.id === null) return message;
-      const id = inboundId(message.id);
-      return id === null ? null : { ...message, id };
-    }
-
-    case 'view.props': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      if (!inboundOptional(message, 'title', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'app_id', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'tag', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'icon', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'content', (v) => typeof v === 'string')) {
-        return null;
-      }
-      return { ...message, id };
-    }
-
-    case 'view.parent': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      if (message.parent === undefined || message.parent === null) {
-        return { ...message, id };
-      }
-      const parent = inboundId(message.parent);
-      return parent === null ? null : { ...message, id, parent };
-    }
-
-    case 'view.configured': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      const width = inboundAmount(message.width, 0, MAX_INBOUND_PX);
-      const height = inboundAmount(message.height, 0, MAX_INBOUND_PX);
-      if (width === null || height === null) return null;
-      return { ...message, id, width, height };
-    }
-
-    case 'notification.add': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      /* The popup is drawn from this message, so its members are validated
-         here — the shape error that used to lose the popup: `actions`
-         arrived as anything but an array, and every reader after this did
-         `(actions ?? []).filter(...)` on it, which threw (a string has no
-         filter) and left no popup at all. A bad row is dropped and the
-         rest of the action list survives typed, the way the radio
-         snapshots below rebuild each row; a bad `actions` member itself
-         reads as no actions, which is still a notification worth showing.
-         `urgency` is snapped into 0..2 for the same reason: only those
-         three have styling, and anything at or above 2 never expires, so a
-         value like 255 was a permanent, unstyled popup.
-         `notification.history` entries carry exactly this shape and are
-         cleaned the same way in their own case below. */
-      return { ...inboundNotification(message), id };
-    }
-
-    /* The output list is what the desktop is built from: a message without one
-       empties the screen, so it is refused rather than read as "no outputs". */
-    case 'output.layout':
-      return Array.isArray(message.outputs) ? message : null;
-
-    case 'workspace.request':
-      if (typeof message.action !== 'string' || message.action === '') return null;
-      if (!inboundOptional(message, 'id', inboundWorkspaceRef)
-          || !inboundOptional(message, 'name', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'output', (v) => typeof v === 'string')) {
-        return null;
-      }
-      return message;
-
-    case 'status.update':
-      /* The sample is drawn, not measured, and showStatusOsd already matches
-         `osd` against the three kinds it knows. A wrong-typed one is a sample
-         with no OSD in it, not a reason to throw. */
-      return inboundOptional(message, 'osd', (v) => typeof v === 'string')
-        ? message : null;
-
-    case 'clipboard.history':
-      return !inboundOptional(message, 'entries', Array.isArray) ? null : message;
-
-    /* History entries are shaped exactly like a `notification.add`, so they
-       are cleaned the same way: a non-array `actions` member used to reach
-       the centre's rows and throw there, taking the whole list with it, and
-       an urgency past critical styled nothing. A non-array `entries`
-       refuses the message whole (the centre keeps the last history), and a
-       row that is not an object at all is dropped rather than left to throw
-       on the next read of its fields. */
-    case 'notification.history': {
-      if (!inboundOptional(message, 'entries', Array.isArray)) return null;
-      if (!Array.isArray(message.entries)) return message;
-      return {
-        ...message,
-        entries: message.entries
-          .map(inboundNotification)
-          .filter((entry) => entry !== null),
-      };
-    }
-
-    case 'launcher.list': {
-      if (!inboundOptional(message, 'apps', Array.isArray)) return null;
-      if (message.generation === undefined) return message;
-      const generation = inboundAmount(message.generation, 0, Number.MAX_SAFE_INTEGER);
-      return generation === null ? null : { ...message, generation };
-    }
-
-    case 'tray.update':
-      return !inboundOptional(message, 'items', Array.isArray) ? null : message;
-
-    case 'tray.menu': {
-      if (!inboundOptional(message, 'items', Array.isArray)) return null;
-      const out = { ...message };
-      for (const field of ['x', 'y']) {
-        if (out[field] === undefined) continue;
-        const at = inboundAmount(out[field], -MAX_INBOUND_PX, MAX_INBOUND_PX);
-        if (at === null) return null;
-        out[field] = at;
-      }
-      return out;
-    }
-
-    /* The session file is text the page parses; anything else is not a file. */
-    case 'session.restore':
-      return typeof message.state === 'string' ? message : null;
-
-    case 'session.lock':
-    case 'session.lock.error': {
-      const generation = inboundAmount(message.generation, 0, Number.MAX_SAFE_INTEGER);
-      if (generation === null) return null;
-      if (!inboundOptional(message, 'message', (v) => typeof v === 'string')) {
-        return null;
-      }
-      return { ...message, generation };
-    }
-
-    /* A command is a verb and a list of arguments. `args` arriving as the
-       string "3" would otherwise be indexed as if it were an array — the
-       command runs with a character of it — so both members are checked. */
-    case 'shell.command': {
-      if (typeof message.command !== 'string' || message.command === '') return null;
-      if (message.args === undefined || message.args === null) {
-        return { ...message, args: [] };
-      }
-      if (!Array.isArray(message.args)) return null;
-      const args = message.args.filter((arg) => typeof arg === 'string'
-        || typeof arg === 'number' || typeof arg === 'boolean');
-      return args.length === message.args.length ? { ...message, args } : null;
-    }
-
-    case 'mpris.update':
-      return inboundOptional(message, 'player', (v) => typeof v === 'object')
-        ? message : null;
-
-    default:
-      return message;
+  const schema = INBOUND_SCHEMA[message.type];
+  if (!schema) return message;
+  if (schema.idNullable && (message.id === undefined || message.id === null)) {
+    return message;
   }
+  let id = null;
+  if (schema.id) {
+    id = schema.id === 'signed' ? inboundSignedId(message.id) : inboundId(message.id);
+    if (id === null) return null;
+  }
+  const out = { ...message };
+  if (schema.id) out.id = id;
+  for (const [field, make] of Object.entries(schema.default ?? {})) {
+    if (out[field] === undefined || out[field] === null) out[field] = make();
+  }
+  for (const [field, clean] of Object.entries(schema.required ?? {})) {
+    const value = clean(out[field]);
+    if (value === null) return null;
+    out[field] = value;
+  }
+  for (const [field, clean] of Object.entries(schema.optional ?? {})) {
+    if (out[field] === undefined || out[field] === null) continue;
+    const value = clean(out[field]);
+    if (value === null) return null;
+    out[field] = value;
+  }
+  for (const [field, clean] of Object.entries(schema.clamp ?? {})) {
+    if (out[field] === undefined) continue;
+    const value = clean(out[field]);
+    if (value === null) return null;
+    out[field] = value;
+  }
+  for (const field of schema.drop ?? []) {
+    if (out[field] === undefined) continue;
+    const value = inboundAmount(out[field], 0, MAX_INBOUND_PX);
+    if (value === null) delete out[field];
+    else out[field] = value;
+  }
+  for (const field of schema.ref ?? []) {
+    if (out[field] === undefined || out[field] === null) continue;
+    const value = inboundId(out[field]);
+    if (value === null) return null;
+    out[field] = value;
+  }
+  for (const field of schema.ids ?? []) {
+    if (out[field] === undefined || out[field] === null) continue;
+    if (!Array.isArray(out[field])) return null;
+    const ids = out[field].map(inboundId);
+    if (ids.includes(null)) return null;
+    out[field] = ids;
+  }
+  for (const [field, clean] of Object.entries(schema.rows ?? {})) {
+    if (Array.isArray(out[field])) {
+      out[field] = out[field].map(clean).filter((row) => row !== null);
+    }
+  }
+  return schema.notification ? inboundNotification(out) : out;
 }
 
 /* ------------------------------------------------------------------------
