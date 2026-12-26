@@ -27,6 +27,8 @@ pub const SCREENSHOT_MAX_AGE_NS: i64 = 300_000_000_000i64
 pub const SCREENSHOT_REAP_INTERVAL_MS: u64 = 60_000u64
 pub const MAX_CLIPBOARD_BYTES: u64 = 4_194_304u64
 pub const RESTORE_STATE_REL_PATH: str = "viewport/screencast-restore.json"
+pub const PW_NODE_ID_MAX_CHECKS: u32 = 10u32
+pub const PW_NODE_ID_POLL_MS: u32 = 1u32
 /// Maximum SNI IconPixmap entries accepted for a single tray item.
 pub const MAX_PIXMAP_COUNT: u64 = 16u64
 /// Maximum accepted width or height for an SNI IconPixmap entry.
@@ -3403,10 +3405,16 @@ priv fn open_pw_stream_for_source(
     }
     let pw_node: u32 = 0u32
     if stream_opt is .Some(st) {
-        for _ in 0..50 {
+        // Bounded short readiness polling: one immediate check plus at most
+        // PW_NODE_ID_MAX_CHECKS - 1 one-millisecond sleeps instead of a
+        // 500ms blocking spin so the compositor loop is never stalled.
+        let checks_done: u32 = 0u32
+        while pw_node == 0u32 && checks_done < PW_NODE_ID_MAX_CHECKS {
+            if checks_done > 0u32 {
+                artery.sys.ArterySys.sleep_ms(PW_NODE_ID_POLL_MS)
+            }
             pw_node = artery.services.ArteryPwSys.video_node_id(st.handle)
-            if pw_node != 0u32 { break }
-            artery.sys.ArterySys.sleep_ms(10u32)
+            checks_done += 1u32
         }
         if pw_node != 0u32 {
             st.node_id = pw_node
@@ -3419,8 +3427,11 @@ priv fn open_pw_stream_for_source(
             rt.dbus_state.stream_cursor_modes.insert(pw_node, cursor_mode)
             rt.dbus_state.pw_streams.push(st)
         } else {
+            artery.sys.log_err("screencast: PipeWire video_node_id stayed 0 after $checks_done short checks; dropping stream for ${src.target_name}")
             st.destroy()
         }
+    } else {
+        artery.sys.log_err("screencast: failed to create PipeWire stream for ${src.target_name}")
     }
     pw_node
 }
@@ -3495,6 +3506,21 @@ priv fn encode_zones_entries(mut results: artery_dbus.TlvEncoder, zone_set: u32,
 // org.freedesktop.impl.portal.ScreenCast (v4)
 // ---------------------------------------------------------------------------
 
+priv fn normalize_cursor_mode(cm: u32) -> u32 {
+    if cm == artery.services.CURSOR_MODE_HIDDEN
+        || cm == artery.services.CURSOR_MODE_EMBEDDED
+        || cm == artery.services.CURSOR_MODE_METADATA
+    {
+        cm
+    } else {
+        artery.services.CURSOR_MODE_EMBEDDED
+    }
+}
+
+priv fn normalize_persist_mode(pm: u32) -> u32 {
+    if pm == 1u32 || pm == 2u32 { pm } else { 0u32 }
+}
+
 priv fn finish_screencast_start(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -3514,6 +3540,11 @@ priv fn finish_screencast_start(
             return
         }
     }
+    if cs.started {
+        artery.sys.log_err("portal screencast: refusing to start already-started session $sess_path")
+        reply_portal_result_raw(dc, dest, serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        return
+    }
     let pw_node = open_pw_stream_for_source(mut rt, sess_path, src, cs.cursor_mode)
     if pw_node == 0u32 {
         reply_portal_result_raw(dc, dest, serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
@@ -3528,9 +3559,10 @@ priv fn finish_screencast_start(
 
     let results = artery_dbus.TlvEncoder.new()
     push_streams_entry(mut results, pw_node, src)
-    push_dict_u32(mut results, "persist_mode", cs.persist_mode)
+    let persist_mode = normalize_persist_mode(cs.persist_mode)
+    push_dict_u32(mut results, "persist_mode", persist_mode)
 
-    if cs.persist_mode != 0u32 {
+    if persist_mode == 1u32 || persist_mode == 2u32 {
         let token = if restored && !restored_token.is_empty() {
             restored_token.clone()
         } else {
@@ -3631,9 +3663,9 @@ priv fn finish_consent_pick(
             )
             match res {
                 .Ok((_, code, granted, clip_on)) => {
-                    let eff_clip = rt.dbus_state.clipboard_portal.grant_session(pk.sess_path, clip_on)
                     let out = artery_dbus.TlvEncoder.new()
                     if code == artery.services.PORTAL_RESPONSE_SUCCESS {
+                        let eff_clip = rt.dbus_state.clipboard_portal.grant_session(pk.sess_path, clip_on)
                         push_dict_u32(mut out, "devices", granted)
                         push_dict_bool(mut out, "clipboard_enabled", eff_clip)
                         if chosen_src is .Some(src) {
@@ -3686,9 +3718,9 @@ priv fn finish_consent_pick(
             state.needs_render = true
             match rt.dbus_state.input_capture.resolve_consent(pk.req_path, allow, user_devices, clip_allowed) {
                 .Ok((_, code, caps, clip_on)) => {
-                    let eff_clip = rt.dbus_state.clipboard_portal.grant_session(pk.sess_path, clip_on)
                     let out = artery_dbus.TlvEncoder.new()
                     if code == artery.services.PORTAL_RESPONSE_SUCCESS {
+                        let eff_clip = rt.dbus_state.clipboard_portal.grant_session(pk.sess_path, clip_on)
                         push_dict_u32(mut out, "capabilities", caps)
                         push_dict_bool(mut out, "clipboard_enabled", eff_clip)
                         if pk.kind is .InputCapture {
@@ -3865,8 +3897,12 @@ priv fn handle_portal_screencast(
         let _req = tlv_read_str(mut d) ?? ""
         let sess_path = tlv_read_str(mut d) ?? ""
         let app_id = tlv_read_str(mut d) ?? ""
-        if !rt.dbus_state.cast_sessions.contains_str(sess_path)
-            && rt.dbus_state.cast_sessions.len() >= artery.services.MAX_CAST_SESSIONS
+        if rt.dbus_state.cast_sessions.contains_str(sess_path) {
+            artery.sys.log_err("portal screencast: CreateSession refused (duplicate sess=$sess_path)")
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            return
+        }
+        if rt.dbus_state.cast_sessions.len() >= artery.services.MAX_CAST_SESSIONS
         {
             artery.sys.log_err("portal screencast: CreateSession refused (MAX_CAST_SESSIONS reached)")
             reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
@@ -3902,7 +3938,7 @@ priv fn handle_portal_screencast(
                 source_types = try { d.read_u32()? } catch { std.Malformed { .. } => 1u32 }
             } else if k == "cursor_mode" && (vsig == "u" || vsig == "i") {
                 let cm = try { d.read_u32()? } catch { std.Malformed { .. } => artery.services.CURSOR_MODE_EMBEDDED }
-                cursor_mode = if (cm & artery.services.AVAILABLE_CURSOR_MODES) != 0u32 { cm } else { artery.services.CURSOR_MODE_EMBEDDED }
+                cursor_mode = normalize_cursor_mode(cm)
             } else if k == "multiple" && vsig == "b" {
                 multiple = try { d.read_bool()? } catch { std.Malformed { .. } => false }
             } else if k == "persist_mode" && (vsig == "u" || vsig == "i") {
@@ -3956,6 +3992,11 @@ priv fn handle_portal_screencast(
                 return
             }
         }
+        if cs.started {
+            artery.sys.log_err("portal screencast: SelectSources refused (session already started sess=$sess_path)")
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            return
+        }
         cs.source_types = source_types
         cs.cursor_mode = cursor_mode
         cs.multiple = multiple
@@ -3984,6 +4025,11 @@ priv fn handle_portal_screencast(
                 reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
                 return
             }
+        }
+        if cs.started {
+            artery.sys.log_err("portal screencast: Start refused (session already started sess=$sess_path)")
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            return
         }
 
         // Try saved restore token first.
@@ -4817,9 +4863,9 @@ priv fn handle_portal_input_capture(
         if rt.dbus_state.unsafe_no_consent && rt.shell_surface_id == 0u64 {
             match rt.dbus_state.input_capture.resolve_consent(pk.req_path, true, consent.capabilities, consent.clipboard_requested) {
                 .Ok((_, code, caps, clip_on)) => {
-                    let eff_clip = rt.dbus_state.clipboard_portal.grant_session(pk.sess_path, clip_on)
                     let out = artery_dbus.TlvEncoder.new()
                     if code == artery.services.PORTAL_RESPONSE_SUCCESS {
+                        let eff_clip = rt.dbus_state.clipboard_portal.grant_session(pk.sess_path, clip_on)
                         push_dict_u32(mut out, "capabilities", caps)
                         push_dict_bool(mut out, "clipboard_enabled", eff_clip)
                         if is_create {
@@ -5741,17 +5787,28 @@ pub fn handle_service_ipc(
         if rt.dbus_state.pending_pick.is_some() {
             let pk_opt = std.mem.replace(mut rt.dbus_state.pending_pick, .None)
             let .Some(pk) = pk_opt else { return }
-            let n = pk.sources.len().to_u32()
-            let idx = (req.index ?? req.selected ?? pk.selected.to_u64()).to_u32()
+            let source_count = pk.sources.len()
+            let requested_idx: u64 = match req.index {
+                .Some(v) => v
+                .None => match req.selected {
+                    .Some(v) => v
+                    .None => pk.selected.to_u64()
+                }
+            }
             let allow = req.allow ?? true
+            if allow && source_count > 0u64 && requested_idx >= source_count {
+                artery.sys.log_err("screencast.pick.select: rejected out-of-range index $requested_idx (sources=$source_count)")
+                rt.dbus_state.pending_pick = .Some(pk)
+                return
+            }
             state.ipc.broadcast(std.json.encode(IdEventMsg { kind: "screencast.pick.done", id: pk.id }), false)
             state.needs_render = true
             if rt.dbus_session is .Some(dc) {
                 let _ = provide { std.mem.Arena } {
-                    if !allow || n == 0u32 {
+                    if !allow || source_count == 0u64 {
                         reply_portal_result_raw(dc, pk.sender, pk.serial, artery.services.PORTAL_RESPONSE_CANCELLED, artery_dbus.TlvEncoder.new())
                     } else {
-                        let sel_idx = if idx < n { idx.to_u64() } else { 0u64 }
+                        let sel_idx = requested_idx
                         let chosen = pk.sources[sel_idx].clone()
                         finish_screencast_start(
                             mut rt, mut state, dc,
@@ -5765,8 +5822,28 @@ pub fn handle_service_ipc(
             return
         }
         if !rt.dbus_state.pending_consent_picks.is_empty() {
-            let req_id = raw_id_u64(req.id).map { move v => v.to_u32() }
             let allow = req.allow ?? true
+            let req_id: Option<u32> = if req.id.is_empty() {
+                .None
+            } else {
+                match raw_id_u64(req.id) {
+                    .Some(v) => {
+                        if v > 4_294_967_295u64 {
+                            artery.sys.log_err("screencast.pick.select: rejected out-of-range req.id=$v")
+                            return
+                        }
+                        .Some(v.to_u32())
+                    }
+                    .None => {
+                        artery.sys.log_err("screencast.pick.select: rejected malformed non-empty req.id=${req.id}")
+                        return
+                    }
+                }
+            }
+            let sel_opt: Option<u64> = match req.index {
+                .Some(v) => .Some(v)
+                .None => req.selected
+            }
             let found: Option<u64> = .None
             for i in 0..rt.dbus_state.pending_consent_picks.len() {
                 if req_id is .Some(rid) {
@@ -5780,9 +5857,24 @@ pub fn handle_service_ipc(
                 }
             }
             if found is .Some(fi) {
+                let pick_source_count = rt.dbus_state.pending_consent_picks[fi].sources.len()
+                if sel_opt is .Some(raw_idx) {
+                    if raw_idx > 4_294_967_295u64 {
+                        artery.sys.log_err("screencast.pick.select: rejected out-of-range consent index $raw_idx")
+                        return
+                    }
+                    if pick_source_count == 0u64 {
+                        if raw_idx > 0u64 {
+                            artery.sys.log_err("screencast.pick.select: rejected out-of-range consent index $raw_idx (sources=0)")
+                            return
+                        }
+                    } else if raw_idx >= pick_source_count {
+                        artery.sys.log_err("screencast.pick.select: rejected out-of-range consent index $raw_idx (sources=$pick_source_count)")
+                        return
+                    }
+                }
                 let pk = try { rt.dbus_state.pending_consent_picks.remove(fi)? } catch { std.NotFound { .. } => return }
-                if req.index is .Some(si) { pk.selected = si.to_u32() }
-                else if req.selected is .Some(si2) { pk.selected = si2.to_u32() }
+                if sel_opt is .Some(raw_idx) { pk.selected = raw_idx.to_u32() }
                 if rt.dbus_session is .Some(dc) {
                     let devs = pk.devices
                     let clip = pk.clipboard_requested
@@ -7919,4 +8011,377 @@ test "input capture ConnectToEIS normalizes negative zones and rolls back on rep
         rt.event_loop.destroy()
         rt.display.destroy()
     }
+}
+
+priv fn test_sc_portal_msg(member: str, serial: u32, sender: str, body: artery_dbus.TlvEncoder) -> artery_dbus.DbusMessage {
+    artery_dbus.DbusMessage {
+        kind: 1u32,
+        serial,
+        reply_serial: 0u32,
+        sender: sender.clone(),
+        path: "/org/freedesktop/portal/desktop",
+        iface: "org.freedesktop.impl.portal.ScreenCast",
+        member: member.clone(),
+        error_name: "",
+        body: body.buf.view_of().to_vec(),
+        fds: [],
+    }
+}
+
+priv fn test_sc_select_body(sess: str, cursor_mode: u32, types: u32) -> artery_dbus.TlvEncoder {
+    let opts = artery_dbus.TlvEncoder.new()
+    let kt = artery_dbus.TlvEncoder.new(); kt.push_str("types")
+    let vt = artery_dbus.TlvEncoder.new(); vt.push_variant_u32(types)
+    opts.push_dict_entry(kt, vt)
+    let kc = artery_dbus.TlvEncoder.new(); kc.push_str("cursor_mode")
+    let vc = artery_dbus.TlvEncoder.new(); vc.push_variant_u32(cursor_mode)
+    opts.push_dict_entry(kc, vc)
+    let b = artery_dbus.TlvEncoder.new()
+    b.push_str("/req/sc_select")
+    b.push_str(sess)
+    b.push_str("org.test.SC")
+    b.push_array("{sv}", opts)
+    b
+}
+
+priv fn test_new_artery_runtime(socket_name: str, label: str) -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", label, "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: socket_name.clone(),
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+test "screencast lifecycle rejects duplicate sessions, started SelectSources, started Start, and multi-bit cursor masks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let rt = test_new_artery_runtime("wayland-sc-guard-test", "SC Guard Test Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        let sender = ":1.44"
+        rt.dbus_state.frontend_owner = sender.clone()
+        rt.shell_surface_id = 77u64
+        let dc = artery_dbus.DbusConn.open_session()?
+
+        let c1 = artery_dbus.TlvEncoder.new()
+        c1.push_str("/req/sc_create")
+        c1.push_str("/sess/sc_guard")
+        c1.push_str("org.test.SC")
+        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("CreateSession", 901u32, sender.clone(), c1))
+        assert rt.dbus_state.cast_sessions.contains_str("/sess/sc_guard")
+        if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
+            assert cs.app_id == "org.test.SC"
+            assert !cs.started
+        } else {
+            assert false
+        }
+
+        // Duplicate CreateSession must be refused without overwriting the live session.
+        let c2 = artery_dbus.TlvEncoder.new()
+        c2.push_str("/req/sc_create_dup")
+        c2.push_str("/sess/sc_guard")
+        c2.push_str("org.evil.Other")
+        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("CreateSession", 902u32, sender.clone(), c2))
+        assert rt.dbus_state.cast_sessions.len() == 1u64
+        if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
+            assert cs.app_id == "org.test.SC"
+        } else {
+            assert false
+        }
+
+        // Multi-bit cursor masks (7 = HIDDEN|EMBEDDED|METADATA, 3 = HIDDEN|EMBEDDED) clamp to EMBEDDED.
+        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("SelectSources", 903u32, sender.clone(), test_sc_select_body("/sess/sc_guard", 7u32, artery.services.SOURCE_MONITOR)))
+        if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
+            assert cs.cursor_mode == artery.services.CURSOR_MODE_EMBEDDED
+        } else {
+            assert false
+        }
+        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("SelectSources", 904u32, sender.clone(), test_sc_select_body("/sess/sc_guard", artery.services.CURSOR_MODE_METADATA, artery.services.SOURCE_MONITOR)))
+        if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
+            assert cs.cursor_mode == artery.services.CURSOR_MODE_METADATA
+        } else {
+            assert false
+        }
+        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("SelectSources", 905u32, sender.clone(), test_sc_select_body("/sess/sc_guard", 3u32, artery.services.SOURCE_MONITOR)))
+        if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
+            assert cs.cursor_mode == artery.services.CURSOR_MODE_EMBEDDED
+        } else {
+            assert false
+        }
+        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("SelectSources", 906u32, sender.clone(), test_sc_select_body("/sess/sc_guard", artery.services.CURSOR_MODE_HIDDEN, artery.services.SOURCE_MONITOR)))
+        if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
+            assert cs.cursor_mode == artery.services.CURSOR_MODE_HIDDEN
+        } else {
+            assert false
+        }
+
+        // SelectSources on a started session is rejected without mutating it.
+        if rt.dbus_state.cast_sessions.get_cloned("/sess/sc_guard") is .Some(cs) {
+            cs.started = true
+            cs.source_types = artery.services.SOURCE_MONITOR
+            cs.cursor_mode = artery.services.CURSOR_MODE_EMBEDDED
+            rt.dbus_state.cast_sessions.insert("/sess/sc_guard", cs)
+        }
+        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("SelectSources", 907u32, sender.clone(), test_sc_select_body("/sess/sc_guard", artery.services.CURSOR_MODE_METADATA, artery.services.SOURCE_WINDOW)))
+        if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
+            assert cs.started
+            assert cs.source_types == artery.services.SOURCE_MONITOR
+            assert cs.cursor_mode == artery.services.CURSOR_MODE_EMBEDDED
+        } else {
+            assert false
+        }
+
+        // Start on an already-started session is rejected before opening a picker or stream.
+        let sb = artery_dbus.TlvEncoder.new()
+        sb.push_str("/req/sc_start")
+        sb.push_str("/sess/sc_guard")
+        sb.push_str("org.test.SC")
+        handle_portal_screencast(mut rt, mut state, dc, test_sc_portal_msg("Start", 908u32, sender.clone(), sb))
+        assert rt.dbus_state.pending_pick is .None
+        assert rt.dbus_state.pending_consent_picks.is_empty()
+        assert rt.dbus_state.pw_streams.is_empty()
+        if rt.dbus_state.cast_sessions.get_view("/sess/sc_guard") is .Some(cs) {
+            assert cs.started
+        } else {
+            assert false
+        }
+
+        cleanup_dbus_resources(mut rt.dbus_state)
+        dc.close()
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "persist_mode validation only accepts 1 or 2 and cursor_mode accepts single valid bits" {
+    assert normalize_persist_mode(0u32) == 0u32
+    assert normalize_persist_mode(1u32) == 1u32
+    assert normalize_persist_mode(2u32) == 2u32
+    assert normalize_persist_mode(3u32) == 0u32
+    assert normalize_persist_mode(42u32) == 0u32
+    assert normalize_persist_mode(4_294_967_295u32) == 0u32
+
+    assert normalize_cursor_mode(0u32) == artery.services.CURSOR_MODE_EMBEDDED
+    assert normalize_cursor_mode(artery.services.CURSOR_MODE_HIDDEN) == artery.services.CURSOR_MODE_HIDDEN
+    assert normalize_cursor_mode(artery.services.CURSOR_MODE_EMBEDDED) == artery.services.CURSOR_MODE_EMBEDDED
+    assert normalize_cursor_mode(artery.services.CURSOR_MODE_METADATA) == artery.services.CURSOR_MODE_METADATA
+    assert normalize_cursor_mode(7u32) == artery.services.CURSOR_MODE_EMBEDDED
+    assert normalize_cursor_mode(6u32) == artery.services.CURSOR_MODE_EMBEDDED
+    assert normalize_cursor_mode(3u32) == artery.services.CURSOR_MODE_EMBEDDED
+    assert normalize_cursor_mode(5u32) == artery.services.CURSOR_MODE_EMBEDDED
+}
+
+test "finish_consent_pick does not grant clipboard session when consent code is not success" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let rt = test_new_artery_runtime("wayland-clip-gate-test", "Clip Gate Test Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        let sender = ":1.71"
+        let dc = artery_dbus.DbusConn.open_session()?
+
+        // RemoteDesktop: denied consent leaves the clipboard session requested but not started/granted.
+        rt.dbus_state.rd_portal.shell_live = true
+        assert rt.dbus_state.rd_portal.create_session("/sess/rd_clip", "org.test.Clip", sender.clone(), true) is .Ok(())
+        assert rt.dbus_state.rd_portal.select_devices("/sess/rd_clip", artery.services.DEVICE_POINTER) is .Ok(())
+        assert rt.dbus_state.rd_portal.request_clipboard("/sess/rd_clip")
+        assert rt.dbus_state.clipboard_portal.request_clipboard("/sess/rd_clip")
+        assert rt.dbus_state.rd_portal.request_start("/req/rd_clip", "/sess/rd_clip", "org.test.Clip") is .Ok(_)
+        let pk_rd = PendingConsentPick {
+            id: 21u32,
+            kind: .RemoteDesktop,
+            req_path: "/req/rd_clip",
+            sess_path: "/sess/rd_clip",
+            app_id: "org.test.Clip",
+            sender: sender.clone(),
+            serial: 951u32,
+            devices: artery.services.DEVICE_POINTER,
+            clipboard_requested: true,
+            sources: [],
+            selected: 0u32,
+            shortcuts: [],
+        }
+        finish_consent_pick(mut rt, mut state, dc, pk_rd, false, artery.services.DEVICE_POINTER, true, .None)
+        if rt.dbus_state.clipboard_portal.sessions.get_view("/sess/rd_clip") is .Some(e) {
+            assert e.requested
+            assert !e.started
+            assert !e.enabled
+        } else {
+            assert false
+        }
+
+        // RemoteDesktop control: successful consent still grants clipboard.
+        assert rt.dbus_state.rd_portal.create_session("/sess/rd_clip_ok", "org.test.Clip", sender.clone(), true) is .Ok(())
+        assert rt.dbus_state.rd_portal.select_devices("/sess/rd_clip_ok", artery.services.DEVICE_POINTER) is .Ok(())
+        assert rt.dbus_state.rd_portal.request_clipboard("/sess/rd_clip_ok")
+        assert rt.dbus_state.clipboard_portal.request_clipboard("/sess/rd_clip_ok")
+        assert rt.dbus_state.rd_portal.request_start("/req/rd_clip_ok", "/sess/rd_clip_ok", "org.test.Clip") is .Ok(_)
+        let pk_rd_ok = PendingConsentPick {
+            id: 22u32,
+            kind: .RemoteDesktop,
+            req_path: "/req/rd_clip_ok",
+            sess_path: "/sess/rd_clip_ok",
+            app_id: "org.test.Clip",
+            sender: sender.clone(),
+            serial: 952u32,
+            devices: artery.services.DEVICE_POINTER,
+            clipboard_requested: true,
+            sources: [],
+            selected: 0u32,
+            shortcuts: [],
+        }
+        finish_consent_pick(mut rt, mut state, dc, pk_rd_ok, true, artery.services.DEVICE_POINTER, true, .None)
+        if rt.dbus_state.clipboard_portal.sessions.get_view("/sess/rd_clip_ok") is .Some(e) {
+            assert e.requested
+            assert e.started
+            assert e.enabled
+        } else {
+            assert false
+        }
+
+        // InputCapture: denied consent likewise must not call grant_session.
+        rt.dbus_state.input_capture.shell_live = true
+        assert rt.dbus_state.input_capture.create_session2("/sess/ic_clip", "org.test.Clip", sender.clone()) is .Ok(_)
+        assert rt.dbus_state.input_capture.request_clipboard("/sess/ic_clip")
+        assert rt.dbus_state.clipboard_portal.request_clipboard("/sess/ic_clip")
+        assert rt.dbus_state.input_capture.request_start("/req/ic_clip", "/sess/ic_clip", "org.test.Clip", artery.services.IC_SUPPORTED_CAPS) is .Ok(_)
+        let pk_ic = PendingConsentPick {
+            id: 23u32,
+            kind: .InputCapture,
+            req_path: "/req/ic_clip",
+            sess_path: "/sess/ic_clip",
+            app_id: "org.test.Clip",
+            sender: sender.clone(),
+            serial: 953u32,
+            devices: artery.services.IC_SUPPORTED_CAPS,
+            clipboard_requested: true,
+            sources: [],
+            selected: 0u32,
+            shortcuts: [],
+        }
+        finish_consent_pick(mut rt, mut state, dc, pk_ic, false, artery.services.IC_SUPPORTED_CAPS, true, .None)
+        if rt.dbus_state.clipboard_portal.sessions.get_view("/sess/ic_clip") is .Some(e) {
+            assert e.requested
+            assert !e.started
+            assert !e.enabled
+        } else {
+            assert false
+        }
+
+        cleanup_dbus_resources(mut rt.dbus_state)
+        dc.close()
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "screencast.pick.select rejects out-of-range u64 indices and malformed non-empty req.id" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let rt = test_new_artery_runtime("wayland-pick-ipc-test", "Pick IPC Test Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+
+        let picksrc: Vec<PickSource> = [
+            PickSource {
+                kind: "output", label: "DP-1", detail: "1920x1080",
+                source_type: artery.services.SOURCE_MONITOR, target_name: "DP-1",
+                view_id: 0u32, src_x: 0i32, src_y: 0i32, width: 1920u32, height: 1080u32,
+            },
+            PickSource {
+                kind: "window", label: "Terminal", detail: "foot",
+                source_type: artery.services.SOURCE_WINDOW, target_name: "foot",
+                view_id: 1u32, src_x: 10i32, src_y: 20i32, width: 800u32, height: 600u32,
+            },
+        ]
+        rt.dbus_state.pending_pick = .Some(PendingScreencastPick {
+            id: 77u32,
+            req_path: "/req/pick_sel",
+            sess_path: "/sess/pick_sel",
+            sender: ":1.91",
+            serial: 957u32,
+            sources: picksrc,
+            selected: 0u32,
+        })
+
+        // Values wrapping mod 2^32 to 0 must be rejected, leaving the pick intact.
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"screencast.pick.select\",\"index\":4294967296,\"allow\":true}")
+        if rt.dbus_state.pending_pick is .Some(pk) {
+            assert pk.id == 77u32
+            assert pk.selected == 0u32
+        } else {
+            assert false
+        }
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"screencast.pick.select\",\"selected\":4294967296,\"allow\":true}")
+        assert rt.dbus_state.pending_pick is .Some(_)
+        // Boundary index == source count is out of range and rejected as well.
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"screencast.pick.select\",\"index\":2,\"allow\":true}")
+        assert rt.dbus_state.pending_pick is .Some(_)
+        rt.dbus_state.pending_pick = .None
+
+        let csources: Vec<PickSource> = [
+            PickSource {
+                kind: "output", label: "DP-1", detail: "1920x1080",
+                source_type: artery.services.SOURCE_MONITOR, target_name: "DP-1",
+                view_id: 0u32, src_x: 0i32, src_y: 0i32, width: 1920u32, height: 1080u32,
+            },
+            PickSource {
+                kind: "window", label: "Editor", detail: "code",
+                source_type: artery.services.SOURCE_WINDOW, target_name: "code",
+                view_id: 2u32, src_x: 40i32, src_y: 50i32, width: 1024u32, height: 768u32,
+            },
+        ]
+        rt.dbus_state.pending_consent_picks.push(PendingConsentPick {
+            id: 5u32,
+            kind: .RemoteDesktop,
+            req_path: "/req/consent_sel",
+            sess_path: "/sess/consent_sel",
+            app_id: "org.test.Clip",
+            sender: ":1.91",
+            serial: 958u32,
+            devices: artery.services.DEVICE_POINTER,
+            clipboard_requested: false,
+            sources: csources,
+            selected: 0u32,
+            shortcuts: [],
+        })
+
+        // Non-empty malformed req.id must not fall through to pick 0.
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"screencast.pick.select\",\"id\":\"garbage\",\"allow\":false}")
+        assert rt.dbus_state.pending_consent_picks.len() == 1u64
+        // Out-of-range id that would wrap to the pick id (2^32 + 5) must be rejected.
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"screencast.pick.select\",\"id\":4294967301,\"allow\":false}")
+        assert rt.dbus_state.pending_consent_picks.len() == 1u64
+        // Out-of-range index/selected values must be rejected instead of wrapping to 0.
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"screencast.pick.select\",\"id\":5,\"index\":4294967296,\"allow\":false}")
+        assert rt.dbus_state.pending_consent_picks.len() == 1u64
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"screencast.pick.select\",\"id\":5,\"selected\":4294967296,\"allow\":false}")
+        assert rt.dbus_state.pending_consent_picks.len() == 1u64
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"screencast.pick.select\",\"id\":5,\"index\":2,\"allow\":false}")
+        assert rt.dbus_state.pending_consent_picks.len() == 1u64
+        assert rt.dbus_state.pending_consent_picks[0].selected == 0u32
+
+        // Legacy request with no id still matches the first pending consent pick.
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"screencast.pick.select\",\"allow\":false}")
+        assert rt.dbus_state.pending_consent_picks.is_empty()
+
+        cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "open_pw_stream_for_source readiness polling bound stays short" {
+    // Direct PipeWire stream creation traps in the headless unit-test environment,
+    // so assert the configured bound documented by the constants stays well below
+    // the old 500ms blocking spin.
+    assert ((PW_NODE_ID_MAX_CHECKS - 1u32) * PW_NODE_ID_POLL_MS) <= 20u32
 }
