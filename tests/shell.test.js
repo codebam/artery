@@ -6040,9 +6040,8 @@ if (mode === 'scrolling') {
  * states: apply once when selected, clear before it is taken away or replaced,
  * options passed through untouched, the per-output override, and registration
  * refusing the several ways a user script can be wrong so a bad script cannot
- * take the desktop down with it. Guarded like the widget block: if the shell
- * has not landed the API every check below fails without throwing, so the rest
- * of the suite still runs.
+ * take the desktop down with it. If the shell has not landed the API every
+ * check below fails without throwing, so the rest of the suite still runs.
  * --------------------------------------------------------------------- */
 
 {
@@ -9486,7 +9485,7 @@ if (mode === 'scrolling') {
 
   /* A malformed message is data, not a script: no `type` to dispatch on is a
      message to drop, not a TypeError to raise into the page. */
-  threw = null;
+  let threw = null;
   try {
     for (const fn of windowListeners.viewport ?? []) fn({ detail: { nope: 1 } });
     for (const fn of windowListeners.viewport ?? []) fn({ detail: null });
