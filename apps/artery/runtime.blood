@@ -6846,10 +6846,26 @@ pub fn ArteryRuntime.hide_cursor_for_idle(mut rt: ArteryRuntime, mut state: arte
     }
 }
 
-pub fn ArteryRuntime.start_shell_watch(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, url: str) needs { artery.sys.ArterySys, vein.loop.VeinLoopSys } {
+priv fn shell_watch_dir_for_url(url: str) -> str {
     let raw_path = if url.starts_with("file://") { url[7..].clone() } else { url.clone() }
-    let slash = raw_path.rfind("/") catch { NotFound => raw_path.len() }
-    let watch_dir = if slash > 0 && slash < raw_path.len() { raw_path[0..slash].clone() } else { raw_path.clone() }
+    let n = raw_path.len()
+    let q = raw_path.find("?") catch { NotFound => n }
+    let h = raw_path.find("#") catch { NotFound => n }
+    let end = if q < h { q } else { h }
+    let clean_path = raw_path[0..end].clone()
+    let slash = clean_path.rfind("/") catch { NotFound => clean_path.len() }
+    if slash > 0u64 && slash < clean_path.len() { clean_path[0..slash].clone() } else { clean_path }
+}
+
+pub fn ArteryRuntime.start_shell_watch(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, url: str) needs { artery.sys.ArterySys, vein.loop.VeinLoopSys } {
+    if state.shell.watch_fd >= 0i32 {
+        let _ = rt.event_loop.del_fd(state.shell.watch_fd) catch { _ => () }
+        let _ = artery.sys.ArterySys.fd_close(state.shell.watch_fd)
+    }
+    state.shell.watch_fd = -1i32
+    rt.shell_watch_tok = 0u64
+
+    let watch_dir = shell_watch_dir_for_url(url)
     let ifd = artery.sys.ArterySys.inotify_init()
     if ifd < 0 {
         return
@@ -6862,10 +6878,17 @@ pub fn ArteryRuntime.start_shell_watch(mut rt: ArteryRuntime, mut state: artery.
         let _ = artery.sys.ArterySys.fd_close(ifd)
         return
     }
-    state.shell.watch_fd = ifd
-    rt.shell_watch_tok = rt.event_loop.register_fd(ifd, vein.loop.MASK_IN) catch {
+    let tok = rt.event_loop.register_fd(ifd, vein.loop.MASK_IN) catch {
         _ => 0u64
     }
+    if tok == 0u64 {
+        let _ = artery.sys.ArterySys.fd_close(ifd)
+        state.shell.watch_fd = -1i32
+        rt.shell_watch_tok = 0u64
+        return
+    }
+    state.shell.watch_fd = ifd
+    rt.shell_watch_tok = tok
     artery.sys.log_err("watching 1 directory for shell changes; a save reloads the desktop")
 }
 
@@ -6876,6 +6899,8 @@ pub fn ArteryRuntime.spawn_shell_if_configured(
     ipc_socket: str,
     runtime_dir: str
 ) -> bool needs { artery.sys.ArterySys } {
+    state.shell.child_pid = -1i32
+    state.ipc.shell_pid = -1i32
     if shell_bin.is_empty() {
         return false
     }
@@ -6934,6 +6959,20 @@ priv fn reap_xwayland_child(pid: i32) needs { vein.xwayland.VeinXwaylandSys } {
         let _ = vein.xwayland.VeinXwaylandSys.kill(pid, 9i32)
         let _ = vein.xwayland.VeinXwaylandSys.waitpid(pid, 0i32, mut status)
     }
+}
+
+priv fn parse_xwayland_display_num(raw: [u8]) -> Option<str> {
+    let trimmed = std.bytes.trim_ascii(raw)
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    for b in trimmed {
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    let s = std.text.from_utf8_slice(trimmed) catch { std.Malformed { .. } => return .None }
+    .Some(s)
 }
 
 pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, vein.loop.VeinLoopSys, artery.sys.ArterySys, std.sys.Env } {
@@ -7069,7 +7108,13 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
         return
     }
     let len = std.num.max(got_n.to_i64(), 0i64).to_u64()
-    let display_num = std.text.from_utf8_slice(dbuf.view_of()[0..len]) ?? "0"
+    let .Some(display_num) = parse_xwayland_display_num(dbuf.view_of()[0..len]) else {
+        vein.xwayland.VeinXwaylandSys.close_fd(wm_parent)
+        rt.xw.xw_client_id = 0u64
+        rt.handlers.selection.xw_client_id = 0u64
+        reap_xwayland_child(pid)
+        return
+    }
     let disp_name = ":$display_num"
     let x11_conn = vein.xwayland.X11Wm.connect_with_xsettings(wm_parent, rt.xw.client_scale, rt.xw.publish_xsettings)
     if x11_conn is .None {
@@ -7111,15 +7156,36 @@ pub fn ArteryRuntime.try_connect_dbus(mut rt: ArteryRuntime) needs { artery_dbus
     if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .None {
         return
     }
+    if rt.dbus_session is .Some(old_copy) {
+        let old_conn = old_copy
+        let old_fd = old_conn.unix_fd()
+        if old_fd >= 0i32 {
+            let _ = rt.event_loop.del_fd(old_fd) catch { _ => () }
+        }
+        old_conn.close()
+    }
+    rt.dbus_session = .None
+    rt.dbus_tok = 0u64
+
     let conn = artery_dbus.DbusConn.open_session() catch {
         _ => return
     }
     let dfd = conn.unix_fd()
-    if dfd >= 0 {
-        rt.dbus_tok = rt.event_loop.register_fd(dfd, vein.loop.MASK_IN) catch {
-            _ => 0u64
-        }
+    if dfd < 0i32 {
+        let dead = conn
+        dead.close()
+        return
     }
+    let tok = rt.event_loop.register_fd(dfd, vein.loop.MASK_IN) catch {
+        _ => 0u64
+    }
+    if tok == 0u64 {
+        let _ = rt.event_loop.del_fd(dfd) catch { _ => () }
+        let dead = conn
+        dead.close()
+        return
+    }
+    rt.dbus_tok = tok
     rt.dbus_session = .Some(move conn)
 }
 
@@ -15641,4 +15707,123 @@ test "ext session unlock suppresses broadcast during shell lock and restores X11
         rt.event_loop.destroy()
         rt.display.destroy()
     }
+}
+
+priv fn shell_dbus_test_runtime() -> ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    ArteryRuntime {
+        display,
+        socket_name: "wayland-test-shell-dbus",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn open_fd_count() -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/proc/self/fd") catch { std.sys.IoError { .. } => return 0u64 }
+    entries.len()
+}
+
+test "start_shell_watch strips query fragment and closes fds on reload and register failure" {
+    provide { artery.sys.ArterySys, vein.loop.VeinLoopSys, vein.VeinSys, vein.backend.VeinBackendSys, std.sys.SystemFs } {
+        let rt = shell_dbus_test_runtime()?
+        let state = artery.state.ArteryState.new(1920, 1080)
+
+        // "/tmp?reload=1#top" is not a directory; stripping query/fragment yields "/tmp".
+        rt.start_shell_watch(mut state, "file:///tmp?reload=1#top")
+        assert state.shell.watch_fd >= 0i32
+        assert rt.shell_watch_tok != 0u64
+
+        let n_before_reload = open_fd_count()
+        rt.start_shell_watch(mut state, "file:///tmp/shell.html#frag")
+        let n_after_reload = open_fd_count()
+        assert state.shell.watch_fd >= 0i32
+        assert rt.shell_watch_tok != 0u64
+        assert n_after_reload == n_before_reload
+
+        // Force epoll_ctl(ADD) to fail with EBADF; watch fd must be closed and state clean.
+        let saved_epfd = rt.event_loop.epfd
+        rt.event_loop.epfd = -1i32
+        let n_before_fail = open_fd_count()
+        rt.start_shell_watch(mut state, "file:///tmp/shell2.html")
+        let n_after_fail = open_fd_count()
+        assert state.shell.watch_fd == -1i32
+        assert rt.shell_watch_tok == 0u64
+        assert n_after_fail + 1u64 == n_before_fail
+        rt.start_shell_watch(mut state, "file:///tmp/shell3.html")
+        assert open_fd_count() == n_after_fail
+        assert state.shell.watch_fd == -1i32
+        assert rt.shell_watch_tok == 0u64
+        rt.event_loop.epfd = saved_epfd
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "spawn_shell_if_configured clears child_pid and shell_pid on failure" {
+    provide { artery.sys.ArterySys, vein.loop.VeinLoopSys, vein.VeinSys, vein.backend.VeinBackendSys } {
+        let rt = shell_dbus_test_runtime()?
+        let state = artery.state.ArteryState.new(1920, 1080)
+        state.shell.child_pid = 4242
+        state.ipc.shell_pid = 4242
+        let bad_bin = std.text.from_utf8_slice([47u8, 110u8, 111u8, 110u8, 101u8, 0u8]) ?? "invalid"
+        let ok = rt.spawn_shell_if_configured(mut state, bad_bin, "ipc.sock", "/run")
+        assert !ok
+        assert state.shell.child_pid <= 0i32
+        assert state.ipc.shell_pid <= 0i32
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "try_connect_dbus reconnect closes prior session and register failure drops conn" {
+    provide { artery.sys.ArterySys, artery_dbus.ArteryDbusSys, vein.loop.VeinLoopSys, vein.VeinSys, vein.backend.VeinBackendSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = shell_dbus_test_runtime()?
+        rt.try_connect_dbus()
+        rt.try_connect_dbus()
+        if rt.dbus_session.is_some() {
+            assert rt.dbus_tok != 0u64
+            let n_after_two = open_fd_count()
+            rt.try_connect_dbus()
+            assert rt.dbus_session is .Some(_)
+            assert rt.dbus_tok != 0u64
+            assert open_fd_count() == n_after_two
+
+            let saved_epfd = rt.event_loop.epfd
+            rt.event_loop.epfd = -1i32
+            rt.try_connect_dbus()
+            assert rt.dbus_tok == 0u64
+            assert rt.dbus_session is .None
+            rt.event_loop.epfd = saved_epfd
+        } else {
+            assert rt.dbus_tok == 0u64
+        }
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "shell watch url stripping and xwayland displayfd validation helpers" {
+    assert shell_watch_dir_for_url("file:///tmp/shell.html?x=1#frag") == "/tmp"
+    assert shell_watch_dir_for_url("file:///opt/desktop/index.html#frag?notquery") == "/opt/desktop"
+    assert shell_watch_dir_for_url("file:///tmp?reload=1") == "/tmp"
+    assert shell_watch_dir_for_url("file:///tmp/sub/index.html") == "/tmp/sub"
+
+    assert parse_xwayland_display_num([48u8, 10u8]) == .Some("0")
+    assert parse_xwayland_display_num([49u8, 50u8, 13u8, 10u8]) == .Some("12")
+    assert parse_xwayland_display_num([57u8, 32u8, 9u8, 10u8]) == .Some("9")
+    assert parse_xwayland_display_num([]) is .None
+    assert parse_xwayland_display_num([10u8, 32u8]) is .None
+    assert parse_xwayland_display_num([45u8, 49u8, 10u8]) is .None
+    assert parse_xwayland_display_num([49u8, 97u8, 10u8]) is .None
+    assert parse_xwayland_display_num([48u8, 59u8, 10u8]) is .None
+    assert parse_xwayland_display_num([255u8, 10u8]) is .None
 }
