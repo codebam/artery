@@ -165,12 +165,23 @@ pub struct NotificationService {
     pub owners: Map<u32, str> = Map.new()
     pub history: Vec<NotificationRecord> = []
     pub transient_ids: Vec<u32> = []
+    /// IDs evicted from history/transient tracking during the most recent `notify_at`,
+    /// so callers can drop their metadata (e.g. `notif_times`) alongside `svc.owners`.
+    pub evicted_ids: Vec<u32> = []
     pub history_limit: u64 = 0
     pub default_sound: Option<SoundSpec> = .None
 }
 
 pub fn NotificationService.new(history_limit: u64) -> NotificationService {
     NotificationService { history_limit }
+}
+
+/// Return and clear IDs evicted since the last drain so external metadata maps
+/// keyed by notification id stay bounded alongside `svc.history`.
+pub fn NotificationService.drain_evicted_ids(mut svc: NotificationService) -> Vec<u32> {
+    let out = svc.evicted_ids.clone()
+    svc.evicted_ids.clear()
+    out
 }
 
 /// Server capabilities advertised by `GetCapabilities`.
@@ -262,6 +273,7 @@ pub fn NotificationService.notify_at(
     now_ms: u64,
 ) -> (u32, Option<SoundSpec>) {
     let id = svc.resolve_id(replaces_id, sender)
+    svc.evicted_ids.clear()
     svc.transient_ids.retain { tid => tid != id }
     if sender is .Some(owner) {
         if svc.owners.len() >= MAX_OWNERS && !svc.owners.contains(id) {
@@ -326,7 +338,15 @@ pub fn NotificationService.notify_at(
     if transient {
         // Replacing a persistent notification with a transient one must drop the
         // stale history entry, and transient owners are tracked in a bounded FIFO.
+        let had_history = for r in svc.history {
+            if r.id == id { break true }
+        } else {
+            false
+        }
         svc.history.retain { r => r.id != id }
+        if had_history {
+            svc.evicted_ids.push(id)
+        }
         svc.transient_ids.push(id)
         // Transient owners are tracked in a FIFO bounded by MAX_OWNERS so the
         // tracking list itself cannot grow without bound, matching svc.owners.
@@ -341,6 +361,7 @@ pub fn NotificationService.notify_at(
                 }
                 if !in_history {
                     let _ = svc.owners.remove(evicted_id)
+                    svc.evicted_ids.push(evicted_id)
                 }
             }
             let kept: Vec<u32> = []
@@ -368,7 +389,9 @@ pub fn NotificationService.notify_at(
             if svc.history.len() > pending_cap {
                 let drop_n = svc.history.len() - pending_cap
                 for ev in 0..drop_n {
-                    let _ = svc.owners.remove(svc.history[ev].id)
+                    let evicted_id = svc.history[ev].id
+                    let _ = svc.owners.remove(evicted_id)
+                    svc.evicted_ids.push(evicted_id)
                 }
                 let kept: Vec<NotificationRecord> = []
                 for idx in drop_n..svc.history.len() {

@@ -35,6 +35,8 @@ pub const MAX_PIXMAP_COUNT: u64 = 16u64
 pub const MAX_PIXMAP_DIM: u32 = 512u32
 /// Maximum accepted ARGB32 payload for one SNI IconPixmap (512 * 512 * 4).
 pub const MAX_PIXMAP_BYTES: u64 = 1_048_576u64
+/// Maximum nested submenu entries tracked per open tray menu stack.
+pub const MAX_SUBMENU_DEPTH: u64 = 16u64
 
 pub struct InhibitHold {
     pub cookie: u32
@@ -1936,7 +1938,7 @@ priv fn handle_signal(
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
     msg: artery_dbus.DbusMessage,
-) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, std.mem.Arena, std.sys.Fs } {
+) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     defer close_msg_fds(msg)
 
     if msg.iface == "org.freedesktop.DBus" && msg.member == "NameOwnerChanged" {
@@ -2918,7 +2920,15 @@ priv fn handle_notifications_call(
             now_ms,
         )
         let now_sec = artery.sys.ArterySys.realtime_sec()
-        rt.dbus_state.notif_times.insert(id, now_sec)
+        let evicted = rt.notifications.drain_evicted_ids()
+        update_notif_times(
+            mut rt.dbus_state.notif_times,
+            id,
+            now_sec,
+            hints.transient,
+            rt.notifications.history_limit,
+            evicted,
+        )
 
         let r = artery_dbus.TlvEncoder.new()
         r.push_u32(id)
@@ -2943,6 +2953,26 @@ priv fn handle_notifications_call(
         return
     }
     reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown Notifications method")
+}
+
+/// Prune evicted IDs from `notif_times` and record timestamps only for
+/// persistent notifications that actually enter history.
+priv fn update_notif_times(
+    mut notif_times: Map<u32, i64>,
+    id: u32,
+    now_sec: i64,
+    transient: bool,
+    history_limit: u64,
+    evicted: Vec<u32>,
+) {
+    for eid in evicted {
+        let _ = notif_times.remove(eid)
+    }
+    if transient || history_limit == 0u64 {
+        let _ = notif_times.remove(id)
+    } else {
+        notif_times.insert(id, now_sec)
+    }
 }
 
 priv fn build_notification_history_json(rt: artery.runtime.ArteryRuntime) -> str {
@@ -3027,7 +3057,7 @@ priv fn handle_snw_call(
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
     msg: artery_dbus.DbusMessage,
-) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena } {
+) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     if msg.member == "RegisterStatusNotifierItem" {
         let d = artery_dbus.TlvDecoder.new(msg.body.clone())
         let service = tlv_read_str(mut d) ?? ""
@@ -3158,11 +3188,81 @@ pub fn decode_tray_pixmaps(
     pixmaps
 }
 
+/// Load a PNG or SVG icon file and encode it as a bounded data URL.
+priv fn tray_icon_file_data_url(path: str, ext: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if bytes.len() > artery.services.MAX_ICON_FILE { return .None }
+    if ext == "png" {
+        return artery.services.png_data_url(bytes.view_of())
+    }
+    artery.services.svg_to_png_data_url(bytes.view_of(), 48u64)
+}
+
+/// Resolve a freedesktop icon name against explicit icon base directories.
+priv fn resolve_tray_icon_name_in_bases(icon_name: str, bases: [str]) -> Option<str> needs { std.sys.Fs } {
+    if icon_name.is_empty() || !artery.services.safe_theme(icon_name) {
+        return .None
+    }
+    let subdirs: [str; 12] = [
+        "hicolor/22x22/apps", "hicolor/24x24/apps", "hicolor/32x32/apps",
+        "hicolor/48x48/apps", "hicolor/64x64/apps", "hicolor/scalable/apps",
+        "22x22/apps", "24x24/apps", "32x32/apps",
+        "48x48/apps", "64x64/apps", "scalable/apps",
+    ]
+    let exts: [str; 2] = ["png", "svg"]
+    for bi in 0..bases.len() {
+        let base = bases[bi]
+        for si in 0..subdirs.len() {
+            let sub = subdirs[si]
+            for ei in 0..exts.len() {
+                let ext = exts[ei]
+                let path = std.path.join(base, "$sub/$icon_name.$ext")
+                if tray_icon_file_data_url(path, ext) is .Some(url) {
+                    return .Some(url)
+                }
+            }
+        }
+        for ei in 0..exts.len() {
+            let ext = exts[ei]
+            let path = std.path.join(base, "$icon_name.$ext")
+            if tray_icon_file_data_url(path, ext) is .Some(url) {
+                return .Some(url)
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve an SNI `IconName` to a PNG data URL using the item's optional theme
+/// directory followed by the XDG icon bases.
+priv fn resolve_tray_icon_name(icon_name: str, theme_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if icon_name.is_empty() || !artery.services.safe_theme(icon_name) {
+        return .None
+    }
+    let bases: Vec<str> = []
+    if !theme_path.is_empty() && theme_path.starts_with("/") && !theme_path.contains("..") {
+        bases.push(theme_path.clone())
+    }
+    let home = std.sys.Env.var("HOME")
+    let data_home = std.sys.Env.var("XDG_DATA_HOME")
+    let data_dirs = std.sys.Env.var("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+    let xdg = artery.services.icon_bases_from(home, data_home, data_dirs)
+    for b in move xdg {
+        bases.push(move b)
+    }
+    resolve_tray_icon_name_in_bases(icon_name, bases.view_of())
+}
+
+/// Icon wire fallback: prefer a supplied pixmap data URL, else the icon name.
+priv fn tray_wire_icon(icon_url: str, icon_name: str) -> str {
+    if !icon_url.is_empty() { icon_url.clone() } else { icon_name.clone() }
+}
+
 priv fn fetch_tray_item_props(
     mut rt: artery.runtime.ArteryRuntime,
     dc: artery_dbus.DbusConn,
     key: str,
-) needs { artery_dbus.ArteryDbusSys, std.mem.Arena } {
+) needs { artery_dbus.ArteryDbusSys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     let item = match rt.tray.items.get_cloned(key) {
         .Some(it) => it
         .None => return
@@ -3182,6 +3282,11 @@ priv fn fetch_tray_item_props(
     }
     let d = artery_dbus.TlvDecoder.new(reply.body)
     let count = try { d.enter_array()?.1 } catch { std.Malformed { .. } => return }
+    // GetAll describes the full current state: clear pixmap/name fields before
+    // parsing so switching from IconPixmap to IconName cannot leave a stale URL.
+    item.icon_url = ""
+    item.icon_name = ""
+    item.icon_theme_path = ""
     for _ in 0..count.to_u64() {
         let _ = try { d.enter_dict()? } catch { std.Malformed { .. } => break }
         let prop = try { d.read_str()? } catch { std.Malformed { .. } => break }
@@ -3191,7 +3296,15 @@ priv fn fetch_tray_item_props(
         } else if prop == "Status" {
             item.status = try { d.read_str()? } catch { std.Malformed { .. } => "Active" }
         } else if prop == "IconName" {
-            item.icon_name = tlv_read_str(mut d) ?? ""
+            item.icon_name = artery.services.truncate_utf8(
+                tlv_read_str(mut d) ?? "",
+                artery.services.MAX_TRAY_ICON_NAME,
+            )
+        } else if prop == "IconThemePath" {
+            item.icon_theme_path = artery.services.truncate_utf8(
+                tlv_read_str(mut d) ?? "",
+                artery.services.MAX_TRAY_THEME_PATH,
+            )
         } else if prop == "ItemIsMenu" {
             item.item_is_menu = try { d.read_bool()? } catch { std.Malformed { .. } => false }
         } else if prop == "Menu" {
@@ -3220,11 +3333,15 @@ priv fn fetch_tray_item_props(
         } else if prop == "IconPixmap" {
             let pcount = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0u32 }
             let pixmaps = decode_tray_pixmaps(mut d, pcount)
-            if artery.services.choose_pixmap_url(pixmaps.view_of(), artery.services.TRAY_ICON_SIZE) is .Some(url) {
-                item.icon_url = url
-            }
+            item.icon_url = artery.services.choose_pixmap_url(pixmaps.view_of(), artery.services.TRAY_ICON_SIZE) ?? ""
         } else {
             let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
+        }
+    }
+    // No pixmap supplied: fall back to resolving the item's IconName.
+    if item.icon_url.is_empty() && !item.icon_name.is_empty() {
+        if resolve_tray_icon_name(item.icon_name, item.icon_theme_path) is .Some(url) {
+            item.icon_url = url
         }
     }
     rt.tray.items.insert(key.clone(), move item)
@@ -3240,7 +3357,7 @@ priv fn broadcast_tray_update(mut rt: artery.runtime.ArteryRuntime, mut state: a
             title: it.title.clone(),
             tooltip: it.tooltip.clone(),
             status: it.status.clone(),
-            icon: it.icon_url.clone(),
+            icon: tray_wire_icon(it.icon_url, it.icon_name),
             has_menu: !it.menu_path.is_empty() && it.menu_path != "/",
         })
     }
@@ -3288,6 +3405,9 @@ priv fn decode_dbusmenu_node(mut d: artery_dbus.TlvDecoder, depth: u64, mut seen
     for _ in 0..ccount.to_u64() {
         let _vs = try { d.enter_variant()? } catch { std.Malformed { .. } => break }
         seen += 1
+        if !artery.services.menu_walk_allowed(depth + 1, seen) {
+            break
+        }
         if decode_dbusmenu_node(mut d, depth + 1, mut seen) is .Some(child) {
             if child.visible {
                 children.push(child)
@@ -6228,15 +6348,21 @@ pub fn tray_menu_key_result(
         events.push((item_id, "hovered"))
     } else if key == "right" {
         let stack = d.open_submenus.get_cloned(id) ?? []
-        stack.push(item_id)
-        d.open_submenus.insert(id.clone(), stack)
-        events.push((item_id, "opened"))
+        if submenu_push_allowed(stack.view_of(), item_id) {
+            stack.push(item_id)
+            d.open_submenus.insert(id.clone(), stack)
+            events.push((item_id, "opened"))
+        }
     } else if key == "left" {
         let stack = d.open_submenus.get_cloned(id) ?? []
         if !stack.is_empty() {
             let last = stack[stack.len() - 1]
             let _ = try { let _r = stack.remove(stack.len() - 1)?; true } catch { std.NotFound { .. } => false }
-            d.open_submenus.insert(id.clone(), stack)
+            if stack.is_empty() {
+                d.open_submenus.remove(id)
+            } else {
+                d.open_submenus.insert(id.clone(), stack)
+            }
             events.push((last, "closed"))
         }
     } else if key == "escape" {
@@ -6309,6 +6435,27 @@ pub fn convert_approved_shortcuts(raw: Option<Vec<ApprovedShortcutWire>>) -> Opt
         }
     }
     .Some(out)
+}
+
+/// Whether pushing `item_id` keeps an open-submenu stack deduped and bounded.
+priv fn submenu_push_allowed(stack: [i32], item_id: i32) -> bool {
+    if stack.len() >= MAX_SUBMENU_DEPTH { return false }
+    for existing in stack {
+        if existing == item_id { return false }
+    }
+    true
+}
+
+/// Reverse-order close events for nested submenus, ending with the root menu `0`.
+priv fn submenu_close_sequence(stack: [i32]) -> Vec<i32> {
+    let events: Vec<i32> = []
+    let idx = stack.len()
+    while idx > 0 {
+        idx -= 1
+        events.push(stack[idx])
+    }
+    events.push(0i32)
+    events
 }
 
 pub fn handle_service_ipc(
@@ -6561,19 +6708,35 @@ pub fn handle_service_ipc(
             }
             let _ = rt.notifications.dismiss(id)
             let _ = rt.dbus_state.notif_times.remove(id)
+            state.ipc.broadcast(std.json.encode(IdEventMsg { kind: "notification.close", id }), false)
         }
         return
     }
 
     if req_type == "notification.forget" {
-        if raw_id_u64(req.id) is .Some(id_u64) {
-            let id = id_u64.to_u32()
-            let _ = rt.notifications.dismiss(id)
-            let _ = rt.dbus_state.notif_times.remove(id)
-        } else {
+        if req.id.is_empty() {
             rt.notifications.history = []
             rt.notifications.owners.clear()
+            rt.notifications.transient_ids.clear()
+            rt.notifications.evicted_ids.clear()
             rt.dbus_state.notif_times.clear()
+        } else {
+            match raw_id_u64(req.id) {
+                .Some(id_u64) => {
+                    if id_u64 > 4_294_967_295u64 {
+                        artery.sys.log_err("notification.forget: rejected out-of-range req.id=$id_u64")
+                        send_ipc_error(mut state, client_id, "notification.forget", "invalid notification id")
+                    } else {
+                        let id = id_u64.to_u32()
+                        let _ = rt.notifications.dismiss(id)
+                        let _ = rt.dbus_state.notif_times.remove(id)
+                    }
+                }
+                .None => {
+                    artery.sys.log_err("notification.forget: rejected malformed non-empty req.id=${req.id}")
+                    send_ipc_error(mut state, client_id, "notification.forget", "invalid notification id")
+                }
+            }
         }
         return
     }
@@ -6644,14 +6807,18 @@ pub fn handle_service_ipc(
 
     if req_type == "tray.menu.closed" {
         let id = raw_id_str_opt(req.id) ?? ""
+        let stack = rt.dbus_state.open_submenus.get_cloned(id) ?? []
         if rt.dbus_session is .Some(dc) {
             if rt.tray.items.get_view(id) is .Some(item) {
                 let _ = provide { std.mem.Arena } {
-                    send_menu_event(dc, item, 0i32, "closed")
+                    let events = submenu_close_sequence(stack.view_of())
+                    for ev in events {
+                        send_menu_event(dc, item, ev, "closed")
+                    }
                 }
             }
         }
-        rt.dbus_state.open_submenus.remove(id)
+        let _ = rt.dbus_state.open_submenus.remove(id)
         state.ipc.broadcast(std.json.encode(TrayMenuClosedMsg { id }), false)
         return
     }
@@ -10200,4 +10367,188 @@ test "Settings.ReadAll namespace globs match trailing-star prefixes" {
     let gnome_wanted: Vec<str> = ["org.gnome.*"]
     assert !settings_namespace_wanted(gnome_wanted.view_of(), app_ns)
     assert settings_namespace_wanted(gnome_wanted.view_of(), gnome_ns)
+}
+
+priv fn test_menu_node_enc(id: i32, children: Vec<artery_dbus.TlvEncoder>) -> artery_dbus.TlvEncoder {
+    let child_arr = artery_dbus.TlvEncoder.new()
+    for ch in children {
+        let v = artery_dbus.TlvEncoder.new()
+        v.push_variant("(ia{sv}av)", ch)
+        child_arr.push_raw(v.buf.view_of())
+    }
+    let fields = artery_dbus.TlvEncoder.new()
+    fields.push_i32(id)
+    fields.push_empty_array("{sv}")
+    fields.push_array("av", child_arr)
+    let node = artery_dbus.TlvEncoder.new()
+    node.push_struct(fields)
+    node
+}
+
+test "transient notifications stay out of notif_times and evicted ids are pruned" {
+    let svc = artery.services.NotificationService.new(2u64)
+    let (id1, _) = svc.notify_at(
+        "app", 0u32, "", "one", "", [], 0i32, 1u8,
+        "", "", false, false, "", "", .Some(":1.a"), 1000u64,
+    )
+    let (id2, _) = svc.notify_at(
+        "app", 0u32, "", "two", "", [], 0i32, 1u8,
+        "", "", false, false, "", "", .Some(":1.a"), 1000u64,
+    )
+    let (id3, _) = svc.notify_at(
+        "app", 0u32, "", "three", "", [], 0i32, 1u8,
+        "", "", false, false, "", "", .Some(":1.a"), 1000u64,
+    )
+    let evicted = svc.drain_evicted_ids()
+    assert evicted.len() == 1u64
+    assert evicted[0] == id1
+    assert svc.drain_evicted_ids().is_empty()
+
+    let times: Map<u32, i64> = Map.new()
+    let _ = times.insert(id1, 10i64)
+    let _ = times.insert(id2, 20i64)
+    update_notif_times(mut times, id3, 30i64, false, 2u64, evicted)
+    assert !times.contains(id1)
+    assert times.contains(id2) && times.contains(id3)
+    assert (times.get_cloned(id3) ?? 0i64) == 30i64
+
+    // A transient notify drops any previous timestamp and never records its own.
+    let no_evicted: Vec<u32> = []
+    update_notif_times(mut times, id2, 40i64, true, 2u64, no_evicted)
+    assert !times.contains(id2)
+    let no_evicted2: Vec<u32> = []
+    update_notif_times(mut times, 999u32, 50i64, true, 2u64, no_evicted2)
+    assert !times.contains(999u32)
+
+    // history_limit = 0 retains no history, so no timestamp is stored either.
+    let no_evicted3: Vec<u32> = []
+    update_notif_times(mut times, id3, 60i64, false, 0u64, no_evicted3)
+    assert !times.contains(id3)
+}
+
+test "submenu stack dedupes, caps depth, and closes in reverse order" {
+    let stack: Vec<i32> = [1i32, 2i32]
+    assert !submenu_push_allowed(stack.view_of(), 1i32)
+    assert !submenu_push_allowed(stack.view_of(), 2i32)
+    assert submenu_push_allowed(stack.view_of(), 3i32)
+    let full: Vec<i32> = []
+    for i in 0..MAX_SUBMENU_DEPTH {
+        full.push(i.to_i32())
+    }
+    assert !submenu_push_allowed(full.view_of(), 999i32)
+
+    let seq = submenu_close_sequence(stack.view_of())
+    assert seq.len() == 3u64
+    assert seq[0] == 2i32 && seq[1] == 1i32 && seq[2] == 0i32
+    let empty: Vec<i32> = []
+    let root_only = submenu_close_sequence(empty.view_of())
+    assert root_only.len() == 1u64 && root_only[0] == 0i32
+}
+
+test "decode_dbusmenu_node aborts when the menu item cap is reached" {
+    let kids: Vec<artery_dbus.TlvEncoder> = []
+    let total_kids = artery.services.MAX_MENU_ITEMS + 40u64
+    for i in 0..total_kids {
+        kids.push(test_menu_node_enc((i + 1u64).to_i32(), []))
+    }
+    let root_enc = test_menu_node_enc(0i32, kids)
+    let d = artery_dbus.TlvDecoder.new(root_enc.buf.view_of().to_vec())
+    let seen: u64 = 0
+    match decode_dbusmenu_node(mut d, 0u64, mut seen) {
+        .Some(root) => {
+            assert root.children.len() == artery.services.MAX_MENU_ITEMS - 1u64
+        }
+        .None => assert false,
+    }
+    // Breaking at the cap leaves the remaining children unread instead of draining them.
+    assert d.remaining() > 0u64
+
+    let leaf_enc = test_menu_node_enc(1i32, [])
+    let d2 = artery_dbus.TlvDecoder.new(leaf_enc.buf.view_of().to_vec())
+    let seen2 = artery.services.MAX_MENU_ITEMS
+    assert decode_dbusmenu_node(mut d2, 0u64, mut seen2) is .None
+}
+
+test "tray IconName resolves to a data URL and wire falls back to icon name" {
+    assert tray_wire_icon("data:image/png;base64,AAAA", "org.example.Icon") == "data:image/png;base64,AAAA"
+    assert tray_wire_icon("", "org.example.Icon") == "org.example.Icon"
+    assert tray_wire_icon("", "") == ""
+
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let uniq = artery.sys.ArterySys.monotonic_ns()
+        let base = "/tmp/artery-tray-icon-$uniq"
+        let icons = std.path.join(base, "icons")
+        let apps = std.path.join(icons, "hicolor/48x48/apps")
+        let _ = try { std.sys.Fs.make_dir_all(apps)?; true } catch { std.sys.IoError { .. } => false }
+        let png_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+        let path = std.path.join(apps, "demo-tray.png")
+        {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, png_bytes.view_of())?
+        }
+        let bases: Vec<str> = [icons]
+        let resolved = resolve_tray_icon_name_in_bases("demo-tray", bases.view_of())
+        assert resolved is .Some(_)
+        if resolved is .Some(url) {
+            assert url.starts_with("data:image/png;base64,")
+        }
+        assert resolve_tray_icon_name_in_bases("missing-icon", bases.view_of()) is .None
+        assert resolve_tray_icon_name_in_bases("../escape", bases.view_of()) is .None
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "notification.action broadcasts close and malformed forget keeps history" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let rt = test_new_artery_runtime("wayland-notif-ipc-test", "Notif IPC Test Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32 })
+        let (id1, _) = rt.notifications.notify_at(
+            "app", 0u32, "", "one", "", [], 0i32, 1u8,
+            "", "", false, false, "", "", .Some(":1.5"), 0u64,
+        )
+        let (id2, _) = rt.notifications.notify_at(
+            "app", 0u32, "", "two", "", [], 0i32, 1u8,
+            "", "", false, false, "", "", .Some(":1.5"), 0u64,
+        )
+        rt.dbus_state.notif_times.insert(id1, 101i64)
+        rt.dbus_state.notif_times.insert(id2, 102i64)
+
+        // Malformed non-empty id must not clear all history/owners/times.
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"notification.forget\",\"id\":\"garbage\"}")
+        assert rt.notifications.history.len() == 2u64
+        assert rt.notifications.owners.len() == 2u64
+        assert rt.dbus_state.notif_times.contains(id1) && rt.dbus_state.notif_times.contains(id2)
+        let tx_err = state.ipc.clients[0].tx_buf.to_str() ?? ""
+        assert tx_err.contains("\"type\":\"error\"")
+        assert tx_err.contains("notification.forget")
+        state.ipc.clients[0].tx_buf.clear()
+
+        // Valid forget removes only the named notification.
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"notification.forget\",\"id\":${id1}}")
+        assert rt.notifications.history.len() == 1u64
+        assert !rt.dbus_state.notif_times.contains(id1)
+        assert rt.dbus_state.notif_times.contains(id2)
+
+        // notification.action dismisses and broadcasts notification.close.
+        state.ipc.clients[0].tx_buf.clear()
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"notification.action\",\"id\":${id2},\"action\":\"default\"}")
+        assert rt.notifications.history.is_empty()
+        assert !rt.notifications.owners.contains(id2)
+        assert !rt.dbus_state.notif_times.contains(id2)
+        let tx_act = state.ipc.clients[0].tx_buf.to_str() ?? ""
+        assert tx_act.contains("{\"type\":\"notification.close\",\"id\":${id2}}")
+
+        // Empty id forgets everything.
+        rt.dbus_state.notif_times.insert(7u32, 70i64)
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"notification.forget\"}")
+        assert rt.notifications.history.is_empty()
+        assert rt.notifications.owners.is_empty()
+        assert rt.dbus_state.notif_times.is_empty()
+
+        cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
 }
