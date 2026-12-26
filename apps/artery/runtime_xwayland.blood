@@ -9,6 +9,13 @@ pub const CLIP_HISTORY_MAX_ENTRIES: u64 = 64u64
 pub const CLIP_HISTORY_MAX_BYTES: u64 = 4_194_304u64
 pub const MAX_PENDING_SOURCE_READS: u64 = 8u64
 
+/// Base of the synthetic foreign-toplevel window ID range assigned to X11 windows.
+pub const X11_FT_WIN_ID_BASE: u64 = 0x1000_0000u64
+
+pub fn x11_ft_win_id(x11_win: u32) -> u64 {
+    X11_FT_WIN_ID_BASE + x11_win.to_u64()
+}
+
 pub struct ClipHistoryEntry {
     pub id: u64
     pub mime: str
@@ -120,6 +127,30 @@ priv fn ascii_lower(s: str) -> str {
         let ch = s.byte(i)
         if ch >= 'A' && ch <= 'Z' {
             b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Replace embedded NUL bytes so titles/app_ids remain valid C strings.
+priv fn sanitize_cstr_nul(s: str) -> str {
+    let has_nul = false
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            has_nul = true
+            break
+        }
+    }
+    if !has_nul {
+        return s.clone()
+    }
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 0u8 {
+            b.push_byte(32u8)
         } else {
             b.push_byte(ch)
         }
@@ -1029,7 +1060,15 @@ priv fn xw_popup_screen_rect(
                         break
                     }
                 }
-                cur_xdg = rt.handlers.xdg.popups[pi].parent_xdg_surface_id
+                let next_xdg = rt.handlers.xdg.popups[pi].parent_xdg_surface_id
+                let next_layer = rt.handlers.xdg.popups[pi].parent_layer_surface_id
+                if next_xdg != 0u64 {
+                    cur_xdg = next_xdg
+                } else if next_layer != 0u64 {
+                    cur_xdg = next_layer
+                } else {
+                    cur_xdg = 0u64
+                }
                 break true
             }
         } else {
@@ -1076,6 +1115,33 @@ priv fn xw_popup_screen_rect(
                 break
             }
         }
+        if !found_root {
+            // Parent chain may terminate at a layer surface (parent_layer_surface_id).
+            let psurf_layer: u64 = 0u64
+            for lsi in 0..rt.handlers.layer.surfaces.len() {
+                if rt.handlers.layer.surfaces[lsi].obj_id == cur_xdg {
+                    psurf_layer = rt.handlers.layer.surfaces[lsi].surface_id
+                    break
+                }
+            }
+            if psurf_layer != 0u64 {
+                for lmi in 0..rt.space.layer_maps.len() {
+                    for li in 0..rt.space.layer_maps[lmi].layers.len() {
+                        let ls = rt.space.layer_maps[lmi].layers[li]
+                        if ls.surface_id == psurf_layer && ls.mapped {
+                            px_off = ls.configured_rect.x
+                            py_off = ls.configured_rect.y
+                            found_root = true
+                            break
+                        }
+                    }
+                    if found_root { break }
+                }
+            }
+        }
+    }
+    if !found_root {
+        return .None
     }
     let pgx: i32 = 0i32
     let pgy: i32 = 0i32
@@ -1400,7 +1466,7 @@ pub fn ArteryRuntime.prune_stale_xw_keyboard_grabs(mut rt: ArteryRuntime) {
 
 /// Clean up foreign-toplevel snapshots/handles and stale keyboard grabs when an X11 window closes.
 pub fn ArteryRuntime.prune_xw_window_closed(mut rt: ArteryRuntime, x11_win: u32, surface_id: u64) needs { vein.VeinSys } {
-    let win_id = 0x1000_0000u64 + x11_win.to_u64()
+    let win_id = x11_ft_win_id(x11_win)
     let _ = rt.xw.ft_handles_by_xwin.remove(x11_win)
     vein.VeinSys.wl_remove_toplevel_snap(rt.display.handle, win_id)
     rt.handlers.foreign_toplevel.notify_window_closed(win_id)
@@ -1704,23 +1770,17 @@ priv fn ArteryRuntime.clamp_to_outputs(rt: ArteryRuntime, from_x: f64, from_y: f
     (cx, cy)
 }
 
-/// Hit-test the topmost surface at global coordinates `(px, py)` (matching `runtime.blood`).
-priv fn ArteryRuntime.surface_under_point(rt: ArteryRuntime, state: artery.state.ArteryState, px: f64, py: f64) -> u64 {
-    if rt.handlers.session_lock.is_external_locked() {
-        for ls in rt.handlers.session_lock.surfaces {
-            if ls.acked && ls.has_buffer && !ls.stale {
-                return ls.surface_id
-            }
-        }
-        return 0u64
-    }
-    if rt.is_builtin_locked(state) {
-        return rt.shell_surface_id
-    }
+priv fn ArteryRuntime.surface_under_layer_level(rt: ArteryRuntime, level: vein.desktop.LayerLevel, px: f64, py: f64) -> u64 {
     for lmi in 0..rt.space.layer_maps.len() {
-        for ls in rt.space.layer_maps[lmi].layers {
+        let li = rt.space.layer_maps[lmi].layers.len()
+        while li > 0u64 {
+            li -= 1u64
+            let ls = rt.space.layer_maps[lmi].layers[li]
+            if ls.level != level {
+                continue
+            }
             let has_buf = rt.lc.surface_has_committed_buf.get_cloned(ls.surface_id) ?? false
-            if ls.mapped && has_buf && (ls.level == .Overlay || ls.level == .Top) {
+            if ls.mapped && has_buf {
                 let rx = ls.configured_rect.x.to_f64()
                 let ry = ls.configured_rect.y.to_f64()
                 let rw = ls.configured_rect.width.to_f64()
@@ -1730,6 +1790,50 @@ priv fn ArteryRuntime.surface_under_point(rt: ArteryRuntime, state: artery.state
                 }
             }
         }
+    }
+    0u64
+}
+
+/// Hit-test the topmost surface at global coordinates `(px, py)` (matching `runtime.blood`).
+priv fn ArteryRuntime.surface_under_point(rt: ArteryRuntime, state: artery.state.ArteryState, px: f64, py: f64) -> u64 {
+    if rt.handlers.session_lock.is_external_locked() {
+        let hit_out_id: u64 = 0u64
+        let have_out = false
+        for oi in 0..rt.space.outputs.len() {
+            let o = rt.space.outputs[oi]
+            let r = o.logical_rect()
+            let rx = r.x.to_f64()
+            let ry = r.y.to_f64()
+            let rw = r.width.to_f64()
+            let rh = r.height.to_f64()
+            if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                hit_out_id = o.id
+                have_out = true
+                break
+            }
+        }
+        if have_out {
+            for lsi in 0..rt.handlers.session_lock.surfaces.len() {
+                let ls = rt.handlers.session_lock.surfaces[lsi]
+                if ls.acked && ls.has_buffer && !ls.stale
+                    && (ls.output_id == hit_out_id || ls.output_id == 0u64) {
+                    return ls.surface_id
+                }
+            }
+        }
+        return 0u64
+    }
+    if rt.is_builtin_locked(state) {
+        return rt.shell_surface_id
+    }
+    // Overlay layers sit above Top layers; within each level later layers win.
+    let hit_overlay = rt.surface_under_layer_level(.Overlay, px, py)
+    if hit_overlay != 0u64 {
+        return hit_overlay
+    }
+    let hit_top = rt.surface_under_layer_level(.Top, px, py)
+    if hit_top != 0u64 {
+        return hit_top
     }
     if rt.shell_surface_id != 0u64 {
         for ov in state.overlays {
@@ -3360,7 +3464,7 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime, locked: bool) ne
         if rt.x11wm is .Some(wm_chk) {
             for xid in rt.xw.ft_handles_by_xwin.keys_view() {
                 let live = for xw in wm_chk.windows {
-                    if xw.x11_win == xid && xw.mapped { break true }
+                    if xw.x11_win == xid && xw.mapped && !xw.override_redirect { break true }
                 } else {
                     false
                 }
@@ -3392,9 +3496,9 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime, locked: bool) ne
         rt.prune_xw_window_closed(xid, 0u64)
     }
     for pair in parent_changes {
-        let child_wid = 0x1000_0000u64 + pair.0.to_u64()
+        let child_wid = x11_ft_win_id(pair.0)
         let parent_wid: u64 = if pair.1 != 0u32 && pair.1 != pair.0 {
-            0x1000_0000u64 + pair.1.to_u64()
+            x11_ft_win_id(pair.1)
         } else {
             0u64
         }
@@ -3412,14 +3516,22 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime, locked: bool) ne
                 xw_sync.wl_surface_id = resolved
             }
             rt.sync_ft_handle_for_x11(xw_sync, focus_win == xw.x11_win)
+        } else if xw.override_redirect && rt.xw.ft_handles_by_xwin.contains(xw.x11_win) {
+            let resolved = if xw.wl_surface_serial != 0u64 {
+                let r = rt.resolve_xw_surface_for_serial(xw.wl_surface_serial)
+                if r != 0u64 { r } else { xw.wl_surface_id }
+            } else {
+                xw.wl_surface_id
+            }
+            rt.prune_xw_window_closed(xw.x11_win, resolved)
         }
     }
     rt.prune_stale_xw_keyboard_grabs()
 }
 
 pub fn ArteryRuntime.sync_ft_handle_for_x11(mut rt: ArteryRuntime, xw: vein.xwayland.X11WindowState, is_focused: bool) needs { vein.VeinSys } {
-    let win_id = 0x1000_0000u64 + xw.x11_win.to_u64()
-    if !xw.mapped {
+    let win_id = x11_ft_win_id(xw.x11_win)
+    if !xw.mapped || xw.override_redirect {
         let surf = if xw.wl_surface_serial != 0u64 {
             let resolved = rt.resolve_xw_surface_for_serial(xw.wl_surface_serial)
             if resolved != 0u64 { resolved } else { xw.wl_surface_id }
@@ -3446,7 +3558,7 @@ pub fn ArteryRuntime.sync_ft_handle_for_x11(mut rt: ArteryRuntime, xw: vein.xway
     win.minimized = (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32
     win.activated = is_focused && !win.minimized
     win.parent_id = if xw.transient_for != 0u32 && xw.transient_for != xw.x11_win {
-        0x1000_0000u64 + xw.transient_for.to_u64()
+        x11_ft_win_id(xw.transient_for)
     } else {
         0u64
     }
@@ -3458,6 +3570,8 @@ pub fn ArteryRuntime.sync_ft_handle_for_x11(mut rt: ArteryRuntime, xw: vein.xway
         if rt.space.windows[si].id == win.id {
             prev_parent_id = rt.space.windows[si].parent_id
             rt.space.windows[si].surface_id = win.surface_id
+            rt.space.windows[si].geometry = win.geometry
+            rt.space.windows[si].bbox = win.bbox
             rt.space.windows[si].title = win.title.clone()
             rt.space.windows[si].app_id = win.app_id.clone()
             rt.space.windows[si].mapped = win.mapped
@@ -3479,15 +3593,18 @@ pub fn ArteryRuntime.sync_ft_handle_for_x11(mut rt: ArteryRuntime, xw: vein.xway
     // zwlr_foreign_toplevel_management_v1 maintain tracked handle_records (enabling parent events).
     if was_tracked {
         rt.handlers.foreign_toplevel.notify_window_changed(win)
+    } else {
+        rt.handlers.foreign_toplevel.notify_window_mapped(win)
     }
-    rt.handlers.foreign_toplevel.notify_window_mapped(win)
     if prev_parent_id != win.parent_id {
         rt.handlers.foreign_toplevel.sync_window_parent(win.id, win.parent_id)
     }
 
     provide { std.mem.Arena } {
-        let ca = std.ffi.CStr.from_str(win.app_id) catch { std.Malformed { .. } => c"" }
-        let ct = std.ffi.CStr.from_str(win.title) catch { std.Malformed { .. } => c"" }
+        let app_clean = sanitize_cstr_nul(win.app_id)
+        let title_clean = sanitize_cstr_nul(win.title)
+        let ca = std.ffi.CStr.from_str(app_clean) catch { std.Malformed { .. } => c"" }
+        let ct = std.ffi.CStr.from_str(title_clean) catch { std.Malformed { .. } => c"" }
         vein.VeinSys.wl_upsert_toplevel_snap(rt.display.handle, win.id, ca, ct)
     }
 
