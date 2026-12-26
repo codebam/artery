@@ -1,0 +1,146 @@
+namespace vein
+
+priv fn headless_output(
+    id: u64,
+    width: i32,
+    height: i32,
+    refresh_mhz: i32,
+    start_ns: u64,
+) -> backend.HeadlessOutput {
+    let out = desktop.Output.new(
+        id,
+        "HEADLESS-${id}",
+        "Vein",
+        "Headless",
+        "virtual-${id}",
+        width,
+        height,
+        width,
+        height,
+        refresh_mhz,
+    )
+    backend.HeadlessOutput.new(move out, id, start_ns)
+}
+
+test "headless output refresh fallback and interval math" {
+    // Non-positive refresh rates fall back to 60 Hz rather than dividing by zero.
+    let zero = headless_output(1u64, 128i32, 72i32, 0i32, 1_000_000_000u64)
+    assert zero.frame_interval_ns == 16_666_666u64
+    assert zero.next_vblank_ns == 1_016_666_666u64
+    assert zero.last_vblank_ns == 1_000_000_000u64
+    assert zero.frame_count == 0u64
+    assert zero.damage.output_width == 128i32
+    assert zero.damage.output_height == 72i32
+
+    let negative = headless_output(2u64, 64i32, 64i32, -120000i32, 0u64)
+    assert negative.frame_interval_ns == 16_666_666u64
+    assert negative.next_vblank_ns == 16_666_666u64
+
+    let hz60 = headless_output(3u64, 1920i32, 1080i32, 60000i32, 0u64)
+    let hz120 = headless_output(4u64, 1920i32, 1080i32, 120000i32, 0u64)
+    let hz144 = headless_output(5u64, 1920i32, 1080i32, 144000i32, 0u64)
+    let hz240 = headless_output(6u64, 1920i32, 1080i32, 240000i32, 0u64)
+
+    assert hz60.frame_interval_ns == 16_666_666u64
+    assert hz120.frame_interval_ns == 8_333_333u64
+    assert hz144.frame_interval_ns == 6_944_444u64
+    assert hz240.frame_interval_ns == 4_166_666u64
+    assert hz120.next_vblank_ns == hz120.frame_interval_ns
+    assert hz144.next_vblank_ns == hz144.frame_interval_ns
+    assert hz240.next_vblank_ns == hz240.frame_interval_ns
+}
+
+test "headless vblank due boundary and presentation cadence" {
+    let start = 1_000_000_000u64
+    let ho = headless_output(10u64, 128i32, 72i32, 120000i32, start)
+    let interval = ho.frame_interval_ns
+    let first = ho.next_vblank_ns
+    assert first == start + interval
+
+    // Due is inclusive at next_vblank_ns and false one nanosecond before.
+    assert !ho.is_vblank_due(first - 1u64)
+    assert ho.is_vblank_due(first)
+    assert ho.is_vblank_due(first + 1u64)
+
+    // Steady cadence: target = next + interval stays ahead of now.
+    let steady = ho.clone()
+    steady.mark_presented(first)
+    assert steady.last_vblank_ns == first
+    assert steady.frame_count == 1u64
+    assert steady.next_vblank_ns == first + interval
+
+    // Catch-up: if presentation arrives late, next deadline is now + interval,
+    // never a stale interval that would immediately re-fire.
+    let late = first + 5u64 * interval + 7u64
+    steady.mark_presented(late)
+    assert steady.last_vblank_ns == late
+    assert steady.frame_count == 2u64
+    assert steady.next_vblank_ns == late + interval
+
+    // Saturation boundary: the largest non-trapping deadline step lands on
+    // std.u64.MAX without wrapping backwards.
+    let near = ho.clone()
+    near.next_vblank_ns = std.u64.MAX - near.frame_interval_ns
+    near.mark_presented(near.next_vblank_ns - 1u64)
+    assert near.next_vblank_ns == std.u64.MAX
+    assert near.frame_count == 1u64
+
+    // Constructor start boundary similarly lands on std.u64.MAX.
+    let edge = headless_output(11u64, 128i32, 72i32, 120000i32, std.u64.MAX - 8_333_333u64)
+    assert edge.next_vblank_ns == std.u64.MAX
+    assert edge.is_vblank_due(std.u64.MAX)
+    assert !edge.is_vblank_due(std.u64.MAX - 1u64)
+}
+
+test "headless multi-output poll ordering and removal" {
+    provide { render.VeinRenderSys } {
+        let b = backend.HeadlessBackend.create(.Mock)
+        let o60 = b.add_output("HEADLESS-60", 128i32, 72i32, 60000i32, 0u64)
+        let o120 = b.add_output("HEADLESS-120", 128i32, 72i32, 120000i32, 0u64)
+        let o240 = b.add_output("HEADLESS-240", 256i32, 144i32, 240000i32, 0u64)
+        assert b.outputs.len() == 3u64
+        assert o60 == 1u64 && o120 == 2u64 && o240 == 3u64
+
+        // Just before 240 Hz period: none due.
+        assert b.poll_vblanks(4_166_665u64).len() == 0u64
+
+        // At 240 Hz period only the 240 Hz headless output is due.
+        let due_240 = b.poll_vblanks(4_166_666u64)
+        assert due_240.len() == 1u64
+        assert due_240[0] == o240
+
+        // At 120 Hz period both 240 Hz and 120 Hz are due in insertion order.
+        let due_120 = b.poll_vblanks(8_333_333u64)
+        assert due_120.len() == 2u64
+        assert due_120[0] == o120
+        assert due_120[1] == o240
+
+        // At 60 Hz period all outputs are due in insertion order.
+        let due_60 = b.poll_vblanks(16_666_666u64)
+        assert due_60.len() == 3u64
+        assert due_60[0] == o60
+        assert due_60[1] == o120
+        assert due_60[2] == o240
+
+        // Removing a middle output returns true once and preserves the rest.
+        assert b.remove_output(o120)
+        assert b.outputs.len() == 2u64
+        assert b.outputs[0].output.id == o60
+        assert b.outputs[1].output.id == o240
+        assert !b.remove_output(o120)
+        assert !b.remove_output(999u64)
+        assert b.outputs.len() == 2u64
+
+        let after_remove = b.poll_vblanks(20_000_000u64)
+        assert after_remove.len() == 2u64
+        assert after_remove[0] == o60
+        assert after_remove[1] == o240
+
+        assert b.remove_output(o60)
+        assert b.remove_output(o240)
+        assert b.outputs.len() == 0u64
+        assert b.poll_vblanks(20_000_000u64).len() == 0u64
+        assert !b.remove_output(o60)
+        b.destroy()
+    }
+}
