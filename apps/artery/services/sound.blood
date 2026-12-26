@@ -7,6 +7,8 @@ pub const MAX_SOUND_FILE_BYTES: u64 = 33_554_432
 pub const DECODED_BUDGET_BYTES: u64 = 67_108_864
 pub const MAX_DECODED_SAMPLES: u64 = DECODED_BUDGET_BYTES / 4
 pub const MAX_QUEUED_SOUNDS: u64 = 16
+pub const MAX_WAV_CHANNELS: u32 = 32
+pub const MAX_WAV_RATE: u32 = 384_000
 pub const AUDIO_FORMAT_F32LE: i32 = 0
 pub const AUDIO_FORMAT_S16LE: i32 = 1
 
@@ -27,10 +29,18 @@ pub fn SoundSpec.from_config(file: Option<str>, name: Option<str>) -> Option<Sou
 }
 
 /// Refuse pseudo-filesystem paths (`/proc`, `/sys`, `/dev`) for untrusted bus hints.
+/// Redundant `/` separators are normalized and any `..` segment is rejected outright.
 pub fn in_pseudo_filesystem(path: str) -> bool {
-    path == "/proc" || path.starts_with("/proc/")
-        || path == "/sys" || path.starts_with("/sys/")
-        || path == "/dev" || path.starts_with("/dev/")
+    let saw_segment = false
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { return true }
+        if !saw_segment {
+            saw_segment = true
+            if seg == "proc" || seg == "sys" || seg == "dev" { return true }
+        }
+    }
+    false
 }
 
 /// Interleaved float32 PCM buffer ready for PipeWire playback.
@@ -94,15 +104,26 @@ pub fn decode_wav(bytes: [u8], max_samples: u64) -> PcmAudio fails { SoundError 
     if channels == 0 || rate == 0 || data_len == 0 {
         fail SoundError { message: "missing wav fmt or data chunk" }
     }
+    if channels > MAX_WAV_CHANNELS {
+        fail SoundError { message: "wav channel count exceeds cap" }
+    }
+    if rate > MAX_WAV_RATE {
+        fail SoundError { message: "wav sample rate exceeds cap" }
+    }
     if audio_format != 1 && audio_format != 3 {
         fail SoundError { message: "unsupported wav format tag" }
     }
     let bytes_per_sample = (bits / 8).to_u64()
-    if bytes_per_sample == 0 {
+    if bytes_per_sample == 0 || (bits % 8) != 0 {
         fail SoundError { message: "invalid wav bit depth" }
     }
+    let frame_bytes = bytes_per_sample * channels.to_u64()
+    if frame_bytes == 0 || data_len % frame_bytes != 0 {
+        fail SoundError { message: "wav data chunk not aligned to frames" }
+    }
+    let sample_cap = if max_samples > MAX_DECODED_SAMPLES { MAX_DECODED_SAMPLES } else { max_samples }
     let total_samples = data_len / bytes_per_sample
-    if total_samples > max_samples {
+    if total_samples > sample_cap {
         fail SoundError { message: "wav exceeds decoded sample cap" }
     }
     let samples: Vec<f32> = Vec.with_capacity(total_samples)
@@ -127,7 +148,16 @@ pub fn decode_wav(bytes: [u8], max_samples: u64) -> PcmAudio fails { SoundError 
         } else {
             fail SoundError { message: "unsupported wav bit depth" }
         }
-        samples.push(s)
+        let clean: f32 = if s.is_nan() || s.is_infinite() {
+            0.0f32
+        } else if s < -1.0f32 {
+            -1.0f32
+        } else if s > 1.0f32 {
+            1.0f32
+        } else {
+            s
+        }
+        samples.push(clean)
         i += 1
     }
     PcmAudio { rate, channels, samples }
@@ -170,8 +200,15 @@ pub fn SoundCache.get(mut c: SoundCache, path: str) -> Option<PcmAudio> {
 
 pub fn SoundCache.insert(mut c: SoundCache, path: str, pcm: PcmAudio) {
     let cost = pcm.byte_len()
+    if cost > c.budget {
+        return
+    }
+    if c.entries.remove(path) is .Some(prev) {
+        c.bytes = if c.bytes >= prev.byte_len() { c.bytes - prev.byte_len() } else { 0 }
+        c.order.retain { k => k != path }
+    }
     let drop_n: u64 = 0
-    while c.bytes + cost > c.budget && drop_n < c.order.len() {
+    while c.bytes > c.budget - cost && drop_n < c.order.len() {
         let oldest = c.order[drop_n]
         drop_n += 1
         if c.entries.remove(oldest) is .Some(gone) {
@@ -185,22 +222,28 @@ pub fn SoundCache.insert(mut c: SoundCache, path: str, pcm: PcmAudio) {
         }
         c.order = move kept
     }
-    if c.entries.remove(path) is .Some(prev) {
-        c.bytes = if c.bytes >= prev.byte_len() { c.bytes - prev.byte_len() } else { 0 }
-        c.order.retain { k => k != path }
-    }
     c.entries.insert(path.clone(), pcm.clone())
     c.order.push(path.clone())
     c.bytes += cost
 }
 
-/// Validate that a XDG sound theme name has no path separators.
+/// Validate that a XDG sound theme name has no path separators or control bytes.
 pub fn safe_sound_name(name: str) -> bool {
-    !name.is_empty()
-        && !name.contains("/")
-        && !name.contains("\\")
-        && name != "."
-        && name != ".."
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    if name.contains("/") || name.contains("\\") {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
 /// Resolve a freedesktop sound-name across XDG data dirs and extensions (`oga`, `ogg`, `wav`).
@@ -228,7 +271,11 @@ pub fn find_sound_in(dirs: [str], theme: str, name: str) -> Option<str> needs { 
 
 /// Play decoded PCM through PipeWire with MEDIA_ROLE="Notification".
 pub fn play_pcm(pcm: PcmAudio) -> bool needs { ArteryPwSys } {
+    if pcm.rate == 0 || pcm.channels == 0 || pcm.samples.is_empty() {
+        return false
+    }
     let raw = pcm_f32_to_le_bytes(pcm.samples.view_of())
+    if raw.is_empty() { return false }
     let h = ArteryPwSys.audio_open(pcm.rate, pcm.channels, AUDIO_FORMAT_F32LE)
     if h.is_null() { return false }
     let written = ArteryPwSys.audio_write(h, raw.view_of(), std.ffi.CSize.from_u64(raw.len()))
