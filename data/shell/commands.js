@@ -25,15 +25,38 @@ function shQuote(word) {
   return `'${String(word).replace(/\u0000/g, '').replace(/'/g, "'\\''")}'`;
 }
 
+/* Strict numeric coercion for compositor arguments.
+ *
+ * Number('') is 0, Number(null) is 0, Number(false) is 0 and Number(true) is
+ * 1, so bare Number() lets a malformed or omitted argument masquerade as
+ * workspace 0 or a zero delta, and it also accepts fractional IDs. A string
+ * must be a non-empty decimal number; a number must already be finite.
+ * Anything else yields null. */
+function parseStrictNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (text.length === 0) return null;
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseStrictInt(value) {
+  const n = parseStrictNumber(value);
+  return n !== null && Number.isInteger(n) ? n : null;
+}
+
 function handleShellCommand(command, args) {
   const arg = args[0];
-  const n = Number(arg);
 
   switch (command) {
-    case 'workspace.switch':
+    case 'workspace.switch': {
+      const workspace = parseStrictInt(arg);
       clearSelection();
-      if (Number.isFinite(n)) switchWorkspace(activeOutputName(), n);
+      if (workspace !== null) switchWorkspace(activeOutputName(), workspace);
       break;
+    }
     case 'workspace.back':
       clearSelection();
       workspaceBack(activeOutputName());
@@ -46,9 +69,11 @@ function handleShellCommand(command, args) {
       clearSelection();
       stepWorkspace(activeOutputName(), -1);
       break;
-    case 'workspace.move':
-      if (Number.isFinite(n)) moveToWorkspace(n);
+    case 'workspace.move': {
+      const workspace = parseStrictInt(arg);
+      if (workspace !== null) moveToWorkspace(workspace);
       break;
+    }
     case 'window.fullscreen':
       toggleFullscreen();
       break;
@@ -160,9 +185,9 @@ function handleShellCommand(command, args) {
       break;
     case 'window.fullscreen.set': {
       /* A client asked to go fullscreen itself, e.g. a video player. */
-      const id = Number(args[0]);
+      const id = parseStrictInt(args[0]);
       const on = args[1] === '1';
-      if (Number.isFinite(id) && views.has(id)) {
+      if (id !== null && views.has(id)) {
         if (isFullscreen(id) === on) break;
         /* The client asked for this itself, so it already knows — just lay it
          * out, without echoing the state back and starting a loop. */
@@ -195,33 +220,34 @@ function handleShellCommand(command, args) {
       break;
     }
     case 'window.maximized.set': {
-      const id = Number(args[0]);
-      if (Number.isFinite(id)) setMaximized(id, args[1] === '1', false);
+      const id = parseStrictInt(args[0]);
+      if (id !== null) setMaximized(id, args[1] === '1', false);
       break;
     }
     case 'window.minimized.set': {
-      const id = Number(args[0]);
-      if (Number.isFinite(id)) setMinimized(id, args[1] === '1', false);
+      const id = parseStrictInt(args[0]);
+      if (id !== null) setMinimized(id, args[1] === '1', false);
       break;
     }
     case 'layout.resize.delta': {
-      const id = Number(args[0]);
-      const dx = Number(args[1]);
-      const dy = Number(args[2]);
-      if (Number.isFinite(id) && Number.isFinite(dx) && Number.isFinite(dy)) {
+      const id = parseStrictInt(args[0]);
+      const dx = parseStrictNumber(args[1]);
+      const dy = parseStrictNumber(args[2]);
+      if (id !== null && dx !== null && dy !== null) {
         resizeByDelta(id, dx, dy, args[3]);
       }
       break;
     }
     case 'layout.move.delta': {
-      const id = Number(args[0]);
-      const dx = Number(args[1]);
-      const dy = Number(args[2]);
-      if (Number.isFinite(id) && Number.isFinite(dx) && Number.isFinite(dy)) {
+      const id = parseStrictInt(args[0]);
+      const dx = parseStrictNumber(args[1]);
+      const dy = parseStrictNumber(args[2]);
+      if (id !== null && dx !== null && dy !== null) {
         moveByDelta(id, dx, dy);
       }
       break;
     }
+
     /* The button that was driving an active drag came up. Nothing moves;
        what ends is the gesture, and with it the coalescing and the suppressed
        animations. */
@@ -256,12 +282,14 @@ function handleShellCommand(command, args) {
          and toggling is asking it to flip whatever it currently has. */
       send({ type: 'output.hdr', name: activeOutputName() });
       break;
-    case 'workspace.step':
+    case 'workspace.step': {
+      const step = parseStrictInt(arg);
       clearSelection();
-      if (Number.isFinite(Number(arg))) stepWorkspaceOnActive(Number(arg));
+      if (step !== null) stepWorkspaceOnActive(step);
       break;
+    }
     case 'mode.changed':
-      currentMode = arg || 'default';
+      currentMode = typeof arg === 'string' && arg.length > 0 ? arg : 'default';
       renderBars();
       break;
     case 'output.focus':
@@ -1222,8 +1250,8 @@ function dispatchViewport(message) {
     case 'view.props': {
       const view = views.get(message.id);
       if (view) {
-        view.title = message.title;
-        view.app_id = message.app_id;
+        if (message.title !== undefined) view.title = message.title;
+        if (message.app_id !== undefined) view.app_id = message.app_id;
         if (message.tag !== undefined) view.tag = message.tag;
         /* `wp_content_type_v1` can change while a window is open — a video
            starts playing — and a rule that matches it is resolved again. */
@@ -1264,6 +1292,8 @@ function dispatchViewport(message) {
       break;
 
     case 'view.focused': {
+      /* View ids start at 1 (`NO_VIEW` is 0); a `view.focused` of 0 means the
+       * shell itself holds the keyboard, so it clears the focused window. */
       const nextId = message.id || null;
       if (nextId != null && !selectedIds.has(nextId)) {
         clearSelection();
@@ -1288,7 +1318,7 @@ function dispatchViewport(message) {
         let host = hostOfWorkspace(workspace);
         if (host === null) {
           host = activeOutputName();
-          if (found) {
+          if (found || !views.get(focusedId)?.special) {
             const output = outputs.get(host);
             if (output) output.workspace = workspace;
           }
