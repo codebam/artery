@@ -1,0 +1,407 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Pure-helper unit tests for `apps/artery/runtime.blood`:
+/// - `escape_json` escaping, UTF-8 pass-through, long strings and parity with `std.json.push_str`
+/// - `bind_mods_to_xkb_mask` modifier bit mapping
+/// - `keysym_to_evdev` keysym translation and uppercase folding
+/// - `register_globals_ex` capability flag gating
+/// - `env_flag_enabled` semantics observed through its public caller `ArteryRuntime.create`
+namespace artery.tests
+
+priv fn rph_std_json_string(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? ""
+}
+
+priv fn rph_wrapped_escape(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('"')
+    b.push_str(artery.runtime.escape_json(s))
+    b.push_byte('"')
+    b.to_str() ?? ""
+}
+
+priv fn rph_repeat(s: str, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..n {
+        b.push_str(s)
+    }
+    b.to_str() ?? ""
+}
+
+test "escape_json escapes JSON metacharacters and preserves plain/UTF-8 content" {
+    assert artery.runtime.escape_json("") == ""
+    assert artery.runtime.escape_json("plain ascii 123") == "plain ascii 123"
+    assert artery.runtime.escape_json("say \"hi\"") == r#"say \"hi\""#
+    assert artery.runtime.escape_json("a\\b") == r#"a\\b"#
+    assert artery.runtime.escape_json("a\nb\rc\td") == r#"a\nb\rc\td"#
+    assert artery.runtime.escape_json("\"\\\n\r\t") == r#"\"\\\n\r\t"#
+    let utf8 = "héllo — 世界 😀"
+    assert artery.runtime.escape_json(utf8) == utf8
+    let long_in = rph_repeat("ab\"cd\\ef\n", 128u64)
+    assert artery.runtime.escape_json(long_in) == rph_repeat(r#"ab\"cd\\ef\n"#, 128u64)
+}
+
+test "escape_json matches std.json.push_str wrapping for escape-safe inputs" {
+    let long_in = rph_repeat("ab\"cd\\ef\n", 64u64)
+    let cases: Vec<str> = [
+        "",
+        "plain ascii 123",
+        "say \"hi\"",
+        "a\\b",
+        "a\nb\rc\td",
+        "\"\\\n\r\t",
+        "héllo — 世界 😀",
+        long_in,
+    ]
+    for s in cases {
+        assert rph_std_json_string(s) == rph_wrapped_escape(s)
+    }
+
+    // FIXME: runtime.blood:279 escape_json (hand-rolled, same as runtime_lock_clip.blood:53)
+    // only escapes '"', '\\', '\n', '\r', '\t'. It does NOT escape other RFC 8259
+    // mandatory C0 control bytes (< 0x20) as \u00XX, unlike std.json.push_str used by
+    // msg/msg.blood:55. Assert current behavior here; this is a known discrepancy.
+    // Also note runtime.blood:10222-10247 double-escapes app_id/title (escape_json is
+    // applied to values that were already escaped), a separate bug outside this suite.
+    let ctrl = "a\u{1}b"
+    assert artery.runtime.escape_json(ctrl) == ctrl
+    assert rph_std_json_string(ctrl) == "\"a\\u0001b\""
+    assert rph_std_json_string(ctrl) != rph_wrapped_escape(ctrl)
+
+    let ctrl_1f = "a\u{1f}b"
+    assert artery.runtime.escape_json(ctrl_1f) == ctrl_1f
+    assert rph_std_json_string(ctrl_1f) != rph_wrapped_escape(ctrl_1f)
+}
+
+test "bind_mods_to_xkb_mask maps individual, combined, and unknown bits" {
+    assert artery.runtime.bind_mods_to_xkb_mask(0u32) == 0u32
+    assert artery.runtime.bind_mods_to_xkb_mask(artery.input.binding.MOD_SHIFT) == 1u32
+    assert artery.runtime.bind_mods_to_xkb_mask(artery.input.binding.MOD_CTRL) == 4u32
+    assert artery.runtime.bind_mods_to_xkb_mask(artery.input.binding.MOD_ALT) == 8u32
+    assert artery.runtime.bind_mods_to_xkb_mask(artery.input.binding.MOD_LOGO) == 64u32
+
+    let all_mods = artery.input.binding.MOD_SHIFT
+        | artery.input.binding.MOD_CTRL
+        | artery.input.binding.MOD_ALT
+        | artery.input.binding.MOD_LOGO
+    assert artery.runtime.bind_mods_to_xkb_mask(all_mods) == (1u32 | 4u32 | 8u32 | 64u32)
+
+    // Unknown/extra bits are ignored; only the four binding modifier bits contribute.
+    assert artery.runtime.bind_mods_to_xkb_mask(0xfffffff0u32) == 0u32
+    assert artery.runtime.bind_mods_to_xkb_mask(artery.input.binding.MOD_ALT | 0x1000u32) == 8u32
+    assert artery.runtime.bind_mods_to_xkb_mask(0xffffffffu32) == 77u32
+}
+
+test "keysym_to_evdev maps keysyms, folds A-Z, and returns 0 for unmapped" {
+    assert artery.runtime.keysym_to_evdev(-1i32) == 0u32
+    assert artery.runtime.keysym_to_evdev(-2147483648i32) == 0u32
+    assert artery.runtime.keysym_to_evdev(0i32) == 0u32
+
+    // ASCII A-Z folds to a-z.
+    assert artery.runtime.keysym_to_evdev(0x41i32) == 30u32 // A -> a
+    assert artery.runtime.keysym_to_evdev(0x51i32) == 16u32 // Q -> q
+    assert artery.runtime.keysym_to_evdev(0x5ai32) == 44u32 // Z -> z
+    assert artery.runtime.keysym_to_evdev(0x61i32) == 30u32 // a
+    assert artery.runtime.keysym_to_evdev(0x71i32) == 16u32 // q
+    assert artery.runtime.keysym_to_evdev(0x7ai32) == 44u32 // z
+    assert artery.runtime.keysym_to_evdev(0x5bi32) == 26u32 // '[' is not folded
+
+    // Enter and Escape.
+    assert artery.runtime.keysym_to_evdev(0xff0di32) == 28u32 // Return
+    assert artery.runtime.keysym_to_evdev(0xff8di32) == 28u32 // KP_Enter
+    assert artery.runtime.keysym_to_evdev(0xff1bi32) == 1u32 // Escape
+
+    // F1-F12.
+    assert artery.runtime.keysym_to_evdev(0xffbei32) == 59u32
+    assert artery.runtime.keysym_to_evdev(0xffbfi32) == 60u32
+    assert artery.runtime.keysym_to_evdev(0xffc0i32) == 61u32
+    assert artery.runtime.keysym_to_evdev(0xffc1i32) == 62u32
+    assert artery.runtime.keysym_to_evdev(0xffc2i32) == 63u32
+    assert artery.runtime.keysym_to_evdev(0xffc3i32) == 64u32
+    assert artery.runtime.keysym_to_evdev(0xffc4i32) == 65u32
+    assert artery.runtime.keysym_to_evdev(0xffc5i32) == 66u32
+    assert artery.runtime.keysym_to_evdev(0xffc6i32) == 67u32
+    assert artery.runtime.keysym_to_evdev(0xffc7i32) == 68u32
+    assert artery.runtime.keysym_to_evdev(0xffc8i32) == 87u32
+    assert artery.runtime.keysym_to_evdev(0xffc9i32) == 88u32
+
+    // Arrows and navigation.
+    assert artery.runtime.keysym_to_evdev(0xff50i32) == 102u32 // Home
+    assert artery.runtime.keysym_to_evdev(0xff51i32) == 105u32 // Left
+    assert artery.runtime.keysym_to_evdev(0xff52i32) == 103u32 // Up
+    assert artery.runtime.keysym_to_evdev(0xff53i32) == 106u32 // Right
+    assert artery.runtime.keysym_to_evdev(0xff54i32) == 108u32 // Down
+    assert artery.runtime.keysym_to_evdev(0xff55i32) == 104u32 // Page_Up
+    assert artery.runtime.keysym_to_evdev(0xff56i32) == 109u32 // Page_Down
+    assert artery.runtime.keysym_to_evdev(0xff57i32) == 107u32 // End
+
+    // Modifiers.
+    assert artery.runtime.keysym_to_evdev(0xffe1i32) == 42u32 // Shift_L
+    assert artery.runtime.keysym_to_evdev(0xffe2i32) == 54u32 // Shift_R
+    assert artery.runtime.keysym_to_evdev(0xffe3i32) == 29u32 // Control_L
+    assert artery.runtime.keysym_to_evdev(0xffe4i32) == 97u32 // Control_R
+    assert artery.runtime.keysym_to_evdev(0xffe9i32) == 56u32 // Alt_L
+    assert artery.runtime.keysym_to_evdev(0xffeai32) == 100u32 // Alt_R
+    assert artery.runtime.keysym_to_evdev(0xffebi32) == 125u32 // Super_L
+    assert artery.runtime.keysym_to_evdev(0xffeci32) == 126u32 // Super_R
+
+    // Unmapped keysyms (including Meta_L/Caps_Lock which are absent from the table).
+    assert artery.runtime.keysym_to_evdev(0xffe7i32) == 0u32
+    assert artery.runtime.keysym_to_evdev(0xffe5i32) == 0u32
+    assert artery.runtime.keysym_to_evdev(0x1234i32) == 0u32
+    assert artery.runtime.keysym_to_evdev(0x7fffffffi32) == 0u32
+}
+
+priv fn rph_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn rph_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+/// Send `wl_display.get_registry` + `wl_display.sync` on a raw socketpair client,
+/// pump the server display, and parse the advertised globals into name -> version.
+priv fn rph_fetch_globals(
+    d: vein.wl.Display,
+    cap_mask: u32,
+) -> Map<str, u32> needs { vein.VeinSys, artery.sys.ArterySys } {
+    let fds: [i32; 2] = [-1i32, -1i32]
+    assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+    let server_fd = fds[0]
+    let client_fd = fds[1]
+    let cid = d.create_client_fd(server_fd, cap_mask)
+    assert cid != 0u64
+
+    // wl_display(1).get_registry(opcode=1, size=12): new_id=2
+    // wl_display(1).sync(opcode=0, size=12): new_id=3
+    let req: Vec<u8> = []
+    rph_push_u32_le(mut req, 1u32)
+    rph_push_u32_le(mut req, (12u32 << 16u32) | 1u32)
+    rph_push_u32_le(mut req, 2u32)
+    rph_push_u32_le(mut req, 1u32)
+    rph_push_u32_le(mut req, (12u32 << 16u32) | 0u32)
+    rph_push_u32_le(mut req, 3u32)
+    let _ = artery.sys.ArterySys.fd_write_all(client_fd, req.view_of(), req.len())
+
+    let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+    let raw: Vec<u8> = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let globals: Map<str, u32> = Map.new()
+    let got_sync = false
+
+    for _ in 0..40 {
+        let _ = d.dispatch(0i32)
+        let _ = d.drain_events()
+        d.flush()
+        let pr = artery.sys.ArterySys.fd_poll(client_fd, 1i32, 10i32)
+        if pr > 0i32 {
+            loop {
+                let n = artery.sys.ArterySys.fd_read(client_fd, mut scratch, 4096u64)
+                if n <= 0 { break }
+                for j in 0..n.to_u64() {
+                    raw.push(scratch[j])
+                }
+            }
+        }
+        let pos: u64 = 0u64
+        while pos + 8u64 <= raw.len() {
+            let obj_id = rph_read_u32_le(raw.view_of(), pos)
+            let word1 = rph_read_u32_le(raw.view_of(), pos + 4u64)
+            let opcode = word1 & 0xffffu32
+            let size = (word1 >> 16u32).to_u64()
+            if size < 8u64 || pos + size > raw.len() {
+                break
+            }
+            let body = raw.view_of()[pos + 8u64..pos + size].to_vec()
+            if obj_id == 2u32 && opcode == 0u32 && body.len() >= 12u64 {
+                let slen = rph_read_u32_le(body.view_of(), 4u64).to_u64()
+                if slen > 0u64 && 8u64 + slen <= body.len() {
+                    let sbytes = body.view_of()[8u64..8u64 + slen - 1u64]
+                    let iface_name = std.text.from_utf8_slice(sbytes) ?? ""
+                    let padded = (slen + 3u64) & (0xffffffffffffffffu64 ^ 3u64)
+                    if 8u64 + padded + 4u64 <= body.len() {
+                        let ver = rph_read_u32_le(body.view_of(), 8u64 + padded)
+                        globals.insert(iface_name, ver)
+                    }
+                }
+            }
+            if obj_id == 3u32 && opcode == 0u32 {
+                got_sync = true
+            }
+            pos += size
+        }
+        if pos > 0u64 {
+            raw = if pos < raw.len() { raw.view_of()[pos..].to_vec() } else { [] }
+        }
+        if got_sync { break }
+    }
+    let _ = artery.sys.ArterySys.fd_close(client_fd)
+    assert got_sync
+    globals
+}
+
+priv fn rph_globals_with_flags(
+    cm: bool,
+    blur: bool,
+    dmabuf: bool,
+    fifo: bool,
+    timing: bool,
+) -> Map<str, u32> needs { vein.VeinSys, artery.sys.ArterySys } {
+    let d = vein.wl.Display.create() catch {
+        _ => {
+            assert false
+            let empty: Map<str, u32> = Map.new()
+            return empty
+        }
+    }
+    let _ = artery.runtime.register_globals_ex(d, cm, blur, dmabuf, fifo, timing)
+    let g = rph_fetch_globals(d, vein.wl.CAP_DEFAULT)
+    d.destroy()
+    g
+}
+
+test "register_globals_ex gates optional globals on capability flags" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        // All optional globals disabled; unconditional globals remain advertised.
+        let none = rph_globals_with_flags(false, false, false, false, false)
+        assert none.get_cloned("wp_color_manager_v1") == .None
+        assert none.get_cloned("ext_background_effect_manager_v1") == .None
+        assert none.get_cloned("zwp_linux_dmabuf_v1") == .None
+        assert none.get_cloned("wp_fifo_manager_v1") == .None
+        assert none.get_cloned("wp_commit_timing_manager_v1") == .None
+        assert none.get_cloned("wl_compositor") == .Some(6u32)
+        assert none.get_cloned("wp_color_representation_manager_v1") == .Some(1u32)
+        assert none.get_cloned("wp_tearing_control_manager_v1") == .Some(1u32)
+
+        // cm_enabled alone advertises wp_color_manager_v1.
+        let cm = rph_globals_with_flags(true, false, false, false, false)
+        assert cm.get_cloned("wp_color_manager_v1") == .Some(3u32)
+        assert cm.get_cloned("ext_background_effect_manager_v1") == .None
+        assert cm.get_cloned("zwp_linux_dmabuf_v1") == .None
+        assert cm.get_cloned("wp_fifo_manager_v1") == .None
+        assert cm.get_cloned("wp_commit_timing_manager_v1") == .None
+
+        // blur_enabled alone advertises ext_background_effect_manager_v1.
+        let blur = rph_globals_with_flags(false, true, false, false, false)
+        assert blur.get_cloned("wp_color_manager_v1") == .None
+        assert blur.get_cloned("ext_background_effect_manager_v1") == .Some(1u32)
+        assert blur.get_cloned("zwp_linux_dmabuf_v1") == .None
+        assert blur.get_cloned("wp_fifo_manager_v1") == .None
+        assert blur.get_cloned("wp_commit_timing_manager_v1") == .None
+
+        // dmabuf_enabled alone advertises zwp_linux_dmabuf_v1.
+        let dm = rph_globals_with_flags(false, false, true, false, false)
+        assert dm.get_cloned("wp_color_manager_v1") == .None
+        assert dm.get_cloned("ext_background_effect_manager_v1") == .None
+        assert dm.get_cloned("zwp_linux_dmabuf_v1") == .Some(6u32)
+        assert dm.get_cloned("wp_fifo_manager_v1") == .None
+        assert dm.get_cloned("wp_commit_timing_manager_v1") == .None
+
+        // fifo_enabled alone advertises wp_fifo_manager_v1 but not commit timing.
+        let fifo_only = rph_globals_with_flags(false, false, false, true, false)
+        assert fifo_only.get_cloned("wp_fifo_manager_v1") == .Some(1u32)
+        assert fifo_only.get_cloned("wp_commit_timing_manager_v1") == .None
+
+        // timing_enabled without fifo advertises neither fifo nor commit timing.
+        let timing_only = rph_globals_with_flags(false, false, false, false, true)
+        assert timing_only.get_cloned("wp_fifo_manager_v1") == .None
+        assert timing_only.get_cloned("wp_commit_timing_manager_v1") == .None
+
+        // wp_commit_timing_manager_v1 requires fifo && timing.
+        let both = rph_globals_with_flags(false, false, false, true, true)
+        assert both.get_cloned("wp_fifo_manager_v1") == .Some(1u32)
+        assert both.get_cloned("wp_commit_timing_manager_v1") == .Some(1u32)
+
+        // All flags enabled advertises every gated global.
+        let all = rph_globals_with_flags(true, true, true, true, true)
+        assert all.get_cloned("wp_color_manager_v1") == .Some(3u32)
+        assert all.get_cloned("ext_background_effect_manager_v1") == .Some(1u32)
+        assert all.get_cloned("zwp_linux_dmabuf_v1") == .Some(6u32)
+        assert all.get_cloned("wp_fifo_manager_v1") == .Some(1u32)
+        assert all.get_cloned("wp_commit_timing_manager_v1") == .Some(1u32)
+    }
+}
+
+priv fn rph_destroy_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+/// Create a headless runtime (which evaluates the FIFO / commit-timing env flags
+/// through private `env_flag_enabled`) and return `(fifo_enabled, timing_enabled)`.
+priv fn rph_create_flag_pair() -> (bool, bool) needs { std.sys.Env, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let rt = match artery.runtime.ArteryRuntime.create(320u32, 240u32, true, .None) {
+        .Ok(r) => r,
+        .Err(e) => {
+            artery.sys.log_err("rt_pure_helpers: ArteryRuntime.create failed: $e")
+            assert false
+            return (false, false)
+        }
+    }
+    let fifo = rt.fifo_enabled
+    let timing = rt.timing_enabled
+    rph_destroy_runtime(move rt)
+    (fifo, timing)
+}
+
+test "env_flag_enabled semantics via ArteryRuntime.create" {
+    provide { std.sys.Env.Test, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        // Unset env vars default to enabled.
+        let (fifo_default, timing_default) = rph_create_flag_pair()
+        assert fifo_default
+        assert timing_default
+
+        // Truthy values enable both flags.
+        std.sys.Env.Test.set("VIEWPORT_FIFO", "1")
+        std.sys.Env.Test.set("ARTERY_FIFO", "1")
+        std.sys.Env.Test.set("VIEWPORT_COMMIT_TIMING", "1")
+        std.sys.Env.Test.set("ARTERY_COMMIT_TIMING", "1")
+        let (fifo_on, timing_on) = rph_create_flag_pair()
+        assert fifo_on
+        assert timing_on
+
+        // Primary names disable on "0", "false", and "no" without affecting the other flag.
+        std.sys.Env.Test.set("VIEWPORT_FIFO", "0")
+        let (f_0, t_0) = rph_create_flag_pair()
+        assert !f_0
+        assert t_0
+
+        std.sys.Env.Test.set("VIEWPORT_FIFO", "false")
+        let (f_false, _) = rph_create_flag_pair()
+        assert !f_false
+
+        std.sys.Env.Test.set("VIEWPORT_FIFO", "no")
+        let (f_no, _) = rph_create_flag_pair()
+        assert !f_no
+
+        // Secondary (legacy ARTERY_*) names also disable when their value is falsey.
+        std.sys.Env.Test.set("VIEWPORT_FIFO", "1")
+        std.sys.Env.Test.set("ARTERY_FIFO", "0")
+        let (f_secondary, _) = rph_create_flag_pair()
+        assert !f_secondary
+
+        // Any value other than 0/false/no leaves the flag enabled.
+        std.sys.Env.Test.set("ARTERY_FIFO", "yes")
+        let (f_other, _) = rph_create_flag_pair()
+        assert f_other
+
+        // Commit timing uses the same semantics on VIEWPORT_COMMIT_TIMING/ARTERY_COMMIT_TIMING.
+        std.sys.Env.Test.set("VIEWPORT_COMMIT_TIMING", "false")
+        let (f_timing_false, t_false) = rph_create_flag_pair()
+        assert f_timing_false
+        assert !t_false
+
+        std.sys.Env.Test.set("VIEWPORT_COMMIT_TIMING", "1")
+        std.sys.Env.Test.set("ARTERY_COMMIT_TIMING", "no")
+        let (_, t_secondary) = rph_create_flag_pair()
+        assert !t_secondary
+    }
+}
