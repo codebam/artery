@@ -290,8 +290,12 @@ function syncButtons(container, items, activate) {
        is the digit and nothing else — "3" read aloud says nothing about what
        it is or whether you are on it — and the taskbar's `focused` class is
        the only thing that says which window has the keyboard. */
-    if (item.label && button.getAttribute?.('aria-label') !== item.label) {
-      button.setAttribute?.('aria-label', item.label);
+    if (item.label) {
+      if (button.getAttribute?.('aria-label') !== item.label) {
+        button.setAttribute?.('aria-label', item.label);
+      }
+    } else if (button.getAttribute?.('aria-label') != null) {
+      button.removeAttribute?.('aria-label');
     }
     /* The tooltip, for the same reason the tabs carry one (tiling.js): the
        taskbar ellipsises (`.taskbar button` in shell.css, capped at 16rem),
@@ -301,12 +305,18 @@ function syncButtons(container, items, activate) {
        the window title (with ", floating" appended for a floating window —
        the tooltip saying so is correct). The carrier's label says how much
        is hidden, which is what its tooltip should say too. */
-    if (item.label && button.title !== item.label) button.title = item.label;
+    if (item.label) {
+      if (button.title !== item.label) button.title = item.label;
+    } else if (button.title !== '') {
+      button.title = '';
+    }
     if (item.current !== undefined) {
       const current = item.current ? 'true' : 'false';
       if (button.getAttribute?.('aria-current') !== current) {
         button.setAttribute?.('aria-current', current);
       }
+    } else if (button.getAttribute?.('aria-current') != null) {
+      button.removeAttribute?.('aria-current');
     }
   }
 
@@ -592,7 +602,8 @@ function trayItemElement(id) {
 function positionTrayMenuAt(x, y, bounds) {
   const width = 240;
   const left = snapI32(Math.max(bounds.left, Math.min(x, bounds.right - width))) ?? 0;
-  const top = snapI32(y) ?? 0;
+  const maxTop = Math.max(bounds.top, bounds.bottom - 120);
+  const top = snapI32(Math.max(bounds.top, Math.min(y, maxTop))) ?? 0;
   const maxHeight = Math.max(120, Math.round(bounds.bottom - top - 8));
   trayMenuEl.style.left = `${left}px`;
   trayMenuEl.style.top = `${top}px`;
@@ -621,11 +632,14 @@ function showTrayMenu(message) {
 
   const list = document.createElement('div');
   list.className = 'tray-menu-list';
-  list.setAttribute('role', 'menu');
   buildTrayMenuRows(list, message.items ?? [], 0);
   trayMenuEl.append(list);
-  trayMenuEl.setAttribute('role', 'dialog');
-  trayMenuEl.setAttribute('aria-label', 'Tray menu');
+  if (trayMenuEl.getAttribute?.('role') !== 'menu') {
+    trayMenuEl.setAttribute?.('role', 'menu');
+  }
+  if (trayMenuEl.getAttribute?.('aria-label') !== 'Tray menu') {
+    trayMenuEl.setAttribute?.('aria-label', 'Tray menu');
+  }
 
   /* Under the icon that was clicked, and inside the screen: a menu opened by
      the rightmost icon on the bar would otherwise run off the edge, and the
@@ -972,14 +986,18 @@ function wireTrayItem(el) {
   el.addEventListener('wheel', (e) => {
     const item = el._tray;
     if (!item) return;
-    e.preventDefault();
     /* One step per notch, in whichever axis turned. A volume applet is the
-       usual consumer and it wants the sign, not the pixel delta. */
+       usual consumer and it wants the sign, not the pixel delta. A synthetic
+       or collapsed wheel event has no active delta and must not look like a
+       downward notch. */
     const horizontal = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+    const delta = horizontal ? e.deltaX : e.deltaY;
+    if (!Number.isFinite(delta) || delta === 0) return;
+    e.preventDefault();
     send({
       type: 'tray.scroll',
       id: item.id,
-      delta: (horizontal ? e.deltaX : e.deltaY) < 0 ? 1 : -1,
+      delta: delta < 0 ? 1 : -1,
       orientation: horizontal ? 'horizontal' : 'vertical',
     });
   });
@@ -1101,7 +1119,12 @@ function wireWidget(el) {
     }
     if (w.type === 'mpris') {
       /* A click that missed the buttons — on the cover or the title — is the
-         same as pressing play. */
+         same as pressing play, but only when there is a player that says it
+         can honour the toggle. */
+      const player = mprisPlayer;
+      const canToggle = player
+        && (player.status === 'playing' ? player.can_pause : player.can_play);
+      if (!canToggle) return;
       send({ type: 'mpris.control', action: 'play-pause' });
     } else if (w.type === 'disk') {
       /* Open the mount in the default file manager — for this user that is
@@ -1118,18 +1141,22 @@ function wireWidget(el) {
   el.addEventListener('wheel', (e) => {
     const w = el._widget;
     if (w?.type === 'mpris') {
+      const delta = e.deltaY;
+      if (!Number.isFinite(delta) || delta === 0) return;
       e.preventDefault();
       /* Scrolling a media widget skips, which is what every bar that has one
          does: up for the track before, down for the one after. */
-      send({ type: 'mpris.control', action: e.deltaY < 0 ? 'previous' : 'next' });
+      send({ type: 'mpris.control', action: delta < 0 ? 'previous' : 'next' });
       return;
     }
     if (!w || (w.type !== 'volume' && w.type !== 'mic')) return;
+    const delta = e.deltaY;
+    if (!Number.isFinite(delta) || delta === 0) return;
     e.preventDefault();
     /* Scrolling is the natural volume gesture: up to raise, down to lower,
        in 5% steps. `deltaY < 0` is wheel-up on a normal wheel. A mic widget
        drives the microphone rather than the speakers. */
-    audio(w, { delta: e.deltaY < 0 ? 5 : -5 });
+    audio(w, { delta: delta < 0 ? 5 : -5 });
   });
   el.addEventListener('contextmenu', (e) => {
     const w = el._widget;
@@ -1625,11 +1652,24 @@ function syncMprisWidget(el) {
      player's art is its own `https://` URL or a `data:` one the compositor
      built; anything else is no cover, hidden exactly as an absent one is. */
   const art = safeImageUrl(player.art);
-  if (art && cover.src !== art) cover.src = art;
+  if (art) {
+    if (cover.src !== art) cover.src = art;
+  } else {
+    cover.removeAttribute('src');
+    if (cover.src && cover.getAttribute?.('src') === null) cover.src = '';
+  }
   if (cover.hidden !== !art) cover.hidden = !art;
+
+  const labelButton = (button, text) => {
+    if (button.getAttribute?.('aria-label') !== text) {
+      button.setAttribute?.('aria-label', text);
+    }
+    if (button.title !== text) button.title = text;
+  };
 
   const previous = need('previous', 'button', 'mpris-button');
   setModule(previous, '󰒮');
+  labelButton(previous, 'Previous track');
   if (previous.hidden !== !player.can_go_previous) {
     previous.hidden = !player.can_go_previous;
   }
@@ -1637,12 +1677,15 @@ function syncMprisWidget(el) {
   const play = need('play', 'button', 'mpris-button');
   /* The glyph is what pressing it will do, which is the convention every
      player follows: a paused track shows play. */
-  setModule(play, player.status === 'playing' ? '󰏤' : '󰐊');
-  const canToggle = player.status === 'playing' ? player.can_pause : player.can_play;
+  const playing = player.status === 'playing';
+  setModule(play, playing ? '󰏤' : '󰐊');
+  labelButton(play, playing ? 'Pause' : 'Play');
+  const canToggle = playing ? player.can_pause : player.can_play;
   if (play.hidden !== !canToggle) play.hidden = !canToggle;
 
   const next = need('next', 'button', 'mpris-button');
   setModule(next, '󰒭');
+  labelButton(next, 'Next track');
   if (next.hidden !== !player.can_go_next) next.hidden = !player.can_go_next;
 
   const label = need('label', 'span', 'mpris-label');
@@ -1650,7 +1693,7 @@ function syncMprisWidget(el) {
      neither — a browser tab that has published the interface for media it has
      not loaded — is named by the player itself, so the widget still says what
      it is. */
-  const title = player.title || player.id;
+  const title = player.title || player.id || '';
   setModule(label, player.artist ? `${title} — ${player.artist}` : title);
 
   const tip = [player.title, player.artist, player.album]
