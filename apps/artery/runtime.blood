@@ -162,6 +162,9 @@ pub struct ArteryRuntime {
     pub dmabuf_tex_by_buf: Map<u64, (u64, u32, u32, bool)> = Map.new()
     pub dmabuf_buf_client: Map<u64, u64> = Map.new()
     pub dmabuf_retired_texs: Vec<u64> = []
+    pub dmabuf_active_release_buf: Map<u64, u64> = Map.new()
+    pub dmabuf_retired_release_bufs: Vec<(u64, u64)> = []
+    pub pending_flip_dmabuf_releases: Vec<(u32, u64, u64)> = []
     pub surface_buf_id: Map<u64, u64> = Map.new()
     pub dmabuf_fb_by_buf: Map<u64, u32> = Map.new()
     pub retired_drm_fbs: Vec<u32> = []
@@ -4870,48 +4873,86 @@ pub fn ArteryRuntime.syncobj_reconcile_retired_releases(
     state: artery.state.ArteryState,
     flipped_outputs: [(u64, u32)],
     busy_outputs: [u64],
-) needs { vein.backend.VeinBackendSys } {
-    if rt.retired_syncobj_releases.is_empty() {
+) needs { vein.VeinSys, vein.backend.VeinBackendSys } {
+    if rt.retired_syncobj_releases.is_empty() && rt.dmabuf_retired_release_bufs.is_empty() {
         return
     }
-    let retired = std.mem.take(mut rt.retired_syncobj_releases)
-    let kept: Vec<(u64, u64, u64)> = []
-    let to_signal: Vec<(u64, u64)> = []
-    for i in 0..retired.len() {
-        let e = retired[i]
-        let sid = e.0
-        let on_busy = for bi in 0..busy_outputs.len() {
-            if rt.surface_intersects_output(state, sid, busy_outputs[bi]) {
-                break true
+    if !rt.retired_syncobj_releases.is_empty() {
+        let retired = std.mem.take(mut rt.retired_syncobj_releases)
+        let kept: Vec<(u64, u64, u64)> = []
+        let to_signal: Vec<(u64, u64)> = []
+        for i in 0..retired.len() {
+            let e = retired[i]
+            let sid = e.0
+            let on_busy = for bi in 0..busy_outputs.len() {
+                if rt.surface_intersects_output(state, sid, busy_outputs[bi]) {
+                    break true
+                }
+            } else {
+                false
             }
-        } else {
-            false
-        }
-        if on_busy {
-            kept.push(e)
-            continue
-        }
-        let on_flips = false
-        for fi in 0..flipped_outputs.len() {
-            let fcrtc = flipped_outputs[fi].1
-            if fcrtc != 0u32 && rt.surface_intersects_output(state, sid, flipped_outputs[fi].0) {
-                rt.pending_flip_releases.push((fcrtc, sid, e.1, e.2))
-                on_flips = true
+            if on_busy {
+                kept.push(e)
+                continue
+            }
+            let on_flips = false
+            for fi in 0..flipped_outputs.len() {
+                let fcrtc = flipped_outputs[fi].1
+                if fcrtc != 0u32 && rt.surface_intersects_output(state, sid, flipped_outputs[fi].0) {
+                    rt.pending_flip_releases.push((fcrtc, sid, e.1, e.2))
+                    on_flips = true
+                }
+            }
+            if !on_flips {
+                to_signal.push((e.1, e.2))
             }
         }
-        if !on_flips {
-            to_signal.push((e.1, e.2))
+        rt.retired_syncobj_releases = move kept
+        for i in 0..to_signal.len() {
+            rt.syncobj_signal_point(to_signal[i].0, to_signal[i].1)
         }
     }
-    rt.retired_syncobj_releases = move kept
-    for i in 0..to_signal.len() {
-        rt.syncobj_signal_point(to_signal[i].0, to_signal[i].1)
+    if !rt.dmabuf_retired_release_bufs.is_empty() {
+        let retired_bufs = std.mem.take(mut rt.dmabuf_retired_release_bufs)
+        let kept_bufs: Vec<(u64, u64)> = []
+        let to_release_bufs: Vec<u64> = []
+        for i in 0..retired_bufs.len() {
+            let e = retired_bufs[i]
+            let sid = e.0
+            let buf_id = e.1
+            let on_busy = for bi in 0..busy_outputs.len() {
+                if rt.surface_intersects_output(state, sid, busy_outputs[bi]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if on_busy {
+                kept_bufs.push(e)
+                continue
+            }
+            let flip_crtc: u32 = 0u32
+            for fi in 0..flipped_outputs.len() {
+                if rt.surface_intersects_output(state, sid, flipped_outputs[fi].0) {
+                    flip_crtc = flipped_outputs[fi].1
+                }
+            }
+            if flip_crtc != 0u32 {
+                rt.pending_flip_dmabuf_releases.push((flip_crtc, sid, buf_id))
+            } else {
+                to_release_bufs.push(buf_id)
+            }
+        }
+        rt.dmabuf_retired_release_bufs = move kept_bufs
+        for i in 0..to_release_bufs.len() {
+            vein.wl.post_event(to_release_bufs[i], vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+        }
     }
 }
 
 /// Signal all syncobj release points queued on flips completed by `crtc_id`.
-pub fn ArteryRuntime.syncobj_complete_flip_releases(mut rt: ArteryRuntime, crtc_id: u32) needs { vein.backend.VeinBackendSys } {
-    if rt.pending_flip_releases.is_empty() {
+pub fn ArteryRuntime.syncobj_complete_flip_releases(mut rt: ArteryRuntime, crtc_id: u32) needs { vein.VeinSys, vein.backend.VeinBackendSys } {
+    if rt.pending_flip_releases.is_empty() && rt.pending_flip_dmabuf_releases.is_empty() {
         return
     }
     let to_signal: Vec<(u64, u64)> = []
@@ -4928,10 +4969,24 @@ pub fn ArteryRuntime.syncobj_complete_flip_releases(mut rt: ArteryRuntime, crtc_
     for i in 0..to_signal.len() {
         rt.syncobj_signal_point(to_signal[i].0, to_signal[i].1)
     }
+    let to_release_bufs: Vec<u64> = []
+    let kept_bufs: Vec<(u32, u64, u64)> = []
+    for i in 0..rt.pending_flip_dmabuf_releases.len() {
+        let e = rt.pending_flip_dmabuf_releases[i]
+        if e.0 == crtc_id {
+            to_release_bufs.push(e.2)
+        } else {
+            kept_bufs.push(e)
+        }
+    }
+    rt.pending_flip_dmabuf_releases = move kept_bufs
+    for i in 0..to_release_bufs.len() {
+        vein.wl.post_event(to_release_bufs[i], vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+    }
 }
 
 /// Signal all active/pending syncobj release points (used by synchronous nested/dumb scanout).
-pub fn ArteryRuntime.syncobj_complete_all_pending_releases(mut rt: ArteryRuntime) needs { vein.backend.VeinBackendSys } {
+pub fn ArteryRuntime.syncobj_complete_all_pending_releases(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.backend.VeinBackendSys } {
     let to_signal: Vec<(u64, u64)> = []
     for i in 0..rt.pending_flip_releases.len() {
         to_signal.push((rt.pending_flip_releases[i].2, rt.pending_flip_releases[i].3))
@@ -4943,6 +4998,18 @@ pub fn ArteryRuntime.syncobj_complete_all_pending_releases(mut rt: ArteryRuntime
     rt.retired_syncobj_releases = []
     for i in 0..to_signal.len() {
         rt.syncobj_signal_point(to_signal[i].0, to_signal[i].1)
+    }
+    let to_release_bufs: Vec<u64> = []
+    for i in 0..rt.pending_flip_dmabuf_releases.len() {
+        to_release_bufs.push(rt.pending_flip_dmabuf_releases[i].2)
+    }
+    rt.pending_flip_dmabuf_releases = []
+    for i in 0..rt.dmabuf_retired_release_bufs.len() {
+        to_release_bufs.push(rt.dmabuf_retired_release_bufs[i].1)
+    }
+    rt.dmabuf_retired_release_bufs = []
+    for i in 0..to_release_bufs.len() {
+        vein.wl.post_event(to_release_bufs[i], vein.proto.EV_WL_BUFFER_RELEASE, [], [])
     }
 }
 
@@ -5049,13 +5116,46 @@ pub fn ArteryRuntime.syncobj_handle_eventfd_wakeup(
     }
 }
 
+priv fn ArteryRuntime.syncobj_entry_dead(
+    rt: ArteryRuntime,
+    surf_id: u64,
+    tl_id: u64,
+    client_id: u64,
+    dead_set: Set<u64>,
+) -> bool {
+    let scid = rt.surface_client_id(surf_id)
+    scid == 0u64 || scid == client_id || dead_set.contains(tl_id)
+}
+
+priv fn ArteryRuntime.syncobj_cleanup_surface(mut rt: ArteryRuntime, surf_id: u64) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+    let kept_a: Vec<(u64, u64, u64)> = []
+    let dropped_tls: Vec<u64> = []
+    for ai in 0..rt.surface_pending_acquire.len() {
+        let e = rt.surface_pending_acquire[ai]
+        if e.0 == surf_id {
+            dropped_tls.push(e.1)
+            rt.syncobj_remove_eventfd_for(e.0, e.1, e.2)
+        } else {
+            kept_a.push(e)
+        }
+    }
+    rt.surface_pending_acquire = move kept_a
+    rt.syncobj_release_surface(surf_id)
+    rt.syncobj_remove_eventfds_for_surface(surf_id)
+    for di in 0..dropped_tls.len() {
+        rt.syncobj_maybe_destroy(dropped_tls[di])
+    }
+}
+
 priv fn ArteryRuntime.syncobj_on_client_disconnect(mut rt: ArteryRuntime, client_id: u64) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
     let dead_tls: Vec<(u64, u32)> = []
+    let dead_set: Set<u64> = Set.new()
     let kept_tls: Vec<(u64, u64, u32, bool)> = []
     for i in 0..rt.syncobj_timelines.len() {
         let t = rt.syncobj_timelines[i]
         if t.1 == client_id {
             dead_tls.push((t.0, t.2))
+            let _ = dead_set.insert(t.0)
         } else {
             kept_tls.push(t)
         }
@@ -5064,14 +5164,7 @@ priv fn ArteryRuntime.syncobj_on_client_disconnect(mut rt: ArteryRuntime, client
     let kept_efds: Vec<(u64, u64, u64, i32, u64)> = []
     for i in 0..rt.syncobj_acquire_eventfds.len() {
         let e = rt.syncobj_acquire_eventfds[i]
-        let scid = rt.surface_client_id(e.0)
-        let is_dead = scid == 0u64 || scid == client_id
-        if !is_dead {
-            for di in 0..dead_tls.len() {
-                if dead_tls[di].0 == e.1 { is_dead = true; break }
-            }
-        }
-        if is_dead {
+        if rt.syncobj_entry_dead(e.0, e.1, client_id, dead_set) {
             rt.event_loop.del_fd(e.3) catch { _ => {} }
             vein.VeinSys.wl_close_fd(e.3)
         } else {
@@ -5080,55 +5173,44 @@ priv fn ArteryRuntime.syncobj_on_client_disconnect(mut rt: ArteryRuntime, client
     }
     rt.syncobj_acquire_eventfds = move kept_efds
     let kept_acq: Vec<(u64, u64, u64)> = []
+    let removed_acq_pts: Vec<(u64, u64)> = []
     for i in 0..rt.surface_pending_acquire.len() {
         let e = rt.surface_pending_acquire[i]
-        let scid = rt.surface_client_id(e.0)
-        let is_dead = scid == 0u64 || scid == client_id
-        if !is_dead {
-            for di in 0..dead_tls.len() {
-                if dead_tls[di].0 == e.1 { is_dead = true; break }
-            }
+        if rt.syncobj_entry_dead(e.0, e.1, client_id, dead_set) {
+            removed_acq_pts.push((e.1, e.2))
+        } else {
+            kept_acq.push(e)
         }
-        if !is_dead { kept_acq.push(e) }
     }
     rt.surface_pending_acquire = move kept_acq
+    for i in 0..removed_acq_pts.len() {
+        let tl_id = removed_acq_pts[i].0
+        let pt = removed_acq_pts[i].1
+        let cleared = rt.compositor.blockers.signal_syncobj(tl_id, pt)
+        rt.compositor.promote_cleared_commits(cleared.view_of())
+    }
     let kept_rel: Vec<(u64, u64, u64)> = []
     for i in 0..rt.surface_active_release.len() {
         let e = rt.surface_active_release[i]
-        let scid = rt.surface_client_id(e.0)
-        let is_dead = scid == 0u64 || scid == client_id
-        if !is_dead {
-            for di in 0..dead_tls.len() {
-                if dead_tls[di].0 == e.1 { is_dead = true; break }
-            }
+        if !rt.syncobj_entry_dead(e.0, e.1, client_id, dead_set) {
+            kept_rel.push(e)
         }
-        if !is_dead { kept_rel.push(e) }
     }
     rt.surface_active_release = move kept_rel
     let kept_ret_rel: Vec<(u64, u64, u64)> = []
     for i in 0..rt.retired_syncobj_releases.len() {
         let e = rt.retired_syncobj_releases[i]
-        let scid = rt.surface_client_id(e.0)
-        let is_dead = scid == 0u64 || scid == client_id
-        if !is_dead {
-            for di in 0..dead_tls.len() {
-                if dead_tls[di].0 == e.1 { is_dead = true; break }
-            }
+        if !rt.syncobj_entry_dead(e.0, e.1, client_id, dead_set) {
+            kept_ret_rel.push(e)
         }
-        if !is_dead { kept_ret_rel.push(e) }
     }
     rt.retired_syncobj_releases = move kept_ret_rel
     let kept_flip_rel: Vec<(u32, u64, u64, u64)> = []
     for i in 0..rt.pending_flip_releases.len() {
         let e = rt.pending_flip_releases[i]
-        let scid = rt.surface_client_id(e.1)
-        let is_dead = scid == 0u64 || scid == client_id
-        if !is_dead {
-            for di in 0..dead_tls.len() {
-                if dead_tls[di].0 == e.2 { is_dead = true; break }
-            }
+        if !rt.syncobj_entry_dead(e.1, e.2, client_id, dead_set) {
+            kept_flip_rel.push(e)
         }
-        if !is_dead { kept_flip_rel.push(e) }
     }
     rt.pending_flip_releases = move kept_flip_rel
     if rt.drm is .Some(d) {
@@ -7154,7 +7236,23 @@ pub fn ArteryRuntime.find_surface_pixels(rt: ArteryRuntime, surface_id: u64) -> 
     .None
 }
 
-priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, artery.sys.ArterySys } {
+priv fn ArteryRuntime.cleanup_unmapped_view_surface(mut rt: ArteryRuntime, surf_id: u64, vid: u32) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+    rt.syncobj_cleanup_surface(surf_id)
+    rt.release_dmabuf_surface_buffers(surf_id)
+    if rt.interactive_grab_view_id == vid {
+        rt.interactive_grab_kind = 0u32
+        rt.interactive_grab_view_id = 0u32
+        rt.interactive_grab_button = 0u32
+    }
+    if rt.focused_wl_surface == surf_id {
+        rt.focused_wl_surface = 0u64
+    }
+    if rt.pointer_wl_surface == surf_id {
+        rt.pointer_wl_surface = 0u64
+    }
+}
+
+priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     // Pre-index per-tick lookup tables so the toplevel loop stays O(T + L + W).
     let surf_by_xdg_obj: Map<u64, u64> = Map.new()
     for si in 0..rt.handlers.xdg.surfaces.len() {
@@ -7246,6 +7344,8 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                 let vid_l = rt.links[li].view_id
                 let link_surf_l = rt.links[li].surface_id
                 let link_logged_l = rt.links[li].logged_map
+                let cleanup_surf = if link_surf_l != 0u64 { link_surf_l } else { surf_id }
+                rt.cleanup_unmapped_view_surface(cleanup_surf, vid_l)
                 rt.compositor.presentation.discard_surface(link_surf_l)
                 rt.handlers.foreign_toplevel.notify_window_closed(tl_window_id)
                 rt.handlers.screencopy.notify_toplevel_closed(tl_window_id)
@@ -7547,6 +7647,7 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
             } else {
                 let vid = rt.links[li].view_id
                 let link_surf = rt.links[li].surface_id
+                rt.cleanup_unmapped_view_surface(link_surf, vid)
                 rt.compositor.presentation.discard_surface(link_surf)
                 rt.handlers.foreign_toplevel.notify_window_closed(wl_wid)
                 rt.handlers.screencopy.notify_toplevel_closed(wl_wid)
@@ -8899,7 +9000,8 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 let _ = rt.pending_cb_by_surface.remove(r.obj_id)
                 let _ = rt.lc.surface_pending_null_attach.remove(r.obj_id)
                 let _ = rt.lc.surface_has_committed_buf.remove(r.obj_id)
-                rt.syncobj_release_surface(r.obj_id)
+                rt.syncobj_cleanup_surface(r.obj_id)
+                rt.release_dmabuf_surface_buffers(r.obj_id)
                 rt.clear_fifo_surface(r.obj_id)
                 rt.destroy_surface_shm_resources(r.obj_id)
                 let _ = rt.single_pixel_surfaces.remove(r.obj_id)
@@ -8908,22 +9010,6 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 let _ = rt.dmabuf_surface_dims.remove(r.obj_id)
                 let _ = rt.dmabuf_surface_opaque.remove(r.obj_id)
                 rt.gc_retired_dmabuf_texs()
-                let kept_a: Vec<(u64, u64, u64)> = []
-                let drop_tls: Vec<u64> = []
-                for ai in 0..rt.surface_pending_acquire.len() {
-                    let e = rt.surface_pending_acquire[ai]
-                    if e.0 == r.obj_id {
-                        drop_tls.push(e.1)
-                        rt.syncobj_remove_eventfd_for(e.0, e.1, e.2)
-                    } else {
-                        kept_a.push(e)
-                    }
-                }
-                rt.surface_pending_acquire = move kept_a
-                rt.syncobj_remove_eventfds_for_surface(r.obj_id)
-                for di in 0..drop_tls.len() {
-                    rt.syncobj_maybe_destroy(drop_tls[di])
-                }
             } else if r.iface_idx == vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1 {
                 for ti in 0..rt.syncobj_timelines.len() {
                     if rt.syncobj_timelines[ti].0 == r.obj_id {
@@ -10165,7 +10251,99 @@ priv fn ArteryRuntime.gc_retired_dmabuf_texs(mut rt: ArteryRuntime) needs { vein
     rt.dmabuf_retired_texs = move keep
 }
 
+priv fn ArteryRuntime.dmabuf_track_replace(mut rt: ArteryRuntime, surf_id: u64, buf_id: u64, implicit_release: bool) {
+    if rt.dmabuf_active_release_buf.get_cloned(surf_id) is .Some(prev) {
+        if prev != buf_id {
+            rt.dmabuf_retired_release_bufs.push((surf_id, prev))
+        }
+        let _ = rt.dmabuf_active_release_buf.remove(surf_id)
+    }
+    if implicit_release && buf_id != 0u64 {
+        rt.dmabuf_active_release_buf.insert(surf_id, buf_id)
+    }
+}
+
+priv fn ArteryRuntime.flush_dmabuf_retired_for_surface(mut rt: ArteryRuntime, surf_id: u64) needs { vein.VeinSys } {
+    let keep: Vec<(u64, u64)> = []
+    for i in 0..rt.dmabuf_retired_release_bufs.len() {
+        let e = rt.dmabuf_retired_release_bufs[i]
+        if e.0 == surf_id {
+            vein.wl.post_event(e.1, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+        } else {
+            keep.push(e)
+        }
+    }
+    rt.dmabuf_retired_release_bufs = move keep
+    let keep_pf: Vec<(u32, u64, u64)> = []
+    for i in 0..rt.pending_flip_dmabuf_releases.len() {
+        let e = rt.pending_flip_dmabuf_releases[i]
+        if e.1 == surf_id {
+            vein.wl.post_event(e.2, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+        } else {
+            keep_pf.push(e)
+        }
+    }
+    rt.pending_flip_dmabuf_releases = move keep_pf
+}
+
+priv fn ArteryRuntime.release_dmabuf_surface_buffers(mut rt: ArteryRuntime, surf_id: u64) needs { vein.VeinSys } {
+    if rt.dmabuf_active_release_buf.remove(surf_id) is .Some(bid) {
+        vein.wl.post_event(bid, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+    }
+    rt.flush_dmabuf_retired_for_surface(surf_id)
+}
+
+priv fn ArteryRuntime.forget_dmabuf_buffer_release(mut rt: ArteryRuntime, buf_id: u64) {
+    let drop_surfs: Vec<u64> = []
+    for entry in rt.dmabuf_active_release_buf.entries() {
+        if entry.1 == buf_id {
+            drop_surfs.push(entry.0)
+        }
+    }
+    for i in 0..drop_surfs.len() {
+        let _ = rt.dmabuf_active_release_buf.remove(drop_surfs[i])
+    }
+    rt.dmabuf_retired_release_bufs.retain { e => e.1 != buf_id }
+    rt.pending_flip_dmabuf_releases.retain { e => e.2 != buf_id }
+}
+
+priv fn ArteryRuntime.forget_dmabuf_releases_for_client(mut rt: ArteryRuntime, client_id: u64) {
+    let dead_surfs: Set<u64> = Set.new()
+    for entry in rt.dmabuf_active_release_buf.entries() {
+        let scid = rt.surface_client_id(entry.0)
+        if scid == 0u64 || scid == client_id {
+            let _ = dead_surfs.insert(entry.0)
+        }
+    }
+    for i in 0..rt.dmabuf_retired_release_bufs.len() {
+        let sid = rt.dmabuf_retired_release_bufs[i].0
+        let scid = rt.surface_client_id(sid)
+        if scid == 0u64 || scid == client_id {
+            let _ = dead_surfs.insert(sid)
+        }
+    }
+    for i in 0..rt.pending_flip_dmabuf_releases.len() {
+        let sid = rt.pending_flip_dmabuf_releases[i].1
+        let scid = rt.surface_client_id(sid)
+        if scid == 0u64 || scid == client_id {
+            let _ = dead_surfs.insert(sid)
+        }
+    }
+    let drop_active: Vec<u64> = []
+    for sid in dead_surfs.items_view() {
+        if rt.dmabuf_active_release_buf.contains(sid) {
+            drop_active.push(sid)
+        }
+    }
+    for i in 0..drop_active.len() {
+        let _ = rt.dmabuf_active_release_buf.remove(drop_active[i])
+    }
+    rt.dmabuf_retired_release_bufs.retain { e => !dead_surfs.contains(e.0) }
+    rt.pending_flip_dmabuf_releases.retain { e => !dead_surfs.contains(e.1) }
+}
+
 priv fn ArteryRuntime.destroy_cached_dmabuf_buf(mut rt: ArteryRuntime, buf_id: u64) needs { vein.backend.VeinBackendSys, vein.render.VeinRenderSys } {
+    rt.forget_dmabuf_buffer_release(buf_id)
     let _ = rt.dmabuf_buf_client.remove(buf_id)
     if rt.dmabuf_fb_by_buf.remove(buf_id) is .Some(fb) {
         if fb != 0u32 {
@@ -10268,6 +10446,7 @@ priv fn ArteryRuntime.destroy_cached_dmabuf_client(mut rt: ArteryRuntime, client
         rt.destroy_cached_dmabuf_buf(drop_bufs[i])
     }
     rt.gc_retired_dmabuf_texs()
+    rt.forget_dmabuf_releases_for_client(client_id)
 }
 
 priv fn ArteryRuntime.clear_fifo_surface(mut rt: ArteryRuntime, surf_id: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys } {
@@ -10399,7 +10578,9 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
             committed_dmabuf = true
             rt.gc_retired_dmabuf_texs()
             if sync_rel.is_none() {
-                vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                rt.dmabuf_track_replace(surf_id, buf_id, true)
+            } else {
+                rt.dmabuf_track_replace(surf_id, buf_id, false)
             }
         } else if rt.compositor.get_single_pixel(buf_id) is .Some((sr, sg, sb, sa)) {
             rt.destroy_surface_shm_resources(surf_id)
@@ -10410,6 +10591,7 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
             let _ = rt.dmabuf_surface_opaque.remove(surf_id)
             let _ = rt.surface_fourcc.remove(surf_id)
             rt.lc.surface_has_committed_buf.insert(surf_id, true)
+            rt.dmabuf_track_replace(surf_id, 0u64, false)
             committed_sp = true
             rt.gc_retired_dmabuf_texs()
             if sync_rel.is_none() {
@@ -10430,7 +10612,9 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
                 rt.gc_retired_dmabuf_texs()
             }
             if sync_rel.is_none() {
-                vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                rt.dmabuf_track_replace(surf_id, buf_id, true)
+            } else {
+                rt.dmabuf_track_replace(surf_id, buf_id, false)
             }
         } else {
             let _ = rt.single_pixel_surfaces.remove(surf_id)
@@ -10549,6 +10733,7 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
         let _ = rt.single_pixel_surfaces.remove(surf_id)
         let _ = rt.surface_buf_id.remove(surf_id)
         let _ = rt.dmabuf_surfaces.remove(surf_id)
+        rt.dmabuf_track_replace(surf_id, 0u64, false)
         if rt.vk is .Some(vk) {
             if rt.shm_tex_cache.remove(surf_id) is .Some(old_t) {
                 vk.destroy_texture(vein.render.TextureId.new(old_t))
@@ -10600,6 +10785,7 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
         let _ = rt.dmabuf_surfaces.remove(surf_id)
         let _ = rt.dmabuf_surface_dims.remove(surf_id)
         let _ = rt.dmabuf_surface_opaque.remove(surf_id)
+        rt.dmabuf_track_replace(surf_id, 0u64, false)
         rt.gc_retired_dmabuf_texs()
         rt.lc.surface_has_committed_buf.insert(surf_id, true)
         if rt.vk.is_some() || rt.gles.is_some() {
