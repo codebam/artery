@@ -993,6 +993,42 @@ priv fn binding_keysym_str(evdev_key: u32, xkb_keysym: u32) -> str {
     evdev_to_keysym(evdev_key)
 }
 
+/// True when `s` is a single ASCII letter (`A`-`Z` or `a`-`z`).
+priv fn is_ascii_letter_str(s: str) -> bool {
+    if s.len() != 1u64 {
+        return false
+    }
+    let b = s.byte(0u64)
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// Match a key press against bindings: prefer the layout-resolved xkb keysym,
+/// falling back to the unshifted physical evdev keysym only for non-letter keys
+/// (e.g. `Mod4+Shift+1` where xkb yields `"!"` while bindings register `"1"`).
+priv fn match_key_with_evdev_fallback(
+    bindings: [artery.input.binding.Binding],
+    active_mode: str,
+    mods: u32,
+    evdev_key: u32,
+    xkb_keysym: u32,
+    locked: bool,
+) -> Option<artery.input.binding.Action> {
+    let ks = binding_keysym_str(evdev_key, xkb_keysym)
+    if ks.is_empty() {
+        return .None
+    }
+    if artery.input.binding.match_key(bindings, active_mode, mods, ks, locked) is .Some(act) {
+        return .Some(move act)
+    }
+    if !is_ascii_letter_str(ks) {
+        let raw_ks = evdev_to_keysym(evdev_key)
+        if !raw_ks.is_empty() && raw_ks != ks && !is_ascii_letter_str(raw_ks) {
+            return artery.input.binding.match_key(bindings, active_mode, mods, raw_ks, locked)
+        }
+    }
+    .None
+}
+
 /// Update pressed-consumed keycode tracking and report whether this key event is suppressed.
 priv fn update_consumed_key(mut consumed_keys: Set<u32>, key: u32, is_pressed: bool, consumed: bool) -> bool {
     if is_pressed {
@@ -1910,17 +1946,16 @@ priv fn ArteryRuntime.dispatch_key_press_ex(
     let shortcuts_inhibited = rt.handlers.input_ext.is_shortcuts_inhibited(rt.focused_wl_surface)
     let xw_kbd_grab = rt.has_active_xw_keyboard_grab_checked(rt.focused_wl_surface, locked_any)
     if is_pressed && !shortcuts_inhibited && !xw_kbd_grab {
-        let ks = binding_keysym_str(evdev_key, xkb_keysym)
-        if !ks.is_empty() {
-            if artery.input.binding.match_key(
-                state.input.bindings.view_of(),
-                state.input.active_mode,
-                state.input.modifiers,
-                ks,
-                state.lock_power.locked
-            ) is .Some(act) {
-                consumed = true
-                match act {
+        if match_key_with_evdev_fallback(
+            state.input.bindings.view_of(),
+            state.input.active_mode,
+            state.input.modifiers,
+            evdev_key,
+            xkb_keysym,
+            state.lock_power.locked
+        ) is .Some(act) {
+            consumed = true
+            match act {
                     .Exec(cmd) => {
                         let _ = artery.sys.spawn_sh(cmd)
                     }
@@ -2034,7 +2069,6 @@ priv fn ArteryRuntime.dispatch_key_press_ex(
                         state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"${escape_json(cmd_name)}\",\"args\":$a_str}", false)
                     }
                 }
-            }
         }
     }
     let is_escape = if vkb_custom_keymap || xkb_keysym != 0u32 {
@@ -16078,5 +16112,50 @@ test "builtin lock preserves shell ownership across supersede_for_builtin and di
 
         rt.event_loop.destroy()
         rt.display.destroy()
+    }
+}
+
+test "match_key_with_evdev_fallback handles Mod4+Shift+digit without misfiring non-QWERTY letters" {
+    let mod_ws = artery.input.binding.MOD_LOGO | artery.input.binding.MOD_SHIFT
+    let bindings: Vec<artery.input.binding.Binding> = [
+        artery.input.binding.Binding { modifiers: mod_ws, keysym: "1", action: .Shell("workspace.move 1") },
+        artery.input.binding.Binding { modifiers: mod_ws, keysym: "9", action: .Shell("workspace.move 9") },
+        artery.input.binding.Binding { modifiers: mod_ws, keysym: "minus", action: .Shell("resize.shrink") },
+        artery.input.binding.Binding { modifiers: artery.input.binding.MOD_LOGO, keysym: "q", action: .Close },
+        artery.input.binding.Binding { modifiers: mod_ws, keysym: "q", action: .Exit },
+    ]
+    // US QWERTY Mod4+Shift+1..9 produce '!'..'(' from xkb; fallback to evdev matches "1".."9".
+    if match_key_with_evdev_fallback(bindings.view_of(), "default", mod_ws, 2u32, 0x21u32, false) is .Some(.Shell(cmd1)) {
+        assert cmd1 == "workspace.move 1"
+    } else {
+        assert false
+    }
+    if match_key_with_evdev_fallback(bindings.view_of(), "default", mod_ws, 10u32, 0x28u32, false) is .Some(.Shell(cmd9)) {
+        assert cmd9 == "workspace.move 9"
+    } else {
+        assert false
+    }
+    if match_key_with_evdev_fallback(bindings.view_of(), "default", mod_ws, 12u32, 0x5fu32, false) is .Some(.Shell(cmdm)) {
+        assert cmdm == "resize.shrink"
+    } else {
+        assert false
+    }
+
+    // Non-QWERTY layouts must never misfire letter bindings via physical evdev fallback:
+    // AZERTY 'a' on physical 'q' (evdev 16) -> must not match Mod4+q.
+    assert match_key_with_evdev_fallback(bindings.view_of(), "default", artery.input.binding.MOD_LOGO, 16u32, 0x61u32, false) is .None
+    // Dvorak '\'' / '"' on physical 'q' (evdev 16) -> must not match Mod4+q or Mod4+Shift+q.
+    assert match_key_with_evdev_fallback(bindings.view_of(), "default", artery.input.binding.MOD_LOGO, 16u32, 0x27u32, false) is .None
+    assert match_key_with_evdev_fallback(bindings.view_of(), "default", mod_ws, 16u32, 0x22u32, false) is .None
+
+    // Explicit shifted-symbol binding still wins before evdev fallback.
+    let shifted_bindings: Vec<artery.input.binding.Binding> = [
+        artery.input.binding.Binding { modifiers: mod_ws, keysym: "!", action: .Exec("explicit-bang") },
+        artery.input.binding.Binding { modifiers: mod_ws, keysym: "1", action: .Shell("workspace.move 1") },
+    ]
+    if match_key_with_evdev_fallback(shifted_bindings.view_of(), "default", mod_ws, 2u32, 0x21u32, false) is .Some(.Exec(ecmd)) {
+        assert ecmd == "explicit-bang"
+    } else {
+        assert false
     }
 }
