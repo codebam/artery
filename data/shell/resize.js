@@ -18,6 +18,10 @@
  * what makes the model predictable — nothing you are not touching changes
  * size. */
 function beginColumnDrag(event, workspace, column) {
+  /* Only the primary button starts a drag; a right or middle click on the
+     divider must not capture the pointer or relayout the strip. Synthetic
+     events with no button field are treated as the primary button. */
+  if ((event.button ?? 0) !== 0) return;
   event.preventDefault();
   event.stopPropagation();
 
@@ -121,6 +125,10 @@ function resizeColumn(workspace, id, dx, west) {
 
 function resizeByDelta(id, dx, dy, edge) {
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+  /* A window in a covering state is drawn at the output's rect, not at its
+     own saved float or column width. A resize while fullscreen or maximized
+     must not mutate the floating rect hidden behind that state. */
+  if (isFullscreen(id) || isMaximized(id)) return;
   const { west, north, horizontal, vertical } = edgesOf(edge);
   if (!horizontal) dx = 0;
   if (!vertical) dy = 0;
@@ -134,32 +142,37 @@ function resizeByDelta(id, dx, dy, edge) {
      corner behind the hand travels with the pointer. The clamp is applied to
      the size first and the move worked out from what the size actually became,
      so a drag that runs into the minimum stops rather than sliding the window
-     across the desktop from an edge that can no longer move. */
+     across the desktop from an edge that can no longer move. The same applies
+     to the maximum: the size is capped before x/y are derived, so dragging a
+     west or north edge into maxsize pins the far edge instead of drifting. */
   const floating = floatingOf(id);
   if (floating) {
     const view = views.get(id);
     const minWidth = parseInt(view?.el?.style?.minWidth, 10) || 80;
     const minHeight = parseInt(view?.el?.style?.minHeight, 10) || 60;
+    /* A positive finite maxsize from the window rule caps the window; min
+       bounds still hold if a client's minimum is larger than its maximum. */
+    const maxWidth = Number.isFinite(view?.maxWidth) && view.maxWidth > 0
+      ? Math.max(minWidth, view.maxWidth) : Infinity;
+    const maxHeight = Number.isFinite(view?.maxHeight) && view.maxHeight > 0
+      ? Math.max(minHeight, view.maxHeight) : Infinity;
     let width = Math.max(minWidth, floating.width + (west ? -dx : dx));
     let height = Math.max(minHeight, floating.height + (north ? -dy : dy));
     /* Hyprland's keep_aspect_ratio: the window keeps the ratio it already
        has. The dimension the hand moved more drives, and the other follows
-       from the ratio the window had before this step. */
+       from the ratio the window had before this step. Min and max bounds are
+       applied together in width-space so the locked ratio survives both. */
     if (view?.keepAspectRatio && floating.width > 0 && floating.height > 0) {
       const ratio = floating.width / floating.height;
-      if (Math.abs(width - floating.width) >= Math.abs(height - floating.height)) {
-        height = width / ratio;
-        if (height < minHeight) {
-          height = minHeight;
-          width = height * ratio;
-        }
-      } else {
-        width = height * ratio;
-        if (width < minWidth) {
-          width = minWidth;
-          height = width / ratio;
-        }
-      }
+      const drivenWidth = Math.abs(width - floating.width) >=
+        Math.abs(height - floating.height) ? width : height * ratio;
+      const lo = Math.max(minWidth, minHeight * ratio);
+      const hi = Math.max(lo, Math.min(maxWidth, maxHeight * ratio));
+      width = Math.min(Math.max(drivenWidth, lo), hi);
+      height = width / ratio;
+    } else {
+      width = Math.min(width, maxWidth);
+      height = Math.min(height, maxHeight);
     }
     width = Math.max(1, snapI32(width) ?? floating.width);
     height = Math.max(1, snapI32(height) ?? floating.height);

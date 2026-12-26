@@ -9260,19 +9260,18 @@ if (mode === 'scrolling') {
     sh.focusedIdForTest === A && focusedCls(A) && !focusedCls(B)
     && !sent.slice(expelAt).some((m) => m.type === 'view.focus' && m.id !== A));
 
-  /* Consume from a stacked neighbour takes its first window only; the rest
-   * of that column stays exactly where it was. */
+  /* Consume from a stacked neighbour takes its first window only; the lone
+   * window left behind collapses back to a plain column with the stack's width. */
   plant44([leaf(A, 1 / 2), stack(1 / 4, [leaf(B, 1 / 2), leaf(C, 1 / 2)])]);
   focus44(A);
   cmd44('layout.consume');
   check('consume from a stacked column takes its first window only',
     root44().children.length === 2 && colIds(0) === '4601,4602'
-    && colIds(1) === '4603' && root44().children[1].type === 'split'
-    && root44().children[1].children.length === 1);
+    && colIds(1) === '4603' && root44().children[1].type === 'leaf'
+    && colW(1) === 1 / 4);
 
-  /* That remainder is a one-window column split; expelling its last window
-   * replaces the split with the leaf in place rather than leaving an empty
-   * split for focus to step onto. */
+  /* That remainder is already a single leaf column; expelling it leaves it
+   * in place rather than leaving an empty split for focus to step onto. */
   const emptyAt = sent.length;
   focus44(C);
   cmd44('layout.expel');
