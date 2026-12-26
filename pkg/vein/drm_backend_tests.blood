@@ -1,0 +1,232 @@
+namespace vein
+
+// DrmDevice methods require VeinBackendSys, which is an extern service in Blood 0.0.21
+// and cannot be replaced by a test layer. These tests exercise the real wrapper and C shim
+// against an invalid handle and a non-DRM memfd so no DRM hardware or seat is touched.
+
+test "drm_connector_name maps all 20 DRM_MODE_CONNECTOR codes and fallback edges" {
+    assert backend.drm_connector_name(1u32, 0u32, 7u32) == "VGA-0"
+    assert backend.drm_connector_name(2u32, 1u32, 0u32) == "DVI-I-1"
+    assert backend.drm_connector_name(3u32, 2u32, 0u32) == "DVI-D-2"
+    assert backend.drm_connector_name(4u32, 3u32, 0u32) == "DVI-A-3"
+    assert backend.drm_connector_name(5u32, 1u32, 0u32) == "Composite-1"
+    assert backend.drm_connector_name(6u32, 2u32, 0u32) == "SVIDEO-2"
+    assert backend.drm_connector_name(7u32, 1u32, 0u32) == "LVDS-1"
+    assert backend.drm_connector_name(8u32, 1u32, 0u32) == "Component-1"
+    assert backend.drm_connector_name(9u32, 1u32, 0u32) == "DIN-1"
+    assert backend.drm_connector_name(10u32, 1u32, 0u32) == "DP-1"
+    assert backend.drm_connector_name(11u32, 2u32, 0u32) == "HDMI-A-2"
+    assert backend.drm_connector_name(12u32, 3u32, 0u32) == "HDMI-B-3"
+    assert backend.drm_connector_name(13u32, 1u32, 0u32) == "TV-1"
+    assert backend.drm_connector_name(14u32, 1u32, 0u32) == "eDP-1"
+    assert backend.drm_connector_name(15u32, 1u32, 0u32) == "Virtual-1"
+    assert backend.drm_connector_name(16u32, 1u32, 0u32) == "DSI-1"
+    assert backend.drm_connector_name(17u32, 1u32, 0u32) == "DPI-1"
+    assert backend.drm_connector_name(18u32, 1u32, 0u32) == "Writeback-1"
+    assert backend.drm_connector_name(19u32, 1u32, 0u32) == "SPI-1"
+    assert backend.drm_connector_name(20u32, 3u32, 0u32) == "USB-3"
+
+    // Unknown connector types fall back to the raw connector id, ignoring type_id.
+    assert backend.drm_connector_name(0u32, 4u32, 12u32) == "DRM-12"
+    assert backend.drm_connector_name(999u32, 5u32, 999u32) == "DRM-999"
+    assert backend.drm_connector_name(21u32, 1u32, 8u32) == "DRM-8"
+
+    // type_id edges for known types; conn_id is ignored.
+    assert backend.drm_connector_name(10u32, 0u32, 999u32) == "DP-0"
+    assert backend.drm_connector_name(10u32, 1u32, 999u32) == "DP-1"
+    assert backend.drm_connector_name(10u32, 4294967295u32, 0u32) == "DP-4294967295"
+    assert backend.drm_connector_name(14u32, 4294967295u32, 4294967295u32) == "eDP-4294967295"
+    assert backend.drm_connector_name(999u32, 4294967295u32, 0u32) == "DRM-0"
+    assert backend.drm_connector_name(999u32, 1u32, 4294967295u32) == "DRM-4294967295"
+}
+
+test "drm device open_fd rejects negative fds and non-DRM memfds without leaking" {
+    provide { backend.VeinBackendSys } {
+        assert backend.DrmDevice.open_fd(-1i32) is .None
+        assert backend.DrmDevice.open_fd(-99i32) is .None
+
+        // Non-KMS fds fail the initial snapshot in open_fd; the caller's fd stays open.
+        let empty: Vec<u8> = []
+        let fd = backend.VeinBackendSys.xkb_create_test_memfd(
+            empty.view_of(),
+            std.ffi.CSize.from_u64(0u64),
+            0u64,
+        )
+        assert fd >= 0i32
+
+        assert backend.DrmDevice.open_fd(fd) is .None
+        backend.VeinBackendSys.seat_fd_close(fd)
+
+        let ladder = backend.GpuRecoveryLadder.new()
+        assert ladder.state == .Healthy
+        assert ladder.consecutive_failures == 0u32
+        assert ladder.max_flip_retries == 3u32
+    }
+}
+
+test "drm device wrappers clamp negative FFI results and advance ladder on non-test commit" {
+    provide { backend.VeinBackendSys } {
+        let invalid = backend.DrmDevice {
+            handle: 0u64,
+            fd: -1i32,
+        }
+
+        // FFI enumeration returns -EINVAL for an invalid handle; clamps yield empty lists.
+        assert invalid.connectors().len() == 0u64
+        assert invalid.connector_modes(1u32).len() == 0u64
+        assert invalid.plane_formats(1u32, 0u32).len() == 0u64
+        assert invalid.plane_formats(1u32, 8u32).len() == 0u64
+
+        let drop_res = invalid.drop_master_safe()
+        assert match drop_res {
+            .Failed { code } => code == -22i32,
+            _ => false,
+        }
+        assert invalid.set_hdr10_bt2020(1u32, 1000u32, 500u32, 1000u32, 1u32) == -22i32
+        assert invalid.set_hdr_off(1u32) == -22i32
+        assert invalid.create_lease([]) is .None
+        assert invalid.create_lease([1u32, 2u32]) is .None
+
+        // test_only probe on a non-atomic handle fails without advancing recovery.
+        let ladder = backend.GpuRecoveryLadder.new()
+        let rc_probe = invalid.atomic_modeset_commit(1u32, 2u32, 3u32, 4u32, 0u32, true, true, 123u64, mut ladder)
+        assert rc_probe < 0i32
+        assert ladder.state == .Healthy
+        assert ladder.consecutive_failures == 0u32
+
+        // !test_only commit path on a non-atomic handle fails and advances recovery.
+        let rc = invalid.atomic_modeset_commit(1u32, 2u32, 3u32, 4u32, 0u32, false, true, 123u64, mut ladder)
+        assert rc < 0i32
+        assert ladder.state == .PageFlipRetry
+        assert ladder.consecutive_failures == 1u32
+        assert ladder.max_flip_retries == 3u32
+    }
+}
+
+test "drm device well-formed stale handle covers hdr drop_master lease and atomic paths" {
+    provide { backend.VeinBackendSys } {
+        // Non-zero generation and valid slot range, but never opened in g_drms.
+        let dev = backend.DrmDevice {
+            handle: 0x7fffffff00000001u64,
+            fd: -1i32,
+        }
+        assert dev.handle > 0u64
+
+        // Unregistered handle has no KMS resources: enumeration clamps to empty.
+        assert dev.connectors().len() == 0u64
+        assert dev.connector_modes(1u32).len() == 0u64
+        assert dev.plane_formats(1u32, 0u32).len() == 0u64
+        assert dev.plane_formats(1u32, 4u32).len() == 0u64
+
+        assert dev.set_hdr_off(1u32) == -22i32
+        assert dev.set_hdr10_bt2020(1u32, 1000u32, 500u32, 1000u32, 1u32) == -22i32
+        let drop_res = dev.drop_master_safe()
+        assert match drop_res {
+            .Failed { code } => code == -22i32,
+            _ => false,
+        }
+        assert dev.create_lease([1u32]) is .None
+
+        // !test_only atomic commit fails with -ENOTSUP and advances caller-owned recovery.
+        let ladder = backend.GpuRecoveryLadder.new()
+        let rc = dev.atomic_modeset_commit(1u32, 2u32, 3u32, 4u32, 0u32, false, false, 7u64, mut ladder)
+        assert rc == -95i32
+        assert ladder.state == .PageFlipRetry
+        assert ladder.consecutive_failures == 1u32
+    }
+}
+
+test "drm device wrappers reject undersized slices and overflowing dimensions" {
+    provide { backend.VeinBackendSys } {
+        let invalid = backend.DrmDevice {
+            handle: 0u64,
+            fd: -1i32,
+        }
+
+        // set_gamma_lut requires 3 interleaved u16 channels per LUT entry.
+        let empty_u16: Vec<u16> = []
+        let short_u16: Vec<u16> = [0u16, 0u16, 0u16]
+        assert invalid.set_gamma_lut(1u32, empty_u16.view_of(), 1u32) == -22i32
+        assert invalid.set_gamma_lut(1u32, short_u16.view_of(), 2u32) == -22i32
+
+        // set_ctm requires a full 9-element matrix.
+        let short_ctm: Vec<i64> = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+        assert invalid.set_ctm(1u32, short_ctm.view_of()) == -22i32
+
+        // create_lease rejects an empty object-id set.
+        assert invalid.create_lease([]) is .None
+
+        // present_dumb validates dimensions, stride width, and buffer size.
+        let empty_u8: Vec<u8> = []
+        assert invalid.present_dumb(1u32, 1u32, 0u32, empty_u8.view_of(), 0u32, 2u32, 8u32) == -22i32
+        assert invalid.present_dumb(1u32, 1u32, 0u32, empty_u8.view_of(), 4u32, 0u32, 8u32) == -22i32
+        assert invalid.present_dumb(1u32, 1u32, 0u32, empty_u8.view_of(), 4u32, 2u32, 0u32) == -22i32
+        assert invalid.present_dumb(1u32, 1u32, 0u32, empty_u8.view_of(), 4u32, 2u32, 8u32) == -22i32
+        assert invalid.present_dumb(1u32, 1u32, 0u32, empty_u8.view_of(), 2u32, 2u32, 8u32) == -22i32
+        assert invalid.present_dumb(
+            1u32, 1u32, 0u32, empty_u8.view_of(),
+            4294967295u32, 4294967295u32, 4294967295u32,
+        ) == -22i32
+
+        // present_dumb_region validates out dims, buffer size, and u64-widened bounds.
+        let small_bgra: Vec<u8> = std.Vec.filled(16u64, 0u8)
+        assert invalid.present_dumb_region(
+            1u32, 1u32, 0u32, small_bgra.view_of(),
+            4u32, 4u32, 16u32, 0u32, 0u32, 0u32, 4u32,
+        ) == -22i32
+        assert invalid.present_dumb_region(
+            1u32, 1u32, 0u32, small_bgra.view_of(),
+            4u32, 4u32, 16u32, 0u32, 0u32, 4u32, 1u32,
+        ) == -22i32
+        assert invalid.present_dumb_region(
+            1u32, 1u32, 0u32, small_bgra.view_of(),
+            4u32, 4u32, 16u32, 4294967295u32, 0u32, 1u32, 1u32,
+        ) == -22i32
+        assert invalid.present_dumb_region(
+            1u32, 1u32, 0u32, small_bgra.view_of(),
+            4u32, 4u32, 16u32, 0u32, 4294967295u32, 1u32, 1u32,
+        ) == -22i32
+        assert invalid.present_dumb_region(
+            1u32, 1u32, 0u32, small_bgra.view_of(),
+            4u32, 4u32, 64u32, 0u32, 0u32, 4u32, 4u32,
+        ) == -22i32
+
+        // set_cursor_image validates dims and BGRA buffer size (overflow-safe).
+        assert invalid.set_cursor_image(1u32, empty_u8.view_of(), 0u32, 4u32, 0i32, 0i32) == -22i32
+        assert invalid.set_cursor_image(1u32, empty_u8.view_of(), 4u32, 0u32, 0i32, 0i32) == -22i32
+        assert invalid.set_cursor_image(1u32, empty_u8.view_of(), 4u32, 4u32, 0i32, 0i32) == -22i32
+        assert invalid.set_cursor_image(
+            1u32, empty_u8.view_of(), 4294967295u32, 4294967295u32, 0i32, 0i32,
+        ) == -22i32
+
+        // add_fb_from_dmabuf_planes validates plane_count 1..=4 and side array lengths.
+        let s1: Vec<u32> = [8u32]
+        let o1: Vec<u32> = [0u32]
+        let m1: Vec<u64> = [0u64]
+        let f1: Vec<i32> = [7i32]
+        let s2: Vec<u32> = [8u32, 8u32]
+        let o2: Vec<u32> = [0u32, 0u32]
+        let m2: Vec<u64> = [0u64, 0u64]
+        let s5: Vec<u32> = [8u32, 8u32, 8u32, 8u32, 8u32]
+        let o5: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32]
+        let m5: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64]
+        let f5: Vec<i32> = [7i32, 8i32, 9i32, 10i32, 11i32]
+
+        assert invalid.add_fb_from_dmabuf_planes(
+            16u32, 16u32, 1u32, 0u32,
+            s1.view_of(), o1.view_of(), m1.view_of(), f1.view_of(),
+        ) == 0u32
+        assert invalid.add_fb_from_dmabuf_planes(
+            16u32, 16u32, 1u32, 5u32,
+            s5.view_of(), o5.view_of(), m5.view_of(), f5.view_of(),
+        ) == 0u32
+        assert invalid.add_fb_from_dmabuf_planes(
+            16u32, 16u32, 1u32, 2u32,
+            s2.view_of(), o2.view_of(), m2.view_of(), f1.view_of(),
+        ) == 0u32
+        assert invalid.add_fb_from_dmabuf_planes(
+            16u32, 16u32, 1u32, 1u32,
+            s1.view_of(), o1.view_of(), m1.view_of(), f1.view_of(),
+        ) == 0u32
+    }
+}
