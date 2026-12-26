@@ -21,8 +21,22 @@
 #include "vein_drm_gbm.c"
 
 /* ------------------------------------------------------------------------- */
-/* libdrm / GBM link stubs (never reached by the EDID parser)                 */
+/* libdrm / GBM link stubs (with optional mock mode for enum_connectors test) */
 /* ------------------------------------------------------------------------- */
+
+static int g_mock_enum = 0;
+static uint8_t g_mock_edid[256];
+static size_t g_mock_edid_len = 0u;
+static uint32_t g_mock_conn_ids[1] = { 431u };
+static uint32_t g_mock_prop_ids[1] = { 99u };
+static uint64_t g_mock_prop_vals[1] = { 77u };
+static drmModeModeInfo g_mock_modes[1];
+static drmModeRes g_mock_res;
+static drmModeConnector g_mock_conn;
+static drmModeEncoder g_mock_enc;
+static drmModeObjectProperties g_mock_obj_props;
+static drmModePropertyRes g_mock_prop_res;
+static drmModePropertyBlobRes g_mock_blob_res;
 
 int drmSetClientCap(int fd, uint64_t capability, uint64_t value) {
     (void)fd; (void)capability; (void)value;
@@ -71,12 +85,14 @@ int drmModeCreatePropertyBlob(int fd, const void *data, size_t length, uint32_t 
 int drmModeDestroyPropertyBlob(int fd, uint32_t id) { (void)fd; (void)id; return 0; }
 void drmModeFreeConnector(drmModeConnector *ptr) { (void)ptr; }
 drmModeConnector *drmModeGetConnector(int fd, uint32_t connector_id) {
-    (void)fd; (void)connector_id;
+    (void)fd;
+    if (g_mock_enum && connector_id == g_mock_conn.connector_id) return &g_mock_conn;
     return NULL;
 }
 void drmModeFreeEncoder(drmModeEncoder *ptr) { (void)ptr; }
 drmModeEncoder *drmModeGetEncoder(int fd, uint32_t encoder_id) {
-    (void)fd; (void)encoder_id;
+    (void)fd;
+    if (g_mock_enum && encoder_id == g_mock_enc.encoder_id) return &g_mock_enc;
     return NULL;
 }
 void drmModeFreePlane(drmModePlane *ptr) { (void)ptr; }
@@ -85,7 +101,8 @@ drmModePlane *drmModeGetPlane(int fd, uint32_t plane_id) {
     return NULL;
 }
 drmModePropertyBlobRes *drmModeGetPropertyBlob(int fd, uint32_t blob_id) {
-    (void)fd; (void)blob_id;
+    (void)fd;
+    if (g_mock_enum && blob_id == 77u && g_mock_edid_len > 0u) return &g_mock_blob_res;
     return NULL;
 }
 void drmModeFreePropertyBlob(drmModePropertyBlobRes *ptr) { (void)ptr; }
@@ -99,17 +116,25 @@ int drmModeConnectorSetProperty(int fd, uint32_t connector_id, uint32_t property
     return -1;
 }
 void drmModeFreeResources(drmModeRes *ptr) { (void)ptr; }
-drmModeRes *drmModeGetResources(int fd) { (void)fd; return NULL; }
+drmModeRes *drmModeGetResources(int fd) {
+    (void)fd;
+    if (g_mock_enum) return &g_mock_res;
+    return NULL;
+}
 void drmModeFreePlaneResources(drmModePlaneRes *ptr) { (void)ptr; }
 drmModePlaneRes *drmModeGetPlaneResources(int fd) { (void)fd; return NULL; }
 void drmModeFreeObjectProperties(drmModeObjectProperties *ptr) { (void)ptr; }
 drmModeObjectProperties *drmModeObjectGetProperties(int fd, uint32_t object_id, uint32_t object_type) {
-    (void)fd; (void)object_id; (void)object_type;
+    (void)fd;
+    if (g_mock_enum && object_id == g_mock_conn.connector_id && object_type == DRM_MODE_OBJECT_CONNECTOR) {
+        return &g_mock_obj_props;
+    }
     return NULL;
 }
 void drmModeFreeProperty(drmModePropertyRes *ptr) { (void)ptr; }
 drmModePropertyRes *drmModeGetProperty(int fd, uint32_t propertyId) {
-    (void)fd; (void)propertyId;
+    (void)fd;
+    if (g_mock_enum && propertyId == 99u) return &g_mock_prop_res;
     return NULL;
 }
 int drmHandleEvent(int fd, drmEventContext *evctx) { (void)fd; (void)evctx; return -1; }
@@ -529,6 +554,80 @@ static void test_poisoned_zero_init(void) {
     printf("PASS poisoned_zero_init\n");
 }
 
+static void test_enum_connectors_preserves_fields_with_edid(void) {
+    memset(&g_mock_res, 0, sizeof(g_mock_res));
+    g_mock_res.count_connectors = 1;
+    g_mock_res.connectors = g_mock_conn_ids;
+
+    memset(&g_mock_conn, 0, sizeof(g_mock_conn));
+    g_mock_conn.connector_id = 431u;
+    g_mock_conn.encoder_id = 430u;
+    g_mock_conn.connector_type = 10u; /* DP */
+    g_mock_conn.connector_type_id = 1u;
+    g_mock_conn.connection = DRM_MODE_CONNECTED;
+    g_mock_conn.mmWidth = 600u;
+    g_mock_conn.mmHeight = 340u;
+    g_mock_conn.count_modes = 1;
+    g_mock_conn.modes = g_mock_modes;
+
+    memset(&g_mock_enc, 0, sizeof(g_mock_enc));
+    g_mock_enc.encoder_id = 430u;
+    g_mock_enc.crtc_id = 411u;
+
+    memset(&g_mock_obj_props, 0, sizeof(g_mock_obj_props));
+    g_mock_obj_props.count_props = 1u;
+    g_mock_obj_props.props = g_mock_prop_ids;
+    g_mock_obj_props.prop_values = g_mock_prop_vals;
+
+    memset(&g_mock_prop_res, 0, sizeof(g_mock_prop_res));
+    g_mock_prop_res.prop_id = 99u;
+    g_mock_prop_res.flags = DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE;
+    memcpy(g_mock_prop_res.name, "EDID", 5u);
+
+    /* Valid EDID: connector metadata must survive while EDID fields populate. */
+    make_base(g_mock_edid, 19u, 1u, 13u, 60u, 34u); /* "SAM" */
+    const uint8_t model[13] = { 'O','d','y','s','s','e','y',' ','G','6', 0x0Au, 0, 0 };
+    put_str_descriptor(g_mock_edid, 0, 0xFCu, model);
+    g_mock_edid_len = 128u;
+    g_mock_blob_res.id = 77u;
+    g_mock_blob_res.length = 128u;
+    g_mock_blob_res.data = g_mock_edid;
+
+    g_mock_enum = 1;
+    uint64_t drm_id = vein_drm_open_fd(0);
+    assert(drm_id != 0u);
+
+    VeinDrmConnectorInfo out[4];
+    int32_t n = vein_drm_enum_connectors(drm_id, out, 4u);
+    assert(n == 1);
+    assert(out[0].connector_id == 431u);
+    assert(out[0].connector_type == 10u);
+    assert(out[0].connector_type_id == 1u);
+    assert(out[0].connected == 1u);
+    assert(out[0].crtc_id == 411u);
+    assert(out[0].mode_count == 1u);
+    assert(out[0].physical_w_mm == 600u);
+    assert(out[0].physical_h_mm == 340u);
+    assert(strcmp((const char *)out[0].make, "SAM") == 0);
+    assert(strcmp((const char *)out[0].model, "Odyssey G6") == 0);
+
+    /* Corrupt EDID: connector metadata & DRM physical size must still survive. */
+    g_mock_edid[0] = 0x99u;
+    n = vein_drm_enum_connectors(drm_id, out, 4u);
+    assert(n == 1);
+    assert(out[0].connector_id == 431u);
+    assert(out[0].connected == 1u);
+    assert(out[0].crtc_id == 411u);
+    assert(out[0].mode_count == 1u);
+    assert(out[0].physical_w_mm == 600u);
+    assert(out[0].physical_h_mm == 340u);
+    assert(out[0].make[0] == '\0');
+
+    vein_drm_close(drm_id);
+    g_mock_enum = 0;
+    printf("PASS enum_connectors_preserves_fields_with_edid\n");
+}
+
 int main(void) {
     test_null_and_short();
     test_bad_header();
@@ -538,6 +637,7 @@ int main(void) {
     test_truncated_ext_count();
     test_base_checksum();
     test_poisoned_zero_init();
+    test_enum_connectors_preserves_fields_with_edid();
     printf("ALL EDID ASAN TESTS PASSED\n");
     return 0;
 }

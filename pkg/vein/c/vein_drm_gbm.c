@@ -568,7 +568,21 @@ int32_t vein_drm_enum_connectors(uint64_t drm_id, VeinDrmConnectorInfo *out_conn
         int has_edid = 0;
         if (get_prop_blob(ctx->fd, c->connector_id, DRM_MODE_OBJECT_CONNECTOR, "EDID", &edid, &edid_len) > 0) {
             has_edid = 1;
-            vein_drm_parse_edid(edid, edid_len, dst);
+            // Parse into a temporary struct because vein_drm_parse_edid zeroes its
+            // output parameter; copying only EDID-derived fields preserves the
+            // connector identity, connection state, mode_count, CRTC, and VRR flags.
+            VeinDrmConnectorInfo edid_info;
+            if (vein_drm_parse_edid(edid, edid_len, &edid_info) == 0) {
+                if (edid_info.physical_w_mm > 0u) dst->physical_w_mm = edid_info.physical_w_mm;
+                if (edid_info.physical_h_mm > 0u) dst->physical_h_mm = edid_info.physical_h_mm;
+                dst->has_hdr_metadata = edid_info.has_hdr_metadata;
+                dst->hdr_max_cll = edid_info.hdr_max_cll;
+                dst->hdr_max_fall = edid_info.hdr_max_fall;
+                dst->hdr_min_luma_0001 = edid_info.hdr_min_luma_0001;
+                memcpy(dst->make, edid_info.make, sizeof(dst->make));
+                memcpy(dst->model, edid_info.model, sizeof(dst->model));
+                memcpy(dst->serial, edid_info.serial, sizeof(dst->serial));
+            }
             free(edid);
         }
         // Require the connector's DRM driver to actually expose Colorspace(BT2020_RGB)
