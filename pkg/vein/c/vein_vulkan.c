@@ -553,7 +553,8 @@ static int init_vk_pipelines(VkCtx *c) {
     c->sm_tex_lut_frag   = create_shader_module(c->dev, vein_vk_spv_texture_lut_frag, vein_vk_spv_texture_lut_frag_bytes);
     c->sm_blur_frag      = create_shader_module(c->dev, vein_vk_spv_blur_frag, vein_vk_spv_blur_frag_bytes);
     c->sm_blur_lut_frag  = create_shader_module(c->dev, vein_vk_spv_blur_lut_frag, vein_vk_spv_blur_lut_frag_bytes);
-    if (!c->sm_quad_vert || !c->sm_solid_frag || !c->sm_tex_frag || !c->sm_blur_frag) return -1;
+    if (!c->sm_quad_vert || !c->sm_solid_frag || !c->sm_tex_frag || !c->sm_blur_frag ||
+        !c->sm_solid_lut_frag || !c->sm_tex_lut_frag || !c->sm_blur_lut_frag) return -1;
 
     VkSamplerCreateInfo sci;
     memset(&sci, 0, sizeof(sci));
@@ -755,6 +756,138 @@ static int get_or_create_ycbcr_entry(
     e->filter = filter;
     e->in_use = 1;
     return slot;
+}
+
+static void vk_clear_lut_ctx(VkCtx *c) {
+    if (!c) return;
+    if (c->has_lut) {
+        if (c->dev) vkDeviceWaitIdle(c->dev);
+        if (c->lut_view) vkDestroyImageView(c->dev, c->lut_view, NULL);
+        if (c->lut_image) vkDestroyImage(c->dev, c->lut_image, NULL);
+        if (c->lut_mem) vkFreeMemory(c->dev, c->lut_mem, NULL);
+        c->lut_view = VK_NULL_HANDLE;
+        c->lut_image = VK_NULL_HANDLE;
+        c->lut_mem = VK_NULL_HANDLE;
+        c->lut_size = 0;
+        c->has_lut = 0;
+    }
+}
+
+static void vein_vk_destroy_ctx(VkCtx *c) {
+    if (!c) return;
+    if (c->dev) vkDeviceWaitIdle(c->dev);
+
+    vk_clear_lut_ctx(c);
+
+    if (c->rb_mapped && c->rb_mem) {
+        vkUnmapMemory(c->dev, c->rb_mem);
+        c->rb_mapped = NULL;
+    }
+    if (c->rb_mem) { vkFreeMemory(c->dev, c->rb_mem, NULL); c->rb_mem = VK_NULL_HANDLE; }
+    if (c->rb_buf) { vkDestroyBuffer(c->dev, c->rb_buf, NULL); c->rb_buf = VK_NULL_HANDLE; }
+    c->rb_cap = 0;
+    c->rb_coherent = 0;
+
+    if (c->up_mapped && c->up_mem) {
+        vkUnmapMemory(c->dev, c->up_mem);
+        c->up_mapped = NULL;
+    }
+    if (c->up_mem) { vkFreeMemory(c->dev, c->up_mem, NULL); c->up_mem = VK_NULL_HANDLE; }
+    if (c->up_buf) { vkDestroyBuffer(c->dev, c->up_buf, NULL); c->up_buf = VK_NULL_HANDLE; }
+    c->up_cap = 0;
+
+    for (uint32_t i = 0; i < MAX_VK_TEXS; i++) {
+        if (c->texs[i].in_use) {
+            if (c->texs[i].view) vkDestroyImageView(c->dev, c->texs[i].view, NULL);
+            if (c->texs[i].image) vkDestroyImage(c->dev, c->texs[i].image, NULL);
+            for (uint32_t m = 0; m < c->texs[i].mem_count; m++) {
+                if (c->texs[i].mem[m]) vkFreeMemory(c->dev, c->texs[i].mem[m], NULL);
+            }
+            c->texs[i].in_use = 0;
+        }
+    }
+    for (uint32_t i = 0; i < MAX_VK_TARGETS; i++) {
+        VkTargetSlot *t = &c->targets[i];
+        if (t->in_use) {
+            if (t->fb) vkDestroyFramebuffer(c->dev, t->fb, NULL);
+            if (t->capture_view) vkDestroyImageView(c->dev, t->capture_view, NULL);
+            if (t->capture_image) vkDestroyImage(c->dev, t->capture_image, NULL);
+            if (t->capture_mem) vkFreeMemory(c->dev, t->capture_mem, NULL);
+            if (t->view) vkDestroyImageView(c->dev, t->view, NULL);
+            if (t->image) vkDestroyImage(c->dev, t->image, NULL);
+            if (t->mem) vkFreeMemory(c->dev, t->mem, NULL);
+            if (t->gbm_bo) { gbm_bo_destroy(t->gbm_bo); t->gbm_bo = NULL; }
+            t->in_use = 0;
+        }
+    }
+    for (uint32_t i = 0; i < MAX_VK_YCBCR; i++) {
+        VkYcbcrEntry *e = &c->ycbcr_cache[i];
+        if (e->in_use) {
+            for (uint32_t fi = 0u; fi < VK_TARGET_FMT_COUNT; fi++) {
+                if (e->pipe_lut[fi]) vkDestroyPipeline(c->dev, e->pipe_lut[fi], NULL);
+                if (e->pipe[fi]) vkDestroyPipeline(c->dev, e->pipe[fi], NULL);
+            }
+            if (e->pl_lut) vkDestroyPipelineLayout(c->dev, e->pl_lut, NULL);
+            if (e->dsl_lut) vkDestroyDescriptorSetLayout(c->dev, e->dsl_lut, NULL);
+            if (e->pl) vkDestroyPipelineLayout(c->dev, e->pl, NULL);
+            if (e->dsl) vkDestroyDescriptorSetLayout(c->dev, e->dsl, NULL);
+            if (e->sampler) vkDestroySampler(c->dev, e->sampler, NULL);
+            if (e->conv) vkDestroySamplerYcbcrConversion(c->dev, e->conv, NULL);
+            e->in_use = 0;
+        }
+    }
+    for (uint32_t fi = 0u; fi < VK_TARGET_FMT_COUNT; fi++) {
+        if (c->pipe_solid[fi]) vkDestroyPipeline(c->dev, c->pipe_solid[fi], NULL);
+        if (c->pipe_solid_lut[fi]) vkDestroyPipeline(c->dev, c->pipe_solid_lut[fi], NULL);
+        if (c->pipe_tex[fi]) vkDestroyPipeline(c->dev, c->pipe_tex[fi], NULL);
+        if (c->pipe_tex_lut[fi]) vkDestroyPipeline(c->dev, c->pipe_tex_lut[fi], NULL);
+        if (c->pipe_blur[fi]) vkDestroyPipeline(c->dev, c->pipe_blur[fi], NULL);
+        if (c->pipe_blur_lut[fi]) vkDestroyPipeline(c->dev, c->pipe_blur_lut[fi], NULL);
+    }
+    if (c->pl_solid) vkDestroyPipelineLayout(c->dev, c->pl_solid, NULL);
+    if (c->pl_solid_lut) vkDestroyPipelineLayout(c->dev, c->pl_solid_lut, NULL);
+    if (c->pl_tex) vkDestroyPipelineLayout(c->dev, c->pl_tex, NULL);
+    if (c->pl_tex_lut) vkDestroyPipelineLayout(c->dev, c->pl_tex_lut, NULL);
+    if (c->dsl_solid) vkDestroyDescriptorSetLayout(c->dev, c->dsl_solid, NULL);
+    if (c->dsl_solid_lut) vkDestroyDescriptorSetLayout(c->dev, c->dsl_solid_lut, NULL);
+    if (c->dsl_tex) vkDestroyDescriptorSetLayout(c->dev, c->dsl_tex, NULL);
+    if (c->dsl_tex_lut) vkDestroyDescriptorSetLayout(c->dev, c->dsl_tex_lut, NULL);
+    if (c->linear_sampler) vkDestroySampler(c->dev, c->linear_sampler, NULL);
+    if (c->sm_quad_vert) vkDestroyShaderModule(c->dev, c->sm_quad_vert, NULL);
+    if (c->sm_solid_frag) vkDestroyShaderModule(c->dev, c->sm_solid_frag, NULL);
+    if (c->sm_solid_lut_frag) vkDestroyShaderModule(c->dev, c->sm_solid_lut_frag, NULL);
+    if (c->sm_tex_frag) vkDestroyShaderModule(c->dev, c->sm_tex_frag, NULL);
+    if (c->sm_tex_lut_frag) vkDestroyShaderModule(c->dev, c->sm_tex_lut_frag, NULL);
+    if (c->sm_blur_frag) vkDestroyShaderModule(c->dev, c->sm_blur_frag, NULL);
+    if (c->sm_blur_lut_frag) vkDestroyShaderModule(c->dev, c->sm_blur_lut_frag, NULL);
+    for (uint32_t fi = 0u; fi < VK_TARGET_FMT_COUNT; fi++) {
+        if (c->rp_clear[fi]) vkDestroyRenderPass(c->dev, c->rp_clear[fi], NULL);
+        if (c->rp_load[fi]) vkDestroyRenderPass(c->dev, c->rp_load[fi], NULL);
+    }
+    if (c->tex_desc_pool) vkDestroyDescriptorPool(c->dev, c->tex_desc_pool, NULL);
+    for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
+        if (c->frame_desc_pools[i]) {
+            vkDestroyDescriptorPool(c->dev, c->frame_desc_pools[i], NULL);
+            c->frame_desc_pools[i] = VK_NULL_HANDLE;
+        }
+        if (c->frame_fences[i]) {
+            vkDestroyFence(c->dev, c->frame_fences[i], NULL);
+            c->frame_fences[i] = VK_NULL_HANDLE;
+        }
+        c->frame_pending[i] = 0;
+        c->frame_desc_dirty[i] = 0;
+    }
+    if (c->oneshot_fence) { vkDestroyFence(c->dev, c->oneshot_fence, NULL); c->oneshot_fence = VK_NULL_HANDLE; }
+    if (c->cmd_pool) vkDestroyCommandPool(c->dev, c->cmd_pool, NULL);
+    if (c->dev) vkDestroyDevice(c->dev, NULL);
+    if (c->inst) vkDestroyInstance(c->inst, NULL);
+    if (c->gbm) {
+        gbm_device_destroy(c->gbm);
+        c->gbm = NULL;
+    }
+    c->gbm_drm_fd = -1;
+    c->gbm_drm_rdev = 0u;
+    c->in_use = 0;
 }
 
 uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
@@ -989,7 +1122,7 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
     for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
         if (vkCreateFence(c->dev, &fci, NULL, &c->frame_fences[i]) != VK_SUCCESS ||
             vkCreateDescriptorPool(c->dev, &dpci, NULL, &c->frame_desc_pools[i]) != VK_SUCCESS) {
-            vein_vk_destroy(vk_mk_h((c->gen + 1u) ? (c->gen + 1u) : 1u, slot));
+            vein_vk_destroy_ctx(c);
             return 0u;
         }
         c->frame_desc_dirty[i] = 0;
@@ -1014,7 +1147,7 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
     }
 
     if (init_vk_pipelines(c) != 0) {
-        vein_vk_destroy(vk_mk_h((c->gen + 1u) ? (c->gen + 1u) : 1u, slot));
+        vein_vk_destroy_ctx(c);
         return 0u;
     }
 
@@ -1026,119 +1159,7 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
 void vein_vk_destroy(uint64_t ctx_id) {
     VkCtx *c = get_vk(ctx_id);
     if (!c) return;
-    vkDeviceWaitIdle(c->dev);
-
-    vein_vk_clear_lut(ctx_id);
-
-    if (c->rb_mapped && c->rb_mem) {
-        vkUnmapMemory(c->dev, c->rb_mem);
-        c->rb_mapped = NULL;
-    }
-    if (c->rb_mem) { vkFreeMemory(c->dev, c->rb_mem, NULL); c->rb_mem = VK_NULL_HANDLE; }
-    if (c->rb_buf) { vkDestroyBuffer(c->dev, c->rb_buf, NULL); c->rb_buf = VK_NULL_HANDLE; }
-    c->rb_cap = 0;
-    c->rb_coherent = 0;
-
-    if (c->up_mapped && c->up_mem) {
-        vkUnmapMemory(c->dev, c->up_mem);
-        c->up_mapped = NULL;
-    }
-    if (c->up_mem) { vkFreeMemory(c->dev, c->up_mem, NULL); c->up_mem = VK_NULL_HANDLE; }
-    if (c->up_buf) { vkDestroyBuffer(c->dev, c->up_buf, NULL); c->up_buf = VK_NULL_HANDLE; }
-    c->up_cap = 0;
-
-    for (uint32_t i = 0; i < MAX_VK_TEXS; i++) {
-        if (c->texs[i].in_use) {
-            if (c->texs[i].view) vkDestroyImageView(c->dev, c->texs[i].view, NULL);
-            if (c->texs[i].image) vkDestroyImage(c->dev, c->texs[i].image, NULL);
-            for (uint32_t m = 0; m < c->texs[i].mem_count; m++) {
-                if (c->texs[i].mem[m]) vkFreeMemory(c->dev, c->texs[i].mem[m], NULL);
-            }
-            c->texs[i].in_use = 0;
-        }
-    }
-    for (uint32_t i = 0; i < MAX_VK_TARGETS; i++) {
-        VkTargetSlot *t = &c->targets[i];
-        if (t->in_use) {
-            if (t->fb) vkDestroyFramebuffer(c->dev, t->fb, NULL);
-            if (t->capture_view) vkDestroyImageView(c->dev, t->capture_view, NULL);
-            if (t->capture_image) vkDestroyImage(c->dev, t->capture_image, NULL);
-            if (t->capture_mem) vkFreeMemory(c->dev, t->capture_mem, NULL);
-            if (t->view) vkDestroyImageView(c->dev, t->view, NULL);
-            if (t->image) vkDestroyImage(c->dev, t->image, NULL);
-            if (t->mem) vkFreeMemory(c->dev, t->mem, NULL);
-            if (t->gbm_bo) { gbm_bo_destroy(t->gbm_bo); t->gbm_bo = NULL; }
-            t->in_use = 0;
-        }
-    }
-    for (uint32_t i = 0; i < MAX_VK_YCBCR; i++) {
-        VkYcbcrEntry *e = &c->ycbcr_cache[i];
-        if (e->in_use) {
-            for (uint32_t fi = 0u; fi < VK_TARGET_FMT_COUNT; fi++) {
-                if (e->pipe_lut[fi]) vkDestroyPipeline(c->dev, e->pipe_lut[fi], NULL);
-                if (e->pipe[fi]) vkDestroyPipeline(c->dev, e->pipe[fi], NULL);
-            }
-            if (e->pl_lut) vkDestroyPipelineLayout(c->dev, e->pl_lut, NULL);
-            if (e->dsl_lut) vkDestroyDescriptorSetLayout(c->dev, e->dsl_lut, NULL);
-            if (e->pl) vkDestroyPipelineLayout(c->dev, e->pl, NULL);
-            if (e->dsl) vkDestroyDescriptorSetLayout(c->dev, e->dsl, NULL);
-            if (e->sampler) vkDestroySampler(c->dev, e->sampler, NULL);
-            if (e->conv) vkDestroySamplerYcbcrConversion(c->dev, e->conv, NULL);
-            e->in_use = 0;
-        }
-    }
-    for (uint32_t fi = 0u; fi < VK_TARGET_FMT_COUNT; fi++) {
-        if (c->pipe_solid[fi]) vkDestroyPipeline(c->dev, c->pipe_solid[fi], NULL);
-        if (c->pipe_solid_lut[fi]) vkDestroyPipeline(c->dev, c->pipe_solid_lut[fi], NULL);
-        if (c->pipe_tex[fi]) vkDestroyPipeline(c->dev, c->pipe_tex[fi], NULL);
-        if (c->pipe_tex_lut[fi]) vkDestroyPipeline(c->dev, c->pipe_tex_lut[fi], NULL);
-        if (c->pipe_blur[fi]) vkDestroyPipeline(c->dev, c->pipe_blur[fi], NULL);
-        if (c->pipe_blur_lut[fi]) vkDestroyPipeline(c->dev, c->pipe_blur_lut[fi], NULL);
-    }
-    if (c->pl_solid) vkDestroyPipelineLayout(c->dev, c->pl_solid, NULL);
-    if (c->pl_solid_lut) vkDestroyPipelineLayout(c->dev, c->pl_solid_lut, NULL);
-    if (c->pl_tex) vkDestroyPipelineLayout(c->dev, c->pl_tex, NULL);
-    if (c->pl_tex_lut) vkDestroyPipelineLayout(c->dev, c->pl_tex_lut, NULL);
-    if (c->dsl_solid) vkDestroyDescriptorSetLayout(c->dev, c->dsl_solid, NULL);
-    if (c->dsl_solid_lut) vkDestroyDescriptorSetLayout(c->dev, c->dsl_solid_lut, NULL);
-    if (c->dsl_tex) vkDestroyDescriptorSetLayout(c->dev, c->dsl_tex, NULL);
-    if (c->dsl_tex_lut) vkDestroyDescriptorSetLayout(c->dev, c->dsl_tex_lut, NULL);
-    if (c->linear_sampler) vkDestroySampler(c->dev, c->linear_sampler, NULL);
-    if (c->sm_quad_vert) vkDestroyShaderModule(c->dev, c->sm_quad_vert, NULL);
-    if (c->sm_solid_frag) vkDestroyShaderModule(c->dev, c->sm_solid_frag, NULL);
-    if (c->sm_solid_lut_frag) vkDestroyShaderModule(c->dev, c->sm_solid_lut_frag, NULL);
-    if (c->sm_tex_frag) vkDestroyShaderModule(c->dev, c->sm_tex_frag, NULL);
-    if (c->sm_tex_lut_frag) vkDestroyShaderModule(c->dev, c->sm_tex_lut_frag, NULL);
-    if (c->sm_blur_frag) vkDestroyShaderModule(c->dev, c->sm_blur_frag, NULL);
-    if (c->sm_blur_lut_frag) vkDestroyShaderModule(c->dev, c->sm_blur_lut_frag, NULL);
-    for (uint32_t fi = 0u; fi < VK_TARGET_FMT_COUNT; fi++) {
-        if (c->rp_clear[fi]) vkDestroyRenderPass(c->dev, c->rp_clear[fi], NULL);
-        if (c->rp_load[fi]) vkDestroyRenderPass(c->dev, c->rp_load[fi], NULL);
-    }
-    if (c->tex_desc_pool) vkDestroyDescriptorPool(c->dev, c->tex_desc_pool, NULL);
-    for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
-        if (c->frame_desc_pools[i]) {
-            vkDestroyDescriptorPool(c->dev, c->frame_desc_pools[i], NULL);
-            c->frame_desc_pools[i] = VK_NULL_HANDLE;
-        }
-        if (c->frame_fences[i]) {
-            vkDestroyFence(c->dev, c->frame_fences[i], NULL);
-            c->frame_fences[i] = VK_NULL_HANDLE;
-        }
-        c->frame_pending[i] = 0;
-        c->frame_desc_dirty[i] = 0;
-    }
-    if (c->oneshot_fence) { vkDestroyFence(c->dev, c->oneshot_fence, NULL); c->oneshot_fence = VK_NULL_HANDLE; }
-    if (c->cmd_pool) vkDestroyCommandPool(c->dev, c->cmd_pool, NULL);
-    if (c->dev) vkDestroyDevice(c->dev, NULL);
-    if (c->inst) vkDestroyInstance(c->inst, NULL);
-    if (c->gbm) {
-        gbm_device_destroy(c->gbm);
-        c->gbm = NULL;
-    }
-    c->gbm_drm_fd = -1;
-    c->gbm_drm_rdev = 0u;
-    c->in_use = 0;
+    vein_vk_destroy_ctx(c);
 }
 
 int32_t vein_vk_has_dmabuf_import(uint64_t ctx_id) {
@@ -2434,17 +2455,7 @@ int32_t vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_dat
 void vein_vk_clear_lut(uint64_t ctx_id) {
     VkCtx *c = get_vk(ctx_id);
     if (!c) return;
-    if (c->has_lut) {
-        vkDeviceWaitIdle(c->dev);
-        if (c->lut_view) vkDestroyImageView(c->dev, c->lut_view, NULL);
-        if (c->lut_image) vkDestroyImage(c->dev, c->lut_image, NULL);
-        if (c->lut_mem) vkFreeMemory(c->dev, c->lut_mem, NULL);
-        c->lut_view = VK_NULL_HANDLE;
-        c->lut_image = VK_NULL_HANDLE;
-        c->lut_mem = VK_NULL_HANDLE;
-        c->lut_size = 0;
-        c->has_lut = 0;
-    }
+    vk_clear_lut_ctx(c);
 }
 
 int32_t vein_vk_has_lut(uint64_t ctx_id) {
@@ -2899,7 +2910,7 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
             *out_signal_sync_fd = fd;
         }
     }
-    vkWaitForFences(c->dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    if (rc == 0) vkWaitForFences(c->dev, 1, &fence, VK_TRUE, UINT64_MAX);
     if (wait_sem) vkDestroySemaphore(c->dev, wait_sem, NULL);
     if (sig_sem) vkDestroySemaphore(c->dev, sig_sem, NULL);
     return rc;
