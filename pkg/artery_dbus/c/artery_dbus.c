@@ -37,6 +37,13 @@ typedef struct DBusError {
     void *padding1;
 } DBusError;
 
+// Compile-time ABI checks against libdbus-1 LP64 layout (dbus-errors.h).
+_Static_assert(sizeof(DBusError) == 32, "DBusError LP64 size mismatch");
+_Static_assert(_Alignof(DBusError) == 8, "DBusError LP64 alignment mismatch");
+_Static_assert(offsetof(DBusError, name) == 0, "DBusError.name offset mismatch");
+_Static_assert(offsetof(DBusError, message) == 8, "DBusError.message offset mismatch");
+_Static_assert(offsetof(DBusError, padding1) == 24, "DBusError.padding1 offset mismatch");
+
 typedef struct DBusMessageIter {
     void *dummy1;
     void *dummy2;
@@ -53,6 +60,16 @@ typedef struct DBusMessageIter {
     void *pad2;
     void *pad3;
 } DBusMessageIter;
+
+// Compile-time ABI checks against libdbus-1 LP64 layout (dbus-message.h).
+_Static_assert(sizeof(DBusMessageIter) == 72, "DBusMessageIter LP64 size mismatch");
+_Static_assert(_Alignof(DBusMessageIter) == 8, "DBusMessageIter LP64 alignment mismatch");
+_Static_assert(offsetof(DBusMessageIter, dummy1) == 0, "DBusMessageIter.dummy1 offset mismatch");
+_Static_assert(offsetof(DBusMessageIter, dummy3) == 16, "DBusMessageIter.dummy3 offset mismatch");
+_Static_assert(offsetof(DBusMessageIter, dummy4) == 20, "DBusMessageIter.dummy4 offset mismatch");
+_Static_assert(offsetof(DBusMessageIter, pad1) == 52, "DBusMessageIter.pad1 offset mismatch");
+_Static_assert(offsetof(DBusMessageIter, pad2) == 56, "DBusMessageIter.pad2 offset mismatch");
+_Static_assert(offsetof(DBusMessageIter, pad3) == 64, "DBusMessageIter.pad3 offset mismatch");
 
 typedef enum {
     DBUS_BUS_SESSION = 0,
@@ -649,6 +666,10 @@ static char *tlv_read_cstr(TlvReader *r) {
         r->bad = 1;
         return NULL;
     }
+    if (n > 0 && memchr(r->data + r->pos, '\0', n) != NULL) {
+        r->bad = 1;
+        return NULL;
+    }
     char *s = (char *)malloc((size_t)n + 1);
     if (!s) {
         r->bad = 1;
@@ -987,6 +1008,8 @@ int32_t artery_dbus_unique_name(const ArteryDbus *bus, char *out_buf, size_t out
     if (!bus || !bus->conn || !out_buf || out_cap == 0) return -1;
     const char *name = g_lib.bus_get_unique_name(bus->conn);
     if (!name) return -1;
+    size_t len = strlen(name);
+    if (len + 1 > out_cap) return -ENAMETOOLONG;
     copy_str(out_buf, out_cap, name);
     return (int32_t)strlen(out_buf);
 }
