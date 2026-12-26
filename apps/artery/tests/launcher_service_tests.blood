@@ -1,0 +1,580 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Consolidated unit and security regression suite for `apps/artery/services/launcher.blood`.
+/// Covers all six public entry points: split_desktop_list, unescape_desktop,
+/// exec_strip_field_codes, sh_quote_line, parse_desktop_entry, and rank_apps, including the
+/// `opt_b14_launcher_fix` bounds, UTF-8, control-char, and deterministic-ranking invariants.
+namespace artery.tests
+
+priv fn lsvc_app(name: str) -> artery.services.DesktopApp {
+    artery.services.DesktopApp {
+        name: name.clone(),
+        exec: "",
+        icon: "",
+        detail: "",
+        app_id: "",
+        terminal: false,
+    }
+}
+
+priv fn lsvc_app_full(name: str, detail: str, app_id: str) -> artery.services.DesktopApp {
+    artery.services.DesktopApp {
+        name: name.clone(),
+        exec: "",
+        icon: "",
+        detail: detail.clone(),
+        app_id: app_id.clone(),
+        terminal: false,
+    }
+}
+
+priv fn lsvc_has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+test "launcher_service_split_desktop_list_escaped_and_empty_items" {
+    // Escaped `\;` stays inside one item; unescaped `;` separates items.
+    let escaped = artery.services.split_desktop_list("a\\;b;c")
+    assert escaped.len() == 2
+    assert escaped[0] == "a;b"
+    assert escaped[1] == "c"
+
+    // `\\;` is an escaped backslash followed by an item separator, yielding two items.
+    let double_backslash = artery.services.split_desktop_list("a\\\\;b")
+    assert double_backslash.len() == 2
+    assert double_backslash[0] == "a\\"
+    assert double_backslash[1] == "b"
+
+    // Empty and whitespace-only segments are dropped.
+    let empties = artery.services.split_desktop_list(";;a;; ;b;;;")
+    assert empties.len() == 2
+    assert empties[0] == "a"
+    assert empties[1] == "b"
+    assert artery.services.split_desktop_list(" ; ; ").len() == 0
+
+    // Trailing escaped semicolon and trailing backslash round-trip safely.
+    let trailing_semi = artery.services.split_desktop_list("a\\;")
+    assert trailing_semi.len() == 1
+    assert trailing_semi[0] == "a;"
+    let trailing_bs = artery.services.split_desktop_list("ab\\")
+    assert trailing_bs.len() == 1
+    assert trailing_bs[0] == "ab\\"
+}
+
+test "launcher_service_split_desktop_list_bounds_items_bytes_and_segments" {
+    // Oversized single segment is dropped while the following valid item survives.
+    let big = std.bytes.Bytes.new()
+    for i in 0..3000 {
+        big.push_byte('a')
+    }
+    big.push_str(";ok")
+    let big_s = big.to_str() ?? ""
+    let kept = artery.services.split_desktop_list(big_s)
+    assert kept.len() == 1
+    assert kept[0] == "ok"
+
+    // Item-count cap: never emit more than MAX_DESKTOP_LIST_ITEMS entries.
+    let many = std.bytes.Bytes.new()
+    for i in 0..300 {
+        many.push_str("x;")
+    }
+    let many_s = many.to_str() ?? ""
+    let capped_items = artery.services.split_desktop_list(many_s)
+    assert capped_items.len() == artery.services.MAX_DESKTOP_LIST_ITEMS
+
+    // Byte cap: 17 segments of 2000 bytes scan past MAX_DESKTOP_LIST_BYTES at the 17th.
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..17 {
+        for j in 0..2000 {
+            bytes.push_byte('a')
+        }
+        bytes.push_byte(';')
+    }
+    let bytes_s = bytes.to_str() ?? ""
+    let capped_bytes = artery.services.split_desktop_list(bytes_s)
+    assert capped_bytes.len() == 16
+}
+
+test "launcher_service_unescape_desktop_handles_escapes_and_errors" {
+    let all = artery.services.unescape_desktop("a\\sb\\nc\\td\\re\\\\f\\;g")
+    assert all == "a b\nc\td\re\\f;g"
+
+    // Unknown escapes are preserved verbatim.
+    assert artery.services.unescape_desktop("\\q\\z") == "\\q\\z"
+
+    // Trailing backslash is preserved rather than dropped or trapping.
+    assert artery.services.unescape_desktop("abc\\") == "abc\\"
+    assert artery.services.unescape_desktop("\\") == "\\"
+
+    // Fast path without any backslash returns the value unchanged.
+    assert artery.services.unescape_desktop("plain text") == "plain text"
+}
+
+test "launcher_service_exec_strip_field_codes_quotes_and_unclosed_quote" {
+    let quoted = artery.services.exec_strip_field_codes("app \"two words\" 'single arg'")
+    assert quoted.len() == 3
+    assert quoted[0] == "app"
+    assert quoted[1] == "two words"
+    assert quoted[2] == "single arg"
+
+    // Backslash escapes only inside double quotes.
+    let escaped = artery.services.exec_strip_field_codes("cmd \"a\\\"b\"")
+    assert escaped.len() == 2
+    assert escaped[0] == "cmd"
+    assert escaped[1] == "a\"b"
+
+    // Inside single quotes backslash is literal.
+    let single_bs = artery.services.exec_strip_field_codes("cmd 'a\\b'")
+    assert single_bs.len() == 2
+    assert single_bs[1] == "a\\b"
+
+    // Unclosed quotes still accumulate the remaining argument bytes.
+    let unclosed_dq = artery.services.exec_strip_field_codes("cmd \"unclosed arg")
+    assert unclosed_dq.len() == 2
+    assert unclosed_dq[1] == "unclosed arg"
+    let unclosed_sq = artery.services.exec_strip_field_codes("cmd 'single rest")
+    assert unclosed_sq.len() == 2
+    assert unclosed_sq[1] == "single rest"
+
+    // Tabs and repeated spaces split tokens; empty input yields no tokens.
+    let spaced = artery.services.exec_strip_field_codes(" \tapp \t arg \t")
+    assert spaced.len() == 2
+    assert spaced[0] == "app"
+    assert spaced[1] == "arg"
+    assert artery.services.exec_strip_field_codes("").len() == 0
+}
+
+test "launcher_service_exec_strip_field_codes_drops_codes_and_preserves_percent" {
+    let dropped = artery.services.exec_strip_field_codes("app %f %F %u %U %d %D %n %N %v %m file")
+    assert dropped.len() == 2
+    assert dropped[0] == "app"
+    assert dropped[1] == "file"
+
+    // `%%` unescapes to a literal `%`; standalone codes are dropped, embedded ones kept.
+    let mixed = artery.services.exec_strip_field_codes("app %% %f%f --field=%f %c %k %i")
+    assert mixed.len() == 4
+    assert mixed[0] == "app"
+    assert mixed[1] == "%"
+    assert mixed[2] == "%f%f"
+    assert mixed[3] == "--field=%f"
+
+    // A lone field code leaves no executable token.
+    assert artery.services.exec_strip_field_codes("%f").len() == 0
+}
+
+test "launcher_service_sh_quote_line_quotes_shell_metacharacters" {
+    assert artery.services.sh_quote_line(["simple"]) == "'simple'"
+    assert artery.services.sh_quote_line(["two words"]) == "'two words'"
+    assert artery.services.sh_quote_line(["a;b"]) == "'a;b'"
+    assert artery.services.sh_quote_line(["$(id)"]) == "'$(id)'"
+    assert artery.services.sh_quote_line(["`id`"]) == "'`id`'"
+    assert artery.services.sh_quote_line(["line1\nline2"]) == "'line1\nline2'"
+    assert artery.services.sh_quote_line(["it's"]) == "'it'\\''s'"
+    assert artery.services.sh_quote_line([""]) == "''"
+
+    let multi = artery.services.sh_quote_line(["ls", "-l", "/tmp/a b"])
+    assert multi == "'ls' '-l' '/tmp/a b'"
+
+    let empty: Vec<str> = []
+    assert artery.services.sh_quote_line(empty.view_of()) == ""
+}
+
+test "launcher_service_sh_quote_line_strips_nul_bytes_and_handles_empty_tokens" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("rm")
+    raw.push_byte(0)
+    raw.push_str(" -rf /")
+    let mixed = raw.to_str() ?? ""
+    let only_nul = std.bytes.Bytes.new()
+    only_nul.push_byte(0)
+    let nul_tok = only_nul.to_str() ?? ""
+
+    let line = artery.services.sh_quote_line([mixed, nul_tok])
+    assert line == "'rm -rf /' ''"
+    for i in 0..line.len() {
+        assert line.byte(i) != 0
+    }
+}
+
+test "launcher_service_parse_desktop_entry_filters_hidden_nodisplay_and_type" {
+    let d: Vec<str> = []
+    let base = "[Desktop Entry]\nType=Application\nName=App\nExec=/usr/bin/app\n"
+    assert artery.services.parse_desktop_entry(base, d.view_of()) is .Some(_)
+
+    let hidden = "[Desktop Entry]\nType=Application\nName=App\nExec=/usr/bin/app\nHidden=true\n"
+    assert artery.services.parse_desktop_entry(hidden, d.view_of()) is .None
+    let hidden_false = "[Desktop Entry]\nType=Application\nName=App\nExec=/usr/bin/app\nHidden=false\n"
+    assert artery.services.parse_desktop_entry(hidden_false, d.view_of()) is .Some(_)
+
+    let nodisplay = "[Desktop Entry]\nType=Application\nName=App\nExec=/usr/bin/app\nNoDisplay=TRUE\n"
+    assert artery.services.parse_desktop_entry(nodisplay, d.view_of()) is .None
+    let nodisplay_false = "[Desktop Entry]\nType=Application\nName=App\nExec=/usr/bin/app\nNoDisplay=false\n"
+    assert artery.services.parse_desktop_entry(nodisplay_false, d.view_of()) is .Some(_)
+
+    let link = "[Desktop Entry]\nType=Link\nName=Link\nExec=/usr/bin/app\nURL=https://example.com\n"
+    assert artery.services.parse_desktop_entry(link, d.view_of()) is .None
+    let url_only = "[Desktop Entry]\nName=Site\nURL=https://example.com\n"
+    assert artery.services.parse_desktop_entry(url_only, d.view_of()) is .None
+
+    let no_name = "[Desktop Entry]\nType=Application\nExec=/usr/bin/app\n"
+    assert artery.services.parse_desktop_entry(no_name, d.view_of()) is .None
+    let no_exec = "[Desktop Entry]\nType=Application\nName=App\n"
+    assert artery.services.parse_desktop_entry(no_exec, d.view_of()) is .None
+    let field_only = "[Desktop Entry]\nType=Application\nName=App\nExec=%f\n"
+    assert artery.services.parse_desktop_entry(field_only, d.view_of()) is .None
+
+    let lower_type = "[Desktop Entry]\nType=application\nName=App\nExec=/usr/bin/app\n"
+    assert artery.services.parse_desktop_entry(lower_type, d.view_of()) is .Some(_)
+}
+
+test "launcher_service_parse_desktop_entry_show_in_filters_are_case_insensitive" {
+    let only = "[Desktop Entry]\nType=Application\nName=Only\nExec=/usr/bin/only\nOnlyShowIn=GNOME;KDE;\n"
+    let gnome1: Vec<str> = ["gnome"]
+    assert artery.services.parse_desktop_entry(only, gnome1.view_of()) is .Some(_)
+    let kde1: Vec<str> = ["kde"]
+    assert artery.services.parse_desktop_entry(only, kde1.view_of()) is .Some(_)
+    let sway1: Vec<str> = ["sway"]
+    assert artery.services.parse_desktop_entry(only, sway1.view_of()) is .None
+    let none1: Vec<str> = []
+    assert artery.services.parse_desktop_entry(only, none1.view_of()) is .None
+
+    let not_show = "[Desktop Entry]\nType=Application\nName=Not\nExec=/usr/bin/not\nNotShowIn=GNOME;KDE;\n"
+    let gnome2: Vec<str> = ["GnOmE"]
+    assert artery.services.parse_desktop_entry(not_show, gnome2.view_of()) is .None
+    let sway2: Vec<str> = ["sway"]
+    assert artery.services.parse_desktop_entry(not_show, sway2.view_of()) is .Some(_)
+    let none2: Vec<str> = []
+    assert artery.services.parse_desktop_entry(not_show, none2.view_of()) is .Some(_)
+
+    let both = "[Desktop Entry]\nType=Application\nName=Both\nExec=/usr/bin/both\nOnlyShowIn=GNOME;\nNotShowIn=KDE;\n"
+    let g3: Vec<str> = ["gnome"]
+    assert artery.services.parse_desktop_entry(both, g3.view_of()) is .Some(_)
+    let k3: Vec<str> = ["kde"]
+    assert artery.services.parse_desktop_entry(both, k3.view_of()) is .None
+    let x3: Vec<str> = ["xfce"]
+    assert artery.services.parse_desktop_entry(both, x3.view_of()) is .None
+}
+
+test "launcher_service_parse_desktop_entry_blocks_duplicate_sections_and_actions" {
+    let d: Vec<str> = []
+    let text = "[Desktop Entry]\nType=Application\nName=First\nExec=/usr/bin/first\n\n[Desktop Action new]\nName=ActionName\nExec=/usr/bin/action\n\n[Desktop Entry]\nType=Application\nName=Second\nExec=/usr/bin/second\nHidden=true\n"
+    let opt = artery.services.parse_desktop_entry(text, d.view_of())
+    assert opt is .Some(_)
+    if opt is .Some(app) {
+        assert app.name == "First"
+        assert app.exec == "'/usr/bin/first'"
+        assert app.app_id == "first"
+    }
+
+    // Action sections never override the main entry fields.
+    let action_only = "[Desktop Entry]\nType=Application\nName=Main\nExec=/usr/bin/main\n\n[Desktop Action new]\nName=Action\nExec=/usr/bin/action\n"
+    let opt2 = artery.services.parse_desktop_entry(action_only, d.view_of())
+    assert opt2 is .Some(_)
+    if opt2 is .Some(app2) {
+        assert app2.name == "Main"
+        assert app2.exec == "'/usr/bin/main'"
+        assert app2.app_id == "main"
+    }
+
+    // A malformed first section cannot be rescued by a duplicate valid section.
+    let missing_first = "[Desktop Entry]\nType=Application\nExec=/usr/bin/first\n\n[Desktop Entry]\nType=Application\nName=Second\nExec=/usr/bin/second\n"
+    assert artery.services.parse_desktop_entry(missing_first, d.view_of()) is .None
+}
+
+test "launcher_service_parse_desktop_entry_app_id_and_trailing_slash_tokens" {
+    let d: Vec<str> = []
+    let trail = "[Desktop Entry]\nType=Application\nName=Trail\nExec=/usr/bin/\n"
+    assert artery.services.parse_desktop_entry(trail, d.view_of()) is .None
+
+    let trail_field = "[Desktop Entry]\nType=Application\nName=Trail\nExec=/usr/bin/ %f\n"
+    assert artery.services.parse_desktop_entry(trail_field, d.view_of()) is .None
+
+    let trail_wm = "[Desktop Entry]\nType=Application\nName=Trail\nExec=/usr/bin/\nStartupWMClass=TrailClass\n"
+    let opt_wm = artery.services.parse_desktop_entry(trail_wm, d.view_of())
+    assert opt_wm is .Some(_)
+    if opt_wm is .Some(app_wm) {
+        assert app_wm.app_id == "TrailClass"
+    }
+
+    let path_exec = "[Desktop Entry]\nType=Application\nName=Browser\nExec=/usr/bin/firefox %u --arg\n"
+    let opt_path = artery.services.parse_desktop_entry(path_exec, d.view_of())
+    assert opt_path is .Some(_)
+    if opt_path is .Some(app_path) {
+        assert app_path.app_id == "firefox"
+        assert app_path.exec == "'/usr/bin/firefox' '--arg'"
+    }
+
+    let bare_exec = "[Desktop Entry]\nType=Application\nName=Bare\nExec=firefox\n"
+    let opt_bare = artery.services.parse_desktop_entry(bare_exec, d.view_of())
+    assert opt_bare is .Some(_)
+    if opt_bare is .Some(app_bare) {
+        assert app_bare.app_id == "firefox"
+    }
+
+    let quoted_exec = "[Desktop Entry]\nType=Application\nName=Quoted\nExec=\"/opt/My App/app\" %F\n"
+    let opt_quoted = artery.services.parse_desktop_entry(quoted_exec, d.view_of())
+    assert opt_quoted is .Some(_)
+    if opt_quoted is .Some(app_quoted) {
+        assert app_quoted.app_id == "app"
+        assert app_quoted.exec == "'/opt/My App/app'"
+    }
+}
+
+test "launcher_service_parse_desktop_entry_terminal_icon_and_quoted_exec" {
+    let d: Vec<str> = []
+    let text = "[Desktop Entry]\nType=Application\nName=Term\nExec=/usr/bin/term --title \"Two Words\" %U\nIcon=  terminal-icon  \nTerminal=TRUE\n"
+    let opt = artery.services.parse_desktop_entry(text, d.view_of())
+    assert opt is .Some(_)
+    if opt is .Some(app) {
+        assert app.terminal
+        assert app.icon == "terminal-icon"
+        assert app.exec == "'/usr/bin/term' '--title' 'Two Words'"
+    }
+}
+
+test "launcher_service_parse_desktop_entry_detail_keywords_categories_and_cap" {
+    let d: Vec<str> = []
+    let kw = "[Desktop Entry]\nType=Application\nName=Kw\nExec=/usr/bin/kw\nKeywords=one;two;three;four;\n"
+    let opt_kw = artery.services.parse_desktop_entry(kw, d.view_of())
+    assert opt_kw is .Some(_)
+    if opt_kw is .Some(app_kw) {
+        assert app_kw.detail == "one, two, three"
+    }
+
+    // Escaped semicolons inside Keywords survive list splitting.
+    let kw_escaped = "[Desktop Entry]\nType=Application\nName=KwEsc\nExec=/usr/bin/kw\nKeywords=alpha\\;beta;gamma;\n"
+    let opt_esc = artery.services.parse_desktop_entry(kw_escaped, d.view_of())
+    assert opt_esc is .Some(_)
+    if opt_esc is .Some(app_esc) {
+        assert app_esc.detail == "alpha;beta, gamma"
+    }
+
+    let cat_x = "[Desktop Entry]\nType=Application\nName=CatX\nExec=/usr/bin/cat\nCategories=X-Games;Utility;\n"
+    let opt_x = artery.services.parse_desktop_entry(cat_x, d.view_of())
+    assert opt_x is .Some(_)
+    if opt_x is .Some(app_x) {
+        assert app_x.detail == "Games"
+    }
+
+    let cat_plain = "[Desktop Entry]\nType=Application\nName=Cat\nExec=/usr/bin/cat\nCategories=Utility;Network;\n"
+    let opt_cat = artery.services.parse_desktop_entry(cat_plain, d.view_of())
+    assert opt_cat is .Some(_)
+    if opt_cat is .Some(app_cat) {
+        assert app_cat.detail == "Utility"
+    }
+
+    // ASCII detail is capped at exactly MAX_DESKTOP_DETAIL_BYTES.
+    let ascii = std.bytes.Bytes.new()
+    for i in 0..300 {
+        ascii.push_byte('a')
+    }
+    let ascii_s = ascii.to_str() ?? ""
+    let cap_ascii = "[Desktop Entry]\nType=Application\nName=CapA\nExec=/usr/bin/cap\nKeywords=${ascii_s}\n"
+    let opt_cap = artery.services.parse_desktop_entry(cap_ascii, d.view_of())
+    assert opt_cap is .Some(_)
+    if opt_cap is .Some(app_cap) {
+        assert app_cap.detail.len() == artery.services.MAX_DESKTOP_DETAIL_BYTES
+    }
+
+    // Multi-byte UTF-8 detail is truncated on a code-point boundary (85 * 3 = 255).
+    let euro = std.bytes.Bytes.new()
+    for i in 0..300 {
+        euro.push_str("€")
+    }
+    let euro_s = euro.to_str() ?? ""
+    let cap_euro = "[Desktop Entry]\nType=Application\nName=CapE\nExec=/usr/bin/cap\nKeywords=${euro_s}\n"
+    let opt_euro = artery.services.parse_desktop_entry(cap_euro, d.view_of())
+    assert opt_euro is .Some(_)
+    if opt_euro is .Some(app_euro) {
+        assert app_euro.detail.len() <= artery.services.MAX_DESKTOP_DETAIL_BYTES
+        assert app_euro.detail.len() == 255
+    }
+}
+
+test "launcher_service_parse_desktop_entry_strips_controls_from_single_line_fields" {
+    let d: Vec<str> = []
+    let text = "[Desktop Entry]\nType=Application\nName=Evil\\nInjected\\rLine\\tTab\\sOK\nExec=/bin/echo\\nhello\nIcon=icon\\nname\nStartupWMClass=wm\\rclass\nCategories=Utility;\\n;\nKeywords=one\\t;two\\nthree;\\r;\n"
+    let opt = artery.services.parse_desktop_entry(text, d.view_of())
+    assert opt is .Some(_)
+    if opt is .Some(app) {
+        assert app.name == "EvilInjectedLineTab OK"
+        assert app.icon == "iconname"
+        assert app.app_id == "wmclass"
+        assert app.detail == "one, twothree"
+        assert !lsvc_has_control(app.name)
+        assert !lsvc_has_control(app.icon)
+        assert !lsvc_has_control(app.app_id)
+        assert !lsvc_has_control(app.detail)
+        assert !app.exec.contains("\n")
+        assert !app.exec.contains("\r")
+    }
+
+    // Raw DEL and NUL bytes in single-line fields are stripped after unescape.
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("[Desktop Entry]\nType=Application\nName=Café")
+    raw.push_byte(0x7f)
+    raw.push_byte(0)
+    raw.push_str("Bar\nExec=/usr/bin/raw\n")
+    let raw_s = raw.to_str() ?? ""
+    let opt_raw = artery.services.parse_desktop_entry(raw_s, d.view_of())
+    assert opt_raw is .Some(_)
+    if opt_raw is .Some(app_raw) {
+        assert app_raw.name == "CaféBar"
+        assert !lsvc_has_control(app_raw.name)
+    }
+}
+
+test "launcher_service_parse_desktop_entry_rejects_oversized_buffers" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[Desktop Entry]\nType=Application\nName=Big\nExec=/usr/bin/big\n")
+    while b.len() <= artery.services.MAX_DESKTOP_ENTRY_BYTES {
+        b.push_str("################################################################################################################################\n")
+    }
+    let text = b.to_str() ?? ""
+    assert text.len() > artery.services.MAX_DESKTOP_ENTRY_BYTES
+    let d: Vec<str> = []
+    assert artery.services.parse_desktop_entry(text, d.view_of()) is .None
+}
+
+test "launcher_service_rank_apps_empty_query_preserves_order_and_honors_limit" {
+    let apps: Vec<artery.services.DesktopApp> = [
+        lsvc_app("zeta"),
+        lsvc_app("alpha"),
+        lsvc_app("mid"),
+    ]
+    let all = artery.services.rank_apps("", apps.view_of(), 0)
+    assert all.len() == 3
+    assert all[0] == 0
+    assert all[1] == 1
+    assert all[2] == 2
+
+    let limited = artery.services.rank_apps("", apps.view_of(), 2)
+    assert limited.len() == 2
+    assert limited[0] == 0
+    assert limited[1] == 1
+
+    let one = artery.services.rank_apps("", apps.view_of(), 1)
+    assert one.len() == 1
+    assert one[0] == 0
+
+    let over = artery.services.rank_apps("", apps.view_of(), 99)
+    assert over.len() == 3
+
+    let empty_apps: Vec<artery.services.DesktopApp> = []
+    let none = artery.services.rank_apps("", empty_apps.view_of(), 0)
+    assert none.len() == 0
+    let none_lim = artery.services.rank_apps("", empty_apps.view_of(), 5)
+    assert none_lim.len() == 0
+}
+
+test "launcher_service_rank_apps_orders_by_score_and_skips_non_matches" {
+    let apps: Vec<artery.services.DesktopApp> = [
+        lsvc_app("myfire"),
+        lsvc_app("my fire"),
+        lsvc_app("gedit"),
+        lsvc_app("fire"),
+    ]
+    let ranked = artery.services.rank_apps("fire", apps.view_of(), 0)
+    assert ranked.len() == 3
+    assert ranked[0] == 3
+    assert ranked[1] == 1
+    assert ranked[2] == 0
+
+    let no_match = artery.services.rank_apps("zzz", apps.view_of(), 0)
+    assert no_match.len() == 0
+
+    // Detail and app_id participate in the haystack alongside name.
+    let via_detail: Vec<artery.services.DesktopApp> = [
+        lsvc_app_full("x", "fire editor", "y"),
+    ]
+    let found_detail = artery.services.rank_apps("fire", via_detail.view_of(), 0)
+    assert found_detail.len() == 1
+    assert found_detail[0] == 0
+
+    let via_id: Vec<artery.services.DesktopApp> = [
+        lsvc_app_full("x", "", "fire-app"),
+    ]
+    let found_id = artery.services.rank_apps("fire", via_id.view_of(), 0)
+    assert found_id.len() == 1
+    assert found_id[0] == 0
+}
+
+test "launcher_service_rank_apps_breaks_score_ties_by_name_then_index" {
+    let apps: Vec<artery.services.DesktopApp> = [
+        lsvc_app_full("appB", "same", "same"),
+        lsvc_app_full("appA", "same", "same"),
+        lsvc_app_full("appA", "same", "same"),
+    ]
+    let ranked = artery.services.rank_apps("app", apps.view_of(), 0)
+    assert ranked.len() == 3
+    assert ranked[0] == 1
+    assert ranked[1] == 2
+    assert ranked[2] == 0
+
+    let limited = artery.services.rank_apps("app", apps.view_of(), 2)
+    assert limited.len() == 2
+    assert limited[0] == 1
+    assert limited[1] == 2
+
+    let one = artery.services.rank_apps("app", apps.view_of(), 1)
+    assert one.len() == 1
+    assert one[0] == 1
+
+    let over = artery.services.rank_apps("app", apps.view_of(), 99)
+    assert over.len() == 3
+
+    // Equal names and equal scores keep original input order deterministically.
+    let dup: Vec<artery.services.DesktopApp> = [
+        lsvc_app("dup"),
+        lsvc_app("dup"),
+        lsvc_app("dup"),
+    ]
+    let dup_ranked = artery.services.rank_apps("dup", dup.view_of(), 0)
+    assert dup_ranked.len() == 3
+    assert dup_ranked[0] == 0
+    assert dup_ranked[1] == 1
+    assert dup_ranked[2] == 2
+}
+
+test "launcher_service_rank_apps_caps_oversized_query_and_haystack_utf8" {
+    // Query >128 bytes (43 * 3 + 3 = 132) truncates to 42 '€' on a UTF-8 boundary;
+    // the ZZZ suffix is cut off, so an app with exactly 42 '€' matches.
+    let qb = std.bytes.Bytes.new()
+    for i in 0..43 {
+        qb.push_str("€")
+    }
+    qb.push_str("ZZZ")
+    let query = qb.to_str() ?? ""
+    assert query.len() == 132
+    let nb = std.bytes.Bytes.new()
+    for i in 0..42 {
+        nb.push_str("€")
+    }
+    let name = nb.to_str() ?? ""
+    let q_apps: Vec<artery.services.DesktopApp> = [lsvc_app(name)]
+    let q_ranked = artery.services.rank_apps(query, q_apps.view_of(), 0)
+    assert q_ranked.len() == 1
+    assert q_ranked[0] == 0
+
+    // Haystack >512 bytes: 171 '€' (513 bytes) + " needle" truncates back to 170 '€'
+    // without splitting a code point, so "needle" beyond the cap is never matched.
+    let hb = std.bytes.Bytes.new()
+    for i in 0..171 {
+        hb.push_str("€")
+    }
+    hb.push_str(" needle")
+    let long_name = hb.to_str() ?? ""
+    assert long_name.len() > artery.services.MAX_LAUNCHER_HAYSTACK_BYTES
+    let h_apps: Vec<artery.services.DesktopApp> = [
+        lsvc_app(long_name),
+        lsvc_app("needle"),
+    ]
+    let h_ranked = artery.services.rank_apps("needle", h_apps.view_of(), 0)
+    assert h_ranked.len() == 1
+    assert h_ranked[0] == 1
+}
