@@ -6,6 +6,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,6 +24,7 @@
 #define ARTERY_PW_MAX_CURSOR_DIM 128u
 #define ARTERY_PW_MAX_CURSOR_BYTES (ARTERY_PW_MAX_CURSOR_DIM * ARTERY_PW_MAX_CURSOR_DIM * 4u)
 #define ARTERY_PW_RING_BYTES (4u * 1024u * 1024u)
+#define ARTERY_PW_MAX_DMABUF_FD_SLOTS 32u
 
 static pthread_once_t g_pw_once = PTHREAD_ONCE_INIT;
 
@@ -87,6 +89,14 @@ struct ArteryPwVideo {
     uint32_t cursor_h;
     uint8_t *cursor_bgra;
     size_t cursor_bgra_cap;
+
+    // Dup'd DMA-BUF fds we own per dequeued/reused PipeWire buffer.
+    // Tracked separately from spa_data.fd so we never close pool-owned fds
+    // and can close our dup when a buffer is reused or on stream destroy.
+    struct {
+        struct pw_buffer *pbuf;
+        int fd;
+    } dmabuf_fds[ARTERY_PW_MAX_DMABUF_FD_SLOTS];
 };
 
 static void on_video_state_changed(
@@ -126,11 +136,22 @@ static void on_video_param_changed(
     }
     if (spa_format_video_raw_parse(param, &info.info.raw) < 0) return;
 
-    v->width = info.info.raw.size.width;
-    v->height = info.info.raw.size.height;
+    uint32_t width = info.info.raw.size.width;
+    uint32_t height = info.info.raw.size.height;
+    uint64_t stride64 = (uint64_t)width * 4u;
+    uint64_t buf_size64 = stride64 * (uint64_t)height;
+    // Buffer stride/size are published as SPA_POD_Int (int32_t) below, so
+    // reject zero or overflowing peer-negotiated dimensions before updating.
+    if (width == 0 || height == 0 ||
+        stride64 > (uint64_t)INT32_MAX || buf_size64 > (uint64_t)INT32_MAX) {
+        return;
+    }
 
-    uint32_t stride = v->width * 4u;
-    uint32_t buf_size = stride * v->height;
+    v->width = width;
+    v->height = height;
+
+    uint32_t stride = (uint32_t)stride64;
+    uint32_t buf_size = (uint32_t)buf_size64;
     uint32_t data_types = (1u << SPA_DATA_MemFd) | (1u << SPA_DATA_MemPtr);
     if (v->allow_dmabuf) {
         data_types |= (1u << SPA_DATA_DmaBuf);
@@ -442,6 +463,18 @@ int32_t artery_pw_video_push_shm(
         pw_thread_loop_unlock(v->loop);
         return 1;
     }
+    uint32_t copy_w = (width > 0 && width <= v->width) ? width : v->width;
+    uint32_t copy_h = (height > 0 && height <= v->height) ? height : v->height;
+    uint64_t dst_stride64 = (uint64_t)copy_w * 4u;
+    uint64_t full_size64 = dst_stride64 * (uint64_t)copy_h;
+    if (copy_w == 0 || copy_h == 0 ||
+        dst_stride64 > (uint64_t)INT32_MAX || full_size64 > (uint64_t)UINT32_MAX ||
+        stride < (uint32_t)dst_stride64) {
+        pw_thread_loop_unlock(v->loop);
+        return -EINVAL;
+    }
+    uint32_t dst_stride = (uint32_t)dst_stride64;
+
     struct pw_buffer *pbuf = pw_stream_dequeue_buffer(v->stream);
     if (!pbuf) {
         pw_thread_loop_unlock(v->loop);
@@ -454,26 +487,22 @@ int32_t artery_pw_video_push_shm(
         return -1;
     }
     struct spa_data *d = &sbuf->datas[0];
-    uint32_t copy_w = (width > 0 && width <= v->width) ? width : v->width;
-    uint32_t dst_stride = copy_w * 4u;
     size_t max_bytes = d->maxsize;
-    uint32_t copy_h = (height > 0 && height <= v->height) ? height : v->height;
-    if (dst_stride > 0 && (size_t)dst_stride * (size_t)copy_h > max_bytes) {
-        copy_h = (uint32_t)(max_bytes / dst_stride);
+    if ((uint64_t)dst_stride * (uint64_t)copy_h > (uint64_t)max_bytes) {
+        copy_h = (uint32_t)((uint64_t)max_bytes / (uint64_t)dst_stride);
     }
-    if (dst_stride > 0 && copy_h > 0) {
-        if (stride == dst_stride) {
-            memcpy(d->data, pixels, (size_t)dst_stride * (size_t)copy_h);
-        } else if (stride >= dst_stride) {
-            uint8_t *dst = (uint8_t *)d->data;
-            for (uint32_t y = 0; y < copy_h; y++) {
-                memcpy(dst + (size_t)y * dst_stride, pixels + (size_t)y * stride, dst_stride);
-            }
+    uint32_t copy_size = (uint32_t)((uint64_t)dst_stride * (uint64_t)copy_h);
+    if (stride == dst_stride) {
+        memcpy(d->data, pixels, (size_t)copy_size);
+    } else {
+        uint8_t *dst = (uint8_t *)d->data;
+        for (uint32_t y = 0; y < copy_h; y++) {
+            memcpy(dst + (size_t)y * dst_stride, pixels + (size_t)y * stride, dst_stride);
         }
     }
     d->chunk->offset = 0;
     d->chunk->stride = (int32_t)dst_stride;
-    d->chunk->size = dst_stride * copy_h;
+    d->chunk->size = copy_size;
 
     attach_video_meta(v, sbuf, damage, damage_count, pts_ns);
     pw_stream_queue_buffer(v->stream, pbuf);
@@ -481,6 +510,10 @@ int32_t artery_pw_video_push_shm(
     return 0;
 }
 
+// dmabuf_fd is borrowed from the caller and never closed by us. We dup it with
+// F_DUPFD_CLOEXEC for PipeWire to pass on to consumers; our dup stays owned by
+// this stream slot until that pw_buffer is dequeued/reused again or destroyed,
+// at which point the previous dup is closed. Overflow returns -EINVAL without queueing.
 int32_t artery_pw_video_push_dmabuf(
     ArteryPwVideo *v,
     int32_t dmabuf_fd,
@@ -493,6 +526,13 @@ int32_t artery_pw_video_push_dmabuf(
     uint64_t pts_ns
 ) {
     if (!v || !v->loop || !v->stream || dmabuf_fd < 0) return -1;
+    uint64_t buf_size64 = (uint64_t)stride * (uint64_t)height;
+    if (stride == 0 || height == 0 ||
+        stride > (uint32_t)INT32_MAX || buf_size64 > (uint64_t)UINT32_MAX) {
+        return -EINVAL;
+    }
+    uint32_t buf_size = (uint32_t)buf_size64;
+
     pw_thread_loop_lock(v->loop);
     struct pw_buffer *pbuf = pw_stream_dequeue_buffer(v->stream);
     if (!pbuf) {
@@ -505,14 +545,46 @@ int32_t artery_pw_video_push_dmabuf(
         pw_thread_loop_unlock(v->loop);
         return -1;
     }
+
+    int dup_fd = fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 3);
+    if (dup_fd < 0) {
+        int err = -errno;
+        pw_stream_queue_buffer(v->stream, pbuf);
+        pw_thread_loop_unlock(v->loop);
+        return err;
+    }
+
+    // Reclaim our previous dup for this recycled buffer (or reserve a free slot).
+    size_t slot = ARTERY_PW_MAX_DMABUF_FD_SLOTS;
+    for (size_t i = 0; i < ARTERY_PW_MAX_DMABUF_FD_SLOTS; i++) {
+        if (v->dmabuf_fds[i].pbuf == pbuf) {
+            slot = i;
+            break;
+        }
+        if (v->dmabuf_fds[i].pbuf == NULL && slot == ARTERY_PW_MAX_DMABUF_FD_SLOTS) {
+            slot = i;
+        }
+    }
+    if (slot == ARTERY_PW_MAX_DMABUF_FD_SLOTS) {
+        close(dup_fd);
+        pw_stream_queue_buffer(v->stream, pbuf);
+        pw_thread_loop_unlock(v->loop);
+        return -ENOSPC;
+    }
+    if (v->dmabuf_fds[slot].pbuf == pbuf && v->dmabuf_fds[slot].fd >= 0) {
+        close(v->dmabuf_fds[slot].fd);
+    }
+    v->dmabuf_fds[slot].pbuf = pbuf;
+    v->dmabuf_fds[slot].fd = dup_fd;
+
     struct spa_data *d = &sbuf->datas[0];
     d->type = SPA_DATA_DmaBuf;
-    d->fd = (int64_t)dmabuf_fd;
+    d->fd = (int64_t)dup_fd;
     d->mapoffset = 0;
-    d->maxsize = stride * height;
+    d->maxsize = buf_size;
     d->chunk->offset = offset;
     d->chunk->stride = (int32_t)stride;
-    d->chunk->size = stride * height;
+    d->chunk->size = buf_size;
     (void)width;
 
     attach_video_meta(v, sbuf, damage, damage_count, pts_ns);
@@ -526,6 +598,13 @@ void artery_pw_video_destroy(ArteryPwVideo *v) {
     if (v->loop) {
         pw_thread_loop_stop(v->loop);
         pw_thread_loop_lock(v->loop);
+    }
+    for (size_t i = 0; i < ARTERY_PW_MAX_DMABUF_FD_SLOTS; i++) {
+        if (v->dmabuf_fds[i].pbuf != NULL && v->dmabuf_fds[i].fd >= 0) {
+            close(v->dmabuf_fds[i].fd);
+        }
+        v->dmabuf_fds[i].pbuf = NULL;
+        v->dmabuf_fds[i].fd = -1;
     }
     if (v->stream) {
         pw_stream_destroy(v->stream);
