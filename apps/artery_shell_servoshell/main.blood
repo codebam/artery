@@ -573,6 +573,19 @@ priv fn ascii_lower(s: str) -> str {
     out.to_str() ?? ""
 }
 
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
 /// Result of framing one HTTP request from a partial or complete byte buffer.
 /// `Bad(status)` carries the HTTP error status (`400`, `413`, `414`, or `431`).
 @derive(Eq, Show)
@@ -618,9 +631,19 @@ priv fn parse_http_head(head: str) -> Result<(BridgeRequest, u64), u16> {
     if lines.len() > MAX_HEADER_LINES + 1 {
         return .Err(431)
     }
-    let parts = artery.bridge.split_args_whitespace(req_line)
-    if parts.len() < 2 {
+    let parts = req_line.split(" ")
+    if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() {
         return .Err(400)
+    }
+    let version = parts[2]
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .Err(400)
+    }
+    for j in 0..req_line.len() {
+        let b = req_line.byte(j)
+        if b < 32u8 || b == 127u8 {
+            return .Err(400)
+        }
     }
     let method = parts[0].clone()
     let target = parts[1]
@@ -634,16 +657,31 @@ priv fn parse_http_head(head: str) -> Result<(BridgeRequest, u64), u16> {
     let keep_alive = true
     for i in 1..lines.len() {
         let ln = lines[i]
-        let cpos = ln.find(":") catch { NotFound => continue }
+        if ln.is_empty() {
+            return .Err(400)
+        }
+        let first_b = ln.byte(0)
+        if first_b == 32u8 || first_b == 9u8 {
+            return .Err(400)
+        }
+        let cpos = ln.find(":") catch { NotFound => return .Err(400) }
+        if cpos == 0 {
+            return .Err(400)
+        }
         let k = ascii_lower(ln[0..cpos].trim())
         let v = ln[cpos + 1..].trim()
         if k == "x-viewport-token" {
             token = .Some(v.clone())
         } else if k == "content-length" {
-            let n = std.num.parse_u64(v) ?? (MAX_BODY + 1)
+            if content_length.is_some() || !is_ascii_digits(v) {
+                return .Err(400)
+            }
+            let n = std.num.parse_u64(v) catch { _ => return .Err(400) }
             content_length = .Some(n)
         } else if k == "origin" {
             origin = .Some(v.clone())
+        } else if k == "transfer-encoding" {
+            return .Err(400)
         } else if k == "connection" {
             keep_alive = ascii_lower(v) != "close"
         }
@@ -1130,4 +1168,91 @@ test "POST /send batch=1 strips CR and skips empty lines" {
     let (r_blank, s_blank) = handle_bridge_request(req, "\r\n\n\r\n", "secret", mut log)
     assert r_blank.status == 204
     assert s_blank.is_empty()
+}
+
+test "parse_http_request accepts HTTP/1.0 and HTTP/1.1 request lines" {
+    match parse_http_request("POST /send?batch=1 HTTP/1.1\r\nX-Viewport-Token: tok\r\nContent-Length: 7\r\n\r\n{\"a\":1}") {
+        .Ok((req, body)) => {
+            assert req.method == "POST"
+            assert req.path == "/send"
+            assert req.query == "batch=1"
+            assert req.content_length == .Some(7u64)
+            assert req.token == .Some("tok")
+            assert body == "{\"a\":1}"
+        }
+        .Err(_) => assert false
+    }
+    match parse_http_request("GET /events HTTP/1.0\r\nConnection: keep-alive\r\n\r\n") {
+        .Ok((req, _)) => {
+            assert req.method == "GET"
+            assert req.content_length.is_none()
+            assert req.keep_alive
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "parse_http_request rejects malformed request lines and versions" {
+    let bad_lines: Vec<str> = [
+        "GET /events",
+        "GET /events HTTP/0.9",
+        "GET /events HTTP/1.2",
+        "GET /events HTTP/2.0",
+        "GET /events http/1.1",
+        "GET /events HTTPS/1.1",
+        "GET /events HTTP/1.1 extra",
+        "GET /events HTTP/1.1 ",
+        " GET /events HTTP/1.1",
+        "GET  /events HTTP/1.1",
+        "GET\t/events\tHTTP/1.1",
+        "GET /events\tHTTP/1.1",
+        "GET /ev\nents HTTP/1.1",
+        "GET /ev\rX HTTP/1.1",
+        " /events HTTP/1.1",
+        "GET  HTTP/1.1",
+    ]
+    for ln in bad_lines {
+        let raw = "$ln\r\nHost: 127.0.0.1\r\n\r\n"
+        assert parse_http_request(raw) is .Err(400)
+        assert parse_http_bytes(std.bytes.of_str(raw).view_of()) == .Bad(400)
+    }
+}
+
+test "parse_http_request rejects duplicate Content-Length and Transfer-Encoding" {
+    let dup_cl: Vec<str> = [
+        "POST /send HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        "POST /send HTTP/1.1\r\nContent-Length: 2\r\ncontent-length: 10\r\n\r\n{}",
+        "POST /send HTTP/1.1\r\nContent-Length: 10\r\nCONTENT-LENGTH: 2\r\n\r\n{}",
+        "POST /send HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+    ]
+    for raw in dup_cl {
+        assert parse_http_request(raw) is .Err(400)
+        assert parse_http_bytes(std.bytes.of_str(raw).view_of()) == .Bad(400)
+    }
+
+    let te_reqs: Vec<str> = [
+        "POST /send HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n",
+        "POST /send HTTP/1.1\r\ntransfer-encoding: identity\r\n\r\n",
+        "POST /send HTTP/1.1\r\nTRANSFER-ENCODING: gzip, chunked\r\nContent-Length: 5\r\n\r\nabcde",
+        "POST /send HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+    ]
+    for raw in te_reqs {
+        assert parse_http_request(raw) is .Err(400)
+        assert parse_http_bytes(std.bytes.of_str(raw).view_of()) == .Bad(400)
+    }
+
+    let bad_cl: Vec<str> = [
+        "POST /send HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length: +5\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length:\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length: 5x\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length: 18446744073709551616\r\n\r\n",
+        "POST /send HTTP/1.1\r\nBrokenHeaderLine\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length: 5\r\n folded\r\n\r\n",
+    ]
+    for raw in bad_cl {
+        assert parse_http_request(raw) is .Err(400)
+        assert parse_http_bytes(std.bytes.of_str(raw).view_of()) == .Bad(400)
+    }
 }
