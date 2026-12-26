@@ -1,0 +1,235 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Focused tests for portal lock propagation (set_portals_locked) and live-flag sync
+/// (sync_portal_live_flags): active InputCapture teardown, availability restore, and
+/// shell_live derivation from shell_surface_id / unsafe_no_consent.
+namespace artery.tests
+
+priv fn new_lock_prop_rt() -> artery.runtime.ArteryRuntime
+needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys }
+fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-lock-prop",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+    }
+}
+
+priv fn destroy_lock_prop_rt(move rt: artery.runtime.ArteryRuntime)
+needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn setup_lock_capture(mut d: artery.runtime_dbus.DbusRuntimeState) -> bool {
+    d.input_capture.shell_live = true
+    let zones: Vec<artery.services.CaptureZone> = [artery.services.CaptureZone {
+        width: 1920u32, height: 1080u32, x: 0i32, y: 0i32,
+    }]
+    let _ = d.input_capture.update_zones(zones)
+    if d.input_capture.create_session2("/sess/lock", "org.test.Lock", ":1.13") is .Err(_) {
+        return false
+    }
+    if d.input_capture.start_session(
+        "/sess/lock",
+        artery.services.IC_SUPPORTED_CAPS,
+        artery.services.IC_SUPPORTED_CAPS,
+    ) != artery.services.PORTAL_RESPONSE_SUCCESS {
+        return false
+    }
+    let .Some(caps) = d.input_capture.authorize_eis("/sess/lock") else { return false }
+    let srv = vein.backend.EiServer.new_receiver_in_memory(
+        artery.runtime_dbus.ic_caps_to_ei_caps(caps),
+        [],
+    )
+    d.ei_receivers.push(artery.runtime_dbus.EiSessionSlot {
+        session_path: "/sess/lock",
+        server: move srv,
+    })
+    let bars: Vec<artery.services.CaptureBarrier> = [artery.services.CaptureBarrier {
+        id: 5u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32,
+    }]
+    if d.input_capture.set_barriers("/sess/lock", d.input_capture.zone_set, bars.view_of()) is .Err(_) {
+        return false
+    }
+    d.input_capture.enable_session("/sess/lock") is .Ok(())
+}
+
+test "set_portals_locked deactivates and disables active capture, queues signals, and unlocking restores availability" {
+    provide { vein.backend.VeinBackendSys } {
+        let d = artery.runtime_dbus.DbusRuntimeState.new()
+        assert setup_lock_capture(mut d)
+
+        // RemoteDesktop portal session for availability checks.
+        d.rd_portal.shell_live = true
+        assert d.rd_portal.create_session("/rd/lock", "org.test.Rd", ":1.4", true) is .Ok(())
+        assert d.rd_portal.select_devices("/rd/lock", artery.services.DEVICE_POINTER) is .Ok(())
+
+        // Activate InputCapture via barrier crossing.
+        assert !artery.runtime_dbus.check_input_capture_pointer_motion(
+            mut d, 10.0, 100.0, 1.0, 0.0, 1000u64
+        )
+        assert artery.runtime_dbus.check_input_capture_pointer_motion(
+            mut d, 1925.0, 500.0, 5.0, 0.0, 2000u64
+        )
+        assert d.input_capture.active is .Some(_)
+        let base = d.pending_ic_signals.len()
+        assert base == 1u64
+
+        // Locking deactivates the active capture, disables the session, and queues Deactivated + Disabled.
+        artery.runtime_dbus.set_portals_locked(mut d, true)
+        assert d.rd_portal.locked
+        assert d.input_capture.locked
+        assert d.input_capture.active is .None
+        let .Some(sess_locked) = d.input_capture.sessions.get_cloned("/sess/lock") else {
+            assert false
+            return
+        }
+        assert !sess_locked.enabled
+        assert d.pending_ic_signals.len() == base + 2u64
+        assert d.pending_ic_signals[base].member == "Deactivated"
+        assert d.pending_ic_signals[base + 1u64].member == "Disabled"
+
+        // Locked portal refuses new consent requests and capture re-enable.
+        assert d.rd_portal.request_start("/req/rd_locked", "/rd/lock", "org.test.Rd") is .Err(_)
+        assert d.input_capture.enable_session("/sess/lock") is .Err(_)
+
+        // Unlocking clears lock flags and restores both portals.
+        artery.runtime_dbus.set_portals_locked(mut d, false)
+        assert !d.rd_portal.locked
+        assert !d.input_capture.locked
+        assert d.rd_portal.request_start("/req/rd_unlocked", "/rd/lock", "org.test.Rd") is .Ok(_)
+        assert d.input_capture.enable_session("/sess/lock") is .Ok(())
+
+        // Locking again without an active capture emits Disabled only (no Deactivated).
+        let base2 = d.pending_ic_signals.len()
+        artery.runtime_dbus.set_portals_locked(mut d, true)
+        assert d.pending_ic_signals.len() == base2 + 1u64
+        assert d.pending_ic_signals[base2].member == "Disabled"
+        assert d.input_capture.active is .None
+
+        // Unlocking a second time (and calling unlock twice) emits no further signals.
+        artery.runtime_dbus.set_portals_locked(mut d, false)
+        artery.runtime_dbus.set_portals_locked(mut d, false)
+        assert d.pending_ic_signals.len() == base2 + 1u64
+        assert !d.rd_portal.locked
+        assert !d.input_capture.locked
+        assert d.input_capture.enable_session("/sess/lock") is .Ok(())
+    }
+}
+
+test "sync_portal_live_flags honors shell_surface_id vs unsafe_no_consent and propagates lock state" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let rt = new_lock_prop_rt()?
+        let state = new_test_state()
+
+        // No shell surface and no unsafe override -> all portals not live.
+        assert rt.shell_surface_id == 0u64
+        assert !rt.dbus_state.unsafe_no_consent
+        artery.runtime_dbus.sync_portal_live_flags(mut rt, state)
+        assert !rt.dbus_state.rd_portal.shell_live
+        assert !rt.dbus_state.shortcuts_portal.shell_live
+        assert !rt.dbus_state.input_capture.shell_live
+        assert !rt.dbus_state.rd_portal.locked
+        assert !rt.dbus_state.input_capture.locked
+
+        // shell_surface_id != 0 marks all portals live.
+        rt.shell_surface_id = 99u64
+        artery.runtime_dbus.sync_portal_live_flags(mut rt, state)
+        assert rt.dbus_state.rd_portal.shell_live
+        assert rt.dbus_state.shortcuts_portal.shell_live
+        assert rt.dbus_state.input_capture.shell_live
+        assert !rt.dbus_state.rd_portal.locked
+
+        // unsafe_no_consent alone also marks all portals live.
+        rt.shell_surface_id = 0u64
+        rt.dbus_state.unsafe_no_consent = true
+        artery.runtime_dbus.sync_portal_live_flags(mut rt, state)
+        assert rt.dbus_state.rd_portal.shell_live
+        assert rt.dbus_state.shortcuts_portal.shell_live
+        assert rt.dbus_state.input_capture.shell_live
+
+        // Arm an active InputCapture session directly in runtime state.
+        rt.dbus_state.input_capture.shell_live = true
+        assert rt.dbus_state.input_capture.create_session2(
+            "/sess/sync", "org.test.Sync", ":1.12"
+        ) is .Ok(_)
+        assert rt.dbus_state.input_capture.start_session(
+            "/sess/sync",
+            artery.services.IC_SUPPORTED_CAPS,
+            artery.services.IC_SUPPORTED_CAPS,
+        ) == artery.services.PORTAL_RESPONSE_SUCCESS
+        assert rt.dbus_state.input_capture.authorize_eis("/sess/sync") is .Some(_)
+        assert rt.dbus_state.input_capture.enable_session("/sess/sync") is .Ok(())
+        rt.dbus_state.input_capture.active = .Some(artery.services.ActiveCapture {
+            session_handle: "/sess/sync",
+            generation: 1u64,
+            activation_id: 42u32,
+            held_keys: [],
+            held_buttons: [],
+        })
+
+        // Locking via lock_power propagates lock to RemoteDesktop; InputCapture lock state
+        // is applied separately via set_portals_locked (as sync_portal_live_and_lock does).
+        state.lock_power.locked = true
+        artery.runtime_dbus.sync_portal_live_flags(mut rt, state)
+        assert rt.dbus_state.rd_portal.locked
+        assert !rt.dbus_state.input_capture.locked
+        assert rt.dbus_state.input_capture.active is .Some(_)
+        artery.runtime_dbus.set_portals_locked(mut rt.dbus_state, true)
+        assert rt.dbus_state.input_capture.locked
+        assert rt.dbus_state.input_capture.active is .None
+        let .Some(sess_locked) = rt.dbus_state.input_capture.sessions.get_cloned("/sess/sync") else {
+            assert false
+            destroy_lock_prop_rt(move rt)
+            return
+        }
+        assert !sess_locked.enabled
+        assert rt.dbus_state.rd_portal.shell_live
+        assert rt.dbus_state.input_capture.shell_live
+
+        // Unlocking clears lock flags and makes re-enable available again.
+        state.lock_power.locked = false
+        artery.runtime_dbus.sync_portal_live_flags(mut rt, state)
+        artery.runtime_dbus.set_portals_locked(mut rt.dbus_state, false)
+        assert !rt.dbus_state.rd_portal.locked
+        assert !rt.dbus_state.input_capture.locked
+        assert rt.dbus_state.input_capture.enable_session("/sess/sync") is .Ok(())
+
+        // Re-arm active capture, then lock via external session lock only.
+        rt.dbus_state.input_capture.active = .Some(artery.services.ActiveCapture {
+            session_handle: "/sess/sync",
+            generation: 2u64,
+            activation_id: 43u32,
+            held_keys: [],
+            held_buttons: [],
+        })
+        rt.handlers.session_lock.locked = true
+        artery.runtime_dbus.sync_portal_live_flags(mut rt, state)
+        assert rt.dbus_state.rd_portal.locked
+        artery.runtime_dbus.set_portals_locked(mut rt.dbus_state, true)
+        assert rt.dbus_state.input_capture.locked
+        assert rt.dbus_state.input_capture.active is .None
+        assert rt.dbus_state.rd_portal.shell_live
+
+        // Clearing both lock sources plus unsafe override turns shell_live back off.
+        rt.handlers.session_lock.locked = false
+        rt.dbus_state.unsafe_no_consent = false
+        artery.runtime_dbus.sync_portal_live_flags(mut rt, state)
+        artery.runtime_dbus.set_portals_locked(mut rt.dbus_state, false)
+        assert !rt.dbus_state.rd_portal.locked
+        assert !rt.dbus_state.input_capture.locked
+        assert !rt.dbus_state.rd_portal.shell_live
+        assert !rt.dbus_state.shortcuts_portal.shell_live
+        assert !rt.dbus_state.input_capture.shell_live
+        assert rt.dbus_state.input_capture.enable_session("/sess/sync") is .Ok(())
+
+        destroy_lock_prop_rt(move rt)
+    }
+}

@@ -1,0 +1,239 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Focused tests for InputCapture input hooks: pass-through, active suppression,
+/// last-pointer tracking, EIS forwarding, and Ctrl+Alt+Escape emergency release.
+namespace artery.tests
+
+priv fn ei_server_has_msg(server: vein.backend.EiServer, object_id: u64, opcode: u32) -> bool {
+    let data = server.out_buf.view_of()
+    let off: u64 = 0u64
+    while off + 16u64 <= data.len() {
+        let .Some(h) = vein.backend.ei_parse_header(data, off) else { break }
+        if h.object_id == object_id && h.opcode == opcode { return true }
+        off += h.length.to_u64()
+    }
+    false
+}
+
+/// Build an active, barrier-armed InputCapture session with an in-memory receiver EiServer.
+priv fn setup_armed_capture(mut d: artery.runtime_dbus.DbusRuntimeState) -> bool {
+    d.input_capture.shell_live = true
+    let zones: Vec<artery.services.CaptureZone> = [artery.services.CaptureZone {
+        width: 1920u32, height: 1080u32, x: 0i32, y: 0i32,
+    }]
+    let _ = d.input_capture.update_zones(zones)
+    if d.input_capture.create_session2("/sess/hooks", "org.test.Hooks", ":1.9") is .Err(_) {
+        return false
+    }
+    if d.input_capture.start_session(
+        "/sess/hooks",
+        artery.services.IC_SUPPORTED_CAPS,
+        artery.services.IC_SUPPORTED_CAPS,
+    ) != artery.services.PORTAL_RESPONSE_SUCCESS {
+        return false
+    }
+    let .Some(caps) = d.input_capture.authorize_eis("/sess/hooks") else { return false }
+    let srv = vein.backend.EiServer.new_receiver_in_memory(
+        artery.runtime_dbus.ic_caps_to_ei_caps(caps),
+        [],
+    )
+    d.ei_receivers.push(artery.runtime_dbus.EiSessionSlot {
+        session_path: "/sess/hooks",
+        server: move srv,
+    })
+    let bars: Vec<artery.services.CaptureBarrier> = [artery.services.CaptureBarrier {
+        id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32,
+    }]
+    if d.input_capture.set_barriers("/sess/hooks", d.input_capture.zone_set, bars.view_of()) is .Err(_) {
+        return false
+    }
+    d.input_capture.enable_session("/sess/hooks") is .Ok(())
+}
+
+test "input capture hooks pass through when no capture is active" {
+    provide { vein.backend.VeinBackendSys } {
+        let d = artery.runtime_dbus.DbusRuntimeState.new()
+
+        // Motion records last pointer and is not suppressed.
+        assert !artery.runtime_dbus.check_input_capture_pointer_motion(
+            mut d, 10.0, 20.0, 1.0, 2.0, 100u64
+        )
+        assert d.has_last_pointer
+        assert d.last_pointer_x == 10.0 && d.last_pointer_y == 20.0
+
+        // Button, scroll, and key all pass through without touching capture state.
+        assert !artery.runtime_dbus.check_input_capture_button(mut d, 272u32, true, 110u64)
+        assert !artery.runtime_dbus.check_input_capture_scroll(mut d, 0.0, 15.0, 120u64)
+        assert !artery.runtime_dbus.check_input_capture_key(
+            mut d, 0u32, 0x61u32, 30u32, true, 130u64
+        )
+        assert !artery.runtime_dbus.check_input_capture_key(
+            mut d,
+            artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT,
+            artery.services.KEYSYM_ESCAPE,
+            1u32,
+            true,
+            140u64,
+        )
+        assert d.input_capture.active is .None
+        assert d.pending_ic_signals.is_empty()
+    }
+}
+
+test "pointer motion tracks last pointer, activates on barrier crossing, and suppresses while active" {
+    provide { vein.backend.VeinBackendSys } {
+        let d = artery.runtime_dbus.DbusRuntimeState.new()
+        assert setup_armed_capture(mut d)
+        let dev_id = d.ei_receivers[0].server.device_id
+        let ptr_id = d.ei_receivers[0].server.ptr_id
+
+        // First motion with no previous pointer only seeds last_pointer (no crossing).
+        assert !artery.runtime_dbus.check_input_capture_pointer_motion(
+            mut d, 100.0, 100.0, 1.0, 1.0, 1000u64
+        )
+        assert d.has_last_pointer
+        assert d.last_pointer_x == 100.0 && d.last_pointer_y == 100.0
+        assert d.input_capture.active is .None
+        assert d.pending_ic_signals.is_empty()
+
+        // Crossing x=1920 activates capture, forwards start_emulating + motion + frame.
+        assert artery.runtime_dbus.check_input_capture_pointer_motion(
+            mut d, 1925.0, 500.0, 5.0, 8.0, 2000u64
+        )
+        assert d.input_capture.active is .Some(_)
+        assert d.pending_ic_signals.len() == 1u64
+        assert d.pending_ic_signals[0].member == "Activated"
+        assert d.last_pointer_x == 1925.0 && d.last_pointer_y == 500.0
+        assert ei_server_has_msg(d.ei_receivers[0].server, dev_id, vein.backend.EI_DEV_EV_START_EMULATING)
+        assert ei_server_has_msg(d.ei_receivers[0].server, ptr_id, vein.backend.EI_PTR_EV_MOTION_REL)
+        assert ei_server_has_msg(d.ei_receivers[0].server, dev_id, vein.backend.EI_DEV_EV_FRAME)
+
+        // While active, motion is suppressed (returns true), forwarded, and tracks pointer.
+        assert artery.runtime_dbus.check_input_capture_pointer_motion(
+            mut d, 1930.0, 505.0, -1.0, 2.0, 3000u64
+        )
+        assert d.last_pointer_x == 1930.0 && d.last_pointer_y == 505.0
+        assert d.input_capture.active is .Some(_)
+        assert d.pending_ic_signals.len() == 1u64
+        assert ei_server_has_msg(d.ei_receivers[0].server, ptr_id, vein.backend.EI_PTR_EV_MOTION_REL)
+    }
+}
+
+test "button, scroll, and key forward while active; Ctrl+Alt+Escape emergency releases" {
+    provide { vein.backend.VeinBackendSys } {
+        let d = artery.runtime_dbus.DbusRuntimeState.new()
+        assert setup_armed_capture(mut d)
+        let dev_id = d.ei_receivers[0].server.device_id
+        let btn_id = d.ei_receivers[0].server.btn_id
+        let scroll_id = d.ei_receivers[0].server.scroll_id
+        let kbd_id = d.ei_receivers[0].server.kbd_id
+
+        // Activate via a real barrier crossing.
+        assert !artery.runtime_dbus.check_input_capture_pointer_motion(
+            mut d, 10.0, 100.0, 1.0, 0.0, 1000u64
+        )
+        assert artery.runtime_dbus.check_input_capture_pointer_motion(
+            mut d, 1925.0, 500.0, 5.0, 0.0, 2000u64
+        )
+        assert d.input_capture.active is .Some(_)
+        let base_signals = d.pending_ic_signals.len()
+        assert base_signals == 1u64
+
+        // Button press/release are suppressed and forwarded, with held-button tracking.
+        assert artery.runtime_dbus.check_input_capture_button(mut d, 272u32, true, 3000u64)
+        assert ei_server_has_msg(d.ei_receivers[0].server, btn_id, vein.backend.EI_BTN_EV_BUTTON)
+        if d.input_capture.active is .Some(a) {
+            assert a.held_buttons.contains(272u32)
+        } else { assert false }
+        assert artery.runtime_dbus.check_input_capture_button(mut d, 272u32, false, 3100u64)
+        if d.input_capture.active is .Some(a) {
+            assert !a.held_buttons.contains(272u32)
+        } else { assert false }
+
+        // Scroll is suppressed and forwarded.
+        assert artery.runtime_dbus.check_input_capture_scroll(mut d, 0.0, 15.0, 2200u64)
+        assert ei_server_has_msg(d.ei_receivers[0].server, scroll_id, vein.backend.EI_SCR_EV_SCROLL)
+
+        // Key press/release are suppressed and forwarded, with held-key tracking.
+        assert artery.runtime_dbus.check_input_capture_key(mut d, 0u32, 0x61u32, 30u32, true, 4000u64)
+        assert ei_server_has_msg(d.ei_receivers[0].server, kbd_id, vein.backend.EI_KBD_EV_KEY)
+        if d.input_capture.active is .Some(a) {
+            assert a.held_keys.contains(30u32)
+        } else { assert false }
+        assert artery.runtime_dbus.check_input_capture_key(mut d, 0u32, 0x61u32, 30u32, false, 4100u64)
+        if d.input_capture.active is .Some(a) {
+            assert !a.held_keys.contains(30u32)
+        } else { assert false }
+
+        // Partial modifier chord (Ctrl without Alt) and key release with full chord do NOT release.
+        assert artery.runtime_dbus.check_input_capture_key(
+            mut d, artery.services.IC_MOD_CTRL, artery.services.KEYSYM_ESCAPE, 1u32, true, 4200u64
+        )
+        assert d.input_capture.active is .Some(_)
+        assert artery.runtime_dbus.check_input_capture_key(
+            mut d, artery.services.IC_MOD_CTRL, artery.services.KEYSYM_ESCAPE, 1u32, false, 4300u64
+        )
+        assert d.input_capture.active is .Some(_)
+        assert artery.runtime_dbus.check_input_capture_key(
+            mut d,
+            artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT,
+            artery.services.KEYSYM_ESCAPE,
+            1u32,
+            false,
+            4400u64,
+        )
+        assert d.input_capture.active is .Some(_)
+        assert d.pending_ic_signals.len() == base_signals
+
+        // Hold a key and a button so emergency release must report both.
+        assert artery.runtime_dbus.check_input_capture_key(mut d, 0u32, 0x62u32, 31u32, true, 4500u64)
+        assert artery.runtime_dbus.check_input_capture_button(mut d, 273u32, true, 4600u64)
+
+        // Ctrl+Alt+Escape pressed while active triggers emergency release.
+        assert artery.runtime_dbus.check_input_capture_key(
+            mut d,
+            artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT,
+            artery.services.KEYSYM_ESCAPE,
+            1u32,
+            true,
+            5000u64,
+        )
+        assert d.input_capture.active is .None
+        assert d.pending_ic_signals.len() == base_signals + 2u64
+        assert d.pending_ic_signals[base_signals].member == "Deactivated"
+        assert d.pending_ic_signals[base_signals + 1u64].member == "Disabled"
+        assert d.pending_ic_signals[base_signals].iface == artery.services.INPUT_CAPTURE_IFACE
+        assert ei_server_has_msg(
+            d.ei_receivers[0].server, dev_id, vein.backend.EI_DEV_EV_STOP_EMULATING
+        )
+
+        // Deactivated body carries the session path and activation_id=1.
+        let ddeact = artery_dbus.TlvDecoder.new(
+            d.pending_ic_signals[base_signals].body.buf.view_of().to_vec()
+        )
+        assert ddeact.read_str()? == "/sess/hooks"
+        let (dsig, dn) = ddeact.enter_array()?
+        assert dsig == "{sv}" && dn == 1u32
+        ddeact.enter_dict()?
+        assert ddeact.read_str()? == "activation_id"
+        assert ddeact.enter_variant()? == "u"
+        assert ddeact.read_u32()? == 1u32
+
+        // Disabled body carries the session path with empty options.
+        let ddis = artery_dbus.TlvDecoder.new(
+            d.pending_ic_signals[base_signals + 1u64].body.buf.view_of().to_vec()
+        )
+        assert ddis.read_str()? == "/sess/hooks"
+        let (dsig2, dn2) = ddis.enter_array()?
+        assert dsig2 == "{sv}" && dn2 == 0u32
+
+        // Session is disabled; no further keys are captured.
+        let .Some(sess) = d.input_capture.sessions.get_cloned("/sess/hooks") else {
+            assert false
+            return
+        }
+        assert !sess.enabled
+        assert !artery.runtime_dbus.check_input_capture_key(mut d, 0u32, 0x63u32, 32u32, true, 6000u64)
+        assert !artery.runtime_dbus.check_input_capture_button(mut d, 272u32, true, 6100u64)
+        assert !artery.runtime_dbus.check_input_capture_scroll(mut d, 0.0, 1.0, 6200u64)
+    }
+}
