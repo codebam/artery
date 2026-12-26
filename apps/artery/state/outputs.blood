@@ -12,13 +12,19 @@ pub enum VrrMode {
 }
 
 pub fn VrrMode.from_str(s: str) -> VrrMode {
+    VrrMode.parse_strict(s) ?? .Off
+}
+
+/// Strict VRR mode parser: returns `.None` for unknown strings instead of coercing to `.Off`.
+pub fn VrrMode.parse_strict(s: str) -> Option<VrrMode> {
     match VrrMode.from_name(s) {
-        .Some(m) => m
+        .Some(m) => .Some(m)
         .None => match s {
-            "on" | "true" | "1" => .Always
-            "2" => .Fullscreen
-            "game_or_video" | "auto" | "3" => .GameOrVideo
-            _ => .Off
+            "off" | "false" | "0" => .Some(.Off)
+            "on" | "true" | "1" => .Some(.Always)
+            "2" => .Some(.Fullscreen)
+            "game_or_video" | "auto" | "3" => .Some(.GameOrVideo)
+            _ => .None
         }
     }
 }
@@ -54,6 +60,11 @@ pub struct OutputSnapshot {
     pub hdr: bool
     pub x: i32
     pub y: i32
+    pub vrr: VrrMode
+    pub mirror_of: Option<str>
+    pub icc_path: Option<str>
+    pub icc_generation: u64
+    pub power: bool
 }
 pub struct ProvisionalChange {
     pub output_name: str
@@ -92,10 +103,36 @@ pub struct OutputInfo {
 }
 
 pub fn OutputInfo.logical_rect(r#self: OutputInfo) -> artery.state.views.Rect {
-    let s = if r#self.scale > 0.0 && !r#self.scale.is_nan() { r#self.scale } else { 1.0 }
+    let s = if r#self.scale > 0.0 && !r#self.scale.is_nan() && !r#self.scale.is_infinite() { r#self.scale } else { 1.0 }
     let lw = (r#self.width.to_f64() / s).round().to_i32()
     let lh = (r#self.height.to_f64() / s).round().to_i32()
-    artery.state.views.Rect { x: r#self.x, y: r#self.y, width: lw, height: lh }
+    let rotated = r#self.transform == "90"
+        || r#self.transform == "270"
+        || r#self.transform == "flipped-90"
+        || r#self.transform == "flipped-270"
+    if rotated {
+        artery.state.views.Rect { x: r#self.x, y: r#self.y, width: lh, height: lw }
+    } else {
+        artery.state.views.Rect { x: r#self.x, y: r#self.y, width: lw, height: lh }
+    }
+}
+
+/// Copy all restorable fields from a saved snapshot into this output.
+pub fn OutputInfo.restore(mut r#self: OutputInfo, snap: OutputSnapshot) {
+    r#self.width = snap.width
+    r#self.height = snap.height
+    r#self.refresh_mhz = snap.refresh_mhz
+    r#self.scale = snap.scale
+    r#self.transform = snap.transform.clone()
+    r#self.enabled = snap.enabled
+    r#self.hdr = snap.hdr
+    r#self.x = snap.x
+    r#self.y = snap.y
+    r#self.vrr = snap.vrr
+    r#self.mirror_of = snap.mirror_of.clone()
+    r#self.icc_path = snap.icc_path.clone()
+    r#self.icc_generation = snap.icc_generation
+    r#self.power = snap.power
 }
 
 pub fn OutputInfo.snapshot(r#self: OutputInfo) -> OutputSnapshot {
@@ -109,6 +146,11 @@ pub fn OutputInfo.snapshot(r#self: OutputInfo) -> OutputSnapshot {
         hdr: r#self.hdr,
         x: r#self.x,
         y: r#self.y,
+        vrr: r#self.vrr,
+        mirror_of: r#self.mirror_of.clone(),
+        icc_path: r#self.icc_path.clone(),
+        icc_generation: r#self.icc_generation,
+        power: r#self.power,
     }
 }
 
@@ -142,17 +184,18 @@ pub fn plan_auto_hdr(
     if enabled {
         for i in 0..views.len() {
             let v = views[i]
-            if !v.mapped || v.minimized || !v.visible || !v.acked_fullscreen || !v.is_hdr_content || v.rule_no_auto_hdr {
+            if !v.mapped || (!v.placed && !v.fullscreen) || v.minimized || !v.visible || !v.acked_fullscreen || !v.is_hdr_content || v.rule_no_auto_hdr {
                 continue
             }
-            // Match output whose whole geometry is covered by this view.
+            // Match output whose whole non-empty geometry is covered by this view.
             let matched_any = false
             for j in 0..outputs.len() {
                 let o = outputs[j]
                 if !o.enabled || !o.hdr_capable {
                     continue
                 }
-                if artery.state.views.clip_covers(v.box_rect, o.logical_rect()) {
+                let area = o.logical_rect()
+                if !area.is_empty() && artery.state.views.clip_covers(v.box_rect, area) {
                     wanted.insert(o.name.clone(), v.id)
                     matched_any = true
                 }
@@ -165,7 +208,7 @@ pub fn plan_auto_hdr(
                     let tname = tkeys[ti]
                     if tracked.get_cloned(tname) == .Some(v.id) {
                         for j in 0..outputs.len() {
-                            if outputs[j].name == tname && outputs[j].enabled && outputs[j].hdr_capable {
+                            if outputs[j].name == tname && outputs[j].enabled && outputs[j].hdr_capable && !outputs[j].logical_rect().is_empty() {
                                 wanted.insert(tname.clone(), v.id)
                                 break
                             }
@@ -319,13 +362,28 @@ pub fn OutputManager.enabled_count(r#self: OutputManager) -> u64 {
 }
 
 pub fn OutputManager.mirror_source_name(r#self: OutputManager, name: str) -> str {
-    match r#self.find_index(name) {
-        .Some(idx) => match r#self.list[idx].mirror_of {
-            .Some(src) => src.clone()
-            .None => name.clone(),
+    let visited: Vec<str> = []
+    let cur = name.clone()
+    let steps: u64 = 0
+    while steps <= r#self.list.len() {
+        if visited.contains(cur) {
+            // Cycle: fall back to the original name deterministically.
+            return name.clone()
         }
-        .None => name.clone(),
+        visited.push(cur.clone())
+        let idx = match r#self.find_index(cur) {
+            .Some(i) => i
+            .None => return cur,
+        }
+        match r#self.list[idx].mirror_of {
+            .Some(src) => {
+                cur = src.clone()
+                steps += 1
+            }
+            .None => return cur,
+        }
     }
+    name.clone()
 }
 
 pub fn OutputManager.begin_provisional(mut r#self: OutputManager, name: str, now_ms: u64) {
@@ -333,11 +391,20 @@ pub fn OutputManager.begin_provisional(mut r#self: OutputManager, name: str, now
         .Some(i) => i
         .None => return,
     }
+    let deadline = now_ms + r#self.revert_ms
+    for i in 0..r#self.provisional.len() {
+        if r#self.provisional[i].output_name == name {
+            // Keep the earliest snapshot so stacked provisional configures
+            // revert to the pre-configure state, but restart the timeout.
+            r#self.provisional[i].deadline_ms = deadline
+            return
+        }
+    }
     let snap = r#self.list[idx].snapshot()
     r#self.provisional.push(ProvisionalChange {
         output_name: name.clone(),
         previous: snap,
-        deadline_ms: now_ms + r#self.revert_ms,
+        deadline_ms: deadline,
     })
 }
 
@@ -357,20 +424,23 @@ pub fn OutputManager.confirm(mut r#self: OutputManager, name: str) -> bool {
 
 pub fn OutputManager.revert(mut r#self: OutputManager, name: str) -> bool {
     let keep: Vec<ProvisionalChange> = []
+    let restored: Vec<str> = []
     let reverted: bool = false
     for i in 0..r#self.provisional.len() {
         let p = r#self.provisional[i].clone()
         if name.is_empty() || p.output_name == name {
-            if r#self.find_index(p.output_name) is .Some(idx) {
-                r#self.list[idx].width = p.previous.width
-                r#self.list[idx].height = p.previous.height
-                r#self.list[idx].refresh_mhz = p.previous.refresh_mhz
-                r#self.list[idx].scale = p.previous.scale
-                r#self.list[idx].transform = p.previous.transform
-                r#self.list[idx].enabled = p.previous.enabled
-                r#self.list[idx].hdr = p.previous.hdr
-                r#self.list[idx].x = p.previous.x
-                r#self.list[idx].y = p.previous.y
+            // Defensive: if duplicate snapshots exist, the earliest one wins.
+            let already = false
+            for k in 0..restored.len() {
+                if restored[k] == p.output_name {
+                    already = true
+                }
+            }
+            if !already {
+                if r#self.find_index(p.output_name) is .Some(idx) {
+                    r#self.list[idx].restore(p.previous)
+                }
+                restored.push(p.output_name.clone())
             }
             reverted = true
         } else {
@@ -384,21 +454,24 @@ pub fn OutputManager.revert(mut r#self: OutputManager, name: str) -> bool {
 pub fn OutputManager.tick_provisional(mut r#self: OutputManager, now_ms: u64) -> Vec<str> {
     let expired: Vec<str> = []
     let keep: Vec<ProvisionalChange> = []
+    let restored: Vec<str> = []
     for i in 0..r#self.provisional.len() {
         let p = r#self.provisional[i].clone()
         if now_ms >= p.deadline_ms {
-            if r#self.find_index(p.output_name) is .Some(idx) {
-                r#self.list[idx].width = p.previous.width
-                r#self.list[idx].height = p.previous.height
-                r#self.list[idx].refresh_mhz = p.previous.refresh_mhz
-                r#self.list[idx].scale = p.previous.scale
-                r#self.list[idx].transform = p.previous.transform
-                r#self.list[idx].enabled = p.previous.enabled
-                r#self.list[idx].hdr = p.previous.hdr
-                r#self.list[idx].x = p.previous.x
-                r#self.list[idx].y = p.previous.y
+            // Defensive: if duplicate snapshots exist, the earliest one wins.
+            let already = false
+            for k in 0..restored.len() {
+                if restored[k] == p.output_name {
+                    already = true
+                }
             }
-            expired.push(p.output_name)
+            if !already {
+                if r#self.find_index(p.output_name) is .Some(idx) {
+                    r#self.list[idx].restore(p.previous)
+                }
+                restored.push(p.output_name.clone())
+                expired.push(p.output_name)
+            }
         } else {
             keep.push(move p)
         }
@@ -417,17 +490,19 @@ pub fn OutputManager.desired_vrr(r#self: OutputManager, name: str, views: [arter
         return vrr_effective(out.vrr, false, false)
     }
     let area = out.logical_rect()
+    if area.is_empty() {
+        return false
+    }
     let has_fs: bool = false
     let has_gov: bool = false
     for i in 0..views.len() {
         let v = views[i]
-        if !v.mapped || !v.visible || v.minimized {
+        if !v.mapped || !v.placed || !v.visible || v.minimized {
             continue
         }
-        if v.box_rect.intersection(area) is .Some(_) {
-            if v.acked_fullscreen && artery.state.views.clip_covers(v.box_rect, area) {
-                has_fs = true
-            }
+        // GameOrVideo requires game/video content on the SAME covering fullscreen view.
+        if v.acked_fullscreen && artery.state.views.clip_covers(v.box_rect, area) {
+            has_fs = true
             if v.content == "game" || v.content == "video" {
                 has_gov = true
             }

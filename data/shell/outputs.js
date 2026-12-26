@@ -143,7 +143,6 @@ function redockOpenOverlays() {
     if (typeof closeNetworkPicker === 'function') closeNetworkPicker();
     if (typeof closeBluetoothPicker === 'function') closeBluetoothPicker();
     if (typeof closeSettings === 'function') closeSettings();
-    if (typeof hideOsk === 'function') hideOsk();
     if (typeof hideScreencastPicker === 'function' && typeof screencastPick !== 'undefined'
         && screencastPick) {
       hideScreencastPicker();
@@ -151,11 +150,6 @@ function redockOpenOverlays() {
     if (typeof hideShortcutsPicker === 'function' && typeof shortcutsPick !== 'undefined'
         && shortcutsPick) {
       hideShortcutsPicker();
-    }
-    if (typeof hideAnrDialog === 'function' && typeof anrId !== 'undefined'
-        && (anrId !== 0
-          || (typeof anrQueue !== 'undefined' && anrQueue.length > 0))) {
-      hideAnrDialog();
     }
     return;
   }
@@ -176,9 +170,7 @@ function redockOpenOverlays() {
     [networkEl, 'network'],
     [bluetoothEl, 'bluetooth'],
     [settingsEl, 'settings'],
-    [oskEl, 'osk'],
     [screencastEl, 'screencast'],
-    [anrEl, 'anr'],
   ]) {
     if (!el || el.hidden) continue;
     dockToOutput(el);
@@ -570,7 +562,7 @@ function focusFirstOn(name) {
 
 /* The workspaces are the shell's: nothing else knows how many there are, which
  * is showing or what is on them. `ext-workspace-v1` is a client — waybar's
- * `ext/workspaces` module, an overview panel, anything — asking to be told, and
+ * `ext/workspaces` module, a workspace switcher panel, anything — asking to be told, and
  * the compositor can only relay what arrives here as `workspace.list`. A shell
  * that never sends it publishes an empty world, which is what a bar with no
  * workspace buttons on it looks like.
@@ -641,8 +633,6 @@ function removeWorkspace(n) {
   scrollOffsets.delete(n);
   fullscreens.delete(n);
   maximized.delete(n);
-  canvasViewports.delete(n);
-  canvasSlots = canvasSlots.filter((slot) => slot.workspace !== n);
   for (const output of outputs.values()) {
     if (output.previous === n) output.previous = null;
   }
@@ -809,7 +799,10 @@ function moveViewToOutput(id, direction) {
 
   removeLeaf(id);
   const leaf = newLeaf(id);
-  workspaceRoot(output.workspace).children.push(leaf);
+  leaf.width = COLUMN_WIDTHS[1];
+  const root = workspaceRoot(output.workspace);
+  root.dir = 'horizontal';
+  root.children.push(leaf);
 
   /* Fullscreen is recorded per workspace, and carrying a window to the next
      monitor carries it onto that monitor's workspace — so the record has to
@@ -837,12 +830,10 @@ function moveViewToOutput(id, direction) {
 /* Mod4+Shift+N. Defers to moveViewToWorkspace() rather than moving the leaf
  * itself.
  *
- * It used to find the window with findLeaf(), which only walks the tiling tree
+ * It used to find the window with findLeaf(), which only walks the layout tree
  * — so for a floating window it found nothing and returned, and the binding
- * did nothing at all. Dragging the same window between thumbnails in the
- * overview worked, because that path already called moveViewToWorkspace().
- * Two ways to move a window to a workspace, one of which handled half the
- * windows. Now there is one. */
+ * did nothing at all. Now both floating and tiled windows go through the same
+ * path. */
 function moveToWorkspace(n) {
   if (selectedIds.size > 0) {
     const ids = Array.from(selectedIds);

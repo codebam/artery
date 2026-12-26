@@ -13,7 +13,7 @@
 # as a stall that never happened.
 #
 #   tests/stall-watch.test.sh
-set -u
+set -uo pipefail
 
 case "$0" in
 */*) here=${0%/*} ;;
@@ -33,12 +33,24 @@ runtime=/run/user/$uid
 work=$(mktemp -d "$HOME/.stall-watch-test.XXXXXX")
 sock=
 link=
-req=$runtime/viewport-stall-capture.request.json
+compat=
+req=$runtime/artery-stall-capture.request.json
+req_backup=$work/request.backup
+req_touched=0
+req_preexisting=0
 
 cleanup() {
 	[ -n "$sock" ] && rm -f "$sock"
 	[ -n "$link" ] && rm -f "$link"
-	rm -f "$req"
+	[ -n "$compat" ] && rm -f "$compat"
+	if [ "$req_touched" -eq 1 ]; then
+		if [ "$req_preexisting" -eq 1 ]; then
+			cp -p "$req_backup" "$work/req.restore" &&
+				mv -f "$work/req.restore" "$req"
+		else
+			rm -f "$req"
+		fi
+	fi
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -67,6 +79,14 @@ PY
 # edit away from being loosened, and neither shows up in a backtrace.
 grep -q 'stall-watch.py} --inside-unit' "$flake" ||
 	fail "flake.nix does not start the capture with --inside-unit"
+grep -q 'systemd.services."artery-stall-capture@"' "$flake" ||
+	fail "flake.nix does not define the artery-stall-capture@ unit"
+grep -q 'StateDirectory = "artery-stall-capture/%i"' "$flake" ||
+	fail "flake.nix does not give the capture unit StateDirectory=artery-stall-capture/%i"
+grep -q '"artery-stall-capture@%s.service"' "$script" ||
+	fail "stall-watch.py does not target artery-stall-capture@%s.service"
+grep -q 'STATE_DIR = "/var/lib/artery-stall-capture"' "$script" ||
+	fail "stall-watch.py does not use StateDirectory /var/lib/artery-stall-capture"
 grep -q 'AmbientCapabilities = \[ "CAP_SYS_PTRACE" \]' "$flake" ||
 	fail "the capture unit does not grant CAP_SYS_PTRACE"
 grep -q 'CapabilityBoundingSet = \[ "CAP_SYS_PTRACE" \]' "$flake" ||
@@ -118,8 +138,21 @@ rm -f "$link"
 link=
 pass "a regular file where a socket belongs is refused"
 
+# Both socket naming schemes are accepted from the runtime directory:
+# artery-*.sock is the primary name, viewport-*.sock stays for compatibility.
+compat=$runtime/viewport-stall-watch-compat.sock
+bind_socket "$compat"
+if run --direct --socket "$compat" --threshold 0; then
+	fail "a viewport-*.sock control socket accepted a zero threshold"
+fi
+grep -q "threshold" "$work/out" ||
+	fail "a viewport-*.sock control socket was rejected before threshold validation: $(cat "$work/out")"
+rm -f "$compat"
+compat=
+pass "a viewport-*.sock control socket is still accepted"
+
 # From here on the socket is good, so the refusals are about what gets written.
-sock=$runtime/viewport-stall-watch-test.sock
+sock=$runtime/artery-stall-watch-test.sock
 bind_socket "$sock"
 
 # The old default was ~<socket owner>/viewport-stalls.txt, written as root with
@@ -177,9 +210,23 @@ pass "unit mode writes only in its StateDirectory="
 # a template unit's ExecStart= cannot take them and systemd must never read a
 # file a user controls as root. Unit mode has to pick them up, and refuse a
 # request file that is not this user's private one.
-printf '{"socket": "%s", "out": "%s", "threshold": 1.5}' \
-	"$sock" "$state/from-request.txt" >"$req"
-chmod 644 "$req"
+# Leave any pre-existing launcher request file exactly as we found it, and
+# replace $req by rename rather than writing through a possible symlink.
+if [ -e "$req" ] || [ -L "$req" ]; then
+	cp -p "$req" "$req_backup" ||
+		fail "cannot back up pre-existing request file $req"
+	req_preexisting=1
+fi
+write_request() {
+	printf '{"socket": "%s", "out": "%s", "threshold": 1.5}' \
+		"$sock" "$1" >"$work/request.json"
+	chmod "$2" "$work/request.json"
+	mv -f "$work/request.json" "$req" ||
+		fail "cannot place request file $req"
+	req_touched=1
+}
+
+write_request "$state/from-request.txt" 644
 if STATE_DIRECTORY=$state "$python" "$script" --inside-unit >"$work/out" 2>&1; then
 	fail "a world-readable request file was accepted"
 fi
@@ -188,9 +235,7 @@ grep -q "not private" "$work/out" ||
 pass "a request file other users can read is refused"
 
 rm -f "$req"
-printf '{"socket": "%s", "out": "%s", "threshold": 1.5}' \
-	"$sock" "$state/from-request.txt" >"$req"
-chmod 600 "$req"
+write_request "$state/from-request.txt" 600
 STATE_DIRECTORY=$state "$python" "$script" --inside-unit >"$work/out" 2>&1
 grep -Fq "# socket $sock" "$state/from-request.txt" ||
 	fail "unit mode ignored the socket in the request file"

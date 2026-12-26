@@ -214,6 +214,9 @@ priv fn ws_reconcile_mgr(
         for out_info in outputs {
             if out_info.1 == oname || (oid != 0u64 && out_info.0 == oid) {
                 for wlo in out_info.2 {
+                    if vein.VeinSys.wl_obj_client(wlo) != mgr.client_id {
+                        continue
+                    }
                     if !want_wl_outs.contains(wlo) {
                         want_wl_outs.push(wlo)
                     }
@@ -263,6 +266,16 @@ priv fn ws_reconcile_mgr(
         if keep {
             keep_handles.push(move h)
         } else {
+            if h.group_output.len() > 0u64 {
+                if ws_find_group_obj(mgr, h.group_output) is .Some(gobj) {
+                    vein.wl.post_event(
+                        gobj,
+                        vein.proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_LEAVE,
+                        [vein.wl.RawArg.obj(h.obj_id)],
+                        [],
+                    )
+                }
+            }
             vein.wl.post_event(h.obj_id, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_REMOVED, [], [])
             changed = true
         }
@@ -443,10 +456,14 @@ pub fn WorkspaceState.send_snapshot(mut s: WorkspaceState, mgr_obj: u64, client_
     }
 
     // Legacy fallback for callers populating `s.groups` / `s.workspaces` directly.
+    let snap_group_ids: Vec<u64> = []
+    let snap_group_objs: Vec<u64> = []
     for gi in 0..s.groups.len() {
         let gh = vein.wl.create_server_resource(client_id, vein.proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1, 1u32)
         if gh == 0u64 { continue }
         s.groups[gi].handles.push(gh)
+        snap_group_ids.push(s.groups[gi].id)
+        snap_group_objs.push(gh)
         s.manager_records[m_idx].groups.push(WorkspaceMgrGroup {
             obj_id: gh,
             output_name: "output-${s.groups[gi].output_id}",
@@ -492,6 +509,24 @@ pub fn WorkspaceState.send_snapshot(mut s: WorkspaceState, mgr_obj: u64, client_
 
         vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_STATE, [vein.wl.RawArg.uint(bits)], [])
         vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_CAPABILITIES, [vein.wl.RawArg.uint(caps)], [])
+
+        if s.workspaces[wi].group_id != 0u64 {
+            let group_idx_opt: Option<u64> = .None
+            for k in 0..snap_group_ids.len() {
+                if snap_group_ids[k] == s.workspaces[wi].group_id {
+                    group_idx_opt = .Some(k)
+                    break
+                }
+            }
+            if group_idx_opt is .Some(k) {
+                vein.wl.post_event(
+                    snap_group_objs[k],
+                    vein.proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_ENTER,
+                    [vein.wl.RawArg.obj(wh)],
+                    [],
+                )
+            }
+        }
     }
 
     vein.wl.post_event(mgr_obj, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE, [], [])
@@ -553,6 +588,12 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
             mr.groups.retain { g => g.obj_id != r.obj_id }
             mr.handles.retain { h => h.obj_id != r.obj_id }
         }
+        for gi in 0..s.groups.len() {
+            s.groups[gi].handles.retain { h => h != r.obj_id }
+        }
+        for wi in 0..s.workspaces.len() {
+            s.workspaces[wi].handles.retain { h => h != r.obj_id }
+        }
         return false
     }
 
@@ -570,6 +611,9 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
         if r.opcode == vein.proto.REQ_EXT_WORKSPACE_MANAGER_V1_COMMIT {
             for mi in 0..s.manager_records.len() {
                 if s.manager_records[mi].obj_id == r.obj_id {
+                    if s.manager_records[mi].client_id != r.client_id {
+                        return true
+                    }
                     let batch = std.mem.take(mut s.manager_records[mi].pending)
                     for req in move batch {
                         s.committed_requests.push(move req)
@@ -578,6 +622,16 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
                 }
             }
         } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_MANAGER_V1_STOP {
+            let owner_cid: u64 = 0u64
+            for mr in s.manager_records {
+                if mr.obj_id == r.obj_id {
+                    owner_cid = mr.client_id
+                    break
+                }
+            }
+            if owner_cid == 0u64 || owner_cid != r.client_id {
+                return true
+            }
             ws_forget_manager(mut s, r.obj_id)
             vein.wl.post_event(r.obj_id, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_FINISHED, [], [])
         }
@@ -588,6 +642,9 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
         if r.opcode == vein.proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_CREATE_WORKSPACE {
             let name = ev.arg_str(0u64)
             for mi in 0..s.manager_records.len() {
+                if s.manager_records[mi].client_id != r.client_id {
+                    continue
+                }
                 for g in s.manager_records[mi].groups {
                     if g.obj_id == r.obj_id {
                         let req = WorkspaceClientRequest {
@@ -605,29 +662,56 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
                 }
             }
         } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_DESTROY {
-            for mr in mut s.manager_records {
-                mr.groups.retain { g => g.obj_id != r.obj_id }
+            let owns_group = false
+            for mr in s.manager_records {
+                if mr.client_id != r.client_id { continue }
+                for g in mr.groups {
+                    if g.obj_id == r.obj_id { owns_group = true; break }
+                }
+                if owns_group { break }
             }
-            for g in mut s.groups {
-                g.handles.retain { h => h != r.obj_id }
+            if owns_group {
+                for mr in mut s.manager_records {
+                    if mr.client_id == r.client_id {
+                        mr.groups.retain { g => g.obj_id != r.obj_id }
+                    }
+                }
+                for g in mut s.groups {
+                    g.handles.retain { h => h != r.obj_id }
+                }
+                vein.wl.destroy_resource(r.obj_id)
             }
-            vein.wl.destroy_resource(r.obj_id)
         }
         return true
     }
 
     if r.iface_idx == vein.proto.IFACE_EXT_WORKSPACE_HANDLE_V1 {
         if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_DESTROY {
-            for mr in mut s.manager_records {
-                mr.handles.retain { h => h.obj_id != r.obj_id }
+            let owns_handle = false
+            for mr in s.manager_records {
+                if mr.client_id != r.client_id { continue }
+                for h in mr.handles {
+                    if h.obj_id == r.obj_id { owns_handle = true; break }
+                }
+                if owns_handle { break }
             }
-            for w in mut s.workspaces {
-                w.handles.retain { h => h != r.obj_id }
+            if owns_handle {
+                for mr in mut s.manager_records {
+                    if mr.client_id == r.client_id {
+                        mr.handles.retain { h => h.obj_id != r.obj_id }
+                    }
+                }
+                for w in mut s.workspaces {
+                    w.handles.retain { h => h != r.obj_id }
+                }
+                vein.wl.destroy_resource(r.obj_id)
             }
-            vein.wl.destroy_resource(r.obj_id)
             return true
         }
         for mi in 0..s.manager_records.len() {
+            if s.manager_records[mi].client_id != r.client_id {
+                continue
+            }
             let matched_ws_id: Option<str> = .None
             for h in s.manager_records[mi].handles {
                 if h.obj_id == r.obj_id {
@@ -692,4 +776,135 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
     }
 
     false
+}
+
+priv fn ws_test_req_ev(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, args: [vein.wl.RawArg], payload: Vec<u8>) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: payload.clone() }
+}
+
+priv fn ws_test_destroy_ev(client_id: u64, obj_id: u64) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_OBJ_DESTROY
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+test "workspace manager enforces client_id ownership and prunes destroyed handles on EV_OBJ_DESTROY" {
+    provide { vein.VeinSys } {
+        let s = WorkspaceState.new()
+        s.managers.push(100u64)
+        s.managers.push(101u64)
+        s.manager_records.push(WorkspaceMgrRecord {
+            obj_id: 100u64,
+            client_id: 5u64,
+            groups: [WorkspaceMgrGroup { obj_id: 200u64, output_name: "DP-1", output_id: 1u64, entered_wl_outputs: [] }],
+            handles: [WorkspaceMgrHandle { obj_id: 300u64, workspace_id: "ws-a", group_output: "DP-1", last_name: "1", last_state_bits: 0u32 }],
+            pending: [],
+        })
+        s.manager_records.push(WorkspaceMgrRecord {
+            obj_id: 101u64,
+            client_id: 9u64,
+            groups: [WorkspaceMgrGroup { obj_id: 210u64, output_name: "DP-2", output_id: 2u64, entered_wl_outputs: [] }],
+            handles: [WorkspaceMgrHandle { obj_id: 310u64, workspace_id: "ws-b", group_output: "DP-2", last_name: "1", last_state_bits: 0u32 }],
+            pending: [],
+        })
+        s.groups.push(WorkspaceGroupItem { id: 1u64, output_id: 1u64, handles: [200u64, 999u64] })
+        s.workspaces.push(WorkspaceItem { id: 7u64, name: "1", group_id: 1u64, active: false, urgent: false, hidden: false, handles: [300u64, 999u64] })
+
+        let mk_args: [vein.wl.RawArg] = [vein.wl.RawArg.empty()]
+        let _ = s.handle_event(ws_test_req_ev(9u64, 300u64, vein.proto.IFACE_EXT_WORKSPACE_HANDLE_V1, vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_ACTIVATE, mk_args, []))
+        let _ = s.handle_event(ws_test_req_ev(9u64, 300u64, vein.proto.IFACE_EXT_WORKSPACE_HANDLE_V1, vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_ASSIGN, [vein.wl.RawArg.obj(210u64)], []))
+        let p_buf: Vec<u8> = []
+        let name_arg = vein.wl.push_str(mut p_buf, "evil")
+        let _ = s.handle_event(ws_test_req_ev(9u64, 200u64, vein.proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1, vein.proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_CREATE_WORKSPACE, [name_arg], p_buf))
+        assert s.manager_records[0].pending.is_empty()
+        assert s.manager_records[1].pending.is_empty()
+
+        // Cross-client COMMIT and STOP cannot flush or stop client 5's manager.
+        let _ = s.handle_event(ws_test_req_ev(9u64, 100u64, vein.proto.IFACE_EXT_WORKSPACE_MANAGER_V1, vein.proto.REQ_EXT_WORKSPACE_MANAGER_V1_COMMIT, mk_args, []))
+        assert s.committed_requests.is_empty()
+        let _ = s.handle_event(ws_test_req_ev(9u64, 100u64, vein.proto.IFACE_EXT_WORKSPACE_MANAGER_V1, vein.proto.REQ_EXT_WORKSPACE_MANAGER_V1_STOP, mk_args, []))
+        assert s.manager_records.len() == 2u64
+        assert s.managers.contains(100u64)
+
+        // Cross-client DESTROY requests cannot remove another client's handles/groups.
+        let _ = s.handle_event(ws_test_req_ev(9u64, 200u64, vein.proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1, vein.proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_DESTROY, mk_args, []))
+        let _ = s.handle_event(ws_test_req_ev(9u64, 300u64, vein.proto.IFACE_EXT_WORKSPACE_HANDLE_V1, vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_DESTROY, mk_args, []))
+        assert s.manager_records[0].groups.len() == 1u64
+        assert s.manager_records[0].handles.len() == 1u64
+        assert s.groups[0].handles.contains(200u64)
+        assert s.workspaces[0].handles.contains(300u64)
+
+        // Owner requests succeed and commit with the owning client_id.
+        let _ = s.handle_event(ws_test_req_ev(5u64, 300u64, vein.proto.IFACE_EXT_WORKSPACE_HANDLE_V1, vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_ACTIVATE, mk_args, []))
+        let p_own: Vec<u8> = []
+        let own_arg = vein.wl.push_str(mut p_own, "good")
+        let _ = s.handle_event(ws_test_req_ev(5u64, 200u64, vein.proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1, vein.proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_CREATE_WORKSPACE, [own_arg], p_own))
+        assert s.manager_records[0].pending.len() == 2u64
+        let _ = s.handle_event(ws_test_req_ev(5u64, 100u64, vein.proto.IFACE_EXT_WORKSPACE_MANAGER_V1, vein.proto.REQ_EXT_WORKSPACE_MANAGER_V1_COMMIT, mk_args, []))
+        assert s.committed_requests.len() == 2u64
+        assert s.committed_requests[0].client_id == 5u64
+        assert s.committed_requests[0].manager_obj_id == 100u64
+
+        // Cross-client ASSIGN to another manager's group handle is rejected.
+        let _ = s.handle_event(ws_test_req_ev(5u64, 300u64, vein.proto.IFACE_EXT_WORKSPACE_HANDLE_V1, vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_ASSIGN, [vein.wl.RawArg.obj(210u64)], []))
+        assert s.manager_records[0].pending.is_empty()
+
+        // EV_OBJ_DESTROY prunes dead group/workspace handle IDs from s.groups/s.workspaces.
+        assert !s.handle_event(ws_test_destroy_ev(5u64, 200u64))
+        assert !s.handle_event(ws_test_destroy_ev(5u64, 300u64))
+        assert !s.groups[0].handles.contains(200u64)
+        assert s.groups[0].handles.contains(999u64)
+        assert !s.workspaces[0].handles.contains(300u64)
+        assert s.workspaces[0].handles.contains(999u64)
+
+        // Owner STOP still removes manager.
+        let _ = s.handle_event(ws_test_req_ev(5u64, 100u64, vein.proto.IFACE_EXT_WORKSPACE_MANAGER_V1, vein.proto.REQ_EXT_WORKSPACE_MANAGER_V1_STOP, mk_args, []))
+        assert s.manager_records.len() == 1u64
+        assert !s.managers.contains(100u64)
+    }
+}
+
+test "workspace manager reconcile filters foreign wl_outputs and clears removed handle membership" {
+    provide { vein.VeinSys } {
+        let s = WorkspaceState.new()
+        s.manager_records.push(WorkspaceMgrRecord {
+            obj_id: 100u64,
+            client_id: 5u64,
+            groups: [
+                WorkspaceMgrGroup { obj_id: 200u64, output_name: "DP-1", output_id: 1u64, entered_wl_outputs: [888u64] },
+            ],
+            handles: [
+                WorkspaceMgrHandle { obj_id: 300u64, workspace_id: "ws-keep", group_output: "DP-1", last_name: "1", last_state_bits: 1u32 },
+                WorkspaceMgrHandle { obj_id: 301u64, workspace_id: "ws-gone", group_output: "DP-1", last_name: "2", last_state_bits: 0u32 },
+            ],
+            pending: [],
+        })
+
+        // wl_obj_client on unregistered/foreign wl_output IDs returns 0 (or foreign client),
+        // never 5, so none may remain in entered_wl_outputs for manager client 5.
+        let items: Vec<ShellWorkspaceItem> = [
+            ShellWorkspaceItem { id: "ws-keep", name: "1", output_name: "DP-1", output_id: 1u64, active: true, urgent: false, hidden: false },
+        ]
+        let outs: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(5u64, 888u64), (5u64, 889u64)]),
+        ]
+        s.reconcile_from_shell(items, outs)
+        assert s.manager_records[0].groups.len() == 1u64
+        assert s.manager_records[0].groups[0].entered_wl_outputs.is_empty()
+        assert s.manager_records[0].handles.len() == 1u64
+        assert s.manager_records[0].handles[0].obj_id == 300u64
+        assert s.manager_records[0].handles[0].group_output == "DP-1"
+    }
 }

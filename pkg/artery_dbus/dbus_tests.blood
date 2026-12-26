@@ -1,0 +1,199 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security regression tests for session-bus claim guard and TLV decoding limits.
+namespace artery_dbus
+
+test "dbus session bus guard rejects multi-address and dot-dot traversal bypasses" {
+    assert is_session_bus("unix:path=/run/user/1000/bus")
+    assert is_session_bus("unix:path=/run/user/1000/bus,guid=abc")
+    assert !is_session_bus("unix:path=/tmp/mock-private.sock")
+    assert may_claim(false, "unix:path=/tmp/mock-private.sock")
+    assert !may_claim(false, "unix:path=/run/user/1000/bus")
+    assert may_claim(true, "unix:path=/run/user/1000/bus")
+
+    // Multi-address `;` lists must not hide a session-bus alternative.
+    let prepend_private = "unix:path=/tmp/x;unix:path=/run/user/1000/bus"
+    assert is_session_bus(prepend_private)
+    assert !may_claim(false, prepend_private)
+    assert may_claim(true, prepend_private)
+
+    let append_private = "unix:path=/run/user/1000/bus;unix:path=/tmp/x"
+    assert is_session_bus(append_private)
+    assert !may_claim(false, append_private)
+
+    let with_guids = "unix:path=/tmp/x,guid=aaa;unix:path=/run/user/1000/bus,guid=bbb"
+    assert is_session_bus(with_guids)
+    assert !may_claim(false, with_guids)
+
+    // `..` and `.` segments must be resolved before checking the prefix.
+    let from_tmp = "unix:path=/tmp/../run/user/1000/bus"
+    assert is_session_bus(from_tmp)
+    assert !may_claim(false, from_tmp)
+
+    let cross_uid = "unix:path=/run/user/1000/../1001/bus"
+    assert is_session_bus(cross_uid)
+    assert !may_claim(false, cross_uid)
+
+    let root_uid = "unix:path=/run/user/1000/../0/bus"
+    assert is_session_bus(root_uid)
+    assert !may_claim(false, root_uid)
+
+    let dot_mid = "unix:path=/run/./user/1000/bus"
+    assert is_session_bus(dot_mid)
+    assert is_session_bus("unix:path=/run/user/../user/1000/bus")
+    assert is_session_bus("unix:path=/run/user/1000/./bus")
+
+    // Non-login sockets and non-numeric uids are not logind session buses.
+    assert !is_session_bus("unix:path=/run/user/bus")
+    assert !is_session_bus("unix:path=/run/user/1000/bus2")
+    assert !is_session_bus("unix:path=/run/user/1000/sub/bus")
+    assert !is_session_bus("unix:path=/run/user/abc/bus")
+    assert !is_session_bus("unix:path=/run/user//bus")
+    assert !is_session_bus("unix:path=run/user/1000/bus")
+    assert may_claim(false, "unix:path=/run/user/1000/sub/bus")
+}
+
+test "dbus tlv read_bool rejects non-binary wire values" {
+    for v in 0..256u64 {
+        let raw: Vec<u8> = [TAG_BOOL, v.to_u8()]
+        let d = TlvDecoder.new(move raw)
+        let res = try { Option<bool>.Some(d.read_bool()?) } catch { std.Malformed { .. } => .None }
+        if v == 0u64 {
+            assert res is .Some(false)
+        } else if v == 1u64 {
+            assert res is .Some(true)
+        } else {
+            assert res is .None
+        }
+    }
+    // Wrong tag or truncated bool payload must also fail.
+    let wrong_tag: Vec<u8> = [TAG_BYTE, 1u8]
+    let d1 = TlvDecoder.new(move wrong_tag)
+    let ok1 = try { let _ = d1.read_bool()?; true } catch { std.Malformed { .. } => false }
+    assert !ok1
+
+    let short: Vec<u8> = [TAG_BOOL]
+    let d2 = TlvDecoder.new(move short)
+    let ok2 = try { let _ = d2.read_bool()?; true } catch { std.Malformed { .. } => false }
+    assert !ok2
+}
+
+test "dbus tlv strings reject invalid utf-8 instead of lossy replacement" {
+    // Valid 2-byte and mixed multi-byte UTF-8 still decode.
+    let good: Vec<u8> = [TAG_STR, 2u8, 0u8, 0u8, 0u8, 0xC3u8, 0xA9u8]
+    let gd = TlvDecoder.new(move good)
+    assert (try { gd.read_str()? } catch { std.Malformed { .. } => "" }) == "é"
+
+    let enc = TlvEncoder.new()
+    enc.push_str("héllo ☃")
+    let ed = TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert (try { ed.read_str()? } catch { std.Malformed { .. } => "" }) == "héllo ☃"
+
+    let bad_cases: Vec<Vec<u8>> = [
+        [0xFFu8],
+        [0xC3u8, 0x28u8],
+        [0xC0u8, 0xAFu8],
+        [0xEDu8, 0xA0u8, 0x80u8],
+        [0xF4u8, 0x90u8, 0x80u8, 0x80u8],
+        [0xE2u8, 0x82u8],
+    ]
+    for payload in bad_cases {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(TAG_STR)
+        b.push_u32_le(payload.len().to_u32())
+        b.push_bytes(payload.view_of())
+        let d = TlvDecoder.new(b.view_of().to_vec())
+        let ok = try { let _ = d.read_str()?; true } catch { std.Malformed { .. } => false }
+        assert !ok
+
+        // Length-prefixed raw string read through read_raw_str directly.
+        let rb = std.bytes.Bytes.new()
+        rb.push_u32_le(payload.len().to_u32())
+        rb.push_bytes(payload.view_of())
+        let rd = TlvDecoder.new(rb.view_of().to_vec())
+        let ok_raw = try { let _ = rd.read_raw_str()?; true } catch { std.Malformed { .. } => false }
+        assert !ok_raw
+    }
+
+    // Variant signatures also flow through read_raw_str and must reject bad UTF-8.
+    let vb: Vec<u8> = [TAG_VARIANT, 1u8, 0u8, 0u8, 0u8, 0xFFu8, TAG_BYTE, 1u8]
+    let vd = TlvDecoder.new(vb)
+    let vok = try { let _ = vd.enter_variant()?; true } catch { std.Malformed { .. } => false }
+    assert !vok
+}
+
+priv fn nested_variant_bytes(levels: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..levels {
+        b.push_byte(TAG_VARIANT)
+        b.push_u32_le(1u32)
+        b.push_byte(121u8)
+    }
+    b.push_byte(TAG_BYTE)
+    b.push_byte(42u8)
+    b.view_of().to_vec()
+}
+
+priv fn nested_array_bytes(levels: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..levels {
+        b.push_byte(TAG_ARRAY)
+        b.push_u32_le(1u32)
+        b.push_byte(121u8)
+        b.push_u32_le(1u32)
+    }
+    b.push_byte(TAG_BYTE)
+    b.push_byte(42u8)
+    b.view_of().to_vec()
+}
+
+priv fn nested_struct_bytes(levels: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..levels {
+        b.push_byte(TAG_STRUCT)
+        b.push_u32_le(1u32)
+    }
+    b.push_byte(TAG_BYTE)
+    b.push_byte(42u8)
+    b.view_of().to_vec()
+}
+
+priv fn nested_dict_bytes(levels: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..levels {
+        b.push_byte(TAG_DICT)
+    }
+    b.push_byte(TAG_BYTE)
+    b.push_byte(1u8)
+    b.push_byte(TAG_BYTE)
+    b.push_byte(2u8)
+    b.view_of().to_vec()
+}
+
+test "dbus tlv skip_one enforces MAX_TLV_DEPTH across containers" {
+    // Legitimate nesting below the limit still skips cleanly.
+    let ok_v = TlvDecoder.new(nested_variant_bytes(8u64))
+    assert (try { ok_v.skip_one()?; true } catch { std.Malformed { .. } => false }) && ok_v.remaining() == 0u64
+    let ok_a = TlvDecoder.new(nested_array_bytes(8u64))
+    assert (try { ok_a.skip_one()?; true } catch { std.Malformed { .. } => false }) && ok_a.remaining() == 0u64
+
+    let too_deep = MAX_TLV_DEPTH + 500u64
+    let dv = TlvDecoder.new(nested_variant_bytes(too_deep))
+    let rv = try { dv.skip_one()?; true } catch { std.Malformed { .. } => false }
+    assert !rv
+
+    let da = TlvDecoder.new(nested_array_bytes(too_deep))
+    let ra = try { da.skip_one()?; true } catch { std.Malformed { .. } => false }
+    assert !ra
+
+    let ds = TlvDecoder.new(nested_struct_bytes(too_deep))
+    let rs = try { ds.skip_one()?; true } catch { std.Malformed { .. } => false }
+    assert !rs
+
+    let dd = TlvDecoder.new(nested_dict_bytes(too_deep))
+    let rd = try { dd.skip_one()?; true } catch { std.Malformed { .. } => false }
+    assert !rd
+
+    let dc = TlvDecoder.new(nested_variant_bytes(too_deep))
+    let rc = try { let _ = dc.capture_one()?; true } catch { std.Malformed { .. } => false }
+    assert !rc
+}

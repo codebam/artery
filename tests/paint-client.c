@@ -15,7 +15,9 @@
  */
 #define _GNU_SOURCE
 
+#include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -134,10 +136,25 @@ static const struct wl_registry_listener registry_listener = {
 /* An ARGB buffer: `edge` everywhere, `body` over the window geometry. */
 static struct wl_buffer *make_buffer(struct paint_client *client)
 {
+	/* wl_shm_create_pool takes int32_t byte sizes and stride is int. */
+	if (client->width <= 0 || client->height <= 0 || client->margin < 0 ||
+			client->margin > (INT_MAX - client->width) / 2 ||
+			client->margin > (INT_MAX - client->height) / 2) {
+		fprintf(stderr, "buffer dimensions out of range\n");
+		return NULL;
+	}
 	int width = client->width + client->margin * 2;
 	int height = client->height + client->margin * 2;
+	if (width > INT_MAX / 4) {
+		fprintf(stderr, "buffer stride overflow\n");
+		return NULL;
+	}
 	int stride = width * 4;
-	size_t size = (size_t)stride * height;
+	if (height > INT32_MAX / stride) {
+		fprintf(stderr, "buffer pool size overflow\n");
+		return NULL;
+	}
+	size_t size = (size_t)stride * (size_t)height;
 
 	int fd = memfd_create("paint-client", MFD_CLOEXEC);
 	if (fd < 0) {
@@ -175,6 +192,11 @@ static struct wl_buffer *make_buffer(struct paint_client *client)
 	munmap(pixels, size);
 
 	struct wl_shm_pool *pool = wl_shm_create_pool(client->shm, fd, (int32_t)size);
+	if (pool == NULL) {
+		fprintf(stderr, "wl_shm_create_pool failed\n");
+		close(fd);
+		return NULL;
+	}
 	struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, width, height,
 		stride, WL_SHM_FORMAT_ARGB8888);
 	wl_shm_pool_destroy(pool);
@@ -207,6 +229,11 @@ static struct wl_buffer *make_popup_buffer(struct paint_client *client)
 	munmap(pixels, size);
 
 	struct wl_shm_pool *pool = wl_shm_create_pool(client->shm, fd, (int32_t)size);
+	if (pool == NULL) {
+		fprintf(stderr, "wl_shm_create_pool failed\n");
+		close(fd);
+		return NULL;
+	}
 	struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, POPUP_SIZE,
 		POPUP_SIZE, stride, WL_SHM_FORMAT_ARGB8888);
 	wl_shm_pool_destroy(pool);
@@ -394,6 +421,38 @@ static const struct xdg_toplevel_listener xdg_toplevel_listener = {
 	.close = handle_toplevel_close,
 };
 
+static bool parse_dimension_arg(const char *arg, bool allow_zero, int *out)
+{
+	if (arg[0] == '\0' || arg[0] == '-' || isspace((unsigned char)arg[0])) {
+		return false;
+	}
+	errno = 0;
+	char *end = NULL;
+	long val = strtol(arg, &end, 10);
+	if (errno != 0 || end == arg || *end != '\0' || val > INT_MAX ||
+			(allow_zero ? val < 0 : val <= 0)) {
+		return false;
+	}
+	*out = (int)val;
+	return true;
+}
+
+static bool parse_argb_arg(const char *arg, uint32_t *out)
+{
+	if (arg[0] == '\0' || arg[0] == '-' || arg[0] == '+' ||
+			isspace((unsigned char)arg[0])) {
+		return false;
+	}
+	errno = 0;
+	char *end = NULL;
+	unsigned long val = strtoul(arg, &end, 16);
+	if (errno != 0 || end == arg || *end != '\0' || val > UINT32_MAX) {
+		return false;
+	}
+	*out = (uint32_t)val;
+	return true;
+}
+
 /* The harness's request to change the title, which is what an identity change
  * looks like from the compositor's side. A flag rather than work in the
  * handler: the display is woken by the signal and the loop below does it. */
@@ -458,11 +517,6 @@ int main(int argc, char *argv[])
 
 	struct paint_client client = {
 		.app_id = argv[1],
-		.width = atoi(argv[2]),
-		.height = atoi(argv[3]),
-		.margin = atoi(argv[4]),
-		.body = (uint32_t)strtoul(argv[5], NULL, 16),
-		.edge = (uint32_t)strtoul(argv[6], NULL, 16),
 		.pulse = pulse,
 		.popup = popup,
 		.split = split,
@@ -471,8 +525,15 @@ int main(int argc, char *argv[])
 		.retitle_to = "viewport-capture-retitled",
 	};
 
-	if (client.width <= 0 || client.height <= 0 || client.margin < 0) {
+	if (!parse_dimension_arg(argv[2], false, &client.width) ||
+			!parse_dimension_arg(argv[3], false, &client.height) ||
+			!parse_dimension_arg(argv[4], true, &client.margin)) {
 		fprintf(stderr, "bad geometry\n");
+		return 2;
+	}
+	if (!parse_argb_arg(argv[5], &client.body) ||
+			!parse_argb_arg(argv[6], &client.edge)) {
+		fprintf(stderr, "bad ARGB colour\n");
 		return 2;
 	}
 

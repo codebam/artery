@@ -37,6 +37,13 @@ typedef struct DBusError {
     void *padding1;
 } DBusError;
 
+// Compile-time ABI checks against libdbus-1 LP64 layout (dbus-errors.h).
+_Static_assert(sizeof(DBusError) == 32, "DBusError LP64 size mismatch");
+_Static_assert(_Alignof(DBusError) == 8, "DBusError LP64 alignment mismatch");
+_Static_assert(offsetof(DBusError, name) == 0, "DBusError.name offset mismatch");
+_Static_assert(offsetof(DBusError, message) == 8, "DBusError.message offset mismatch");
+_Static_assert(offsetof(DBusError, padding1) == 24, "DBusError.padding1 offset mismatch");
+
 typedef struct DBusMessageIter {
     void *dummy1;
     void *dummy2;
@@ -53,6 +60,16 @@ typedef struct DBusMessageIter {
     void *pad2;
     void *pad3;
 } DBusMessageIter;
+
+// Compile-time ABI checks against libdbus-1 LP64 layout (dbus-message.h).
+_Static_assert(sizeof(DBusMessageIter) == 72, "DBusMessageIter LP64 size mismatch");
+_Static_assert(_Alignof(DBusMessageIter) == 8, "DBusMessageIter LP64 alignment mismatch");
+_Static_assert(offsetof(DBusMessageIter, dummy1) == 0, "DBusMessageIter.dummy1 offset mismatch");
+_Static_assert(offsetof(DBusMessageIter, dummy3) == 16, "DBusMessageIter.dummy3 offset mismatch");
+_Static_assert(offsetof(DBusMessageIter, dummy4) == 20, "DBusMessageIter.dummy4 offset mismatch");
+_Static_assert(offsetof(DBusMessageIter, pad1) == 52, "DBusMessageIter.pad1 offset mismatch");
+_Static_assert(offsetof(DBusMessageIter, pad2) == 56, "DBusMessageIter.pad2 offset mismatch");
+_Static_assert(offsetof(DBusMessageIter, pad3) == 64, "DBusMessageIter.pad3 offset mismatch");
 
 typedef enum {
     DBUS_BUS_SESSION = 0,
@@ -176,6 +193,8 @@ static LibDbus g_lib;
     do {                                                             \
         void *p = dlsym(g_lib.handle, sym);                          \
         if (!p) {                                                    \
+            dlclose(g_lib.handle);                                   \
+            memset(&g_lib, 0, sizeof(g_lib));                        \
             g_lib.failed = 1;                                        \
             pthread_mutex_unlock(&g_lib_lock);                       \
             return 0;                                                \
@@ -308,7 +327,7 @@ typedef struct TlvBuf {
 } TlvBuf;
 
 static void tlv_write(TlvBuf *b, const void *src, size_t n) {
-    if (b->overflow || b->len + n > b->cap) {
+    if (b->overflow || b->len > b->cap || n > b->cap - b->len) {
         b->overflow = 1;
         return;
     }
@@ -601,7 +620,7 @@ typedef struct TlvReader {
 } TlvReader;
 
 static int tlv_read_bytes(TlvReader *r, void *dst, size_t n) {
-    if (r->bad || r->pos + n > r->len) {
+    if (r->bad || r->pos > r->len || n > r->len - r->pos) {
         r->bad = 1;
         return 0;
     }
@@ -643,7 +662,11 @@ static uint64_t tlv_read_u64(TlvReader *r) {
 
 static char *tlv_read_cstr(TlvReader *r) {
     uint32_t n = tlv_read_u32(r);
-    if (r->bad || r->pos + n > r->len) {
+    if (r->bad || r->pos > r->len || (size_t)n > r->len - r->pos) {
+        r->bad = 1;
+        return NULL;
+    }
+    if (n > 0 && memchr(r->data + r->pos, '\0', n) != NULL) {
         r->bad = 1;
         return NULL;
     }
@@ -747,14 +770,16 @@ static int encode_iter_one(
         }
         free(sig);
         int rc = encode_iter_one(r, &sub, fds, fd_count, depth + 1);
-        if (!g_lib.message_iter_close_container(it, &sub)) return -1;
-        return rc;
+        // On nested failure leave the container unclosed; the caller unrefs
+        // the whole message, discarding partially built containers safely.
+        if (rc != 0 || r->bad) return -1;
+        return g_lib.message_iter_close_container(it, &sub) ? 0 : -1;
     }
     case ARTERY_DBUS_TAG_ARRAY: {
         char *sig = tlv_read_cstr(r);
         if (!sig) return -1;
         uint32_t count = tlv_read_u32(r);
-        if (r->bad) {
+        if (r->bad || (size_t)count > r->len - r->pos) {
             free(sig);
             return -1;
         }
@@ -764,32 +789,28 @@ static int encode_iter_one(
             return -1;
         }
         free(sig);
-        int rc = 0;
         for (uint32_t i = 0; i < count; i++) {
             if (encode_iter_one(r, &sub, fds, fd_count, depth + 1) < 0) {
-                rc = -1;
-                break;
+                return -1;
             }
         }
-        if (!g_lib.message_iter_close_container(it, &sub)) return -1;
-        return rc;
+        if (r->bad) return -1;
+        return g_lib.message_iter_close_container(it, &sub) ? 0 : -1;
     }
     case ARTERY_DBUS_TAG_STRUCT: {
         uint32_t count = tlv_read_u32(r);
-        if (r->bad) return -1;
+        if (r->bad || (size_t)count > r->len - r->pos) return -1;
         DBusMessageIter sub;
         if (!g_lib.message_iter_open_container(it, DBUS_TYPE_STRUCT, NULL, &sub)) {
             return -1;
         }
-        int rc = 0;
         for (uint32_t i = 0; i < count; i++) {
             if (encode_iter_one(r, &sub, fds, fd_count, depth + 1) < 0) {
-                rc = -1;
-                break;
+                return -1;
             }
         }
-        if (!g_lib.message_iter_close_container(it, &sub)) return -1;
-        return rc;
+        if (r->bad) return -1;
+        return g_lib.message_iter_close_container(it, &sub) ? 0 : -1;
     }
     case ARTERY_DBUS_TAG_DICT: {
         DBusMessageIter sub;
@@ -800,8 +821,8 @@ static int encode_iter_one(
         if (rc == 0) {
             rc = encode_iter_one(r, &sub, fds, fd_count, depth + 1);
         }
-        if (!g_lib.message_iter_close_container(it, &sub)) return -1;
-        return rc;
+        if (rc != 0 || r->bad) return -1;
+        return g_lib.message_iter_close_container(it, &sub) ? 0 : -1;
     }
     default:
         return -1;
@@ -817,6 +838,7 @@ static int encode_body_tlv(
     uint32_t fd_count
 ) {
     if (!body_tlv || arg_count == 0) return 0;
+    if ((size_t)arg_count > body_len) return -1;
     DBusMessageIter it;
     g_lib.message_iter_init_append(msg, &it);
     TlvReader r = { body_tlv, body_len, 0, 0 };
@@ -886,11 +908,19 @@ int32_t artery_dbus_available(void) {
 }
 
 ArteryDbus *artery_dbus_open(int32_t bus_kind, char *err_buf, size_t err_cap) {
+    DBusBusType bt;
+    if (bus_kind == ARTERY_DBUS_BUS_SESSION) {
+        bt = DBUS_BUS_SESSION;
+    } else if (bus_kind == ARTERY_DBUS_BUS_SYSTEM) {
+        bt = DBUS_BUS_SYSTEM;
+    } else {
+        copy_str(err_buf, err_cap, "invalid bus_kind");
+        return NULL;
+    }
     if (!ensure_libdbus()) {
         copy_str(err_buf, err_cap, "libdbus-1.so.3 unavailable");
         return NULL;
     }
-    DBusBusType bt = (bus_kind == ARTERY_DBUS_BUS_SYSTEM) ? DBUS_BUS_SYSTEM : DBUS_BUS_SESSION;
     DBusError err;
     g_lib.error_init(&err);
     DBusConnection *conn = g_lib.bus_get_private(bt, &err);
@@ -978,6 +1008,8 @@ int32_t artery_dbus_unique_name(const ArteryDbus *bus, char *out_buf, size_t out
     if (!bus || !bus->conn || !out_buf || out_cap == 0) return -1;
     const char *name = g_lib.bus_get_unique_name(bus->conn);
     if (!name) return -1;
+    size_t len = strlen(name);
+    if (len + 1 > out_cap) return -ENAMETOOLONG;
     copy_str(out_buf, out_cap, name);
     return (int32_t)strlen(out_buf);
 }
@@ -1073,18 +1105,27 @@ int32_t artery_dbus_poll_event(
         return 0;
     }
     RingEntry *e = &bus->ring[bus->head];
+    if (e->ev.body_len > 0 && (!out_body || out_body_cap < e->ev.body_len)) {
+        // Leave the entry (and its fds) in the ring so the caller can retry.
+        return -ENOSPC;
+    }
     *out_ev = e->ev;
-    if (out_body && out_body_cap > 0 && e->ev.body_len > 0) {
-        size_t n = e->ev.body_len;
-        if (n > out_body_cap) n = out_body_cap;
-        memcpy(out_body, e->body, n);
-        out_ev->body_len = (uint32_t)n;
+    if (e->ev.body_len > 0) {
+        memcpy(out_body, e->body, e->ev.body_len);
     } else {
         out_ev->body_len = 0;
     }
     bus->head = (bus->head + 1u) % ARTERY_DBUS_MAX_EVENTS;
     bus->count--;
     return 1;
+}
+
+int32_t artery_dbus_close_fds(const int32_t *fds, size_t fd_count) {
+    if (!fds) return -1;
+    for (size_t i = 0; i < fd_count; i++) {
+        if (fds[i] >= 0) close(fds[i]);
+    }
+    return 0;
 }
 
 int32_t artery_dbus_call(
@@ -1113,19 +1154,21 @@ int32_t artery_dbus_call(
     DBusError err;
     g_lib.error_init(&err);
     DBusMessage *reply = g_lib.connection_send_with_reply_and_block(
-        bus->conn, msg, timeout_ms > 0 ? timeout_ms : -1, &err
+        bus->conn, msg, timeout_ms, &err
     );
     g_lib.message_unref(msg);
     if (!reply || g_lib.error_is_set(&err)) {
         if (out_ev) {
             memset(out_ev, 0, sizeof(*out_ev));
+            for (uint32_t i = 0; i < ARTERY_DBUS_MAX_FDS; i++) out_ev->fds[i] = -1;
             out_ev->kind = ARTERY_DBUS_EVENT_ERROR;
             copy_str(out_ev->error_name, sizeof(out_ev->error_name), err.name);
             copy_str(out_ev->member, sizeof(out_ev->member), err.message);
         }
+        int is_timeout = err.name && strstr(err.name, "Timeout") != NULL;
         g_lib.error_free(&err);
         if (reply) g_lib.message_unref(reply);
-        return 1;
+        return is_timeout ? -ETIMEDOUT : -1;
     }
     g_lib.error_free(&err);
     if (out_ev) {

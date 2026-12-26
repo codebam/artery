@@ -119,18 +119,37 @@ pub fn j_parse_partial_box(v: std.json.Value) -> Result<PartialBox, str> {
 }
 
 /// Decodes a wheel notch count clamped to `[-limit, limit]`.
+/// Fractional numbers and non-finite floats are rejected; integral floats
+/// (including exponent notation) are truncated to their exact value first.
 pub fn j_wheel_notches(obj: std.json.Value, field: str, limit: i32) -> Result<i32, str> {
     match j_get(obj, field) {
         .None => .Ok(0),
         .Some(v) => match v {
-            .Number { value } => match v.as_i64() {
+            .Number { .. } => match v.as_i64() {
                 .Some(raw) => {
                     let lo: i64 = -limit.to_i64()
                     let hi: i64 = limit.to_i64()
                     let clamped: i64 = if raw < lo { lo } else if raw > hi { hi } else { raw }
                     .Ok(clamped.to_i32())
                 },
-                .None => if value.text.starts_with("-") { .Ok(-limit) } else { .Ok(limit) },
+                .None => match v.as_f64() {
+                    .Some(f) => {
+                        let hi_f: f64 = limit.to_f64()
+                        if f > hi_f {
+                            .Ok(limit)
+                        } else if f < -hi_f {
+                            .Ok(-limit)
+                        } else {
+                            let whole: i32 = f.to_i32()
+                            if f != whole.to_f64() {
+                                .Err("invalid type: fractional number, expected i32 for '${field}'")
+                            } else {
+                                .Ok(whole)
+                            }
+                        }
+                    },
+                    .None => .Err("invalid type: number out of range for '${field}'"),
+                },
             },
             .Str { value } => .Err("invalid type: string \"${value}\", expected i32 for '${field}'"),
             _ => .Err("invalid type: expected i32 for '${field}'"),
@@ -165,6 +184,12 @@ priv fn read_opt_bezier(c: std.json.Cursor, name: str) -> Option<[f64; 4]> fails
     let a1: f64 = fv.index(1)?.as_f64()?
     let a2: f64 = fv.index(2)?.as_f64()?
     let a3: f64 = fv.index(3)?.as_f64()?
+    if a0.is_nan() || a0.is_infinite()
+        || a1.is_nan() || a1.is_infinite()
+        || a2.is_nan() || a2.is_infinite()
+        || a3.is_nan() || a3.is_infinite() {
+        fail bad_at(fv.offset(), "finite bezier numbers")
+    }
     let has_extra: bool = try { let _ = fv.index(4)?; true } catch { std.json.Bad { .. } => false }
     if has_extra {
         fail bad_at(fv.offset(), "4-element bezier array")
@@ -338,7 +363,7 @@ pub struct NotificationAction {
     pub label: str,
 }
 
-/// Desktop notification payload; `Show` redacts `summary` and `body`.
+/// Desktop notification payload; `Show` redacts `summary`, `body`, and action `label`s.
 @derive(std.Eq, std.Json)
 pub struct Notification {
     pub id: u32,
@@ -353,7 +378,19 @@ pub struct Notification {
 }
 
 pub fn Notification.redacted_debug(n: Notification) -> str {
-    redact_json(n, "<notification>")
+    let raw: str = std.json.encode(n)
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(v) => {
+            let secrets: Vec<str> = []
+            for k in PRIVATE_PAYLOADS {
+                secrets.push(k.clone())
+            }
+            secrets.push("label")
+            std.json.Value.encode(redact_secrets_value(v, secrets.view_of()))
+        },
+        .None => "<notification>",
+    }
 }
 
 impl std.Show for Notification {
@@ -625,6 +662,20 @@ pub struct CssGaps {
 
 pub fn CssGaps.default() -> CssGaps { std.Default.default() }
 
+priv fn gap_i32_in_range(raw: i64, at: u64) -> i32 fails { std.json.Bad } {
+    // Check i32 range and non-negativity before `.to_i32()` so out-of-range
+    // integers cannot silently wrap (or turn negative) into gaps.
+    if raw < 0 || raw > 2147483647 {
+        fail bad_at(at, "non-negative i32 gap (0..=2147483647)")
+    }
+    raw.to_i32()
+}
+
+priv fn read_gap_field(c: std.json.Cursor, name: str) -> i32 fails { std.json.Bad } {
+    let raw: i64 = c.field(name)?.as_i64()?
+    gap_i32_in_range(raw, c.offset())?
+}
+
 impl std.Json for CssGaps {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
         let w: std.json.Writer = std.json.Writer.new()
@@ -638,22 +689,29 @@ impl std.Json for CssGaps {
         let c: std.json.Cursor = cursor_from_raw(bytes, mut at, depth)?
         let k: std.json.Kind = c.kind()?
         if k == .Number {
-            let n: i32 = c.as_i64()?.to_i32()
+            let raw: i64 = c.as_i64()?
+            let n: i32 = gap_i32_in_range(raw, c.offset())?
             return CssGaps { top: n, right: n, bottom: n, left: n }
         }
         if k == .Array {
-            let vals: Vec<i32> = c.decode<Vec<i32>>()?
-            if vals.len() == 1 { return CssGaps { top: vals[0], right: vals[0], bottom: vals[0], left: vals[0] } }
-            if vals.len() == 2 { return CssGaps { top: vals[0], right: vals[1], bottom: vals[0], left: vals[1] } }
-            if vals.len() == 3 { return CssGaps { top: vals[0], right: vals[1], bottom: vals[2], left: vals[1] } }
-            if vals.len() == 4 { return CssGaps { top: vals[0], right: vals[1], bottom: vals[2], left: vals[3] } }
-            fail bad_at(c.offset(), "gaps take one, two, three or four numbers")
+            let vals: Vec<i64> = c.decode<Vec<i64>>()?
+            if vals.len() < 1 || vals.len() > 4 {
+                fail bad_at(c.offset(), "gaps take one, two, three or four numbers")
+            }
+            let v: [i32; 4] = [0i32; 4]
+            for i in 0..vals.len() {
+                v[i] = gap_i32_in_range(vals[i], c.offset())?
+            }
+            if vals.len() == 1 { return CssGaps { top: v[0], right: v[0], bottom: v[0], left: v[0] } }
+            if vals.len() == 2 { return CssGaps { top: v[0], right: v[1], bottom: v[0], left: v[1] } }
+            if vals.len() == 3 { return CssGaps { top: v[0], right: v[1], bottom: v[2], left: v[1] } }
+            return CssGaps { top: v[0], right: v[1], bottom: v[2], left: v[3] }
         }
         if k == .Object {
-            let top: i32 = c.field("top")?.as_i64()?.to_i32()
-            let right: i32 = c.field("right")?.as_i64()?.to_i32()
-            let bottom: i32 = c.field("bottom")?.as_i64()?.to_i32()
-            let left: i32 = c.field("left")?.as_i64()?.to_i32()
+            let top: i32 = read_gap_field(c, "top")?
+            let right: i32 = read_gap_field(c, "right")?
+            let bottom: i32 = read_gap_field(c, "bottom")?
+            let left: i32 = read_gap_field(c, "left")?
             return CssGaps { top, right, bottom, left }
         }
         fail bad_at(c.offset(), "gaps take one, two, three or four numbers")

@@ -13,14 +13,23 @@
 // write a line on stdin — its cue that the `view.props` subscriber is
 // attached — prints `retitled` after both writes and stays alive serving
 // events until it is killed, like tests/xwayland-float-client.c. Exit 2 if
-// there is no display to map into.
+// there is no display to map into, 1 if the map never completes.
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
 
 int main(void) {
     const int w = 320, h = 140;
@@ -44,13 +53,44 @@ int main(void) {
     XFlush(d);
 
     // Mapping is asynchronous; the announcement cannot be waited on before
-    // the window is up and named.
-    for (;;) {
-        XEvent event;
-        XNextEvent(d, &event);
-        if (event.type == MapNotify) {
+    // the window is up and named. Bound the wait so a dropped map fails
+    // instead of hanging the test.
+    int mapped = 0;
+    const long long deadline = now_ms() + 10000;
+    while (!mapped) {
+        while (XPending(d) > 0) {
+            XEvent event;
+            XNextEvent(d, &event);
+            if (event.type == MapNotify && event.xmap.window == win) {
+                mapped = 1;
+                break;
+            }
+        }
+        if (mapped) {
             break;
         }
+        const long long remain = deadline - now_ms();
+        if (remain <= 0) {
+            break;
+        }
+        struct pollfd pfd = {.fd = ConnectionNumber(d), .events = POLLIN};
+        int ready = poll(&pfd, 1, remain > 10000 ? 10000 : (int)remain);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            fprintf(stderr, "poll on the X connection failed: %s\n", strerror(errno));
+            XCloseDisplay(d);
+            return 1;
+        }
+        if (ready == 0) {
+            break;
+        }
+    }
+    if (!mapped) {
+        fprintf(stderr, "timed out waiting for MapNotify on 0x%lx\n", (unsigned long)win);
+        XCloseDisplay(d);
+        return 1;
     }
     printf("mapped\n");
     fflush(stdout);

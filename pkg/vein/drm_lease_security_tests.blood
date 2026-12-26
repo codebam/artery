@@ -1,0 +1,196 @@
+namespace vein
+
+priv fn lease_sec_req_ev(
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    args: [wl.RawArg],
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn lease_sec_bind_ev(
+    client_id: u64,
+    obj_id: u64,
+    global_id: u32,
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_GLOBAL_BIND
+    raw.iface_idx = proto.IFACE_WP_DRM_LEASE_DEVICE_V1
+    raw.version = 1u32
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.global_id = global_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+test "drm lease global bind rejects unknown global_id without card 0 fallback" {
+    provide { VeinSys } {
+        let space = desktop.Space.new()
+        let om = handlers.OutputMgmtState.new(false)
+        om.register_lease_card(12u32, 0u32, 10i32)
+        om.register_lease_card(13u32, 1u32, 11i32)
+        om.add_lease_connector(0u32, 77u32, "DP-1", "Card 0 connector")
+
+        // Unknown non-zero global_id must not bind card 0.
+        assert om.handle_event(lease_sec_bind_ev(4u64, 501u64, 99u32), mut space)
+        assert om.lease_devices.is_empty()
+
+        // Zero / missing global_id must not silently bind card 0 either.
+        assert om.handle_event(lease_sec_bind_ev(4u64, 502u64, 0u32), mut space)
+        assert om.lease_devices.is_empty()
+
+        // Exact global_id for card 1 binds card 1, not card 0.
+        assert om.handle_event(lease_sec_bind_ev(4u64, 503u64, 13u32), mut space)
+        assert om.lease_devices.len() == 1u64
+        assert om.lease_devices[0].card_index == 1u32
+    }
+}
+
+test "drm lease request_connector rejects raw fallback, withdrawn, and foreign handles" {
+    provide { VeinSys } {
+        let space = desktop.Space.new()
+        let om = handlers.OutputMgmtState.new(false)
+        om.register_lease_card(12u32, 0u32, -1i32)
+        om.add_lease_connector(0u32, 77u32, "DP-VR", "HMD")
+        assert om.handle_event(lease_sec_bind_ev(4u64, 500u64, 12u32), mut space)
+        assert om.lease_devices.len() == 1u64
+
+        // Bind from another client must not allow creating a lease request on it.
+        let _ = om.handle_event(
+            lease_sec_req_ev(9u64, 500u64, 521u64, proto.IFACE_WP_DRM_LEASE_DEVICE_V1, proto.REQ_WP_DRM_LEASE_DEVICE_V1_CREATE_LEASE_REQUEST, []),
+            mut space,
+        )
+        assert om.lease_requests.is_empty()
+
+        om.lease_connectors.push(handlers.LeaseConnectorHandle {
+            obj_id: 510u64,
+            device_obj_id: 500u64,
+            client_id: 4u64,
+            card_index: 0u32,
+            connector_id: 77u32,
+            withdrawn: false,
+        })
+        om.lease_connectors.push(handlers.LeaseConnectorHandle {
+            obj_id: 511u64,
+            device_obj_id: 500u64,
+            client_id: 4u64,
+            card_index: 0u32,
+            connector_id: 78u32,
+            withdrawn: true,
+        })
+        om.lease_connectors.push(handlers.LeaseConnectorHandle {
+            obj_id: 512u64,
+            device_obj_id: 500u64,
+            client_id: 9u64,
+            card_index: 0u32,
+            connector_id: 79u32,
+            withdrawn: false,
+        })
+
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 500u64, 520u64, proto.IFACE_WP_DRM_LEASE_DEVICE_V1, proto.REQ_WP_DRM_LEASE_DEVICE_V1_CREATE_LEASE_REQUEST, []),
+            mut space,
+        )
+        assert om.lease_requests.len() == 1u64
+
+        // Raw DRM connector IDs passed as fake object IDs must NOT fall back to conn_obj.to_u32().
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 520u64, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(78u64)]),
+            mut space,
+        )
+        assert om.lease_requests[0].connectors.is_empty()
+
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 520u64, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(999u64)]),
+            mut space,
+        )
+        assert om.lease_requests[0].connectors.is_empty()
+
+        // Withdrawn connector handle is rejected.
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 520u64, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(511u64)]),
+            mut space,
+        )
+        assert om.lease_requests[0].connectors.is_empty()
+
+        // Connector handle belonging to another client is rejected.
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 520u64, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(512u64)]),
+            mut space,
+        )
+        assert om.lease_requests[0].connectors.is_empty()
+
+        // Valid owned non-withdrawn connector still works.
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 520u64, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(510u64)]),
+            mut space,
+        )
+        assert om.lease_requests[0].connectors == [77u32]
+    }
+}
+
+test "drm lease submit is denied while session is locked" {
+    provide { VeinSys } {
+        let space = desktop.Space.new()
+        let om = handlers.OutputMgmtState.new(false)
+        om.register_lease_card(12u32, 0u32, -1i32)
+        om.add_lease_connector(0u32, 77u32, "DP-VR", "HMD")
+        assert om.handle_event(lease_sec_bind_ev(4u64, 500u64, 12u32), mut space)
+        om.lease_connectors.push(handlers.LeaseConnectorHandle {
+            obj_id: 510u64,
+            device_obj_id: 500u64,
+            client_id: 4u64,
+            card_index: 0u32,
+            connector_id: 77u32,
+            withdrawn: false,
+        })
+
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 500u64, 520u64, proto.IFACE_WP_DRM_LEASE_DEVICE_V1, proto.REQ_WP_DRM_LEASE_DEVICE_V1_CREATE_LEASE_REQUEST, []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 520u64, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(510u64)]),
+            mut space,
+        )
+
+        om.session_locked = true
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 520u64, 530u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_SUBMIT, []),
+            mut space,
+        )
+        assert om.pending_lease_requests.is_empty()
+        assert om.lease_requests.is_empty()
+
+        // After unlock, a fresh request submits normally.
+        om.session_locked = false
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 500u64, 522u64, proto.IFACE_WP_DRM_LEASE_DEVICE_V1, proto.REQ_WP_DRM_LEASE_DEVICE_V1_CREATE_LEASE_REQUEST, []),
+            mut space,
+        )
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 522u64, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(510u64)]),
+            mut space,
+        )
+        let _ = om.handle_event(
+            lease_sec_req_ev(4u64, 522u64, 532u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_SUBMIT, []),
+            mut space,
+        )
+        assert om.pending_lease_requests.len() == 1u64
+        assert om.pending_lease_requests[0].connector_ids == [77u32]
+    }
+}

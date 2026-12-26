@@ -18,6 +18,7 @@ pub const DEFAULT_QUEUE_BYTES: u64 = 4 * 1024 * 1024
 @derive(Show)
 pub struct EventQueue {
     priv items: Vec<str>
+    priv head: u64
     priv limit: u64
     priv bytes: u64
     priv bytes_limit: u64
@@ -31,6 +32,7 @@ pub fn EventQueue.new(limit: u64) -> EventQueue {
 pub fn EventQueue.with_limits(limit: u64, bytes_limit: u64) -> EventQueue {
     EventQueue {
         items: []
+        head: 0
         limit
         bytes: 0
         bytes_limit
@@ -43,30 +45,48 @@ pub fn EventQueue.with_default_limit() -> EventQueue {
 }
 
 priv fn EventQueue.over_bytes(q: EventQueue, size: u64) -> bool {
-    q.bytes_limit != 0 && q.bytes + size > q.bytes_limit
+    if q.bytes_limit == 0 {
+        return false
+    }
+    if q.bytes >= q.bytes_limit {
+        return size > 0 || q.bytes > q.bytes_limit
+    }
+    size > q.bytes_limit - q.bytes
+}
+
+/// Reclaim the dead prefix before `head` once the queue is empty or half-consumed.
+priv fn EventQueue.compact(mut q: EventQueue) {
+    if q.head == 0 {
+        return
+    }
+    if q.head >= q.items.len() {
+        q.items.clear()
+        q.head = 0
+    } else if q.head >= q.items.len() - q.head {
+        let h = q.head
+        q.items.drop_front(h)
+        q.head = 0
+    }
 }
 
 priv fn EventQueue.shed_oldest(mut q: EventQueue) -> bool {
-    if q.items.is_empty() {
+    if q.is_empty() {
         return false
     }
-    let old_len = q.items[0].len()
-    let kept: Vec<str> = []
-    for i in 1..q.items.len() {
-        kept.push(q.items[i].clone())
-    }
-    q.items = move kept
+    let old_len = q.items[q.head].len()
+    q.head = q.head + 1
     if q.bytes >= old_len {
         q.bytes = q.bytes - old_len
     } else {
         q.bytes = 0
     }
     q.dropped_count = q.dropped_count + 1
+    q.compact()
     true
 }
 
 priv fn EventQueue.shed_newest(mut q: EventQueue) -> bool {
-    if q.items.is_empty() {
+    if q.is_empty() {
         return false
     }
     let last_idx = q.items.len() - 1
@@ -78,6 +98,7 @@ priv fn EventQueue.shed_newest(mut q: EventQueue) -> bool {
         q.bytes = 0
     }
     q.dropped_count = q.dropped_count + 1
+    q.compact()
     true
 }
 
@@ -90,7 +111,7 @@ pub fn EventQueue.push(mut q: EventQueue, item: str) -> bool {
     }
     let size = item.len()
     let did_drop = false
-    while !q.items.is_empty() && (q.items.len() >= q.limit || q.over_bytes(size)) {
+    while !q.is_empty() && (q.len() >= q.limit || q.over_bytes(size)) {
         if q.shed_oldest() {
             did_drop = true
         }
@@ -102,21 +123,18 @@ pub fn EventQueue.push(mut q: EventQueue, item: str) -> bool {
 
 /// Pop the oldest event in FIFO order. Pair with `requeue` if delivery fails.
 pub fn EventQueue.pop(mut q: EventQueue) -> Option<str> {
-    if q.items.is_empty() {
+    if q.is_empty() {
         return .None
     }
-    let first = q.items[0].clone()
-    let kept: Vec<str> = []
-    for i in 1..q.items.len() {
-        kept.push(q.items[i].clone())
-    }
-    q.items = move kept
+    let first = q.items[q.head].clone()
+    q.head = q.head + 1
     let len = first.len()
     if q.bytes >= len {
         q.bytes = q.bytes - len
     } else {
         q.bytes = 0
     }
+    q.compact()
     .Some(move first)
 }
 
@@ -128,15 +146,13 @@ pub fn EventQueue.requeue(mut q: EventQueue, item: str) {
         return
     }
     let size = item.len()
-    while !q.items.is_empty() && (q.items.len() >= q.limit || q.over_bytes(size)) {
+    while !q.is_empty() && (q.len() >= q.limit || q.over_bytes(size)) {
         let _ = q.shed_newest()
     }
-    let next: Vec<str> = [item.clone()]
-    for i in 0..q.items.len() {
-        next.push(q.items[i].clone())
-    }
     q.bytes = q.bytes + size
-    q.items = move next
+    q.items.insert(q.head, item.clone()) catch {
+        std.NotFound {} => q.items.push(item.clone())
+    }
 }
 
 /// Return how many events were shed since the last `take_dropped` and reset to zero.
@@ -153,18 +169,25 @@ pub fn EventQueue.dropped(q: EventQueue) -> u64 {
 
 /// Drain all queued items in FIFO order (use only when delivery cannot fail mid-loop).
 pub fn EventQueue.drain_all(mut q: EventQueue) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in q.head..q.items.len() {
+        out.push(q.items[i].clone())
+    }
+    q.items.clear()
+    q.head = 0
     q.bytes = 0
-    std.mem.take(mut q.items)
+    out
 }
 
 /// Drop all queued events without resetting the dropped counter.
 pub fn EventQueue.clear(mut q: EventQueue) {
     q.items.clear()
+    q.head = 0
     q.bytes = 0
 }
 
 pub fn EventQueue.len(q: EventQueue) -> u64 {
-    q.items.len()
+    if q.head >= q.items.len() { 0u64 } else { q.items.len() - q.head }
 }
 
 pub fn EventQueue.byte_len(q: EventQueue) -> u64 {
@@ -172,5 +195,5 @@ pub fn EventQueue.byte_len(q: EventQueue) -> u64 {
 }
 
 pub fn EventQueue.is_empty(q: EventQueue) -> bool {
-    q.items.is_empty()
+    q.head >= q.items.len()
 }

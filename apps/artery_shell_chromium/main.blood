@@ -7,6 +7,16 @@ pub const CDP_READ_FD: i32 = 3
 pub const CDP_WRITE_FD: i32 = 4
 pub const MAX_CDP_MESSAGE: u64 = 64 * 1024 * 1024
 
+/// Negated `errno` values surfaced by `ChromiumSys.read_cdp` that are transient.
+pub const CDP_ERR_EINTR: i64 = -4i64
+pub const CDP_ERR_EAGAIN: i64 = -11i64
+
+/// Whether a negated `errno` from `ChromiumSys.read_cdp` is a transient
+/// interrupted/would-block condition to retry on the next poll.
+pub fn cdp_read_is_transient(err: i64) -> bool {
+    err == CDP_ERR_EAGAIN || err == CDP_ERR_EINTR
+}
+
 pub const RECONNECT_LIMIT: u32 = 4
 pub const RECONNECT_BACKOFF_MS: u64 = 250
 pub const RECONNECT_CAP_MS: u64 = 8000
@@ -49,6 +59,33 @@ pub enum Incoming {
     Cdp(u64, str)
     Compositor(artery.bridge.Line)
     Lost(u64, Lost)
+}
+
+/// Monotonic clock in milliseconds from `/proc/uptime`, or `.None` when the
+/// procfs file is unavailable. Using procfs keeps the reconnect settle timer
+/// inside the package's declared capabilities (no `.Clock` grant required).
+/// Returning `.None` keeps the budget conservative: backoff is never reset
+/// without a verified settle window.
+priv fn settle_clock_ms() -> Option<u64> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_text("/proc/uptime")?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let fields = raw.trim().split(" ")
+    if fields.is_empty() {
+        return .None
+    }
+    let secs = try {
+        std.num.parse_f64(fields[0])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    if !(secs >= 0.0) {
+        return .None
+    }
+    .Some((secs * 1000.0).to_u64())
 }
 
 /// Exponential doubling backoff capped at `RECONNECT_CAP_MS`.
@@ -109,7 +146,8 @@ pub fn CdpNulReader.new(generation: u64, max_message: u64 = MAX_CDP_MESSAGE) -> 
 }
 
 /// Feed a chunk read from fd 4 and extract all complete NUL-terminated JSON frames.
-pub fn CdpNulReader.feed(mut r: CdpNulReader, chunk: [u8]) -> Vec<str> {
+/// Invalid UTF-8 frames are dropped, flagged via `frame_state_lost`, and logged.
+pub fn CdpNulReader.feed(mut r: CdpNulReader, chunk: [u8]) -> Vec<str> needs { std.sys.Stdio } {
     let out: Vec<str> = []
     for b in chunk {
         if r.discarding {
@@ -120,7 +158,13 @@ pub fn CdpNulReader.feed(mut r: CdpNulReader, chunk: [u8]) -> Vec<str> {
         }
         if b == 0 {
             if !r.pending.is_empty() {
-                let msg = r.pending.to_str() ?? ""
+                let msg = r.pending.to_str() catch {
+                    std.Malformed { .. } => {
+                        r.frame_state_lost = true
+                        std.sys.Stdio.eprintln("artery_shell_chromium: dropping CDP frame with invalid UTF-8")
+                        ""
+                    }
+                }
                 if !msg.is_empty() {
                     out.push(move msg)
                 }
@@ -139,13 +183,112 @@ pub fn CdpNulReader.feed(mut r: CdpNulReader, chunk: [u8]) -> Vec<str> {
     out
 }
 
+/// Bounded outbound line pump for the compositor IPC socket.
+/// Lines are queued through `artery.bridge.Outbound` (newline framing and the
+/// `4 MiB` overflow cap), written in batches, and any short-written tail is
+/// retained so partial writes and `EAGAIN` backpressure never truncate a JSON line.
+pub struct OutboundPump {
+    priv queue: artery.bridge.Outbound
+    priv pending: std.bytes.Bytes
+    priv sent: u64
+}
+
+/// Outcome of one non-blocking outbound flush attempt.
+@derive(Eq, Show)
+pub enum FlushState {
+    Drained
+    Blocked
+    Failed
+}
+
+pub fn OutboundPump.new() -> OutboundPump {
+    OutboundPump {
+        queue: artery.bridge.Outbound.new()
+        pending: std.bytes.Bytes.new()
+        sent: 0u64
+    }
+}
+
+pub fn OutboundPump.is_closed(p: OutboundPump) -> bool {
+    p.queue.is_closed()
+}
+
+pub fn OutboundPump.queued_len(p: OutboundPump) -> u64 {
+    p.queue.queued_len()
+}
+
+pub fn OutboundPump.pending_bytes(p: OutboundPump) -> u64 {
+    p.pending.len() - p.sent
+}
+
+/// Queue one JSON line; newline framing is added when the batch is flushed.
+/// Returns `false` once the bounded queue has overflowed or been closed.
+pub fn OutboundPump.enqueue(mut p: OutboundPump, json: str) -> bool {
+    p.queue.send(json)
+}
+
+/// Queue every line in `lines`; stops and returns `false` on overflow/close.
+pub fn OutboundPump.enqueue_all(mut p: OutboundPump, lines: [str]) -> bool {
+    for i in 0..lines.len() {
+        if !p.queue.send(lines[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Flush queued lines without blocking. A short write or `EAGAIN` leaves the
+/// remainder buffered for the next call; a hard socket error or closed queue
+/// reports `.Failed`.
+pub fn OutboundPump.flush(mut p: OutboundPump, ipc_fd: i32) -> FlushState needs { artery.bridge.BridgeSys } {
+    if p.queue.is_closed() {
+        return .Failed
+    }
+    loop {
+        if p.sent >= p.pending.len() {
+            match p.queue.take_batch() {
+                .Some(batch) => {
+                    p.pending = move batch
+                    p.sent = 0u64
+                }
+                .None => return .Drained
+            }
+        }
+        let rc = artery.bridge.write_fd(ipc_fd, p.pending.view_of()[p.sent..p.pending.len()])
+        if rc < 0i64 {
+            return .Failed
+        }
+        if rc == 0i64 {
+            return .Blocked
+        }
+        p.sent = p.sent + rc.to_u64()
+        if p.sent >= p.pending.len() {
+            p.pending.clear()
+            p.sent = 0u64
+        }
+    }
+}
+
+/// Flags that disable web security, expose remote debugging, or weaken network isolation.
+pub fn is_dangerous_extra_flag(arg: str) -> bool {
+    if arg == "--remote-debugging-port" || arg.starts_with("--remote-debugging-port=") { return true }
+    if arg == "--remote-debugging-address" || arg.starts_with("--remote-debugging-address=") { return true }
+    if arg == "--disable-web-security" || arg.starts_with("--disable-web-security=") { return true }
+    if arg == "--allow-file-access-from-files" || arg.starts_with("--allow-file-access-from-files=") { return true }
+    if arg == "--ignore-certificate-errors" || arg.starts_with("--ignore-certificate-errors=") { return true }
+    if arg == "--host-resolver-rules" || arg.starts_with("--host-resolver-rules=") { return true }
+    false
+}
+
 /// Build the Chromium command-line arguments.
 /// Uses `--in-process-gpu` by default unless `gpu_process` (`VIEWPORT_CHROMIUM_GPU_PROCESS`) is on.
+/// Dangerous extra flags are dropped unless `allow_debug` (`ARTERY_SHELL_ALLOW_DEBUG_ARGS`/`VIEWPORT_ALLOW_DEBUG_ARGS`).
 pub fn build_chromium_args(
     opts: artery.bridge.Options,
     profile_dir: str,
     gpu_process: bool,
     extra_args: [str],
+    allow_debug: bool = false,
 ) -> Vec<str> {
     let args: Vec<str> = [
         "--ozone-platform=wayland"
@@ -164,6 +307,9 @@ pub fn build_chromium_args(
         args.push("--auto-open-devtools-for-tabs")
     }
     for extra in extra_args {
+        if !allow_debug && is_dangerous_extra_flag(extra) {
+            continue
+        }
         args.push(extra.clone())
     }
     args
@@ -174,36 +320,47 @@ pub fn chromium_binary() -> str needs { std.sys.Env } {
     std.sys.Env.var("VIEWPORT_CHROMIUM_BIN") ?? "chromium"
 }
 
+/// Result of draining CDP commands and compositor-bound lines.
+@derive(Eq, Show)
+pub enum FlushOutcome {
+    Proceed
+    BrowserLost
+    IpcLost
+}
+
 priv fn flush_cdp_actions(
     mut actions: artery.bridge.CdpActions,
     write_fd: i32,
     ipc_fd: i32,
-) -> bool needs { ChromiumSys, artery.bridge.BridgeSys, std.sys.Stdio } {
+    mut outbound: OutboundPump,
+) -> FlushOutcome needs { ChromiumSys, artery.bridge.BridgeSys, std.sys.Stdio } {
     for i in 0..actions.warnings.len() {
         std.sys.Stdio.eprintln("artery_shell_chromium: ${actions.warnings[i]}")
     }
     actions.warnings.clear()
+    if !outbound.enqueue_all(actions.outbound.view_of()) {
+        actions.outbound.clear()
+        return .IpcLost
+    }
+    actions.outbound.clear()
+    match outbound.flush(ipc_fd) {
+        .Failed => return .IpcLost
+        .Drained | .Blocked => ()
+    }
     for i in 0..actions.commands.len() {
         let cmd = actions.commands[i]
         let rc = ChromiumSys.write_cdp(write_fd, std.bytes.of_str(cmd).view_of())
         if rc < 0 {
-            return false
+            actions.commands.clear()
+            return .BrowserLost
         }
     }
     actions.commands.clear()
-    for i in 0..actions.outbound.len() {
-        let line = "${actions.outbound[i]}\n"
-        let rc = artery.bridge.write_fd(ipc_fd, std.bytes.of_str(line).view_of())
-        if rc < 0 {
-            return false
-        }
-    }
-    actions.outbound.clear()
-    true
+    .Proceed
 }
 
 /// Entry point for the out-of-process Chromium shell.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     provide { artery.bridge.BridgeSys, ChromiumSys } {
         let argv = std.os.args()
         let opts = try {
@@ -229,8 +386,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             }
         }
         let gpu_proc = artery.bridge.env_flag("VIEWPORT_CHROMIUM_GPU_PROCESS")
+        let allow_debug = artery.bridge.env_flag("ARTERY_SHELL_ALLOW_DEBUG_ARGS") || artery.bridge.env_flag("VIEWPORT_ALLOW_DEBUG_ARGS")
         let extra = artery.bridge.extra_args_env("VIEWPORT_CHROMIUM_ARGS")
-        let cmd_args = build_chromium_args(opts, profile.path, gpu_proc, extra.view_of())
+        let cmd_args = build_chromium_args(opts, profile.path, gpu_proc, extra.view_of(), allow_debug)
         let flat = std.bytes.Bytes.new()
         for i in 0..cmd_args.len() {
             flat.push_str(cmd_args[i])
@@ -245,6 +403,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let cdp_buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
         let ipc_buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
         let line_reader = artery.bridge.LineReader.new()
+        let outbound = OutboundPump.new()
+        let deferred = artery.bridge.EventQueue.with_default_limit()
         let backoff = Backoff.new()
         let generation: u64 = 1u64
         let ipc_closed = false
@@ -267,10 +427,31 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             let session = artery.bridge.CdpSession.new()
             let actions = artery.bridge.CdpActions.new()
             let cdp_reader = CdpNulReader.new(generation)
+            // Clock reading of the current uninterrupted ready interval, or
+            // `.None` while the session is not ready. Backoff is only cleared
+            // after `RECONNECT_SETTLE_MS` of continuous readiness so a browser
+            // that crashes during startup can never reset the reconnect budget.
+            let ready_since_ms: Option<u64> = .None
             generation = generation + 1u64
 
+            // Replay compositor events buffered during reconnect backoff (including
+            // `shell.reload`, which sets `pending_reload` for the restarted session).
+            let buffered = deferred.drain_all()
+            for i in 0..buffered.len() {
+                session.handle_compositor_event(mut actions, buffered[i])
+            }
             session.start(mut actions)
-            let running = flush_cdp_actions(mut actions, write_fd, ipc_fd)
+            let running = true
+            match flush_cdp_actions(mut actions, write_fd, ipc_fd, mut outbound) {
+                .Proceed => ()
+                .BrowserLost => {
+                    running = false
+                }
+                .IpcLost => {
+                    ipc_closed = true
+                    running = false
+                }
+            }
 
             while running {
                 let mask = ChromiumSys.poll_two(ipc_fd, read_fd, 50i32)
@@ -288,36 +469,79 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                         }
                     }
                 }
-                if (mask & 2i32) != 0i32 {
-                    let n = ChromiumSys.read_cdp(read_fd, mut cdp_buf)
-                    if n == 0i64 {
+                let cdp_hup = (mask & 8i32) != 0i32
+                if (mask & 2i32) != 0i32 || cdp_hup {
+                    let draining = true
+                    let cdp_eof = false
+                    let cdp_error = false
+                    while draining {
+                        let n = ChromiumSys.read_cdp(read_fd, mut cdp_buf)
+                        if n == 0i64 {
+                            // EOF: every buffered frame has been consumed.
+                            cdp_eof = true
+                            draining = false
+                        } else if n < 0i64 {
+                            // `read_cdp` retries EINTR internally; transient
+                            // interrupted/would-block results mean the
+                            // non-blocking pipe is momentarily empty.
+                            if !cdp_read_is_transient(n) {
+                                std.sys.Stdio.eprintln("artery_shell_chromium: cdp read failed (errno=${0 - n})")
+                                cdp_error = true
+                            }
+                            draining = false
+                        } else {
+                            let msgs = cdp_reader.feed(cdp_buf[0..n.to_u64()])
+                            for i in 0..msgs.len() {
+                                session.handle_cdp(mut actions, msgs[i])
+                            }
+                            if cdp_reader.frame_state_lost {
+                                cdp_reader.frame_state_lost = false
+                                session.handle_stale_guard(mut actions)
+                            }
+                            // Preserve fairness on regular readable events: handle
+                            // one bounded chunk per poll iteration. Once POLLHUP is
+                            // observed the pipe can never report data again, so drain
+                            // all remaining buffered chunks before closing it out.
+                            if !cdp_hup {
+                                draining = false
+                            }
+                        }
+                    }
+                    if cdp_hup || cdp_eof || cdp_error {
                         running = false
                         break
                     }
-                    if n > 0i64 {
-                        let msgs = cdp_reader.feed(cdp_buf[0..n.to_u64()])
-                        for i in 0..msgs.len() {
-                            session.handle_cdp(mut actions, msgs[i])
+                }
+                if backoff.attempts() > 0u32 && session.is_ready() {
+                    if settle_clock_ms() is .Some(now_ms) {
+                        if ready_since_ms is .Some(since_ms) {
+                            if now_ms >= since_ms && now_ms - since_ms >= RECONNECT_SETTLE_MS {
+                                backoff.reset()
+                                ready_since_ms = .None
+                            }
+                        } else {
+                            ready_since_ms = .Some(now_ms)
                         }
-                        if cdp_reader.frame_state_lost {
-                            cdp_reader.frame_state_lost = false
-                            session.handle_stale_guard(mut actions)
-                        }
+                    } else {
+                        ready_since_ms = .None
                     }
+                } else if !session.is_ready() {
+                    ready_since_ms = .None
                 }
-                if session.is_ready() && backoff.attempts() > 0 {
-                    backoff.reset()
-                }
-                if !flush_cdp_actions(mut actions, write_fd, ipc_fd) {
-                    running = false
-                    break
+                match flush_cdp_actions(mut actions, write_fd, ipc_fd, mut outbound) {
+                    .Proceed => ()
+                    .BrowserLost => {
+                        running = false
+                        break
+                    }
+                    .IpcLost => {
+                        ipc_closed = true
+                        running = false
+                        break
+                    }
                 }
                 if (mask & 4i32) != 0i32 {
                     ipc_closed = true
-                    running = false
-                    break
-                }
-                if (mask & 8i32) != 0i32 {
                     running = false
                     break
                 }
@@ -341,7 +565,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                                 ipc_closed = true
                                 break
                             }
-                            .Lines(_) => ()
+                            .Lines(lines) => {
+                                let dropped = false
+                                for i in 0..lines.len() {
+                                    if deferred.push(lines[i]) {
+                                        dropped = true
+                                    }
+                                }
+                                if dropped {
+                                    std.sys.Stdio.eprintln("artery_shell_chromium: dropped compositor event(s) during reconnect backoff")
+                                }
+                            }
                         }
                     }
                 }

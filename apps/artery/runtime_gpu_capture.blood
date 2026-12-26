@@ -7,7 +7,7 @@ namespace artery.runtime_gpu_capture
 /// Returns true when at least one output was read back cleanly.
 pub fn readback_gpu_outputs_to_fb(mut rt: artery.runtime.ArteryRuntime) -> bool needs { vein.render.VeinRenderSys, artery.sys.ArterySys } {
     if rt.vk is .Some(vk) {
-        if rt.drm_outputs.is_empty() || rt.drm_outputs[0].vk_target_0 == 0u64 {
+        if rt.drm_outputs.is_empty() {
             return false
         }
         let fb_w = rt.fb_width.to_i32()
@@ -20,6 +20,8 @@ pub fn readback_gpu_outputs_to_fb(mut rt: artery.runtime.ArteryRuntime) -> bool 
             rt.framebuffer = std.Vec.filled(needed, 0u8)
         }
         let any_ok = false
+        // Reusable scratch for outputs whose placement is not tightly packed at x=0.
+        let region_bgra: Vec<u8> = []
         for oi in 0..rt.drm_outputs.len() {
             let o = rt.drm_outputs[oi]
             let target_id = if o.gpu_front == 0u32 { o.vk_target_0 } else { o.vk_target_1 }
@@ -31,25 +33,43 @@ pub fn readback_gpu_outputs_to_fb(mut rt: artery.runtime.ArteryRuntime) -> bool 
             if ow <= 0i32 || oh <= 0i32 {
                 continue
             }
-            let px_opt = try {
-                Option<Vec<u8>>.Some(vk.read_pixels(target_id, 0i32, 0i32, ow, oh)?)
-            } catch {
-                _ => Option<Vec<u8>>.None
-            }
-            if px_opt is .Some(rgba) {
-                let dst_len = rt.framebuffer.len()
-                let src_len = rgba.len()
-                artery.sys.ArterySys.rgba_to_bgra_region(
-                    mut rt.framebuffer.slice_mut(0u64, dst_len),
-                    dst_len,
+            let ox = o.x.to_i32()
+            let oy = o.y.to_i32()
+            // Vulkan scanout readback is already top-down BGRA (no software swizzle needed).
+            if ox == 0i32 && ow == fb_w && oy >= 0i32 && oy + oh <= fb_h {
+                let start = oy.to_u64() * fb_w.to_u64() * 4u64
+                let end = start + ow.to_u64() * oh.to_u64() * 4u64
+                let rc = vk.read_pixels_bgra_into(target_id, 0i32, 0i32, ow, oh, mut rt.framebuffer.slice_mut(start, end))
+                if rc < 0i32 {
+                    artery.sys.log_err("gpu capture: vk readback failed on output $oi (${ow}x${oh}+${ox}+${oy}): rc=$rc")
+                    continue
+                }
+                any_ok = true
+            } else {
+                let need = ow.to_u64() * oh.to_u64() * 4u64
+                if region_bgra.len() < need {
+                    region_bgra = std.Vec.filled(need, 0u8)
+                }
+                let rc = vk.read_pixels_bgra_into(target_id, 0i32, 0i32, ow, oh, mut region_bgra.slice_mut(0u64, need))
+                if rc < 0i32 {
+                    artery.sys.log_err("gpu capture: vk readback failed on output $oi (${ow}x${oh}+${ox}+${oy}): rc=$rc")
+                    continue
+                }
+                // fmt=1 (WL_SHM_FORMAT_XRGB8888) performs a straight BGRA row memcpy without alpha blending.
+                artery.sys.ArterySys.blit_surface(
+                    mut rt.framebuffer.slice_mut(0u64, needed),
+                    needed,
                     fb_w,
                     fb_h,
-                    rgba.view_of(),
-                    src_len,
-                    o.x.to_i32(),
-                    o.y.to_i32(),
+                    region_bgra.view_of(),
+                    need,
                     ow,
                     oh,
+                    (ow * 4i32).to_u32(),
+                    1u32,
+                    ox,
+                    oy,
+                    0i32,
                     0i32
                 )
                 any_ok = true
@@ -58,7 +78,7 @@ pub fn readback_gpu_outputs_to_fb(mut rt: artery.runtime.ArteryRuntime) -> bool 
         return any_ok
     }
     if rt.gles is .Some(gles) {
-        if rt.drm_outputs.is_empty() || rt.drm_outputs[0].gpu_fbo_0 == 0u64 {
+        if rt.drm_outputs.is_empty() {
             return false
         }
         let fb_w = rt.fb_width.to_i32()
@@ -85,7 +105,12 @@ pub fn readback_gpu_outputs_to_fb(mut rt: artery.runtime.ArteryRuntime) -> bool 
             let px_opt = try {
                 Option<Vec<u8>>.Some(gles.read_pixels(fbo_id, 0i32, 0i32, ow, oh)?)
             } catch {
-                _ => Option<Vec<u8>>.None
+                e => {
+                    let ox = o.x.to_i32()
+                    let oy = o.y.to_i32()
+                    artery.sys.log_err("gpu capture: gles readback failed on output $oi (${ow}x${oh}+${ox}+${oy}): $e")
+                    Option<Vec<u8>>.None
+                }
             }
             if px_opt is .Some(rgba) {
                 let dst_len = rt.framebuffer.len()
@@ -112,6 +137,92 @@ pub fn readback_gpu_outputs_to_fb(mut rt: artery.runtime.ArteryRuntime) -> bool 
     false
 }
 
+/// Resolve a surface's logical (buffer_scale / viewport_dst aware) dimensions for redaction.
+priv fn redact_surface_logical_dims(rt: artery.runtime.ArteryRuntime, surf_id: u64) -> Option<(i32, i32)> {
+    if surf_id == 0u64 {
+        return .None
+    }
+    let scale_i = 1i32
+    if rt.compositor.surfaces.get_view(surf_id) is .Some(s) {
+        if s.current.viewport_dst is .Some(vd) {
+            if vd.w > 0i32 && vd.h > 0i32 {
+                return .Some((vd.w, vd.h))
+            }
+        }
+        if s.current.buffer_scale > 1i32 { scale_i = s.current.buffer_scale }
+    }
+    let bw = 0i32
+    let bh = 0i32
+    if rt.dmabuf_surface_dims.get_cloned(surf_id) is .Some((dw, dh)) {
+        bw = dw.to_i32()
+        bh = dh.to_i32()
+    } else if rt.find_surface_pixels(surf_id) is .Some(pi) {
+        bw = rt.surface_pixels[pi].width.to_i32()
+        bh = rt.surface_pixels[pi].height.to_i32()
+    }
+    if bw <= 0i32 || bh <= 0i32 {
+        if rt.single_pixel_surfaces.contains(surf_id) {
+            return .Some((1i32, 1i32))
+        }
+        return .None
+    }
+    let lw = bw / scale_i
+    let lh = bh / scale_i
+    if lw <= 0i32 || lh <= 0i32 {
+        return .None
+    }
+    .Some((lw, lh))
+}
+
+/// Recursively paint `surf_id` and its subsurface descendants (depth <= 8) solid opaque black.
+priv fn redact_private_surface_tree(
+    mut rt: artery.runtime.ArteryRuntime,
+    surf_id: u64,
+    base_x: i32,
+    base_y: i32,
+    max_w: i32,
+    max_h: i32,
+    depth: i32,
+) needs { artery.sys.ArterySys } {
+    if surf_id == 0u64 || depth > 8i32 {
+        return
+    }
+    let fw = rt.fb_width.to_i32()
+    let fh = rt.fb_height.to_i32()
+    let dw = 0i32
+    let dh = 0i32
+    if rt.single_pixel_surfaces.contains(surf_id) {
+        let vp_dst: Option<vein.util.SizeI32> = .None
+        if rt.compositor.surfaces.get_view(surf_id) is .Some(s) {
+            vp_dst = s.current.viewport_dst
+        }
+        dw = if vp_dst is .Some(vd) { vd.w } else if max_w > 0i32 { max_w } else { 1i32 }
+        dh = if vp_dst is .Some(vd) { vd.h } else if max_h > 0i32 { max_h } else { 1i32 }
+    } else if redact_surface_logical_dims(rt, surf_id) is .Some((lw, lh)) {
+        dw = lw
+        dh = lh
+    }
+    if dw > 0i32 && dh > 0i32 {
+        artery.runtime_lock_clip.fill_rect_alpha(
+            mut rt.framebuffer, fw, fh,
+            base_x, base_y, dw, dh,
+            0u8, 0u8, 0u8, 255u8
+        )
+    }
+    if rt.compositor.subcompositor.children_of.get_cloned(surf_id) is .Some(children) {
+        for ci in 0..children.len() {
+            let cid = children[ci]
+            let ox: i32 = 0i32
+            let oy: i32 = 0i32
+            if rt.compositor.subcompositor.nodes.get_cloned(cid) is .Some(nd) {
+                ox = nd.pos_x
+                oy = nd.pos_y
+            }
+            redact_private_surface_tree(mut rt, cid, base_x + ox, base_y + oy, 0i32, 0i32, depth + 1i32)
+        }
+    }
+}
+
 /// Redact all mapped private (`!capture_allowed`) views AND any popups/subsurfaces
 /// rooted under a private view from `rt.framebuffer` (solid opaque black).
 pub fn redact_private_views_and_popups(
@@ -133,38 +244,12 @@ pub fn redact_private_views_and_popups(
                     v.box_rect.x, v.box_rect.y, v.box_rect.width, v.box_rect.height,
                     0u8, 0u8, 0u8, 255u8
                 )
-                // Also redact subsurfaces of the private view that may extend outside box_rect.
-                if rt.compositor.subcompositor.children_of.get_cloned(v.surface_id) is .Some(kids) {
-                    for ki in 0..kids.len() {
-                        let kid = kids[ki]
-                        let ox: i32 = 0i32
-                        let oy: i32 = 0i32
-                        if rt.compositor.subcompositor.nodes.get_cloned(kid) is .Some(nd) {
-                            ox = nd.pos_x
-                            oy = nd.pos_y
-                        }
-                        let kw: i32 = 0i32
-                        let kh: i32 = 0i32
-                        if rt.dmabuf_surface_dims.get_cloned(kid) is .Some((dw, dh)) {
-                            kw = dw.to_i32()
-                            kh = dh.to_i32()
-                        } else if rt.find_surface_pixels(kid) is .Some(pi) {
-                            kw = rt.surface_pixels[pi].width.to_i32()
-                            kh = rt.surface_pixels[pi].height.to_i32()
-                        }
-                        if kw > 0i32 && kh > 0i32 {
-                            artery.runtime_lock_clip.fill_rect_alpha(
-                                mut rt.framebuffer, fw, fh,
-                                v.box_rect.x + ox, v.box_rect.y + oy, kw, kh,
-                                0u8, 0u8, 0u8, 255u8
-                            )
-                        }
-                    }
-                }
+                // Redact the full subsurface tree (including single-pixel, scaled, and nested subsurfaces).
+                redact_private_surface_tree(mut rt, v.surface_id, v.box_rect.x, v.box_rect.y, v.box_rect.width, v.box_rect.height, 0i32)
             }
         }
     }
-    // Redact any xdg_popup whose ancestor root view has `!capture_allowed`.
+    // Redact any xdg_popup whose ancestor root view has `!capture_allowed` (plus child subsurfaces).
     for pi in 0..rt.space.popups.popups.len() {
         let pop = rt.space.popups.popups[pi]
         if !pop.mapped { continue }
@@ -179,6 +264,7 @@ pub fn redact_private_views_and_popups(
                     0u8, 0u8, 0u8, 255u8
                 )
             }
+            redact_private_surface_tree(mut rt, pop.surface_id, px0, py0, pw, ph, 0i32)
         }
     }
 }

@@ -3,10 +3,17 @@ namespace artery.ipc.server
 
 pub const MAX_CLIENTS: u64 = 64
 pub const MAX_BACKLOG: u64 = 1_048_576
-pub const HARD_BACKLOG: u64 = 67_108_864
+/// Per-client hard TX backlog ceiling (4 MiB). Slow consumers above this are disconnected.
+pub const HARD_BACKLOG: u64 = 4_194_304
+/// Aggregate TX backlog ceiling across all connected clients (64 MiB).
+pub const MAX_TOTAL_TX_BACKLOG: u64 = 67_108_864
 pub const MAX_DISPATCH_PER_READ: u64 = 32
 pub const MAX_PENDING_IN: u64 = 1_048_576
 pub const STUCK_TIMEOUT_MS: u64 = 5_000
+/// Maximum decoded `session.save` state payload retained in `state.saved_session` (1 MiB).
+pub const MAX_SESSION_SAVE_BYTES: u64 = 1_048_576
+/// Maximum accepted `bind.add` chord length in bytes.
+pub const MAX_BIND_CHORD_LEN: u64 = 128
 
 /// Connected IPC client tracked by the compositor control socket server.
 pub struct IpcClient {
@@ -18,6 +25,8 @@ pub struct IpcClient {
     pub is_shell: bool = false
     pub rx_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     pub tx_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Read offset into `tx_buf`: bytes before `tx_off` have already been written to `fd`.
+    pub tx_off: u64 = 0
     pub stalled_since_ms: Option<u64> = .None
     pub dead: bool = false
 }
@@ -65,6 +74,10 @@ pub struct IpcServer {
     pub self_exe: Option<str> = .None
     pub trust_exe: Option<str> = .None
     pub shell_pid: i32 = -1
+    /// Canonical executable pinned for the current `shell_pid` (re-bound on respawn or after clear).
+    pub shell_exe: Option<str> = .None
+    /// PID that `shell_exe` was pinned for; mismatch means `shell_exe` must not be used as-is.
+    pub shell_exe_pid: i32 = -1
     pub next_client_id: u64 = 1
     pub clients: Vec<IpcClient> = []
 }
@@ -111,29 +124,233 @@ pub fn IpcServer.is_client_shell(r#self: IpcServer, client_id: u64) -> bool {
     false
 }
 
+/// Unsent bytes remaining in a client's TX buffer (excludes the already-written prefix).
+priv fn client_tx_pending(c: IpcClient) -> u64 {
+    if c.tx_off >= c.tx_buf.len() { 0u64 } else { c.tx_buf.len() - c.tx_off }
+}
+
+/// EINTR (4) and EAGAIN/EWOULDBLOCK (11) are transient on nonblocking sockets, never fatal.
+priv fn is_retryable_io_errno(err: i64) -> bool {
+    err == 4 || err == 11
+}
+
+priv fn tx_within_per_client(pending: u64, add: u64) -> bool {
+    add <= HARD_BACKLOG && pending <= HARD_BACKLOG - add
+}
+
+priv fn tx_within_aggregate(total: u64, add: u64) -> bool {
+    add <= MAX_TOTAL_TX_BACKLOG && total <= MAX_TOTAL_TX_BACKLOG - add
+}
+
+priv fn total_pending_tx(s: IpcServer) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.clients.len() {
+        if !s.clients[i].dead {
+            total += client_tx_pending(s.clients[i])
+        }
+    }
+    total
+}
+
+@derive(Copy)
+pub struct PeerClassification {
+    pub accept: bool
+    pub trusted: bool
+    pub is_shell: bool
+    pub pin_shell_exe: bool
+}
+
+/// Classify an accepted AF_UNIX peer: SO_PEERCRED uid must equal euid, and shell status
+/// additionally requires a live matching pid plus pinned shell executable.
+pub fn classify_peer(
+    cred_uid: u32,
+    euid: u32,
+    peer_pid: i32,
+    shell_pid: i32,
+    peer_exe: Option<str>,
+    pinned_shell_exe: Option<str>,
+    self_exe: Option<str>,
+    trust_exe: Option<str>
+) -> PeerClassification {
+    if cred_uid != euid {
+        return PeerClassification { accept: false, trusted: false, is_shell: false, pin_shell_exe: false }
+    }
+    let matches_self = match (self_exe, peer_exe) {
+        (.Some(a), .Some(b)) => !a.is_empty() && !b.is_empty() && a == b
+        _ => false,
+    }
+    let matches_trust = match (trust_exe, peer_exe) {
+        (.Some(a), .Some(b)) => !a.is_empty() && !b.is_empty() && a == b
+        _ => false,
+    }
+    let is_shell = false
+    let pin_shell_exe = false
+    if shell_pid > 0 && peer_pid == shell_pid {
+        match pinned_shell_exe {
+            .Some(expected) => {
+                if shell_exe_matches(peer_exe, expected) {
+                    is_shell = true
+                }
+            }
+            .None => {
+                let can_pin = match peer_exe {
+                    .Some(pe) => !pe.is_empty()
+                    .None => false
+                }
+                if can_pin {
+                    is_shell = true
+                    pin_shell_exe = true
+                }
+            }
+        }
+    }
+    PeerClassification {
+        accept: true,
+        trusted: is_shell || matches_self || matches_trust,
+        is_shell,
+        pin_shell_exe,
+    }
+}
+
+priv fn shell_exe_matches(peer_exe: Option<str>, expected_exe: str) -> bool {
+    if expected_exe.is_empty() {
+        return false
+    }
+    match peer_exe {
+        .Some(p) => !p.is_empty() && p == expected_exe,
+        .None => false,
+    }
+}
+
+/// A tracked `shell_pid` is stale once `/proc/<pid>/exe` cannot be read (exited or zombie)
+/// or its executable no longer matches the pinned shell image (PID already reused).
+priv fn shell_liveness_stale(cur_exe: Option<str>, pinned_exe: Option<str>, pinned_pid_matches: bool) -> bool {
+    let cur = match cur_exe {
+        .Some(p) => p
+        .None => return true,
+    }
+    if !pinned_pid_matches {
+        return false
+    }
+    match pinned_exe {
+        .Some(exp) => cur != exp,
+        .None => false,
+    }
+}
+
+priv fn clear_shell_identity(mut s: IpcServer, old_pid: i32) {
+    if s.shell_pid == old_pid {
+        s.shell_pid = -1
+        s.shell_exe = .None
+        s.shell_exe_pid = -1
+    }
+    for i in 0..s.clients.len() {
+        if s.clients[i].pid == old_pid {
+            s.clients[i].is_shell = false
+        }
+    }
+}
+
+/// Clear `shell_pid` when the tracked shell process is gone/zombie or its exe changed.
+/// Never calls waitpid here: ShellLifecycle owns reaping and restart backoff.
+priv fn refresh_shell_liveness(mut s: IpcServer) needs { artery.sys.ArterySys } {
+    if s.shell_pid <= 0 {
+        return
+    }
+    let cur_exe = artery.sys.read_peer_exe(s.shell_pid)
+    if shell_liveness_stale(cur_exe, s.shell_exe, s.shell_exe_pid == s.shell_pid) {
+        let old_pid = s.shell_pid
+        clear_shell_identity(mut s, old_pid)
+    }
+}
+
+/// Close and drop dead clients (without cloning live buffers) so they never hold MAX_CLIENTS slots.
+priv fn reap_dead_clients(mut s: IpcServer) needs { artery.sys.ArterySys } {
+    let old_shell_pid = s.shell_pid
+    let dead_shell_client = for i in 0..s.clients.len() {
+        if s.clients[i].dead && s.clients[i].pid == old_shell_pid { break true }
+    } else {
+        false
+    }
+    let shell_disconnected = old_shell_pid > 0 && dead_shell_client
+    let has_dead = for i in 0..s.clients.len() {
+        if s.clients[i].dead { break true }
+    } else {
+        false
+    }
+    if !has_dead {
+        return
+    }
+    let old = std.mem.take(mut s.clients)
+    let alive: Vec<IpcClient> = []
+    for c in move old {
+        if c.dead {
+            if c.fd >= 0 {
+                let _ = artery.sys.ArterySys.fd_close(c.fd)
+            }
+        } else {
+            alive.push(move c)
+        }
+    }
+    s.clients = alive
+    if shell_disconnected {
+        let still_connected = for i in 0..s.clients.len() {
+            if !s.clients[i].dead && s.clients[i].pid == old_shell_pid { break true }
+        } else {
+            false
+        }
+        if !still_connected {
+            clear_shell_identity(mut s, old_shell_pid)
+        }
+    }
+}
+
 pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.ArterySys } {
     if r#self.listen_fd < 0 {
         return
     }
+    reap_dead_clients(mut r#self)
+    refresh_shell_liveness(mut r#self)
+    let euid = artery.sys.ArterySys.geteuid()
     loop {
         if r#self.clients.len() >= MAX_CLIENTS {
-            break
+            reap_dead_clients(mut r#self)
+            if r#self.clients.len() >= MAX_CLIENTS {
+                break
+            }
         }
         let fd = artery.sys.ArterySys.unix_accept(r#self.listen_fd)
         if fd < 0 {
             break
         }
-        let cred = artery.sys.query_peercred(fd)
-        let pid: i32 = match cred { .Some(c) => c.pid, .None => -1 }
-        let exe: Option<str> = if pid > 0 { artery.sys.read_peer_exe(pid) } else { .None }
-        let is_shell = r#self.shell_pid > 0 && pid == r#self.shell_pid
-        let matches_self = match (r#self.self_exe, exe) {
-            (.Some(a), .Some(b)) => a == b
-            _ => false,
+        let cred = match artery.sys.query_peercred(fd) {
+            .Some(c) => c
+            .None => {
+                artery.sys.log_err("control socket peer rejected: SO_PEERCRED failed")
+                let _ = artery.sys.ArterySys.fd_close(fd)
+                continue
+            }
         }
-        let matches_trust = match (r#self.trust_exe, exe) {
-            (.Some(a), .Some(b)) => a == b
-            _ => false,
+        if cred.uid != euid {
+            artery.sys.log_err("control socket peer rejected: uid ${cred.uid} != euid $euid")
+            let _ = artery.sys.ArterySys.fd_close(fd)
+            continue
+        }
+        let pid: i32 = cred.pid
+        let exe: Option<str> = if pid > 0 { artery.sys.read_peer_exe(pid) } else { .None }
+        let pinned_shell_exe: Option<str> = if r#self.shell_exe_pid == r#self.shell_pid {
+            r#self.shell_exe.clone()
+        } else {
+            .None
+        }
+        let cls = classify_peer(cred.uid, euid, pid, r#self.shell_pid, exe, pinned_shell_exe, r#self.self_exe, r#self.trust_exe)
+        if !cls.accept {
+            let _ = artery.sys.ArterySys.fd_close(fd)
+            continue
+        }
+        if cls.pin_shell_exe {
+            r#self.shell_exe = exe.clone()
+            r#self.shell_exe_pid = r#self.shell_pid
         }
         let id = r#self.next_client_id
         r#self.next_client_id += 1
@@ -142,17 +359,23 @@ pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.Artery
             fd,
             pid,
             exe,
-            trusted: is_shell || matches_self || matches_trust,
-            is_shell,
+            trusted: cls.trusted,
+            is_shell: cls.is_shell,
         })
     }
 }
 
 pub fn IpcServer.send_to(mut r#self: IpcServer, client_id: u64, json_line: str) {
+    let line = if json_line.ends_with("\n") { json_line } else { "$json_line\n" }
+    let total = total_pending_tx(r#self)
     for i in 0..r#self.clients.len() {
         if r#self.clients[i].id == client_id && !r#self.clients[i].dead {
-            let line = if json_line.ends_with("\n") { json_line } else { "$json_line\n" }
-            if r#self.clients[i].tx_buf.len() + line.len() > HARD_BACKLOG {
+            if r#self.clients[i].tx_off >= r#self.clients[i].tx_buf.len() {
+                r#self.clients[i].tx_buf.clear()
+                r#self.clients[i].tx_off = 0
+            }
+            let pend = client_tx_pending(r#self.clients[i])
+            if !tx_within_per_client(pend, line.len()) || !tx_within_aggregate(total, line.len()) {
                 r#self.clients[i].dead = true
             } else {
                 r#self.clients[i].tx_buf.push_str(line)
@@ -164,7 +387,7 @@ pub fn IpcServer.send_to(mut r#self: IpcServer, client_id: u64, json_line: str) 
 
 pub fn IpcServer.has_pending_tx(r#self: IpcServer) -> bool {
     for i in 0..r#self.clients.len() {
-        if !r#self.clients[i].dead && !r#self.clients[i].tx_buf.is_empty() {
+        if !r#self.clients[i].dead && client_tx_pending(r#self.clients[i]) > 0 {
             return true
         }
     }
@@ -173,38 +396,69 @@ pub fn IpcServer.has_pending_tx(r#self: IpcServer) -> bool {
 
 pub fn IpcServer.broadcast(mut r#self: IpcServer, json_line: str, private_only: bool) {
     let line = if json_line.ends_with("\n") { json_line } else { "$json_line\n" }
+    let total = total_pending_tx(r#self)
     for i in 0..r#self.clients.len() {
-        if r#self.clients[i].dead {
+        if r#self.clients[i].dead || (private_only && !r#self.clients[i].trusted) {
             continue
         }
-        if private_only && !r#self.clients[i].trusted {
-            continue
+        if r#self.clients[i].tx_off >= r#self.clients[i].tx_buf.len() {
+            r#self.clients[i].tx_buf.clear()
+            r#self.clients[i].tx_off = 0
         }
-        if r#self.clients[i].tx_buf.len() + line.len() > HARD_BACKLOG {
+        let pend = client_tx_pending(r#self.clients[i])
+        if !tx_within_per_client(pend, line.len()) {
             r#self.clients[i].dead = true
-        } else {
-            r#self.clients[i].tx_buf.push_str(line)
+            total = if total >= pend { total - pend } else { 0u64 }
+            continue
         }
+        if !tx_within_aggregate(total, line.len()) {
+            // Aggregate RAM ceiling reached: never queue past it; shed severely backlogged peers.
+            if pend >= MAX_BACKLOG {
+                r#self.clients[i].dead = true
+                total = if total >= pend { total - pend } else { 0u64 }
+            }
+            continue
+        }
+        r#self.clients[i].tx_buf.push_str(line)
+        total += line.len()
     }
 }
 
 pub fn IpcServer.flush_client(mut r#self: IpcServer, idx: u64, now_ms: u64) needs { artery.sys.ArterySys } {
+    if r#self.clients[idx].tx_off >= r#self.clients[idx].tx_buf.len() {
+        r#self.clients[idx].tx_buf.clear()
+        r#self.clients[idx].tx_off = 0
+    }
     if r#self.clients[idx].tx_buf.is_empty() || r#self.clients[idx].dead {
         r#self.clients[idx].stalled_since_ms = .None
         return
     }
+    let off = r#self.clients[idx].tx_off
     let data = r#self.clients[idx].tx_buf.view_of()
-    let n = artery.sys.ArterySys.fd_write(r#self.clients[idx].fd, data, data.len())
+    let n = artery.sys.ArterySys.fd_write(r#self.clients[idx].fd, data[off..], data.len() - off)
     if n > 0 {
-        let tail = data[n.to_u64()..].to_vec()
-        r#self.clients[idx].tx_buf = std.bytes.Bytes.from_vec(move tail)
+        let new_off = off + n.to_u64()
+        r#self.clients[idx].tx_off = new_off
+        if new_off >= r#self.clients[idx].tx_buf.len() {
+            r#self.clients[idx].tx_buf.clear()
+            r#self.clients[idx].tx_off = 0
+        } else if new_off >= 65_536 && new_off * 2 >= r#self.clients[idx].tx_buf.len() {
+            // Amortized compaction: at most O(total bytes) copied over time, never O(N) per partial write.
+            let tail = r#self.clients[idx].tx_buf.view_of()[new_off..].to_vec()
+            r#self.clients[idx].tx_buf = std.bytes.Bytes.from_vec(move tail)
+            r#self.clients[idx].tx_off = 0
+        }
         r#self.clients[idx].stalled_since_ms = .None
         return
     }
     if n < 0 {
         let err = 0 - n
+        if err == 4 {
+            // EINTR: interrupted before writing; retry on the next flush without penalizing client.
+            return
+        }
         if err == 11 {
-            if r#self.clients[idx].tx_buf.len() > MAX_BACKLOG {
+            if client_tx_pending(r#self.clients[idx]) > MAX_BACKLOG {
                 match r#self.clients[idx].stalled_since_ms {
                     .Some(t0) if now_ms > t0 && (now_ms - t0) >= STUCK_TIMEOUT_MS => {
                         r#self.clients[idx].dead = true
@@ -267,14 +521,83 @@ priv struct ErrorMsg {
     pub message: str
 }
 
+@derive(std.Json)
+priv struct SessionLockErrorMsg {
+    @std.Json(rename: "type")
+    pub kind: str = "session.lock.error"
+    pub generation: u64
+    pub message: str
+}
+
 priv fn send_err(mut state: artery.state.ArteryState, client_id: u64, context: str, message: str) {
     state.ipc.send_to(client_id, std.json.encode(ErrorMsg { context: context.clone(), message: message.clone() }))
 }
 
-priv fn extract_type_field(line: str) -> Option<str> {
-    let raw = std.bytes.of_str(line)
-    let cur = std.json.Cursor.new(raw.view_of())
-    cur.opt_str("type") catch { std.json.Bad { .. } => .None }
+/// Maximum envelope nesting accepted from the socket so deeply nested untrusted
+/// values are cut off before any recursive validation (`config_value_error`).
+/// Leaves two levels for the outer request object so every value accepted by
+/// `MAX_CONFIG_VALUE_DEPTH` fits inside this bound.
+const MAX_ENVELOPE_JSON_DEPTH: u64 = artery_ipc.MAX_CONFIG_VALUE_DEPTH + 2
+
+/// Desktop-entry ids emitted by `scan_desktop_apps` are bare `.desktop` file names
+/// passed verbatim into `launch_desktop_app` (`<dir>/<app_id>`); refuse path
+/// separators, `..` sequences, NUL, control characters, and non-`.desktop` names.
+priv fn valid_desktop_app_id(id: str) -> bool {
+    if id.len() <= 8 || !id.ends_with(".desktop") {
+        return false
+    }
+    if id.contains("..") || id.contains("/") || id.contains("\\") || id.contains("\0") {
+        return false
+    }
+    let bytes = std.bytes.of_str(id)
+    let view_b = bytes.view_of()
+    for i in 0..view_b.len() {
+        if view_b[i] < 0x20u8 || view_b[i] == 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Verify `scan_desktop_apps` byte count fits inside `cap` before slicing `buf[0..n]`.
+/// Non-positive or over-capacity return values yield 0 (caller falls back to `[]`).
+priv fn launcher_scan_json_len(n: i32, cap: u64) -> u64 {
+    if n > 0i32 && n.to_u64() <= cap { n.to_u64() } else { 0u64 }
+}
+
+/// Parses `apps_json` from `scan_desktop_apps` as a single-line JSON array only.
+priv fn parse_launcher_apps(apps_json: str) -> Option<std.json.Value> {
+    if apps_json.is_empty() || apps_json.contains("\n") || apps_json.contains("\r") || apps_json.contains("\0") {
+        return .None
+    }
+    let raw = std.bytes.of_str(apps_json)
+    let v: std.json.Value = std.json.decode_value_bytes(raw.view_of(), MAX_ENVELOPE_JSON_DEPTH) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !v.is_array() {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Encodes a `launcher.list` NDJSON reply with a verified single-line `apps` array;
+/// malformed or multi-line scanner output is replaced with `[]` so one request can
+/// never inject extra NDJSON frames or break the reply's JSON shape.
+priv fn encode_launcher_list(gen: u64, apps_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "launcher.list")
+    w.field_u64("generation", gen)
+    match parse_launcher_apps(apps_json) {
+        .Some(apps_val) => w.field("apps", apps_val),
+        .None => {
+            w.key("apps")
+            w.begin_array()
+            w.end_array()
+        },
+    }
+    w.end_object()
+    w.finish()
 }
 
 priv fn validate_session_state_json(s: str) -> bool {
@@ -287,10 +610,65 @@ priv fn validate_session_state_json(s: str) -> bool {
     (cur.opt_u64("version") catch { std.json.Bad { .. } => .None }) == .Some(1u64)
 }
 
+/// Returns `clipboard.history` JSON with only the entry matching `target_id` removed.
+priv fn clipboard_history_without_id(history_json: str, target_id: u64) -> str {
+    let fallback = "{\"type\":\"clipboard.history\",\"entries\":[]}"
+    let parsed = std.json.Value.parse(history_json) catch { std.json.Bad { .. } => return fallback }
+    let entries_val = match artery_ipc.j_get(parsed, "entries") {
+        .Some(v) => v,
+        .None => return fallback,
+    }
+    match entries_val {
+        .List { items } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"type\":\"clipboard.history\",\"entries\":[")
+            let first = true
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                let drop_it = match artery_ipc.j_get(item, "id") {
+                    .Some(iv) => iv.as_u64() == .Some(target_id),
+                    .None => false,
+                }
+                if !drop_it {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str(std.json.Value.encode(item))
+                }
+            }
+            out.push_str("]}")
+            out.to_str() ?? fallback
+        },
+        _ => fallback,
+    }
+}
+
+/// Decodes a JSON string value into `artery_ipc.Secret`, volatile-zeroing intermediate buffers.
+priv fn password_secret_from_json_string(field_raw: [u8]) -> Option<artery_ipc.Secret> {
+    let at: u64 = 0u64
+    let bytes = std.json.get_str_bytes(field_raw, mut at) catch { std.json.Bad { .. } => return .None }
+    let s = bytes.to_str() catch {
+        std.Malformed { .. } => {
+            bytes.zeroize()
+            return .None
+        },
+    }
+    let secret = artery_ipc.Secret.new(s)
+    std.text.zeroize(mut s)
+    bytes.zeroize()
+    .Some(secret)
+}
+
 priv fn validate_bind_chord(chord: str) -> bool {
-    let t = chord.trim()
-    if t.is_empty() || t.contains(" ") {
+    if chord.is_empty() || chord.len() > MAX_BIND_CHORD_LEN {
         return false
+    }
+    // Chords are printable key names joined with '+'. Reject every ASCII control byte
+    // (NUL/TAB/LF/CR/DEL) plus spaces so raw line/framing bytes cannot enter bindings.
+    for i in 0..chord.len() {
+        let b = chord.byte(i)
+        if b <= 0x20 || b == 0x7f {
+            return false
+        }
     }
     true
 }
@@ -299,17 +677,69 @@ priv fn valid_volume_target(t: str) -> bool {
     t == "sink" || t == "source" || t == "mic"
 }
 
+/// Clamp a wide i64 to non-negative i32 range before narrowing (repeat rates/delays).
+priv fn clamp_nonneg_i32(v: i64) -> i32 {
+    std.num.clamp(v, 0i64, 2_147_483_647i64).to_i32()
+}
+
+/// Clamp a wide i64 into full i32 range before narrowing (volume deltas).
+priv fn clamp_i64_to_i32(v: i64) -> i32 {
+    std.num.clamp(v, -2_147_483_648i64, 2_147_483_647i64).to_i32()
+}
+
+/// Cursor warp coordinates must both be finite (`NaN`, `+Inf`, `-Inf` refused).
+priv fn cursor_coords_invalid(x: f64, y: f64) -> bool {
+    !x.is_finite() || !y.is_finite()
+}
+
+/// Clamp a finite pointer acceleration to `[-1.0, 1.0]`; non-finite is refused.
+priv fn clamped_accel_speed(v: f64) -> Option<f64> {
+    if !v.is_finite() {
+        return .None
+    }
+    .Some(if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v })
+}
+
+/// Scroll factor must be finite and strictly positive.
+priv fn valid_scroll_factor(v: f64) -> Option<f64> {
+    if v.is_finite() && v > 0.0 { .Some(v) } else { .None }
+}
+
 /// Dispatch one framed JSON request through trust/lock gates and `apply/*`.
 pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: str) needs { artery.sys.ArterySys } {
-    let req_type = match extract_type_field(line) {
-        .Some(t) => t
-        .None => {
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"ipc\",\"message\":\"missing type\"}")
+    // Single-pass decode of exactly one JSON value; reject trailing frames/garbage.
+    let raw = std.bytes.of_str(line)
+    let val: std.json.Value = std.json.decode_value_bytes(raw.view_of(), MAX_ENVELOPE_JSON_DEPTH) catch {
+        std.json.Bad { .. } => {
+            send_err(mut state, client_id, "ipc", "missing type")
             return
         }
     }
+    if !val.is_object() {
+        send_err(mut state, client_id, "ipc", "missing type")
+        return
+    }
+    // Reject duplicate top-level keys so `type` and body fields cannot disagree
+    // between Value lookups (last wins) and downstream Cursor scans (first wins).
+    if artery_ipc.j_has_duplicate_key(val) {
+        send_err(mut state, client_id, "ipc", "duplicate key in request")
+        return
+    }
+    let req_type = match val.get_view("type") {
+        .Some(sv) => match sv {
+            .Str { value } => value.clone(),
+            _ => {
+                send_err(mut state, client_id, "ipc", "missing type")
+                return
+            },
+        },
+        .None => {
+            send_err(mut state, client_id, "ipc", "missing type")
+            return
+        },
+    }
     if req_type == "artery.msg.barrier" || req_type == "viewport.msg.barrier" {
-        state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"barrier\"}")
+        send_err(mut state, client_id, req_type, "barrier")
         return
     }
     let trusted = state.ipc.is_client_trusted(client_id)
@@ -329,19 +759,49 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     )
     match verdict {
         .RejectUntrusted => {
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"ipc\",\"message\":\"untrusted client\"}")
+            send_err(mut state, client_id, "ipc", "untrusted client")
             return
         }
         .RejectLockedInput => {
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"session locked\"}")
+            send_err(mut state, client_id, req_type, "session locked")
             return
         }
         .RejectLockedOsk => {
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"osk.key\",\"message\":\"session locked\"}")
+            send_err(mut state, client_id, "osk.key", "session locked")
             return
         }
         .DropLocked => return
         .Allow => {}
+    }
+
+    // Enforce `artery_ipc` Request validation (config byte/depth caps, array caps,
+    // explicit-null rejections, typed field shapes) on its known wire types.
+    // `launcher.launch` is validated below with a string `id` because the canonical
+    // wire id is the desktop-entry filename string from `scan_desktop_apps` /
+    // `launcher.js` (request.blood's `id: u32` is stale for that variant). Non-Request
+    // wire types handled by apply/* or runtime hooks (e.g. `config.query`) keep their
+    // own dispatchers after the single-pass object/duplicate/depth checks above.
+    if req_type != "launcher.launch" && artery_ipc.is_known_type(req_type) {
+        match artery_ipc.Request.from_json_value(val) {
+            .Ok(_) => {}
+            .Err(msg) => {
+                send_err(mut state, client_id, req_type, msg)
+                return
+            }
+        }
+    }
+    if req_type == "launcher.launch" {
+        let id_ok = match val.get_view("id") {
+            .Some(iv) => match iv {
+                .Str { value } => valid_desktop_app_id(value),
+                _ => false,
+            },
+            .None => false,
+        }
+        if !id_ok {
+            send_err(mut state, client_id, "launcher.launch", "no such application")
+            return
+        }
     }
 
     if req_type != "view.layout" {
@@ -349,9 +809,10 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     }
 
     state.dispatch_client = client_id
-    let raw = std.bytes.of_str(line)
     let cur = std.json.Cursor.new(raw.view_of())
-    if req_type.starts_with("view.") {
+    // Only route known `view.*` Request types into apply.view (its catch-all error
+    // template interpolates `$req_type` unescaped; unknown `view.*` falls to send_err).
+    if req_type.starts_with("view.") && artery_ipc.is_known_type(req_type) {
         artery.apply.view.dispatch(mut state, req_type, cur, client_id)
     } else if req_type.starts_with("output.") || req_type == "night_light" {
         artery.apply.output.dispatch(mut state, req_type, cur, client_id)
@@ -360,7 +821,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     } else if req_type == "cursor.warp" {
         let rx = try { (cur.field("x")?).as_f64()? } catch { std.json.Bad { .. } => { state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"cursor.warp\",\"message\":\"cursor.warp: missing x\"}"); state.dispatch_client = 0; return } }
         let ry = try { (cur.field("y")?).as_f64()? } catch { std.json.Bad { .. } => { state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"cursor.warp\",\"message\":\"cursor.warp: missing y\"}"); state.dispatch_client = 0; return } }
-        if rx.is_nan() || ry.is_nan() {
+        if cursor_coords_invalid(rx, ry) {
             state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"cursor.warp\",\"message\":\"cursor.warp: invalid coordinates\"}")
         } else {
             let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
@@ -371,8 +832,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     } else if req_type == "input.config" {
         if (try { Option<InputConfigReq>.Some(cur.decode<InputConfigReq>()?) } catch { std.json.Bad { .. } => .None }) is .Some(req) {
             if req.accel_speed is .Some(v) {
-                if !v.is_nan() {
-                    let clamped = if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v }
+                if clamped_accel_speed(v) is .Some(clamped) {
                     state.input_config.accel_speed = .Some(clamped)
                 }
             }
@@ -385,17 +845,17 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             if req.click_method is .Some(s) { state.input_config.click_method = .Some(s) }
             if req.middle_emulation is .Some(b) { state.input_config.middle_emulation = .Some(b) }
             if req.scroll_factor is .Some(v) {
-                if !v.is_nan() && v > 0.0 {
-                    state.input_config.scroll_factor = .Some(v)
+                if valid_scroll_factor(v) is .Some(sf) {
+                    state.input_config.scroll_factor = .Some(sf)
                 }
             }
             if req.repeat_rate is .Some(v) {
-                let rr = v.to_i32()
+                let rr = clamp_nonneg_i32(v)
                 state.input_config.repeat_rate = .Some(rr)
                 state.config.keyboard.repeat_rate = .Some(rr)
             }
             if req.repeat_delay is .Some(v) {
-                let rd = v.to_i32()
+                let rd = clamp_nonneg_i32(v)
                 state.input_config.repeat_delay = .Some(rd)
                 state.config.keyboard.repeat_delay = .Some(rd)
             }
@@ -510,29 +970,39 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         if !valid_volume_target(tgt) {
             send_err(mut state, client_id, "status.volume", "status.volume: no such target $tgt")
         } else {
-            let delta = (cur.opt_i64("delta") catch { std.json.Bad { .. } => .None }) ?? 0i64
+            // Clamp wide i64 deltas before narrowing so large values cannot silently wrap.
+            let delta = clamp_i64_to_i32(
+                (cur.opt_i64("delta") catch { std.json.Bad { .. } => .None }) ?? 0i64
+            )
             let mute = (cur.opt_bool("mute") catch { std.json.Bad { .. } => .None }) ?? false
-            let _ = artery.sys.status_async_set_volume(tgt, delta.to_i32(), mute)
+            let _ = artery.sys.status_async_set_volume(tgt, delta, mute)
         }
     } else if req_type == "launcher.query" {
-        state.launcher_gen += 1u64
-        let gen = state.launcher_gen
         let filt = (cur.opt_str("filter") catch { std.json.Bad { .. } => .None }) ?? ""
-        let buf: Vec<u8> = std.Vec.filled(524288u64, 0u8)
-        let n = provide { std.mem.Arena } {
-            let cf = std.ffi.CStr.from_str(filt) catch { std.Malformed { .. } => c"" }
-            artery.sys.ArterySys.scan_desktop_apps(cf, mut buf.slice_mut(0u64, 524288u64), 524288u64)
-        }
-        let apps_json = if n > 0i32 {
-            std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "[]"
+        if filt.contains("\0") {
+            send_err(mut state, client_id, "launcher.query", "launcher.query: filter must not contain NUL")
         } else {
-            "[]"
+            state.launcher_gen += 1u64
+            let gen = state.launcher_gen
+            let buf: Vec<u8> = std.Vec.filled(524288u64, 0u8)
+            let n = provide { std.mem.Arena } {
+                let cf = std.ffi.CStr.from_str(filt) catch { std.Malformed { .. } => c"" }
+                artery.sys.ArterySys.scan_desktop_apps(cf, mut buf.slice_mut(0u64, 524288u64), 524288u64)
+            }
+            let json_len = launcher_scan_json_len(n, buf.len())
+            let apps_json = if json_len > 0u64 {
+                std.text.from_utf8_slice(buf.view_of()[0..json_len]) ?? ""
+            } else {
+                ""
+            }
+            state.ipc.send_to(client_id, encode_launcher_list(gen, apps_json))
         }
-        state.ipc.send_to(client_id, "{\"type\":\"launcher.list\",\"generation\":$gen,\"apps\":$apps_json}")
     } else if req_type == "launcher.launch" {
         let req_gen = (cur.opt_u64("generation") catch { std.json.Bad { .. } => .None }) ?? 0u64
         let app_id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? ""
-        if req_gen != state.launcher_gen {
+        if !valid_desktop_app_id(app_id) {
+            send_err(mut state, client_id, "launcher.launch", "no such application")
+        } else if req_gen != state.launcher_gen {
             send_err(mut state, client_id, "launcher.launch", "the list $req_gen is no longer current")
         } else {
             let lrc = provide { std.mem.Arena } {
@@ -549,11 +1019,17 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         let id = (cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) ?? 0u64
         state.pending_clip_paste_id = .Some(id)
     } else if req_type == "clipboard.forget" {
-        state.pending_clip_forget = true
-        state.clipboard_history_json = "{\"type\":\"clipboard.history\",\"entries\":[]}"
+        if (cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) is .Some(forget_id) {
+            state.clipboard_history_json = clipboard_history_without_id(state.clipboard_history_json, forget_id)
+        } else {
+            state.pending_clip_forget = true
+            state.clipboard_history_json = "{\"type\":\"clipboard.history\",\"entries\":[]}"
+        }
     } else if req_type == "session.save" {
         let st = (cur.opt_str("state") catch { std.json.Bad { .. } => .None }) ?? ""
-        if !validate_session_state_json(st) {
+        if st.len() > MAX_SESSION_SAVE_BYTES {
+            send_err(mut state, client_id, "session.save", "session.save: state exceeds maximum size of $MAX_SESSION_SAVE_BYTES bytes")
+        } else if !validate_session_state_json(st) {
             send_err(mut state, client_id, "session.save", "session.save: state must be a JSON object with version 1")
         } else {
             state.saved_session = .Some(st)
@@ -581,7 +1057,17 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         let d = if state.lock_power.is_drawing() { "true" } else { "false" }
         state.ipc.send_to(client_id, "{\"type\":\"session.lock.state\",\"locked\":$l,\"drawing\":$d,\"generation\":${state.lock_power.lock_generation}}")
     } else if req_type == "session.lock.drawn" {
-        let gen = (cur.opt_u64("generation") catch { std.json.Bad { .. } => .None }) ?? state.lock_power.lock_generation
+        let from_shell = client_id == 0 || is_shell
+        if !from_shell {
+            send_err(mut state, client_id, "session.lock.drawn", "session.lock.drawn: shell only")
+            state.dispatch_client = 0
+            return
+        }
+        let .Some(gen) = (cur.opt_u64("generation") catch { std.json.Bad { .. } => .None }) else {
+            send_err(mut state, client_id, "session.lock.drawn", "session.lock.drawn: missing generation")
+            state.dispatch_client = 0
+            return
+        }
         if !state.lock_power.locked || gen != state.lock_power.lock_generation {
             artery.sys.log_err("the shell says it drew lock $gen, but the current lock is ${state.lock_power.lock_generation}; dropping")
         } else {
@@ -590,16 +1076,52 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             state.needs_render = true
         }
     } else if req_type == "session.unlock" {
-        if (cur.opt_u64("generation") catch { std.json.Bad { .. } => .None }) is .Some(req_gen) {
-            if req_gen != state.lock_power.lock_generation {
-                artery.sys.log_err("a password arrived for lock $req_gen, but the current lock is ${state.lock_power.lock_generation}; dropping")
+        let .Some(req_gen) = (cur.opt_u64("generation") catch { std.json.Bad { .. } => .None }) else {
+            send_err(mut state, client_id, "session.unlock", "session.unlock: missing generation")
+            state.dispatch_client = 0
+            return
+        }
+        if req_gen != state.lock_power.lock_generation || !state.lock_power.locked || !state.lock_power.lock_owned_by_shell {
+            artery.sys.log_err("a password arrived for lock $req_gen, but the current lock is ${state.lock_power.lock_generation}; dropping")
+            state.dispatch_client = 0
+            return
+        }
+        let pw_field = match (cur.get_field("password") catch { std.json.Bad { .. } => .None }) {
+            .Some(fc) => fc,
+            .None => {
+                send_err(mut state, client_id, "session.unlock", "session.unlock: missing password")
                 state.dispatch_client = 0
                 return
-            }
+            },
         }
-        let pw = (cur.opt_str("password") catch { std.json.Bad { .. } => .None }) ?? ""
-        let cur_gen = state.lock_power.lock_generation
-        state.pending_unlock = .Some((cur_gen, pw))
+        let pw_raw = pw_field.raw() catch {
+            std.json.Bad { .. } => {
+                send_err(mut state, client_id, "session.unlock", "session.unlock: invalid password")
+                state.dispatch_client = 0
+                return
+            },
+        }
+        let secret = match password_secret_from_json_string(pw_raw) {
+            .Some(sec) => sec,
+            .None => {
+                send_err(mut state, client_id, "session.unlock", "session.unlock: invalid password")
+                state.dispatch_client = 0
+                return
+            },
+        }
+        // Hand the password to the background PAM worker synchronously (it copies and
+        // zeroizes its own buffer in C), then volatile-zero every str/Secret copy here
+        // instead of parking plaintext in an unzeroized state.pending_unlock string.
+        let plain = secret.expose()
+        let submit_res = state.lock_power.auth.submit_async(req_gen, plain)
+        std.text.zeroize(mut plain)
+        secret.zeroize()
+        if submit_res is .Some(v) {
+            state.ipc.broadcast(std.json.encode(SessionLockErrorMsg {
+                generation: v.generation,
+                message: v.message ?? "authentication failed",
+            }), false)
+        }
     } else if req_type == "workspace.list"
         || req_type.starts_with("notification.")
         || req_type.starts_with("tray.")
@@ -618,19 +1140,71 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     } else if req_type == "quit" {
         state.quit_requested = true
     } else {
-        state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"unknown request type\"}")
+        send_err(mut state, client_id, req_type, "unknown request type")
     }
     state.dispatch_client = 0
 }
 
+/// Build a snapshot of (fd, event_mask) for the listen socket and all live client sockets.
+priv fn poll_watch_list(s: IpcServer) -> Vec<(i32, i32)> {
+    let watch: Vec<(i32, i32)> = []
+    if s.listen_fd >= 0 {
+        watch.push((s.listen_fd, artery.sys.POLL_IN))
+    }
+    for i in 0..s.clients.len() {
+        if s.clients[i].dead || s.clients[i].fd < 0 {
+            continue
+        }
+        let ev = artery.sys.POLL_IN
+        if client_tx_pending(s.clients[i]) > 0 {
+            ev = ev | artery.sys.POLL_OUT
+        }
+        watch.push((s.clients[i].fd, ev))
+    }
+    watch
+}
+
+/// Wait up to `timeout_ms` using `fd_poll` across listen + client fds.
+/// A nonblocking sweep runs before each short (<=2 ms) blocking slice on a rotating fd so no
+/// socket starves and there is no blind 16 ms sleep. Returns true if any fd became ready.
+priv fn wait_for_io(s: IpcServer, timeout_ms: i32) -> bool needs { artery.sys.ArterySys } {
+    if timeout_ms <= 0 {
+        return false
+    }
+    let watch = poll_watch_list(s)
+    if watch.is_empty() {
+        return false
+    }
+    let deadline_ms = (artery.sys.ArterySys.monotonic_ns() / 1_000_000) + timeout_ms.to_u64()
+    let cursor: u64 = 0
+    loop {
+        for k in 0..watch.len() {
+            if artery.sys.ArterySys.fd_poll(watch[k].0, watch[k].1, 0) != 0 {
+                return true
+            }
+        }
+        let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+        if now_ms >= deadline_ms {
+            return false
+        }
+        let rem_ms = deadline_ms - now_ms
+        let slice_ms: i32 = if rem_ms < 2 { rem_ms.to_i32() } else { 2 }
+        let target = watch[cursor % watch.len()]
+        cursor += 1
+        if artery.sys.ArterySys.fd_poll(target.0, target.1, slice_ms) != 0 {
+            return true
+        }
+    }
+}
+
 pub fn IpcServer.accept_and_read(mut r#self: IpcServer, timeout_ms: i32) -> Vec<(u64, str)> needs { artery.sys.ArterySys } {
-    if r#self.clients.is_empty() && r#self.listen_fd >= 0 && timeout_ms > 0 {
-        let _ = artery.sys.ArterySys.fd_poll(r#self.listen_fd, artery.sys.POLL_IN, timeout_ms)
+    reap_dead_clients(mut r#self)
+    if timeout_ms > 0 {
+        let _ = wait_for_io(r#self, timeout_ms)
     }
     r#self.accept_pending()
     let scratch: [u8; 4096] = [0; 4096]
     let pending_lines: Vec<(u64, str)> = []
-    let had_io = false
 
     for i in 0..r#self.clients.len() {
         if r#self.clients[i].dead {
@@ -639,11 +1213,17 @@ pub fn IpcServer.accept_and_read(mut r#self: IpcServer, timeout_ms: i32) -> Vec<
         let n = artery.sys.ArterySys.fd_read(r#self.clients[i].fd, mut scratch, 4096)
         if n == 0 {
             r#self.clients[i].dead = true
-            had_io = true
             continue
         }
-        if n > 0 {
-            had_io = true
+        if n < 0 {
+            let err = 0 - n
+            if !is_retryable_io_errno(err) {
+                // Fatal read error (ECONNRESET/EBADF/EIO/etc.): mark dead for reap/close.
+                r#self.clients[i].dead = true
+                continue
+            }
+            // EAGAIN/EINTR: socket stays alive; still drain complete lines already in rx_buf.
+        } else {
             let un = n.to_u64()
             if r#self.clients[i].rx_buf.len() + un > MAX_PENDING_IN {
                 r#self.clients[i].dead = true
@@ -674,9 +1254,6 @@ pub fn IpcServer.accept_and_read(mut r#self: IpcServer, timeout_ms: i32) -> Vec<
             }
         }
     }
-    if !had_io && timeout_ms > 0 && pending_lines.is_empty() {
-        artery.sys.ArterySys.sleep_ms(if timeout_ms > 16 { 16 } else { timeout_ms.to_u32() })
-    }
     pending_lines
 }
 
@@ -686,15 +1263,7 @@ pub fn IpcServer.flush_and_reap(mut r#self: IpcServer, now_ms: u64) needs { arte
             r#self.flush_client(i, now_ms)
         }
     }
-    let alive: Vec<IpcClient> = []
-    for i in 0..r#self.clients.len() {
-        if r#self.clients[i].dead {
-            let _ = artery.sys.ArterySys.fd_close(r#self.clients[i].fd)
-        } else {
-            alive.push(r#self.clients[i].clone())
-        }
-    }
-    r#self.clients = alive
+    reap_dead_clients(mut r#self)
 }
 
 pub fn IpcServer.poll_once(mut r#self: IpcServer, mut state: artery.state.ArteryState, timeout_ms: i32) needs { artery.sys.ArterySys } {
@@ -712,6 +1281,9 @@ pub fn IpcServer.shutdown(mut r#self: IpcServer) needs { artery.sys.ArterySys } 
         let _ = artery.sys.ArterySys.fd_close(r#self.clients[i].fd)
     }
     r#self.clients = []
+    r#self.shell_pid = -1
+    r#self.shell_exe = .None
+    r#self.shell_exe_pid = -1
     if r#self.listen_fd >= 0 {
         let _ = artery.sys.ArterySys.fd_close(r#self.listen_fd)
         r#self.listen_fd = -1
@@ -719,5 +1291,1078 @@ pub fn IpcServer.shutdown(mut r#self: IpcServer) needs { artery.sys.ArterySys } 
     if r#self.socket_path is .Some(p) {
         let _ = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(p) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unlink(cp) }
         r#self.socket_path = .None
+    }
+}
+
+priv fn add_test_ipc_client(mut state: artery.state.ArteryState, id: u64, trusted: bool, is_shell: bool) {
+    state.ipc.clients.push(IpcClient {
+        id,
+        fd: -1,
+        pid: 1000 + id.to_i32(),
+        trusted,
+        is_shell,
+    })
+}
+
+priv fn take_test_ipc_lines(mut state: artery.state.ArteryState, client_id: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0..state.ipc.clients.len() {
+        if state.ipc.clients[i].id == client_id {
+            let raw = state.ipc.clients[i].tx_buf.to_str() ?? ""
+            state.ipc.clients[i].tx_buf = std.bytes.Bytes.new()
+            for p in raw.split("\n") {
+                if !p.is_empty() {
+                    lines.push(p.clone())
+                }
+            }
+            return lines
+        }
+    }
+    lines
+}
+
+test "control_socket error replies escape attacker type and target fields" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, false)
+
+        let evil = "bad\"}\n{\"type\":\"quit\""
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", evil)
+        w.end_object()
+        dispatch_line(mut state, 1, w.finish())
+        assert !state.quit_requested
+        let raw_reply = state.ipc.clients[0].tx_buf.to_str() ?? ""
+        assert raw_reply.ends_with("\n")
+        let count: u64 = 0
+        let raw_bytes = std.bytes.of_str(raw_reply)
+        for b in raw_bytes.view_of() {
+            if b == '\n' { count += 1 }
+        }
+        assert count == 1
+        let parsed = std.json.Value.parse(raw_reply.trim())?
+        assert parsed.get("context")?.as_str() == .Some(evil)
+        assert parsed.get("type")?.as_str() == .Some("error")
+        state.ipc.clients[0].tx_buf.clear()
+
+        let evil_target = "sink\"}\n{\"type\":\"quit\""
+        let wv = std.json.Writer.new()
+        wv.begin_object()
+        wv.field_str("type", "status.volume")
+        wv.field_str("target", evil_target)
+        wv.end_object()
+        dispatch_line(mut state, 1, wv.finish())
+        let vlines = take_test_ipc_lines(mut state, 1)
+        assert vlines.len() == 1
+        let vparsed = std.json.Value.parse(vlines[0])?
+        assert vparsed.get("message")?.as_str() == .Some("status.volume: no such target $evil_target")
+        assert !state.quit_requested
+
+        dispatch_line(mut state, 1, "{\"type\":\"artery.msg.barrier\"}")
+        let blines = take_test_ipc_lines(mut state, 1)
+        assert blines.len() == 1
+        let bparsed = std.json.Value.parse(blines[0])?
+        assert bparsed.get("context")?.as_str() == .Some("artery.msg.barrier")
+        assert bparsed.get("message")?.as_str() == .Some("barrier")
+        assert !state.quit_requested
+
+        // Unknown `view.*` types with hostile quotes/newlines also go through send_err,
+        // never apply.view's raw-interpolated unknown-type fallback.
+        let evil_view = "view.bad\"}\n{\"type\":\"quit\""
+        let wview = std.json.Writer.new()
+        wview.begin_object()
+        wview.field_str("type", evil_view)
+        wview.end_object()
+        dispatch_line(mut state, 1, wview.finish())
+        let vview_lines = take_test_ipc_lines(mut state, 1)
+        assert vview_lines.len() == 1
+        assert std.json.Value.parse(vview_lines[0])?.get("context")?.as_str() == .Some(evil_view)
+        assert !state.quit_requested
+    }
+}
+
+test "control_socket rejects duplicate type keys multi-frame lines and deep nesting" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, false)
+        add_test_ipc_client(mut state, 2, false, false)
+
+        // Cursor reads first "type" (view.query, read-only), Value last ("quit"): must refuse.
+        dispatch_line(mut state, 2, "{\"type\":\"view.query\",\"type\":\"quit\"}")
+        assert !state.quit_requested
+        let dlines = take_test_ipc_lines(mut state, 2)
+        assert dlines.len() == 1
+        assert std.json.Value.parse(dlines[0])?.get("message")?.as_str() == .Some("duplicate key in request")
+
+        dispatch_line(mut state, 1, "{\"type\":\"quit\"}{\"type\":\"view.query\"}")
+        dispatch_line(mut state, 1, "{\"type\":\"quit\"} trailing")
+        assert !state.quit_requested
+        let flines = take_test_ipc_lines(mut state, 1)
+        assert flines.len() == 2
+
+        let deep = std.bytes.Bytes.new()
+        let close_deep = std.bytes.Bytes.new()
+        for i in 0..40 {
+            deep.push_byte('[')
+            close_deep.push_byte(']')
+        }
+        let deep_msg = "{\"type\":\"config.theme\",\"value\":${deep.to_str()?}1${close_deep.to_str()?}}"
+        dispatch_line(mut state, 1, deep_msg)
+        assert !state.quit_requested
+        let tlines = take_test_ipc_lines(mut state, 1)
+        assert tlines.len() == 1
+
+        // Normal typed requests still dispatch after validation passes.
+        dispatch_line(mut state, 1, "{\"type\":\"config.query\"}")
+        assert take_test_ipc_lines(mut state, 1).len() == 1
+        dispatch_line(mut state, 1, "{\"type\":\"quit\"}")
+        assert state.quit_requested
+    }
+}
+
+test "control_socket enforces artery_ipc array config and explicit null caps" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        add_test_ipc_client(mut state, 2, false, false)
+
+        let many_args: Vec<str> = []
+        for i in 0..300 {
+            many_args.push("arg")
+        }
+        dispatch_line(mut state, 1, std.json.encode(ShellCommandMsg { command: "echo", args: many_args }))
+        assert take_test_ipc_lines(mut state, 2).is_empty()
+        let alines = take_test_ipc_lines(mut state, 1)
+        assert alines.len() == 1
+        assert alines[0].contains("256")
+
+        dispatch_line(mut state, 1, "{\"type\":\"clipboard.forget\",\"id\":null}")
+        assert !state.pending_clip_forget
+        let nlines = take_test_ipc_lines(mut state, 1)
+        assert nlines.len() == 1
+        assert nlines[0].contains("null")
+
+        let big_buf = std.bytes.Bytes.new()
+        for i in 0..artery_ipc.MAX_CONFIG_VALUE_BYTES {
+            big_buf.push_byte('x')
+        }
+        let big_val = big_buf.to_str()?
+        let big_msg = "{\"type\":\"config.theme\",\"value\":\"$big_val\"}"
+        dispatch_line(mut state, 1, big_msg)
+        let blines = take_test_ipc_lines(mut state, 1)
+        assert blines.len() == 1
+        assert blines[0].contains("262144")
+
+        // Valid shell.command still broadcasts exactly one well-formed frame to clients.
+        dispatch_line(mut state, 1, "{\"type\":\"shell.command\",\"command\":\"echo\",\"args\":[\"ok\"]}")
+        assert take_test_ipc_lines(mut state, 1).len() == 1
+        let obs_lines = take_test_ipc_lines(mut state, 2)
+        assert obs_lines.len() == 1
+        assert obs_lines[0].contains("\"type\":\"shell.command\"")
+    }
+}
+
+test "control_socket launcher list sanitizes apps json and launch string ids" {
+    provide { artery.sys.ArterySys } {
+        let ok_reply = encode_launcher_list(3, "[{\"id\":\"a.desktop\"}]")
+        assert !ok_reply.contains("\n")
+        let ok_val = std.json.Value.parse(ok_reply)?
+        assert ok_val.get("generation")?.as_u64() == .Some(3u64)
+        assert ok_val.get("apps")?.len() == 1
+
+        for bad_apps in [
+            "[{\"id\":\"a\"}]\n{\"type\":\"quit\"}",
+            "[{\"id\":\"a\"}]\r\n",
+            "{\"type\":\"quit\"}",
+            "[{\"id\":\"a\"}] trailing",
+            "not json",
+            "",
+        ] {
+            let out = encode_launcher_list(4, bad_apps)
+            assert !out.contains("\n")
+            assert !out.contains("\"quit\"")
+            let v = std.json.Value.parse(out)?
+            assert v.get("apps")?.is_array()
+            assert v.get("apps")?.len() == 0
+        }
+
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        state.launcher_gen = 10
+
+        // Path traversal / separators / NUL / numeric u32 mismatch are refused as unknown app.
+        for bad_line in [
+            "{\"type\":\"launcher.launch\",\"id\":\"../../evil.desktop\",\"generation\":10}",
+            "{\"type\":\"launcher.launch\",\"id\":\"a/b.desktop\",\"generation\":10}",
+            "{\"type\":\"launcher.launch\",\"id\":0,\"generation\":10}",
+            "{\"type\":\"launcher.launch\",\"id\":null,\"generation\":10}",
+            "{\"type\":\"launcher.launch\",\"generation\":10}",
+        ] {
+            dispatch_line(mut state, 1, bad_line)
+            let lines = take_test_ipc_lines(mut state, 1)
+            assert lines.len() == 1
+            assert lines[0].contains("no such application")
+        }
+
+        // Stale generation refusal remains a single valid JSON error frame.
+        dispatch_line(mut state, 1, "{\"type\":\"launcher.launch\",\"id\":\"foo.desktop\",\"generation\":9}")
+        let slines = take_test_ipc_lines(mut state, 1)
+        assert slines.len() == 1
+        assert std.json.Value.parse(slines[0])?.get("message")?.as_str() == .Some("the list 9 is no longer current")
+
+        // Canonical string id with current generation reaches launch_desktop_app cleanly.
+        dispatch_line(mut state, 1, "{\"type\":\"launcher.launch\",\"id\":\"zz-no-such-app-7f3a91c2.desktop\",\"generation\":10}")
+        let nlines = take_test_ipc_lines(mut state, 1)
+        assert nlines.len() == 1
+        assert nlines[0].contains("no such application")
+    }
+}
+
+test "control_socket session lock drawn requires shell and explicit generation" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        add_test_ipc_client(mut state, 2, true, false)
+        state.lock_session_now()
+        let gen = state.lock_power.lock_generation
+        assert gen > 0
+
+        // Trusted non-shell client cannot spoof lock rendering.
+        dispatch_line(mut state, 2, "{\"type\":\"session.lock.drawn\",\"generation\":$gen}")
+        assert state.lock_power.lock_drawn_generation != gen
+        let non_shell_lines = take_test_ipc_lines(mut state, 2)
+        assert non_shell_lines.len() == 1
+        assert non_shell_lines[0].contains("\"error\"")
+
+        // Shell omitting generation must not fall back to lock_generation.
+        dispatch_line(mut state, 1, "{\"type\":\"session.lock.drawn\"}")
+        assert state.lock_power.lock_drawn_generation != gen
+        let missing_lines = take_test_ipc_lines(mut state, 1)
+        assert missing_lines.len() == 1
+        assert missing_lines[0].contains("\"error\"")
+
+        // Stale/mismatched generation is dropped without marking drawn.
+        dispatch_line(mut state, 1, "{\"type\":\"session.lock.drawn\",\"generation\":${gen + 1}}")
+        assert state.lock_power.lock_drawn_generation != gen
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+
+        // Shell with current generation marks drawn.
+        dispatch_line(mut state, 1, "{\"type\":\"session.lock.drawn\",\"generation\":$gen}")
+        assert state.lock_power.lock_drawn_generation == gen
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+
+        // Internal compositor client (id 0) counts as shell.
+        state.lock_session_now()
+        let gen2 = state.lock_power.lock_generation
+        state.lock_power.lock_drawn_generation = 0
+        dispatch_line(mut state, 0, "{\"type\":\"session.lock.drawn\",\"generation\":$gen2}")
+        assert state.lock_power.lock_drawn_generation == gen2
+    }
+}
+
+test "control_socket session unlock requires explicit generation and zeroizes secret" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+
+        // Unlocked session drops unlock attempts rather than queueing passwords.
+        dispatch_line(mut state, 1, "{\"type\":\"session.unlock\",\"generation\":0,\"password\":\"***\"}")
+        assert state.pending_unlock.is_none()
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+
+        state.lock_session_now()
+        let gen = state.lock_power.lock_generation
+
+        // Missing generation is refused and never parked in pending_unlock.
+        dispatch_line(mut state, 1, "{\"type\":\"session.unlock\",\"password\":\"***\"}")
+        assert state.pending_unlock.is_none()
+        let mlines = take_test_ipc_lines(mut state, 1)
+        assert mlines.len() == 1
+        assert mlines[0].contains("\"error\"")
+
+        // Stale generation is dropped before touching PAM.
+        dispatch_line(mut state, 1, "{\"type\":\"session.unlock\",\"generation\":${gen + 1},\"password\":\"***\"}")
+        assert state.pending_unlock.is_none()
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+
+        // Missing password or wrong-typed generation is refused cleanly.
+        dispatch_line(mut state, 1, "{\"type\":\"session.unlock\",\"generation\":$gen}")
+        assert take_test_ipc_lines(mut state, 1).len() == 1
+        dispatch_line(mut state, 1, "{\"type\":\"session.unlock\",\"generation\":\"x\",\"password\":\"***\"}")
+        assert take_test_ipc_lines(mut state, 1).len() == 1
+        assert state.pending_unlock.is_none()
+
+        // Secret decoding unescapes into a redacted Secret and zeroizes cleanly.
+        let raw_pw = std.bytes.of_str("\"pa\\\"ss\\n\\t\\u0041\"")
+        let opt = password_secret_from_json_string(raw_pw.view_of())
+        assert opt is .Some(_)
+        let secret = match opt { .Some(v) => v, .None => artery_ipc.Secret.new("") }
+        assert secret.expose() == "pa\"ss\n\tA"
+        assert std.text.show(secret) == "<secret>"
+        secret.zeroize()
+        assert secret.expose().is_empty()
+
+        let raw_bad = std.bytes.of_str("123")
+        assert password_secret_from_json_string(raw_bad.view_of()).is_none()
+
+        // std.text.zeroize wipes an owned str buffer and clears its length.
+        let tmp = std.text.repeat("s3cr3t", 4)
+        std.text.zeroize(mut tmp)
+        assert tmp.is_empty()
+    }
+}
+
+test "control_socket session save enforces size cap and keeps previous layout" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+
+        let w1 = std.json.Writer.new()
+        w1.begin_object()
+        w1.field_str("type", "session.save")
+        w1.field_str("state", "{\"version\":1,\"probe\":42}")
+        w1.end_object()
+        dispatch_line(mut state, 1, w1.finish())
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        assert (state.saved_session ?? "") == "{\"version\":1,\"probe\":42}"
+
+        // A valid version-1 object just over the 1 MiB cap is refused before storage.
+        let big_b = std.bytes.Bytes.new()
+        big_b.push_str("{\"version\":1,\"pad\":\"")
+        big_b.push_str(std.text.repeat("x", MAX_SESSION_SAVE_BYTES))
+        big_b.push_str("\"}")
+        let big_state = big_b.to_str()?
+        assert big_state.len() > MAX_SESSION_SAVE_BYTES
+        let w2 = std.json.Writer.new()
+        w2.begin_object()
+        w2.field_str("type", "session.save")
+        w2.field_str("state", big_state)
+        w2.end_object()
+        dispatch_line(mut state, 1, w2.finish())
+        let elines = take_test_ipc_lines(mut state, 1)
+        assert elines.len() == 1
+        assert elines[0].contains("\"error\"")
+        assert elines[0].contains("maximum size")
+        assert (state.saved_session ?? "") == "{\"version\":1,\"probe\":42}"
+
+        // Subsequent normal save still succeeds.
+        let w3 = std.json.Writer.new()
+        w3.begin_object()
+        w3.field_str("type", "session.save")
+        w3.field_str("state", "{\"version\":1,\"probe\":43}")
+        w3.end_object()
+        dispatch_line(mut state, 1, w3.finish())
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        assert (state.saved_session ?? "").contains("43")
+    }
+}
+
+test "control_socket clipboard forget honors optional id instead of wiping all" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, false)
+        add_test_ipc_client(mut state, 2, false, false)
+        state.clipboard_history_json = "{\"type\":\"clipboard.history\",\"entries\":[{\"id\":1,\"text\":\"one\"},{\"id\":2,\"text\":\"two\"},{\"id\":3,\"text\":\"three\"}]}"
+
+        // Untrusted clients still cannot mutate clipboard history.
+        dispatch_line(mut state, 2, "{\"type\":\"clipboard.forget\",\"id\":2}")
+        assert !state.pending_clip_forget
+        assert state.clipboard_history_json.contains("two")
+        assert take_test_ipc_lines(mut state, 2).len() == 1
+
+        // Forgetting one id leaves the other entries intact and queues no full wipe.
+        dispatch_line(mut state, 1, "{\"type\":\"clipboard.forget\",\"id\":2}")
+        assert !state.pending_clip_forget
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        let parsed1 = std.json.Value.parse(state.clipboard_history_json)?
+        let entries1 = parsed1.get("entries")?
+        assert entries1.len() == 2
+        assert !state.clipboard_history_json.contains("two")
+        assert state.clipboard_history_json.contains("one")
+        assert state.clipboard_history_json.contains("three")
+
+        // Unknown id leaves remaining entries intact.
+        dispatch_line(mut state, 1, "{\"type\":\"clipboard.forget\",\"id\":999}")
+        assert !state.pending_clip_forget
+        assert state.clipboard_history_json.contains("one")
+        assert state.clipboard_history_json.contains("three")
+
+        // Omitted id still forgets everything.
+        dispatch_line(mut state, 1, "{\"type\":\"clipboard.forget\"}")
+        assert state.pending_clip_forget
+        let parsed2 = std.json.Value.parse(state.clipboard_history_json)?
+        let entries2 = parsed2.get("entries")?
+        assert entries2.len() == 0
+    }
+}
+
+test "control_socket flush_client uses read offset partial writes and never kills on EINTR/EAGAIN" {
+    provide { artery.sys.ArterySys } {
+        // EINTR (4) and EAGAIN (11) are retryable; EBADF (9), EIO (5), EPIPE (32), ECONNRESET (104) are fatal.
+        assert is_retryable_io_errno(4)
+        assert is_retryable_io_errno(11)
+        assert !is_retryable_io_errno(9)
+        assert !is_retryable_io_errno(5)
+        assert !is_retryable_io_errno(32)
+        assert !is_retryable_io_errno(104)
+
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[0], 1i32) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[1], 1i32) == 0i32
+
+        let server = IpcServer.new()
+        server.clients.push(IpcClient { id: 1, fd: fds[0] })
+        let payload = std.bytes.Bytes.new()
+        payload.resize(2_097_152, 'a')
+        server.clients[0].tx_buf.push_bytes(payload.view_of())
+
+        // Drain via small reads first so partial writes advance tx_off and cross compaction threshold.
+        let received = std.bytes.Bytes.new()
+        let scratch: [u8; 65536] = [0u8; 65536]
+        let rounds: u64 = 0
+        while server.has_pending_tx() && rounds < 100_000 {
+            rounds += 1
+            server.flush_client(0, 1_000 + rounds)
+            assert server.clients[0].tx_off <= server.clients[0].tx_buf.len()
+            let cap: u64 = if rounds < 400 { 64u64 } else { 65_536u64 }
+            let r = artery.sys.ArterySys.fd_read(fds[1], mut scratch, cap)
+            if r > 0 {
+                received.push_bytes(scratch[0..r.to_u64()])
+            }
+        }
+        assert !server.has_pending_tx()
+        assert !server.clients[0].dead
+        assert server.clients[0].tx_off == 0
+        assert server.clients[0].tx_buf.is_empty()
+        // Drain bytes still in flight inside the kernel socketpair buffer.
+        loop {
+            let r = artery.sys.ArterySys.fd_read(fds[1], mut scratch, 65_536u64)
+            if r <= 0 { break }
+            received.push_bytes(scratch[0..r.to_u64()])
+        }
+        assert received.len() == payload.len()
+        let rv = received.view_of()
+        let pv = payload.view_of()
+        let mismatches: u64 = 0
+        for k in 0..pv.len() {
+            if rv[k] != pv[k] { mismatches += 1 }
+        }
+        assert mismatches == 0
+        let _ = artery.sys.ArterySys.fd_close(fds[0])
+        let _ = artery.sys.ArterySys.fd_close(fds[1])
+
+        // Saturate socket send buffer to force EAGAIN on flush: client must stay alive within stall window,
+        // then be marked dead once stuck past STUCK_TIMEOUT_MS with > MAX_BACKLOG pending.
+        let sfds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut sfds) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(sfds[0], 1i32) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(sfds[1], 1i32) == 0i32
+        let s2 = IpcServer.new()
+        s2.clients.push(IpcClient { id: 1, fd: sfds[0] })
+        let big = std.bytes.Bytes.new()
+        big.resize(8_388_608, 'b')
+        s2.clients[0].tx_buf.push_bytes(big.view_of())
+        for i in 0..64 {
+            s2.flush_client(0, 5_000 + i)
+        }
+        assert !s2.clients[0].dead
+        let t0 = s2.clients[0].stalled_since_ms ?? 5_000
+        s2.flush_client(0, t0 + STUCK_TIMEOUT_MS + 1)
+        assert s2.clients[0].dead
+        s2.flush_and_reap(t0 + STUCK_TIMEOUT_MS + 2)
+        assert s2.clients.is_empty()
+        let _ = artery.sys.ArterySys.fd_close(sfds[1])
+
+        // Fatal write error (EBADF on invalid fd) marks client dead and flush_and_reap drops it.
+        let s3 = IpcServer.new()
+        s3.clients.push(IpcClient { id: 9, fd: -1 })
+        s3.send_to(9, "{\"type\":\"ok\"}")
+        s3.flush_client(0, 0)
+        assert s3.clients[0].dead
+        s3.flush_and_reap(1)
+        assert s3.clients.is_empty()
+    }
+}
+
+test "control_socket accept_and_read marks fatal read errors dead and reaps closed fds" {
+    provide { artery.sys.ArterySys } {
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[0], 1i32) == 0i32
+        assert artery.sys.ArterySys.fd_set_nonblock(fds[1], 1i32) == 0i32
+
+        let server = IpcServer.new()
+        server.clients.push(IpcClient { id: 1, fd: fds[0] })
+
+        // Empty nonblocking socket -> EAGAIN -> must NOT mark dead.
+        assert server.accept_and_read(0).is_empty()
+        assert !server.clients[0].dead
+
+        // Normal framed line still works alongside a client with a fatal EBADF read error.
+        let msg = std.bytes.of_str("ping\n")
+        assert artery.sys.ArterySys.fd_write(fds[1], msg.view_of(), msg.len()) == 5i64
+        server.clients.push(IpcClient { id: 2, fd: -1 })
+        let lines = server.accept_and_read(0)
+        assert lines.len() == 1
+        assert lines[0].0 == 1
+        assert lines[0].1 == "ping"
+        assert !server.clients[0].dead
+        assert server.clients[1].dead
+
+        // EOF (read returns 0) marks the peer dead too, and reap closes remaining live fds of dead clients.
+        let _ = artery.sys.ArterySys.fd_close(fds[1])
+        assert server.accept_and_read(0).is_empty()
+        assert server.clients[0].dead
+
+        let pfd: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.pipe(mut pfd) == 0i32
+        let rfd = pfd[0]
+        let wfd = pfd[1]
+        server.clients.push(IpcClient { id: 3, fd: rfd, dead: true })
+        server.flush_and_reap(0)
+        assert server.clients.is_empty()
+        let probe: [u8; 16] = [0u8; 16]
+        assert artery.sys.ArterySys.fd_read(rfd, mut probe, 16u64) == -9i64
+        let _ = artery.sys.ArterySys.fd_close(wfd)
+    }
+}
+
+test "control_socket backlog caps bound memory and reap dead clients before MAX_CLIENTS" {
+    provide { artery.sys.ArterySys } {
+        assert HARD_BACKLOG <= 4_194_304
+        assert HARD_BACKLOG * MAX_CLIENTS <= 268_435_456
+        assert MAX_TOTAL_TX_BACKLOG <= 67_108_864
+        assert MAX_TOTAL_TX_BACKLOG < HARD_BACKLOG * MAX_CLIENTS * 4
+
+        // Overflow-safe pure cap arithmetic.
+        assert tx_within_per_client(HARD_BACKLOG - 10, 10)
+        assert !tx_within_per_client(HARD_BACKLOG - 9, 10)
+        assert !tx_within_per_client(18_446_744_073_709_551_615u64, 2)
+        assert tx_within_aggregate(MAX_TOTAL_TX_BACKLOG - 10, 10)
+        assert !tx_within_aggregate(MAX_TOTAL_TX_BACKLOG - 9, 10)
+        assert !tx_within_aggregate(18_446_744_073_709_551_615u64, 100)
+
+        // Per-client HARD_BACKLOG check uses unsent bytes (tx_buf.len() - tx_off).
+        let s = IpcServer.new()
+        s.clients.push(IpcClient { id: 1, fd: -1 })
+        s.clients[0].tx_buf.resize(HARD_BACKLOG, 'x')
+        s.send_to(1, "ab")
+        assert s.clients[0].dead
+
+        let s_off = IpcServer.new()
+        s_off.clients.push(IpcClient { id: 1, fd: -1 })
+        s_off.clients[0].tx_buf.resize(HARD_BACKLOG, 'x')
+        s_off.clients[0].tx_off = HARD_BACKLOG - 10
+        s_off.send_to(1, "hello")
+        assert !s_off.clients[0].dead
+        assert client_tx_pending(s_off.clients[0]) == 16
+        s_off.clients[0].tx_off = s_off.clients[0].tx_buf.len()
+        assert !s_off.has_pending_tx()
+        assert s_off.is_client_trusted(0)
+
+        // Aggregate ceiling refuses additional queueing without killing low-backlog clients.
+        let agg = IpcServer.new()
+        let chunk: u64 = MAX_BACKLOG - 76 // just below MAX_BACKLOG, well below HARD_BACKLOG
+        for i in 0..69u64 {
+            agg.clients.push(IpcClient { id: i + 1, fd: -1 })
+            agg.clients[i].tx_buf.resize(chunk, 'q')
+        }
+        agg.clients.push(IpcClient { id: 100, fd: -1 })
+        agg.clients[69].tx_buf.push_str("abc")
+        assert total_pending_tx(agg) > MAX_TOTAL_TX_BACKLOG
+        let before_small = agg.clients[69].tx_buf.len()
+        agg.broadcast("{\"type\":\"tick\"}", false)
+        assert agg.clients[69].tx_buf.len() == before_small
+        assert !agg.clients[69].dead
+        assert total_pending_tx(agg) == 69u64 * chunk + before_small
+        agg.clients.clear()
+
+        // MAX_CLIENTS full of dead entries: accept_pending reaps them first and accepts a live client.
+        let path = "/tmp/art-ipc-cap-${artery.sys.ArterySys.monotonic_ns()}.sock"
+        let srv = IpcServer.new()
+        let lr = srv.listen(path)
+        assert lr is .Ok(_)
+        for i in 0..MAX_CLIENTS {
+            srv.clients.push(IpcClient { id: 10_000 + i, fd: -1, dead: true })
+        }
+        assert srv.clients.len() == MAX_CLIENTS
+        let cfd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd >= 0
+        srv.accept_pending()
+        assert srv.clients.len() == 1
+        assert !srv.clients[0].dead
+        assert srv.clients[0].fd >= 0
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        srv.shutdown()
+    }
+}
+
+test "control_socket accept_and_read fd_poll wakes on listen client and HUP without 16ms sleep" {
+    provide { artery.sys.ArterySys } {
+        let path = "/tmp/art-ipc-poll-${artery.sys.ArterySys.monotonic_ns()}.sock"
+        let srv = IpcServer.new()
+        let lr = srv.listen(path)
+        assert lr is .Ok(_)
+
+        // No events: bounded timeout elapses via fd_poll, no 16ms sleep chunks needed.
+        let t0 = artery.sys.ArterySys.monotonic_ns()
+        let l0 = srv.accept_and_read(30)
+        let elapsed0 = (artery.sys.ArterySys.monotonic_ns() - t0) / 1_000_000
+        assert l0.is_empty()
+        assert elapsed0 >= 20
+        assert elapsed0 < 1_000
+
+        // Incoming connection on listen_fd wakes immediately (well under timeout).
+        let cfd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd >= 0
+        let t1 = artery.sys.ArterySys.monotonic_ns()
+        let _ = srv.accept_and_read(1_000)
+        let elapsed1 = (artery.sys.ArterySys.monotonic_ns() - t1) / 1_000_000
+        assert srv.clients.len() == 1
+        assert elapsed1 < 300
+
+        // Partial then complete lines from an already-connected client (listen_fd itself is idle).
+        let m1 = std.bytes.of_str("part")
+        assert artery.sys.ArterySys.fd_write(cfd, m1.view_of(), m1.len()) == 4i64
+        assert srv.accept_and_read(25).is_empty()
+        let m2 = std.bytes.of_str("ial\nnext\n")
+        assert artery.sys.ArterySys.fd_write(cfd, m2.view_of(), m2.len()) == 9i64
+        let lines = srv.accept_and_read(500)
+        assert lines.len() == 2
+        assert lines[0].1 == "partial"
+        assert lines[1].1 == "next"
+
+        // Pending server->client TX makes POLLOUT readiness immediate rather than burning timeout.
+        srv.send_to(srv.clients[0].id, "{\"type\":\"pong\"}")
+        assert srv.has_pending_tx()
+        let t2 = artery.sys.ArterySys.monotonic_ns()
+        let _ = srv.accept_and_read(1_000)
+        let elapsed2 = (artery.sys.ArterySys.monotonic_ns() - t2) / 1_000_000
+        assert elapsed2 < 100
+        srv.flush_and_reap(artery.sys.ArterySys.monotonic_ns() / 1_000_000)
+        assert !srv.has_pending_tx()
+        assert artery.sys.ArterySys.fd_poll(cfd, artery.sys.POLL_IN, 500) > 0
+
+        // Client close produces POLLHUP/POLLIN on client fd (listen_fd idle) -> EOF -> dead -> reaped.
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        let t3 = artery.sys.ArterySys.monotonic_ns()
+        let l3 = srv.accept_and_read(500)
+        let elapsed3 = (artery.sys.ArterySys.monotonic_ns() - t3) / 1_000_000
+        assert l3.is_empty()
+        assert elapsed3 < 300
+        assert srv.clients[0].dead
+        srv.flush_and_reap(0)
+        assert srv.clients.is_empty()
+        srv.shutdown()
+    }
+}
+
+test "control_socket cursor.warp rejects non-finite coordinates" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, false)
+
+        assert !cursor_coords_invalid(123.5, 45.25)
+        assert cursor_coords_invalid(std.f64.INFINITY, 10.0)
+        assert cursor_coords_invalid(10.0, std.f64.NEG_INFINITY)
+        assert cursor_coords_invalid(std.f64.NAN, 10.0)
+        assert cursor_coords_invalid(10.0, std.f64.NAN)
+        assert cursor_coords_invalid(std.f64.NEG_INFINITY, std.f64.INFINITY)
+
+        // Overflowing JSON exponents decode as invalid/non-finite and are refused.
+        dispatch_line(mut state, 1, "{\"type\":\"cursor.warp\",\"x\":1e400,\"y\":10}")
+        dispatch_line(mut state, 1, "{\"type\":\"cursor.warp\",\"x\":10,\"y\":-1e400}")
+        dispatch_line(mut state, 1, "{\"type\":\"cursor.warp\",\"x\":-1e400,\"y\":1e400}")
+        let lines = take_test_ipc_lines(mut state, 1)
+        assert lines.len() == 3
+        assert lines[0].contains("\"error\"")
+        assert lines[1].contains("\"error\"")
+        assert lines[2].contains("\"error\"")
+        assert state.input.pointer_x == 0.0
+        assert state.input.pointer_y == 0.0
+
+        // Finite coordinates still move the pointer normally.
+        dispatch_line(mut state, 1, "{\"type\":\"cursor.warp\",\"x\":123.5,\"y\":45.25}")
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        assert state.input.pointer_x == 123.5
+        assert state.input.pointer_y == 45.25
+    }
+}
+
+test "control_socket input.config rejects non-finite floats and clamps integer fields" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+
+        // +Inf / -Inf / NaN must not overwrite existing finite settings.
+        assert clamped_accel_speed(std.f64.INFINITY).is_none()
+        assert clamped_accel_speed(std.f64.NEG_INFINITY).is_none()
+        assert clamped_accel_speed(std.f64.NAN).is_none()
+        assert (clamped_accel_speed(0.25) ?? -99.0) == 0.25
+        assert (clamped_accel_speed(5.0) ?? -99.0) == 1.0
+        assert (clamped_accel_speed(-5.0) ?? -99.0) == -1.0
+        assert valid_scroll_factor(std.f64.INFINITY).is_none()
+        assert valid_scroll_factor(std.f64.NEG_INFINITY).is_none()
+        assert valid_scroll_factor(std.f64.NAN).is_none()
+        assert valid_scroll_factor(0.0).is_none()
+        assert valid_scroll_factor(-1.0).is_none()
+        assert (valid_scroll_factor(2.5) ?? -99.0) == 2.5
+
+        state.input_config.accel_speed = .Some(0.25)
+        state.input_config.scroll_factor = .Some(1.5)
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"accel_speed\":1e400,\"scroll_factor\":1e400}")
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"accel_speed\":-1e400,\"scroll_factor\":-1e400}")
+        assert (state.input_config.accel_speed ?? -99.0) == 0.25
+        assert (state.input_config.scroll_factor ?? -99.0) == 1.5
+
+        // Finite values still clamp/store normally; non-positive scroll_factor stays ignored.
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"accel_speed\":5.0,\"scroll_factor\":2.5}")
+        assert (state.input_config.accel_speed ?? -99.0) == 1.0
+        assert (state.input_config.scroll_factor ?? -99.0) == 2.5
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"scroll_factor\":0.0}")
+        assert (state.input_config.scroll_factor ?? -99.0) == 2.5
+
+        // Wide i64 repeat_rate/repeat_delay clamp to [0, i32::MAX] instead of wrapping.
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"repeat_rate\":4294967296,\"repeat_delay\":-5}")
+        assert (state.input_config.repeat_rate ?? -1) == 2_147_483_647
+        assert (state.config.keyboard.repeat_rate ?? -1) == 2_147_483_647
+        assert (state.input_config.repeat_delay ?? -1) == 0
+        assert (state.config.keyboard.repeat_delay ?? -1) == 0
+
+        dispatch_line(mut state, 1, "{\"type\":\"input.config\",\"repeat_rate\":-1,\"repeat_delay\":2147483648}")
+        assert (state.input_config.repeat_rate ?? -1) == 0
+        assert (state.config.keyboard.repeat_rate ?? -1) == 0
+        assert (state.input_config.repeat_delay ?? -1) == 2_147_483_647
+        assert (state.config.keyboard.repeat_delay ?? -1) == 2_147_483_647
+
+        assert clamp_nonneg_i32(9_223_372_036_854_775_807i64) == 2_147_483_647
+        assert clamp_nonneg_i32(-9_223_372_036_854_775_808i64) == 0
+    }
+}
+
+test "control_socket bind.add rejects control characters tabs newlines and oversized chords" {
+    provide { artery.sys.ArterySys } {
+        assert validate_bind_chord("Mod4+Shift+Return")
+        assert !validate_bind_chord("")
+        assert !validate_bind_chord("Mod4+Return ")
+        assert !validate_bind_chord(" Mod4+Return")
+        assert !validate_bind_chord("Mod4+ Ret")
+        assert !validate_bind_chord("Mod4+\tReturn")
+        assert !validate_bind_chord("Mod4+\nReturn")
+        assert !validate_bind_chord("Mod4+\rReturn")
+        let oversized = std.text.repeat("A", MAX_BIND_CHORD_LEN + 1)
+        assert !validate_bind_chord(oversized)
+        let max_chord = std.text.repeat("A", MAX_BIND_CHORD_LEN)
+        assert validate_bind_chord(max_chord)
+
+        let del = std.bytes.Bytes.new()
+        del.push_str("Mod4+")
+        del.push_byte(0x7f)
+        del.push_str("Return")
+        assert !validate_bind_chord(del.to_str()?)
+
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        let before = state.config.binds.len()
+
+        let wt = std.json.Writer.new()
+        wt.begin_object()
+        wt.field_str("type", "bind.add")
+        wt.field_str("chord", "Mod4+\tReturn")
+        wt.field_str("action", "exec foot")
+        wt.end_object()
+        dispatch_line(mut state, 1, wt.finish())
+        let tlines = take_test_ipc_lines(mut state, 1)
+        assert tlines.len() == 1
+        assert tlines[0].contains("invalid chord")
+        assert state.config.binds.len() == before
+
+        let wn = std.json.Writer.new()
+        wn.begin_object()
+        wn.field_str("type", "bind.add")
+        wn.field_str("chord", "Mod4+\nReturn")
+        wn.field_str("action", "exec foot")
+        wn.end_object()
+        dispatch_line(mut state, 1, wn.finish())
+        let nlines = take_test_ipc_lines(mut state, 1)
+        assert nlines.len() == 1
+        assert nlines[0].contains("invalid chord")
+        assert state.config.binds.len() == before
+
+        let wo = std.json.Writer.new()
+        wo.begin_object()
+        wo.field_str("type", "bind.add")
+        wo.field_str("chord", oversized)
+        wo.field_str("action", "exec foot")
+        wo.end_object()
+        dispatch_line(mut state, 1, wo.finish())
+        let olines = take_test_ipc_lines(mut state, 1)
+        assert olines.len() == 1
+        assert olines[0].contains("invalid chord")
+        assert state.config.binds.len() == before
+
+        // Valid chord still registers/replaces.
+        dispatch_line(mut state, 1, "{\"type\":\"bind.add\",\"chord\":\"Mod4+Shift+Return\",\"action\":\"exec foot\"}")
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        assert state.config.binds.len() == before + 1
+    }
+}
+
+test "control_socket status.volume clamps wide delta before narrowing" {
+    provide { artery.sys.ArterySys } {
+        assert clamp_i64_to_i32(9_223_372_036_854_775_807i64) == 2_147_483_647
+        assert clamp_i64_to_i32(-9_223_372_036_854_775_808i64) == -2_147_483_648
+        assert clamp_i64_to_i32(4_294_967_296i64) == 2_147_483_647
+        assert clamp_i64_to_i32(-4_294_967_296i64) == -2_147_483_648
+        assert clamp_i64_to_i32(42) == 42
+        assert clamp_i64_to_i32(-42) == -42
+        assert clamp_i64_to_i32(0) == 0
+
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        // In-range deltas still reach the handler cleanly.
+        dispatch_line(mut state, 1, "{\"type\":\"status.volume\",\"target\":\"sink\",\"delta\":42}")
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        dispatch_line(mut state, 1, "{\"type\":\"status.volume\",\"target\":\"sink\",\"delta\":-42}")
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+    }
+}
+
+test "control_socket launcher rejects traversal non-desktop ids and NUL query filters" {
+    provide { artery.sys.ArterySys } {
+        assert valid_desktop_app_id("foo.desktop")
+        assert valid_desktop_app_id("org.example.App.desktop")
+        for bad_id in [
+            "",
+            ".desktop",
+            "foo",
+            "foo.txt",
+            "foo.desktop.txt",
+            "../../evil.desktop",
+            "../evil.desktop",
+            "sub/app.desktop",
+            "a\\b.desktop",
+            "foo..desktop",
+            "..foo.desktop",
+            "foo.desktop..",
+            "foo\0bar.desktop",
+            "foo\nbar.desktop",
+        ] {
+            assert !valid_desktop_app_id(bad_id)
+        }
+
+        assert launcher_scan_json_len(-1, 1024) == 0u64
+        assert launcher_scan_json_len(0, 1024) == 0u64
+        assert launcher_scan_json_len(10, 1024) == 10u64
+        assert launcher_scan_json_len(1024, 1024) == 1024u64
+        assert launcher_scan_json_len(1025, 1024) == 0u64
+        assert launcher_scan_json_len(2_147_483_647, 524_288) == 0u64
+
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        state.launcher_gen = 7
+
+        let wnul = std.json.Writer.new()
+        wnul.begin_object()
+        wnul.field_str("type", "launcher.launch")
+        wnul.field_str("id", "foo\0bar.desktop")
+        wnul.field_u64("generation", 7)
+        wnul.end_object()
+
+        let wid = std.json.Writer.new()
+        wid.begin_object()
+        wid.field_str("type", "launcher.launch")
+        wid.field_str("id", "evil..name.desktop")
+        wid.field_u64("generation", 7)
+        wid.end_object()
+
+        for bad_line in [
+            wnul.finish(),
+            wid.finish(),
+            "{\"type\":\"launcher.launch\",\"id\":\"foo\",\"generation\":7}",
+            "{\"type\":\"launcher.launch\",\"id\":\"foo.conf\",\"generation\":7}",
+            "{\"type\":\"launcher.launch\",\"id\":\"..desktop\",\"generation\":7}",
+        ] {
+            dispatch_line(mut state, 1, bad_line)
+            let lines = take_test_ipc_lines(mut state, 1)
+            assert lines.len() == 1
+            assert lines[0].contains("no such application")
+        }
+        assert state.launcher_gen == 7u64
+
+        let wq = std.json.Writer.new()
+        wq.begin_object()
+        wq.field_str("type", "launcher.query")
+        wq.field_str("filter", "firefox\0")
+        wq.end_object()
+        dispatch_line(mut state, 1, wq.finish())
+        let qlines = take_test_ipc_lines(mut state, 1)
+        assert qlines.len() == 1
+        assert qlines[0].contains("launcher.query")
+        assert qlines[0].contains("NUL")
+        assert !qlines[0].contains("launcher.list")
+        assert state.launcher_gen == 7u64
+
+        // Non-NUL filters still scan and emit launcher.list with bumped generation.
+        dispatch_line(mut state, 1, "{\"type\":\"launcher.query\",\"filter\":\"zz-no-such-app-7f3a91c2\"}")
+        let ok_lines = take_test_ipc_lines(mut state, 1)
+        assert ok_lines.len() == 1
+        assert ok_lines[0].contains("\"type\":\"launcher.list\"")
+        assert ok_lines[0].contains("\"generation\":8")
+        assert state.launcher_gen == 8u64
+    }
+}
+
+test "control_socket peer uid must equal euid and shell requires matching exe" {
+    provide { artery.sys.ArterySys } {
+        let uid: u32 = 1000u32
+        let other_uid: u32 = 1001u32
+        let shell_exe: Option<str> = .Some("/usr/bin/artery-shell-gtk")
+        let self_exe: Option<str> = .Some("/usr/bin/artery")
+
+        // Cross-UID peers are rejected outright even when PID and exe match shell or self.
+        let cross = classify_peer(other_uid, uid, 4242, 4242, shell_exe, shell_exe, self_exe, self_exe)
+        assert !cross.accept
+        assert !cross.trusted
+        assert !cross.is_shell
+        assert !cross.pin_shell_exe
+        let cross_self = classify_peer(other_uid, uid, 9000, 4242, self_exe, .None, self_exe, .None)
+        assert !cross_self.accept
+        assert !cross_self.trusted
+
+        // Same-UID shell with matching pinned exe is shell + trusted without re-pinning.
+        let ok_shell = classify_peer(uid, uid, 4242, 4242, shell_exe, shell_exe, self_exe, .None)
+        assert ok_shell.accept
+        assert ok_shell.trusted
+        assert ok_shell.is_shell
+        assert !ok_shell.pin_shell_exe
+
+        // PID reuse by a different executable must NOT yield shell or trust.
+        let reused_other = classify_peer(uid, uid, 4242, 4242, .Some("/usr/bin/impostor"), shell_exe, self_exe, .None)
+        assert reused_other.accept
+        assert !reused_other.is_shell
+        assert !reused_other.trusted
+        assert !reused_other.pin_shell_exe
+
+        // Unreadable exe (exited/zombie process) must NOT yield shell status.
+        let dead_exe = classify_peer(uid, uid, 4242, 4242, .None, .None, self_exe, .None)
+        assert dead_exe.accept
+        assert !dead_exe.is_shell
+        assert !dead_exe.trusted
+        assert !dead_exe.pin_shell_exe
+
+        // First shell connection for a new shell_pid pins its exe; afterwards mismatches fail.
+        let first_pin = classify_peer(uid, uid, 4242, 4242, shell_exe, .None, self_exe, .None)
+        assert first_pin.is_shell
+        assert first_pin.pin_shell_exe
+
+        // Stale / unset shell_pid never matches a shell client.
+        assert !classify_peer(uid, uid, 4242, -1, shell_exe, shell_exe, .None, .None).is_shell
+        assert !classify_peer(uid, uid, 4242, 0, shell_exe, shell_exe, .None, .None).is_shell
+        assert !classify_peer(uid, uid, 4243, 4242, shell_exe, shell_exe, .None, .None).is_shell
+
+        // Same-UID self_exe trust still works for non-shell clients.
+        let trusted_self = classify_peer(uid, uid, 5000, 4242, self_exe, .None, self_exe, .None)
+        assert trusted_self.accept
+        assert trusted_self.trusted
+        assert !trusted_self.is_shell
+
+        // Liveness staleness predicate: dead/zombie exe or changed pinned exe -> stale.
+        assert shell_liveness_stale(.None, shell_exe, true)
+        assert shell_liveness_stale(.None, .None, false)
+        assert shell_liveness_stale(.Some("/usr/bin/impostor"), shell_exe, true)
+        assert !shell_liveness_stale(shell_exe, shell_exe, true)
+        assert !shell_liveness_stale(shell_exe, shell_exe, false)
+
+        assert shell_exe_matches(shell_exe, "/usr/bin/artery-shell-gtk")
+        assert !shell_exe_matches(.None, "/usr/bin/artery-shell-gtk")
+        assert !shell_exe_matches(shell_exe, "")
+        assert !shell_exe_matches(.Some(""), "")
+    }
+}
+
+test "control_socket shell_pid clears on disconnect and refuses reused PID mismatch" {
+    provide { artery.sys.ArterySys } {
+        let path = "/tmp/art-ipc-shellpid-${artery.sys.ArterySys.monotonic_ns()}.sock"
+        let srv = IpcServer.new()
+        assert srv.listen(path) is .Ok(_)
+        let my_pid = artery.sys.ArterySys.getpid()
+        let self_exe = artery.sys.read_self_exe()
+        assert self_exe is .Some(_)
+
+        // Shell process connects: pid + uid match and exe gets pinned for shell_pid.
+        srv.shell_pid = my_pid
+        srv.shell_exe = .None
+        srv.shell_exe_pid = -1
+        let cfd1 = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd1 >= 0
+        srv.accept_pending()
+        assert srv.clients.len() == 1
+        let shell_id = srv.clients[0].id
+        assert srv.clients[0].pid == my_pid
+        assert srv.is_client_shell(shell_id)
+        assert srv.is_client_trusted(shell_id)
+        assert srv.shell_exe_pid == my_pid
+        match (srv.shell_exe, self_exe) {
+            (.Some(a), .Some(b)) => assert a == b
+            _ => assert false
+        }
+
+        // Shell disconnect (EOF) + reap must clear stale shell_pid and its pinned exe.
+        let _ = artery.sys.ArterySys.fd_close(cfd1)
+        let _ = srv.accept_and_read(0)
+        srv.flush_and_reap(0)
+        assert srv.clients.is_empty()
+        assert srv.shell_pid == -1
+        assert srv.shell_exe is .None
+        assert srv.shell_exe_pid == -1
+
+        // A subsequent client at the same PID is NOT shell once shell_pid was cleared.
+        let cfd2 = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd2 >= 0
+        srv.accept_pending()
+        assert srv.clients.len() == 1
+        assert !srv.is_client_shell(srv.clients[0].id)
+        let _ = artery.sys.ArterySys.fd_close(cfd2)
+        let _ = srv.accept_and_read(0)
+        srv.flush_and_reap(0)
+        assert srv.clients.is_empty()
+
+        // Pinned exe mismatch on a still-set shell_pid (PID already reused) clears shell_pid
+        // before classifying the new client, even when matches_self is disabled.
+        srv.self_exe = .None
+        srv.shell_pid = my_pid
+        srv.shell_exe = .Some("/nonexistent/original-shell-binary")
+        srv.shell_exe_pid = my_pid
+        let cfd3 = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd3 >= 0
+        srv.accept_pending()
+        assert srv.shell_pid == -1
+        assert srv.clients.len() == 1
+        assert !srv.is_client_shell(srv.clients[0].id)
+        assert !srv.is_client_trusted(srv.clients[0].id)
+        let _ = artery.sys.ArterySys.fd_close(cfd3)
+        let _ = srv.accept_and_read(0)
+        srv.flush_and_reap(0)
+
+        // Stale shell_pid pointing to a non-existent PID is cleared on accept_pending too.
+        let missing_pid: i32 = for cand in 3_000_000..4_194_300 {
+            if artery.sys.read_peer_exe(cand.to_i32()) is .None { break cand.to_i32() }
+        } else { -1 }
+        assert missing_pid > 0
+        srv.shell_pid = missing_pid
+        srv.shell_exe = .None
+        srv.shell_exe_pid = missing_pid
+        let cfd4 = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unix_connect(cp, 0i32) }
+        assert cfd4 >= 0
+        srv.accept_pending()
+        assert srv.shell_pid == -1
+        assert srv.clients.len() == 1
+        assert !srv.is_client_shell(srv.clients[0].id)
+        let _ = artery.sys.ArterySys.fd_close(cfd4)
+
+        srv.shutdown()
     }
 }

@@ -28,13 +28,13 @@
  * bug rather than an ugly animation:
  *
  * **Nothing measured may be transformed.** A window frame, a `.viewport` hole,
- * an overview thumbnail, the strip, and any element handed to setOverlay are
+ * the strip, and any element handed to setOverlay are
  * read back with getBoundingClientRect and sent to the compositor. A transform
  * on one of those — or on any of their ancestors — is not a visual effect, it
  * is a stream of new geometry for every client on the screen, for as long as
  * the animation runs. Where an entrance is wanted on something measured, it
  * fades: opacity moves no rectangle. The same reasoning is written out at
- * `overview-in` and `.screencast-dialog` in shell.css.
+ * `.screencast-dialog` in shell.css.
  *
  * **Nothing repeats forever.** Every frame the shell paints is a composited
  * frame for the whole desktop, so an idling loop — a pulsing dot, a drifting
@@ -413,12 +413,10 @@ function runMotion(leaf, sample, done) {
     return false;
   }
   if (leaf.spring) {
-    vpdbg('motion', { ms, spring: true });
     runSpring(leaf.spring, sample, done);
     return true;
   }
   const duration = ms / 1000;
-  vpdbg('motion', { ms, spring: false });
   const curve = leafCurve(leaf);
   let started = null;
   let frames = 0;
@@ -428,7 +426,6 @@ function runMotion(leaf, sample, done) {
     sample(easeValue(curve, t));
     if (t < 1 && ++frames < MOTION_FRAME_CAP) requestAnimationFrame(step);
     else {
-      vpdbg('motion-end', { frames, t: Number(t.toFixed(3)), capped: t < 1 });
       if (done) done();
     }
   };
@@ -519,9 +516,8 @@ function motionAllowed() {
    when it lifts. The layout itself is untouched either way; only durations
    move.
 
-   Registered once, at load, on the query this file already asks. Engines
-   without addEventListener on the list get the legacy addListener; an
-   engine with neither simply never re-applies, and reducedMotion() still
+   Registered once, at load, on the query this file already asks. An engine
+   without addEventListener simply never re-applies, and reducedMotion() still
    answers at every use. */
 if (typeof matchMedia === 'function') {
   const reducedMotionQuery = matchMedia('(prefers-reduced-motion: reduce)');
@@ -530,8 +526,6 @@ if (typeof matchMedia === 'function') {
   };
   if (typeof reducedMotionQuery.addEventListener === 'function') {
     reducedMotionQuery.addEventListener('change', onReducedMotionChange);
-  } else if (typeof reducedMotionQuery.addListener === 'function') {
-    reducedMotionQuery.addListener(onReducedMotionChange);
   }
 }
 
