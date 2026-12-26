@@ -37,7 +37,7 @@ pub struct ScreencopyFrame {
     pub overlay_cursor: bool = false
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name, std.FromName)
 pub enum CaptureSourceKind {
     Output
     ForeignToplevel
@@ -108,6 +108,7 @@ pub struct ScreencopyState {
     pub dmabuf_formats: Vec<(u32, Vec<u64>)> = []
     pub dmabuf_buffer_sizes: Map<u64, (u32, u32)> = Map.new()
     pub dmabuf_buffer_clients: Map<u64, u64> = Map.new()
+    pub dmabuf_buffer_meta: Map<u64, (u32, u64)> = Map.new()
     pub cursor_width: u32 = 64u32
     pub cursor_height: u32 = 64u32
 }
@@ -162,6 +163,32 @@ priv fn pointer_owned_by_client(pointer_id: u64, client_id: u64) -> bool needs {
         return ptr_iface == vein.proto.IFACE_WL_POINTER && ptr_owner == client_id
     }
     ptr_owner == 0u64 || ptr_owner == client_id
+}
+
+pub fn ScreencopyState.register_dmabuf_buffer_fmt(
+    mut s: ScreencopyState,
+    buffer_id: u64,
+    width: u32,
+    height: u32,
+    format: u32,
+    modifier: u64,
+) {
+    s.dmabuf_buffer_sizes.insert(buffer_id, (width, height))
+    s.dmabuf_buffer_meta.insert(buffer_id, (format, modifier))
+}
+
+priv fn dmabuf_format_modifier_allowed(formats: Vec<(u32, Vec<u64>)>, format: u32, modifier: u64) -> bool {
+    for entry in formats {
+        if entry.0 == format {
+            for m in entry.1 {
+                if m == modifier {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    false
 }
 
 priv fn transform_swaps_axes_sc(transform: u32) -> bool {
@@ -278,11 +305,22 @@ priv fn ScreencopyState.validate_buffer_for_size(
         if data_len < min_bytes { return false }
         return (h.to_u64() - 1u64) * meta.stride.to_u64() + min_stride <= data_len
     }
-    if s.dmabuf_buffer_sizes.get_view(buffer_id) is .Some(sz) {
+    if s.dmabuf_buffer_sizes.get_cloned(buffer_id) is .Some(sz) {
         if exact_dmabuf {
-            return sz.0 == w && sz.1 == h
+            if sz.0 != w || sz.1 != h {
+                return false
+            }
+        } else {
+            if sz.0 < w || sz.1 < h {
+                return false
+            }
         }
-        return sz.0 >= w && sz.1 >= h
+        if !s.dmabuf_formats.is_empty() {
+            if s.dmabuf_buffer_meta.get_cloned(buffer_id) is .Some(meta) {
+                return dmabuf_format_modifier_allowed(s.dmabuf_formats, meta.0, meta.1)
+            }
+        }
+        return true
     }
     false
 }
@@ -731,6 +769,7 @@ pub fn ScreencopyState.on_obj_destroy(mut s: ScreencopyState, obj_id: u64) {
     s.sessions.retain { sess => sess.obj_id != obj_id }
     let _ = s.dmabuf_buffer_sizes.remove(obj_id)
     let _ = s.dmabuf_buffer_clients.remove(obj_id)
+    let _ = s.dmabuf_buffer_meta.remove(obj_id)
 }
 
 pub fn ScreencopyState.on_client_disconnect(mut s: ScreencopyState, client_id: u64) needs { vein.VeinSys } {
@@ -762,6 +801,17 @@ pub fn ScreencopyState.on_client_disconnect(mut s: ScreencopyState, client_id: u
     for k in dead_dmabufs {
         let _ = s.dmabuf_buffer_sizes.remove(k)
         let _ = s.dmabuf_buffer_clients.remove(k)
+        let _ = s.dmabuf_buffer_meta.remove(k)
+    }
+    let dead_meta: Vec<u64> = []
+    for bid in s.dmabuf_buffer_meta.keys_view() {
+        let oc = vein.VeinSys.wl_obj_client(bid)
+        if oc == client_id || oc == 0u64 {
+            dead_meta.push(bid)
+        }
+    }
+    for bid in dead_meta {
+        let _ = s.dmabuf_buffer_meta.remove(bid)
     }
 }
 
@@ -896,16 +946,15 @@ priv fn ScreencopyState.handle_create_session(
         if target_win_id == 0u64 {
             target_win_id = vein.VeinSys.wl_obj_window_id(src_target)
         }
-        if target_win_id == 0u64 {
-            target_win_id = src_target
-        }
-        for win in space.windows {
-            if win.id == target_win_id && win.geometry.width > 0i32 && win.geometry.height > 0i32 {
-                resolved_target = win.id
-                resolved_w = win.geometry.width.to_u32()
-                resolved_h = win.geometry.height.to_u32()
-                alive = true
-                break
+        if target_win_id != 0u64 {
+            for win in space.windows {
+                if win.id == target_win_id && win.geometry.width > 0i32 && win.geometry.height > 0i32 {
+                    resolved_target = win.id
+                    resolved_w = win.geometry.width.to_u32()
+                    resolved_h = win.geometry.height.to_u32()
+                    alive = true
+                    break
+                }
             }
         }
     }
@@ -1116,6 +1165,10 @@ pub fn ScreencopyState.handle_event(
                 return true
             }
             let raw_out = r.args[1].obj_id
+            let oc = vein.VeinSys.wl_obj_client(raw_out)
+            if raw_out == 0u64 || (oc != 0u64 && oc != r.client_id) {
+                return true
+            }
             let resolved_oid = vein.VeinSys.wl_obj_output_id(raw_out)
             s.sources.push(CaptureSource {
                 obj_id: r.new_obj_id,
@@ -1148,6 +1201,10 @@ pub fn ScreencopyState.handle_event(
                 return true
             }
             let raw_tl = r.args[1].obj_id
+            let oc = vein.VeinSys.wl_obj_client(raw_tl)
+            if raw_tl == 0u64 || (oc != 0u64 && oc != r.client_id) {
+                return true
+            }
             let resolved_wid = vein.VeinSys.wl_obj_window_id(raw_tl)
             s.sources.push(CaptureSource {
                 obj_id: r.new_obj_id,

@@ -240,10 +240,10 @@ int32_t vein_xw_probe_ei_portal(void) {
 }
 
 int32_t vein_xw_socketpair(int32_t *out_fd0, int32_t *out_fd1) {
-    if (!out_fd0 || !out_fd1) return -1;
+    if (!out_fd0 || !out_fd1) return -EINVAL;
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) < 0) {
-        return -1;
+        return -errno;
     }
     *out_fd0 = fds[0];
     *out_fd1 = fds[1];
@@ -370,46 +370,108 @@ int32_t vein_xw_spawn(
 
 int32_t vein_xw_read_display_fd(int32_t read_fd, int32_t timeout_ms, uint8_t *out_buf, size_t out_cap) {
     if (read_fd < 0 || timeout_ms < 0 || !out_buf || out_cap == 0) return -1;
-    struct pollfd pfd;
-    pfd.fd = read_fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
 
-    int pr = poll(&pfd, 1, timeout_ms);
-    if (pr <= 0) return pr == 0 ? 0 : -1;
-
+    int64_t start_ms = monotonic_ms();
+    int64_t deadline_ms = start_ms >= 0 ? start_ms + (int64_t)timeout_ms : -1;
     size_t used = 0;
+    int first_poll = 1;
+    int timed_out = 0;
+    int eof = 0;
+
     while (used < out_cap) {
-        ssize_t n = read(read_fd, out_buf + used, out_cap - used);
-        if (n > 0) {
-            used += (size_t)n;
-            if (memchr(out_buf, '\n', used) != NULL) break;
-        } else if (n == 0) {
+        int wait_ms = timeout_ms;
+        if (!first_poll) {
+            if (deadline_ms >= 0) {
+                int64_t now = monotonic_ms();
+                if (now < 0) return -1;
+                int64_t remaining = deadline_ms - now;
+                if (remaining <= 0) {
+                    timed_out = 1;
+                    break;
+                }
+                wait_ms = remaining > (int64_t)INT32_MAX ? INT32_MAX : (int)remaining;
+            }
+        }
+        first_poll = 0;
+
+        struct pollfd pfd;
+        pfd.fd = read_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) {
+            timed_out = 1;
             break;
-        } else {
+        }
+        if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+        if (pfd.revents & POLLHUP) eof = 1;
+        if (!(pfd.revents & (POLLIN | POLLHUP))) return -1;
+
+        int complete = 0;
+        for (;;) {
+            if (used >= out_cap) break;
+            ssize_t n = read(read_fd, out_buf + used, out_cap - used);
+            if (n > 0) {
+                used += (size_t)n;
+                uint8_t *nl = memchr(out_buf, '\n', used);
+                if (nl) {
+                    used = (size_t)(nl - out_buf);
+                    complete = 1;
+                    break;
+                }
+                continue;
+            }
+            if (n == 0) {
+                eof = 1;
+                break;
+            }
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             return -1;
         }
+        if (complete || eof || used >= out_cap) break;
+    }
+
+    if (timed_out) {
+        // A display number is only valid once its newline arrived; never return
+        // a partial value when the deadline expires mid-number.
+        return used == 0 ? 0 : -1;
     }
     while (used > 0 && (out_buf[used - 1] == '\n' || out_buf[used - 1] == '\r')) {
         used--;
     }
+    if (used > (size_t)INT32_MAX) used = (size_t)INT32_MAX;
     return (int32_t)used;
 }
 
 int32_t vein_xw_waitpid(int32_t pid, int32_t nohang, int32_t *out_status) {
-    if (pid <= 0) return -1;
+    if (pid <= 0) return -EINVAL;
     int status = 0;
     int opts = nohang ? WNOHANG : 0;
-    pid_t r = waitpid((pid_t)pid, &status, opts);
+    pid_t r;
+    do {
+        r = waitpid((pid_t)pid, &status, opts);
+    } while (r < 0 && errno == EINTR && !nohang);
+    int err = r < 0 ? errno : 0;
     if (out_status) *out_status = status;
+    if (r < 0) return -err;
     return (int32_t)r;
 }
 
 int32_t vein_xw_kill(int32_t pid, int32_t sig) {
-    if (pid <= 0) return -1;
-    return kill((pid_t)pid, sig);
+    if (pid <= 0) return -EINVAL;
+    if (sig < 0) return -EINVAL;
+    if (kill((pid_t)pid, sig) < 0) {
+        int err = errno;
+        // Preserve the distinction between ESRCH (no such process) and
+        // EPERM (insufficient permission) for callers.
+        return -err;
+    }
+    return 0;
 }
 
 void vein_xw_sleep_ms(int32_t ms) {
@@ -878,8 +940,9 @@ int32_t vein_xw_wm_get_property_u32(uint64_t wm_id, uint32_t win, uint32_t atom_
     xcb_get_property_cookie_t ck = xcb_get_property(wm->conn, 0, win, wm->atoms[atom_id], XCB_ATOM_CARDINAL, 0, 1);
     xcb_get_property_reply_t *rep = xcb_get_property_reply(wm->conn, ck, NULL);
     if (!rep) return -1;
+    int len = xcb_get_property_value_length(rep);
     int32_t rc = -1;
-    if (xcb_get_property_value_length(rep) >= 4) {
+    if (rep->format == 32 && rep->type == XCB_ATOM_CARDINAL && len >= 4 && (len % 4) == 0) {
         uint32_t val = 0;
         memcpy(&val, xcb_get_property_value(rep), 4);
         *out_val = val;
@@ -897,7 +960,7 @@ int32_t vein_xw_wm_get_property_u64(uint64_t wm_id, uint32_t win, uint32_t atom_
     if (!rep) return -1;
     int32_t rc = -1;
     int len = xcb_get_property_value_length(rep);
-    if (len >= 8) {
+    if (rep->format == 32 && rep->type == XCB_ATOM_CARDINAL && len >= 8 && (len % 4) == 0) {
         uint32_t parts[2] = { 0, 0 };
         memcpy(parts, xcb_get_property_value(rep), 8);
         *out_val = ((uint64_t)parts[1] << 32) | (uint64_t)parts[0];
@@ -910,7 +973,13 @@ int32_t vein_xw_wm_get_property_u64(uint64_t wm_id, uint32_t win, uint32_t atom_
 int32_t vein_xw_wm_get_property_text(uint64_t wm_id, uint32_t win, uint32_t atom_id, uint8_t *out_buf, size_t out_cap) {
     VeinXwWm *wm = get_wm(wm_id);
     if (!wm || !wm->conn || !out_buf || out_cap == 0 || atom_id >= VEIN_ATOM_COUNT) return -1;
-    xcb_get_property_cookie_t ck = xcb_get_property(wm->conn, 0, win, wm->atoms[atom_id], XCB_GET_PROPERTY_TYPE_ANY, 0, 1024);
+    size_t max_copy = out_cap;
+    if (max_copy > (size_t)INT32_MAX) max_copy = (size_t)INT32_MAX;
+    uint32_t long_len = (uint32_t)((max_copy + 3u) / 4u);
+    if (long_len == 0u) long_len = 1u;
+    xcb_get_property_cookie_t ck = xcb_get_property(
+        wm->conn, 0, win, wm->atoms[atom_id], XCB_GET_PROPERTY_TYPE_ANY, 0, long_len
+    );
     xcb_get_property_reply_t *rep = xcb_get_property_reply(wm->conn, ck, NULL);
     if (!rep) return -1;
     int len = xcb_get_property_value_length(rep);
@@ -918,7 +987,9 @@ int32_t vein_xw_wm_get_property_text(uint64_t wm_id, uint32_t win, uint32_t atom
         free(rep);
         return -1;
     }
-    size_t copy = (size_t)len < out_cap ? (size_t)len : out_cap;
+    size_t copy = (size_t)len;
+    if (copy > out_cap) copy = out_cap;
+    if (copy > (size_t)INT32_MAX) copy = (size_t)INT32_MAX;
     if (copy > 0) {
         memcpy(out_buf, xcb_get_property_value(rep), copy);
     }
@@ -1089,14 +1160,21 @@ int32_t vein_xw_wm_get_property_bytes(
 int32_t vein_xw_wm_get_property_atoms(uint64_t wm_id, uint32_t win, uint32_t prop_atom, uint32_t *out_atoms, size_t max_atoms) {
     VeinXwWm *wm = get_wm(wm_id);
     if (!wm || !wm->conn || !win || !out_atoms || max_atoms == 0) return -1;
+    size_t long_len = max_atoms;
+    if (long_len > (size_t)UINT32_MAX) long_len = (size_t)UINT32_MAX;
     xcb_get_property_cookie_t ck = xcb_get_property(
-        wm->conn, 0, win, prop_atom, XCB_ATOM_ATOM, 0u, (uint32_t)max_atoms
+        wm->conn, 0, win, prop_atom, XCB_ATOM_ATOM, 0u, (uint32_t)long_len
     );
     xcb_get_property_reply_t *rep = xcb_get_property_reply(wm->conn, ck, NULL);
     if (!rep) return -1;
     int len = xcb_get_property_value_length(rep);
-    size_t count = len > 0 ? (size_t)len / 4u : 0u;
+    if (rep->format != 32 || rep->type != XCB_ATOM_ATOM || len < 0 || (len % 4) != 0) {
+        free(rep);
+        return -1;
+    }
+    size_t count = (size_t)len / 4u;
     if (count > max_atoms) count = max_atoms;
+    if (count > (size_t)INT32_MAX) count = (size_t)INT32_MAX;
     if (count > 0) {
         memcpy(out_atoms, xcb_get_property_value(rep), count * 4u);
     }
@@ -1194,21 +1272,87 @@ int32_t vein_xw_wm_get_transient_for(uint64_t wm_id, uint32_t win, uint32_t *out
     return 0;
 }
 
+typedef int (*XwAtomMatchFn)(const VeinXwWm *wm, uint32_t atom, void *ctx);
+
+// Scan an XCB_ATOM_ATOM property across all pages (P32/bytes_after) in bounded
+// chunks so matches past the first 16 atoms are never dropped. Returns 1 if
+// match() reported a hit, 0 if exhausted, -1 on malformed property/error.
+static int32_t xw_scan_atom_property(
+    VeinXwWm *wm,
+    uint32_t win,
+    xcb_atom_t prop_atom,
+    XwAtomMatchFn match,
+    void *ctx
+) {
+    enum { XW_ATOM_CHUNK = 64u };
+    uint32_t offset = 0u;
+    for (;;) {
+        xcb_get_property_cookie_t ck = xcb_get_property(
+            wm->conn, 0, win, prop_atom, XCB_ATOM_ATOM, offset, XW_ATOM_CHUNK
+        );
+        xcb_get_property_reply_t *rep = xcb_get_property_reply(wm->conn, ck, NULL);
+        if (!rep) return -1;
+        int len = xcb_get_property_value_length(rep);
+        if (rep->type == XCB_ATOM_NONE && rep->format == 0 && len == 0) {
+            // Property does not exist on this window: no atoms.
+            free(rep);
+            return 0;
+        }
+        if (rep->format != 32 || rep->type != XCB_ATOM_ATOM || len < 0 || (len % 4) != 0) {
+            free(rep);
+            return -1;
+        }
+        const uint8_t *raw = (const uint8_t *)xcb_get_property_value(rep);
+        size_t count = (size_t)len / 4u;
+        int matched = 0;
+        for (size_t i = 0; i < count; i++) {
+            uint32_t atom = 0u;
+            memcpy(&atom, raw + i * 4u, 4u);
+            if (match(wm, atom, ctx)) {
+                matched = 1;
+                break;
+            }
+        }
+        if (matched) {
+            free(rep);
+            return 1;
+        }
+        uint32_t after = rep->bytes_after;
+        free(rep);
+        if (after == 0u || count == 0u) return 0;
+        if (offset > UINT32_MAX - (uint32_t)count) return -1;
+        offset += (uint32_t)count;
+    }
+}
+
+static int xw_match_net_wm_state(const VeinXwWm *wm, uint32_t atom, void *ctx) {
+    uint32_t *flags = (uint32_t *)ctx;
+    if (atom == wm->atoms[VEIN_ATOM_NET_WM_STATE_MAXIMIZED_VERT]) *flags |= VEIN_X11_STATE_MAXIMIZED_VERT;
+    else if (atom == wm->atoms[VEIN_ATOM_NET_WM_STATE_MAXIMIZED_HORZ]) *flags |= VEIN_X11_STATE_MAXIMIZED_HORZ;
+    else if (atom == wm->atoms[VEIN_ATOM_NET_WM_STATE_FULLSCREEN]) *flags |= VEIN_X11_STATE_FULLSCREEN;
+    else if (atom == wm->atoms[VEIN_ATOM_NET_WM_STATE_MODAL]) *flags |= VEIN_X11_STATE_MODAL;
+    else if (atom == wm->atoms[VEIN_ATOM_NET_WM_STATE_HIDDEN]) *flags |= VEIN_X11_STATE_HIDDEN;
+    else if (atom == wm->atoms[VEIN_ATOM_NET_WM_STATE_DEMANDS_ATTN]) *flags |= VEIN_X11_STATE_DEMANDS_ATTN;
+    return 0;
+}
+
+static int xw_match_window_type_floating(const VeinXwWm *wm, uint32_t atom, void *ctx) {
+    (void)ctx;
+    return atom == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_DIALOG]
+        || atom == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_UTILITY]
+        || atom == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_POPUP_MENU]
+        || atom == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_DROPDOWN]
+        || atom == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_TOOLTIP]
+        || atom == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_NOTIF]
+        || atom == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_SPLASH];
+}
+
 int32_t vein_xw_wm_get_net_wm_state(uint64_t wm_id, uint32_t win, uint32_t *out_flags) {
     VeinXwWm *wm = get_wm(wm_id);
     if (!wm || !wm->conn || !win || !out_flags) return -1;
-    uint32_t atoms[16];
-    int32_t cnt = vein_xw_wm_get_property_atoms(wm_id, win, wm->atoms[VEIN_ATOM_NET_WM_STATE], atoms, 16);
-    if (cnt < 0) return -1;
     uint32_t flags = 0u;
-    for (int32_t i = 0; i < cnt; i++) {
-        if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_MAXIMIZED_VERT]) flags |= VEIN_X11_STATE_MAXIMIZED_VERT;
-        else if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_MAXIMIZED_HORZ]) flags |= VEIN_X11_STATE_MAXIMIZED_HORZ;
-        else if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_FULLSCREEN]) flags |= VEIN_X11_STATE_FULLSCREEN;
-        else if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_MODAL]) flags |= VEIN_X11_STATE_MODAL;
-        else if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_HIDDEN]) flags |= VEIN_X11_STATE_HIDDEN;
-        else if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_DEMANDS_ATTN]) flags |= VEIN_X11_STATE_DEMANDS_ATTN;
-    }
+    int32_t rc = xw_scan_atom_property(wm, win, wm->atoms[VEIN_ATOM_NET_WM_STATE], xw_match_net_wm_state, &flags);
+    if (rc < 0) return -1;
     *out_flags = flags;
     return 0;
 }
@@ -1216,22 +1360,10 @@ int32_t vein_xw_wm_get_net_wm_state(uint64_t wm_id, uint32_t win, uint32_t *out_
 int32_t vein_xw_wm_get_window_type_floating(uint64_t wm_id, uint32_t win) {
     VeinXwWm *wm = get_wm(wm_id);
     if (!wm || !wm->conn || !win) return 0;
-    uint32_t atoms[16];
-    int32_t cnt = vein_xw_wm_get_property_atoms(wm_id, win, wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE], atoms, 16);
-    if (cnt <= 0) return 0;
-    for (int32_t i = 0; i < cnt; i++) {
-        xcb_atom_t a = atoms[i];
-        if (a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_DIALOG]
-            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_UTILITY]
-            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_POPUP_MENU]
-            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_DROPDOWN]
-            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_TOOLTIP]
-            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_NOTIF]
-            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_SPLASH]) {
-            return 1;
-        }
-    }
-    return 0;
+    int32_t rc = xw_scan_atom_property(
+        wm, win, wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE], xw_match_window_type_floating, NULL
+    );
+    return rc > 0 ? 1 : 0;
 }
 
 int32_t vein_xw_wm_get_fullscreen_monitors(uint64_t wm_id, uint32_t win, uint32_t *out_top, uint32_t *out_bottom, uint32_t *out_left, uint32_t *out_right) {
@@ -1243,7 +1375,8 @@ int32_t vein_xw_wm_get_fullscreen_monitors(uint64_t wm_id, uint32_t win, uint32_
     xcb_get_property_reply_t *rep = xcb_get_property_reply(wm->conn, ck, NULL);
     if (!rep) return -1;
     int32_t rc = -1;
-    if (xcb_get_property_value_length(rep) >= 16) {
+    int len = xcb_get_property_value_length(rep);
+    if (rep->format == 32 && rep->type == XCB_ATOM_CARDINAL && len >= 16 && (len % 4) == 0) {
         uint32_t vals[4];
         memcpy(vals, xcb_get_property_value(rep), 16);
         if (out_top) *out_top = vals[0];

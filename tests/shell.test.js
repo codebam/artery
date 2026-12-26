@@ -145,8 +145,8 @@ class El {
       this.children.push(n);
     }
   }
-  /* The neighbouring node in the parent, which the settings panel asks for
-     when it slides a refusal line in under the row it belongs to. `null` at
+  /* The neighbouring node in the parent, for the shell surfaces that place a
+     sibling node after another one. `null` at
      the end of a parent and for a node that is not attached, as in a real
      document. */
   get nextSibling() {
@@ -194,10 +194,9 @@ class El {
   }
   /* First match in document order: a real `querySelector` walks the tree
      depth-first, and a stub that walked it breadth-first would answer
-     differently — the shallower of two matches wins here, which is exactly
-     how a button buried in the settings body used to be skipped in favour of
-     one in a bar appended after it. Order is part of what the shell relies
-     on, so it is part of what this stub has to reproduce. */
+     differently — the shallower of two matches wins here. Order is part of
+     what the shell relies on, so it is part of what this stub has to
+     reproduce. */
   querySelector(sel) {
     const want = sel.replace(/^\./, '');
     const hit = (el) => el._classes.has(want) || el.tagName === want;
@@ -358,10 +357,6 @@ const launcherEl = new El('div');
    behind is only visible if the element the shell drew into is the one the
    test reads back. */
 const notificationCentreEl = new El('div');
-/* And the settings panel, on the same terms: what a switch was drawn in — and
-   what a click on it sent — is only visible if the element the shell drew into
-   is the one the test reads back. */
-const settingsEl = new El('div');
 /* And the calendar under the clock, for the same reason again: which month it
    is showing and which day is marked are only visible if the element the shell
    drew into is the one the test reads back. */
@@ -412,7 +407,7 @@ Object.defineProperty(documentElement, 'offsetWidth', {
    `El.focus()` refuse a node that has not been appended to one of them. */
 for (const root of [
   documentElement, headEl, outputsEl, screencastEl, notificationsEl,
-  trayMenuEl, clipboardEl, launcherEl, notificationCentreEl, settingsEl,
+  trayMenuEl, clipboardEl, launcherEl, notificationCentreEl,
   calendarEl, lockEl, wallpaperMediaEl,
 ]) {
   root._connected = true;
@@ -433,7 +428,6 @@ global.document = {
     clipboard: clipboardEl,
     launcher: launcherEl,
     'notification-centre': notificationCentreEl,
-    settings: settingsEl,
     calendar: calendarEl,
     lock: lockEl,
     'wallpaper-media': wallpaperMediaEl,
@@ -689,7 +683,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' get notificationDndForTest() { return notificationDndManual; },'
   + ' batteryTimeRemainingForTest: typeof batteryTimeRemaining !== "undefined" ? batteryTimeRemaining : undefined,'
   + ' get dndAnnouncerForTest() { return dndAnnouncerEl; },'
-  + ' get settingsEl() { return settingsEl; },'
   /* The calendar's element, and the two pure functions under the clock: what
      the module says for a given moment, and which day the locale starts its
      week on. Both are answers a test can state exactly, which nothing else the
@@ -7538,12 +7531,10 @@ if (mode === 'scrolling') {
   globalThis.sampleWallpaper = realSample;
 }
 
-/* --- wallpaper extension options in the settings panel -----------------
+/* --- wallpaper extension option schema ---------------------------------
  *
- * An extension may declare an options schema; the panel draws it as real
- * controls and writes the values back through config.wallpaper_options. The
- * schema is validated at registration, the controls are read from the config
- * value, and changing one sends the merged options object.
+ * An extension may declare an options schema; registration validates the
+ * schema shape so a bad script cannot break consumers later.
  * --------------------------------------------------------------------- */
 {
   const sh = globalThis.__shell;
@@ -7551,20 +7542,6 @@ if (mode === 'scrolling') {
   const registry = sh.wallpaperRegistry;
   const hasApi = typeof reg === 'function' && registry instanceof Map;
   const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const dialog = () => sh.settingsEl.children[0];
-  const controls = (label) => all(dialog(), 'settings-row')
-    .find((row) => row.children[0]?.textContent === label)
-    ?.children[1]?.children ?? [];
 
   let registered = false;
   if (hasApi) {
@@ -7616,69 +7593,9 @@ if (mode === 'scrolling') {
   check('a choice option whose default is not a choice is rejected',
     hasApi && throws(() => reg('baddefault3', { apply() {},
       options: [{ key: 'x', type: 'choice', choices: ['a'], default: 'b' }] })));
-  check('an option of a type the panel does not draw is rejected',
+  check('an option of an unsupported type is rejected',
     hasApi && throws(() => reg('badtype', { apply() {},
       options: [{ key: 'x', type: 'slider' }] })));
-
-  /* The panel draws the option from the config value, not the default. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    wallpaper_extension: 'optprobe', wallpaper_options: { duration: 30 } });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('the extension option is drawn from the config value',
-    hasApi && controls('duration')[0]?.value === '30');
-
-  /* Changing the control writes the merged options object back. */
-  const input = controls('duration')[0];
-  const before = sent.length;
-  if (hasApi && input) {
-    input.value = '45';
-    (input.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing the option writes config.wallpaper_options',
-    hasApi && sent.slice(before).some((m) => m.type === 'config.wallpaper_options'
-      && m.options?.duration === 45));
-
-  /* Above the declared max the panel refuses rather than silently
-     clamping: the value stays in the box with the reason beside it and
-     nothing is sent — the same refuse-don't-clamp the panel's own whole-
-     number fields use (settingsWholeNumberIssue). */
-  const refusalLine = () => {
-    const row = all(dialog(), 'settings-row')
-      .find((candidate) => candidate.children[0]?.textContent === 'duration');
-    const line = row?.nextSibling;
-    return line?._classes.has('settings-invalid') ? line : undefined;
-  };
-  const saveButton = () => dialog().querySelector('.settings-save');
-  let outBefore = sent.length;
-  input.value = '241';
-  (input.listeners.change ?? []).forEach((fn) => fn({}));
-  /* Refused while typing, like settingsNumber: the reason is shown and
-     Save held off, before anything is committed at all. */
-  input.dispatch('input');
-  check('an out-of-range option value is refused as it is typed',
-    hasApi && refusalLine()?.textContent === 'Cannot be more than 240.');
-  check('and Save is held off while the option is refused',
-    hasApi && saveButton()?.disabled === true);
-  check('and nothing is sent while it is refused',
-    hasApi && !sent.slice(outBefore).some((m) => m.type === 'config.wallpaper_options'));
-  /* The commit itself refuses too: no clamped 240, nothing at all. */
-  (input.listeners.change ?? []).forEach((fn) => fn({}));
-  check('committing an out-of-range option sends nothing, not the clamped bound',
-    hasApi && !sent.slice(outBefore).some((m) => m.type === 'config.wallpaper_options'));
-  (input.listeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} }));
-  check('Escape puts the applied option value back and clears the refusal',
-    hasApi && input.value === '30' && refusalLine() === undefined
-      && saveButton()?.disabled === false);
-
-  /* No extension selected means no extension section. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, wallpaper_extension: '' });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('no extension selected draws no option rows',
-    hasApi && controls('duration').length === 0);
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
 /* --- game mode ---------------------------------------------------------
@@ -7843,960 +7760,6 @@ if (mode === 'scrolling') {
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
-/* --- the settings panel ------------------------------------------------
- *
- * The panel is drawn entirely out of the last `config` event and the last
- * `output.layout`, and every control it draws sends a message. So what there
- * is to check is exactly those two halves: that a value the compositor stated
- * is the value on the switch, and that pressing the switch sends the message
- * the compositor would act on.
- *
- * The display half is worth more than the rest put together, because it is the
- * one that can leave somebody looking at a screen they cannot read: a change
- * has to raise the confirm bar, and the bar's two buttons have to send the two
- * messages that end the compositor's countdown.
- * --------------------------------------------------------------------- */
-
-{
-  /* Everything under `root` with this class, which is what a test needs and
-     the stub's querySelector — one element, first match — does not give. */
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const click = (el) => (el.listeners.click ?? []).forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-  const dialog = () => globalThis.__shell.settingsEl.children[0];
-  /* The row whose label reads this, as the controls in it. */
-  const controls = (label) => all(dialog(), 'settings-row')
-    .find((row) => row.children[0]?.textContent === label)
-    ?.children[1]?.children ?? [];
-
-  /* A desktop with an opinion about every one of these, so the panel is being
-     read rather than guessed at: an absent field would leave the shell's own
-     default on the switch and the assertion would pass against nothing. */
-  emit({ type: 'config',
-    layout: mode,
-    rules: HARNESS_RULES,
-    gaps: { inner: 12, outer: 3, smart: true },
-    border: { radius: 9, width: 4, smart: false },
-    wallpaper: 'file:///pic/w.png',
-    wallpaper_mode: 'tile',
-    dark_mode: false });
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', make: '', model: 'Screen', serial: '',
-      physical_width_mm: 344, physical_height_mm: 194,
-      x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', enabled: true,
-      modes: [
-        { width: 1920, height: 1080, refresh: 60000,
-          preferred: true, current: true },
-        { width: 1920, height: 1080, refresh: 143998,
-          preferred: false, current: false },
-      ] },
-    { name: 'HDMI-A-1', make: '', model: 'Second', serial: '',
-      physical_width_mm: 600, physical_height_mm: 340,
-      x: 1920, y: 0, width: 1280, height: 720,
-      usable_x: 1920, usable_y: 0, usable_width: 1280, usable_height: 720,
-      scale: 1, transform: 'normal', enabled: true,
-      modes: [{ width: 1280, height: 720, refresh: 60000,
-        preferred: true, current: true }] },
-  ] });
-
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a "settings" shell command opens the panel',
-    globalThis.__shell.settingsEl.hidden === false);
-  check('and the keyboard lands in the panel, ready to Tab through it',
-    dialog()._focused === true);
-  check('and takes the keyboard, because its fields are real text boxes',
-    sent.slice(before).some((m) => m.type === 'shell.focus'));
-  check('and asks what the monitors are now rather than trusting an old layout',
-    sent.slice(before).some((m) => m.type === 'output.query'));
-
-  /* Read, not guessed: every one of these is a number the compositor stated
-     and none of them is the shell's own default. */
-  check('the gaps are drawn from what the compositor last said',
-    controls('Between windows')[0]?.value === '12' &&
-      controls('Around the edge')[0]?.value === '3');
-  check('and so is the border',
-    controls('Corner radius')[0]?.value === '9' &&
-      controls('Thickness')[0]?.value === '4');
-  check('a boolean is drawn as what it is, not as what it would become',
-    controls('Drop for a lone window')[0]?.textContent === 'On' &&
-      controls('Square a lone window')[0]?.textContent === 'Off');
-  check('the wallpaper is the URL the compositor resolved',
-    controls('Picture')[0]?.value === 'file:///pic/w.png');
-  check('and the fitting it is really using is the one marked',
-    all(dialog(), 'settings-option')
-      .filter((o) => o._classes.has('active'))
-      .some((o) => o.textContent === 'tile'));
-
-  /* The picture is a typed path, so it commits the way the number boxes do:
-     on `change` and on `blur`, not on Enter alone. Clicking Save takes the
-     caret out of the box before the click lands, so a field that only
-     listened for Enter sent `config.save` for the wallpaper the compositor
-     already had — and the typed path went away behind "Saved to …" as the
-     panel redrew from the config that came back. */
-  before = sent.length;
-  const picture = controls('Picture')[0];
-  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('blurring a picture nobody touched sends nothing',
-    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
-
-  before = sent.length;
-  picture.value = '~/Pictures/holiday.png';
-  (picture.listeners.change ?? []).forEach((fn) => fn({}));
-  check('a typed wallpaper commits when the box loses the caret',
-    sent.slice(before).filter((m) => m.type === 'config.wallpaper')
-      .some((m) => m.path === '~/Pictures/holiday.png'));
-
-  /* `change` and `blur` are the same edit — the browser fires both — so the
-     pair has to be one message rather than two panel rebuilds. */
-  before = sent.length;
-  (picture.listeners.change ?? []).forEach((fn) => fn({}));
-  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('change and blur are one commit rather than two',
-    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
-
-  /* And the second edit in the same box still goes out: the compositor never
-     saw that value just because the first one was taken. */
-  before = sent.length;
-  picture.value = '#1a1b26';
-  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('a further edit to the same box commits too',
-    sent.slice(before).some((m) => m.type === 'config.wallpaper' &&
-      m.path === '#1a1b26'));
-  check('dark mode is off, because the compositor said so',
-    controls('Dark applications')[0]?.textContent === 'Off');
-
-  before = sent.length;
-  click(controls('Dark applications')[0]);
-  check('the switch sends the state it wants rather than a toggle',
-    sent.slice(before).some((m) => m.type === 'config.dark_mode' &&
-      m.enabled === true));
-
-  /* Committed on change rather than on every keystroke: typing 20 over 12
-     passes through 2, and a two-pixel gap applied for as long as it takes to
-     type the second digit is a desktop that jumps while being configured. */
-  before = sent.length;
-  const inner = controls('Between windows')[0];
-  inner.value = '20';
-  (inner.listeners.change ?? []).forEach((fn) => fn({}));
-  check('a committed number goes out as the setter it belongs to',
-    sent.slice(before).some((m) => m.type === 'config.gaps' && m.inner === 20));
-
-  /* A value the panel will not send says so instead of going quietly back to
-     the old number. Nothing leaves the page while the line is showing, the
-     box keeps what was typed so the mistake stays visible, and Save is off —
-     a save that wrote a gap the desktop never applied is a settings file that
-     disagrees with the screen. */
-  before = sent.length;
-  const negative = controls('Corner radius')[0];
-  negative.value = '-4';
-  (negative.listeners.change ?? []).forEach((fn) => fn({}));
-  const refusal = dialog().querySelector('.settings-invalid');
-  check('a negative one is refused in the box rather than by the compositor',
-    !sent.slice(before).some((m) => m.type === 'config.border'));
-  check('the refused value stays in the box so the mistake is visible',
-    negative.value === '-4');
-  const radiusRow = all(dialog(), 'settings-row')
-    .find((r) => r.children[0]?.textContent === 'Corner radius');
-  check('and the reason is drawn under the row it belongs to',
-    refusal?.textContent === 'Cannot be negative.' &&
-      radiusRow?.nextSibling === refusal);
-  check('the box is marked invalid for anything reading the page',
-    negative.getAttribute('aria-invalid') === 'true');
-  check('and Save cannot write a value the panel refused',
-    dialog().querySelector('.settings-save').disabled === true);
-
-  /* Escape is the way out: it puts the last applied value back and takes the
-     refusal with it, so the panel is saveable again. */
-  (negative.listeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} }));
-  check('Escape restores the last applied value',
-    negative.value === '9');
-  check('and the refusal goes with it',
-    dialog().querySelector('.settings-invalid') === null &&
-      negative.getAttribute('aria-invalid') === null);
-  check('so Save is offered again',
-    dialog().querySelector('.settings-save').disabled === false);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-option').find((o) => o.textContent === 'fit'));
-  check('a fitting is sent without naming the picture again',
-    sent.slice(before).some((m) => m.type === 'config.wallpaper' &&
-      m.mode === 'fit' && m.path === undefined));
-
-  /* The displays. A mode list the compositor sent, drawn as a list of modes
-     rather than a list of pixel sizes: 60 Hz and 143.998 Hz at the same size
-     are two different modes and a panel that shows one row for them is a
-     panel that cannot select the other. */
-  const select = all(dialog(), 'settings-select')[0];
-  check('every mode the display offers is on the list',
-    select?.children.length === 2 &&
-      select.children[0].textContent === '1920×1080 @ 60.0 Hz (preferred)' &&
-      select.children[1].textContent === '1920×1080 @ 144.0 Hz');
-  check('and the one it is in is the one selected',
-    select.value === '1920x1080@60000');
-
-  before = sent.length;
-  click(controls('Variable refresh')[0]?.children.find((button) =>
-    button.textContent === 'Game or video'));
-  check('variable refresh is configured per physical output',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.vrr === 'game-or-video'));
-
-  before = sent.length;
-  click(controls('Mirror')[0]?.children.find((button) =>
-    button.textContent === 'Mirror HDMI-A-1'));
-  check('mirroring names its physical source instead of overlapping coordinates',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.mirror === 'HDMI-A-1'));
-
-  check('physical size and current mode expose the quarter-step recommendation',
-    controls('Recommended scale')[0]?.textContent === 'Use 1.5×');
-  before = sent.length;
-  click(controls('Recommended scale')[0]);
-  check('the recommendation uses the existing provisional configure path',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.scale === 1.5) &&
-      all(dialog(), 'settings-confirm').length === 1);
-
-  /* Where the caret lands while the bar is up, asked in document order
-     because that is how a real `querySelector` answers. The body — with the
-     "Use N×" button that recommended the change in the first place — is
-     appended above the bar, so looking the bar's buttons up by the shared
-     `.settings-button` class returns that button instead: Enter would then
-     apply the same provisional change again rather than answer the question
-     on screen, and the panel would sit there asking forever. The bar has a
-     class of its own for exactly this reason. */
-  check('the caret lands on Keep, not on a "Use N×" button higher up the panel',
-    dialog().querySelector('.settings-confirm-button')?.textContent === 'Keep' &&
-      dialog().querySelector('.settings-confirm-button')?._focused === true);
-  check('and the button it must not land on is the one document order meets first',
-    dialog().querySelector('.settings-button')?.textContent === 'Use 1.5×');
-
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Keep'));
-
-  before = sent.length;
-  click(controls('Arrange')[0]?.children.find((b) =>
-    b.textContent === 'Vertical'));
-  const arranged = sent.slice(before).filter((m) => m.type === 'output.configure');
-  check('vertical arrangement preserves output order and sends x and y',
-    arranged.length === 2 && arranged[0].name === 'DP-1' &&
-      arranged[0].x === 0 && arranged[0].y === 0 &&
-      arranged[1].name === 'HDMI-A-1' &&
-      arranged[1].x === 0 && arranged[1].y === 1080);
-  check('arrangement does not fake mirroring with overlapping coordinates',
-    arranged[0].x !== arranged[1].x || arranged[0].y !== arranged[1].y);
-
-  before = sent.length;
-  click(controls('Arrange')[0]?.children.find((b) =>
-    b.textContent === 'Horizontal'));
-  const horizontal = sent.slice(before)
-    .filter((m) => m.type === 'output.configure');
-  check('horizontal arrangement advances by each logical width',
-    horizontal.length === 2 && horizontal[0].x === 0 &&
-      horizontal[0].y === 0 && horizontal[1].x === 1920 &&
-      horizontal[1].y === 0);
-
-  check('bad EDID yields no recommendation', recommendedOutputScale({
-    physical_width_mm: 0, physical_height_mm: 1,
-    modes: [{ width: 3840, height: 2160, current: true }],
-  }) === null);
-  check('recommended scale clamps to the supported range',
-    recommendedOutputScale({
-      physical_width_mm: 100, physical_height_mm: 100,
-      modes: [{ width: 3840, height: 3840, current: true }],
-    }) === 2);
-
-  before = sent.length;
-  select.value = '1920x1080@143998';
-  (select.listeners.change ?? []).forEach((fn) => fn({ stopPropagation() {} }));
-  check('choosing one sends the three numbers, not an index into the list',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.mode?.width === 1920 &&
-      m.mode?.refresh === 143998));
-  check('and the panel asks whether the screen came back',
-    all(dialog(), 'settings-confirm').length === 1);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Keep'));
-  check('Keep is what ends the compositor\'s countdown',
-    sent.slice(before).some((m) => m.type === 'output.confirm'));
-  check('and the question goes away with it',
-    all(dialog(), 'settings-confirm').length === 0);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-  check('a rotation is the same provisional change',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.transform === '90') &&
-      all(dialog(), 'settings-confirm').length === 1);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Revert'));
-  check('and Revert takes it back without waiting out the deadline',
-    sent.slice(before).some((m) => m.type === 'output.revert'));
-
-  /* The click that is not a change. Every `output.configure` is a display
-     change to the compositor: it applies it and arms the 12 s revert, even
-     when the value it was handed is the one already on the screen. So
-     clicking the option that is already marked current used to raise the
-     Keep bar and hold Save off for 13 s, asking about a change that never
-     happened. A choice that is already the value is not an edit. */
-  before = sent.length;
-  const activeRotation = controls('Rotation')[0].children
-    .find((o) => o._classes.has('active'));
-  check('the rotation the desktop is using is the one marked current',
-    activeRotation?.textContent === 'Normal');
-  click(activeRotation);
-  check('clicking it sends no configure, because nothing would change',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-  check('and raises no Keep bar, because there is nothing to keep',
-    all(dialog(), 'settings-confirm').length === 0);
-  check('and leaves Save enabled, because the panel is not waiting on anything',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  before = sent.length;
-  const activeScale = controls('Scale')[0].children
-    .find((o) => o._classes.has('active'));
-  check('the scale the desktop is using is the one marked current',
-    activeScale?.textContent === '1×');
-  click(activeScale);
-  check('clicking it sends no configure either',
-    !sent.slice(before).some((m) => m.type === 'output.configure') &&
-      all(dialog(), 'settings-confirm').length === 0);
-
-  /* The expiry half, end to end in the stubbed DOM. `settingsPending`
-     arms a 13 s mirror of the compositor's 12 s deadline: when it lapses
-     with no answer, the Keep bar and the disabled Save must retire
-     together — a bar that outlives the decision it waited for would let
-     somebody confirm a change the compositor has already undone. And
-     after Keep, the cleared timer must not fire late and take the (now
-     settled) panel back to asking. */
-  {
-    const realTimeout = global.setTimeout;
-    const realClearTimeout = global.clearTimeout;
-    const timers = new Map();
-    let nextTimer = 0;
-    global.setTimeout = (fn, ms) => {
-      const id = ++nextTimer;
-      timers.set(id, { fn, ms });
-      return id;
-    };
-    global.clearTimeout = (id) => timers.delete(id);
-
-    before = sent.length;
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a provisional change reaching the shell raises the Keep bar',
-      sent.slice(before).some((m) => m.type === 'output.configure' &&
-        m.name === 'DP-1' && m.transform === '90') &&
-      all(dialog(), 'settings-confirm').length === 1);
-    check('the panel mirrors the deadline a touch past the compositor\'s 12 s',
-      [...timers.values()].some((t) => t.ms === 13000));
-    check('and Save stays disabled while the question is outstanding',
-      dialog().querySelector('.settings-save')?.disabled === true);
-
-    /* Let the mirror expire with no answer: doing nothing is Revert. */
-    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
-    timers.clear();
-    check('expiry retires the Keep bar on its own',
-      all(dialog(), 'settings-confirm').length === 0);
-    check('and re-enables Save, because the change is settled either way',
-      dialog().querySelector('.settings-save')?.disabled === false);
-    check('and expiry itself sends nothing — the compositor already undid it',
-      !sent.slice(before).some((m) => m.type === 'output.revert') &&
-      !sent.slice(before).some((m) => m.type === 'output.confirm'));
-
-    /* Keep again, then fire whatever the fake clock still holds: the
-       cleared mirror must not resurrect the question. */
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a fresh provisional change asks again',
-      all(dialog(), 'settings-confirm').length === 1);
-    before = sent.length;
-    click(all(dialog(), 'settings-confirm-button')
-      .find((b) => b.textContent === 'Keep'));
-    check('Keep sends output.confirm (cancels the compositor revert)',
-      sent.slice(before).some((m) => m.type === 'output.confirm'));
-    [...timers.values()].forEach((t) => t.fn());
-    timers.clear();
-    check('a late timer firing after Keep does not bring the question back',
-      all(dialog(), 'settings-confirm').length === 0);
-
-    /* Close/reopen inside the window: the unanswered state must survive.
-       closeSettings used to clear the timer and flag, so reopening
-       re-enabled Save with no Keep bar and config.save silently skipped
-       the unconfirmed head while the footer claimed Saved. */
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a provisional change before close raises the Keep bar',
-      all(dialog(), 'settings-confirm').length === 1);
-    check('and Save is disabled while it is outstanding',
-      dialog().querySelector('.settings-save')?.disabled === true);
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    check('closing the panel hides it',
-      globalThis.__shell.settingsEl.hidden === true);
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    check('reopening inside the window restores the Keep bar',
-      all(dialog(), 'settings-confirm').length === 1);
-    check('and Save stays disabled until the question is answered',
-      dialog().querySelector('.settings-save')?.disabled === true);
-    check('and the Save title still names the display question',
-      dialog().querySelector('.settings-save')?.title ===
-        'Answer the display question before saving');
-    /* The mirror kept running while closed: firing it after reopen must
-       retire the bar and re-enable Save (timer survived the close). */
-    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
-    timers.clear();
-    check('the surviving mirror retires the bar on expiry after reopen',
-      all(dialog(), 'settings-confirm').length === 0);
-    check('and re-enables Save once settled',
-      dialog().querySelector('.settings-save')?.disabled === false);
-    /* A change made, closed over, and reopened after its mirror has
-       expired (while closed) must not resurrect a stale bar or a dead Save. */
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a fresh provisional change asks again before the second close',
-      all(dialog(), 'settings-confirm').length === 1);
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
-    timers.clear();
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    check('reopening after the mirror expired while closed shows no stale bar',
-      all(dialog(), 'settings-confirm').length === 0);
-    check('and Save is enabled, because the change is settled',
-      dialog().querySelector('.settings-save')?.disabled === false);
-
-    global.setTimeout = realTimeout;
-    global.clearTimeout = realClearTimeout;
-  }
-
-  /* Saving. The panel says where, because the overlay file is a thing
-     somebody may want to go and look at — or delete, which is how the config
-     file is put back in charge. */
-  before = sent.length;
-  click(dialog().querySelector('.settings-save'));
-  check('Save asks the compositor to write the settings down',
-    sent.slice(before).some((m) => m.type === 'config.save'));
-  emit({ type: 'config.saved', path: '/home/me/.config/viewport/settings.json' });
-  check('and says where they went',
-    dialog().querySelector('.settings-hint').textContent ===
-      'Saved to /home/me/.config/viewport/settings.json');
-
-  /* A save the compositor refused. It answers with an `error` whose context is
-     `config.save`, and drawing that as the standing "not saved yet" hint is
-     how somebody walks away believing their settings are on disk and finds
-     them reverted at the next start. */
-  click(dialog().querySelector('.settings-save'));
-  emit({ type: 'error', context: 'config.save',
-    message: 'settings.json: Read-only file system' });
-  const failed = dialog().querySelector('.settings-hint');
-  check('a refused save is drawn in the compositor\'s own words',
-    failed?.textContent.includes('Read-only file system'));
-  check('and is not the standing not-saved-yet hint',
-    !failed?.textContent.includes('Save keeps them across a restart'));
-  check('and is marked as a failure rather than as a hint',
-    failed?.classList.contains('settings-hint-error'));
-
-  /* The next attempt clears it before any answer has arrived, so pressing
-     Save twice looks like two attempts rather than one lingering error. */
-  click(dialog().querySelector('.settings-save'));
-  check('trying again takes the failure off the line',
-    !dialog().querySelector('.settings-hint').textContent
-      .includes('Read-only file system'));
-  emit({ type: 'config.saved', path: '/home/me/.config/viewport/settings.json' });
-  check('and a save that works replaces it with where they went',
-    dialog().querySelector('.settings-hint').textContent ===
-      'Saved to /home/me/.config/viewport/settings.json');
-
-  /* A runtime setter the compositor refused. `output.configure` and
-     `config.wallpaper` answer with an `error` bearing their own context;
-     drawn only in the console, a refused rotation looked applied until the
-     panel's 13 s mirror retired the Keep bar, and a refused Arrange left half
-     the desk moved with no word. The footer carries it the same way a refused
-     save already does, saying what kind of thing did not happen. */
-  click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-  emit({ type: 'error', context: 'output.configure',
-    message: 'DP-1: no such mode' });
-  const refusedChange = dialog().querySelector('.settings-hint');
-  check('a refused display change is drawn in the panel footer',
-    refusedChange?.textContent.includes('no such mode'));
-  check('and says it was not applied rather than not saved',
-    refusedChange?.textContent.startsWith('Not applied:'));
-  /* The configure was refused, so the compositor armed no revert and
-     nothing is waiting to be confirmed: the Keep bar the click raised
-     must retire with the refusal, or it would outlive the panel's close
-     (closeSettings preserves an outstanding question) and block Save in
-     the next block, whose premise is a panel opening with nothing refused. */
-  check('and the Keep bar retires with the refusal, since nothing was armed',
-    all(dialog(), 'settings-confirm').length === 0);
-  check('and Save is offered again, because there is nothing to confirm',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  emit({ type: 'error', context: 'config.wallpaper',
-    message: 'the wallpaper could not be set' });
-  check('a refused wallpaper is drawn there too',
-    dialog().querySelector('.settings-hint')?.textContent
-      .includes('the wallpaper could not be set'));
-
-  /* And a config message from anywhere — an editor saving the config file,
-     another client on the socket — redraws the switches under the hand. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 40, outer: 3, smart: true }, dark_mode: true });
-  check('a change from outside the panel reaches the panel',
-    controls('Between windows')[0]?.value === '40' &&
-      controls('Dark applications')[0]?.textContent === 'On');
-
-  /* Escape closes it, from wherever the caret ended up. The only global key
-     handler in the shell, and the panel is the only surface it is for. */
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-  check('Escape closes the panel',
-    globalThis.__shell.settingsEl.hidden === true);
-
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-  check('and pressing it again with nothing open does nothing at all',
-    globalThis.__shell.settingsEl.hidden === true);
-
-  /* A switched-off display's geometry rows stay drawn but shut.
-     *
-     * Naming a mode, a scale or a rotation for a dark head maps it back into
-     * the compositor's space and arms the revert (`apply/output.rs`), so a
-     * live row here would turn a standby monitor on under somebody who asked
-     * for it dark. The Enabled switch above is the way back on, and it alone
-     * stays live; everything geometry-named refuses at the handler too,
-     * because the stub's `click` dispatches straight to the listener and a
-     * real keyboard activation is no better behaved than that promise. */
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', make: '', model: 'Screen', serial: '',
-      physical_width_mm: 344, physical_height_mm: 194,
-      x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 0, usable_width: 1920, usable_height: 1080,
-      scale: 1, transform: 'normal', enabled: false,
-      modes: [
-        { width: 1920, height: 1080, refresh: 60000,
-          preferred: true, current: true },
-        { width: 1920, height: 1080, refresh: 143998,
-          preferred: false, current: false },
-      ] },
-    { name: 'HDMI-A-1', make: '', model: 'Second', serial: '',
-      physical_width_mm: 600, physical_height_mm: 340,
-      x: 1920, y: 0, width: 1280, height: 720,
-      usable_x: 1920, usable_y: 0, usable_width: 1280, usable_height: 720,
-      scale: 1, transform: 'normal', enabled: true,
-      modes: [{ width: 1280, height: 720, refresh: 60000,
-        preferred: true, current: true }] },
-  ] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a switched-off display still opens the panel',
-    globalThis.__shell.settingsEl.hidden === false);
-
-  const offSelect = all(dialog(), 'settings-select')[0];
-  check('and its mode row is drawn disabled',
-    offSelect?.disabled === true);
-  check('and says why',
-    offSelect?.title === 'Turn this display on to change this setting');
-  check('and still shows the value the head carries',
-    offSelect?.value === '1920x1080@60000');
-
-  const offScale = controls('Scale')[0]?.children ?? [];
-  check('and its scale row is drawn disabled',
-    offScale.length > 0 && offScale.every((b) => b.disabled === true));
-  check('with the carried scale still marked current',
-    offScale.some((b) => b._classes.has('active') && b.textContent === '1×'));
-
-  const offRotation = controls('Rotation')[0]?.children ?? [];
-  check('and its rotation row is drawn disabled',
-    offRotation.length > 0 && offRotation.every((b) => b.disabled === true));
-
-  const offRecommended = controls('Recommended scale')[0];
-  check('and the recommended-scale button is drawn disabled',
-    offRecommended?.disabled === true);
-
-  before = sent.length;
-  click(offScale.find((b) => b.textContent === '2×'));
-  check('clicking a scale on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-  check('and raises no Keep bar',
-    all(dialog(), 'settings-confirm').length === 0);
-
-  before = sent.length;
-  click(offRotation.find((b) => b.textContent === '90°'));
-  check('clicking a rotation on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-
-  before = sent.length;
-  click(offRecommended);
-  check('the recommended scale on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-
-  before = sent.length;
-  offSelect.value = '1920x1080@143998';
-  (offSelect.listeners.change ?? []).forEach((fn) => fn({ stopPropagation() {} }));
-  check('changing the mode on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-  check('and leaves Save enabled, because nothing is outstanding',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  /* The way back on is the switch, which stays live: it is the one control
-     on a dark display that may name the head. */
-  const enabledSwitch = controls('Enabled')[0];
-  check('and the Enabled switch itself stays live',
-    enabledSwitch?.disabled !== true && enabledSwitch?.textContent === 'Off');
-  before = sent.length;
-  click(enabledSwitch);
-  check('and turning it on sends the power configure for that head',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.enabled === true));
-
-  /* That click is a real provisional change, so it arms the Keep question
-     (`settingsPending`) like any other: answer it, or the outstanding bar
-     and the blocked Save would follow the panel into the next block and
-     read as that block's own refusals. Keep is the answer that settles it
-     without needing the compositor to echo a layout. */
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Keep'));
-  check('and answering it leaves Save offered again',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  /* Escape closes it again, so the teardown and the sections after this one
-     see the panel shut. */
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-
-  /* Put the desktop back the way the sections after this one expect it.
-     This block replaced the window rules and the monitor's mode list, and a
-     config message replaces the rules wholesale.
-
-     The four custom properties are removed by hand rather than sent as a
-     config message, because there is no message that removes one: a config
-     that omits `gaps` leaves whatever the last one set — deliberately, so a
-     reload cannot silently reset a value — and the stylesheet section further
-     down checks what `shell.css` itself declares, which is only visible with
-     nothing overriding it. */
-  for (const property of ['--gap', '--gap-outer', '--window-radius',
-    '--window-border']) {
-    document.documentElement.style.removeProperty(property);
-  }
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { smart: false }, border: { smart: false } });
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
-
-/* --- settings fields: a refused value is shown, not silently replaced ----
- *
- * The panel sends a value only once it has been committed, but it has to say
- * something about a value it will not send *before* that — a box that took
- * `-4` and only put the old number back when the caret left it looked as
- * though it had accepted one. These check the three halves of that promise:
- * the reason is drawn while it is being typed, Save is off while it stands,
- * and Escape is the way back to the value the compositor last applied.
- *
- * Checked through the drawn panel rather than through the validators, because
- * what this feature is for is what somebody looking at the dialog sees, and
- * the DOM here is stubbed just far enough to answer that.
- * --------------------------------------------------------------------- */
-
-{
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const dialog = () => globalThis.__shell.settingsEl.children[0];
-  const row = (label) => all(dialog(), 'settings-row')
-    .find((candidate) => candidate.children[0]?.textContent === label);
-  const field = (label) => row(label)?.children[1]?.children[0];
-  /* The refusal line, which exists only while there is something to refuse
-     and is drawn directly under the row it belongs to. */
-  const notice = (label) => {
-    const line = row(label)?.nextSibling;
-    return line?._classes.has('settings-invalid') ? line : undefined;
-  };
-  const save = () => dialog().querySelector('.settings-save');
-  const type = (input, value) => { input.value = value; input.dispatch('input'); };
-  const key = (input, name) => (input.listeners.keydown ?? []).forEach((fn) =>
-    fn({ key: name, preventDefault() {}, stopPropagation() {} }));
-  const click = (el) => (el.listeners.click ?? []).forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 8, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('the settings panel opens with nothing refused',
-    save().disabled === false && dialog().querySelector('.settings-invalid') === null);
-
-  /* Typed, not committed. This is the half that did not exist: the old commit
-     put the previous number back and said nothing, so the value somebody
-     typed simply vanished. */
-  let before = sent.length;
-  const inner = field('Between windows');
-  /* Past the ceiling the compositor itself enforces (`0..=1 << 20` in
-     `crates/viewport/src/apply/config.rs`), because below it the desktop is
-     already running the value and the box has to send it back — see the
-     compositor-echoed case at the end of this block. */
-  type(inner, '1048577');
-  check('an out-of-range gap says which bound it missed',
-    notice('Between windows')?.textContent === 'Cannot be more than 1048576.');
-  check('nothing is sent while it is out of range',
-    !sent.slice(before).some((m) => m.type === 'config.gaps'));
-  check('and Save will not write a setting the desktop is not running',
-    save().disabled === true);
-  check('the button says which kind of thing it wants',
-    save().title === 'Fix the settings the panel has refused before saving');
-
-  /* Typing over it is how it is fixed, and that has to take the line away
-     without the panel being rebuilt under the caret. */
-  type(inner, '24');
-  check('a value back in range takes the message away',
-    notice('Between windows') === undefined);
-  check('and Save is offered again', save().disabled === false);
-
-  /* A fraction of a pixel is refused rather than read as its whole part:
-     12.5 used to become 12 and go out, which is the same quiet substitution
-     by another route. */
-  before = sent.length;
-  type(inner, '12.5');
-  check('a fractional number is refused rather than truncated',
-    notice('Between windows')?.textContent ===
-      'Enter a whole number of pixels.');
-  (inner.listeners.change ?? []).forEach((fn) => fn({}));
-  check('and it does not commit its whole part',
-    !sent.slice(before).some((m) => m.type === 'config.gaps'));
-
-  /* Two fields at once: the gate stays shut until the last of them is fixed,
-     so one escape does not carry a second mistake into a settings file. */
-  type(inner, '');
-  type(field('Thickness'), '-1');
-  check('an empty box is refused rather than read as zero',
-    notice('Between windows')?.textContent ===
-      'Enter a whole number of pixels.');
-  check('and a second field is refused on its own terms',
-    notice('Thickness')?.textContent === 'Cannot be negative.');
-  check('Save stays off while any of them is refused',
-    save().disabled === true);
-  type(inner, '8');
-  check('fixing one of two leaves Save off', save().disabled === true);
-  type(field('Thickness'), '2');
-  check('and fixing the second opens it', save().disabled === false);
-
-  /* The guard is on the action as well as the drawing: a click that somehow
-     reaches the handler must not write the refused fields. */
-  type(inner, '-4');
-  before = sent.length;
-  click(save());
-  check('Save cannot be pressed into writing a refused value',
-    !sent.slice(before).some((m) => m.type === 'config.save'));
-  key(inner, 'Escape');
-  check('and Escape is still the way back to what is applied',
-    inner.value === '8' && save().disabled === false &&
-      notice('Between windows') === undefined);
-
-  /* The wallpaper is the other free-text field. Its shapes are the
-     compositor's own: a path, a URL, or a CSS value. A colour by name is the
-     one everybody gets wrong and the compositor refuses it, so it is refused
-     here rather than sent and turned down over the socket. */
-  const picture = field('Picture');
-  before = sent.length;
-  type(picture, 'black');
-  check('a colour by name is refused as it is typed',
-    notice('Picture')?.textContent ===
-      'A colour has to be written as #rrggbb or rgb(…), not by name.');
-  check('and Save waits for a wallpaper that means something',
-    save().disabled === true);
-  check('the reason is drawn under the picture row, not beside the box',
-    row('Picture').nextSibling === notice('Picture'));
-  key(picture, 'Enter');
-  check('Enter does not send a refused wallpaper',
-    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
-
-  /* Every shape the compositor accepts, each taken straight back out of the
-     refusal — the empty string included, because it is how a picture is taken
-     away. The last five are `looks_like_css` shapes a narrower check once
-     refused — nested parens, a vendor prefix, an underscore, a digit-led
-     name — which disabled Save panel-wide over a wallpaper the desktop was
-     already running. */
-  for (const value of ['#1a1b26', 'transparent', 'rgb(1,2,3)',
-    'linear-gradient(#1a1b26, #24283b)', 'url(/pic/wall.png)',
-    'file:///pic/w.png', '~/Pictures/w.png', '/pic/w.png',
-    'holiday (1).png', '',
-    'linear-gradient(rgb(26,27,38),rgb(36,40,59))',
-    '-webkit-linear-gradient(red,blue)', '_custom(x)', 'linear_gradient(x)',
-    '2d-gradient(x)']) {
-    type(picture, value);
-    check(`"${value}" is a wallpaper the compositor can be given`,
-      notice('Picture') === undefined && save().disabled === false);
-  }
-
-  type(picture, '~/Pictures/next.png');
-  before = sent.length;
-  key(picture, 'Enter');
-  check('a wallpaper that means something goes out on Enter',
-    sent.slice(before).find((m) => m.type === 'config.wallpaper')?.path
-      === '~/Pictures/next.png');
-
-  type(picture, 'black');
-  key(picture, 'Escape');
-  check('Escape puts the applied wallpaper back and takes the line with it',
-    picture.value === 'file:///pic/w.png' &&
-      notice('Picture') === undefined && save().disabled === false);
-
-  /* The latch that keeps `change` from repeating what `Enter` already sent is
-     set by a commit that sent something. A commit over the value the
-     compositor already has sends nothing, so it must not latch either: a box
-     that did kept the next edit as well, and went on dropping edits in
-     silence until Escape or a redraw replaced it. */
-  const unchanged = field('Around the edge');
-  before = sent.length;
-  unchanged.value = '2';
-  (unchanged.listeners.change ?? []).forEach((fn) => fn({}));
-  check('committing the value the compositor already has sends nothing',
-    !sent.slice(before).some((m) => m.type === 'config.gaps'));
-  before = sent.length;
-  unchanged.value = '5';
-  (unchanged.listeners.change ?? []).forEach((fn) => fn({}));
-  check('and the edit after it still goes out',
-    sent.slice(before).some((m) => m.type === 'config.gaps' && m.outer === 5));
-
-  /* The latch still does its own job: one edit, one commit. `change` and
-     `blur` both fire on the way out of a box that already sent on Enter. */
-  before = sent.length;
-  const once = field('Between windows');
-  once.value = '11';
-  key(once, 'Enter');
-  (once.listeners.change ?? []).forEach((fn) => fn({}));
-  (once.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('Enter followed by the change and blur it causes sends once',
-    sent.slice(before).filter((m) => m.type === 'config.gaps').length === 1);
-
-  /* A redraw is built from what the compositor said, and every one of those
-     values was accepted — so it cannot leave a dead Save behind, and it does
-     not have to remember an argument about a box it has just replaced. */
-  type(field('Between windows'), '1048577');
-  check('a refused gap is showing before the redraw',
-    save().disabled === true);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 8, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  check('a redraw from the compositor drops the refusal with the box',
-    dialog().querySelector('.settings-invalid') === null &&
-      save().disabled === false);
-
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-  check('and the panel still closes on Escape from anywhere else',
-    globalThis.__shell.settingsEl.hidden === true);
-
-  /* A value the compositor accepted on the way in is never one the panel
-     refuses on the way out. `config.gaps` is held to `0..=1 << 20` in the
-     compositor (`apply/config.rs`) and `config.border` to the same range, so a
-     gap of 4000 set from the config file or the CLI renders fine; a box that
-     refused it would turn Save off for every setting on the panel the moment
-     that box was committed, over a desktop that is working. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 4000, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  const echoed = field('Between windows');
-  check('a gap above 1000 that the compositor applied is drawn as it is',
-    echoed.value === '4000' &&
-      document.documentElement.style.getPropertyValue('--gap') === '4000px');
-  check('and the box declares the same ceiling the compositor enforces',
-    echoed.max === '1048576');
-  before = sent.length;
-  (echoed.listeners.change ?? []).forEach((fn) => fn({}));
-  check('committing a gap the compositor already applied is no refusal',
-    notice('Between windows') === undefined && save().disabled === false);
-  /* The edge of the range, exactly: the last pixel the compositor takes goes
-     out, the first one past it is refused here. A fresh box, because the one
-     above has spent its one commit — a real second edit follows a config echo,
-     which redraws the panel with a new box. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 4000, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  const edge = field('Between windows');
-  before = sent.length;
-  type(edge, '1048576');
-  check('the last value the compositor accepts is accepted here',
-    notice('Between windows') === undefined && save().disabled === false);
-  (edge.listeners.change ?? []).forEach((fn) => fn({}));
-  check('and it reaches the compositor',
-    sent.slice(before).some((m) =>
-      m.type === 'config.gaps' && m.inner === 1048576));
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-
-  /* Put the desktop back the way the sections after this one expect it, the
-     same way the panel block above does: the gaps this block set are removed
-     by hand because no config message can remove one. */
-  for (const property of ['--gap', '--gap-outer', '--window-radius',
-    '--window-border']) {
-    document.documentElement.style.removeProperty(property);
-  }
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { smart: false }, border: { smart: false } });
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
-
-  {
-    /* W1E-12: an output.layout that leaves physical outputs and modes alone
-       still fires for every layer-shell surface. With settings open, only a
-       real display change may rebuild the dialog; the identical view.query
-       Config reply must not undo that guard either. */
-    const sh = globalThis.__shell;
-    const baseInfo = { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true };
-    emit({ type: 'output.layout', outputs: [baseInfo] });
-    const wasOpen = !sh.settingsEl.hidden;
-    if (!wasOpen) emit({ type: 'shell.command', command: 'settings', args: [] });
-    const beforePanel = sh.settingsEl.children[0];
-    const cfg = { type: 'config', layout: mode, rules: HARNESS_RULES };
-    emit(cfg);
-    const settledPanel = sh.settingsEl.children[0];
-    emit({ type: 'output.layout', outputs: [{ ...baseInfo }] });
-    check('an unchanged output.layout leaves an open settings panel in place',
-      settledPanel !== undefined && sh.settingsEl.children[0] === settledPanel);
-    emit(cfg);
-    check('the identical Config reply to view.query leaves it in place too',
-      sh.settingsEl.children[0] === settledPanel);
-    emit({ type: 'output.layout', outputs: [{ ...baseInfo,
-      modes: [{ width: 1920, height: 1080, refresh: 60000, current: true }] }] });
-    check('a changed physical output/modes list redraws the settings panel',
-      beforePanel !== undefined && sh.settingsEl.children[0] !== settledPanel);
-    if (!wasOpen) emit({ type: 'shell.command', command: 'settings', args: [] });
-    emit({ type: 'output.layout', outputs: [baseInfo] });
-    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  }
 
 /* --- the screen-share chooser ------------------------------------------
  *
@@ -10021,17 +8984,11 @@ if (mode === 'scrolling') {
     }
 
     /* `:focus-visible` is the browser's own ring for anything reached by Tab
-       rather than by the arrow keys — the settings panel's switches, the
-       calendar's arrows and the lock screen's Unlock button. It is asserted
-       with the element in focus, which is the only state it applies in:
-       without the focus the rule matches nothing and the ring could be deleted
-       without any check noticing. */
+       rather than by the arrow keys — the calendar's arrows and the lock
+       screen's Unlock button. It is asserted with the element in focus, which
+       is the only state it applies in: without the focus the rule matches
+       nothing and the ring could be deleted without any check noticing. */
     for (const [what, build] of [
-      ['a settings switch', () => {
-        const dlg = new El('div'); dlg.className = 'settings-dialog';
-        const b = new El('button'); b.className = 'settings-toggle';
-        dlg.append(b); documentElement.append(dlg); return b;
-      }],
       ['a calendar arrow', () => {
         const cal = new El('div'); cal.id = 'calendar';
         const b = new El('button'); b.className = 'calendar-step';
@@ -10739,16 +9696,11 @@ if (mode === 'scrolling') {
         === '#ffffff14');
 
     /* States drawn on a single colour: today is a Highlight fill whose text
-       defaults to the surface colour, and an on switch is the stock accent
-       everywhere. */
+       defaults to the surface colour. */
     const today = syn('calendar-day today', 'span');
     check('and today is HighlightText on Highlight',
       sheet.value(today, 'background-color', fc) === 'Highlight'
       && sheet.value(today, 'color', fc) === 'HighlightText');
-    const toggle = syn('settings-toggle on', 'button');
-    check('an on switch is drawn in Highlight rather than the stock accent',
-      sheet.value(toggle, 'border-top-color', fc) === 'Highlight'
-      && sheet.value(toggle, 'border-top-color') === '#7aa2f7');
 
     /* The bar, the dialogs and the desktop: no gradient against the
        palette, no shadow standing in for an edge, and no picture. */
@@ -12743,8 +11695,8 @@ emit({ type: 'view.removed', id: 4 });
    *
    * Every keyboard surface in the shell now answers through the one set of
    * helpers in keys.js, so these checks cover the surfaces that have a
-   * handler (launcher, clipboard, and the document-level handler for the
-   * settings panel) rather than one picker's copy of the arithmetic. The
+   * handler (launcher, clipboard, and the document-level Escape handler)
+   * rather than one picker's copy of the arithmetic. The
    * DOM is stubbed: a "press" is a listener call with the event fields a
    * browser sets, including `ctrlKey`/`shiftKey`/`repeat` where the check
    * is about them. */
@@ -12874,21 +11826,10 @@ emit({ type: 'view.removed', id: 4 });
     docKeydown({ key: 'Escape' });
     check('t_418dcc4e: the next real Escape closes the surface now on top',
       sh.notificationCentreEl.hidden === true);
-
-    /* And the settings panel, which binds no key-nav of its own: with no
-       key-nav surface up, the document handler is its Escape, and a
-       repeat of that press closes nothing twice. */
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    const settingsWasOpen = sh.settingsEl.hidden === false;
-    docKeydown({ key: 'Escape', repeat: true });
-    check('t_418dcc4e: an auto-repeat Escape leaves the settings panel standing',
-      settingsWasOpen && sh.settingsEl.hidden === false);
-    docKeydown({ key: 'Escape' });
-    check('t_418dcc4e: Escape closes the settings panel when nothing is over it',
-      settingsWasOpen && sh.settingsEl.hidden === true);
     docKeydown({ key: 'Escape' });
     check('t_418dcc4e: Escape with nothing open closes nothing',
-      sh.settingsEl.hidden === true && sh.launcherEl.hidden === true);
+      sh.clipboardEl.hidden === true && sh.notificationCentreEl.hidden === true
+        && sh.launcherEl.hidden === true);
 
     /* Arrow navigation on a one-item list wraps onto the same row and
        keeps the keyboard inside the surface: the row stays the
@@ -12975,7 +11916,7 @@ emit({ type: 'view.removed', id: 4 });
       trayMenu().hidden === true);
 
     /* Cleanup so the teardown below starts from closed surfaces. */
-    for (const close of ['launcher', 'clipboard', 'notifications', 'settings']) {
+    for (const close of ['launcher', 'clipboard', 'notifications']) {
       emit({ type: 'shell.command', command: close, args: [] });
     }
     emit({ type: 'config', layout: mode, rules: HARNESS_RULES });

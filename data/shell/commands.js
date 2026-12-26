@@ -162,9 +162,6 @@ function handleShellCommand(command, args) {
     case 'calendar':
       toggleCalendar();
       break;
-    case 'settings':
-      toggleSettings();
-      break;
 
     case 'bar.toggle':
       toggleBar();
@@ -653,9 +650,8 @@ const pendingViewReplay = [];
 
 /* Set by `output.layout` when its own sync already ran relayoutAll() and a
  * `view.query` was sent. The immediate Config reply can skip its duplicate
- * relayout (and settings redraw) when it is identical to the previous Config;
- * any intervening message clears it, and a changed Config always runs the
- * pass. */
+ * relayout when it is identical to the previous Config; any intervening
+ * message clears it, and a changed Config always runs the pass. */
 let pendingOutputLayoutConfigSkip = false;
 let lastConfigSignature = null;
 /* Per-block signatures so an identical (or mostly identical) Config does not
@@ -680,8 +676,6 @@ let keybindsRawSignature = null;
 function configSignatureOf(value) {
   return value === undefined ? 'undefined' : JSON.stringify(value);
 }
-/* What the settings panel's Displays section last drew from. */
-let lastSettingsOutputsSignature = null;
 
 const EXTENSION_SPECS = {
   layout: {
@@ -904,7 +898,6 @@ function finishLayoutConfig(message, skipDuplicateConfig = false) {
     reapplyWindowRules();
     if (!skipDuplicateConfig) {
       relayoutAll();
-      settingsChanged();
     }
   } finally {
     if (!initialConfigReady) {
@@ -928,9 +921,7 @@ function finishLayoutConfig(message, skipDuplicateConfig = false) {
 }
 
 function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
-  /* The whole message, kept as it arrived, for the settings panel to draw
-     its switches from. Before anything below unpacks it: what the panel
-     needs is what the compositor *said*, not what the page did with it. */
+  /* The whole message, kept as it arrived. */
   const configSignature = JSON.stringify(message);
   const configDuplicate = configSignature === lastConfigSignature;
   lastConfigSignature = configSignature;
@@ -1122,10 +1113,6 @@ function dispatchViewport(message) {
       break;
 
     case 'output.layout': {
-      const settingsSignature = physicalOutputsSignature(message.outputs);
-      const settingsOutputsChanged =
-        settingsSignature !== lastSettingsOutputsSignature;
-      lastSettingsOutputsSignature = settingsSignature;
       syncOutputs(message.outputs);
       /* A lock screen is built from the outputs that exist when it goes up,
          and nothing re-sends the lock when one comes or goes: Rust
@@ -1137,25 +1124,14 @@ function dispatchViewport(message) {
       refreshLockScreenForLayout();
       if (initialConfigReady) {
         /* `syncOutputs` has already relaid out; an identical Config reply to
-           the view.query below skips a second full pass and a settings redraw. */
+           the view.query below skips a second full pass. */
         pendingOutputLayoutConfigSkip = true;
         send({ type: 'view.query' });
       } else {
         pendingOutputLayoutConfigSkip = false;
       }
-      /* The panel's Displays section is drawn from these, so a monitor
-         unplugged — or a mode that has just been applied — redraws it. A
-         layer surface arriving leaves the heads identical and must not
-         rebuild an open panel (and lose typed field state). */
-      if (settingsOutputsChanged) settingsChanged();
       break;
     }
-
-    /* The runtime settings were written down. Only the panel cares, and only
-       so it can say so on the line along its bottom. */
-    case 'config.saved':
-      settingsWasSaved(message.path);
-      break;
 
     case 'view.added':
       addView(message);
@@ -1386,18 +1362,6 @@ function dispatchViewport(message) {
 
     case 'error':
       console.error(`viewport: ${message.context}: ${message.message}`);
-      /* A refusal of something the panel asked for is not a console line: the
-         panel is where somebody is looking for the answer. `config.save` was
-         never written down; `output.configure` and `config.wallpaper` were
-         not applied, which used to look like success until the panel's own
-         mirror retired the Keep bar over a screen that never changed, or a
-         half-arranged desk stayed overlapped with no explanation. Other
-         errors stay in the log, as they have no surface of their own. */
-      if (message.context === 'config.save'
-          || message.context === 'output.configure'
-          || message.context === 'config.wallpaper') {
-        settingsRefused(message.context, message.message);
-      }
       break;
 
     default:
@@ -1533,30 +1497,19 @@ document.addEventListener('click', () => {
      leaving that to rows that mostly are not buttons. What reaches here is a
      click past it — and the click on the clock that opens it stops itself. */
   closeCalendar();
-  /* And the settings panel. Its dialog stops the clicks that act — a switch,
-     a field clicked for the caret, Save — so what reaches here is a click on
-     the desktop beyond it. Closing it gives the keyboard back, and leaves any
-     unconfirmed display change to the compositor's own deadline, which is the
-     safe way for it to end. */
-  closeSettings();
 });
 
 /* Escape closes the topmost open surface.
  *
  * The only global key handler in the shell, and it is here rather than in
- * settings.js for the reason the click above is here: it is a rule about the
+ * keys.js for the reason the click above is here: it is a rule about the
  * document, not about one dialog, and a keydown that lands on the body reaches
  * no element's own listener. The topmost key-nav surface goes first — its
- * binding is on its dialog, which this press never reaches — and only when
- * no such surface is up does the settings panel close, which is the one
- * surface with several fields in it, so "get me out of this" has to work
- * from wherever the caret ended up — the fields' own Escape handlers stop
- * the event when they have something to undo, so the first press puts a
- * half-typed number back and the second closes the panel. One press, one
+ * binding is on its dialog, which this press never reaches. One press, one
  * surface, always: a held Escape's repeats close nothing, and a press while
- * a picker sits over the panel takes the picker down and leaves the panel.
+ * another surface sits over the topmost one takes only the topmost down.
  *
- * Every other picker is also dismissed by pressing its own chord again,
+ * Every picker is also dismissed by pressing its own chord again,
  * which works because the compositor routes bound chords before the page
  * sees them. */
 document.addEventListener('keydown', (event) => {
@@ -1565,10 +1518,8 @@ document.addEventListener('keydown', (event) => {
      surface down, and the repeat must not take the next one with it. */
   if (isRepeatKeydown(event)) return;
   /* The topmost key-nav surface first: its own binding is on its dialog,
-     which a keydown that landed on the body never reaches. Only when no
-     such surface is up does the settings panel — which binds no key-nav
-     of its own, because its fields are the keyboard — close here. One
-     press, one surface: never the panel and a picker together. */
+     which a keydown that landed on the body never reaches. One press, one
+     surface. */
   const top = typeof keyNavTop === 'function' ? keyNavTop() : null;
   const dismiss = top ? keyNavState.get(top)?.on?.dismiss : null;
   if (typeof dismiss === 'function') {
@@ -1576,9 +1527,6 @@ document.addEventListener('keydown', (event) => {
     dismiss();
     return;
   }
-  if (!settingsOpen) return;
-  event.preventDefault?.();
-  closeSettings();
 });
 
 send({ type: 'output.query' });

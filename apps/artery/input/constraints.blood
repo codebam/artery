@@ -12,6 +12,9 @@ pub struct ActiveConstraint {
     pub kind: ConstraintKind
     pub region_rect: artery.state.views.Rect
     pub active: bool = true
+    pub has_anchor: bool = false
+    pub anchor_x: f64 = 0.0
+    pub anchor_y: f64 = 0.0
 }
 
 /// Tracks active pointer constraints and `remembered_confinement` across unfocus/refocus.
@@ -21,6 +24,17 @@ pub struct ConstraintState {
     pub active: Option<ActiveConstraint> = .None
     pub remembered_confinement: Map<u64, artery.state.views.Rect> = Map.new()
     pub pointer_refresh_pending: bool = false
+    // Locked-anchor cache: `clamp_pointer` is also called from read-borrowed
+    // `ArteryState` in runtime_xwayland, so it cannot mutate `active` in place;
+    // these interior-mutable cells remember the first-call anchor instead.
+    priv lock_cache_valid: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    priv lock_cache_surface: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    priv lock_cache_min_x: std.cell.Cell<f64> = std.cell.Cell.new(0.0)
+    priv lock_cache_min_y: std.cell.Cell<f64> = std.cell.Cell.new(0.0)
+    priv lock_cache_max_x: std.cell.Cell<f64> = std.cell.Cell.new(0.0)
+    priv lock_cache_max_y: std.cell.Cell<f64> = std.cell.Cell.new(0.0)
+    priv lock_cache_anchor_x: std.cell.Cell<f64> = std.cell.Cell.new(0.0)
+    priv lock_cache_anchor_y: std.cell.Cell<f64> = std.cell.Cell.new(0.0)
 }
 
 pub fn ConstraintState.new() -> ConstraintState {
@@ -33,6 +47,7 @@ pub fn ConstraintState.activate(mut r#self: ConstraintState, surface_id: u64, ki
     if rect.is_empty() {
         return
     }
+    r#self.lock_cache_valid.set(false)
     r#self.active = .Some(ActiveConstraint { surface_id, kind, region_rect: rect, active: true })
     if kind is .Confined {
         r#self.remembered_confinement.insert(surface_id, rect)
@@ -45,6 +60,7 @@ pub fn ConstraintState.activate(mut r#self: ConstraintState, surface_id: u64, ki
 pub fn ConstraintState.release_for_surface(mut r#self: ConstraintState, surface_id: u64) {
     if r#self.active is .Some(c) {
         if c.surface_id == surface_id {
+            r#self.lock_cache_valid.set(false)
             r#self.active = .None
             r#self.pointer_refresh_pending = true
         }
@@ -62,11 +78,13 @@ pub fn ConstraintState.forget_surface(mut r#self: ConstraintState, surface_id: u
 }
 
 pub fn ConstraintState.clear_all(mut r#self: ConstraintState) {
+    r#self.lock_cache_valid.set(false)
     r#self.active = .None
     r#self.pointer_refresh_pending = true
 }
 
-/// Clamp a pointer coordinate to the active confinement rectangle (if confined).
+/// Clamp a pointer coordinate to the active confinement rectangle (if confined),
+/// or pin it to the locked anchor (if locked).
 pub fn ConstraintState.clamp_pointer(r#self: ConstraintState, px: f64, py: f64) -> (f64, f64) {
     let c = match r#self.active {
         .Some(ac) if ac.active => ac
@@ -83,6 +101,33 @@ pub fn ConstraintState.clamp_pointer(r#self: ConstraintState, px: f64, py: f64) 
     // snap it to the confinement box center so confinement cannot be bypassed.
     let center_x = (min_x + max_x) * 0.5
     let center_y = (min_y + max_y) * 0.5
+    if c.kind is .Locked {
+        if c.has_anchor {
+            return (c.anchor_x, c.anchor_y)
+        }
+        let cache_hit = r#self.lock_cache_valid.get()
+            && r#self.lock_cache_surface.get() == c.surface_id
+            && r#self.lock_cache_min_x.get() == min_x
+            && r#self.lock_cache_min_y.get() == min_y
+            && r#self.lock_cache_max_x.get() == max_x
+            && r#self.lock_cache_max_y.get() == max_y
+        if cache_hit {
+            return (r#self.lock_cache_anchor_x.get(), r#self.lock_cache_anchor_y.get())
+        }
+        let anchor_px = if px.is_nan() || px.is_infinite() { center_x } else { px }
+        let anchor_py = if py.is_nan() || py.is_infinite() { center_y } else { py }
+        let ax = if anchor_px < min_x { min_x } else if anchor_px > max_x { max_x } else { anchor_px }
+        let ay = if anchor_py < min_y { min_y } else if anchor_py > max_y { max_y } else { anchor_py }
+        r#self.lock_cache_surface.set(c.surface_id)
+        r#self.lock_cache_min_x.set(min_x)
+        r#self.lock_cache_min_y.set(min_y)
+        r#self.lock_cache_max_x.set(max_x)
+        r#self.lock_cache_max_y.set(max_y)
+        r#self.lock_cache_anchor_x.set(ax)
+        r#self.lock_cache_anchor_y.set(ay)
+        r#self.lock_cache_valid.set(true)
+        return (ax, ay)
+    }
     let cx = if px.is_nan() || px.is_infinite() {
         center_x
     } else if px < min_x {

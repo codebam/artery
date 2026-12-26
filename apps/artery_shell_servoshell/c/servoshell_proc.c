@@ -56,14 +56,17 @@ int artery_servoshell_stop_child(int32_t pid, int grace_ms)
     if (pid <= 0) {
         return 0;
     }
-    int wait_ms = grace_ms > 0 ? grace_ms : ARTERY_SERVOSHELL_TERM_GRACE_MS;
+    int wait_ms = grace_ms < 0 ? ARTERY_SERVOSHELL_TERM_GRACE_MS : grace_ms;
     if (kill((pid_t)pid, SIGTERM) != 0 && errno != ESRCH) {
         return -errno;
     }
     int status = 0;
     int waited = 0;
     while (waited < wait_ms) {
-        pid_t r = waitpid((pid_t)pid, &status, WNOHANG);
+        pid_t r;
+        do {
+            r = waitpid((pid_t)pid, &status, WNOHANG);
+        } while (r < 0 && errno == EINTR);
         if (r == (pid_t)pid) {
             return status;
         }
@@ -71,14 +74,30 @@ int artery_servoshell_stop_child(int32_t pid, int grace_ms)
             return -errno;
         }
         struct timespec ts = { .tv_sec = 0, .tv_nsec = ARTERY_SERVOSHELL_TERM_POLL_MS * 1000 * 1000 };
-        nanosleep(&ts, NULL);
+        struct timespec rem;
+        while (nanosleep(&ts, &rem) != 0) {
+            if (errno != EINTR) {
+                break;
+            }
+            ts = rem;
+        }
         waited += ARTERY_SERVOSHELL_TERM_POLL_MS;
     }
-    (void)kill((pid_t)pid, SIGKILL);
-    if (waitpid((pid_t)pid, &status, 0) < 0) {
+    if (kill((pid_t)pid, SIGKILL) != 0 && errno != ESRCH) {
         return -errno;
     }
-    return status;
+    for (;;) {
+        pid_t r = waitpid((pid_t)pid, &status, 0);
+        if (r == (pid_t)pid) {
+            return status;
+        }
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r < 0) {
+            return -errno;
+        }
+    }
 }
 
 /* Open dir_path without following symlinks and verify it is a real 0700
