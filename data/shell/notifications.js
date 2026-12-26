@@ -135,6 +135,8 @@ function renderNotificationCentre() {
   const footer = document.createElement('div');
   footer.className = 'notification-centre-footer';
   const clear = document.createElement('button');
+  clear.type = 'button';
+  clear.setAttribute('type', 'button');
   clear.className = 'notification-centre-clear';
   clear.textContent = 'Clear all';
   keyNavRowEl(clear);
@@ -194,6 +196,9 @@ function notificationRow(entry) {
   head.append(age);
 
   const forget = document.createElement('button');
+  forget.type = 'button';
+  forget.setAttribute('type', 'button');
+  forget.setAttribute('aria-label', 'Forget notification');
   forget.className = 'notification-centre-forget';
   forget.textContent = '✕';
   forget.addEventListener('click', (e) => {
@@ -473,11 +478,16 @@ function buildNotificationGroup(output, message) {
   head.append(countEl);
 
   const expandEl = document.createElement('button');
+  expandEl.type = 'button';
+  expandEl.setAttribute('type', 'button');
   expandEl.className = 'notification-close notification-expand';
   expandEl.hidden = true;
   head.append(expandEl);
 
   const close = document.createElement('button');
+  close.type = 'button';
+  close.setAttribute('type', 'button');
+  close.setAttribute('aria-label', 'Dismiss notification');
   close.className = 'notification-close notification-dismiss';
   close.textContent = '×';
   head.append(close);
@@ -544,6 +554,8 @@ function buildNotificationGroup(output, message) {
 
 /* Register a message in a card, with its own expiry timer. */
 function addNotificationToGroup(group, message) {
+  const existing = notifications.get(message.id);
+  if (existing) clearTimeout(existing.timer);
   group.messages.push({ id: message.id, message });
   const ms = notificationTimeoutMs(message);
   notifications.set(message.id, {
@@ -587,6 +599,7 @@ function retireNotificationGroup(group, immediate = false) {
        over the windows, and no click and no timer will ever take it away.
        setTimeout is not on the animation clock, so this is the one that
        lands. */
+    clearTimeout(group.fallback);
     group.fallback = setTimeout(remove, NOTIFICATION_EXIT_FALLBACK_MS);
     animateNotificationOut(group.el, remove);
   }

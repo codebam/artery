@@ -44,14 +44,15 @@
  * it is reachable by script but not a Tab stop: there is one dialog and it
  * goes away when answered, and a Tab stop left behind is a place the caret
  * could land in an empty page. */
-function markScreencastDialog(dialog, title, help) {
+function markScreencastDialog(dialog, title, help, extraId) {
   dialog.setAttribute('role', 'dialog');
   dialog.setAttribute('aria-modal', 'true');
   dialog.tabIndex = -1;
   title.id = 'screencast-title';
   help.id = 'screencast-help';
   dialog.setAttribute('aria-labelledby', 'screencast-title');
-  dialog.setAttribute('aria-describedby', 'screencast-help');
+  dialog.setAttribute('aria-describedby',
+    extraId ? `screencast-help ${extraId}` : 'screencast-help');
 }
 
 /* Mark a row as one of the things being chosen between.
@@ -109,6 +110,9 @@ let screencastPick = null;
 let screencastPickId = 0;
 
 function showScreencastPicker(message) {
+  if (!message || typeof message !== 'object' || !Number.isFinite(message.id)) return;
+  shortcutsPick = null;
+  shortcutsPickId = 0;
   screencastPick = message;
   screencastPickId = message.id;
   renderScreencastPicker();
@@ -191,7 +195,8 @@ function renderScreencastPicker() {
     ? 'An application is asking to use this desktop as if it were sitting here.'
     : 'An application is asking for a picture of this desktop.';
   dialog.append(help);
-  markScreencastDialog(dialog, title, help);
+  markScreencastDialog(dialog, title, help,
+    remote ? 'screencast-devices' : null);
 
   /* The device set, spelled out and marked as the warning it is.
    *
@@ -202,6 +207,7 @@ function renderScreencastPicker() {
    * words already in a fixed order, so this joins rather than sorts. */
   if (remote) {
     const grant = document.createElement('div');
+    grant.id = 'screencast-devices';
     grant.className = 'screencast-devices';
     grant.textContent = inputCapture
       ? `It would receive events from the ${listPhrase(devices)}. Press Ctrl+Alt+Escape to stop capture.`
@@ -215,7 +221,8 @@ function renderScreencastPicker() {
   list.setAttribute('aria-label', 'What to share');
 
   const sources = Array.isArray(screencastPick.sources)
-    ? screencastPick.sources
+    ? screencastPick.sources.filter((source) =>
+      source !== null && typeof source === 'object')
     : [];
   /* A remote session that also asked for a picture has rows to choose between,
      and without a word here the list reads as a second, unrelated question.
@@ -302,6 +309,9 @@ let shortcutsPick = null;
 let shortcutsPickId = 0;
 
 function showShortcutsPicker(message) {
+  if (!message || typeof message !== 'object' || !Number.isFinite(message.id)) return;
+  screencastPick = null;
+  screencastPickId = 0;
   shortcutsPick = message;
   shortcutsPickId = message.id;
   renderShortcutsPicker();
