@@ -8,18 +8,59 @@ pub const QUEUE_LIMIT: u64 = 512
 /// Native CEF CAPI shim bindings (`c/artery_cef_shim.c`).
 pub extern service CefShim {
     priv fn available() -> i32 = "artery_cef_available"
-    priv fn execute_process(argc: i32, argv: Option<std.ffi.Ptr<u8>>) -> i32 = "artery_cef_execute_process"
+    priv fn execute_process(argc: i32, @ptr argv: [u64]) -> i32 = "artery_cef_execute_process"
     priv fn run(
         argc: i32,
-        argv: Option<std.ffi.Ptr<u8>>,
+        @ptr argv: [u64],
         url: std.ffi.CStr,
         cache_dir: std.ffi.CStr,
         transparent: i32,
         user: Option<std.ffi.Ptr<u8>>,
-        on_devtools: Option<std.ffi.Ptr<u8>>,
-        on_crash: Option<std.ffi.Ptr<u8>>,
-        on_closed: Option<std.ffi.Ptr<u8>>,
+        on_devtools: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>,
+        on_crash: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, i32, i32) -> ()>,
+        on_closed: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>,
     ) -> i32 = "artery_cef_run"
+    priv fn set_ipc_fd(fd: i32) -> () = "artery_cef_set_ipc_fd"
+    priv fn forward_devtools(msg: [u8]) -> () = "artery_cef_forward_devtools"
+    priv fn report_crash(status: i32, error_code: i32) -> () = "artery_cef_report_crash"
+    priv fn report_closed() -> () = "artery_cef_report_closed"
+    @c_symbol("artery_cef_cb_devtools") priv fn devtools_cb_sym() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>
+    @c_symbol("artery_cef_cb_crash") priv fn crash_cb_sym() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, i32, i32) -> ()>
+    @c_symbol("artery_cef_cb_closed") priv fn closed_cb_sym() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>
+}
+
+@c_fn("artery_cef_cb_devtools") fn cef_on_devtools(user: Option<std.ffi.Ptr<u8>>, msg: [u8]) {
+    let _ = user
+    if msg.len() > 0u64 {
+        provide { CefShim } {
+            CefShim.forward_devtools(msg)
+        }
+    }
+}
+
+@c_fn("artery_cef_cb_crash") fn cef_on_crash(user: Option<std.ffi.Ptr<u8>>, status: i32, error_code: i32) {
+    let _ = user
+    provide { CefShim } {
+        CefShim.report_crash(status, error_code)
+    }
+}
+
+@c_fn("artery_cef_cb_closed") fn cef_on_closed(user: Option<std.ffi.Ptr<u8>>) {
+    let _ = user
+    provide { CefShim } {
+        CefShim.report_closed()
+    }
+}
+
+/// Build a NULL-terminated `char **` pointer vector whose C strings live in the active arena.
+priv fn cef_argv_ptrs(args: [str]) -> Vec<u64> needs { std.mem.Arena } {
+    let ptrs: Vec<u64> = []
+    for a in args {
+        let cs = std.ffi.CStr.from_str(a) catch { std.Malformed { .. } => c"" }
+        ptrs.push(cs.as_ptr())
+    }
+    ptrs.push(0u64)
+    ptrs
 }
 
 pub fn cef_available() -> bool needs { CefShim } {
@@ -125,10 +166,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let transparent = artery.bridge.env_flag("VIEWPORT_SHELL_TRANSPARENT")
         let gpu_proc = artery.bridge.env_flag("VIEWPORT_CHROMIUM_GPU_PROCESS")
         let extra = artery.bridge.extra_args_env("VIEWPORT_CEF_ARGS")
-        let _args = build_cef_args(argv.view_of(), gpu_proc, extra.view_of())
+        let ce_args = build_cef_args(argv.view_of(), gpu_proc, extra.view_of())
+        let ce_argc = ce_args.len().to_i32()
 
         if cef_available() {
-            let sub_rc = CefShim.execute_process(0i32, .None)
+            let sub_rc = provide { std.mem.Arena } {
+                let ptrs = cef_argv_ptrs(ce_args.view_of())
+                CefShim.execute_process(ce_argc, ptrs.view_of())
+            }
             if sub_rc >= 0 {
                 return sub_rc.to_u8()
             }
@@ -164,21 +209,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 
         let _ = pump_ipc_once(ipc_fd, mut reader, mut state, mut outbound, false)
 
+        CefShim.set_ipc_fd(ipc_fd)
         let rc = provide { std.mem.Arena } {
+            let ptrs = cef_argv_ptrs(ce_args.view_of())
             let curl = std.ffi.CStr.from_str(opts.url) catch { std.Malformed { .. } => c"" }
             let ccache = std.ffi.CStr.from_str(cache.path) catch { std.Malformed { .. } => c"" }
             CefShim.run(
-                0i32,
-                .None,
+                ce_argc,
+                ptrs.view_of(),
                 curl,
                 ccache,
                 if transparent { 1i32 } else { 0i32 },
                 .None,
-                .None,
-                .None,
-                .None,
+                CefShim.devtools_cb_sym(),
+                CefShim.crash_cb_sym(),
+                CefShim.closed_cb_sym(),
             )
         }
+        CefShim.set_ipc_fd(-1i32)
         artery.bridge.close_fd(ipc_fd)
         let _ = artery.bridge.PrivateDir.cleanup(move cache)
         if rc != 0 {
