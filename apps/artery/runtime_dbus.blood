@@ -792,16 +792,23 @@ pub fn ei_fds(d: DbusRuntimeState) -> Vec<i32> {
 }
 
 /// Poll all active sender and receiver `EiServer`s, draining inbound RemoteDesktop events.
-pub fn poll_ei_servers(mut d: DbusRuntimeState, now_ms: u64) needs { vein.backend.VeinBackendSys } {
+pub fn poll_ei_servers(mut d: DbusRuntimeState, now_ms: u64) needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     let _ = now_ms
     let senders = std.mem.take(mut d.ei_senders)
     let keep_senders: Vec<EiSessionSlot> = []
     for slot in move senders {
         let srv = move slot.server
         let spath = slot.session_path.clone()
+        let srv_fd = srv.server_fd
         let prc = srv.poll_inbound()
-        let _frc = srv.flush_outbound()
-        let disconnected = prc < 0i32
+        let frc = srv.flush_outbound()
+        // vein_seat_fd_read/write return 0 for EAGAIN/EWOULDBLOCK (idle, not EOF) and -errno
+        // (-EPIPE on clean peer EOF, or another negative errno on socket failure). A negative
+        // server_fd means the slot is already closed. Treat any negative I/O status as disconnect.
+        let disconnected = srv_fd < 0i32 || prc < 0i32 || frc < 0i32
+        if disconnected {
+            artery.sys.log_err("remote desktop: closing EIS sender $spath (fd=$srv_fd read=$prc write=$frc)")
+        }
         let evs = srv.take_events()
         for ev in evs {
             match ev {
@@ -849,9 +856,13 @@ pub fn poll_ei_servers(mut d: DbusRuntimeState, now_ms: u64) needs { vein.backen
     for slot in move receivers {
         let srv = move slot.server
         let spath = slot.session_path.clone()
+        let srv_fd = srv.server_fd
         let prc = srv.poll_inbound()
-        let _frc = srv.flush_outbound()
-        let disconnected = prc < 0i32
+        let frc = srv.flush_outbound()
+        let disconnected = srv_fd < 0i32 || prc < 0i32 || frc < 0i32
+        if disconnected {
+            artery.sys.log_err("input capture: closing EIS receiver $spath (fd=$srv_fd read=$prc write=$frc)")
+        }
         let evs = srv.take_events()
         for ev in evs {
             if ev is .Disconnected {
@@ -1052,34 +1063,79 @@ pub fn check_input_capture_pointer_motion(
     dx: f64,
     dy: f64,
     time_usec: u64,
-) -> bool needs { vein.backend.VeinBackendSys } {
+) -> bool needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     if d.input_capture.active is .Some(active) {
         let sess_path = active.session_handle.clone()
+        let found = false
         for i in 0..d.ei_receivers.len() {
-            if d.ei_receivers[i].session_path == sess_path {
+            if d.ei_receivers[i].session_path == sess_path && d.ei_receivers[i].server.server_fd >= 0i32 {
                 d.ei_receivers[i].server.send_pointer_motion(dx, dy)
                 d.ei_receivers[i].server.send_device_frame(time_usec)
-                let _ = d.ei_receivers[i].server.flush_outbound()
+                let frc = d.ei_receivers[i].server.flush_outbound()
+                if frc < 0i32 {
+                    artery.sys.log_err("input capture: motion flush failed for $sess_path ($frc)")
+                }
+                found = true
                 break
             }
         }
         d.last_pointer_x = x
         d.last_pointer_y = y
         d.has_last_pointer = true
-        return true
+        if found {
+            return true
+        }
+        // Never suppress the local cursor for an active capture whose receiver EIS is gone.
+        artery.sys.log_err("input capture: active session $sess_path lost its receiver EIS slot; releasing")
+        if d.input_capture.disable_session(sess_path) is .Some(deact) {
+            d.pending_ic_signals.push(QueuedPortalSignal {
+                path: artery.services.PORTAL_OBJECT_PATH,
+                iface: artery.services.INPUT_CAPTURE_IFACE,
+                member: "Deactivated",
+                body: artery.services.encode_capture_deactivated(deact),
+            })
+        }
+        d.pending_ic_signals.push(QueuedPortalSignal {
+            path: artery.services.PORTAL_OBJECT_PATH,
+            iface: artery.services.INPUT_CAPTURE_IFACE,
+            member: "Disabled",
+            body: artery.services.encode_capture_disabled(sess_path),
+        })
+        return false
     }
     if d.has_last_pointer {
         if d.input_capture.check_pointer_crossing(d.last_pointer_x, d.last_pointer_y, x, y) is .Some(ev) {
             let sess_path = ev.session_handle.clone()
             let aid = ev.activation_id
+            let found = false
             for i in 0..d.ei_receivers.len() {
-                if d.ei_receivers[i].session_path == sess_path {
+                if d.ei_receivers[i].session_path == sess_path && d.ei_receivers[i].server.server_fd >= 0i32 {
                     d.ei_receivers[i].server.send_start_emulating(aid)
                     d.ei_receivers[i].server.send_pointer_motion(dx, dy)
                     d.ei_receivers[i].server.send_device_frame(time_usec)
-                    let _ = d.ei_receivers[i].server.flush_outbound()
+                    let frc = d.ei_receivers[i].server.flush_outbound()
+                    if frc < 0i32 {
+                        artery.sys.log_err("input capture: activation flush failed for $sess_path ($frc)")
+                    }
+                    found = true
                     break
                 }
+            }
+            d.last_pointer_x = x
+            d.last_pointer_y = y
+            d.has_last_pointer = true
+            if !found {
+                // check_pointer_crossing already set input_capture.active; roll it back and do
+                // not emit Activated or suppress the local cursor without a live receiver EIS slot.
+                artery.sys.log_err("input capture: refusing activation for $sess_path without live receiver EIS slot")
+                let _ = d.input_capture.disable_session(sess_path)
+                d.pending_ic_signals.push(QueuedPortalSignal {
+                    path: artery.services.PORTAL_OBJECT_PATH,
+                    iface: artery.services.INPUT_CAPTURE_IFACE,
+                    member: "Disabled",
+                    body: artery.services.encode_capture_disabled(sess_path),
+                })
+                return false
             }
             d.pending_ic_signals.push(QueuedPortalSignal {
                 path: artery.services.PORTAL_OBJECT_PATH,
@@ -1087,8 +1143,6 @@ pub fn check_input_capture_pointer_motion(
                 member: "Activated",
                 body: artery.services.encode_capture_activated(ev),
             })
-            d.last_pointer_x = x
-            d.last_pointer_y = y
             return true
         }
     }
@@ -6574,6 +6628,148 @@ test "input capture hooks cross barrier, forward input, emergency release, and l
         assert d.pending_ic_signals.len() >= 3u64
 
         let _ = artery.sys.ArterySys.fd_close(client_fd)
+        cleanup_dbus_resources(mut d)
+    }
+}
+
+test "poll_ei_servers reaps EOF and closed-fd EIS slots while keeping idle EAGAIN slots" {
+    provide { vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let d = DbusRuntimeState.new()
+        let caps = rd_devices_to_ei_caps(artery.services.DEVICE_POINTER)
+        let .Some(idle_srv) = vein.backend.EiServer.open_socketpair(caps) else {
+            assert false
+            return
+        }
+        let idle_client = idle_srv.client_fd
+        idle_srv.client_fd = -1i32
+        idle_srv.handshake_done = true
+        idle_srv.bound_caps = caps
+        d.ei_senders.push(EiSessionSlot { session_path: "/sess/idle", server: move idle_srv })
+
+        let .Some(eof_srv) = vein.backend.EiServer.open_socketpair(caps) else {
+            assert false
+            return
+        }
+        let eof_client = eof_srv.client_fd
+        eof_srv.client_fd = -1i32
+        eof_srv.handshake_done = true
+        eof_srv.bound_caps = caps
+        d.ei_senders.push(EiSessionSlot { session_path: "/sess/eof", server: move eof_srv })
+
+        // Clean peer close: vein_seat_fd_read yields -EPIPE (prc < 0), whereas idle is 0 (EAGAIN).
+        let _ = artery.sys.ArterySys.fd_close(eof_client)
+        poll_ei_servers(mut d, 100u64)
+        assert d.ei_senders.len() == 1u64
+        assert d.ei_senders[0].session_path == "/sess/idle"
+
+        // Already-closed server fd: poll_inbound returns 0, but slot must not stay alive.
+        let .Some(dead_srv) = vein.backend.EiServer.open_socketpair(caps) else {
+            assert false
+            return
+        }
+        vein.backend.VeinBackendSys.seat_fd_close(dead_srv.server_fd)
+        dead_srv.server_fd = -1i32
+        d.ei_senders.push(EiSessionSlot { session_path: "/sess/deadfd", server: move dead_srv })
+        poll_ei_servers(mut d, 150u64)
+        assert d.ei_senders.len() == 1u64
+        assert d.ei_senders[0].session_path == "/sess/idle"
+        let _ = artery.sys.ArterySys.fd_close(idle_client)
+
+        // Active InputCapture receiver hitting peer EOF must deactivate capture and emit Disabled.
+        d.input_capture.shell_live = true
+        let outs: Vec<artery.state.outputs.OutputInfo> = [artery.state.outputs.OutputInfo {
+            name: "DP-1",
+            width: 1920u32,
+            height: 1080u32,
+            x: 0i32,
+            y: 0i32,
+            enabled: true,
+        }]
+        sync_input_capture_zones(mut d, outs.view_of())
+        assert d.input_capture.create_session2("/sess/ic_eof", "org.test.Kvm", ":1.21") is .Ok(_)
+        assert d.input_capture.start_session("/sess/ic_eof", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_SUCCESS
+        let .Some(ic_caps) = d.input_capture.authorize_eis("/sess/ic_eof") else {
+            assert false
+            return
+        }
+        let .Ok((rsrv, rclient)) = vein.backend.EiServer.open_receiver_socketpair(ic_caps_to_ei_caps(ic_caps), []) else {
+            assert false
+            return
+        }
+        d.ei_receivers.push(EiSessionSlot { session_path: "/sess/ic_eof", server: move rsrv })
+        let bar: Vec<artery.services.CaptureBarrier> = [artery.services.CaptureBarrier { id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32 }]
+        assert d.input_capture.set_barriers("/sess/ic_eof", d.input_capture.zone_set, bar.view_of()) is .Ok(_)
+        assert d.input_capture.enable_session("/sess/ic_eof") is .Ok(())
+        assert !check_input_capture_pointer_motion(mut d, 1900.0, 500.0, 10.0, 0.0, 1000u64)
+        assert check_input_capture_pointer_motion(mut d, 1925.0, 500.0, 25.0, 0.0, 2000u64)
+        assert d.input_capture.active is .Some(_)
+
+        let _ = artery.sys.ArterySys.fd_close(rclient)
+        poll_ei_servers(mut d, 200u64)
+        assert d.ei_receivers.is_empty()
+        assert d.input_capture.active is .None
+        let saw_deact = false
+        let saw_disabled = false
+        for sig in d.pending_ic_signals {
+            if sig.member == "Deactivated" { saw_deact = true }
+            if sig.member == "Disabled" { saw_disabled = true }
+        }
+        assert saw_deact
+        assert saw_disabled
+        cleanup_dbus_resources(mut d)
+    }
+}
+
+test "check_input_capture_pointer_motion refuses activation and suppression without live receiver slot" {
+    provide { vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let d = DbusRuntimeState.new()
+        d.input_capture.shell_live = true
+        let outs: Vec<artery.state.outputs.OutputInfo> = [artery.state.outputs.OutputInfo {
+            name: "DP-1",
+            width: 1920u32,
+            height: 1080u32,
+            x: 0i32,
+            y: 0i32,
+            enabled: true,
+        }]
+        sync_input_capture_zones(mut d, outs.view_of())
+        assert d.input_capture.create_session2("/sess/ic_noslot", "org.test.Kvm", ":1.22") is .Ok(_)
+        assert d.input_capture.start_session("/sess/ic_noslot", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_SUCCESS
+        let .Some(ic_caps) = d.input_capture.authorize_eis("/sess/ic_noslot") else {
+            assert false
+            return
+        }
+        let bar: Vec<artery.services.CaptureBarrier> = [artery.services.CaptureBarrier { id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32 }]
+        assert d.input_capture.set_barriers("/sess/ic_noslot", d.input_capture.zone_set, bar.view_of()) is .Ok(_)
+        assert d.input_capture.enable_session("/sess/ic_noslot") is .Ok(())
+
+        // Session enabled (eis_connected=true in state) but no EiServer receiver slot attached.
+        assert !check_input_capture_pointer_motion(mut d, 1900.0, 500.0, 10.0, 0.0, 1000u64)
+        assert !check_input_capture_pointer_motion(mut d, 1925.0, 500.0, 25.0, 0.0, 2000u64)
+        assert d.input_capture.active is .None
+        let saw_activated = false
+        for sig in d.pending_ic_signals {
+            if sig.member == "Activated" { saw_activated = true }
+        }
+        assert !saw_activated
+
+        // Attach a real receiver slot, re-enable, and cross again -> activates normally.
+        let .Ok((srv, cfd)) = vein.backend.EiServer.open_receiver_socketpair(ic_caps_to_ei_caps(ic_caps), []) else {
+            assert false
+            return
+        }
+        d.ei_receivers.push(EiSessionSlot { session_path: "/sess/ic_noslot", server: move srv })
+        assert d.input_capture.enable_session("/sess/ic_noslot") is .Ok(())
+        assert !check_input_capture_pointer_motion(mut d, 1950.0, 500.0, 25.0, 0.0, 3000u64)
+        assert check_input_capture_pointer_motion(mut d, 1910.0, 500.0, -40.0, 0.0, 4000u64)
+        assert d.input_capture.active is .Some(_)
+
+        // Lose the receiver slot while capture is active -> must stop suppressing local cursor.
+        close_ei_receiver_for(mut d, "/sess/ic_noslot")
+        assert !check_input_capture_pointer_motion(mut d, 1935.0, 500.0, 10.0, 0.0, 5000u64)
+        assert d.input_capture.active is .None
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
         cleanup_dbus_resources(mut d)
     }
 }
