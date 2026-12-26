@@ -107,7 +107,20 @@ fi
 : "${VIEWPORT_LOG:=debug}"
 export VIEWPORT_LOG
 
-log="${VIEWPORT_LOG_FILE:-/tmp/viewport-drm.log}"
+# Log to per-user state rather than a predictable path in world-writable
+# /tmp, and create logs 0600 so other users cannot read session debug output.
+umask 077
+if [ -n "${VIEWPORT_LOG_FILE:-}" ]; then
+    log="$VIEWPORT_LOG_FILE"
+else
+    log_dir="${XDG_STATE_HOME:-${HOME:?HOME not set}/.local/state}/viewport"
+    mkdir -p "$log_dir"
+    log="$log_dir/drm.log"
+fi
+if [ -L "$log" ]; then
+    echo "refusing to write log through symlink: $log" >&2
+    exit 1
+fi
 echo "logging to $log" >&2
 echo "Ctrl+Alt+F1..F12 switches VT, Ctrl+Alt+Backspace quits." >&2
 echo "If neither works, --exit-after 120 makes it stop on its own," >&2
