@@ -29,39 +29,58 @@ pub struct GestureCaptureSpec {
     pub fingers: u32,
 }
 
-/// A string wrapper that redacts its contents in `Show` and supports explicit
-/// volatile zeroing via [[Secret.zeroize]].
+/// A string wrapper that redacts its contents in `Show` and JSON serialization,
+/// compares in constant time, and supports explicit volatile zeroing via
+/// [[Secret.zeroize]].
+///
+/// Invariants:
+/// - JSON encoding is always redacted (`"<secret>"`); never round-trip a
+///   `Secret` expecting the original plaintext back.
+/// - Decoding reads JSON string bytes straight into an owned byte buffer with
+///   no intermediate `str` copy. Callers must still treat the raw IPC input
+///   frame buffer as sensitive and wipe/retire it after handling.
+/// - Blood has no drop destructor hook: consumers must call `zeroize` on every
+///   `Secret` once authentication is finished. Any string returned by `expose`
+///   is a separate heap copy owned by the caller, which must be wiped with
+///   `std.text.zeroize` promptly and never logged or interpolated.
 pub struct Secret {
-    priv data: Vec<u8>,
+    priv data: std.bytes.Bytes,
 }
 
-/// Constructs a `Secret` owning a copy of `value`'s UTF-8 bytes.
+/// Constructs a `Secret` owning a copy of `value`'s UTF-8 bytes. The caller
+/// remains responsible for wiping the source `str` (e.g. `std.text.zeroize`).
 pub fn Secret.new(value: str) -> Secret {
-    Secret { data: std.bytes.of_str(value) }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(value.len())
+    buf.push_str(value)
+    Secret { data: buf }
 }
 
-/// Returns the secret text for authentication callers.
+/// Returns a heap copy of the secret text for authentication callers.
+/// Callers must `std.text.zeroize` the returned string immediately after use.
 pub fn Secret.expose(s: Secret) -> str {
     std.text.from_utf8_lossy(s.data.view_of())
 }
 
 /// Volatile-zeroes the backing buffer and clears the secret length.
 pub fn Secret.zeroize(mut s: Secret) {
-    let n: u64 = s.data.len()
-    if n > 0 {
-        let slice: [u8] = s.data.items.slice_u8_mut(0, n)
-        std.mem.volatile_zero(mut slice)
-    }
+    s.data.truncate_zeroize(0)
     s.data.clear()
 }
 
 impl std.Eq for Secret {
+    /// Constant-time over the byte sequence: no early exit on length or byte
+    /// mismatch. Only loop-index bounds depend on lengths, never byte values.
     fn eq(a: Self, b: Self) -> bool {
-        if a.data.len() != b.data.len() { return false }
-        for i in 0..a.data.len() {
-            if a.data[i] != b.data[i] { return false }
+        let na: u64 = a.data.len()
+        let nb: u64 = b.data.len()
+        let n: u64 = std.num.max<u64>(na, nb)
+        let diff: u64 = na ^ nb
+        for i in 0..n {
+            let ba: u8 = if i < na { a.data.byte(i) } else { 0u8 }
+            let bb: u8 = if i < nb { b.data.byte(i) } else { 0u8 }
+            diff = diff | (ba.to_u64() ^ bb.to_u64())
         }
-        true
+        diff == 0u64
     }
 }
 
@@ -72,15 +91,18 @@ impl std.Show for Secret {
 }
 
 impl std.Json for Secret {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.json.put(mut out, mut at, std.json.encode(x.expose()))
+    fn to_json(_x: Self, mut out: [u8], mut at: u64) {
+        // Never emit plaintext into serialized `Request` JSON (logs / errors).
+        std.json.put_str(mut out, mut at, "<secret>")
     }
     fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
         Secret.from_json_at(bytes, mut at, 0)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
-        let s: str = std.json.get_str(bytes, mut at)?
-        Secret.new(s)
+        // Own the unescaped byte buffer directly; avoids allocating a
+        // temporary `str` that would remain unzeroized on the heap.
+        let buf: std.bytes.Bytes = std.json.get_str_bytes(bytes, mut at)?
+        Secret { data: buf }
     }
     fn absent() -> Self fails { std.json.Bad } { fail bad_at(0, "Secret") }
 }
@@ -667,7 +689,8 @@ pub fn request_from_value_and_bytes(v: std.json.Value, raw: [u8]) -> Result<Requ
     }
     if arr_err is .Some(msg) { return .Err(msg) }
     // 5. Decode via derived IpcJson codec straight from raw input bytes.
-    let dec_res: Result<Request, str> = try { .Ok(IpcJson.decode_tagged<Request>(tag, raw)?) } catch { b => .Err(format_bad_body(b, raw)) }
+    // Never echo raw string values back for password-bearing requests.
+    let dec_res: Result<Request, str> = try { .Ok(IpcJson.decode_tagged<Request>(tag, raw)?) } catch { b => .Err(secret_safe_decode_error(tag, b, raw)) }
     let req: Request = match dec_res {
         .Ok(r) => r,
         .Err(e) => return .Err(e),
@@ -686,9 +709,21 @@ pub fn request_from_value_and_bytes(v: std.json.Value, raw: [u8]) -> Result<Requ
     .Ok(req)
 }
 
+/// Formats a body-decode failure without echoing user string payloads for
+/// password-bearing requests (`format_bad_body` interpolates `got` strings).
+priv fn secret_safe_decode_error(tag: str, b: std.json.Bad, raw: [u8]) -> str {
+    if tag == "session.unlock" {
+        return b.format()
+    }
+    format_bad_body(b, raw)
+}
+
 /// Validates protocol-specific constraints that go beyond typed JSON decoding
 /// (explicit-null rejections, retained config value caps, scroll clamping, and
 /// array length caps).
 pub fn Request.from_json_value(v: std.json.Value) -> Result<Request, str> {
-    request_from_value_and_bytes(v, std.json.Value.encode(v))
+    let raw: str = std.json.Value.encode(v)
+    let res: Result<Request, str> = request_from_value_and_bytes(v, raw)
+    std.text.zeroize(mut raw)
+    res
 }
