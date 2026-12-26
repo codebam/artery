@@ -223,12 +223,17 @@ static const VeinOutputDesc *find_output_desc(const DispSlot *d, uint64_t output
     return NULL;
 }
 
-static void push_event(DispSlot *d, const VeinWlEvent *ev, const uint8_t *payload, uint32_t payload_len) {
-    if (!d) return;
+static void close_event_fds(const VeinWlEvent *ev);
+
+static int push_event(DispSlot *d, const VeinWlEvent *ev, const uint8_t *payload, uint32_t payload_len) {
+    if (!d) return -1;
     if (d->q_count == d->q_cap) {
         uint32_t new_cap = d->q_cap ? d->q_cap * 2u : 256u;
         QueuedWlEvent *nq = (QueuedWlEvent *)calloc(new_cap, sizeof(QueuedWlEvent));
-        if (!nq) return;
+        if (!nq) {
+            close_event_fds(ev);
+            return -1;
+        }
         for (uint32_t i = 0; i < d->q_count; i++) {
             uint32_t src = (d->q_head + i) % d->q_cap;
             nq[i] = d->queue[src];
@@ -242,13 +247,18 @@ static void push_event(DispSlot *d, const VeinWlEvent *ev, const uint8_t *payloa
     uint8_t *p_copy = NULL;
     if (payload && payload_len > 0) {
         p_copy = malloc(payload_len);
-        if (p_copy) memcpy(p_copy, payload, payload_len);
+        if (!p_copy) {
+            close_event_fds(ev);
+            return -1;
+        }
+        memcpy(p_copy, payload, payload_len);
     }
     d->queue[d->q_tail].ev = *ev;
     d->queue[d->q_tail].payload = p_copy;
     d->queue[d->q_tail].payload_len = p_copy ? payload_len : 0u;
     d->q_tail = (d->q_tail + 1u) % d->q_cap;
     d->q_count++;
+    return 0;
 }
 
 static void set_cloexec_fd(int fd) {
@@ -810,9 +820,10 @@ static uint64_t lookup_obj_for_resource(uint32_t disp_idx, struct wl_resource *r
     return 0;
 }
 
-static void parse_sig_args(uint32_t disp_idx, const char *sig, const union wl_argument *wl_args, VeinWlEvent *ev,
-                           uint8_t *payload, uint32_t *payload_len, size_t payload_cap) {
+static int parse_sig_args(uint32_t disp_idx, const char *sig, const union wl_argument *wl_args, VeinWlEvent *ev,
+                          uint8_t *payload, uint32_t *payload_len, size_t payload_cap) {
     const char *p = sig;
+    int rc = 0;
     while (*p >= '0' && *p <= '9') p++;
     uint32_t wi = 0;
     uint32_t ai = 0;
@@ -839,7 +850,12 @@ static void parse_sig_args(uint32_t disp_idx, const char *sig, const union wl_ar
                 const char *s = wl_args[wi].s;
                 if (s) {
                     size_t sl = strlen(s);
-                    if (*payload_len + sl <= payload_cap) {
+                    if (sl > payload_cap || (size_t)*payload_len > payload_cap - sl || sl > UINT32_MAX) {
+                        // Keep scanning so later 'h' FD args are still recorded for close_event_fds.
+                        rc = -1;
+                        a->offset = 0;
+                        a->len = 0;
+                    } else {
                         a->offset = *payload_len;
                         a->len = (uint32_t)sl;
                         memcpy(payload + *payload_len, s, sl);
@@ -862,11 +878,18 @@ static void parse_sig_args(uint32_t disp_idx, const char *sig, const union wl_ar
             case 'a': {
                 a->kind = VEIN_ARG_ARRAY;
                 struct wl_array *arr = wl_args[wi].a;
-                if (arr && arr->size > 0 && (*payload_len + arr->size <= payload_cap)) {
-                    a->offset = *payload_len;
-                    a->len = (uint32_t)arr->size;
-                    memcpy(payload + *payload_len, arr->data, arr->size);
-                    *payload_len += (uint32_t)arr->size;
+                if (arr && arr->size > 0) {
+                    size_t alen = arr->size;
+                    if (alen > payload_cap || (size_t)*payload_len > payload_cap - alen || alen > UINT32_MAX) {
+                        rc = -1;
+                        a->offset = 0;
+                        a->len = 0;
+                    } else {
+                        a->offset = *payload_len;
+                        a->len = (uint32_t)alen;
+                        memcpy(payload + *payload_len, arr->data, alen);
+                        *payload_len += (uint32_t)alen;
+                    }
                 }
                 break;
             }
@@ -883,6 +906,7 @@ static void parse_sig_args(uint32_t disp_idx, const char *sig, const union wl_ar
         p++;
     }
     ev->arg_count = ai;
+    return rc;
 }
 
 static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
@@ -919,7 +943,12 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
         wl_client_post_no_memory(wl_resource_get_client(res));
         return 0;
     }
-    parse_sig_args(disp_idx, message->signature, args, &ev, payload, &payload_len, MAX_PAYLOAD);
+    if (parse_sig_args(disp_idx, message->signature, args, &ev, payload, &payload_len, MAX_PAYLOAD) < 0) {
+        close_event_fds(&ev);
+        free(payload);
+        wl_client_post_no_memory(wl_resource_get_client(res));
+        return 0;
+    }
 
     // Immediate new_id creation inside dispatcher so batched client requests resolve!
     if (meta->new_id_arg_index >= 0 && (uint32_t)meta->new_id_arg_index < ev.arg_count) {
@@ -952,16 +981,20 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
     }
 
     int color_handled = color_sync_dispatch(d, os, res, iface_idx, opcode, &ev);
-    if (!color_handled) {
-        push_event(d, &ev, payload, payload_len);
-    }
-    free(payload);
     if (color_handled) {
+        close_event_fds(&ev);
+        free(payload);
         if (meta->is_destructor && iface_idx != VEIN_IFACE_ext_session_lock_v1) {
             wl_resource_destroy(res);
         }
         return 0;
     }
+    if (push_event(d, &ev, payload, payload_len) < 0) {
+        free(payload);
+        wl_client_post_no_memory(wl_resource_get_client(res));
+        return 0;
+    }
+    free(payload);
 
     // Emit zwlr_foreign_toplevel_handle_v1 state + done synchronously so a
     // client's pipelined `set_fullscreen` + `wl_display.sync` always observes
@@ -1369,11 +1402,16 @@ int32_t vein_wl_display_add_socket(uint64_t disp_id, const char *name) {
 
 int32_t vein_wl_display_add_socket_auto(uint64_t disp_id, uint8_t *out_buf, size_t out_cap) {
     DispSlot *d = get_disp(disp_id);
-    if (!d || !out_buf || out_cap == 0) return -1;
+    if (!d || !out_buf || out_cap < 128u) return -1;
     const char *s = wl_display_add_socket_auto(d->wl);
     if (!s) return -1;
     size_t len = strlen(s);
-    if (len >= out_cap) return -1;
+    if (len >= out_cap || len > (size_t)INT32_MAX) {
+        // No public name-based remove in libwayland-server; unlink the socket
+        // path so a failed copy never leaves an unreachable socket behind.
+        unlink(s);
+        return -1;
+    }
     memcpy(out_buf, s, len + 1);
     return (int32_t)len;
 }
@@ -1688,9 +1726,13 @@ int32_t vein_wl_pop_event(uint64_t disp_id, VeinWlEvent *out_ev, uint8_t *payloa
     DispSlot *d = get_disp(disp_id);
     if (!d || !out_ev || d->q_count == 0) return 0;
     uint32_t idx = d->q_head;
-    *out_ev = d->queue[idx].ev;
     uint32_t plen = d->queue[idx].payload_len;
-    if (plen > 0 && payload_buf && plen <= payload_cap) {
+    if (plen > payload_cap || (plen > 0 && !payload_buf)) {
+        // Leave the event (and its FDs/payload) queued rather than dropping bytes.
+        return -EMSGSIZE;
+    }
+    *out_ev = d->queue[idx].ev;
+    if (plen > 0) {
         memcpy(payload_buf, d->queue[idx].payload, plen);
     }
     free(d->queue[idx].payload);
@@ -1721,6 +1763,7 @@ int32_t vein_wl_post_event(uint64_t obj_id, uint32_t opcode, const VeinWlArg *ar
     ObjSlot *os = get_obj(obj_id);
     if (!os || !os->wl) return -1;
     if (arg_count > VEIN_MAX_ARGS) return -1;
+    if (!args && arg_count > 0) return -1;
     // Inspect the event signature once:
     // 1. Never emit an event whose protocol `since` version exceeds the client's
     //    bound resource version (prevents libwayland-client wl_abort).
@@ -1731,6 +1774,7 @@ int32_t vein_wl_post_event(uint64_t obj_id, uint32_t opcode, const VeinWlArg *ar
     uint8_t arg_nullable[VEIN_MAX_ARGS] = {0};
     if (os->iface_idx < VEIN_WL_IFACE_COUNT) {
         const struct wl_interface *iface = vein_wl_ifaces[os->iface_idx].iface;
+        if (iface && opcode >= (uint32_t)iface->event_count) return -1;
         if (iface && opcode < (uint32_t)iface->event_count) {
             const char *sig = iface->events[opcode].signature;
             if (sig) {
