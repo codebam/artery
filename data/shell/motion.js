@@ -413,12 +413,10 @@ function runMotion(leaf, sample, done) {
     return false;
   }
   if (leaf.spring) {
-    vpdbg('motion', { ms, spring: true });
     runSpring(leaf.spring, sample, done);
     return true;
   }
   const duration = ms / 1000;
-  vpdbg('motion', { ms, spring: false });
   const curve = leafCurve(leaf);
   let started = null;
   let frames = 0;
@@ -428,7 +426,6 @@ function runMotion(leaf, sample, done) {
     sample(easeValue(curve, t));
     if (t < 1 && ++frames < MOTION_FRAME_CAP) requestAnimationFrame(step);
     else {
-      vpdbg('motion-end', { frames, t: Number(t.toFixed(3)), capped: t < 1 });
       if (done) done();
     }
   };

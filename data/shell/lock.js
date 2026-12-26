@@ -100,9 +100,6 @@ function applySessionLock(generation, canAuthenticate) {
     lockAnnounceText = '';
     if (lockAnnounceEl) lockAnnounceEl.textContent = '';
   }
-  /* The keyboard has to be able to come up *over* this, and it normally sits
-     below the pickers for reasons that stop applying the moment there are no
-     pickers. See the `:root.locked` rule in shell.css. */
   document.documentElement?.classList?.add('locked');
   /* A translucent lock screen shows the wallpaper through a scrim; the CSS
      hides the desktop furniture while locked so nothing sensitive shows
@@ -139,13 +136,6 @@ function applySessionUnlock() {
   /* The lock's claim on the tick is over; a visible bar clock (or an open
      calendar) takes it back if it needs one. */
   armClockTick();
-  /* The keyboard came up for the password box and has no reason to stay. A
-     desk with a hardware keyboard never saw it; a desk without one is looking
-     at half its screen taken by a keyboard over a desktop it can now use. */
-  if (typeof oskPinned !== 'undefined' && oskPinned) {
-    oskPinned = false;
-    syncOskVisibility();
-  }
   /* Re-measure and re-sync the desktop now that the lock screen is down:
      anything laid out or suppressed while locked — floating bar overlays,
      DPMS output replugs, or a custom theme that hid `.windows` — must recover
@@ -493,28 +483,6 @@ function lockForm() {
     lockSubmit();
   });
   form.append(unlock);
-
-  /* The whole reason this screen is drawn here rather than by swaylock: a desk
-     with no keyboard can raise one. Offered whenever the on-screen keyboard is
-     not switched off outright — including in `manual` mode, where it does not
-     raise itself and this is the only thing that would. */
-  if (typeof oskMode === 'undefined' || oskMode !== 'off') {
-    const keyboard = document.createElement('button');
-    keyboard.type = 'button';
-    keyboard.className = 'lock-keyboard';
-    keyboard.textContent = '⌨';
-    keyboard.title = 'On-screen keyboard';
-    keyboard.addEventListener('click', (e) => {
-      e.stopPropagation?.();
-      oskPinned = !oskPinned;
-      syncOskVisibility();
-      /* Straight back to the box: the keyboard types into whatever the page
-         has focused, and that has to be the password field and not the button
-         that just raised it. */
-      focusLockInput();
-    });
-    form.append(keyboard);
-  }
 
   const message = document.createElement('div');
   message.className = 'lock-message';

@@ -316,8 +316,6 @@ let holdFocusEcho = false;
 const outputsEl = new El('div');
 /* Held rather than made inline, so a test can look at what the chooser drew. */
 const screencastEl = new El('div');
-/* And the not-responding dialog, on the same terms. */
-const anrEl = new El('div');
 /* And the same for the notification strip, which additionally has to be one
    element rather than a fresh one per lookup: what a dismissal leaves behind
    is only visible if the container is the one the shell appended to. */
@@ -344,9 +342,6 @@ const bluetoothEl = new El('div');
    what a click on it sent — is only visible if the element the shell drew into
    is the one the test reads back. */
 const settingsEl = new El('div');
-/* And the on-screen keyboard, on the same terms: what a tap leaves behind is
-   only visible if the element the shell drew into is the one read back. */
-const oskEl = new El('div');
 /* And the calendar under the clock, for the same reason again: which month it
    is showing and which day is marked are only visible if the element the shell
    drew into is the one the test reads back. */
@@ -400,9 +395,9 @@ Object.defineProperty(documentElement, 'offsetWidth', {
    above these; marking each top-level element connected is enough to make
    `El.focus()` refuse a node that has not been appended to one of them. */
 for (const root of [
-  documentElement, headEl, outputsEl, screencastEl, anrEl, notificationsEl,
+  documentElement, headEl, outputsEl, screencastEl, notificationsEl,
   trayMenuEl, clipboardEl, launcherEl, notificationCentreEl, powerEl,
-  networkEl, bluetoothEl, settingsEl, oskEl, calendarEl, lockEl,
+  networkEl, bluetoothEl, settingsEl, calendarEl, lockEl,
   extensionsOverlayEl, wallpaperMediaEl,
 ]) {
   root._connected = true;
@@ -419,7 +414,6 @@ global.document = {
     outputs: outputsEl,
     notifications: notificationsEl,
     screencast: screencastEl,
-    anr: anrEl,
     'tray-menu': trayMenuEl,
     clipboard: clipboardEl,
     launcher: launcherEl,
@@ -428,7 +422,6 @@ global.document = {
     'network-picker': networkEl,
     'bluetooth-picker': bluetoothEl,
     settings: settingsEl,
-    osk: oskEl,
     calendar: calendarEl,
     lock: lockEl,
     'extensions-overlay': extensionsOverlayEl,
@@ -727,7 +720,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + '   edge: edgeGapPx, homes: workspaceHomes, runtime: workspaceRuntime },'
   /* The tray menu's element, and the document's own listeners, so a test can
      see what was drawn and fire the click that missed it. */
-  + ' get anrEl() { return anrEl; },'
   + ' get trayMenuEl() { return trayMenuEl; },'
   + ' get clipboardEl() { return clipboardEl; },'
   + ' get launcherEl() { return launcherEl; },'
@@ -749,7 +741,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' get networkEl() { return networkEl; },'
   + ' get bluetoothEl() { return bluetoothEl; },'
   + ' get settingsEl() { return settingsEl; },'
-  + ' get oskEl() { return oskEl; },'
   /* The calendar's element, and the two pure functions under the clock: what
      the module says for a given moment, and which day the locale starts its
      week on. Both are answers a test can state exactly, which nothing else the
@@ -775,16 +766,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      rather than a picture to draw, which is the one decision the page makes
      about the setting and is a pure function. */
   + ' wallpaperVideoForTest: wallpaperVideoUrl,'
-  /* The keyboard's own idea of Shift and which page it is on, which nothing
-     drawn on the page says directly — a test reading capitalisation off a
-     rendered key would be testing toUpperCase rather than the shell. */
-  + ' get oskShiftStateForTest() { return oskShiftState; },'
-  + ' get oskPageForTest() { return oskPage; },'
-  /* So a test can put the double-tap-lock timer somewhere it is not about to
-     collide with the fake clock's actual value, without reaching for the
-     fake clock itself — bumping that would also move every tween in every
-     other section of this file that runs after this one. */
-  + ' set oskShiftTappedAtForTest(v) { oskShiftTappedAt = v; },'
   /* What smart gaps decide, which is a question about the tree and the layout
      mode rather than about any pixel: whether this workspace holds a lone
      window that fills the tiling area. */
@@ -2931,9 +2912,9 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
  * layout — two 2560x1440 monitors are one 5120x1440 canvas to it — so a
  * picker centred at 50%/50% of the page lands on the seam between two
  * monitors rather than in the middle of either. `#clipboard` is instead
- * docked over the active output's own rect from renderClipboard, the same
- * way `#osk` is docked from renderOsk, and this is the one thing the harness
- * can actually observe about that without a real layout engine: the inline
+ * docked over the active output's own rect from renderClipboard, and this is
+ * the one thing the harness can actually observe about that without a real
+ * layout engine: the inline
  * style renderClipboard set from `output.rect`. */
 {
   const picker = () => globalThis.__shell.clipboardEl;
@@ -3387,312 +3368,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
       usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
       scale: 1, transform: 'normal', modes: [], enabled: true },
   ] });
-}
-
-/* The on-screen keyboard. Unlike every picker above, what it sends is not a
- * fact read off a snapshot but an instruction — press this key — so what is
- * worth checking is that a tap on a drawn key is the keysym `osk.key` says it
- * is, that Shift and Caps Lock change what gets sent rather than only what is
- * drawn, and that the two independent reasons it can be on screen — the
- * compositor's `osk.wanted` and a person's own Mod4+Shift+k — behave the way
- * their own comments in osk.js say they do. */
-{
-  const el = () => globalThis.__shell.oskEl;
-  const panel = () => el().children[0];
-  const row = (i) => panel().children[i];
-  const press = (button) => (button.listeners.pointerdown ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, pointerId: 1 }));
-  const release = (button) => (button.listeners.pointerup ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, pointerId: 1 }));
-  const tap = (button) => { press(button); release(button); };
-  const clickIt = (button) => (button.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  const keysOf = (m) => m.filter((x) => x.type === 'osk.key');
-
-  check('the keyboard is not drawn until something asks for it',
-    el().children.length === 0);
-
-  let before = sent.length;
-  emit({ type: 'osk.wanted', wanted: true });
-  check('a text-input becoming enabled brings it up on its own',
-    el().hidden === false);
-  check('and what it floats above the windows takes the press but not the keyboard',
-    (sent.slice(before).filter((m) => m.type === 'shell.overlay').at(-1)
-      ?.rects ?? []).some((r) => r.keep_focus === true));
-  check('on the letters page, to start', globalThis.__shell.oskPageForTest === 'letters');
-  check('the top row is the ten letters of a QWERTY keyboard',
-    row(0).children.length === 10 && row(0).children[0].textContent === 'q');
-  check('the middle row is nine letters, no Shift or Backspace on it',
-    row(1).children.length === 9);
-  check('the bottom letter row carries Shift and Backspace either side of seven letters',
-    row(2).children.length === 9 &&
-    row(2).children[1].textContent === 'z');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('tapping "q" presses and releases its own keysym, nothing else',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === 'q'.codePointAt(0) && sent[before].pressed === true &&
-    sent[before + 1].keysym === 'q'.codePointAt(0) && sent[before + 1].pressed === false);
-
-  /* Shift: one tap arms a single capital letter, sent as the base keysym
-     wrapped in a real Shift_L rather than as the capital's own keysym — see
-     the file banner in osk.js for why sending 'A' directly would not work. */
-  clickIt(row(2).children[0]);
-  check('one tap on Shift arms the next letter', globalThis.__shell.oskShiftStateForTest === 'upper');
-  check('and the keyboard redraws showing capitals',
-    row(0).children[0].textContent === 'Q');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  const oneShot = keysOf(sent.slice(before));
-  check('a capital is a real Shift_L held around the base letter, not the capital\'s own keysym',
-    oneShot.length === 4 &&
-    oneShot[0].keysym === 0xffe1 && oneShot[0].pressed === true &&
-    oneShot[1].keysym === 'q'.codePointAt(0) && oneShot[1].pressed === true &&
-    oneShot[2].keysym === 'q'.codePointAt(0) && oneShot[2].pressed === false &&
-    oneShot[3].keysym === 0xffe1 && oneShot[3].pressed === false);
-  check('and the one-shot is consumed: the next letter is lower case again',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-
-  /* Caps Lock: a double tap on Shift, entered the same way a phone keyboard
-     enters it since there is no separate key here to dedicate to it. The
-     lock timer is reset well outside the double-tap window first, or this
-     block's own first click would read as a double tap of the single tap
-     above rather than as the first of a pair of its own. */
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  clickIt(row(2).children[0]);
-  check('a double tap on Shift locks it',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  const capped = keysOf(sent.slice(before));
-  check('a locked capital sends the base keysym with no Shift wrapped around it — '
-    + 'the real Caps Lock modifier is already doing the casing',
-    capped.length === 2 && capped[0].keysym === 'q'.codePointAt(0));
-  check('and Caps Lock does not consume itself the way the one-shot does',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-
-  clickIt(row(2).children[0]);
-  check('a third tap on Shift, not a double tap, leaves Caps Lock',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-
-  /* Symbols: the same base-plus-real-Shift trick, over a different pair of
-     rows, so a shifted symbol's own keysym is never sent either. */
-  const pageToggle = () => row(3).children[0];
-  check('the bottom row opens with the page toggle', pageToggle().textContent === '?123');
-  clickIt(pageToggle());
-  check('the page toggle switches to symbols', globalThis.__shell.oskPageForTest === 'symbols');
-  check('the number row is drawn plain', row(0).children[0].textContent === '1');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('an unshifted digit is sent as itself, no Shift involved',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === '1'.codePointAt(0));
-
-  /* Reset again: without it this tap would land inside the double-tap window
-     of the click that left Caps Lock above and lock it right back on rather
-     than arming a one-shot Shift. */
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  check('Shift is drawn on the symbols page too', row(0).children[0].textContent === '!');
-  before = sent.length;
-  tap(row(0).children[0]);
-  const shiftedSymbol = keysOf(sent.slice(before));
-  check('a shifted symbol is the digit\'s own base keysym under a real Shift, not "!"\'s own',
-    shiftedSymbol[0].keysym === 0xffe1 &&
-    shiftedSymbol[1].keysym === '1'.codePointAt(0));
-  clickIt(pageToggle());
-  check('the toggle reads ABC on the symbols page and switches back',
-    globalThis.__shell.oskPageForTest === 'letters');
-
-  /* Backspace, Space, Enter and the arrows: each its own fixed keysym, none
-     of them touched by Shift. */
-  before = sent.length;
-  tap(row(2).children.at(-1));
-  check('Backspace sends the BackSpace keysym',
-    keysOf(sent.slice(before))[0].keysym === 0xff08);
-
-  const bottomRow = row(3);
-  before = sent.length;
-  tap(bottomRow.children[2]);
-  check('the wide middle key of the bottom row is Space',
-    keysOf(sent.slice(before))[0].keysym === 0x0020);
-  before = sent.length;
-  tap(bottomRow.children.at(-1));
-  check('and the last key of it is Enter',
-    keysOf(sent.slice(before))[0].keysym === 0xff0d);
-
-  const navRow = row(4);
-  before = sent.length;
-  tap(navRow.children[1]);
-  check('the arrow row sends Left, Up, Down, Right in that order',
-    keysOf(sent.slice(before))[0].keysym === 0xff51);
-
-  /* A key held down when the keyboard is hidden out from under it — an
-     `osk.wanted: false` arriving mid-press — must still send its release, or
-     the client the last tap landed on would be left with that key logically
-     down forever. */
-  before = sent.length;
-  press(row(0).children[0]);
-  emit({ type: 'osk.wanted', wanted: false });
-  check('hiding the keyboard mid-press releases whatever was held',
-    keysOf(sent.slice(before)).some((m) => m.pressed === false));
-  check('and the keyboard actually went away', el().hidden === true);
-
-  /* The two independent reasons the keyboard can be up. */
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('Mod4+Shift+k opens it by hand', el().hidden === false);
-  emit({ type: 'osk.wanted', wanted: false });
-  check('a manual open outlives the field it was for losing focus, wanted or not',
-    el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('the same binding closes a manually-opened keyboard', el().hidden === true);
-
-  emit({ type: 'osk.wanted', wanted: true });
-  check('wanted still opens it once nothing is pinning it open', el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('the hide button (the same toggle) dismisses it even though the field is still enabled',
-    el().hidden === true);
-  /* `osk.wanted` is only ever sent on the edge — see its own doc comment in
-     event.rs — so the compositor never repeats a `true` the shell has not
-     seen turn `false` first; a dismissal only has to survive until the next
-     *change*, which is what this checks. */
-  emit({ type: 'osk.wanted', wanted: false });
-  emit({ type: 'osk.wanted', wanted: true });
-  check('a fresh want — the field losing focus and gaining it again — gets to ask again',
-    el().hidden === false);
-
-  /* Closing the keyboard puts the layer back to 'lower' — and Caps Lock is
-     the one state where "back to lower" has something to send. The one-shot
-     Shift is local to this page (the Shift_L it wraps a tap in comes back up
-     inside the tap), so hiding under it owes the seat nothing; Caps Lock
-     latched the seat's own lock modifier on the way in, and that latch
-     outlives the panel, so hiding under it has to send the toggle back out
-     or the seat goes on typing capitals with no keyboard on screen. */
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  check('one-shot armed before the close',
-    globalThis.__shell.oskShiftStateForTest === 'upper');
-
-  before = sent.length;
-  emit({ type: 'osk.wanted', wanted: false });
-  check('hiding under a one-shot Shift drops it back to lower',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-  check('... and owes the seat no keysym for it — none was ever held',
-    keysOf(sent.slice(before)).length === 0);
-  emit({ type: 'osk.wanted', wanted: true });
-  check('reopened, the letters are lower case again',
-    row(0).children[0].textContent === 'q');
-
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  clickIt(row(2).children[0]);
-  check('caps locked again for the close test',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-  check('and the Shift key shows the locked glyph, letters drawn capital',
-    row(2).children[0].textContent === '⇪' && row(0).children[0].textContent === 'Q');
-
-  /* Caps Lock is a letters-only modifier, the way it is on hardware: the
-     symbols page under it shows and sends its digits plain. */
-  clickIt(pageToggle());
-  check('under Caps Lock a digit is still drawn plain',
-    row(0).children[0].textContent === '1');
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('and sent plain — no Shift wrapped around it',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === '1'.codePointAt(0));
-  check('and Caps Lock survives the trip to the symbols page',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-  clickIt(pageToggle());
-
-  before = sent.length;
-  emit({ type: 'osk.wanted', wanted: false });
-  const capsOff = keysOf(sent.slice(before));
-  check('hiding under Caps Lock drops the layer to lower',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-  check('and sends the Caps_Lock toggle back out, so no modifier stays latched in the seat',
-    capsOff.length === 2 &&
-    capsOff[0].keysym === 0xffe5 && capsOff[0].pressed === true &&
-    capsOff[1].keysym === 0xffe5 && capsOff[1].pressed === false);
-  emit({ type: 'osk.wanted', wanted: true });
-  check('reopened after a caps close, letters are lower case and Shift is plain again',
-    row(0).children[0].textContent === 'q' && row(2).children[0].textContent === '⇧');
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('and a tap after reopening types lower case, nothing latched on either side',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === 'q'.codePointAt(0) && sent[before].pressed === true);
-
-  /* The close also clears the double-tap stamp: a stamp from before the
-     panel went away must not make the first Shift tap after reopening read
-     as the second half of a double tap — and lock Caps Lock unasked. The
-     stamp is parked in the future so any click counts as a double tap
-     unless the close cleared it. */
-  globalThis.__shell.oskShiftTappedAtForTest = 1e9;
-  emit({ type: 'osk.wanted', wanted: false });
-  emit({ type: 'osk.wanted', wanted: true });
-  clickIt(row(2).children[0]);
-  check('the first Shift tap after reopening is a one-shot, not an accidental Caps Lock',
-    globalThis.__shell.oskShiftStateForTest === 'upper');
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  check('and a deliberate second tap turns that one-shot back off',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  emit({ type: 'osk.wanted', wanted: false });
-}
-
-/* The `osk` config key: 'auto' (the default), 'manual' and 'off'. Whether
- * `osk.wanted` is ever sent true is the compositor's own decision — see
- * sync_osk_wanted's tests in input.rs, which this file cannot reach — so what
- * is left to check here is the one thing only the shell can enforce: 'off'
- * refuses the chord, and drops a keyboard that was already pinned open the
- * moment the setting reaches it, rather than leaving it up until something
- * else changes. 'manual' is not tested beyond "the chord still works", since
- * as far as this file can see it behaves exactly like 'auto'. */
-{
-  const el = () => globalThis.__shell.oskEl;
-  const config = (osk) => emit({ type: 'config', layout: mode, rules: HARNESS_RULES, osk });
-
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('the chord opens the keyboard under the default auto mode', el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('and closes it again', el().hidden === true);
-
-  config('manual');
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('manual leaves the chord working — only the automatic raise is its own to '
-    + 'suppress, and that half already happened compositor-side', el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('and it still closes', el().hidden === true);
-
-  config('off');
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('off refuses the chord: nothing is sent for it and the keyboard stays down',
-    sent.length === before && el().hidden === true);
-
-  /* A keyboard pinned open by hand under a more permissive setting must not
-     survive a reload that turns it off — see applyOskMode's own comment in
-     osk.js for why 'off' is the one transition that reaches across a pin. */
-  config('auto');
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('back under auto, the chord opens it again', el().hidden === false);
-  before = sent.length;
-  config('off');
-  check('and turning the setting off closes an already-pinned keyboard immediately',
-    el().hidden === true);
-  check('by releasing it in the shell alone — nothing is sent for a reload closing it',
-    !sent.slice(before).some((m) => m.type === 'osk.key'));
-
-  /* Restored for whatever runs after this block. */
-  config('auto');
 }
 
 /* Notifications are the compositor's on D-Bus and the shell's on screen, and
@@ -10230,8 +9905,6 @@ if (mode === 'scrolling') {
     field()._focused === true);
   check('and the password box is the document active element',
     document.activeElement === field());
-  check('and a keyboard to type into it with, for a desk that has none',
-    !!pane()?.querySelector('lock-keyboard'));
 
   /* None of the above is visible to somebody who cannot see the screen, so
      the state is also spoken. The region has to be a polite status, not an
@@ -10432,16 +10105,6 @@ if (mode === 'scrolling') {
     message: 'Sorry, try again.' });
   check('a refusal redraw keeps the caret in the rebuilt password box',
     document.activeElement === field());
-
-  const keyboard = () => pane()?.querySelector('lock-keyboard');
-  keyboard().focus();
-  click(keyboard());
-  check('raising the on-screen keyboard leaves the caret in the password box',
-    sh.oskEl.hidden === false && document.activeElement === field());
-  keyboard().focus();
-  click(keyboard());
-  check('and lowering it does too',
-    sh.oskEl.hidden === true && document.activeElement === field());
 
   emit({ type: 'output.layout', outputs: [
     { name: 'DP-1', x: 0, y: 0, width: 1600, height: 900,
@@ -14377,36 +14040,6 @@ if (mode === 'scrolling') {
         m.type === 'view.focus'));
   }
 
-  /* The not-responding dialog is the one screencast-styled surface the shell
-     steers itself: its rows were click-only divs, so a keyboard user could
-     neither reach them nor answer. It takes the keyboard on the safe row
-     (Wait), arrows to Force Quit, and Escape answers Wait — the answer doing
-     nothing gives. */
-  {
-    emit({ type: 'view.added', id: 91, title: 'Other', app_id: 'other',
-      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-      width: 800, height: 600 });
-    emit({ type: 'view.focused', id: 91 });
-    let before = sent.length;
-    emit({ type: 'view.anr', id: 92, app_id: 'stuck', title: 'Stuck' });
-    check('the ANR dialog takes the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    const dialog = globalThis.__shell.anrEl.children[0];
-    const rows = stops(dialog);
-    check('and opens on Wait, the safe answer', here(rows) === 0
-      && rows[0].getAttribute('aria-label') === 'Wait');
-    key(dialog, 'ArrowDown');
-    check('and the arrows reach Force Quit', here(rows) === 1);
-    before = sent.length;
-    key(dialog, 'Escape');
-    check('Escape answers Wait and gives the keyboard back',
-      globalThis.__shell.anrEl.hidden === true
-      && sent.slice(before).some((m) => m.type === 'view.anr_resolve'
-        && m.action === 'wait')
-      && sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 91));
-    emit({ type: 'view.removed', id: 91 });
-  }
-
   fire('click');
   emit({ type: 'view.removed', id: 90 });
 
@@ -14989,11 +14622,10 @@ if (mode !== 'scrolling') {
 
     /* `:focus-visible` is the browser's own ring for anything reached by Tab
        rather than by the arrow keys — the settings panel's switches, the
-       calendar's arrows, the lock screen's buttons, the on-screen
-       keyboard's keys and the ANR dialog's rows. It is asserted with the
-       element in focus, which is the only state it applies in: without the
-       focus the rule matches nothing and the ring could be deleted without
-       any check noticing. */
+       calendar's arrows and the lock screen's Unlock button. It is asserted
+       with the element in focus, which is the only state it applies in:
+       without the focus the rule matches nothing and the ring could be deleted
+       without any check noticing. */
     for (const [what, build] of [
       ['a settings switch', () => {
         const dlg = new El('div'); dlg.className = 'settings-dialog';
@@ -15005,22 +14637,10 @@ if (mode !== 'scrolling') {
         const b = new El('button'); b.className = 'calendar-step';
         cal.append(b); documentElement.append(cal); return b;
       }],
-      ['an on-screen keyboard key', () => {
-        const box = new El('div'); box.id = 'osk';
-        const b = new El('button'); b.className = 'osk-key';
-        box.append(b); documentElement.append(box); return b;
-      }],
       ['the lock screen Unlock button', () => {
         const lock = new El('div'); lock.id = 'lock';
         const b = new El('button'); b.className = 'lock-unlock';
         lock.append(b); documentElement.append(lock); return b;
-      }],
-      ['an ANR row', () => {
-        const box = new El('div'); box.id = 'anr';
-        const dlg = new El('div'); dlg.className = 'screencast-dialog';
-        const r = new El('div'); r.className = 'screencast-source';
-        dlg.append(r); box.append(dlg); documentElement.append(box);
-        return r;
       }],
     ]) {
       const el = build();
@@ -15981,109 +15601,6 @@ if (mode !== 'scrolling') {
 
     emit({ type: 'view.removed', id: 96 });
     emit({ type: 'view.focused', id: 4 });
-  }
-
-  /* The not-responding dialog: view.anr shows it, a click answers, and
-   * view.anr_resolved (or the window going) takes it down. */
-  {
-    const before = sent.length;
-    emit({ type: 'view.anr', id: 97, app_id: 'stuck', title: 'Stuck Window' });
-    check('view.anr shows the not-responding dialog', anrEl.hidden === false);
-    check('and names the window',
-      anrEl.querySelector('.screencast-help').textContent.includes('Stuck Window'));
-    check('and reports an overlay rectangle',
-      sent.slice(before).some((m) => m.type === 'shell.overlay'));
-
-    const rows = anrEl.querySelector('.screencast-list').children;
-    const mark = sent.length;
-    rows[1].click();
-    check('Force Quit sends view.anr_resolve quit',
-      sent.slice(mark).some((m) => m.type === 'view.anr_resolve'
-        && m.id === 97 && m.action === 'quit'));
-    check('and the dialog goes', anrEl.hidden === true);
-
-    emit({ type: 'view.anr', id: 98, app_id: 'slow', title: 'Slow' });
-    check('a second window shows the dialog again', anrEl.hidden === false);
-    emit({ type: 'view.anr_resolved', id: 98 });
-    check('view.anr_resolved hides it', anrEl.hidden === true);
-
-    emit({ type: 'view.anr', id: 99, app_id: 'gone', title: 'Gone' });
-    emit({ type: 'view.removed', id: 99 });
-    check('a window going takes its dialog with it', anrEl.hidden === true);
-  }
-
-  /* Two windows going quiet at once: the second view.anr used to replace
-   * the first dialog (and anrId) outright, so the first window was never
-   * shown at all — its resolve was ignored as stale and it was silently
-   * auto-waited when its grace ran out. The second must wait its turn:
-   * answering the first brings the queued one up, still naming its own
-   * window, and a resolve for a queued window (its grace, or its pong
-   * beating the dialog to it) drops it without disturbing the open one. */
-  {
-    const helpNames = (name) =>
-      anrEl.querySelector('.screencast-help')?.textContent.includes(name);
-    const waitRow = () => anrEl.querySelector('.screencast-list').children[0];
-
-    emit({ type: 'view.anr', id: 111, app_id: 'first', title: 'First Stuck' });
-    emit({ type: 'view.anr', id: 112, app_id: 'second', title: 'Second Stuck' });
-    check('a second ANR does not replace the open dialog',
-      anrEl.hidden === false && helpNames('First Stuck')
-      && !helpNames('Second Stuck'));
-
-    const answeredFirst = sent.length;
-    waitRow().click();
-    check('Wait answers the first window, not the second',
-      sent.slice(answeredFirst).some((m) => m.type === 'view.anr_resolve'
-        && m.id === 111 && m.action === 'wait'));
-    check('and the queued ANR comes up next, naming its own window',
-      anrEl.hidden === false && helpNames('Second Stuck'));
-
-    emit({ type: 'view.anr_resolved', id: 112 });
-    check('resolving the queued dialog then hides it', anrEl.hidden === true);
-
-    /* The compositor answering a queued window itself — grace expiry while
-       it waited its turn, or a pong that lands first — must drop it from
-       the queue, not advance past or hide the dialog that is up. */
-    emit({ type: 'view.anr', id: 113, app_id: 'first', title: 'First Again' });
-    emit({ type: 'view.anr', id: 114, app_id: 'second', title: 'Second Again' });
-    emit({ type: 'view.anr_resolved', id: 114 });
-    check('a queued ANR resolved underneath leaves the open one up',
-      anrEl.hidden === false && helpNames('First Again'));
-    waitRow().click();
-    check('and answering the open one does not resurrect the dropped one',
-      anrEl.hidden === true);
-
-    /* Likewise a queued window that goes away: dropped from the queue, so
-       answering the open dialog does not bring up a question about a
-       window that no longer exists. */
-    emit({ type: 'view.anr', id: 115, app_id: 'first', title: 'First Thrice' });
-    emit({ type: 'view.anr', id: 116, app_id: 'second', title: 'Second Thrice' });
-    emit({ type: 'view.removed', id: 116 });
-    check('a queued window going leaves the open dialog up',
-      anrEl.hidden === false && helpNames('First Thrice'));
-    waitRow().click();
-    check('and does not bring its dialog up afterwards', anrEl.hidden === true);
-  }
-
-  /* A dialog can now come down with no user action at all: the compositor
-   * answers an unanswered one as "wait" once its grace is up
-   * (crates/viewport/src/anr.rs, ANR_GRACE). It holds the keyboard while it is
-   * up, so an eased dialog that forgot to hand it back would swallow every key
-   * meant for the window underneath — the opposite of what easing it is for. */
-  {
-    emit({ type: 'view.added', id: 101, title: 'Behind', app_id: 'behind',
-      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-      width: 800, height: 600 });
-    emit({ type: 'view.focused', id: 101 });
-    emit({ type: 'view.anr', id: 100, app_id: 'stuck', title: 'Stuck' });
-    check('the dialog holds the keyboard it took', anrEl.hidden === false);
-    const easedFrom = sent.length;
-    emit({ type: 'view.anr_resolved', id: 100 });
-    check('a dialog the compositor eased takes itself down',
-      anrEl.hidden === true);
-    check('and hands the keyboard back to the window it took it from',
-      sent.slice(easedFrom).some((m) => m.type === 'view.focus' && m.id === 101));
-    emit({ type: 'view.removed', id: 101 });
   }
 
   /* One relayout per frame while a hand is down, and the two ways that ends.
@@ -19350,134 +18867,6 @@ emit({ type: 'view.removed', id: 4 });
       emit({ type: 'shell.command', command: close, args: [] });
     }
     emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  }
-
-  /* --- vpdebug gate & formatting (t_62b1c469) ---------------------------
-   * The debug overlay must be impossible to enable by accident: tracing is
-   * on only for exactly `?vpdebug=1`, a traced line never contains a bare
-   * undefined/NaN/Infinity (the words a placement bug would hide behind),
-   * and clearing the gate mid-run silences both vpdbg() and the heartbeat.
-   * The URL parse is exercised in fresh vm contexts because the gate is
-   * decided once at load from location.search; the live toggles and the
-   * heartbeat run against the shell already loaded above. */
-
-  {
-    const sh = globalThis.__shell;
-    const realInfo = console.info;
-    const dbgLines = [];
-    console.info = (...args) => dbgLines.push(args.join(' '));
-    const savedVPDBG = globalThis.VPDBG;
-    const realLocation = globalThis.location;
-    /* A quoted "NaN" is a formatted value; a bare one is the leak. The tag
-     * is data a caller chose, not a value the formatter produced, so it is
-     * stripped before the check (fmt-undefined carries the word itself). */
-    const bareBadToken = (line) =>
-      /(^|[^"A-Za-z])(undefined|NaN|Infinity)([^"A-Za-z]|$)/.test(
-        line.replace(/^\[vpdbg\] \S+ /, ''));
-
-    /* The gate parse, per URL, in an isolated context. */
-    const vm = require('vm');
-    const vpdebugSrc = fs.readFileSync(`${shellDir}/vpdebug.js`, 'utf8');
-    const loadGate = (search) => {
-      const ctx = { console: { info: () => {} },
-        performance: { now: () => 0 },
-        setTimeout: () => 0, setInterval: () => 0,
-        URLSearchParams };
-      ctx.globalThis = ctx;
-      ctx.window = ctx;
-      if (search !== undefined) ctx.location = { search };
-      vm.createContext(ctx);
-      vm.runInContext(vpdebugSrc, ctx);
-      return ctx;
-    };
-    const gateOff = ['', '?vpdebug=0', '?vpdebug', '?vpdebug=true',
-      '?vpdebug=2', '?x=1'].every((s) => loadGate(s).VPDBG !== true);
-    const gateOn = loadGate('?vpdebug=1').VPDBG === true
-      && loadGate('?a=2&vpdebug=1').VPDBG === true
-      && loadGate(undefined).VPDBG !== true;
-    check('vpdebug gate is on only for exactly ?vpdebug=1 and off for ?vpdebug=0, bare, other values, and no URL',
-      gateOff && gateOn);
-
-    /* The live gate as this harness loaded it: no location, so silent --
-     * and a truthy string gate value is not "on" either. */
-    globalThis.vpdbg('offtag', { a: 1 });
-    const silentAsLoaded = globalThis.VPDBG !== true && dbgLines.length === 0;
-    globalThis.VPDBG = 'off';
-    globalThis.vpdbg('offtag', { a: 1 });
-    check('vpdbg is a no-op in a normal run and for a non-true gate value',
-      silentAsLoaded && dbgLines.length === 0);
-
-    /* Formatting: finite numbers exact, null kept, missing and non-finite
-     * values present but never as a bare undefined/NaN/Infinity token. */
-    globalThis.VPDBG = true;
-    globalThis.vpdbg('fmt-undefined', undefined);
-    globalThis.vpdbg('fmt-nan', Number.NaN);
-    globalThis.vpdbg('fmt-mix', { a: undefined, b: Number.NaN, c: Infinity,
-      d: () => 1, f: null, g: 2.5 });
-    const fmtLines = dbgLines.slice();
-    dbgLines.length = 0;
-    const mixLine = fmtLines[2] ?? '';
-    check('vpdbg formats numbers and missing/non-finite values with no bare undefined/NaN/Infinity token',
-      fmtLines.length === 3
-      && fmtLines.every((l) => !bareBadToken(l))
-      && mixLine.includes('"g":2.5') && mixLine.includes('"f":null')
-      && mixLine.includes('"a":') && mixLine.includes('"b":')
-      && mixLine.includes('"c":') && mixLine.includes('"d":'));
-
-    const rectEl = { isConnected: true,
-      getBoundingClientRect: () => ({ left: 1.4, top: 2.6, width: 3.5, height: 4.4 }) };
-    const nanRectEl = { isConnected: true,
-      getBoundingClientRect: () => ({ left: Number.NaN, top: 0, width: 10, height: 10 }) };
-    check('vpdbgRect rounds a measured rect and is null for detached, missing, or NaN-measured elements',
-      JSON.stringify(globalThis.vpdbgRect(rectEl)) === '[1,3,4,4]'
-      && globalThis.vpdbgRect(nanRectEl) === null
-      && globalThis.vpdbgRect({ isConnected: false,
-        getBoundingClientRect: rectEl.getBoundingClientRect }) === null
-      && globalThis.vpdbgRect(null) === null);
-
-    /* The heartbeat against a view whose last-sent box and entrance
-     * measured to NaN, as a mid-teardown window can: still one clean line,
-     * with the finite numbers kept. Views are swapped out and back so no
-     * other check in this file notices. */
-    const savedViews = [...sh.views.entries()];
-    sh.views.clear();
-    sh.views.set(424242, {
-      el: { hidden: false }, viewport: rectEl, floating: null,
-      box: { x: Number.NaN, y: 10, width: 100, height: 50 },
-      clip: undefined,
-      entrance: { x: Number.NaN, y: 5, scale: Number.NaN },
-      entranceTween: false,
-    });
-    globalThis.vpdbgBeat?.();
-    const beatLines = dbgLines.slice();
-    dbgLines.length = 0;
-    sh.views.delete(424242);
-    for (const [id, v] of savedViews) sh.views.set(id, v);
-    check('heartbeat snapshot formats a NaN-measured view as one clean beat line with numbers kept',
-      typeof globalThis.vpdbgBeat === 'function'
-      && beatLines.length === 1
-      && beatLines[0].startsWith('[vpdbg] beat ')
-      && beatLines[0].includes('"t":')
-      && beatLines[0].includes('"id":424242')
-      && beatLines[0].includes('"width":100')
-      && !bareBadToken(beatLines[0]));
-
-    /* Toggling the gate off mid-run stops further output -- vpdbg and the
-     * heartbeat alike -- and back on resumes it. */
-    const beforeOff = dbgLines.length;
-    globalThis.VPDBG = false;
-    globalThis.vpdbg('offtag', { a: 1 });
-    globalThis.vpdbgBeat?.();
-    const offCount = dbgLines.length;
-    globalThis.VPDBG = true;
-    globalThis.vpdbg('ontag', { a: 1 });
-    check('toggling the gate off mid-run stops vpdbg and heartbeat output and back on resumes it',
-      offCount === beforeOff && dbgLines.length === offCount + 1);
-
-    globalThis.VPDBG = savedVPDBG;
-    if (realLocation === undefined) delete globalThis.location;
-    else globalThis.location = realLocation;
-    console.info = realInfo;
   }
 
   /* ------------------------------------------------------------------------
