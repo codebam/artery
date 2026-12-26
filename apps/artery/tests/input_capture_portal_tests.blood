@@ -1,0 +1,363 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Consolidated InputCapture portal unit tests: chords, consent/zones, barrier
+/// validation/installation, crossing math, held-input release, and TLV round-trips.
+namespace artery.tests
+
+priv fn ic_test_zone(x: i32, y: i32, w: u32, h: u32) -> artery.services.CaptureZone {
+    artery.services.CaptureZone { width: w, height: h, x: x, y: y }
+}
+
+priv fn ic_test_bar(id: u32, x1: i32, y1: i32, x2: i32, y2: i32) -> artery.services.CaptureBarrier {
+    artery.services.CaptureBarrier { id: id, x1: x1, y1: y1, x2: x2, y2: y2 }
+}
+
+/// Build a live, started, EIS-connected, enabled session with an active capture
+/// on its right-edge barrier (id 7) and held key 30, key 31, and button 272.
+priv fn ic_test_active_state() -> artery.services.InputCaptureState {
+    let ic = artery.services.InputCaptureState.new(true)
+    let zones: Vec<artery.services.CaptureZone> = [ic_test_zone(0, 0, 1920u32, 1080u32)]
+    let _ = ic.update_zones(zones)
+    let _ = ic.create_session2("/s/portal", "org.example.capture", ":1.50")
+    let _ = ic.start_session(
+        "/s/portal",
+        artery.services.IC_CAP_KEYBOARD | artery.services.IC_CAP_POINTER,
+        artery.services.IC_SUPPORTED_CAPS,
+    )
+    let _ = ic.authorize_eis("/s/portal")
+    let bars: Vec<artery.services.CaptureBarrier> = [ic_test_bar(7u32, 1920, 0, 1920, 1080)]
+    let _ = ic.set_barriers("/s/portal", ic.zone_set, bars.view_of())
+    let _ = ic.enable_session("/s/portal")
+    let _ = ic.check_pointer_crossing(1910.0, 500.0, 1925.0, 500.0)
+    ic.record_captured_key(30u32, true)
+    ic.record_captured_key(31u32, true)
+    ic.record_captured_button(272u32, true)
+    ic
+}
+
+test "input_capture portal emergency release chord matches only Ctrl+Alt+Esc" {
+    assert artery.services.is_emergency_release(artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT, artery.services.KEYSYM_ESCAPE)
+    assert artery.services.is_emergency_release(artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT | 0x1u32, artery.services.KEYSYM_ESCAPE)
+    assert !artery.services.is_emergency_release(artery.services.IC_MOD_CTRL, artery.services.KEYSYM_ESCAPE)
+    assert !artery.services.is_emergency_release(artery.services.IC_MOD_ALT, artery.services.KEYSYM_ESCAPE)
+    assert !artery.services.is_emergency_release(0u32, artery.services.KEYSYM_ESCAPE)
+    assert !artery.services.is_emergency_release(artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT, 0xff1cu32)
+    assert !artery.services.is_emergency_release(artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT, 0x1bu32)
+}
+
+test "input_capture portal request_start resolve_consent get_zones update_zones flow" {
+    let ic = artery.services.InputCaptureState.new(false)
+    assert ic.create_session2("/s/consent", "org.example.app", ":1.10") is .Ok(_)
+    assert ic.request_start("/req/cold", "/s/consent", "", artery.services.IC_SUPPORTED_CAPS) is .Err(_)
+
+    ic.shell_live = true
+    assert ic.request_start("/req/unsupported", "/s/consent", "", 0x100u32) is .Err(_)
+    assert ic.request_clipboard("/s/consent")
+    let req = ic.request_start("/req/ok", "/s/consent", "", artery.services.IC_SUPPORTED_CAPS | 0x100u32)
+    assert req is .Ok(c) && c.capabilities == artery.services.IC_SUPPORTED_CAPS && c.app_id == "org.example.app" && c.clipboard_requested
+    assert ic.pending_consents.len() == 1u64
+
+    assert ic.get_zones("/s/missing") is .Err(_)
+    let z0 = ic.get_zones("/s/consent")
+    assert z0 is .Ok(zs0) && zs0.0 == ic.zone_set && zs0.1.is_empty()
+
+    let zones: Vec<artery.services.CaptureZone> = [
+        ic_test_zone(0, 0, 1920u32, 1080u32),
+        ic_test_zone(1920, 0, 2560u32, 1440u32),
+        ic_test_zone(0, 0, 0u32, 100u32),
+    ]
+    let (affected, deact) = ic.update_zones(zones)
+    assert affected.contains("/s/consent") && deact is .None
+    assert ic.zone_set != 1u32 || !ic.zones.is_empty()
+    let updated_set = ic.zone_set
+    let z1 = ic.get_zones("/s/consent")
+    assert z1 is .Ok(zs1) && zs1.0 == updated_set && zs1.1.len() == 2u64
+    let _ = ic.update_zones(zones)
+    assert ic.zone_set == updated_set
+
+    assert ic.resolve_consent("/req/missing", true, artery.services.IC_SUPPORTED_CAPS, true) is .Err(_)
+    assert ic.resolve_consent("/req/ok", false, artery.services.IC_SUPPORTED_CAPS, true) is .Ok(("/s/consent", 1u32, 0u32, false))
+    assert ic.sessions.get_cloned("/s/consent") is .Some(sc) && !sc.started
+
+    assert ic.request_start("/req/partial", "/s/consent", "", artery.services.IC_SUPPORTED_CAPS) is .Ok(_)
+    assert ic.resolve_consent("/req/partial", true, artery.services.IC_CAP_KEYBOARD, true) is .Ok(("/s/consent", 0u32, 1u32, true))
+    assert ic.sessions.get_cloned("/s/consent") is .Some(sp) && sp.started && sp.capabilities == artery.services.IC_CAP_KEYBOARD && sp.clipboard_granted
+    assert ic.get_zones("/s/consent") is .Ok(zs2) && zs2.0 == updated_set
+}
+
+test "input_capture portal is_valid_barrier handles overflow seams diagonal and edges" {
+    // Two side-by-side zones share vertical seam x=1920; an above zone shares y=0 with zone 0.
+    let adjacent: Vec<artery.services.CaptureZone> = [
+        ic_test_zone(0, 0, 1920u32, 1080u32),
+        ic_test_zone(1920, 0, 1920u32, 1080u32),
+        ic_test_zone(0, -1080, 1920u32, 1080u32),
+    ]
+    let av = adjacent.view_of()
+    // Outer edges remain valid (left of zone 0, bottom of zone 0, right of zone 1, bottom of top zone).
+    assert artery.services.is_valid_barrier(ic_test_bar(1u32, 0, 0, 0, 1080), av)
+    assert artery.services.is_valid_barrier(ic_test_bar(2u32, 0, 1080, 1920, 1080), av)
+    assert artery.services.is_valid_barrier(ic_test_bar(3u32, 3840, 0, 3840, 1080), av)
+    assert artery.services.is_valid_barrier(ic_test_bar(4u32, 1920, 0, 3840, 0), av)
+
+    // Interior seams shared by two zones must be rejected, even partially covered segments.
+    assert !artery.services.is_valid_barrier(ic_test_bar(5u32, 1920, 0, 1920, 1080), av)
+    assert !artery.services.is_valid_barrier(ic_test_bar(6u32, 1920, 100, 1920, 900), av)
+    assert !artery.services.is_valid_barrier(ic_test_bar(7u32, 0, 0, 1920, 0), av)
+    assert !artery.services.is_valid_barrier(ic_test_bar(8u32, 200, 0, 800, 0), av)
+
+    // Diagonal, zero-length, and overhanging segments are invalid.
+    assert !artery.services.is_valid_barrier(ic_test_bar(9u32, 0, 0, 10, 10), av)
+    assert !artery.services.is_valid_barrier(ic_test_bar(10u32, 0, 0, 0, 0), av)
+    assert !artery.services.is_valid_barrier(ic_test_bar(11u32, 0, -10, 0, 1080), av)
+
+    // Large u32 width must not wrap through i32 when computing the right edge.
+    // True right = -100 + 2147483648 = 2147483548 (fits in i32); old i32 math wrapped to -2147483548.
+    let big: Vec<artery.services.CaptureZone> = [ic_test_zone(-100, 2000, 2147483648u32, 100u32)]
+    let bv = big.view_of()
+    assert artery.services.is_valid_barrier(ic_test_bar(12u32, 2147483548, 2000, 2147483548, 2050), bv)
+    assert artery.services.is_valid_barrier(ic_test_bar(13u32, 2147483548, 2100, 2000000000, 2100), bv)
+    assert !artery.services.is_valid_barrier(ic_test_bar(14u32, -2147483548, 2000, -2147483548, 2050), bv)
+
+    // Width 0xFFFFFFFF wraps to -1 as i32 (old code accepted x=-1 as right edge); true right is 4294967295.
+    let maxw: Vec<artery.services.CaptureZone> = [ic_test_zone(0, 5000, 4294967295u32, 10u32)]
+    assert !artery.services.is_valid_barrier(ic_test_bar(15u32, -1, 5002, -1, 5008), maxw.view_of())
+}
+
+test "input_capture portal set_barriers dedupes IDs caps scan and refuses active mutation" {
+    let ic = artery.services.InputCaptureState.new(true)
+    let zones: Vec<artery.services.CaptureZone> = [ic_test_zone(0, 0, 1920u32, 1080u32)]
+    let _ = ic.update_zones(zones)
+    assert ic.create_session2("/s/bars", "org.example.bars", ":1.60") is .Ok(_)
+    assert ic.start_session("/s/bars", artery.services.IC_CAP_POINTER, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_SUCCESS
+    assert ic.authorize_eis("/s/bars") is .Some(_)
+
+    // Duplicate ID (second occurrence) and invalid diagonal go to failed; first valid kept.
+    let mixed: Vec<artery.services.CaptureBarrier> = [
+        ic_test_bar(10u32, 1920, 0, 1920, 1080),
+        ic_test_bar(10u32, 0, 0, 0, 1080),
+        ic_test_bar(11u32, 0, 1080, 1920, 1080),
+        ic_test_bar(12u32, 0, 0, 50, 50),
+        ic_test_bar(11u32, 1920, 0, 1920, 500),
+    ]
+    let res = ic.set_barriers("/s/bars", ic.zone_set, mixed.view_of())
+    assert res is .Ok(f) && f.len() == 3u64 && f[0] == 10u32 && f[1] == 12u32 && f[2] == 11u32
+    assert ic.sessions.get_cloned("/s/bars") is .Some(sb) && sb.barriers.len() == 2u64
+        && sb.barriers[0].id == 10u32 && sb.barriers[0].x1 == 1920i32
+        && sb.barriers[1].id == 11u32 && sb.barriers[1].y1 == 1080i32
+
+    // Raw candidate scan is capped at MAX_BARRIERS_PER_REQUEST * 4 (= 256).
+    let flood: Vec<artery.services.CaptureBarrier> = []
+    for i in 0..256u64 {
+        flood.push(ic_test_bar(1000u32 + i.to_u32(), 10, 10, 50, 50))
+    }
+    flood.push(ic_test_bar(999u32, 1920, 0, 1920, 1080))
+    let fres = ic.set_barriers("/s/bars", ic.zone_set, flood.view_of())
+    assert fres is .Ok(ff) && ff.len() == 256u64
+    assert ic.sessions.get_cloned("/s/bars") is .Some(sf) && sf.barriers.len() == 0u64
+
+    // Reinstall a valid barrier, activate capture, then confirm set_barriers refuses mutation.
+    let okbars: Vec<artery.services.CaptureBarrier> = [ic_test_bar(20u32, 1920, 0, 1920, 1080)]
+    assert ic.set_barriers("/s/bars", ic.zone_set, okbars.view_of()) is .Ok(_)
+    assert ic.enable_session("/s/bars") is .Ok(())
+    assert ic.check_pointer_crossing(1910.0, 500.0, 1925.0, 500.0) is .Some(_)
+    assert ic.set_barriers("/s/bars", ic.zone_set, mixed.view_of()) is .Err(_)
+    assert ic.sessions.get_cloned("/s/bars") is .Some(sa) && sa.barriers.len() == 1u64 && sa.barriers[0].id == 20u32
+    assert ic.set_barriers("/s/bars", ic.zone_set + 1u32, okbars.view_of()) is .Err(_)
+}
+
+test "input_capture portal barrier_crossed rejects NaN and infinity coordinates" {
+    let vb = ic_test_bar(1u32, 1920, 0, 1920, 1080)
+    let hb = ic_test_bar(2u32, 0, 1080, 1920, 1080)
+    assert artery.services.barrier_crossed(vb, 1910.0, 500.0, 1930.0, 500.0)
+    assert artery.services.barrier_crossed(hb, 500.0, 1070.0, 500.0, 1090.0)
+
+    let nan = std.f64.from_bits(0x7ff8000000000000u64)
+    let inf = std.f64.from_bits(0x7ff0000000000000u64)
+    let ninf = std.f64.from_bits(0xfff0000000000000u64)
+
+    assert !artery.services.barrier_crossed(vb, nan, 500.0, 1930.0, 500.0)
+    assert !artery.services.barrier_crossed(vb, 1910.0, nan, 1930.0, 500.0)
+    assert !artery.services.barrier_crossed(vb, 1910.0, 500.0, nan, 500.0)
+    assert !artery.services.barrier_crossed(vb, 1910.0, 500.0, 1930.0, nan)
+    assert !artery.services.barrier_crossed(vb, inf, 500.0, 1930.0, 500.0)
+    assert !artery.services.barrier_crossed(vb, 1910.0, inf, 1930.0, 500.0)
+    assert !artery.services.barrier_crossed(vb, 1910.0, 500.0, inf, 500.0)
+    assert !artery.services.barrier_crossed(vb, 1910.0, 500.0, 1930.0, inf)
+    assert !artery.services.barrier_crossed(vb, ninf, 500.0, 1930.0, 500.0)
+    assert !artery.services.barrier_crossed(vb, 1910.0, ninf, 1930.0, 500.0)
+
+    assert !artery.services.barrier_crossed(hb, nan, 1070.0, 500.0, 1090.0)
+    assert !artery.services.barrier_crossed(hb, 500.0, nan, 500.0, 1090.0)
+    assert !artery.services.barrier_crossed(hb, 500.0, 1070.0, nan, 1090.0)
+    assert !artery.services.barrier_crossed(hb, 500.0, 1070.0, 500.0, nan)
+    assert !artery.services.barrier_crossed(hb, inf, 1070.0, 500.0, 1090.0)
+    assert !artery.services.barrier_crossed(hb, 500.0, inf, 500.0, 1090.0)
+    assert !artery.services.barrier_crossed(hb, 500.0, 1070.0, inf, 1090.0)
+    assert !artery.services.barrier_crossed(hb, 500.0, 1070.0, 500.0, inf)
+}
+
+test "input_capture portal record_captured_key and button cap held vectors at 256" {
+    let ic = ic_test_active_state()
+    for i in 0..300u64 {
+        ic.record_captured_key(100u32 + i.to_u32(), true)
+        ic.record_captured_button(500u32 + i.to_u32(), true)
+    }
+    ic.record_captured_key(30u32, true)
+    ic.record_captured_button(272u32, true)
+    assert ic.active is .Some(a) && a.held_keys.len() == 256u64 && a.held_buttons.len() == 256u64
+
+    // Releasing frees a slot; a fresh press fills it back to the 256 cap.
+    ic.record_captured_key(30u32, false)
+    ic.record_captured_button(272u32, false)
+    ic.record_captured_key(5000u32, true)
+    ic.record_captured_button(6000u32, true)
+    ic.record_captured_key(5001u32, true)
+    ic.record_captured_button(6001u32, true)
+    assert ic.active is .Some(a2) && a2.held_keys.len() == 256u64 && a2.held_buttons.len() == 256u64
+    assert ic.active is .Some(a3) && a3.held_keys.contains(5000u32) && !a3.held_keys.contains(5001u32)
+}
+
+test "input_capture portal enable disable release and close release held keys" {
+    // enable_session prerequisites.
+    let unready = artery.services.InputCaptureState.new(true)
+    assert unready.create_session2("/s/unready", "org.example.u", ":1.1") is .Ok(_)
+    assert unready.enable_session("/s/unready") is .Err(_)
+
+    // disable_session releases active held keys/buttons.
+    let d_ic = ic_test_active_state()
+    let d_ev = d_ic.disable_session("/s/portal")
+    assert d_ev is .Some(d) && d.session_handle == "/s/portal" && d.release_keys.contains(30u32) && d.release_keys.contains(31u32) && d.release_buttons.contains(272u32)
+    assert d_ic.active is .None
+    assert d_ic.sessions.get_cloned("/s/portal") is .Some(sd) && !sd.enabled
+
+    // release_capture only matches the exact activation_id.
+    let r_ic = ic_test_active_state()
+    let aid = match r_ic.active { .Some(a) => a.activation_id, .None => 0u32 }
+    assert aid != 0u32
+    assert r_ic.release_capture("/s/portal", aid + 1u32) is .None
+    assert r_ic.active is .Some(_)
+    let r_ev = r_ic.release_capture("/s/portal", aid)
+    assert r_ev is .Some(rd) && rd.release_keys.contains(30u32) && rd.release_buttons.contains(272u32)
+    assert r_ic.active is .None
+
+    // close_session enforces ownership and releases held keys/buttons on close.
+    let c_ic = ic_test_active_state()
+    assert c_ic.close_session("/s/portal", ":1.999") is .Err(_)
+    assert c_ic.active is .Some(_)
+    assert c_ic.close_session("/s/portal", ":1.50") is .Ok(.Some(cd)) && cd.session_handle == "/s/portal" && cd.release_keys.contains(30u32) && cd.release_buttons.contains(272u32)
+    assert c_ic.active is .None
+    assert c_ic.sessions.get_view("/s/portal") is .None
+}
+
+test "input_capture portal on_emergency_release and set_suspended release held input" {
+    let ic = ic_test_active_state()
+    assert ic.on_emergency_release(artery.services.IC_MOD_CTRL, artery.services.KEYSYM_ESCAPE) is .None
+    assert ic.active is .Some(_)
+    let em = ic.on_emergency_release(artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT, artery.services.KEYSYM_ESCAPE)
+    assert em is .Some((de, dis)) && de.session_handle == "/s/portal" && de.release_keys.contains(30u32) && de.release_buttons.contains(272u32) && dis.contains("/s/portal")
+    assert ic.active is .None
+    assert ic.sessions.get_cloned("/s/portal") is .Some(se) && !se.enabled
+    assert ic.on_emergency_release(artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT, artery.services.KEYSYM_ESCAPE) is .None
+
+    let s_ic = ic_test_active_state()
+    assert s_ic.create_session2("/s/pend", "org.example.pend", ":1.50") is .Ok(_)
+    assert s_ic.request_start("/req/pend", "/s/pend", "", artery.services.IC_CAP_POINTER) is .Ok(_)
+    let (deact_opt, disabled) = s_ic.set_suspended(true)
+    assert s_ic.suspended && s_ic.pending_consents.is_empty()
+    assert deact_opt is .Some(sd) && sd.release_keys.contains(30u32) && sd.release_buttons.contains(272u32)
+    assert disabled.contains("/s/portal")
+    assert s_ic.active is .None
+    assert s_ic.enable_session("/s/portal") is .Err(_)
+    let (deact2, dis2) = s_ic.set_suspended(false)
+    assert !s_ic.suspended && deact2 is .None && dis2.is_empty()
+}
+
+test "input_capture portal TLV encoder and decoder round trips" {
+    // Activated: o a{sv} with activation_id, barrier_id, cursor_position (dd).
+    let a_enc = artery.services.encode_capture_activated(artery.services.CaptureActivatedEvent {
+        session_handle: "/s/tlv/a",
+        activation_id: 42u32,
+        barrier_id: 9u32,
+        cursor_x: 1920.5,
+        cursor_y: -333.25,
+    })
+    let a_dec = artery_dbus.TlvDecoder.new(a_enc.buf.view_of().to_vec())
+    let a_ok = try {
+        let p = a_dec.read_str()?
+        let arr = a_dec.enter_array()?
+        let aid = 0u32
+        let bid = 0u32
+        let cx = 0.0
+        let cy = 0.0
+        let sc_ok = false
+        for _ in 0..arr.1 {
+            a_dec.enter_dict()?
+            let k = a_dec.read_str()?
+            let vsig = a_dec.enter_variant()?
+            if k == "activation_id" && vsig == "u" {
+                aid = a_dec.read_u32()?
+            } else if k == "barrier_id" && vsig == "u" {
+                bid = a_dec.read_u32()?
+            } else if k == "cursor_position" && vsig == "(dd)" {
+                let n = a_dec.enter_struct()?
+                cx = a_dec.read_f64()?
+                cy = a_dec.read_f64()?
+                sc_ok = n == 2u32
+            } else {
+                let _ = a_dec.skip_one()?
+            }
+        }
+        p == "/s/tlv/a" && arr.0 == "{sv}" && arr.1 == 3u32 && aid == 42u32 && bid == 9u32 && sc_ok && cx == 1920.5 && cy == -333.25 && a_dec.remaining() == 0u64
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert a_ok
+
+    // Deactivated: o a{sv} with activation_id.
+    let d_enc = artery.services.encode_capture_deactivated(artery.services.CaptureDeactivatedEvent {
+        session_handle: "/s/tlv/d",
+        activation_id: 77u32,
+        release_keys: [30u32],
+        release_buttons: [272u32],
+    })
+    let d_dec = artery_dbus.TlvDecoder.new(d_enc.buf.view_of().to_vec())
+    let d_ok = try {
+        let p = d_dec.read_str()?
+        let arr = d_dec.enter_array()?
+        d_dec.enter_dict()?
+        let k = d_dec.read_str()?
+        let vsig = d_dec.enter_variant()?
+        let aid = d_dec.read_u32()?
+        p == "/s/tlv/d" && arr.0 == "{sv}" && arr.1 == 1u32 && k == "activation_id" && vsig == "u" && aid == 77u32 && d_dec.remaining() == 0u64
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert d_ok
+
+    // Disabled: o a{sv} (empty options array).
+    let x_enc = artery.services.encode_capture_disabled("/s/tlv/x")
+    let x_dec = artery_dbus.TlvDecoder.new(x_enc.buf.view_of().to_vec())
+    let x_ok = try {
+        let p = x_dec.read_str()?
+        let arr = x_dec.enter_array()?
+        p == "/s/tlv/x" && arr.0 == "{sv}" && arr.1 == 0u32 && x_dec.remaining() == 0u64
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert x_ok
+
+    // ZonesChanged: o a{sv} with zone_set.
+    let z_enc = artery.services.encode_zones_changed("/s/tlv/z", 12345u32)
+    let z_dec = artery_dbus.TlvDecoder.new(z_enc.buf.view_of().to_vec())
+    let z_ok = try {
+        let p = z_dec.read_str()?
+        let arr = z_dec.enter_array()?
+        z_dec.enter_dict()?
+        let k = z_dec.read_str()?
+        let vsig = z_dec.enter_variant()?
+        let zset = z_dec.read_u32()?
+        p == "/s/tlv/z" && arr.0 == "{sv}" && arr.1 == 1u32 && k == "zone_set" && vsig == "u" && zset == 12345u32 && z_dec.remaining() == 0u64
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert z_ok
+}
