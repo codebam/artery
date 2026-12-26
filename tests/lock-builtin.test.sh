@@ -29,13 +29,19 @@ VIEWPORT=${1:?usage: lock-builtin.test.sh VIEWPORT CAPTURE_CLIENT PAINT_CLIENT}
 CAPTURE_CLIENT=${2:?}
 PAINT_CLIENT=${3:?}
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 2
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 PAINT_PID=
+CLEANUP_DONE=
 
 cleanup() {
-	[ -n "$PAINT_PID" ] && kill "$PAINT_PID" 2>/dev/null
+	[ -n "$CLEANUP_DONE" ] && return
+	CLEANUP_DONE=1
+	if [ -n "$PAINT_PID" ]; then
+		kill "$PAINT_PID" 2>/dev/null
+		wait "$PAINT_PID" 2>/dev/null
+	fi
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
 		kill -TERM "$COMPOSITOR_PID" 2>/dev/null
 		# By pid, never by name: this runs on developer machines where the
@@ -46,9 +52,12 @@ cleanup() {
 		done
 		kill -KILL "$COMPOSITOR_PID" 2>/dev/null
 	fi
+	if [ -n "$COMPOSITOR_PID" ]; then
+		wait "$COMPOSITOR_PID" 2>/dev/null
+	fi
 	rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 unset WAYLAND_DISPLAY
 mkdir -p "$WORK/runtime"
@@ -98,7 +107,10 @@ msg() {
 }
 
 stop_compositor() {
-	[ -n "$PAINT_PID" ] && kill "$PAINT_PID" 2>/dev/null
+	if [ -n "$PAINT_PID" ]; then
+		kill "$PAINT_PID" 2>/dev/null
+		wait "$PAINT_PID" 2>/dev/null
+	fi
 	PAINT_PID=
 	[ -n "$COMPOSITOR_PID" ] || return 0
 	kill -TERM "$COMPOSITOR_PID" 2>/dev/null
@@ -115,6 +127,35 @@ status=0
 fail() {
 	echo "FAIL $1"
 	status=1
+}
+
+# Wait (bounded) for the compositor log to match an ERE pattern. The waits for
+# locking, a drawn claim, and an unlock all watch for the line the compositor
+# writes when it handles the message, rather than guessing at a fixed delay.
+wait_log() {
+	local pattern=$1 tries=${2:-100}
+	for _ in $(seq "$tries"); do
+		grep -qE -- "$pattern" "$LOG" 2>/dev/null && return 0
+		kill -0 "$COMPOSITOR_PID" 2>/dev/null || return 1
+		sleep 0.1
+	done
+	return 1
+}
+
+# Wait (bounded) for the capture client to report an all-black output. The
+# first capture normally succeeds; a compositor still drawing the desktop
+# never does, so the poll fails rather than hiding it behind a sleep.
+wait_black() {
+	local tries=${1:-50}
+	for _ in $(seq "$tries"); do
+		if "$CAPTURE_CLIENT" --output 000000 >"$WORK/capture.log" 2>&1; then
+			return 0
+		fi
+		kill -0 "$COMPOSITOR_PID" 2>/dev/null || break
+		sleep 0.1
+	done
+	"$CAPTURE_CLIENT" --output 000000
+	return
 }
 
 # ── The built-in lock screen, with nothing able to draw one ──────────────────
@@ -165,16 +206,15 @@ if ! msg -t session.lock >"$WORK/msg.log" 2>&1; then
 	sed -n '1,60p' "$LOG"
 	exit 2
 fi
-sleep 1
 
-if grep -q "the shell draws the lock screen" "$LOG"; then
+if wait_log "the shell draws the lock screen"; then
 	echo "ok   with no lock_command configured, locking is the shell's screen"
 else
 	fail "locking did not choose the built-in lock screen"
 	grep -i "lock" "$LOG" | tail -10
 fi
 
-if "$CAPTURE_CLIENT" --output 000000; then
+if wait_black; then
 	echo "ok   and with nothing able to draw one, the screen is black"
 else
 	fail "the desktop is still on screen behind a locked session"
@@ -188,8 +228,10 @@ fi
 # alone, so anything on the machine can say this, and if saying it were enough
 # the guard would be a comment rather than a check.
 msg -t session.lock.drawn --generation 1 >>"$WORK/msg.log" 2>&1
-sleep 0.5
-if "$CAPTURE_CLIENT" --output 000000; then
+# The log says the claim was handled (and, if the generation were wrong, that
+# it was dropped); waiting for that line replaces the fixed half second.
+wait_log "the shell has drawn lock 1|the shell says it drew lock 1"
+if wait_black; then
 	echo "ok   and saying the lock screen is drawn does not put the desktop back"
 else
 	fail "a claim that the lock screen was drawn revealed the desktop"
@@ -199,8 +241,14 @@ fi
 # this — the session must not come back on the strength of the message itself.
 msg -t session.unlock --generation 1 --password not-the-password \
 	>>"$WORK/msg.log" 2>&1
-sleep 1
-if "$CAPTURE_CLIENT" --output 000000; then
+# PAM answers asynchronously and a refusal logs nothing, so watch the log
+# bounded for the unlock that must not happen, then ask the capture client.
+for _ in $(seq 10); do
+	grep -q "session unlocked" "$LOG" 2>/dev/null && break
+	kill -0 "$COMPOSITOR_PID" 2>/dev/null || break
+	sleep 0.1
+done
+if wait_black; then
 	echo "ok   and a password nobody set does not unlock it"
 else
 	fail "a wrong password unlocked the session"
