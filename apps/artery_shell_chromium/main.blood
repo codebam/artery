@@ -61,6 +61,33 @@ pub enum Incoming {
     Lost(u64, Lost)
 }
 
+/// Monotonic clock in milliseconds from `/proc/uptime`, or `.None` when the
+/// procfs file is unavailable. Using procfs keeps the reconnect settle timer
+/// inside the package's declared capabilities (no `.Clock` grant required).
+/// Returning `.None` keeps the budget conservative: backoff is never reset
+/// without a verified settle window.
+priv fn settle_clock_ms() -> Option<u64> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_text("/proc/uptime")?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let fields = raw.trim().split(" ")
+    if fields.is_empty() {
+        return .None
+    }
+    let secs = try {
+        std.num.parse_f64(fields[0])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    if !(secs >= 0.0) {
+        return .None
+    }
+    .Some((secs * 1000.0).to_u64())
+}
+
 /// Exponential doubling backoff capped at `RECONNECT_CAP_MS`.
 @derive(Copy, Eq, Show)
 pub struct Backoff {
@@ -317,7 +344,7 @@ priv fn flush_cdp_actions(
 }
 
 /// Entry point for the out-of-process Chromium shell.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     provide { artery.bridge.BridgeSys, ChromiumSys } {
         let argv = std.os.args()
         let opts = try {
@@ -383,6 +410,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             let session = artery.bridge.CdpSession.new()
             let actions = artery.bridge.CdpActions.new()
             let cdp_reader = CdpNulReader.new(generation)
+            // Clock reading of the current uninterrupted ready interval, or
+            // `.None` while the session is not ready. Backoff is only cleared
+            // after `RECONNECT_SETTLE_MS` of continuous readiness so a browser
+            // that crashes during startup can never reset the reconnect budget.
+            let ready_since_ms: Option<u64> = .None
             generation = generation + 1u64
 
             // Replay compositor events buffered during reconnect backoff (including
@@ -420,30 +452,64 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                         }
                     }
                 }
-                if (mask & 2i32) != 0i32 {
-                    let n = ChromiumSys.read_cdp(read_fd, mut cdp_buf)
-                    if n < 0i64 {
-                        if !cdp_read_is_transient(n) {
-                            std.sys.Stdio.eprintln("artery_shell_chromium: cdp read failed (errno=${0 - n})")
-                            running = false
-                            break
-                        }
-                    } else if n == 0i64 {
-                        running = false
-                        break
-                    } else {
-                        let msgs = cdp_reader.feed(cdp_buf[0..n.to_u64()])
-                        for i in 0..msgs.len() {
-                            session.handle_cdp(mut actions, msgs[i])
-                        }
-                        if cdp_reader.frame_state_lost {
-                            cdp_reader.frame_state_lost = false
-                            session.handle_stale_guard(mut actions)
+                let cdp_hup = (mask & 8i32) != 0i32
+                if (mask & 2i32) != 0i32 || cdp_hup {
+                    let draining = true
+                    let cdp_eof = false
+                    let cdp_error = false
+                    while draining {
+                        let n = ChromiumSys.read_cdp(read_fd, mut cdp_buf)
+                        if n == 0i64 {
+                            // EOF: every buffered frame has been consumed.
+                            cdp_eof = true
+                            draining = false
+                        } else if n < 0i64 {
+                            // `read_cdp` retries EINTR internally; transient
+                            // interrupted/would-block results mean the
+                            // non-blocking pipe is momentarily empty.
+                            if !cdp_read_is_transient(n) {
+                                std.sys.Stdio.eprintln("artery_shell_chromium: cdp read failed (errno=${0 - n})")
+                                cdp_error = true
+                            }
+                            draining = false
+                        } else {
+                            let msgs = cdp_reader.feed(cdp_buf[0..n.to_u64()])
+                            for i in 0..msgs.len() {
+                                session.handle_cdp(mut actions, msgs[i])
+                            }
+                            if cdp_reader.frame_state_lost {
+                                cdp_reader.frame_state_lost = false
+                                session.handle_stale_guard(mut actions)
+                            }
+                            // Preserve fairness on regular readable events: handle
+                            // one bounded chunk per poll iteration. Once POLLHUP is
+                            // observed the pipe can never report data again, so drain
+                            // all remaining buffered chunks before closing it out.
+                            if !cdp_hup {
+                                draining = false
+                            }
                         }
                     }
+                    if cdp_hup || cdp_eof || cdp_error {
+                        running = false
+                        break
+                    }
                 }
-                if session.is_ready() && backoff.attempts() > 0 {
-                    backoff.reset()
+                if backoff.attempts() > 0u32 && session.is_ready() {
+                    if settle_clock_ms() is .Some(now_ms) {
+                        if ready_since_ms is .Some(since_ms) {
+                            if now_ms >= since_ms && now_ms - since_ms >= RECONNECT_SETTLE_MS {
+                                backoff.reset()
+                                ready_since_ms = .None
+                            }
+                        } else {
+                            ready_since_ms = .Some(now_ms)
+                        }
+                    } else {
+                        ready_since_ms = .None
+                    }
+                } else if !session.is_ready() {
+                    ready_since_ms = .None
                 }
                 match flush_cdp_actions(mut actions, write_fd, ipc_fd, mut outbound) {
                     .Proceed => ()
@@ -459,10 +525,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 }
                 if (mask & 4i32) != 0i32 {
                     ipc_closed = true
-                    running = false
-                    break
-                }
-                if (mask & 8i32) != 0i32 {
                     running = false
                     break
                 }
