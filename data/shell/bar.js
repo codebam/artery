@@ -20,8 +20,14 @@ function formatBytes(n) {
   if (!Number.isFinite(n) || n <= 0) return '0B';
   const units = ['B', 'K', 'M', 'G', 'T'];
   let i = 0;
-  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-  return `${n < 10 ? n.toFixed(1) : Math.round(n)}${units[i]}`;
+  /* Carry into the next unit when rounding this one would print 1024. */
+  while (i < units.length - 1) {
+    const rounded = n >= 9.95 ? Math.round(n) : Math.round(n * 10) / 10;
+    if (rounded < 1024) break;
+    n /= 1024;
+    i++;
+  }
+  return `${n >= 9.95 ? Math.round(n) : n.toFixed(1)}${units[i]}`;
 }
 
 /* The bar is drawn in two halves, because they change at wildly different
@@ -90,9 +96,12 @@ function showStatusOsd(status) {
   /* Expose the live region before changing its accessible text, so the first
      update is announced as reliably as subsequent updates. */
   el.hidden = false;
-  el.querySelector('.status-osd-icon').textContent = icon;
-  el.querySelector('.status-osd-level').style.width = `${muted ? 0 : percent}%`;
-  el.querySelector('.status-osd-value').textContent = `${percent}%`;
+  const iconEl = el.querySelector('.status-osd-icon');
+  if (iconEl) iconEl.textContent = icon;
+  const levelEl = el.querySelector('.status-osd-level');
+  if (levelEl) levelEl.style.width = `${muted ? 0 : percent}%`;
+  const valueEl = el.querySelector('.status-osd-value');
+  if (valueEl) valueEl.textContent = `${percent}%`;
   el.setAttribute('aria-label', `${label}${muted ? ' muted' : ''}, ${percent} percent`);
   setOverlay(`osd:${name}`, el, { passthrough: true });
 
@@ -391,8 +400,7 @@ function renderBarChrome(name) {
  * outright — it will be redrawn by the relayout that reveals it. */
 function renderBarModules(name) {
   const output = outputs.get(name);
-  if (!output) return;
-  if (output.el.classList.contains('bar-hidden')) return;
+  if (!output || !barOnScreen(output)) return;
 
   /* Show the active binding mode, as sway's bar does — without it there is no
    * way to tell that hjkl has stopped moving focus and started resizing.
@@ -404,7 +412,9 @@ function renderBarModules(name) {
    * badge; only draw it if an element is actually standing there. */
   const labels = [];
   if (output.hdr) labels.push('HDR');
-  if (currentMode !== 'default') labels.push(currentMode.toUpperCase());
+  if (typeof currentMode === 'string' && currentMode !== 'default') {
+    labels.push(currentMode.toUpperCase());
+  }
 
   if (output.modeEl) {
     const modeText = labels.join(' · ');
@@ -421,21 +431,22 @@ function renderBarModules(name) {
     }
   }
 
-  const s = lastStatus;
-  const m = output.modules;
+  const s = lastStatus || {};
+  const m = output.modules || {};
+  const nonNeg = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
   /* The clock is cached by the boundary it was formatted for, so a status
      sample between ticks does not format it again — and the cache lookup is
      behind `if (m.clock)`, because a `bar_items` override can leave no clock
      standing on this output at all. */
   if (m.clock) setModule(m.clock, clockTextCached());
-  setModule(m.cpu, s.cpu >= 0 ? ` ${Math.round(s.cpu)}%` : '');
-  setModule(m.memory, s.memory >= 0 ? `󰍛 ${Math.round(s.memory)}%` : '');
-  setModule(m.load, s.load !== undefined ? `󰓅 ${s.load.toFixed(2)}` : '');
+  setModule(m.cpu, nonNeg(s.cpu) ? ` ${Math.round(s.cpu)}%` : '');
+  setModule(m.memory, nonNeg(s.memory) ? `󰍛 ${Math.round(s.memory)}%` : '');
+  setModule(m.load, nonNeg(s.load) ? `󰓅 ${s.load.toFixed(2)}` : '');
   /* `-1` is the compositor's "statvfs failed" sentinel; a filesystem with no
      free space reports exactly 0 and must still draw "0B" — that is the one
      reading the module exists for. */
-  setModule(m.disk, s.disk_free >= 0 ? `󰋊 ${formatBytes(s.disk_free)}` : '');
-  setModule(m.net, s.net_rx !== undefined
+  setModule(m.disk, nonNeg(s.disk_free) ? `󰋊 ${formatBytes(s.disk_free)}` : '');
+  setModule(m.net, nonNeg(s.net_rx) && nonNeg(s.net_tx)
     ? `󰇚 ${formatBytes(s.net_rx)}/s 󰕒 ${formatBytes(s.net_tx)}/s` : '');
   syncTray(output);
   renderBarWidgets(output);
@@ -1055,7 +1066,7 @@ function applyBarConfig(widgets, items) {
 function widgetTitle(w) {
   switch (w.type) {
     case 'disk': return `free on ${w.path || '/'}`;
-    case 'weather': return `weather for ${(w.location || '').trim()}`.trim();
+    case 'weather': return `weather for ${(typeof w.location === 'string' ? w.location : '').trim()}`.trim();
     case 'volume': return 'volume';
     case 'mic': return 'microphone';
     /* The media widget writes its own, from what is playing. */
@@ -1175,8 +1186,10 @@ function wireWidget(el) {
 function syncBarWidgets(output) {
   const container = output.barEl.querySelector('.bar-right');
   const els = output.widgetsEls ?? (output.widgetsEls = []);
+  const defs = (Array.isArray(barWidgets) ? barWidgets : [])
+    .filter((w) => w !== null && typeof w === 'object' && !Array.isArray(w));
 
-  for (let i = 0; i < barWidgets.length; i++) {
+  for (let i = 0; i < defs.length; i++) {
     let el = els[i];
     if (el === undefined) {
       el = document.createElement('span');
@@ -1185,7 +1198,7 @@ function syncBarWidgets(output) {
       container.append(el);
       els[i] = el;
     }
-    const w = barWidgets[i];
+    const w = defs[i];
     el._widget = w;
     const key = `${w.type}:${w.path || w.location || ''}`;
     if (el.dataset.widget !== key) el.dataset.widget = key;
@@ -1193,7 +1206,7 @@ function syncBarWidgets(output) {
     if (el.title !== title) el.title = title;
   }
   /* Whatever the last config wanted and this one does not. */
-  for (let i = barWidgets.length; i < els.length; i++) {
+  for (let i = defs.length; i < els.length; i++) {
     if (els[i]) els[i].remove();
     els[i] = undefined;
   }
@@ -1226,7 +1239,7 @@ function syncBarRight(output) {
      bar_widgets additions are appended after them. If a previous config did
      override the bar, take those elements off first so the default shape is
      clean. */
-  if (barItems === null) {
+  if (!Array.isArray(barItems)) {
     if (output.barItemsEls) {
       for (const el of output.barItemsEls) {
         el.remove();
@@ -1288,7 +1301,11 @@ function syncBarRight(output) {
     output.widgetsEls = undefined;
   }
 
-  for (let i = 0; i < barItems.length; i++) {
+  const items = barItems.filter((it) => typeof it === 'string'
+    || (it !== null && typeof it === 'object' && !Array.isArray(it)));
+  const widgetEls = [];
+
+  for (let i = 0; i < items.length; i++) {
     let el = els[i];
     if (el === undefined) {
       el = document.createElement('span');
@@ -1296,7 +1313,7 @@ function syncBarRight(output) {
       container.append(el);
       els[i] = el;
     }
-    const item = barItems[i];
+    const item = items[i];
     const cls = rightElementClass(item);
     if (el.className !== cls) el.className = cls;
 
@@ -1306,6 +1323,9 @@ function syncBarRight(output) {
          click handler: the elements are kept by position and a config change
          can move a different module onto this one. */
       el._module = item;
+      /* An element reused from a widget drops its widget marker before
+         becoming a module. */
+      if (el.dataset) delete el.dataset.widget;
       const title = moduleTitle(item);
       if (el.title !== title) el.title = title;
     } else {
@@ -1318,25 +1338,30 @@ function syncBarRight(output) {
       /* Keep the widget's own definition, in order, so the render pass below
          and the weather fetch can reach it. */
       widgetDefs[widgetDefs.length] = item;
+      widgetEls[widgetEls.length] = el;
     }
   }
 
   /* Whatever the previous override asked for and this one does not. */
-  for (let i = barItems.length; i < els.length; i++) {
+  for (let i = items.length; i < els.length; i++) {
     if (els[i]) els[i].remove();
     els[i] = undefined;
   }
   output.barItemsEls = els.filter(Boolean);
 
   /* Re-point the module refs the render pass reads, so the built-in modules
-     drawn from the override land on their own elements. */
+     drawn from the override land on their own elements. First wins when a
+     config names the same module twice. */
   const modules = {};
-  for (let i = 0; i < barItems.length; i++) {
-    const item = barItems[i];
-    if (typeof item === 'string' && item !== 'mode') modules[item] = els[i];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (typeof item === 'string' && item !== 'mode' && !(item in modules)) {
+      modules[item] = els[i];
+    }
   }
   output.modules = modules;
-  output.modeEl = els[barItems.findIndex((it) => it === 'mode')] ?? null;
+  const modeIndex = items.findIndex((it) => it === 'mode');
+  output.modeEl = modeIndex >= 0 ? (els[modeIndex] ?? null) : null;
 
   /* Widgets render through the shared widget path regardless of which shape
      built them, but the override's list is kept on the output rather than
@@ -1345,8 +1370,7 @@ function syncBarRight(output) {
      dropped `bar_items` and added `bar_widgets` drawing the old override's
      widgets instead of the ones it asked for. */
   output.barItemsWidgets = widgetDefs;
-  output.widgetsEls = els.filter((_, i) => barItems[i] !== undefined &&
-    typeof barItems[i] !== 'string');
+  output.widgetsEls = widgetEls;
 }
 
 /* Each widget is a short string drawn from the status sample (disk, volume)
@@ -1354,18 +1378,21 @@ function syncBarRight(output) {
  * assignment to textContent dirties the element whether or not the string is
  * new, and a dirty element is a repaint. */
 function renderBarWidgets(output) {
-  const s = lastStatus;
+  const s = lastStatus || {};
   /* An overridden bar draws the widgets its own `bar_items` named; a default
      one draws the shared `bar_widgets`. Either way the list is in the same
      order the elements were built in. */
-  const defs = output.barItemsWidgets || barWidgets;
+  const defs = output.barItemsWidgets
+    || (Array.isArray(barWidgets) ? barWidgets : [])
+      .filter((w) => w !== null && typeof w === 'object' && !Array.isArray(w));
   (output.widgetsEls || []).forEach((el, i) => {
     const w = defs[i];
-    if (!w) return;
+    if (!w || typeof w !== 'object' || !el) return;
     let text = '';
     if (w.type === 'disk') {
       const path = w.path || '/';
-      const mount = (s.mounts || []).find((m) => m.path === path);
+      const mounts = Array.isArray(s.mounts) ? s.mounts : [];
+      const mount = mounts.find((m) => m && typeof m === 'object' && m.path === path);
       if (mount && mount.total > 0) text = `󰋊 ${path} ${formatBytes(mount.free)}`;
     } else if (w.type === 'volume' || w.type === 'mic') {
       /* The two audio widgets render the same way — a glyph and a percentage
@@ -1375,8 +1402,8 @@ function renderBarWidgets(output) {
       const isMic = w.type === 'mic';
       const vol = isMic ? s.mic_volume : s.volume;
       const muted = isMic ? s.mic_muted : s.muted;
-      if (vol >= 0) {
-        const pct = Math.round(vol * 100);
+      if (typeof vol === 'number' && Number.isFinite(vol) && vol >= 0) {
+        const pct = Math.round(Math.max(0, Math.min(1, vol)) * 100);
         /* md-microphone/md-microphone_off (U+F036C/U+F036D) and
            md-volume_high/md-volume_off. The mic drew U+F02DB and U+F02DC,
            which are md-hololens and md-home — a headset and a house where a
@@ -1419,20 +1446,15 @@ function applyPower(snapshot) {
 /* Charge and charging state, as UPower last reported them. Empty when there
  * is no battery — a desktop, or a laptop whose DisplayDevice has gone —
  * so the widget collapses through `.module:empty`. */
+function batteryPercentageValid(bat) {
+  return bat !== null && typeof bat === 'object'
+    && typeof bat.percentage === 'number' && Number.isFinite(bat.percentage)
+    && bat.percentage >= 0 && bat.percentage <= 100;
+}
+
 function batteryText() {
   const bat = powerState?.batteries?.[0];
-  if (!bat || !(bat.percentage >= 0)) {
-    /* No battery to warn about: forget every threshold, so a battery that
-       comes back — a DisplayDevice that went away and returned — starts
-       unfired rather than carrying warnings from a previous device. The
-       toasts those warnings fired go with them, for the same reason a
-       recovery above a threshold takes its own down: a device that is gone
-       has no charge left to warn about. */
-    lowBatteryWarned.clear();
-    for (const t of LOW_BATTERY_THRESHOLDS) dropLowBatteryToast(t.state);
-    return '';
-  }
-  checkLowBattery(bat);
+  if (!batteryPercentageValid(bat)) return '';
   const pct = Math.round(bat.percentage);
   /* md-battery / md-battery-charging / md-battery-alert. Alert is empty. */
   const glyph = bat.state === 'charging' ? '󰂄'
@@ -1489,8 +1511,9 @@ let lowBatteryToastId = -1;
  * answer — a number invented from the percentage would be a guess dressed
  * as a reading. */
 function batteryTimeRemaining(seconds) {
-  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '';
   const mins = Math.round(seconds / 60);
+  if (mins < 1) return 'less than a minute';
   if (mins < 60) return `about ${mins} minute${mins === 1 ? '' : 's'}`;
   const hours = Math.floor(mins / 60);
   const rest = mins % 60;
@@ -1507,7 +1530,7 @@ function batteryTimeRemaining(seconds) {
    widget was the only caller; `batteryText` now only formats. */
 function checkLowBattery() {
   const bat = powerState?.batteries?.[0];
-  if (!bat || !(bat.percentage >= 0)) {
+  if (!batteryPercentageValid(bat)) {
     lowBatteryWarned.clear();
     for (const t of LOW_BATTERY_THRESHOLDS) dropLowBatteryToast(t.state);
     return;
@@ -1529,6 +1552,7 @@ function checkLowBattery() {
       continue;
     }
     if (!discharging || lowBatteryWarned.has(t.state)) continue;
+    if (typeof showNotification !== 'function') continue;
     lowBatteryWarned.add(t.state);
     warnLowBattery(bat, t);
   }
@@ -1732,10 +1756,14 @@ function renderBarsWidgets() {
 const WEATHER_URL = 'https://api.open-meteo.com/v1/forecast';
 const WEATHER_REFRESH = 15 * 60 * 1000;
 const WEATHER_FAILURE_RETRY = 5 * 60 * 1000;
+const WEATHER_TIMEOUT = 10 * 1000;
 const weatherCache = new Map(); // location(lower) -> { text, retryAt }
 
 function weatherText(location) {
-  const hit = location && weatherCache.get(location.trim().toLowerCase());
+  if (typeof location !== 'string') return '';
+  const key = location.trim().toLowerCase();
+  if (!key) return '';
+  const hit = weatherCache.get(key);
   return hit ? hit.text : '';
 }
 
@@ -1748,26 +1776,44 @@ function weatherDefsOnScreen() {
   const defs = [];
   for (const output of outputs.values()) {
     if (!barOnScreen(output)) continue;
-    for (const w of (output.barItemsWidgets ?? barWidgets)) {
-      if (w && w.type === 'weather' && (w.location || '').trim() !== '') {
-        defs.push(w);
-      }
+    const list = output.barItemsWidgets ?? barWidgets;
+    if (!Array.isArray(list)) continue;
+    for (const w of list) {
+      if (!w || typeof w !== 'object' || w.type !== 'weather') continue;
+      if (typeof w.location !== 'string' || w.location.trim() === '') continue;
+      defs.push(w);
     }
   }
   return defs;
 }
 
+function weatherKeyActive(key) {
+  return weatherDefsOnScreen()
+    .some((w) => w.location.trim().toLowerCase() === key);
+}
+
+function weatherCoordsValid(lat, lon) {
+  return typeof lat === 'number' && Number.isFinite(lat) && lat >= -90 && lat <= 90
+    && typeof lon === 'number' && Number.isFinite(lon) && lon >= -180 && lon <= 180;
+}
+
 /* Start a fetch for every weather widget on screen whose slot is ready.
- * Called on config, on a bar reveal, and by the weather timer below. */
+ * Called on config, on a bar reveal, and by the weather timer below. Keeps the
+ * last good text while a refresh is in flight and drops locations that left. */
 function refreshWeather() {
   const now = Date.now();
+  const activeKeys = new Set();
   for (const w of weatherDefsOnScreen()) {
-    const location = (w.location || '').trim();
+    const location = w.location.trim();
     const key = location.toLowerCase();
+    activeKeys.add(key);
     const hit = weatherCache.get(key);
     if (hit && now < hit.retryAt) continue;
-    weatherCache.set(key, { text: '', retryAt: now + WEATHER_REFRESH });
+    weatherCache.set(key, { text: hit ? hit.text : '', retryAt: now + WEATHER_REFRESH });
     fetchWeather(location);
+  }
+  for (const key of [...weatherCache.keys()]) {
+    if (!activeKeys.has(key)) weatherCache.delete(key);
   }
   /* No widget on screen clears the timer; that is what skipping a hidden bar
      means for a job with nothing to draw into. */
@@ -1790,7 +1836,8 @@ function armWeatherRefresh() {
   const now = Date.now();
   let at = Infinity;
   for (const w of defs) {
-    const key = (w.location || '').trim().toLowerCase();
+    const key = (typeof w.location === 'string' ? w.location : '').trim().toLowerCase();
+    if (!key) continue;
     const hit = weatherCache.get(key);
     /* Never fetched: refresh on the next turn rather than waiting out a
        timer for an answer that was never asked for. */
@@ -1812,14 +1859,36 @@ function onBarReveal() {
   armClockTick();
 }
 
+function fetchWithTimeout(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), WEATHER_TIMEOUT);
+  let req;
+  try {
+    req = fetch(url, { signal: controller.signal });
+  } catch (err) {
+    clearTimeout(timer);
+    return Promise.reject(err);
+  }
+  return Promise.resolve(req).finally(() => clearTimeout(timer));
+}
+
 function fetchWeather(location) {
-  const key = location.toLowerCase();
-  geocode(location)
-    .then(([lat, lon]) =>
-      fetch(`${WEATHER_URL}?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code`),
-    )
-    .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+  if (typeof location !== 'string' || location.trim() === '') {
+    return Promise.resolve();
+  }
+  const key = location.trim().toLowerCase();
+  return geocode(location)
+    .then(([lat, lon]) => {
+      if (!weatherCoordsValid(lat, lon)) {
+        throw new Error(`weather: invalid coordinates for "${location}"`);
+      }
+      if (!weatherKeyActive(key)) return undefined;
+      return fetchWithTimeout(
+        `${WEATHER_URL}?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code`,
+      ).then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))));
+    })
     .then((data) => {
+      if (data === undefined || !weatherKeyActive(key)) return;
       const c = data && data.current;
       const text = c ? weatherLine(c.weather_code, c.temperature_2m) : '';
       weatherCache.set(key, { text, retryAt: Date.now() + WEATHER_REFRESH });
@@ -1828,22 +1897,34 @@ function fetchWeather(location) {
       armWeatherRefresh();
     })
     .catch(() => {
+      if (!weatherKeyActive(key)) return;
       /* Leave the slot failed so we retry in a few minutes rather than on
-         every sample tick. */
-      weatherCache.set(key, { text: '', retryAt: Date.now() + WEATHER_FAILURE_RETRY });
+         every sample tick. Keep whatever text was already cached. */
+      const prev = weatherCache.get(key);
+      weatherCache.set(key, {
+        text: prev ? prev.text : '',
+        retryAt: Date.now() + WEATHER_FAILURE_RETRY,
+      });
       armWeatherRefresh();
     });
 }
 
 function geocode(location) {
-  return fetch(
-    `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(location)}&count=1&language=en&format=json`,
+  if (typeof location !== 'string' || location.trim() === '') {
+    return Promise.reject(new Error('weather: invalid location'));
+  }
+  return fetchWithTimeout(
+    `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(location.trim())}&count=1&language=en&format=json`,
   )
     .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
     .then((data) => {
       const hit = data && data.results && data.results[0];
-      if (!hit) throw new Error(`weather: no match for "${location}"`);
-      return [hit.latitude, hit.longitude];
+      const lat = hit ? hit.latitude : undefined;
+      const lon = hit ? hit.longitude : undefined;
+      if (!weatherCoordsValid(lat, lon)) {
+        throw new Error(`weather: invalid coordinates for "${location}"`);
+      }
+      return [lat, lon];
     });
 }
 
@@ -1853,6 +1934,7 @@ function geocode(location) {
  * with no glyph of its own leaves the temperature on its own rather than
  * behind a leading space. */
 function weatherLine(code, celsius) {
+  if (typeof celsius !== 'number' || !Number.isFinite(celsius)) return '';
   return `${condition(code)} ${Math.round(celsius)}°C`.trim();
 }
 
@@ -1903,7 +1985,7 @@ function renderBarsModules() {
 function renderClocks() {
   let text = null;
   for (const output of outputs.values()) {
-    const el = output.modules.clock;
+    const el = output.modules?.clock;
     if (!el || !barOnScreen(output)) continue;
     if (text === null) text = clockTextCached(new Date());
     if (el.textContent !== text) el.textContent = text;
@@ -1944,7 +2026,7 @@ function nextClockBoundary(now, unit) {
  * when it does not: the next minute for a visible bar clock or the lock
  * screen, both minute-precision. */
 function nextClockTickAt(now = Date.now()) {
-  if (!anyBarClockOnScreen() && !lockIsUp()) return null;
+  if (!anyBarClockOnScreen() && !(typeof lockIsUp === 'function' && lockIsUp())) return null;
   return nextClockBoundary(now, 60000);
 }
 
