@@ -1,0 +1,514 @@
+/// SPDX-License-Identifier: MIT
+/// Edge-case decode-error, float-boundary, and redaction tests for
+/// `artery_ipc.Event`.
+namespace artery_ipc
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn ee_repeat(chunk: str, count: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk.len() * count)
+    for _ in 0..count {
+        b.push_str(chunk)
+    }
+    b.to_str() ?? ""
+}
+
+/// Returns the formatted error text, or `"<ok>"` when decoding succeeds.
+priv fn ee_err(text: str) -> str {
+    match Event.from_json_str(text) {
+        .Ok(_) => "<ok>",
+        .Err(e) => e,
+    }
+}
+
+priv fn ee_rejects(text: str) -> bool {
+    match Event.from_json_str(text) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn ee_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn ee_ok(text: str) -> Event {
+    match Event.from_json_str(text) {
+        .Ok(e) => e,
+        .Err(_) => {
+            assert false
+            .ShellReload
+        },
+    }
+}
+
+priv fn ee_status_raw(cpu: str, memory: str, load: str) -> str {
+    "{\"type\":\"status.update\",\"cpu\":${cpu},\"memory\":${memory},\"load\":${load},\"net_rx\":4.0,\"net_tx\":5.0,\"disk_free\":6.0,\"disk_total\":7.0}"
+}
+
+// ---------------------------------------------------------------------------
+// Root, tag, and missing-field errors
+// ---------------------------------------------------------------------------
+
+test "event_decode_error non_object_roots" {
+    let roots: [str; 8] = ["[]", "\"hi\"", "5", "-1.5", "null", "true", "false", "[{}]"]
+    for i in 0..8 {
+        assert ee_err(roots[i]) == "JSON root is not an object"
+        let v: std.json.Value = std.json.Value.parse(roots[i])?
+        assert Event.from_json_value(v) == .Err("JSON root is not an object")
+    }
+}
+
+test "event_decode_error unknown_tags" {
+    let tags: [(str, str); 7] = [
+        (r#"{"type":"view.teleport"}"#, "view.teleport"),
+        (r#"{"type":"notification.expire"}"#, "notification.expire"),
+        (r#"{"type":"VIEW.FOCUSED"}"#, "VIEW.FOCUSED"),
+        (r#"{"type":" view.focused"}"#, " view.focused"),
+        (r#"{"type":"view.focused "}"#, "view.focused "),
+        (r#"{"type":""}"#, ""),
+        (r#"{"type":"view-f.focused"}"#, "view-f.focused"),
+    ]
+    for i in 0..7 {
+        let (text, tag) = tags[i]
+        assert ee_err(text) == "unknown event type '${tag}'"
+        let v: std.json.Value = std.json.Value.parse(text)?
+        assert Event.from_json_value(v) == .Err("unknown event type '${tag}'")
+    }
+    // Unknown tag with an unknown extra key still reports the tag.
+    assert ee_err(r#"{"type":"bogus","id":7}"#) == "unknown event type 'bogus'"
+}
+
+test "event_decode_error missing_type" {
+    let missing: [str; 5] = [
+        "{}",
+        r#"{"id":7}"#,
+        r#"{"type":null}"#,
+        r#"{"type":null,"id":7}"#,
+        r#"{"id":7,"type":null}"#,
+    ]
+    for i in 0..5 {
+        assert ee_err(missing[i]) == "missing field `type`"
+        let v: std.json.Value = std.json.Value.parse(missing[i])?
+        assert Event.from_json_value(v) == .Err("missing field `type`")
+    }
+    // A repeated type tag whose body lacks required fields is still rejected.
+    assert ee_rejects(r#"{"type":"view.focused","type":"view.teleport"}"#)
+}
+
+test "event_decode_error non_string_type_values" {
+    let samples: [str; 6] = [
+        r#"{"type":5}"#,
+        r#"{"type":-1}"#,
+        r#"{"type":true}"#,
+        r#"{"type":[]}"#,
+        r#"{"type":{}}"#,
+        r#"{"type":1.5}"#,
+    ]
+    for i in 0..6 {
+        let msg: str = ee_err(samples[i])
+        assert msg != "<ok>"
+        assert msg.contains("expected str")
+        assert msg.contains("found Token.")
+    }
+    // Invalid JSON syntax is rejected before type dispatch.
+    assert ee_rejects("{ nope")
+    assert ee_rejects(r#"{"type":"view.focused",}"#)
+    assert ee_rejects(r#"{"type":"view.focused"} trailing"#)
+    assert ee_rejects("")
+    assert ee_rejects("   ")
+}
+
+test "event_decode_error whitespace_surrounding_object" {
+    assert Event.from_json_str("  {\"type\":\"view.focused\",\"id\":7}  \n") == .Ok(.ViewFocused { id: 7 })
+    assert Event.from_json_str("{\n  \"type\" : \"view.focused\" ,\n  \"id\" : 7\n}") == .Ok(.ViewFocused { id: 7 })
+}
+
+// ---------------------------------------------------------------------------
+// Wrong field types
+// ---------------------------------------------------------------------------
+
+test "event_decode_error wrong_field_types" {
+    assert ee_err(r#"{"type":"view.focused","id":"seven"}"#) == "invalid type: string \"seven\", expected u32"
+    assert ee_err(r#"{"type":"view.focused","id":-1}"#).contains("expected u32")
+    assert ee_err(r#"{"type":"view.focused","id":4294967296}"#).contains("expected u32")
+    assert ee_err(r#"{"type":"view.focused","id":null}"#) != "<ok>"
+    assert ee_err(r#"{"type":"view.focused","id":[]}"#) != "<ok>"
+    assert ee_err(r#"{"type":"view.focused","id":true}"#) != "<ok>"
+    assert ee_rejects(r#"{"type":"view.removed"}"#)
+    assert ee_rejects(r#"{"type":"view.configured","id":1,"width":"wide","height":10}"#)
+    assert ee_rejects(r#"{"type":"view.configured","id":1,"width":10,"height":"tall"}"#)
+    assert ee_rejects(r#"{"type":"modifiers","logo":"yes"}"#)
+    assert ee_rejects(r#"{"type":"session.lock","generation":"one","can_authenticate":true}"#)
+    assert ee_rejects(r#"{"type":"session.lock","generation":1,"can_authenticate":1}"#)
+    assert ee_rejects(r#"{"type":"view.added","id":"x","title":"a","app_id":"b","output":"c","min_width":0,"min_height":0,"replay":false,"floating":false,"width":1,"height":1}"#)
+    assert ee_rejects(r#"{"type":"shell.command","command":"output.focus","args":[1]}"#)
+    assert ee_rejects(r#"{"type":"extensions.list","extensions":"none"}"#)
+    assert ee_rejects(r#"{"type":"error","context":"ipc"}"#)
+}
+
+test "event_decode_error truncated_documents" {
+    let truncated: [str; 9] = [
+        r#"{"type":"view.focused""#,
+        r#"{"type":"view.focused","id":""#,
+        r#"{"type":"view.focused","id":"#,
+        r#"{"type":"view.focused","#,
+        r#"{"type":"view.focused","tset":"abc"#,
+        r#"{"type":"#,
+        r#"{"type":""#,
+        r#"{"type":"view.focused" "id":7}"#,
+        r#"[1,"#,
+    ]
+    for i in 0..9 {
+        let msg: str = ee_err(truncated[i])
+        assert msg != "<ok>"
+    }
+    let v: std.json.Value = .Null
+    assert Event.from_json_value(v) == .Err("JSON root is not an object")
+}
+
+// Event.from_json_str does NOT apply parse()'s MAX_TYPE_NAME_BYTES /
+// MAX_ERROR_MESSAGE_BYTES truncation: oversized values are echoed in full.
+// These tests pin that actual behavior (and prove oversized inputs are still
+// rejected cleanly without trapping).
+test "event_decode_error oversized_error_strings_echoed_in_full" {
+    let huge: str = ee_repeat("a", 5000)
+    let tag_text: str = "{\"type\":\"${huge}\"}"
+    let tag_msg: str = ee_err(tag_text)
+    assert tag_msg.starts_with("unknown event type '")
+    assert tag_msg.len() == "unknown event type ''".len() + huge.len()
+    assert tag_msg.contains(huge)
+    // The encoded error is larger than the Request-side 512-byte echo cap.
+    assert tag_msg.len() > MAX_ERROR_MESSAGE_BYTES
+
+    let value_text: str = "{\"type\":\"view.focused\",\"id\":\"${huge}\"}"
+    let value_msg: str = ee_err(value_text)
+    assert value_msg.starts_with("invalid type: string \"")
+    assert value_msg.ends_with("\", expected u32")
+    assert value_msg.len() == "invalid type: string \"\", expected u32".len() + huge.len()
+    assert value_msg.contains(huge)
+    assert value_msg.len() > MAX_ERROR_MESSAGE_BYTES
+}
+
+// ---------------------------------------------------------------------------
+// StatusUpdate / GestureUpdate float edges
+// ---------------------------------------------------------------------------
+
+test "event_decode_error status_update_float_round_trip" {
+    let ev: Event = .StatusUpdate {
+        cpu: 1.7976931348623157e308,
+        memory: 5.0e-324,
+        load: -0.0,
+        net_rx: 1.0e-300,
+        net_tx: 1.0e300,
+        disk_free: -1.0,
+        disk_total: 1.0e308,
+        mounts: [MountUsage { path: "/", free: 1.5, total: 2.5 }],
+        volume: -1.0,
+        muted: true,
+        mic_volume: 0.0,
+        mic_muted: false,
+        brightness: 100.0,
+        osd: .Some(.Brightness),
+    }
+    let line: str = ev.to_json_line()
+    assert !line.contains(":null")
+    assert !line.contains("\n")
+    assert line.contains("\"type\":\"status.update\"")
+    assert line.contains("\"mounts\":[")
+    assert line.contains("\"osd\":\"brightness\"")
+    assert Event.from_json_str(line) == .Ok(ev)
+
+    // Decoder accepts exponent notation and integer tokens for f64 fields.
+    let parsed: Event = ee_ok(
+        r#"{"type":"status.update","cpu":1e-3,"memory":-2.5E2,"load":0,"net_rx":0.0,"net_tx":1e2,"disk_free":-0.0,"disk_total":5e-324}"#,
+    )
+    match parsed {
+        .StatusUpdate {
+            cpu, memory, load, net_rx, net_tx, disk_free, disk_total,
+            mounts, volume, muted, mic_volume, mic_muted, brightness, osd,
+        } => {
+            assert cpu == 0.001
+            assert memory == -250.0
+            assert load == 0.0
+            assert net_rx == 0.0
+            assert net_tx == 100.0
+            assert disk_free == 0.0
+            assert disk_total == 5.0e-324
+            assert mounts.len() == 0
+            assert volume == 0.0
+            assert !muted
+            assert mic_volume == 0.0
+            assert !mic_muted
+            assert brightness == 0.0
+            assert osd == .None
+        },
+        _ => assert false,
+    }
+
+    // Optional fields stay omitted when absent and present when set.
+    let with_osd: str = Event.to_json_line(.StatusUpdate {
+        cpu: 0.0, memory: 0.0, load: 0.0, net_rx: 0.0, net_tx: 0.0,
+        disk_free: 0.0, disk_total: 0.0, mounts: [], volume: 0.0,
+        muted: false, mic_volume: 0.0, mic_muted: false, brightness: 0.0,
+        osd: .Some(.Volume),
+    })
+    assert with_osd.contains("\"osd\":\"volume\"")
+    let without_osd: str = Event.to_json_line(.StatusUpdate {
+        cpu: 0.0, memory: 0.0, load: 0.0, net_rx: 0.0, net_tx: 0.0,
+        disk_free: 0.0, disk_total: 0.0, mounts: [], volume: 0.0,
+        muted: false, mic_volume: 0.0, mic_muted: false, brightness: 0.0,
+        osd: .None,
+    })
+    assert !without_osd.contains("osd")
+    assert !without_osd.contains("mounts")
+}
+
+test "event_decode_error status_update_rejections" {
+    let base: str = r#""type":"status.update","cpu":1.0,"memory":2.0,"load":3.0,"net_rx":4.0,"net_tx":5.0,"disk_free":6.0,"disk_total":7.0"#
+    assert ee_rejects("{\"type\":\"status.update\",\"memory\":2.0,\"load\":3.0,\"net_rx\":4.0,\"net_tx\":5.0,\"disk_free\":6.0,\"disk_total\":7.0}")
+    assert ee_rejects(ee_status_raw("\"busy\"", "2.0", "3.0"))
+    assert ee_rejects(ee_status_raw("null", "2.0", "3.0"))
+    assert ee_rejects(ee_status_raw("1e400", "2.0", "3.0"))
+    assert ee_rejects(ee_status_raw("1.0", "-1e400", "3.0"))
+    assert ee_rejects(ee_status_raw("1.0", "2.0", "NaN"))
+    assert ee_rejects(ee_status_raw("1.0", "2.0", "Infinity"))
+    assert ee_rejects("{$base,\"mounts\":\"none\"}")
+    assert ee_rejects("{$base,\"mounts\":[{\"path\":\"/\",\"free\":\"big\",\"total\":1.0}]}")
+    assert ee_rejects("{$base,\"volume\":\"loud\"}")
+    assert ee_rejects("{$base,\"muted\":1}")
+    assert ee_rejects("{$base,\"mic_volume\":false}")
+    assert ee_rejects("{$base,\"mic_muted\":\"no\"}")
+    assert ee_rejects("{$base,\"brightness\":\"max\"}")
+    assert ee_rejects("{$base,\"osd\":\"turbo\"}")
+    assert ee_rejects("{$base,\"osd\":5}")
+}
+
+test "event_decode_error gesture_update_float_round_trip" {
+    let ev: Event = .GestureUpdate {
+        kind: .Pinch,
+        dx: 1.7976931348623157e308,
+        dy: 5.0e-324,
+        scale: .Some(-0.0),
+        rotation: .Some(1.0e-300),
+    }
+    let line: str = ev.to_json_line()
+    assert !line.contains(":null")
+    assert line.contains("\"type\":\"gesture.update\"")
+    assert line.contains("\"kind\":\"pinch\"")
+    assert line.contains("\"scale\"")
+    assert line.contains("\"rotation\"")
+    assert Event.from_json_str(line) == .Ok(ev)
+
+    let minimal: Event = .GestureUpdate { kind: .Swipe, dx: -1.5, dy: 2.5, scale: .None, rotation: .None }
+    let min_line: str = minimal.to_json_line()
+    assert !min_line.contains("scale")
+    assert !min_line.contains("rotation")
+    assert Event.from_json_str(min_line) == .Ok(minimal)
+
+    let parsed: Event = ee_ok(
+        r#"{"type":"gesture.update","kind":"pinch","dx":1e-3,"dy":-2.5E2,"scale":1.0,"rotation":0.0}"#,
+    )
+    match parsed {
+        .GestureUpdate { kind, dx, dy, scale, rotation } => {
+            assert kind == .Pinch
+            assert dx == 0.001
+            assert dy == -250.0
+            assert scale == .Some(1.0)
+            assert rotation == .Some(0.0)
+        },
+        _ => assert false,
+    }
+    let no_opts: Event = ee_ok(
+        r#"{"type":"gesture.update","kind":"swipe","dx":-0.0,"dy":0}"#,
+    )
+    match no_opts {
+        .GestureUpdate { kind, dx, dy, scale, rotation } => {
+            assert kind == .Swipe
+            assert dx == 0.0
+            assert dy == 0.0
+            assert scale == .None
+            assert rotation == .None
+        },
+        _ => assert false,
+    }
+}
+
+test "event_decode_error gesture_update_rejections" {
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"swipe","dx":"x","dy":0}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"swipe","dx":0,"dy":"y"}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"swipe","dx":null,"dy":0}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"swipe","dx":0,"dy":0,"scale":"big"}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"swipe","dx":0,"dy":0,"rotation":true}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"bogus","dx":0,"dy":0}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":5,"dx":0,"dy":0}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"swipe","dy":0}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"swipe","dx":0}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","dx":0,"dy":0}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"swipe","dx":1e400,"dy":0}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"swipe","dx":0,"dy":-1e400}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"swipe","dx":0,"dy":0,"scale":1e400}"#)
+    assert ee_rejects(r#"{"type":"gesture.update","kind":"swipe","dx":0,"dy":0,"rotation":1e400}"#)
+    // Explicit null on optional gesture fields decodes as absent.
+    let null_opts: Event = ee_ok(r#"{"type":"gesture.update","kind":"swipe","dx":0,"dy":0,"scale":null,"rotation":null}"#)
+    match null_opts {
+        .GestureUpdate { scale, rotation, .. } => {
+            assert scale == .None
+            assert rotation == .None
+        },
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event.from_json_value
+// ---------------------------------------------------------------------------
+
+test "event_decode_error from_json_value_round_trip_and_errors" {
+    let v: std.json.Value = std.json.Value.parse(r#"{"type":"view.focused","id":7}"#)?
+    assert Event.from_json_value(v) == .Ok(.ViewFocused { id: 7 })
+    assert Event.from_json_value(v) == Event.from_json_str(r#"{"type":"view.focused","id":7}"#)
+
+    let with_text: std.json.Value = std.json.Value.parse(
+        r#"{"type":"error","context":"ipc","message":"line1\nline2 \"quoted\" é"}"#,
+    )?
+    match Event.from_json_value(with_text) {
+        .Ok(.Error { context, message }) => {
+            assert context == "ipc"
+            assert message == "line1\nline2 \"quoted\" é"
+        },
+        _ => assert false,
+    }
+
+    assert Event.from_json_value(ee_value("[]")) == .Err("JSON root is not an object")
+    assert Event.from_json_value(ee_value("\"hi\"")) == .Err("JSON root is not an object")
+    assert Event.from_json_value(ee_value("5")) == .Err("JSON root is not an object")
+    assert Event.from_json_value(ee_value("true")) == .Err("JSON root is not an object")
+    assert Event.from_json_value(ee_value("null")) == .Err("JSON root is not an object")
+    assert Event.from_json_value(ee_value("{}")) == .Err("missing field `type`")
+    assert Event.from_json_value(ee_value(r#"{"type":5}"#)).is_err()
+    assert Event.from_json_value(ee_value(r#"{"type":"bogus"}"#)) == .Err("unknown event type 'bogus'")
+    assert Event.from_json_value(ee_value(r#"{"type":"view.focused","id":"seven"}"#)) == .Err("invalid type: string \"seven\", expected u32")
+    assert Event.from_json_value(ee_value(r#"{"type":"view.focused"}"#)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// Event.redacted_debug
+// ---------------------------------------------------------------------------
+
+test "event_decode_error redacted_debug_private_variants" {
+    let notif: Notification = Notification {
+        id: 9, app_name: "Chat", icon: "mail", summary: "Alice", body: "meet me at the pier",
+        urgency: 2, timeout: -1, actions: [NotificationAction { key: "open", label: "Open" }], at: 12,
+    }
+
+    let clip: Event = .ClipboardHistory { entries: [ClipboardEntry { id: 41, text: "correct horse" }] }
+    assert clip.is_private()
+    let clip_raw: str = clip.to_json_line()
+    assert clip_raw.contains("correct horse")
+    let clip_dbg: str = clip.redacted_debug()
+    assert !clip_dbg.contains("correct horse")
+    assert clip_dbg.contains("<secret>")
+    assert clip_dbg.contains("41")
+    assert "${clip}" == clip_dbg
+
+    let nadd: Event = .NotificationAdd(notif.clone())
+    assert nadd.is_private()
+    let nadd_raw: str = nadd.to_json_line()
+    assert nadd_raw.contains("Alice")
+    assert nadd_raw.contains("meet me at the pier")
+    let nadd_dbg: str = nadd.redacted_debug()
+    assert !nadd_dbg.contains("Alice")
+    assert !nadd_dbg.contains("meet me at the pier")
+    assert nadd_dbg.contains("<secret>")
+    assert nadd_dbg.contains("Chat")
+    assert nadd_dbg.contains("9")
+    assert "${nadd}" == nadd_dbg
+
+    let nhist: Event = .NotificationHistory { entries: [notif] }
+    assert nhist.is_private()
+    assert nhist.to_json_line().contains("meet me at the pier")
+    let nhist_dbg: str = nhist.redacted_debug()
+    assert !nhist_dbg.contains("Alice")
+    assert !nhist_dbg.contains("meet me at the pier")
+    assert nhist_dbg.contains("<secret>")
+    assert nhist_dbg.contains("\"entries\"")
+    assert "${nhist}" == nhist_dbg
+
+    let restore: Event = .SessionRestore { state: "{\"views\":[{\"title\":\"secret window\"}]}" }
+    assert restore.is_private()
+    assert restore.to_json_line().contains("secret window")
+    let restore_dbg: str = restore.redacted_debug()
+    assert !restore_dbg.contains("secret window")
+    assert !restore_dbg.contains("views")
+    assert restore_dbg.contains("\"state\":\"<secret>\"")
+    assert restore_dbg.contains("session.restore")
+    assert "${restore}" == restore_dbg
+
+    let auth: Event = .AiAuth {
+        provider: "openai", state: "pending",
+        url: .Some("https://example.invalid/device"), code: .Some("WXYZ-1234"), message: .Some("use code"),
+    }
+    assert auth.is_private()
+    let auth_raw: str = auth.to_json_line()
+    assert auth_raw.contains("example.invalid")
+    assert auth_raw.contains("WXYZ-1234")
+    assert auth_raw.contains("use code")
+    let auth_dbg: str = auth.redacted_debug()
+    assert !auth_dbg.contains("example.invalid")
+    assert !auth_dbg.contains("WXYZ-1234")
+    assert !auth_dbg.contains("use code")
+    assert auth_dbg.contains("<secret>")
+    assert auth_dbg.contains("openai")
+    assert auth_dbg.contains("pending")
+    assert "${auth}" == auth_dbg
+
+    let usage: Event = .AiUsage { usage: [AiUsage {
+        provider: "openai",
+        primary: .Some(87.5), secondary: .Some(12.5), remaining: .Some(0.5),
+        primary_seconds: .Some(3600), secondary_seconds: .Some(7200),
+        primary_reset: .Some("resets-2031"), secondary_reset: .Some("resets-2032"),
+    }] }
+    assert usage.is_private()
+    let usage_raw: str = usage.to_json_line()
+    assert usage_raw.contains("87.5")
+    assert usage_raw.contains("resets-2031")
+    let usage_dbg: str = usage.redacted_debug()
+    assert !usage_dbg.contains("87.5")
+    assert !usage_dbg.contains("12.5")
+    assert !usage_dbg.contains("resets-2031")
+    assert !usage_dbg.contains("resets-2032")
+    assert !usage_dbg.contains("3600")
+    assert usage_dbg.contains("<secret>")
+    assert usage_dbg.contains("openai")
+    assert "${usage}" == usage_dbg
+}
+
+test "event_decode_error redacted_debug_non_private_is_unmodified" {
+    let events: Vec<Event> = [
+        .ViewRemoved { id: 42 },
+        .ViewFocused { id: 7 },
+        .ConfigSaved { path: "/tmp/settings.json" },
+        .Modifiers { logo: true },
+        .SessionLockState { locked: true },
+        .SessionLockError { generation: 3, message: "Account expired" },
+        .WorkspaceRequest { action: "assign", id: .Some("2"), name: .Some("web"), output: .None },
+        .GestureUpdate { kind: .Swipe, dx: 1.5, dy: -2.5, scale: .None, rotation: .None },
+        .OutputLayout { outputs: [] },
+        .ShellReload,
+        .Error { context: "ipc", message: "boom" },
+    ]
+    for i in 0..events.len() {
+        let ev: Event = events[i].clone()
+        assert !ev.is_private()
+        let raw: str = ev.to_json_line()
+        assert ev.redacted_debug() == raw
+        assert "${ev}" == raw
+    }
+    // Non-private events are not passed through redaction, even when their
+    // payload keys overlap PRIVATE_PAYLOADS (`message` here).
+    let err_ev: Event = .Error { context: "ipc", message: "visible message" }
+    assert err_ev.redacted_debug().contains("visible message")
+}
