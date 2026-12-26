@@ -521,6 +521,9 @@ EOF
           shellHook = ''
             export PATH="$HOME/.blood/bin:$PATH"
             export BLOOD_CC="${bloodCc}/bin/blood-cc"
+            # bloodCc compiles C shims with -DARTERY_RELEASE; mirror that in the
+            # environment so release-gate tests see the active build mode.
+            export ARTERY_RELEASE=1
             export BLOOD_PKG_ALLOW_LOCAL=1
             export WAYLAND_XML="${pkgs.wayland-scanner}/share/wayland/wayland.xml"
             export WAYLAND_PROTOCOLS_DIR="${pkgs.wayland-protocols}/share/wayland-protocols"
