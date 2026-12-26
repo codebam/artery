@@ -1641,10 +1641,14 @@ function renderBarsWidgets() {
 const WEATHER_URL = 'https://api.open-meteo.com/v1/forecast';
 const WEATHER_REFRESH = 15 * 60 * 1000;
 const WEATHER_FAILURE_RETRY = 5 * 60 * 1000;
+const WEATHER_TIMEOUT = 10 * 1000;
 const weatherCache = new Map(); // location(lower) -> { text, retryAt }
 
 function weatherText(location) {
-  const hit = location && weatherCache.get(location.trim().toLowerCase());
+  if (typeof location !== 'string') return '';
+  const key = location.trim().toLowerCase();
+  if (!key) return '';
+  const hit = weatherCache.get(key);
   return hit ? hit.text : '';
 }
 
@@ -1657,26 +1661,44 @@ function weatherDefsOnScreen() {
   const defs = [];
   for (const output of outputs.values()) {
     if (!barOnScreen(output)) continue;
-    for (const w of (output.barItemsWidgets ?? barWidgets)) {
-      if (w && w.type === 'weather' && (w.location || '').trim() !== '') {
-        defs.push(w);
-      }
+    const list = output.barItemsWidgets ?? barWidgets;
+    if (!Array.isArray(list)) continue;
+    for (const w of list) {
+      if (!w || typeof w !== 'object' || w.type !== 'weather') continue;
+      if (typeof w.location !== 'string' || w.location.trim() === '') continue;
+      defs.push(w);
     }
   }
   return defs;
 }
 
+function weatherKeyActive(key) {
+  return weatherDefsOnScreen()
+    .some((w) => w.location.trim().toLowerCase() === key);
+}
+
+function weatherCoordsValid(lat, lon) {
+  return typeof lat === 'number' && Number.isFinite(lat) && lat >= -90 && lat <= 90
+    && typeof lon === 'number' && Number.isFinite(lon) && lon >= -180 && lon <= 180;
+}
+
 /* Start a fetch for every weather widget on screen whose slot is ready.
- * Called on config, on a bar reveal, and by the weather timer below. */
+ * Called on config, on a bar reveal, and by the weather timer below. Keeps the
+ * last good text while a refresh is in flight and drops locations that left. */
 function refreshWeather() {
   const now = Date.now();
+  const activeKeys = new Set();
   for (const w of weatherDefsOnScreen()) {
-    const location = (w.location || '').trim();
+    const location = w.location.trim();
     const key = location.toLowerCase();
+    activeKeys.add(key);
     const hit = weatherCache.get(key);
     if (hit && now < hit.retryAt) continue;
-    weatherCache.set(key, { text: '', retryAt: now + WEATHER_REFRESH });
+    weatherCache.set(key, { text: hit ? hit.text : '', retryAt: now + WEATHER_REFRESH });
     fetchWeather(location);
+  }
+  for (const key of [...weatherCache.keys()]) {
+    if (!activeKeys.has(key)) weatherCache.delete(key);
   }
   /* No widget on screen clears the timer; that is what skipping a hidden bar
      means for a job with nothing to draw into. */
@@ -1699,7 +1721,8 @@ function armWeatherRefresh() {
   const now = Date.now();
   let at = Infinity;
   for (const w of defs) {
-    const key = (w.location || '').trim().toLowerCase();
+    const key = (typeof w.location === 'string' ? w.location : '').trim().toLowerCase();
+    if (!key) continue;
     const hit = weatherCache.get(key);
     /* Never fetched: refresh on the next turn rather than waiting out a
        timer for an answer that was never asked for. */
@@ -1721,14 +1744,36 @@ function onBarReveal() {
   armClockTick();
 }
 
+function fetchWithTimeout(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), WEATHER_TIMEOUT);
+  let req;
+  try {
+    req = fetch(url, { signal: controller.signal });
+  } catch (err) {
+    clearTimeout(timer);
+    return Promise.reject(err);
+  }
+  return Promise.resolve(req).finally(() => clearTimeout(timer));
+}
+
 function fetchWeather(location) {
-  const key = location.toLowerCase();
-  geocode(location)
-    .then(([lat, lon]) =>
-      fetch(`${WEATHER_URL}?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code`),
-    )
-    .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+  if (typeof location !== 'string' || location.trim() === '') {
+    return Promise.resolve();
+  }
+  const key = location.trim().toLowerCase();
+  return geocode(location)
+    .then(([lat, lon]) => {
+      if (!weatherCoordsValid(lat, lon)) {
+        throw new Error(`weather: invalid coordinates for "${location}"`);
+      }
+      if (!weatherKeyActive(key)) return undefined;
+      return fetchWithTimeout(
+        `${WEATHER_URL}?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code`,
+      ).then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))));
+    })
     .then((data) => {
+      if (data === undefined || !weatherKeyActive(key)) return;
       const c = data && data.current;
       const text = c ? weatherLine(c.weather_code, c.temperature_2m) : '';
       weatherCache.set(key, { text, retryAt: Date.now() + WEATHER_REFRESH });
@@ -1737,22 +1782,34 @@ function fetchWeather(location) {
       armWeatherRefresh();
     })
     .catch(() => {
+      if (!weatherKeyActive(key)) return;
       /* Leave the slot failed so we retry in a few minutes rather than on
-         every sample tick. */
-      weatherCache.set(key, { text: '', retryAt: Date.now() + WEATHER_FAILURE_RETRY });
+         every sample tick. Keep whatever text was already cached. */
+      const prev = weatherCache.get(key);
+      weatherCache.set(key, {
+        text: prev ? prev.text : '',
+        retryAt: Date.now() + WEATHER_FAILURE_RETRY,
+      });
       armWeatherRefresh();
     });
 }
 
 function geocode(location) {
-  return fetch(
-    `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(location)}&count=1&language=en&format=json`,
+  if (typeof location !== 'string' || location.trim() === '') {
+    return Promise.reject(new Error('weather: invalid location'));
+  }
+  return fetchWithTimeout(
+    `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(location.trim())}&count=1&language=en&format=json`,
   )
     .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
     .then((data) => {
       const hit = data && data.results && data.results[0];
-      if (!hit) throw new Error(`weather: no match for "${location}"`);
-      return [hit.latitude, hit.longitude];
+      const lat = hit ? hit.latitude : undefined;
+      const lon = hit ? hit.longitude : undefined;
+      if (!weatherCoordsValid(lat, lon)) {
+        throw new Error(`weather: invalid coordinates for "${location}"`);
+      }
+      return [lat, lon];
     });
 }
 
