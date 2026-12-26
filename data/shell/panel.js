@@ -73,10 +73,30 @@ function oledBudgetViolations(m) {
 
 /* Copy the live computed styles onto a clone, property by property. The clone
  * is detached, so its own computed style is empty — the styles have to come
- * from the live element, matched by document order (cloneNode preserves it). */
-function inlineComputedStyles(liveEl, clone) {
-  const src = [liveEl, ...liveEl.querySelectorAll('*')];
-  const dst = [clone, ...clone.querySelectorAll('*')];
+ * from the live element, matched by document order (cloneNode preserves it).
+ * The optional `stripSelectors` are subtrees already removed from the clone;
+ * the live crawl skips them too, so no styling pass is spent on nodes that
+ * were stripped and the remaining live and clone nodes stay paired. */
+function inlineComputedStyles(liveEl, clone, stripSelectors) {
+  const skip = stripSelectors && stripSelectors.length > 0
+    ? stripSelectors.join(',') : null;
+  const src = [];
+  const dst = [];
+  const walk = (live, copy) => {
+    src.push(live);
+    dst.push(copy);
+    const liveKids = live.children ?? [];
+    const copyKids = copy.children ?? [];
+    let ci = 0;
+    for (const liveKid of liveKids) {
+      if (skip && typeof liveKid.matches === 'function'
+          && liveKid.matches(skip)) continue;
+      if (ci >= copyKids.length) break;
+      walk(liveKid, copyKids[ci]);
+      ci++;
+    }
+  };
+  walk(liveEl, clone);
   for (let i = 0; i < src.length; i++) {
     const cs = getComputedStyle(src[i]);
     for (const prop of cs) dst[i].style.setProperty(prop, cs.getPropertyValue(prop));
@@ -123,15 +143,16 @@ const WALLPAPER_SAMPLE_STRIP = [
   '.windows', '.bar', '.notifications', '.empty', '.workspaces',
   '.taskbar', '.mode', '.status-osd', '.wallpaper-media',
 ];
+const WALLPAPER_SAMPLE_STRIP_SELECTOR = WALLPAPER_SAMPLE_STRIP.join(',');
 
 /* Find a live wallpaper <canvas> directly drawn by an extension (ignoring any
  * canvas inside shell furniture such as panel-drive sparklines). */
 function findWallpaperCanvas(rootEl) {
   if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return null;
-  const stripSel = WALLPAPER_SAMPLE_STRIP.join(',');
   for (const cv of rootEl.querySelectorAll('canvas')) {
     if (cv.width <= 0 || cv.height <= 0) continue;
-    if (typeof cv.closest === 'function' && cv.closest(stripSel)) continue;
+    if (typeof cv.closest === 'function'
+        && cv.closest(WALLPAPER_SAMPLE_STRIP_SELECTOR)) continue;
     return cv;
   }
   return null;
@@ -164,10 +185,10 @@ function sampleWallpaper(rootEl) {
     }
   }
   const clone = rootEl.cloneNode(true);
-  inlineComputedStyles(rootEl, clone);
-  for (const sel of WALLPAPER_SAMPLE_STRIP) {
-    for (const node of clone.querySelectorAll(sel)) node.remove();
+  for (const node of clone.querySelectorAll(WALLPAPER_SAMPLE_STRIP_SELECTOR)) {
+    node.remove();
   }
+  inlineComputedStyles(rootEl, clone, WALLPAPER_SAMPLE_STRIP);
   return rasterizeClone(clone, width, height);
 }
 
@@ -267,11 +288,11 @@ function panelSparklinePoints(samples) {
 function panelSparklineEl(moduleEl) {
   let svg = moduleEl._panelSparkline;
   if (!svg) {
-    svg = document.createElement('svg');
-    svg.className = 'panel-sparkline';
+    svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'panel-sparkline');
     svg.setAttribute('viewBox', `0 0 ${PANEL_SPARKLINE_WIDTH} ${PANEL_SPARKLINE_HEIGHT}`);
     svg.setAttribute('aria-hidden', 'true');
-    const line = document.createElement('polyline');
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
     line.setAttribute('fill', 'none');
     line.setAttribute('points', '');
     svg.append(line);
@@ -290,7 +311,9 @@ function panelSparklineEl(moduleEl) {
 function panelWidgetOutputs() {
   const list = [];
   for (const output of outputs.values()) {
-    if (output.modules && output.modules.panel) list.push(output);
+    if (!output.modules || !output.modules.panel) continue;
+    if (typeof barOnScreen === 'function' && !barOnScreen(output)) continue;
+    list.push(output);
   }
   return list;
 }
