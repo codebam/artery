@@ -161,6 +161,7 @@ pub struct DbusRuntimeState {
     pub open_submenus: Map<str, Vec<i32>> = Map.new()
     pub mpris_players: Vec<artery.services.MprisPlayer> = []
     pub active_mpris_bus: str = ""
+    pub mpris_owner_to_bus: Map<str, str> = Map.new()
     pub restore_entries: Vec<RestoreEntry> = []
     pub restore_dirty: bool = false
     pub cast_sessions: Map<str, CastSession> = Map.new()
@@ -1802,6 +1803,33 @@ pub fn poll_config_watch(
 // Main D-Bus poll loop
 // ---------------------------------------------------------------------------
 
+/// Collect owner names for notifications that are already past deadline. Probes first so an
+/// idle poll never populates `exp_owners` (and never scans owners) when nothing is expiring.
+priv fn expiring_notification_owners(
+    svc: artery.services.NotificationService,
+    now_ms: u64,
+) -> Map<u32, str> {
+    let any_due = for i in 0..svc.history.len() {
+        if svc.history[i].expires_at_ms is .Some(dl) && now_ms >= dl {
+            break true
+        }
+    } else {
+        false
+    }
+    let exp_owners: Map<u32, str> = Map.new()
+    if any_due {
+        for i in 0..svc.history.len() {
+            let rec = svc.history[i]
+            if rec.expires_at_ms is .Some(dl) && now_ms >= dl {
+                if svc.owners.get_cloned(rec.id) is .Some(owner) {
+                    exp_owners.insert(rec.id, owner)
+                }
+            }
+        }
+    }
+    exp_owners
+}
+
 /// Pump and dispatch queued session D-Bus, system D-Bus, EIS, expiry, and persistence work.
 pub fn poll_dbus(
     mut rt: artery.runtime.ArteryRuntime,
@@ -1831,14 +1859,7 @@ pub fn poll_dbus(
     }
 
     // Expire due notifications and emit NotificationClosed(id, 1) + IPC close.
-    let exp_owners: Map<u32, str> = Map.new()
-    for rec in rt.notifications.history {
-        if rec.expires_at_ms is .Some(dl) && now_ms >= dl {
-            if rt.notifications.owners.get_cloned(rec.id) is .Some(owner) {
-                exp_owners.insert(rec.id, owner)
-            }
-        }
-    }
+    let exp_owners = expiring_notification_owners(rt.notifications, now_ms)
     let expired_notifs = rt.notifications.tick_expired(now_ms)
     if !expired_notifs.is_empty() {
         let _ = provide { std.mem.Arena } {
@@ -1890,6 +1911,26 @@ pub fn poll_dbus(
 // Session bus signal handling
 // ---------------------------------------------------------------------------
 
+/// Drop a departed tray owner's items and prune their menu state from `open_submenus`.
+/// Returns the removed item keys so the caller can emit `StatusNotifierItemUnregistered`.
+priv fn remove_departed_tray_owner(
+    mut tray: artery.services.TrayWatcher,
+    mut open_submenus: Map<str, Vec<i32>>,
+    old_owner: str,
+) -> Vec<str> {
+    let gone_keys: Vec<str> = []
+    tray.items.for_each { k, it =>
+        if it.owner == old_owner {
+            gone_keys.push(k.clone())
+        }
+    }
+    let _ = tray.remove_owner(old_owner)
+    for gk in gone_keys {
+        let _ = open_submenus.remove(gk)
+    }
+    gone_keys
+}
+
 priv fn handle_signal(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -1930,14 +1971,8 @@ priv fn handle_signal(
 
             // Clean up tray items owned by departed unique name and emit StatusNotifierItemUnregistered.
             if rt.dbus_state.tray_enabled {
-                let gone_keys: Vec<str> = []
-                rt.tray.items.for_each { k, it =>
-                    if it.owner == old_owner {
-                        gone_keys.push(k.clone())
-                    }
-                }
-                let removed = rt.tray.remove_owner(old_owner)
-                if removed > 0 {
+                let gone_keys = remove_departed_tray_owner(mut rt.tray, mut rt.dbus_state.open_submenus, old_owner)
+                if !gone_keys.is_empty() {
                     for gk in gone_keys {
                         let sig = artery_dbus.TlvEncoder.new()
                         sig.push_str(gk)
@@ -1957,6 +1992,7 @@ priv fn handle_signal(
 
         // Track MPRIS players appearing / disappearing.
         if rt.dbus_state.mpris_enabled && artery.services.is_player_name(name) {
+            note_mpris_owner_change(mut rt.dbus_state, name, old_owner, new_owner)
             if new_owner.is_empty() {
                 let keep_p: Vec<artery.services.MprisPlayer> = []
                 for i in 0..rt.dbus_state.mpris_players.len() {
@@ -2014,28 +2050,76 @@ priv fn handle_signal(
         }
     }
 
-    // MPRIS PropertiesChanged — always query msg.sender (never just active_mpris_bus) and re-pick best.
+    // MPRIS PropertiesChanged — map unique msg.sender to the tracked well-known player bus.
     if rt.dbus_state.mpris_enabled
         && msg.iface == "org.freedesktop.DBus.Properties"
         && msg.member == "PropertiesChanged"
         && msg.path == artery.services.MPRIS_PATH
     {
         if !msg.sender.is_empty() {
-            let target_bus = ""
-            for i in 0..rt.dbus_state.mpris_players.len() {
-                let p = rt.dbus_state.mpris_players[i]
-                if p.bus_name == msg.sender {
-                    target_bus = p.bus_name.clone()
-                    break
-                }
-            }
+            let target_bus = resolve_mpris_sender_bus(mut rt.dbus_state, dc, msg.sender)
             if !target_bus.is_empty() {
                 refresh_mpris_player(mut rt, mut state, dc, target_bus)
-            } else {
-                discover_mpris_players(mut rt, mut state, dc)
             }
         }
     }
+}
+
+/// Record unique-owner -> well-known MPRIS bus mapping from `NameOwnerChanged`.
+priv fn note_mpris_owner_change(
+    mut d: DbusRuntimeState,
+    name: str,
+    old_owner: str,
+    new_owner: str,
+) {
+    if !old_owner.is_empty() {
+        if d.mpris_owner_to_bus.get_cloned(old_owner) is .Some(prev_bus) {
+            if prev_bus == name {
+                let _ = d.mpris_owner_to_bus.remove(old_owner)
+            }
+        }
+    }
+    if !new_owner.is_empty() && artery.services.is_player_name(name) {
+        d.mpris_owner_to_bus.insert(new_owner.clone(), name.clone())
+    }
+}
+
+/// Cache-only lookup mapping a D-Bus `PropertiesChanged` sender to a tracked player bus name.
+priv fn cached_mpris_bus_for_sender(d: DbusRuntimeState, sender: str) -> str {
+    if sender.is_empty() { return "" }
+    for i in 0..d.mpris_players.len() {
+        if d.mpris_players[i].bus_name == sender {
+            return d.mpris_players[i].bus_name.clone()
+        }
+    }
+    if d.mpris_owner_to_bus.get_cloned(sender) is .Some(bus_name) {
+        if artery.services.is_player_name(bus_name) {
+            return bus_name
+        }
+    }
+    ""
+}
+
+/// Resolve a `PropertiesChanged` unique sender to its well-known MPRIS player name without
+/// calling `ListNames` rediscovery; falls back to `GetNameOwner` on known players only.
+priv fn resolve_mpris_sender_bus(
+    mut d: DbusRuntimeState,
+    dc: artery_dbus.DbusConn,
+    sender: str,
+) -> str needs { artery_dbus.ArteryDbusSys, std.mem.Arena } {
+    let cached = cached_mpris_bus_for_sender(d, sender)
+    if !cached.is_empty() { return cached }
+    for i in 0..d.mpris_players.len() {
+        let bus_name = d.mpris_players[i].bus_name.clone()
+        let owner = query_name_owner(dc, bus_name)
+        if !owner.is_empty() {
+            d.mpris_owner_to_bus.insert(owner.clone(), bus_name.clone())
+            if owner == sender {
+                return bus_name
+            }
+        }
+    }
+    ""
 }
 
 // ---------------------------------------------------------------------------
@@ -2672,6 +2756,34 @@ priv fn push_dict_str(mut entries: artery_dbus.TlvEncoder, key: str, val: str) {
 // org.freedesktop.impl.portal.Settings
 // ---------------------------------------------------------------------------
 
+/// Match an XDG Settings namespace pattern: exact match or trailing-`*` prefix glob.
+/// For namespace-root globs like `org.freedesktop.appearance.*`, the namespace root itself
+/// (`org.freedesktop.appearance`) matches alongside its dotted children.
+pub fn settings_namespace_glob_matches(pattern: str, ns: str) -> bool {
+    if pattern == ns { return true }
+    if !pattern.ends_with("*") { return false }
+    let plen = pattern.len() - 1
+    let prefix: str = pattern[..plen]
+    if ns.starts_with(prefix) { return true }
+    if prefix.ends_with(".") {
+        let root: str = prefix[..prefix.len() - 1]
+        return ns == root
+    }
+    false
+}
+
+/// True when `ns` is requested by `wanted` (empty list or empty entry means all namespaces).
+priv fn settings_namespace_wanted(wanted: [str], ns: str) -> bool {
+    if wanted.is_empty() { return true }
+    for i in 0..wanted.len() {
+        let w = wanted[i]
+        if w.is_empty() || settings_namespace_glob_matches(w, ns) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn handle_portal_settings(
     mut rt: artery.runtime.ArteryRuntime,
     dc: artery_dbus.DbusConn,
@@ -2705,12 +2817,8 @@ priv fn handle_portal_settings(
             let s = try { d.read_str()? } catch { std.Malformed { .. } => break }
             wanted.push(s)
         }
-        let want_all = wanted.is_empty()
-        for i in 0..wanted.len() {
-            if wanted[i].is_empty() { want_all = true }
-        }
         let outer = artery_dbus.TlvEncoder.new()
-        if want_all || wanted.contains(artery.services.NS_APPEARANCE) {
+        if settings_namespace_wanted(wanted.view_of(), artery.services.NS_APPEARANCE) {
             let inner = artery_dbus.TlvEncoder.new()
             let m = artery.services.appearance_keys(eff)
             m.for_each { k, v =>
@@ -2722,7 +2830,7 @@ priv fn handle_portal_settings(
             let nsv = artery_dbus.TlvEncoder.new(); nsv.push_array("{sv}", inner)
             outer.push_dict_entry(nsk, nsv)
         }
-        if want_all || wanted.contains(artery.services.NS_GNOME) {
+        if settings_namespace_wanted(wanted.view_of(), artery.services.NS_GNOME) {
             let inner = artery_dbus.TlvEncoder.new()
             let m = artery.services.gnome_keys(eff)
             m.for_each { k, v =>
@@ -3302,6 +3410,10 @@ priv fn discover_mpris_players(
         }
     }
     for i in 0..names.len() {
+        let owner = query_name_owner(dc, names[i])
+        if !owner.is_empty() {
+            rt.dbus_state.mpris_owner_to_bus.insert(owner, names[i].clone())
+        }
         refresh_mpris_player(mut rt, mut state, dc, names[i])
     }
 }
@@ -9951,4 +10063,141 @@ test "open_pw_stream_for_source readiness polling bound stays short" {
     // so assert the configured bound documented by the constants stays well below
     // the old 500ms blocking spin.
     assert ((PW_NODE_ID_MAX_CHECKS - 1u32) * PW_NODE_ID_POLL_MS) <= 20u32
+}
+
+test "expiring_notification_owners skips owner map work when nothing is due" {
+    let svc = artery.services.NotificationService.new(50)
+    let rec_due = artery.services.NotificationRecord {
+        id: 11u32,
+        app_name: "due",
+        app_icon: "",
+        summary: "",
+        body: "",
+        actions: [],
+        expire_timeout: 100i32,
+        expires_at_ms: .Some(1100u64),
+        urgency: 1u8,
+        sound_file: "",
+        sound_name: "",
+        suppress_sound: false,
+        transient: false,
+        owner: ":1.11",
+    }
+    let rec_later = artery.services.NotificationRecord {
+        id: 12u32,
+        app_name: "later",
+        app_icon: "",
+        summary: "",
+        body: "",
+        actions: [],
+        expire_timeout: 500i32,
+        expires_at_ms: .Some(1500u64),
+        urgency: 1u8,
+        sound_file: "",
+        sound_name: "",
+        suppress_sound: false,
+        transient: false,
+        owner: ":1.12",
+    }
+    svc.history.push(rec_due)
+    svc.history.push(rec_later)
+    svc.owners.insert(12u32, ":1.12")
+
+    // Before deadline 1100ms: nothing due, so exp_owners stays empty.
+    let none_due = expiring_notification_owners(svc, 1099u64)
+    assert none_due.is_empty()
+
+    // At 1100ms only id 11 is due; it has no owners entry so map stays empty (no bogus target).
+    let missing_owner = expiring_notification_owners(svc, 1100u64)
+    assert missing_owner.is_empty()
+
+    // With owner registered for id 11 and past its deadline, map contains only id 11.
+    svc.owners.insert(11u32, ":1.11")
+    let due_owners = expiring_notification_owners(svc, 1100u64)
+    assert due_owners.len() == 1u64
+    assert (due_owners.get_cloned(11u32) ?? "") == ":1.11"
+    assert !due_owners.contains(12u32)
+}
+
+test "departed tray owner prunes open_submenus for gone keys only" {
+    let d = DbusRuntimeState.new()
+    let tray = artery.services.TrayWatcher.new("hicolor")
+    let k1 = tray.register_item("org.example.One", ":1.10") ?? ""
+    let k2 = tray.register_item("org.example.Two", ":1.20") ?? ""
+    assert !k1.is_empty() && !k2.is_empty() && k1 != k2
+    d.open_submenus.insert(k1.clone(), [1i32, 2i32])
+    d.open_submenus.insert(k2.clone(), [3i32])
+
+    let gone = remove_departed_tray_owner(mut tray, mut d.open_submenus, ":1.10")
+    assert gone.len() == 1u64
+    assert gone[0] == k1
+    assert !tray.items.contains(k1)
+    assert !d.open_submenus.contains(k1)
+    assert tray.items.contains(k2)
+    assert d.open_submenus.contains(k2)
+}
+
+test "MPRIS owner map resolves unique senders and drops stale owners" {
+    let d = DbusRuntimeState.new()
+    d.mpris_players.push(artery.services.MprisPlayer {
+        id: "vlc",
+        bus_name: "org.mpris.MediaPlayer2.vlc",
+        status: "Playing",
+        title: "t",
+        artist: "",
+        album: "",
+        art_url: "",
+        can_go_next: true,
+        can_go_previous: true,
+        can_pause: true,
+        can_play: true,
+    })
+    let bus = "org.mpris.MediaPlayer2.vlc"
+    // Before any mapping is known, unique sender cannot be matched from cache.
+    assert cached_mpris_bus_for_sender(d, ":1.42") == ""
+    // Well-known sender matches directly.
+    assert cached_mpris_bus_for_sender(d, bus) == bus
+
+    note_mpris_owner_change(mut d, bus, "", ":1.42")
+    assert cached_mpris_bus_for_sender(d, ":1.42") == bus
+
+    // Owner transfer drops the stale unique owner and records the new one.
+    note_mpris_owner_change(mut d, bus, ":1.42", ":1.43")
+    assert cached_mpris_bus_for_sender(d, ":1.42") == ""
+    assert cached_mpris_bus_for_sender(d, ":1.43") == bus
+
+    // Departure removes the mapping; non-player well-known names are not cached.
+    note_mpris_owner_change(mut d, bus, ":1.43", "")
+    assert cached_mpris_bus_for_sender(d, ":1.43") == ""
+    note_mpris_owner_change(mut d, "org.example.NotAPlayer", "", ":1.77")
+    assert cached_mpris_bus_for_sender(d, ":1.77") == ""
+}
+
+test "Settings.ReadAll namespace globs match trailing-star prefixes" {
+    let app_ns = artery.services.NS_APPEARANCE
+    let gnome_ns = artery.services.NS_GNOME
+    assert settings_namespace_glob_matches(app_ns, app_ns)
+    assert settings_namespace_glob_matches("org.freedesktop.*", app_ns)
+    assert settings_namespace_glob_matches("org.freedesktop.appearance.*", app_ns)
+    assert settings_namespace_glob_matches("org.freedesktop.appearance.*", "org.freedesktop.appearance.color-scheme")
+    assert !settings_namespace_glob_matches("org.freedesktop.*", gnome_ns)
+    assert settings_namespace_glob_matches("org.gnome.*", gnome_ns)
+    assert settings_namespace_glob_matches("*", gnome_ns)
+    assert !settings_namespace_glob_matches("org.freedesktop.appearance", gnome_ns)
+
+    let empty_wanted: Vec<str> = []
+    assert settings_namespace_wanted(empty_wanted.view_of(), app_ns)
+    assert settings_namespace_wanted(empty_wanted.view_of(), gnome_ns)
+
+    let fd_wanted: Vec<str> = ["org.freedesktop.*"]
+    assert settings_namespace_wanted(fd_wanted.view_of(), app_ns)
+    assert !settings_namespace_wanted(fd_wanted.view_of(), gnome_ns)
+
+    let appearance_wanted: Vec<str> = ["org.freedesktop.appearance.*"]
+    assert settings_namespace_wanted(appearance_wanted.view_of(), app_ns)
+    assert !settings_namespace_wanted(appearance_wanted.view_of(), gnome_ns)
+
+    let gnome_wanted: Vec<str> = ["org.gnome.*"]
+    assert !settings_namespace_wanted(gnome_wanted.view_of(), app_ns)
+    assert settings_namespace_wanted(gnome_wanted.view_of(), gnome_ns)
 }
