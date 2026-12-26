@@ -110,9 +110,24 @@ test "handle_bridge_request rejects body length mismatch and invalid after offse
         content_length: .Some(2)
         keep_alive: true
     }
-    let (r_mismatch, _) = handle_bridge_request(mismatched, "{} ", "secret", mut log)
+    let (r_mismatch, sent_mismatch) = handle_bridge_request(mismatched, "{} ", "secret", mut log)
     assert r_mismatch.status == 400
     assert !r_mismatch.keep_alive
+    assert sent_mismatch.is_empty()
+
+    // A body shorter than Content-Length is also rejected before batching.
+    let short_body = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: "batch=1"
+        token: .Some("secret")
+        content_length: .Some(5)
+        keep_alive: true
+    }
+    let (r_short, sent_short) = handle_bridge_request(short_body, "{}", "secret", mut log)
+    assert r_short.status == 400
+    assert !r_short.keep_alive
+    assert sent_short.is_empty()
 
     let bad_after = BridgeRequest {
         method: "GET"
@@ -126,6 +141,30 @@ test "handle_bridge_request rejects body length mismatch and invalid after offse
     assert r_after.status == 400
     assert !r_after.keep_alive
 
+    let empty_after = BridgeRequest {
+        method: "GET"
+        path: "/events"
+        query: "after="
+        token: .Some("secret")
+        content_length: .None
+        keep_alive: true
+    }
+    let (r_empty, _) = handle_bridge_request(empty_after, "", "secret", mut log)
+    assert r_empty.status == 400
+    assert !r_empty.keep_alive
+
+    let overflow_after = BridgeRequest {
+        method: "GET"
+        path: "/events"
+        query: "after=999999999999999999999999999999"
+        token: .Some("secret")
+        content_length: .None
+        keep_alive: true
+    }
+    let (r_overflow, _) = handle_bridge_request(overflow_after, "", "secret", mut log)
+    assert r_overflow.status == 400
+    assert !r_overflow.keep_alive
+
     let ok_after = BridgeRequest {
         method: "GET"
         path: "/events"
@@ -138,6 +177,284 @@ test "handle_bridge_request rejects body length mismatch and invalid after offse
     assert r_ok.status == 204
 }
 
+test "query_value handles missing, empty, and multiple params" {
+    assert query_value("", "after").is_none()
+    assert query_value("after=3", "missing").is_none()
+    assert query_value("notafter=4", "after").is_none()
+    assert query_value("x=1", "after").is_none()
+
+    assert query_value("after=3&fresh=1&batch=1", "after") == .Some("3")
+    assert query_value("after=3&fresh=1&batch=1", "fresh") == .Some("1")
+    assert query_value("after=3&fresh=1&batch=1", "batch") == .Some("1")
+
+    assert query_value("empty=&x=1", "empty") == .Some("")
+    assert query_value("after=", "after") == .Some("")
+    // First matching occurrence wins.
+    assert query_value("after=1&after=2", "after") == .Some("1")
+}
+
+test "parse_http_request parses request line, headers, and body" {
+    let raw = "POST /send?batch=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Viewport-Token:  secret-tok  \r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"a\":1}"
+    let parsed = parse_http_request(raw)
+    let .Ok((req, body)) = parsed else {
+        assert false
+        return
+    }
+    assert req.method == "POST"
+    assert req.path == "/send"
+    assert req.query == "batch=1"
+    assert req.token == .Some("secret-tok")
+    assert req.content_length == .Some(7)
+    assert !req.keep_alive
+    assert body == "{\"a\":1}"
+
+    // Header names/values are case-insensitive and trimmed.
+    let get_raw = "GET /events?after=3&fresh=1 HTTP/1.1\r\nx-viewport-token: t\r\nconnection: Keep-Alive\r\n\r\n"
+    let get_parsed = parse_http_request(get_raw)
+    let .Ok((get_req, get_body)) = get_parsed else {
+        assert false
+        return
+    }
+    assert get_req.method == "GET"
+    assert get_req.path == "/events"
+    assert get_req.query == "after=3&fresh=1"
+    assert get_req.token == .Some("t")
+    assert get_req.content_length.is_none()
+    assert get_req.keep_alive
+    assert get_body == ""
+
+    // No query string and no headers default to empty query, no token, keep-alive.
+    let plain = parse_http_request("GET / HTTP/1.1\r\n\r\n")
+    let .Ok((plain_req, plain_body)) = plain else {
+        assert false
+        return
+    }
+    assert plain_req.path == "/"
+    assert plain_req.query == ""
+    assert plain_req.token.is_none()
+    assert plain_req.content_length.is_none()
+    assert plain_req.keep_alive
+    assert plain_body == ""
+
+    // A non-numeric Content-Length or malformed header line fails closed with 400.
+    assert parse_http_request("POST /send HTTP/1.1\r\nContent-Length: nope\r\n\r\n") is .Err(400)
+    assert parse_http_request("GET / HTTP/1.1\r\nMalformedHeader\r\n\r\n") is .Err(400)
+}
+
+test "parse_http_request rejects malformed and oversized requests" {
+    // Missing header terminator or missing request-line fields returns None (mapped to 400).
+    assert parse_http_request("GET / HTTP/1.1\r\nHost: x\r\n").is_err()
+    assert parse_http_request("GET\r\n\r\n").is_err()
+    assert parse_http_request("\r\n\r\n").is_err()
+
+    // Request line longer than MAX_REQUEST_LINE is rejected.
+    let long_req = std.bytes.Bytes.new()
+    long_req.push_str("GET /")
+    let m: u64 = 0
+    while m < MAX_REQUEST_LINE {
+        long_req.push_byte('a')
+        m = m + 1
+    }
+    long_req.push_str(" HTTP/1.1\r\n\r\n")
+    assert parse_http_request(long_req.to_str() ?? "").is_err()
+
+    // Exactly MAX_REQUEST_LINE is still accepted ("GET /" + " HTTP/1.1" is 14 bytes).
+    let exact_req = std.bytes.Bytes.new()
+    exact_req.push_str("GET /")
+    let n: u64 = 0
+    while n < MAX_REQUEST_LINE - 14 {
+        exact_req.push_byte('a')
+        n = n + 1
+    }
+    exact_req.push_str(" HTTP/1.1\r\n\r\n")
+    assert parse_http_request(exact_req.to_str() ?? "").is_ok()
+
+    // Header block ending past MAX_HEADER_BYTES is rejected; exactly at the cap is accepted.
+    let prefix = "GET / HTTP/1.1\r\nX-Pad: "
+    let boundary = std.bytes.Bytes.new()
+    boundary.push_str(prefix)
+    let pad: u64 = 0
+    while pad < MAX_HEADER_BYTES - prefix.len() {
+        boundary.push_byte('a')
+        pad = pad + 1
+    }
+    boundary.push_str("\r\n\r\n")
+    assert parse_http_request(boundary.to_str() ?? "").is_ok()
+
+    let over_hdr = std.bytes.Bytes.new()
+    over_hdr.push_str(prefix)
+    let over_pad: u64 = 0
+    while over_pad < MAX_HEADER_BYTES - prefix.len() + 1 {
+        over_hdr.push_byte('a')
+        over_pad = over_pad + 1
+    }
+    over_hdr.push_str("\r\n\r\n")
+    assert parse_http_request(over_hdr.to_str() ?? "").is_err()
+
+    // Exactly MAX_HEADER_LINES header lines are all parsed (with matching body).
+    let at_cap = std.bytes.Bytes.new()
+    at_cap.push_str("GET /events HTTP/1.1\r\n")
+    let h: u64 = 1
+    while h < MAX_HEADER_LINES {
+        at_cap.push_str("X-Pad-$h: v\r\n")
+        h = h + 1
+    }
+    at_cap.push_str("Content-Length: 5\r\n\r\n12345")
+    let at_parsed = parse_http_request(at_cap.to_str() ?? "")
+    let .Ok((at_req, at_body)) = at_parsed else {
+        assert false
+        return
+    }
+    assert at_req.content_length == .Some(5)
+    assert at_body == "12345"
+
+    // More than MAX_HEADER_LINES fails closed with 431 rather than truncating.
+    let over_hdrs = std.bytes.Bytes.new()
+    over_hdrs.push_str("GET /events HTTP/1.1\r\nX-Viewport-Token: tok\r\n")
+    let g: u64 = 1
+    while g < MAX_HEADER_LINES {
+        over_hdrs.push_str("X-Pad-$g: v\r\n")
+        g = g + 1
+    }
+    over_hdrs.push_str("Content-Length: 5\r\n\r\n12345")
+    assert parse_http_request(over_hdrs.to_str() ?? "") is .Err(431)
+}
+
+test "event log trim drops delivered prefix and rebases offsets" {
+    let log = EventLog.new()
+    log.push(.Event("{\"n\":1}"))
+    log.push(.Event("{\"n\":2}"))
+    log.push(.Event("{\"n\":3}"))
+    assert log.base == 0
+    assert log.items.len() == 3
+    assert log.bytes == 21
+
+    // Delivering through after=2 trims the two already-delivered items.
+    let batch = log.since(2, false)
+    assert batch.count == 1
+    assert batch.next == 3
+    assert batch.items_json.contains("\\\"n\\\":3")
+    assert !batch.items_json.contains("\\\"n\\\":1")
+    assert !batch.items_json.contains("\\\"n\\\":2")
+    assert log.base == 2
+    assert log.items.len() == 1
+    assert log.bytes == 7
+    assert log.delivered == 2
+
+    // Delivering to the end trims the rest and clamps old offsets to base.
+    let drain = log.since(3, false)
+    assert drain.count == 0
+    assert drain.next == 3
+    assert drain.items_json == ""
+    assert log.base == 3
+    assert log.items.is_empty()
+    assert log.bytes == 0
+    assert log.delivered == 3
+
+    let stale = log.since(0, false)
+    assert stale.count == 0
+    assert stale.next == 3
+    assert stale.items_json == ""
+}
+
+test "event log sheds oldest entries when byte cap or item cap is exceeded" {
+    // Byte cap: each payload length counts toward bytes_limit (10 bytes).
+    let log = EventLog.new(16, 10, 8, 4096)
+    log.push(.Event("123456"))
+    assert log.base == 0
+    assert log.items.len() == 1
+    assert log.bytes == 6
+
+    // 6 + 6 > 10 sheds the oldest event before appending.
+    log.push(.Event("abcdef"))
+    assert log.base == 1
+    assert log.items.len() == 1
+    assert log.bytes == 6
+    assert log.delivered == 1
+
+    // 6 + 4 == 10 fits without shedding.
+    log.push(.Event("1234"))
+    assert log.base == 1
+    assert log.items.len() == 2
+    assert log.bytes == 10
+
+    // 10 + 1 > 10 sheds the oldest remaining event, then appends.
+    log.push(.Event("z"))
+    assert log.base == 2
+    assert log.items.len() == 2
+    assert log.bytes == 5
+    assert log.delivered == 2
+
+    let batch = log.since(0, false)
+    assert batch.count == 2
+    assert batch.next == 4
+    assert batch.items_json.contains("\"1234\"")
+    assert batch.items_json.contains("\"z\"")
+    assert !batch.items_json.contains("\"abcdef\"")
+
+    // Item-count cap sheds the oldest entry too.
+    let capped = EventLog.new(2, 4096, 8, 4096)
+    capped.push(.Event("a"))
+    capped.push(.Event("b"))
+    capped.push(.Event("c"))
+    assert capped.base == 1
+    assert capped.items.len() == 2
+    assert capped.bytes == 2
+    assert capped.delivered == 1
+    let capped_batch = capped.since(0, false)
+    assert capped_batch.count == 2
+    assert capped_batch.next == 3
+    assert capped_batch.items_json.contains("\"b\"")
+    assert capped_batch.items_json.contains("\"c\"")
+    assert !capped_batch.items_json.contains("\"a\"")
+
+    // A single item larger than bytes_limit is kept while the queue is empty,
+    // then shed as soon as another item arrives.
+    let tiny = EventLog.new(4, 4, 8, 4096)
+    tiny.push(.Event("12345"))
+    assert tiny.base == 0
+    assert tiny.items.len() == 1
+    assert tiny.bytes == 5
+    tiny.push(.Event("z"))
+    assert tiny.base == 1
+    assert tiny.items.len() == 1
+    assert tiny.bytes == 1
+}
+
+test "event log clears reloaded_at when the reload marker is shed" {
+    let log = EventLog.new(2, 4096, 8, 4096)
+    log.push(.Reload)
+    assert log.reloaded_at == .Some(0)
+    log.push(.Event("a"))
+    assert log.items.len() == 2
+    assert log.reloaded_at == .Some(0)
+
+    // Pushing a third item sheds the reload marker at index 0 (at < base).
+    log.push(.Event("b"))
+    assert log.base == 1
+    assert log.items.len() == 2
+    assert log.reloaded_at.is_none()
+    let fresh = log.since(0, true)
+    assert fresh.count == 2
+    assert fresh.next == 3
+    assert fresh.items_json.contains("\"a\"")
+    assert fresh.items_json.contains("\"b\"")
+
+    // When the reload marker sits at base (at == base), it is retained and gates fresh pages.
+    let gated = EventLog.new(2, 4096, 8, 4096)
+    gated.push(.Event("x"))
+    gated.push(.Reload)
+    assert gated.reloaded_at == .Some(1)
+    gated.push(.Event("y"))
+    assert gated.base == 1
+    assert gated.reloaded_at == .Some(1)
+    let gated_fresh = gated.since(0, true)
+    assert gated_fresh.count == 1
+    assert gated_fresh.next == 3
+    assert gated_fresh.items_json.contains("\"y\"")
+    assert !gated_fresh.items_json.contains("\"x\"")
+}
+
 test "format_http_response omits Content-Length for 204" {
     let no_content = BridgeResponse { status: 204, content_type: "", body: "", keep_alive: true }
     let wire = format_http_response(no_content)
@@ -147,6 +464,123 @@ test "format_http_response omits Content-Length for 204" {
     let ok = BridgeResponse { status: 200, content_type: "text/plain", body: "hi", keep_alive: true }
     let wire_ok = format_http_response(ok)
     assert wire_ok.contains("Content-Length: 2\r\n")
+}
+
+test "format_http_response formats status reasons, headers, and bodies" {
+    let codes: [u16] = [200, 204, 400, 403, 404, 413, 414, 503, 418]
+    let reasons: [str] = ["OK", "No Content", "Bad Request", "Forbidden", "Not Found", "Payload Too Large", "URI Too Long", "Service Unavailable", "Error"]
+    for i in 0..codes.len() {
+        let code = codes[i]
+        let reason = reasons[i]
+        let resp = BridgeResponse { status: code, content_type: "", body: "", keep_alive: true }
+        let wire = format_http_response(resp)
+        assert wire.starts_with("HTTP/1.1 $code $reason\r\n")
+        assert wire.ends_with("\r\n\r\n")
+        if code == 204 {
+            assert !wire.contains("Content-Length")
+        } else {
+            assert wire.contains("Content-Length: 0\r\n")
+        }
+        assert !wire.contains("Content-Type:")
+    }
+
+    let ok = BridgeResponse { status: 200, content_type: "application/json", body: "{\"a\":1}", keep_alive: true }
+    let ok_wire = format_http_response(ok)
+    assert ok_wire.starts_with("HTTP/1.1 200 OK\r\n")
+    assert !ok_wire.contains("Access-Control-Allow-Origin: *\r\n")
+    assert ok_wire.contains("Vary: Origin\r\n")
+    assert ok_wire.contains("Access-Control-Allow-Headers: X-Viewport-Token, Content-Type\r\n")
+    assert ok_wire.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+    assert ok_wire.contains("Access-Control-Max-Age: 86400\r\n")
+    assert ok_wire.contains("Connection: close\r\n")
+    assert ok_wire.contains("Content-Type: application/json\r\n")
+    assert ok_wire.contains("Content-Length: 7\r\n")
+    assert ok_wire.ends_with("\r\n\r\n{\"a\":1}")
+
+    let echoed = BridgeResponse { status: 200, content_type: "application/json", body: "{}", keep_alive: false, allow_origin: "http://localhost:8080" }
+    let echoed_wire = format_http_response(echoed)
+    assert echoed_wire.contains("Access-Control-Allow-Origin: http://localhost:8080\r\n")
+    assert !echoed_wire.contains("Access-Control-Allow-Origin: *")
+
+    let closed = BridgeResponse { status: 503, content_type: "text/plain", body: "no", keep_alive: false }
+    let closed_wire = format_http_response(closed)
+    assert closed_wire.starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+    assert closed_wire.contains("Connection: close\r\n")
+    assert closed_wire.contains("Content-Type: text/plain\r\n")
+    assert closed_wire.contains("Content-Length: 2\r\n")
+    assert closed_wire.ends_with("\r\n\r\nno")
+}
+
+test "handle_bridge_request GET /events distinguishes fresh pages and clamps after past end" {
+    let log = EventLog.new()
+    log.push(.Event("{\"n\":1}"))
+    log.push(.Reload)
+    log.push(.Event("{\"n\":2}"))
+
+    // fresh=0 returns the full log including the reload marker.
+    let established = BridgeRequest {
+        method: "GET"
+        path: "/events"
+        query: "after=0&fresh=0"
+        token: .Some("tok")
+        content_length: .None
+        keep_alive: true
+    }
+    let (r_est, sent_est) = handle_bridge_request(established, "", "tok", mut log)
+    assert r_est.status == 200
+    assert r_est.content_type == "application/json"
+    assert !r_est.keep_alive
+    assert sent_est.is_empty()
+    assert r_est.body.contains("\"next\":3")
+    assert r_est.body.contains("\"kind\":\"reload\"")
+    assert r_est.body.contains("\\\"n\\\":1")
+    assert r_est.body.contains("\\\"n\\\":2")
+
+    // fresh=1 starts after the reload marker and only returns later events.
+    let fresh_req = BridgeRequest {
+        method: "GET"
+        path: "/events"
+        query: "after=0&fresh=1"
+        token: .Some("tok")
+        content_length: .None
+        keep_alive: true
+    }
+    let (r_fresh, _) = handle_bridge_request(fresh_req, "", "tok", mut log)
+    assert r_fresh.status == 200
+    assert r_fresh.body.contains("\"next\":3")
+    assert r_fresh.body.contains("\\\"n\\\":2")
+    assert !r_fresh.body.contains("\\\"n\\\":1")
+    assert !r_fresh.body.contains("\"kind\":\"reload\"")
+
+    // after > end clamps next to end and returns an empty item list.
+    let past = BridgeRequest {
+        method: "GET"
+        path: "/events"
+        query: "after=5"
+        token: .Some("tok")
+        content_length: .None
+        keep_alive: true
+    }
+    let (r_past, _) = handle_bridge_request(past, "", "tok", mut log)
+    assert r_past.status == 200
+    assert r_past.content_type == "application/json"
+    assert !r_past.keep_alive
+    assert r_past.body == "{\"next\":3,\"items\":[]}"
+
+    // after == end with no items is 204 No Content.
+    let at_end = BridgeRequest {
+        method: "GET"
+        path: "/events"
+        query: "after=3"
+        token: .Some("tok")
+        content_length: .None
+        keep_alive: true
+    }
+    let (r_end, _) = handle_bridge_request(at_end, "", "tok", mut log)
+    assert r_end.status == 204
+    assert r_end.content_type == ""
+    assert r_end.body == ""
+    assert !r_end.keep_alive
 }
 
 test "connection limit caps concurrent bridge connections at 4" {
