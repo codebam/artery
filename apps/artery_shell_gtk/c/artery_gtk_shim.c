@@ -104,13 +104,6 @@ static void apply_shell_reload(ArteryGtkShell *s, int bypass_cache)
     if (s->view == NULL) {
         return;
     }
-    if (s->showing == ARTERY_SHOWING_FALLBACK) {
-        s->origin_allowed = 0;
-        webkit_web_view_load_html(s->view,
-            s->fallback_html != NULL ? s->fallback_html : "",
-            ARTERY_GTK_FALLBACK_URI);
-        return;
-    }
     if (s->showing == ARTERY_SHOWING_SHELL && s->origin_allowed) {
         if (bypass_cache) {
             webkit_web_view_reload_bypass_cache(s->view);

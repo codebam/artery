@@ -46,17 +46,9 @@ priv fn pump_ipc_once(
         .Quit => return 1i32
         .Lines(lines) => {
             for ln in lines {
-                if artery.bridge.is_reload(ln) {
-                    let _ = forced_reload(if loaded { .Shell } else { .Fallback }, origin.allows())
-                    loaded = false
-                    let _ = drain.finish()
-                } else if deliver_live_must_queue(loaded, drain, queue) {
-                    let _ = queue.push(ln)
-                }
+                let _ = apply_ipc_line(mut queue, origin, mut loaded, mut drain, ln)
             }
-            if loaded && !queue.is_empty() && drain.claim() {
-                let _ = drain.finish()
-            }
+            let _ = drain_ready_queue(mut queue, loaded, mut drain)
             0i32
         }
     }
@@ -100,10 +92,11 @@ pub fn forced_reload(showing: Showing, origin_allowed: bool) -> Reload {
 pub struct Drain {
     priv active: bool
     priv again: bool
+    priv pending_reload: Option<Reload>
 }
 
 pub fn Drain.new() -> Drain {
-    Drain { active: false, again: false }
+    Drain { active: false, again: false, pending_reload: .None }
 }
 
 pub fn Drain.is_active(d: Drain) -> bool {
@@ -124,6 +117,22 @@ pub fn Drain.finish(mut d: Drain) -> bool {
     let restart = d.again
     d.again = false
     restart
+}
+
+/// Record the `Reload` transition requested by `shell.reload` for the UI loop.
+pub fn Drain.request_reload(mut d: Drain, action: Reload) {
+    d.pending_reload = .Some(action)
+}
+
+/// Take and clear the pending reload action, if one was requested.
+pub fn Drain.take_reload(mut d: Drain) -> Option<Reload> {
+    let action = d.pending_reload
+    d.pending_reload = .None
+    action
+}
+
+pub fn Drain.has_pending_reload(d: Drain) -> bool {
+    d.pending_reload.is_some()
 }
 
 /// Cached origin-policy gate updated on `notify::uri`.
@@ -152,6 +161,60 @@ pub fn deliver_live_must_queue(loaded: bool, drain: Drain, queue: artery.bridge.
     !loaded || drain.is_active() || !queue.is_empty()
 }
 
+/// Apply one compositor IPC line to the queue/drain state.
+/// Reload lines compute the forced `Reload` transition, record it on `drain`,
+/// drop events queued for the previous document, and unload the shell view.
+pub fn apply_ipc_line(
+    mut queue: artery.bridge.EventQueue,
+    origin: OriginGate,
+    mut loaded: bool,
+    mut drain: Drain,
+    line: str,
+) -> bool {
+    if artery.bridge.is_reload(line) {
+        let action = forced_reload(if loaded { .Shell } else { .Fallback }, origin.allows())
+        drain.request_reload(action)
+        queue.clear()
+        loaded = false
+        if drain.is_active() {
+            let _ = drain.finish()
+        }
+        return true
+    }
+    if deliver_live_must_queue(loaded, drain, queue) {
+        let _ = queue.push(line)
+    }
+    false
+}
+
+/// Drain the pre-load event queue in one single-flight pass once the shell page
+/// is loaded. The drain is only finished after the queue has actually emptied;
+/// returns the drained events in FIFO order for delivery.
+pub fn drain_ready_queue(
+    mut queue: artery.bridge.EventQueue,
+    loaded: bool,
+    mut drain: Drain,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if !loaded || queue.is_empty() {
+        return out
+    }
+    let more = drain.claim()
+    while more {
+        while true {
+            let .Some(event) = queue.pop() else { break }
+            out.push(move event)
+        }
+        let restart = drain.finish()
+        if restart && !queue.is_empty() {
+            more = drain.claim()
+        } else {
+            more = false
+        }
+    }
+    out
+}
+
 /// Entry point for the out-of-process WebKitGTK shell.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     provide { artery.bridge.BridgeSys, GtkShim } {
@@ -168,6 +231,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let transparent = artery.bridge.env_flag("VIEWPORT_SHELL_TRANSPARENT")
         let degraded = artery.bridge.env_flag("WEBKIT_DISABLE_DMABUF_RENDERER")
 
+        if !gtk_available() {
+            std.sys.Stdio.eprintln("artery_shell_gtk: GTK4/WebKitGTK 6.0 headers not compiled in (${opts.url}, ${win_size.width}x${win_size.height})")
+            return 1
+        }
+
         let ipc_fd = artery.bridge.connect_socket(opts.socket)
         if ipc_fd < 0 {
             std.sys.Stdio.eprintln("artery_shell_gtk: failed to connect to ${opts.socket}")
@@ -183,14 +251,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let loaded = false
         let _ = artery.bridge.send_startup_queries(ipc_fd, mut outbound)
 
-        if !gtk_available() {
-            std.sys.Stdio.eprintln("artery_shell_gtk: GTK4/WebKitGTK 6.0 headers not compiled in (${opts.url}, ${win_size.width}x${win_size.height})")
+        // Drain any immediate compositor snapshot before entering GTK main loop.
+        let pump_rc = pump_ipc_once(ipc_fd, mut reader, mut queue, mut outbound, mut origin, mut loaded, mut drain)
+        if pump_rc == 1 {
+            artery.bridge.close_fd(ipc_fd)
+            return 0
+        }
+        if pump_rc < 0 {
+            std.sys.Stdio.eprintln("artery_shell_gtk: IPC closed before startup")
             artery.bridge.close_fd(ipc_fd)
             return 1
         }
-
-        // Drain any immediate compositor snapshot before entering GTK main loop.
-        let _ = pump_ipc_once(ipc_fd, mut reader, mut queue, mut outbound, mut origin, mut loaded, mut drain)
 
         let fallback_html = "<!doctype html><html><body><h1>Viewport Shell</h1><p>Reloading...</p></body></html>"
         let rc = provide { std.mem.Arena } {

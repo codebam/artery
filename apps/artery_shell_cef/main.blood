@@ -118,6 +118,8 @@ pub fn CefBridgeState.next_id(mut s: CefBridgeState) -> i64 {
 
 /// Handle a compositor line arriving on the UI thread.
 /// Returns `true` if a reload should be issued immediately.
+/// Non-reload events are gated on the document's origin; before the frame tree
+/// arrives (`main_url == .None`) `events_allowed()` still permits queueing.
 pub fn CefBridgeState.on_compositor_event(mut s: CefBridgeState, json: str, has_browser: bool) -> bool {
     if artery.bridge.is_reload(json) {
         if has_browser {
@@ -126,6 +128,9 @@ pub fn CefBridgeState.on_compositor_event(mut s: CefBridgeState, json: str, has_
             return true
         }
         s.pending_reload = true
+        return false
+    }
+    if !s.doc.guard.events_allowed() {
         return false
     }
     let _ = s.queue.push(json)
@@ -152,11 +157,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let extra = artery.bridge.extra_args_env("VIEWPORT_CEF_ARGS")
         let _args = build_cef_args(argv.view_of(), gpu_proc, extra.view_of(), no_sandbox, allow_debug)
 
-        if cef_available() {
+        let available = cef_available()
+        if available {
             let sub_rc = CefShim.execute_process(0i32, .None)
             if sub_rc >= 0 {
                 return sub_rc.to_u8()
             }
+        }
+        if !available {
+            std.sys.Stdio.eprintln("artery_shell_cef: CEF headers not available (${opts.url}, ${win_size.width}x${win_size.height}); set CEF_PATH")
+            return 1
         }
 
         let ipc_fd = artery.bridge.connect_socket(opts.socket)
@@ -180,14 +190,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let outbound = artery.bridge.Outbound.new()
         let _ = artery.bridge.send_startup_queries(ipc_fd, mut outbound)
 
-        if !cef_available() {
-            std.sys.Stdio.eprintln("artery_shell_cef: CEF headers not available (${opts.url}, ${win_size.width}x${win_size.height}); set CEF_PATH")
+        let pump_rc = pump_ipc_once(ipc_fd, mut reader, mut state, mut outbound, false)
+        if pump_rc == 1 {
+            artery.bridge.close_fd(ipc_fd)
+            let _ = artery.bridge.PrivateDir.cleanup(move cache)
+            return 0
+        }
+        if pump_rc < 0 {
+            std.sys.Stdio.eprintln("artery_shell_cef: IPC closed before startup")
             artery.bridge.close_fd(ipc_fd)
             let _ = artery.bridge.PrivateDir.cleanup(move cache)
             return 1
         }
-
-        let _ = pump_ipc_once(ipc_fd, mut reader, mut state, mut outbound, false)
 
         let rc = provide { std.mem.Arena } {
             let curl = std.ffi.CStr.from_str(opts.url) catch { std.Malformed { .. } => c"" }
