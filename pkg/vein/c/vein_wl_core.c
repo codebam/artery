@@ -1443,15 +1443,24 @@ void vein_wl_set_dmabuf_feedback(uint64_t disp_id, int32_t table_fd, uint32_t ta
         d->dmabuf_table_fd = -1;
     }
     if (table_fd >= 0 && table_size > 0u && main_dev != 0u && num_formats > 0u) {
-        d->dmabuf_table_fd = dup(table_fd);
-        d->dmabuf_table_size = table_size;
-        d->dmabuf_main_dev = main_dev;
-        d->dmabuf_num_formats = num_formats > VEIN_MAX_DMABUF_FORMATS ? VEIN_MAX_DMABUF_FORMATS : num_formats;
-        uint32_t lc = linear_count > VEIN_MAX_DMABUF_FORMATS ? VEIN_MAX_DMABUF_FORMATS : linear_count;
-        if (linear_indices && lc > 0u) {
-            memcpy(d->dmabuf_linear_indices, linear_indices, lc * sizeof(uint16_t));
-            d->dmabuf_linear_count = lc;
+        int fd = fcntl(table_fd, F_DUPFD_CLOEXEC, 3);
+        if (fd >= 0) {
+            d->dmabuf_table_fd = fd;
+            d->dmabuf_table_size = table_size;
+            d->dmabuf_main_dev = main_dev;
+            d->dmabuf_num_formats = num_formats > VEIN_MAX_DMABUF_FORMATS ? VEIN_MAX_DMABUF_FORMATS : num_formats;
+            uint32_t lc = linear_count > VEIN_MAX_DMABUF_FORMATS ? VEIN_MAX_DMABUF_FORMATS : linear_count;
+            if (linear_indices && lc > 0u) {
+                memcpy(d->dmabuf_linear_indices, linear_indices, lc * sizeof(uint16_t));
+                d->dmabuf_linear_count = lc;
+            } else {
+                d->dmabuf_linear_count = 0u;
+            }
         } else {
+            d->dmabuf_table_fd = -1;
+            d->dmabuf_table_size = 0u;
+            d->dmabuf_main_dev = 0u;
+            d->dmabuf_num_formats = 0u;
             d->dmabuf_linear_count = 0u;
         }
     } else {
@@ -2007,7 +2016,11 @@ uint32_t vein_wl_shm_buffer_size(uint64_t buffer_obj_id) {
 int32_t vein_wl_create_memfd_with_bytes(const uint8_t *data, size_t len) {
     if (len > 0u && !data) return -1;
     int fd = -1;
-#ifdef MFD_CLOEXEC
+    int sealable = 0;
+#ifdef MFD_ALLOW_SEALING
+    fd = memfd_create("vein-tbl", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd >= 0) sealable = 1;
+#elif defined(MFD_CLOEXEC)
     fd = memfd_create("vein-tbl", MFD_CLOEXEC);
 #endif
     if (fd < 0) {
@@ -2030,6 +2043,12 @@ int32_t vein_wl_create_memfd_with_bytes(const uint8_t *data, size_t len) {
             return -1;
         }
         off += (size_t)n;
+    }
+    if (sealable) {
+        if (fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL) < 0) {
+            close(fd);
+            return -1;
+        }
     }
     if (lseek(fd, 0, SEEK_SET) < 0) {
         close(fd);
