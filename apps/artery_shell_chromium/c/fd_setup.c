@@ -61,6 +61,21 @@ int artery_chromium_is_devtools_fd(int fd)
     return (fd == ARTERY_CDP_READ_FD || fd == ARTERY_CDP_WRITE_FD) ? 1 : 0;
 }
 
+/* Move a pipe descriptor off inherited stdio slots 0/1/2. */
+static int relocate_off_stdio(int *fd)
+{
+    if (*fd < 0 || *fd > 2) {
+        return 0;
+    }
+    int moved = fcntl(*fd, F_DUPFD_CLOEXEC, ARTERY_CDP_READ_FD);
+    if (moved < 0) {
+        return -errno;
+    }
+    close(*fd);
+    *fd = moved;
+    return 0;
+}
+
 /* Relocate a WAYLAND_SOCKET descriptor sitting on fd 3 or 4 to >= 5, clear
  * FD_CLOEXEC on the duplicate so libwayland inherits it, and mark the original
  * close-on-exec so Chromium does not inherit a duplicate socket.
@@ -149,9 +164,24 @@ int artery_chromium_spawn(
         return rc;
     }
 
+    /* If inherited stdio was closed, pipe()/pipe2() may have reused fds 0/1/2.
+     * Relocate those descriptors so they cannot masquerade as the child's stdio. */
+    rc = relocate_off_stdio(&to_read);
+    if (rc == 0) rc = relocate_off_stdio(&to_write);
+    if (rc == 0) rc = relocate_off_stdio(&from_read);
+    if (rc == 0) rc = relocate_off_stdio(&from_write);
+    if (rc != 0) {
+        close(to_read);
+        close(to_write);
+        close(from_read);
+        close(from_write);
+        return rc;
+    }
+
     int moved_wayland = -1;
     char *wayland_entry = NULL;
     char **child_envp = NULL;
+    int orig_wayland_fd_flags = -1;
     if (artery_chromium_is_devtools_fd(orig_wayland_fd)) {
         moved_wayland = artery_chromium_move_wayland_socket(orig_wayland_fd);
         if (moved_wayland < 0) {
@@ -207,7 +237,20 @@ int artery_chromium_spawn(
         child_envp[out_idx] = NULL;
 
         /* Prevent child from inheriting the original fd 3/4 socket too. */
-        (void)fcntl(orig_wayland_fd, F_SETFD, FD_CLOEXEC);
+        orig_wayland_fd_flags = fcntl(orig_wayland_fd, F_GETFD);
+        if (orig_wayland_fd_flags < 0 ||
+            ((orig_wayland_fd_flags & FD_CLOEXEC) == 0 &&
+             fcntl(orig_wayland_fd, F_SETFD, orig_wayland_fd_flags | FD_CLOEXEC) != 0)) {
+            int saved = errno;
+            free(wayland_entry);
+            free(child_envp);
+            close(moved_wayland);
+            close(to_read);
+            close(to_write);
+            close(from_read);
+            close(from_write);
+            return -saved;
+        }
     }
 
     pid_t pid = fork();
@@ -217,6 +260,10 @@ int artery_chromium_spawn(
         free(child_envp);
         if (moved_wayland >= 0) {
             close(moved_wayland);
+            if (orig_wayland_fd_flags >= 0) {
+                /* Restore the caller's descriptor flags when no child was created. */
+                (void)fcntl(orig_wayland_fd, F_SETFD, orig_wayland_fd_flags);
+            }
         }
         close(to_read);
         close(to_write);
@@ -253,6 +300,9 @@ int artery_chromium_spawn(
 int artery_chromium_write_cdp(int write_fd, const uint8_t *buf, size_t len)
 {
     if (write_fd < 0 || (buf == NULL && len > 0)) {
+        return -EINVAL;
+    }
+    if (len > 0 && memchr(buf, '\0', len) != NULL) {
         return -EINVAL;
     }
     size_t done = 0;
@@ -315,7 +365,10 @@ int artery_chromium_stop(int32_t pid, int write_fd, int read_fd, int grace_ms)
     int wait_ms = grace_ms > 0 ? grace_ms : 3000;
     int waited = 0;
     while (waited < wait_ms) {
-        pid_t r = waitpid((pid_t)pid, &status, WNOHANG);
+        pid_t r;
+        do {
+            r = waitpid((pid_t)pid, &status, WNOHANG);
+        } while (r < 0 && errno == EINTR);
         if (r == (pid_t)pid) {
             return status;
         }
@@ -323,18 +376,36 @@ int artery_chromium_stop(int32_t pid, int write_fd, int read_fd, int grace_ms)
             return -errno;
         }
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 100 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
+        struct timespec rem;
+        while (nanosleep(&ts, &rem) != 0) {
+            if (errno != EINTR) {
+                break;
+            }
+            ts = rem;
+        }
         waited += 100;
     }
-    kill((pid_t)pid, SIGKILL);
-    (void)waitpid((pid_t)pid, &status, 0);
-    return status;
+    if (kill((pid_t)pid, SIGKILL) != 0 && errno != ESRCH) {
+        return -errno;
+    }
+    for (;;) {
+        pid_t r = waitpid((pid_t)pid, &status, 0);
+        if (r == (pid_t)pid) {
+            return status;
+        }
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r < 0) {
+            return -errno;
+        }
+    }
 }
 
 /* Parse WAYLAND_SOCKET string into a non-negative fd, or -1 if unset/invalid. */
 int artery_chromium_parse_wayland_fd(const char *env_val)
 {
-    if (env_val == NULL || env_val[0] == '\0') {
+    if (env_val == NULL || env_val[0] < '0' || env_val[0] > '9') {
         return -1;
     }
     char *end = NULL;
@@ -438,8 +509,12 @@ int artery_chromium_poll_two(int fd_a, int fd_b, int timeout_ms)
     pfds[1].fd = fd_b;
     pfds[1].events = POLLIN;
     pfds[1].revents = 0;
-    int r = poll(pfds, 2, timeout_ms);
-    if (r <= 0) return 0;
+    int r;
+    do {
+        r = poll(pfds, 2, timeout_ms);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) return -errno;
+    if (r == 0) return 0;
     int mask = 0;
     if (pfds[0].revents & POLLIN) mask |= 1;
     if (pfds[1].revents & POLLIN) mask |= 2;

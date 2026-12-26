@@ -112,13 +112,27 @@ int artery_bridge_connect(const char *path)
         return -saved;
     }
 #endif
-    int conn_rc;
+    int rc;
     do {
-        conn_rc = connect(fd, (const struct sockaddr *)&addr, sizeof(addr));
-    } while (conn_rc != 0 && errno == EINTR);
-    if (conn_rc != 0) {
-        if (errno != EINPROGRESS && errno != EAGAIN && errno != EALREADY) {
-            int saved = errno;
+        rc = connect(fd, (const struct sockaddr *)&addr, sizeof(addr));
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        int saved = errno;
+        if (saved == EINPROGRESS) {
+            /* Non-blocking connect must be confirmed via SO_ERROR; AF_UNIX
+             * EAGAIN (backlog full) is a hard failure, not a pending connect. */
+            int so_error = 0;
+            socklen_t so_len = sizeof(so_error);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &so_len) != 0) {
+                int opt_err = errno;
+                close(fd);
+                return -opt_err;
+            }
+            if (so_error != 0) {
+                close(fd);
+                return -so_error;
+            }
+        } else {
             close(fd);
             return -saved;
         }
@@ -141,9 +155,12 @@ int64_t artery_bridge_write_batch(int fd, const uint8_t *buf, size_t len)
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif
-    ssize_t n = send(fd, buf, chunk, flags);
+    ssize_t n;
+    do {
+        n = send(fd, buf, chunk, flags);
+    } while (n < 0 && errno == EINTR);
     if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
             return 0;
         }
         return -errno;
@@ -156,7 +173,7 @@ int64_t artery_bridge_write_batch(int fd, const uint8_t *buf, size_t len)
  * ARTERY_LINE_AGAIN (-11 encoded? wait: use explicit out_status). */
 int artery_bridge_read_chunk(int fd, uint8_t *buf, size_t cap, size_t *out_n)
 {
-    if (fd < 0 || buf == NULL || out_n == NULL) {
+    if (fd < 0 || buf == NULL || cap == 0 || out_n == NULL) {
         return ARTERY_LINE_ERR;
     }
     *out_n = 0;
@@ -194,13 +211,10 @@ int artery_bridge_poll_fd(int fd, int want_events, int timeout_ms)
     }
     int rc = poll(&pfd, 1, timeout_ms);
     if (rc < 0) {
-        if (errno == EINTR) {
-            return 0;
-        }
         return -errno;
     }
     int out = 0;
-    if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+    if ((want_events & 1) && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
         out |= 1;
     }
     if (pfd.revents & POLLOUT) {
