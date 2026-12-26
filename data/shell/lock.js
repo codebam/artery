@@ -108,8 +108,8 @@ function applySessionLock(generation, canAuthenticate) {
     'lock-transparent', typeof lockTransparent !== 'undefined' && lockTransparent);
   renderLockScreen();
   if (typeof syncExtensionOverlays === 'function') syncExtensionOverlays();
-  /* The lock clock is minute-precision, and a session with no bar clock and
-     no calendar would otherwise have no reason to keep the one tick armed. */
+  /* The lock clock is minute-precision, and a session with no bar clock
+     would otherwise have no reason to keep the one tick armed. */
   armClockTick();
   lockAnnounceDrawn(generation);
 }
@@ -133,8 +133,8 @@ function applySessionUnlock() {
   document.documentElement?.classList?.remove('locked');
   document.documentElement?.classList?.remove('lock-transparent');
   if (typeof syncExtensionOverlays === 'function') syncExtensionOverlays();
-  /* The lock's claim on the tick is over; a visible bar clock (or an open
-     calendar) takes it back if it needs one. */
+  /* The lock's claim on the tick is over; a visible bar clock takes it back
+     if it needs one. */
   armClockTick();
   /* Re-measure and re-sync the desktop now that the lock screen is down:
      anything laid out or suppressed while locked — floating bar overlays,

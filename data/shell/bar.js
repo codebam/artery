@@ -1149,7 +1149,7 @@ function moduleTitle(name) {
   switch (name) {
     case 'tray': return '';
     case 'dnd': return 'do not disturb';
-    case 'clock': return 'calendar';
+    case 'clock': return 'clock';
     case 'net': return 'network';
     case 'disk': return 'free on /';
     case 'cpu': return 'cpu';
@@ -1195,17 +1195,7 @@ function wireWidget(el) {
   el.addEventListener('click', (e) => {
     const w = el._widget;
     if (!w) {
-      /* A module rather than a widget. Only one of them answers a click: the
-         clock, which opens the calendar under itself. Stopped here so the
-         document's own listener — which closes every picker — does not close
-         the one this just opened. */
-      if (el._module === 'clock') {
-        /* The element is handed over so the panel hangs off the clock that was
-           pressed, which on a two-monitor desk is not the same as the first
-           one the shell knows about. */
-        e.stopPropagation?.();
-        toggleCalendar(el);
-      }
+      /* A module rather than a widget; none of them answers a click. */
       return;
     }
     if (w.type === 'mpris') {
@@ -2022,15 +2012,11 @@ function renderBarsModules() {
   for (const name of outputs.keys()) renderBarModules(name);
 }
 
-/* The clock's text is clockText() in calendar.js, with the calendar it opens:
- * the module and the grid have to agree about the locale, so they are decided
- * in one place rather than in two that could drift.
+/* The clock's text is clockText() in calendar.js.
  *
- * The tick redraws the clock, the lock screen and the calendar's "today", and
- * nothing else. It is no longer a one-second interval: armClockTick below aims
- * it at the next boundary the displayed format can actually change at, so a
- * minute clock costs one wake a minute while a format that shows seconds still
- * ticks every second.
+ * The tick redraws the clock and the lock screen, and nothing else. It is no
+ * longer a one-second interval: armClockTick below aims it at the next minute
+ * boundary, so an idle minute clock costs one wake a minute.
  *
  * It used to call renderBars(), which is not cheap: the chrome half rebuilds
  * the workspace buttons and the taskbar with replaceChildren(), allocating
@@ -2052,11 +2038,6 @@ function renderClocks() {
     if (text === null) text = clockTextCached(new Date());
     if (el.textContent !== text) el.textContent = text;
   }
-  /* And the calendar under it, if one is open, which almost always does
-     nothing — see refreshCalendarDay in calendar.js for the one moment a day
-     it does something. The tick is where midnight has to be noticed, and
-     toggleCalendar arms the timer for it while a calendar is up. */
-  refreshCalendarDay();
 }
 
 /* Whether an output's bar is actually on screen: neither toggled off nor
@@ -2089,40 +2070,21 @@ function nextClockBoundary(now, unit) {
   return (Math.floor(now / unit) + 1) * unit;
 }
 
-/* Local midnight, when the open calendar's "today" can stop being true. Local
- * for the same reason calendarDayKey is. */
-function nextCalendarMidnight(now) {
-  const date = new Date(now);
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1)
-    .getTime();
-}
-
-function earliestBoundary(a, b) {
-  return a === null || b < a ? b : a;
-}
-
 /* The next moment the shell's one periodic tick has anything to do, or null
- * when it does not: a visible bar clock (a second boundary when the format
- * shows seconds, a minute otherwise), a minute while the lock screen is up —
- * its clock is minute-precision — and local midnight while the calendar is
- * open, so refreshCalendarDay can notice the day change. */
+ * when it does not: the next minute for a visible bar clock or the lock
+ * screen, both minute-precision. */
 function nextClockTickAt(now = Date.now()) {
-  let at = null;
-  if (anyBarClockOnScreen()) {
-    at = nextClockBoundary(now, clockShowsSeconds() ? 1000 : 60000);
-  }
-  if (lockIsUp()) at = earliestBoundary(at, nextClockBoundary(now, 60000));
-  if (calendarOpen) at = earliestBoundary(at, nextCalendarMidnight(now));
-  return at;
+  if (!anyBarClockOnScreen() && !lockIsUp()) return null;
+  return nextClockBoundary(now, 60000);
 }
 
 let clockTickTimer = null;
 let clockTickAt = 0;
 
-/* Arm the one clock/lock/calendar tick at the earliest boundary actually
- * needed, and clear it when nothing needs it. Called from every bar layout
- * render (a reveal or a hide is an edge the timer has to follow), from config
- * changes, from the lock screen and from the calendar opening or closing.
+/* Arm the one clock/lock tick at the earliest boundary actually needed, and
+ * clear it when nothing needs it. Called from every bar layout render (a
+ * reveal or a hide is an edge the timer has to follow), from config changes
+ * and from the lock screen.
  *
  * Keeping a timer already aimed at the same boundary is what makes it safe to
  * call from a render pass: a status sample must not reset the pending timer. */

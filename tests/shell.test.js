@@ -357,10 +357,6 @@ const launcherEl = new El('div');
    behind is only visible if the element the shell drew into is the one the
    test reads back. */
 const notificationCentreEl = new El('div');
-/* And the calendar under the clock, for the same reason again: which month it
-   is showing and which day is marked are only visible if the element the shell
-   drew into is the one the test reads back. */
-const calendarEl = new El('div');
 /* And the lock screen, on the same terms: whether it is up, what it says and
    what it sends are only visible if the element the shell drew into is the one
    the test reads back. */
@@ -408,7 +404,7 @@ Object.defineProperty(documentElement, 'offsetWidth', {
 for (const root of [
   documentElement, headEl, outputsEl, screencastEl, notificationsEl,
   trayMenuEl, clipboardEl, launcherEl, notificationCentreEl,
-  calendarEl, lockEl, wallpaperMediaEl,
+  lockEl, wallpaperMediaEl,
 ]) {
   root._connected = true;
 }
@@ -428,7 +424,6 @@ global.document = {
     clipboard: clipboardEl,
     launcher: launcherEl,
     'notification-centre': notificationCentreEl,
-    calendar: calendarEl,
     lock: lockEl,
     'wallpaper-media': wallpaperMediaEl,
     'desktop-template': desktopTemplate,
@@ -683,22 +678,11 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' get notificationDndForTest() { return notificationDndManual; },'
   + ' batteryTimeRemainingForTest: typeof batteryTimeRemaining !== "undefined" ? batteryTimeRemaining : undefined,'
   + ' get dndAnnouncerForTest() { return dndAnnouncerEl; },'
-  /* The calendar's element, and the two pure functions under the clock: what
-     the module says for a given moment, and which day the locale starts its
-     week on. Both are answers a test can state exactly, which nothing else the
-     bar draws is — the rest of it is a number the compositor sampled. */
-  + ' get calendarEl() { return calendarEl; },'
+  /* The clock's text for a given moment and config, which is a pure function
+     of the two and the one part of the bar a test can state exactly. */
   + ' statusOsdForTest: () => ({ timer: statusOsdTimer, output: statusOsdOutput }),'
   + ' clockTextForTest: clockText,'
   + ' applyClockForTest: applyClock,'
-  + ' calendarFirstDayForTest: calendarFirstDay,'
-  /* The two exception lists behind the week start, so a test can pin them
-     against the engine's own `getWeekInfo()` — the path a full engine takes
-     and this table is never consulted for. Two paths that never meet at run
-     time are exactly the pair that drifts. */
-  + ' calendarWeekdaySetsForTest: { sunday: CALENDAR_SUNDAY_FIRST,'
-  + '   saturday: CALENDAR_SATURDAY_FIRST },'
-  + ' calendarGridForTest: calendarGrid,'
   + ' scrollOffsetsForTest: scrollOffsets,'
   + ' get lockEl() { return lockEl; },'
   + ' applySessionLock: typeof applySessionLock !== "undefined" ? applySessionLock : undefined,'
@@ -2306,7 +2290,7 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     age(0) === '');
 }
 
-/* The clock's format, and the calendar under it.
+/* The clock's format.
  *
  * The formatting is the one part of the bar that is a pure function of a
  * moment and a config: everything else the bar draws is a number the
@@ -2367,200 +2351,34 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     && /PM/i.test(clockOf({ locale: 'en-US' }, when)));
 
   /* A tag Intl cannot parse throws a RangeError, and this runs from a timer
-     once a second: unguarded, one bad character in a config file is a clock
+     once a minute: unguarded, one bad character in a config file is a clock
      that stops and takes every output after the first with it. */
   const nonsense = clockOf({ locale: 'not a tag!' }, when);
   check('a language tag the engine cannot parse still draws a clock',
     nonsense.startsWith('󰥔 ') && nonsense.includes('22'));
 
-  /* The format string. A template is the whole module — no glyph is added,
-     because adding one would leave no way to ask for a clock without it. */
-  check('a format string is expanded, and expanded exactly',
-    clockOf({ locale: 'de-DE', format: '%Y-%m-%d %H:%M:%S' }, when)
-      === '2026-08-22 14:05:09');
-  check('and it is the whole module: no glyph nobody asked for',
-    !clockOf({ format: '%H:%M' }, when).includes('󰥔'));
-  check('%I and %p are the twelve-hour pair',
-    /^02:05 PM$/.test(clockOf({ locale: 'en-US', format: '%I:%M %p' }, when)));
-  check('%e and %k pad with spaces where %d and %H pad with zeroes',
-    clockOf({ format: '%e|%d' }, new Date(2026, 7, 3, 4, 5)) === ' 3|03'
-    && clockOf({ format: '%k|%H' }, new Date(2026, 7, 3, 4, 5)) === ' 4|04');
-  check('%F, %T and %j are the compounds they are everywhere else',
-    clockOf({ format: '%F %T %j' }, when) === '2026-08-22 14:05:09 234');
-  if (hasGerman) {
-    check('the named conversions come from the locale, not from a table here',
-      clockOf({ locale: 'de-DE', format: '%A %B' }, when) === 'Samstag August');
-  }
-  check('a percent is a percent and an unknown conversion is left to be seen',
-    clockOf({ format: '100%% %Q' }, when) === '100% %Q');
-
-  /* Which day the week starts on is the locale's, not this file's: en-US and
-     en-GB are the same language and disagree about it, so nothing short of
-     asking about the region can be right. */
-  shell.applyClockForTest({ locale: 'en-US' });
-  check('a US week starts on Sunday', shell.calendarFirstDayForTest() === 0);
-  shell.applyClockForTest({ locale: 'en-GB' });
-  check('and a British one on Monday, in the same language',
-    shell.calendarFirstDayForTest() === 1);
-  shell.applyClockForTest({ locale: 'de-DE' });
-  check('as does a German one', shell.calendarFirstDayForTest() === 1);
-  shell.applyClockForTest({ locale: 'ar-EG' });
-  check('and a week can start on a Saturday, which two answers cannot say',
-    shell.calendarFirstDayForTest() === 6);
-
-  /* The table behind all of that, for the engine with no `Intl.Locale` to ask:
-     three answers, not two, and the language subtag is not a region — "en"
-     uppercased is a two-letter string, and reading it as one is how en-US came
-     back as Monday. */
-  check('the fallback table knows the three answers apart',
-    calendarFirstDayOfRegion('US') === 0
-    && calendarFirstDayOfRegion('EG') === 6
-    && calendarFirstDayOfRegion('FR') === 1
-    && calendarFirstDayOfRegion('EN') === 1);
-
-  /* --- the grid ------------------------------------------------------- */
-
-  /* On a locale whose digits and month names this file can compare with, since
-     what the checks below are about is the grid rather than the names in it —
-     the names are the section above. */
-  shell.applyClockForTest({ locale: 'en-GB' });
-
-  const calendar = () => shell.calendarEl;
-  const panel = () => calendar().children[0];
-  const cells = () => panel()?.children[1]?.children ?? [];
-  const dayCells = () => [...cells()].filter((el) => el._classes.has('calendar-day'));
-  const weekdayCells = () =>
-    [...cells()].filter((el) => el._classes.has('calendar-weekday'));
-  const title = () => panel()?.children[0]?.children[1]?.textContent;
-  const arrow = (i) => panel().children[0].children[i];
-  const todayButton = () => panel().children[2].children[0];
-  const clickEl = (el) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  const fire = (type) => (documentListeners[type] ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  const overlayRects = (from) => sent.slice(from)
-    .filter((m) => m.type === 'shell.overlay').at(-1)?.rects ?? null;
-
-  const host = shell.outputs.get(shell.activeOutput);
-  const clockEl = host.modules.clock;
-  /* Where a clock really sits: the right-hand end of the bar. The stub answers
-     every measurement with the whole screen otherwise, which would make the
-     clamp below untestable — a panel hanging off a 1920-wide clock is a panel
-     hanging off nothing in particular. */
-  clockEl.__rect = { left: 1700, top: 4, width: 120, height: 24 };
-
-  let before = sent.length;
-  clickEl(clockEl);
-  check('clicking the clock opens the calendar', calendar().hidden === false);
-  check('and the keyboard lands on its first control, the previous-month arrow',
-    arrow(0)._focused === true);
-  check('under the clock that was clicked, not over the middle of the desk',
-    calendar().style.top === '32px' && calendar().style.left === '1641px');
-  check('and the compositor is told where it is, or it is behind the windows',
-    (overlayRects(before) ?? []).length > 0);
-
-  check('a week of headings and six weeks of days, always the same six',
-    weekdayCells().length === 7 && dayCells().length === 42);
-  check('the week starts on the day the locale starts it on',
-    weekdayCells()[0].textContent === calendarWeekdayName(calendarFirstDay()));
-  const today = new Date();
-  const marked = dayCells().filter((el) => el._classes.has('today'));
-  check('exactly one day is marked as today',
-    marked.length === 1 && marked[0].textContent === String(today.getDate()));
-  check('and it is a day of this month rather than a neighbour\'s',
-    !marked[0]._classes.has('adjacent'));
-  check('the days either side of the month are drawn, dimmed',
-    dayCells().some((el) => el._classes.has('adjacent')));
-
-  const thisMonth = title();
-  clickEl(arrow(2));
-  check('the next arrow steps the month', title() !== thisMonth);
-  check('and nothing is marked on a month that does not hold today',
-    dayCells().filter((el) => el._classes.has('today')).length === 0);
-  /* Pin a month-end date (30 Nov 2026, a Monday) that appears as a leading
-     adjacent day in December 2026's six-week grid, so the spillover case is
-     exercised every day of the year rather than only at month boundaries. */
-  const decGrid = shell.calendarGridForTest({ year: 2026, month: 11 }, new Date(2026, 10, 30));
-  const decDays = decGrid.children.filter((el) => el._classes.has('calendar-day'));
-  check('a month-end day shown in the next month\'s leading week is adjacent, never today',
-    decDays.some((el) => el._classes.has('adjacent') && el.textContent === '30')
-    && decDays.filter((el) => el._classes.has('today')).length === 0);
-  check('with the panel still where it was: paging must not move it',
-    calendar().style.top === '32px' && calendar().style.left === '1641px');
-
-  clickEl(arrow(0));
-  check('and the previous arrow steps back to it', title() === thisMonth);
-
-  /* Twelve steps forward is a year, which is the arithmetic that goes wrong
-     when a month is stepped by adding one to a number rather than by asking
-     Date for the answer. */
-  for (let i = 0; i < 12; i++) clickEl(arrow(2));
-  check('a year forward is the same month again, in a different year',
-    title() !== thisMonth
-    && title().replace(/\d+/, '') === thisMonth.replace(/\d+/, ''));
-  clickEl(todayButton());
-  check('and today\'s date, which is also the way back, is the way back',
-    title() === thisMonth
-    && dayCells().filter((el) => el._classes.has('today')).length === 1);
-
-  before = sent.length;
-  clickEl(clockEl);
-  check('clicking the clock again takes it down', calendar().hidden === true);
-  check('and the rectangle over the windows goes with it',
-    (overlayRects(before) ?? []).length === 0);
-
-  clickEl(clockEl);
-  fire('click');
-  check('a click that missed the calendar takes it down too',
-    calendar().hidden === true);
-
-  clickEl(clockEl);
-  clickEl(panel());
-  check('but a click on the calendar itself does not: it is mostly text',
-    calendar().hidden === false);
-  fire('click');
-
-  /* Reopening starts on today rather than where it was left, which is the
-     difference between a glance and something that has to be read. */
-  clickEl(clockEl);
-  clickEl(arrow(2));
-  clickEl(clockEl);
-  clickEl(clockEl);
-  check('and it always reopens on this month, not on the one paged to',
-    title() === thisMonth);
-  fire('click');
-
-  /* The keyboard's way in, for a desk with no pointer on the bar — the same
-     pair the calendar has with the clock. */
-  emit({ type: 'shell.command', command: 'calendar', args: [] });
-  check('the shell verb opens it as well', calendar().hidden === false);
-  emit({ type: 'shell.command', command: 'calendar', args: [] });
-  check('and closes it again', calendar().hidden === true);
-
-  /* And the bar going away takes it with it. Under `bar: auto` that happens a
-     second after it was opened — the bar is only up while Mod4 is held — and a
-     dropdown pointing at a bar nobody can see is a rectangle the compositor
-     goes on drawing over the windows. Driven here with the per-output toggle,
-     which is the same relayout by a different route. */
-  clickEl(clockEl);
-  emit({ type: 'shell.command', command: 'bar.toggle', args: [] });
-  check('hiding the bar takes the calendar hanging off it down',
-    calendar().hidden === true);
-  emit({ type: 'shell.command', command: 'bar.toggle', args: [] });
-  check('and the bar comes back without it', calendar().hidden === true);
+  /* The old strftime template is gone: a format field no longer replaces the
+     Intl shape, and no percent escapes leak into the clock. */
+  const withLegacyFormat = clockOf({
+    locale: 'de-DE', hour12: false, format: '%Y-%m-%d %H:%M:%S',
+  }, when);
+  check('a legacy format template no longer replaces the Intl clock',
+    withLegacyFormat === clockOf({ locale: 'de-DE', hour12: false }, when)
+    && !withLegacyFormat.includes('%'));
 
   /* The config path, rather than the exported function: the block has to
      survive the compositor's own message, and `clock` absent has to be the
      shipped behaviour rather than an error. */
   emit({ type: 'config', layout: mode,
-    clock: { locale: 'de-DE', hour12: false, format: '%d.%m.%Y %H:%M' } });
+    clock: { locale: 'de-DE', hour12: false } });
   check('the config message carries the clock block to the page',
-    shell.clockTextForTest(when) === '22.08.2026 14:05');
+    shell.clockTextForTest(when).includes('14:05')
+    && !/[AP]M/.test(shell.clockTextForTest(when)));
   emit({ type: 'config', layout: mode });
   check('and a config without one goes back to the shipped shape',
     shell.clockTextForTest(when).startsWith('󰥔 '));
 
-  delete clockEl.__rect;
+  shell.applyClockForTest(null);
 }
 
 /* --- W3E-04: duplicate Config reply does no rebuild/work ----------------
@@ -2568,15 +2386,12 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
  * An output.layout sends view.query, whose Config reply usually repeats the
  * previous Config verbatim. That echo used to run the whole apply pipeline:
  * write every theme/motion/gap/border root property again, clear the clock
- * formatter cache and rebuild an open calendar, re-run extension pipelines and
- * re-filter the keymap. Here the reply is fed the same object shape twice after
- * an identical output.layout and the observable work is counted.
+ * formatter cache, re-run extension pipelines and re-filter the keymap. Here
+ * the reply is fed the same object shape twice after an identical
+ * output.layout and the observable work is counted.
  * --------------------------------------------------------------------- */
 {
   const shell = globalThis.__shell;
-  const calendar = () => shell.calendarEl;
-  const host = shell.outputs.get(shell.activeOutput);
-  const clockEl = host?.modules?.clock;
   const baseInfo = {
     name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
     usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
@@ -2592,11 +2407,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     binds: [{ chord: 'Mod4+Return', action: 'shell.launcher' }],
   };
   emit(cfg);
-  const clickEl = (el) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  clickEl(clockEl);
-  const panelNode = calendar().children[0];
-  const openBefore = calendar().hidden === false && panelNode !== undefined;
 
   /* The same output.layout the compositor sends when a layer surface changes:
      it sets up the identical view.query reply that follows. */
@@ -2632,16 +2442,13 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
 
   check('a duplicate Config still replaces shellConfig',
     shell.shellConfigForTest === dupCfg);
-  check('a duplicate Config does not rebuild an open calendar',
-    openBefore && calendar().hidden === false && calendar().children[0] === panelNode);
   check('a duplicate Config writes no root style properties',
     styleWrites === 0, `writes=${styleWrites}`);
   check('a duplicate Config does not clear the clock formatter cache or redraw clocks',
     formatterBuilds === 0, `formatters=${formatterBuilds}`);
 
-  /* Put the desktop back: close the calendar and restore the shipped config
-     and root properties so the sections after this one start clean. */
-  clickEl(clockEl);
+  /* Put the desktop back: restore the shipped config and root properties so
+     the sections after this one start clean. */
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
   for (const property of [
     '--bg', '--fg', '--gap', '--gap-outer', '--window-radius', '--window-border',
@@ -2650,201 +2457,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   ]) {
     documentElement.style.removeProperty(property);
   }
-}
-
-/* The grid, month by month and locale by locale.
- *
- * What is above is structural — one heading row and six rows of seven — and
- * its one assertion about the headings compares the shell's grid with the
- * shell's own `calendarWeekdayName(firstDay)`, which is the shell agreeing
- * with itself. Everything below computes both answers independently: which
- * weekday a date falls on comes from `Date.getDay()`, and what the locale
- * calls that weekday comes from the engine's own `Intl` data. A grid whose
- * columns started on one day while its headings named another fails here
- * whatever the code believed, and so does one that drew the same month under
- * two locales that start their week on different days.
- *
- * The months are the ones that go wrong: December 2026 and January 2027 are
- * the two sides of a year boundary, so one trails a week into the new year and
- * the other leads out of the old one; February 2028 is the leap one and
- * February 2025 the short one; November 2026 opens on a Sunday, which is a
- * whole leading week for a Monday-first desk and none at all for a
- * Sunday-first one, and June 2026 opens on a Monday, the mirror image; and
- * December 2026 is drawn under all three week starts, because CLDR has three
- * answers and a calendar that can only say two is wrong for a Saturday-first
- * desk every week of the year.
- */
-{
-  const shell = globalThis.__shell;
-  /* 7 January 2024 was a Sunday, so this is `day` counted from Sunday. */
-  const weekdayName = (locale, day) =>
-    new Intl.DateTimeFormat(locale, { weekday: 'short' })
-      .format(new Date(2024, 0, 7 + day));
-
-  /* The grid as the shell draws it, next to the arithmetic that says what each
-     cell ought to hold. Nothing below reads a number back out of the shell:
-     `lead` is how far the first of the month is from the week's first day, and
-     the dates are that distance walked back from the first and then forward. */
-  const gridOf = (locale, view) => {
-    shell.applyClockForTest({ locale });
-    const grid = shell.calendarGridForTest(view, new Date(2026, 11, 12));
-    const headings = grid.children
-      .filter((el) => el._classes.has('calendar-weekday'));
-    const days = grid.children.filter((el) => el._classes.has('calendar-day'));
-    const first = shell.calendarFirstDayForTest();
-    const lead = (new Date(view.year, view.month, 1).getDay() - first + 7) % 7;
-    const inMonth = new Date(view.year, view.month + 1, 0).getDate();
-    const dateAt = (i) => new Date(view.year, view.month, 1 - lead + i);
-    return {
-      headings, days, first, lead, inMonth, dateAt,
-      numbers: days.map((el) => el.textContent),
-      plain: days.filter((el) => !el._classes.has('adjacent')),
-    };
-  };
-
-  /* `lead` and `trail` are the first and last rows as they will be drawn, so
-     the literal a reader checks by hand is the literal in the file. */
-  const cases = [
-    { locale: 'en-US', view: { year: 2026, month: 11 }, first: 0,
-      lead: '29 30 1 2 3 4 5', trail: '3 4 5 6 7 8 9' },
-    { locale: 'en-GB', view: { year: 2026, month: 11 }, first: 1,
-      lead: '30 1 2 3 4 5 6', trail: '4 5 6 7 8 9 10' },
-    { locale: 'en-US', view: { year: 2027, month: 0 }, first: 0,
-      lead: '27 28 29 30 31 1 2', trail: '31 1 2 3 4 5 6' },
-    { locale: 'en-GB', view: { year: 2027, month: 0 }, first: 1,
-      lead: '28 29 30 31 1 2 3', trail: '1 2 3 4 5 6 7' },
-    /* The third answer: a week that starts on Saturday, which a
-       Sunday-or-Monday flag could not express. */
-    { locale: 'ar-EG', view: { year: 2026, month: 11 }, first: 6,
-      lead: '28 29 30 1 2 3 4', trail: '2 3 4 5 6 7 8' },
-    { locale: 'ar-EG', view: { year: 2027, month: 0 }, first: 6,
-      lead: '26 27 28 29 30 31 1', trail: '30 31 1 2 3 4 5' },
-    /* A month opening on the week's own first day has no leading week; the
-       same month under the other week start has six leading days, and the one
-       before it a whole seven. */
-    { locale: 'en-GB', view: { year: 2026, month: 5 }, first: 1,
-      lead: '1 2 3 4 5 6 7', trail: '6 7 8 9 10 11 12' },
-    { locale: 'en-US', view: { year: 2026, month: 5 }, first: 0,
-      lead: '31 1 2 3 4 5 6', trail: '5 6 7 8 9 10 11' },
-    { locale: 'en-GB', view: { year: 2026, month: 10 }, first: 1,
-      lead: '26 27 28 29 30 31 1', trail: '30 1 2 3 4 5 6' },
-    /* February, long and short. */
-    { locale: 'en-GB', view: { year: 2028, month: 1 }, first: 1,
-      lead: '31 1 2 3 4 5 6', trail: '6 7 8 9 10 11 12' },
-    { locale: 'en-US', view: { year: 2025, month: 1 }, first: 0,
-      lead: '26 27 28 29 30 31 1', trail: '2 3 4 5 6 7 8' },
-  ];
-
-  for (const c of cases) {
-    const tag = `${c.locale} ${c.view.year}`
-      + `-${String(c.view.month + 1).padStart(2, '0')}`;
-    const g = gridOf(c.locale, c.view);
-
-    check(`${tag}: the week starts where the locale starts it`,
-      g.first === c.first);
-    check(`${tag}: seven headings over six weeks of seven`,
-      g.headings.length === 7 && g.days.length === 42);
-    check(`${tag}: the leading week is ${c.lead}`,
-      g.numbers.slice(0, 7).join(' ') === c.lead);
-    check(`${tag}: the trailing week is ${c.trail}`,
-      g.numbers.slice(35).join(' ') === c.trail);
-    /* The one assertion that matters: the heading over a column is the name of
-       the weekday of the dates in it, month after month. */
-    check(`${tag}: every heading names the weekday of the column under it`,
-      g.days.every((el, i) => g.headings[i % 7].textContent
-        === weekdayName(c.locale, g.dateAt(i).getDay())));
-    check(`${tag}: every cell is the day it should be`,
-      g.days.every((el, i) => el.textContent === String(g.dateAt(i).getDate())));
-    check(`${tag}: exactly the month's own days are unmarked, after ${g.lead}`,
-      g.plain.length === g.inMonth
-      && g.days.filter((el) => el._classes.has('adjacent')).length
-        === 42 - g.inMonth
-      && !g.days[g.lead]._classes.has('adjacent')
-      && (g.lead === 0 || g.days[g.lead - 1]._classes.has('adjacent')));
-    check(`${tag}: and the grid runs from the week's first day to its last`,
-      g.dateAt(0).getDay() === c.first
-      && g.dateAt(41).getDay() === (c.first + 6) % 7);
-  }
-
-  /* The leap February is the month a grid built off "twenty-eight days" loses
-     a day from, and the short one is where a grid built off "twenty-nine"
-     invents one. */
-  const leap = gridOf('en-GB', { year: 2028, month: 1 });
-  check('February 2028 is drawn with its twenty-ninth day',
-    leap.plain.length === 29 && leap.numbers.includes('29'));
-  const short = gridOf('en-US', { year: 2025, month: 1 });
-  check('and February 2025 with twenty-eight, none of them a 29th',
-    short.plain.length === 28 && !short.plain.some((el) => el.textContent === '29'));
-
-  /* The table behind the week start, for an engine with no `Intl.Locale`.
-   *
-   * Nothing at run time compares it with the engine's own data, because on a
-   * full engine the table is never reached — which is exactly how the two
-   * paths drift into disagreeing and leave the same locale on two builds of
-   * the shell drawing two different weeks. Pinned here region by region
-   * against `getWeekInfo()`, which is CLDR's answer, so a failure means CLDR
-   * has moved and the table has to follow it. */
-  const weekStartOf = (region) => {
-    try {
-      const locale = new Intl.Locale(`und-${region}`);
-      const info = typeof locale.getWeekInfo === 'function'
-        ? locale.getWeekInfo() : locale.weekInfo;
-      return info && Number.isFinite(info.firstDay) ? info.firstDay % 7 : null;
-    } catch (e) {
-      return null;
-    }
-  };
-  const sets = shell.calendarWeekdaySetsForTest;
-  const offenders = (set, want) => [...set].filter((region) => {
-    const start = weekStartOf(region);
-    return start !== null && start !== want;
-  });
-  if (weekStartOf('US') === 0) {
-    const sundayWrong = offenders(sets.sunday, 0);
-    const saturdayWrong = offenders(sets.saturday, 6);
-    check('every region the fallback calls Sunday-first starts on Sunday'
-      + (sundayWrong.length ? ` (${sundayWrong.join(', ')})` : ''),
-      sundayWrong.length === 0);
-    check('and every Saturday-first one starts on Saturday'
-      + (saturdayWrong.length ? ` (${saturdayWrong.join(', ')})` : ''),
-      saturdayWrong.length === 0);
-  }
-  check('a Chinese week starts on Monday, which is what the engine says too',
-    calendarFirstDayOfRegion('CN') === 1);
-  check('and so does an Emirati one: neither starts on Sunday or Saturday',
-    calendarFirstDayOfRegion('AE') === 1);
-
-  /* And the whole path, not just the table: with `Intl.Locale` gone the week
-     start has to come out of the tag itself, and the headings still have to
-     sit over the columns they name. */
-  const realLocale = Intl.Locale;
-  try {
-    Intl.Locale = undefined;
-    shell.applyClockForTest({ locale: 'en-US' });
-    check('with no Intl.Locale at all a US tag still starts the week on Sunday',
-      shell.calendarFirstDayForTest() === 0);
-    shell.applyClockForTest({ locale: 'en-GB' });
-    check('and a British tag on Monday', shell.calendarFirstDayForTest() === 1);
-    shell.applyClockForTest({ locale: 'zh-CN' });
-    check('and a Chinese tag on Monday, as the engine\'s data would have said',
-      shell.calendarFirstDayForTest() === 1);
-    const fallbackGrid = shell.calendarGridForTest({ year: 2026, month: 11 },
-      new Date(2026, 11, 12));
-    const fallbackHeadings = fallbackGrid.children
-      .filter((el) => el._classes.has('calendar-weekday'));
-    const fallbackDays = fallbackGrid.children
-      .filter((el) => el._classes.has('calendar-day'));
-    check('and the headings still name the columns under them',
-      fallbackDays[0].textContent === '30'
-      && fallbackHeadings[0].textContent === weekdayName('zh-CN', 1));
-  } finally {
-    Intl.Locale = realLocale;
-  }
-
-  /* Every check above chose a locale; leave the harness in the shipped shape,
-     which is what the config message at the end of the section before this one
-     had already done. */
-  shell.applyClockForTest(null);
 }
 
 /* Placement on a two-monitor desk. The shell is one page spanning the whole
@@ -6598,12 +6210,6 @@ if (mode === 'scrolling') {
     fn({ preventDefault() {}, deltaY: 100 }));
   check('a module (non-widget) element runs no program on click or scroll',
     execAfter().length === beforeClock);
-  /* The clock is the module that does answer a click, in the override path as
-     well as in the shipped markup: it opens the calendar under itself. Nothing
-     is spawned to do it — the date is arithmetic this page can do — which is
-     what the check above still says. */
-  check('but the clock module opens the calendar under it',
-    globalThis.__shell.calendarEl.hidden === false);
   documentListeners.click.forEach((fn) => fn({ preventDefault() {} }));
 
   emit({ type: 'config', layout: mode });
@@ -8984,16 +8590,11 @@ if (mode === 'scrolling') {
     }
 
     /* `:focus-visible` is the browser's own ring for anything reached by Tab
-       rather than by the arrow keys — the calendar's arrows and the lock
-       screen's Unlock button. It is asserted with the element in focus, which
-       is the only state it applies in: without the focus the rule matches
-       nothing and the ring could be deleted without any check noticing. */
+       rather than by the arrow keys — the lock screen's Unlock button. It is
+       asserted with the element in focus, which is the only state it applies
+       in: without the focus the rule matches nothing and the ring could be
+       deleted without any check noticing. */
     for (const [what, build] of [
-      ['a calendar arrow', () => {
-        const cal = new El('div'); cal.id = 'calendar';
-        const b = new El('button'); b.className = 'calendar-step';
-        cal.append(b); documentElement.append(cal); return b;
-      }],
       ['the lock screen Unlock button', () => {
         const lock = new El('div'); lock.id = 'lock';
         const b = new El('button'); b.className = 'lock-unlock';
@@ -9577,31 +9178,6 @@ if (mode === 'scrolling') {
 
   probe.remove();
 
-  /* The calendar hangs off the bar, so it has to be drawn over it — a dropdown
-     under the thing it drops from is a dropdown nobody can read. The other
-     half is the one the marked day depends on: `today` has to change how the
-     cell is drawn, or the one state in the grid is invisible and the whole
-     panel is a table of numbers. */
-  {
-    const dropdown = new El('div');
-    dropdown.id = 'calendar';
-    const layer = new El('div');
-    layer.className = 'bar';
-    check('the calendar is drawn over the bar it hangs from',
-      Number(sheet.value(dropdown, 'z-index'))
-        > Number(sheet.value(layer, 'z-index')));
-
-    const day = new El('span');
-    day.className = 'calendar-day';
-    const plain = snapshot(day);
-    day.className = 'calendar-day today';
-    check('and today is drawn differently from every other day',
-      snapshot(day) !== plain);
-    day.className = 'calendar-day adjacent';
-    check('as is a day belonging to the month next door',
-      snapshot(day) !== plain);
-  }
-
   /* Forced colours.
    *
    * `@media (forced-colors: active)` is where the platform takes the
@@ -9694,13 +9270,6 @@ if (mode === 'scrolling') {
         === 'CanvasText'
       && sheet.value(dividerEl, 'background-color', { hover: true })
         === '#ffffff14');
-
-    /* States drawn on a single colour: today is a Highlight fill whose text
-       defaults to the surface colour. */
-    const today = syn('calendar-day today', 'span');
-    check('and today is HighlightText on Highlight',
-      sheet.value(today, 'background-color', fc) === 'Highlight'
-      && sheet.value(today, 'color', fc) === 'HighlightText');
 
     /* The bar, the dialogs and the desktop: no gradient against the
        palette, no shadow standing in for an edge, and no picture. */
@@ -11542,7 +11111,7 @@ emit({ type: 'view.removed', id: 4 });
 
   {
     /* Unit 3 hardening: subpixel edge-snapping, -0 normalization, NaN/Infinity/i32
-     * coordinate guards across layouts/overlays/canvas/tray/calendar, and floating
+     * coordinate guards across layouts/overlays/canvas/tray, and floating
      * keepAspectRatio bounds. */
     const sh = globalThis.__shell;
 
@@ -11646,7 +11215,7 @@ emit({ type: 'view.removed', id: 4 });
       Boolean(flLayout) && flLayout.floating === true);
     emit({ type: 'view.removed', id: 1971 });
 
-    /* 3g. Unplugging second monitor closes trayMenuEl opened on it; 0 outputs closes calendar cleanly. */
+    /* 3g. Unplugging second monitor closes trayMenuEl opened on it; zero outputs is clean. */
     emit({
       type: 'output.layout',
       outputs: [
@@ -11675,11 +11244,8 @@ emit({ type: 'view.removed', id: 4 });
     check('unplugging the monitor trayMenuEl opened on closes trayMenuEl cleanly',
       trayOnDp2 && sh.trayMenuEl.hidden === true);
 
-    emit({ type: 'shell.command', command: 'calendar', args: [] });
-    const calOpened = sh.calendarEl.hidden === false;
     emit({ type: 'output.layout', outputs: [] });
-    check('zero outputs closes open calendar via closeCalendar cleanly',
-      calOpened && sh.calendarEl.hidden === true && sh.calendarEl.children.length === 0);
+    check('zero outputs leaves no stale outputs behind', sh.outputs.size === 0);
     emit({
       type: 'output.layout',
       outputs: [{
