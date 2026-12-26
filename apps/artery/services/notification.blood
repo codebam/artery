@@ -213,6 +213,8 @@ pub fn NotificationService.may_close(
         if svc.owners.get_view(id) is .Some(owner) {
             return owner == s
         }
+        // Fail closed for unknown or evicted ids when a sender is specified.
+        return false
     }
     true
 }
@@ -240,7 +242,11 @@ pub fn NotificationService.notify_at(
     let id = svc.resolve_id(replaces_id, sender)
     if sender is .Some(owner) {
         if svc.owners.len() >= MAX_OWNERS && !svc.owners.contains(id) {
-            svc.owners.clear()
+            // Bounded eviction of a single victim entry instead of wiping all owners.
+            let keys = svc.owners.keys_view()
+            if !keys.is_empty() {
+                let _ = svc.owners.remove(keys[0])
+            }
         }
         svc.owners.insert(id, owner.clone())
     }
@@ -402,6 +408,48 @@ pub fn encode_action_invoked(id: u32, action_key: str) -> artery_dbus.TlvEncoder
     enc
 }
 
+pub struct NotifyArgs {
+    pub app_name: str
+    pub replaces_id: u32
+    pub app_icon: str
+    pub summary: str
+    pub body: str
+    pub actions: Vec<str>
+    pub hints: NotificationHints
+    pub expire_timeout: i32
+}
+
+/// Decode `Notify` TLV arguments, failing with `std.Malformed` on malformed
+/// required strings, integers, action arrays, or missing `expire_timeout`.
+pub fn decode_notify_args(move data: Vec<u8>) -> NotifyArgs fails { std.Malformed } {
+    let dec = artery_dbus.TlvDecoder.new(move data)
+    let app_name = dec.read_str()?
+    let replaces_id = dec.read_u32()?
+    let app_icon = dec.read_str()?
+    let summary = dec.read_str()?
+    let body = dec.read_str()?
+    let actions: Vec<str> = []
+    let acount = dec.enter_array()?.1.to_u64()
+    for _ in 0..acount {
+        let s = dec.read_str()?
+        actions.push(move s)
+    }
+    let hints = parse_notification_hints(mut dec)
+    let expire_timeout = dec.read_i32()?
+    NotifyArgs {
+        app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout,
+    }
+}
+
+priv fn send_notify_dbus_error(
+    conn: artery_dbus.DbusConn,
+    msg: artery_dbus.DbusMessage,
+    name: str,
+    detail: str,
+) needs { artery_dbus.ArteryDbusSys, std.mem.Arena } {
+    let _ = try { let _r = conn.send_error(msg.sender, msg.serial, name, detail)?; true } catch { std.Malformed { .. } => false }
+}
+
 /// Dispatch an incoming `org.freedesktop.Notifications` method call.
 pub fn NotificationService.handle_call(
     mut svc: NotificationService,
@@ -430,7 +478,15 @@ pub fn NotificationService.handle_call(
         let id = try { dec.read_u32()? } catch { std.Malformed { .. } => 0 }
         let owner_opt = svc.owners.get_cloned(id)
         let closed = svc.close_notification(id, .Some(msg.sender.clone()))
-        if closed && owner_opt is .Some(owner) {
+        if !closed {
+            send_notify_dbus_error(
+                conn, msg,
+                "org.freedesktop.DBus.Error.AccessDenied",
+                "not authorized to close notification",
+            )
+            return .None
+        }
+        if owner_opt is .Some(owner) {
             let sig = encode_notification_closed(id, .ByRequest)
             let _ = conn.emit_signal(owner, NOTIFY_PATH, NOTIFY_IFACE, "NotificationClosed", sig)?
         }
@@ -439,35 +495,33 @@ pub fn NotificationService.handle_call(
         return .None
     }
     if msg.member == "Notify" {
-        let dec = artery_dbus.TlvDecoder.new(msg.body.clone())
-        let app_name = dec.read_str()?
-        let replaces_id = dec.read_u32()?
-        let app_icon = dec.read_str()?
-        let summary = dec.read_str()?
-        let body = dec.read_str()?
-        let actions: Vec<str> = []
-        let acount = try { dec.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
-        for _ in 0..acount.to_u64() {
-            let s = try { dec.read_str()? } catch { std.Malformed { .. } => break }
-            actions.push(s)
+        let parsed = try {
+            decode_notify_args(msg.body.clone())?
+        } catch {
+            std.Malformed { .. } => {
+                send_notify_dbus_error(
+                    conn, msg,
+                    "org.freedesktop.DBus.Error.InvalidArgs",
+                    "malformed Notify arguments",
+                )
+                return .None
+            }
         }
-        let hints = parse_notification_hints(mut dec)
-        let expire_timeout = try { dec.read_i32()? } catch { std.Malformed { .. } => -1i32 }
         let (id, sound) = svc.notify_at(
-            app_name,
-            replaces_id,
-            app_icon,
-            summary,
-            body,
-            actions.view_of(),
-            expire_timeout,
-            hints.urgency,
-            hints.sound_file,
-            hints.sound_name,
-            hints.suppress_sound,
-            hints.transient,
-            hints.image_path,
-            hints.desktop_entry,
+            parsed.app_name,
+            parsed.replaces_id,
+            parsed.app_icon,
+            parsed.summary,
+            parsed.body,
+            parsed.actions.view_of(),
+            parsed.expire_timeout,
+            parsed.hints.urgency,
+            parsed.hints.sound_file,
+            parsed.hints.sound_name,
+            parsed.hints.suppress_sound,
+            parsed.hints.transient,
+            parsed.hints.image_path,
+            parsed.hints.desktop_entry,
             .Some(msg.sender.clone()),
             0u64,
         )
