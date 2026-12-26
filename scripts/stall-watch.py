@@ -23,7 +23,7 @@ are worth more than one: the frame they share is the answer.
 Attaching needs CAP_SYS_PTRACE while kernel.yama.ptrace_scope is non-zero, and
 it is non-zero by default. It does not need root, and this script never takes
 root: the capture runs as the socket's owner in
-viewport-stall-capture@<user>.service, a template unit that adds that one
+artery-stall-capture@<user>.service, a template unit that adds that one
 capability to the ambient set and confines everything else
 (ProtectSystem=strict, PrivateTmp=yes, NoNewPrivileges=yes). This script starts
 that unit and tails what it writes. kernel.yama.ptrace_scope is not touched:
@@ -35,7 +35,7 @@ larger grant than the one backtrace needs.
     ./scripts/stall-watch.py --direct        # no unit: capture in this process,
                                              # for a host whose ptrace_scope is 0
 
-It writes /var/lib/viewport-stall-capture/<user>/stalls.txt — the unit's
+It writes /var/lib/artery-stall-capture/<user>/stalls.txt — the unit's
 StateDirectory=, owned by that user and nobody else — or --out.
 """
 import argparse
@@ -63,24 +63,25 @@ from typing import NoReturn
 GDB = "/run/current-system/sw/bin/gdb"
 
 # Sockets are accepted from the per-user runtime directory and nowhere else.
-# /tmp is world-writable, so "the newest /tmp/viewport-*.sock" is a socket any
+# /tmp is world-writable, so "the newest /tmp/artery-*.sock" is a socket any
 # local user can create: whoever does it gets to answer the protocol probe, and
 # in the old version also chose which home the root-owned capture file landed
 # in.
-SOCKET_PATH = re.compile(r"^/run/user/(?P<uid>[0-9]+)/viewport-[A-Za-z0-9._-]+\.sock$")
+SOCKET_PATH = re.compile(
+    r"^/run/user/(?P<uid>[0-9]+)/(?:artery|viewport)-[A-Za-z0-9._-]+\.sock$")
 
-UNIT = "viewport-stall-capture@%s.service"
+UNIT = "artery-stall-capture@%s.service"
 
 # The unit's StateDirectory=, minus the per-user leaf. The leaf name is the
 # user's, so two people on one host never share a capture file.
-STATE_DIR = "/var/lib/viewport-stall-capture"
+STATE_DIR = "/var/lib/artery-stall-capture"
 
 # The request channel between this launcher and the unit: the launcher writes
 # the socket, output path and threshold it validated, and the unit reads them
 # back as the same user. It has to live outside /tmp, because the unit has a
 # private /tmp, and outside the unit's read-only /home, because
 # ProtectHome=read-only makes it a reader only.
-REQUEST = "/run/user/%d/viewport-stall-capture.request.json"
+REQUEST = "/run/user/%d/artery-stall-capture.request.json"
 
 CAP_SYS_PTRACE = 19
 
@@ -139,8 +140,10 @@ def find_gdb():
 
 def find_socket(uid):
     """The newest control socket in this user's runtime directory."""
-    hits = [p for p in glob.glob("/run/user/%d/viewport-*.sock" % uid)
-            if not os.path.islink(p)]
+    hits = []
+    for pattern in ("artery-*.sock", "viewport-*.sock"):
+        hits.extend(p for p in glob.glob("/run/user/%d/%s" % (uid, pattern))
+                    if not os.path.islink(p))
     if not hits:
         return None
     hits.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0)
@@ -160,7 +163,7 @@ def check_socket(path):
     match = SOCKET_PATH.match(path)
     if match is None:
         die("refusing %s: control sockets are only accepted from "
-            "/run/user/<uid>/viewport-*.sock" % path)
+            "/run/user/<uid>/{artery,viewport}-*.sock" % path)
     uid = int(match.group("uid"))
     runtime = "/run/user/%d" % uid
     try:
@@ -267,11 +270,11 @@ def open_out(path, uid):
 def viewport_pid():
     """The running compositor, by what it is rather than what it is called.
 
-    `pgrep -x viewport` is the obvious lookup and it finds nothing on NixOS:
-    the installed binary is reached through a wrapper, so the process `comm`
-    is `.viewport-wrapp` — truncated to the kernel's 15 characters — and an
-    exact-name match never hits. The failure is
-    "no viewport process to attach to" at startup, which reads as "the
+    `pgrep -x artery` / `pgrep -x viewport` is the obvious lookup and it finds
+    nothing on NixOS: the installed binary is reached through a wrapper, so the
+    process `comm` is `.artery-wrapp` / `.viewport-wrapp` — truncated to the
+    kernel's 15 characters — and an exact-name match never hits. The failure is
+    "no compositor process to attach to" at startup, which reads as "the
     compositor is not running" rather than "this script cannot see it", and
     it happens on the machine the stall actually occurs on.
 
@@ -280,12 +283,13 @@ def viewport_pid():
     fallback for the case where the link cannot be read.
     """
     def named(name):
-        """`.viewport-wrapped` is this compositor; `viewport-shell` is not."""
+        """`.artery-wrapped` and `.viewport-wrapped` are this compositor;
+        `artery-shell` and `viewport-shell` are not."""
         if name.startswith("."):
             name = name[1:]
         if name.endswith("-wrapped"):
             name = name[: -len("-wrapped")]
-        return name == "viewport"
+        return name in ("artery", "viewport")
 
     found = []
     for entry in glob.glob("/proc/[0-9]*"):
@@ -388,7 +392,7 @@ def run_loop(path, out, gdb, threshold):
     """Probe until interrupted, capturing every stall into `out`."""
     pid = viewport_pid()
     if pid is None:
-        fail(out, "no viewport process to attach to")
+        fail(out, "no compositor process to attach to")
     say(out, "# pid %d" % pid)
 
     # Prove the attach works before waiting for a stall. Both previous attempts
@@ -600,7 +604,7 @@ def run_unit(args):
 
     path = path or find_socket(uid)
     if path is None:
-        die("no viewport control socket in /run/user/%d" % uid)
+        die("no compositor control socket in /run/user/%d" % uid)
     path, owner = check_socket(path)
     require_owner(owner)
 
@@ -610,7 +614,7 @@ def run_unit(args):
         die("refusing output %s: the unit only writes inside %s"
             % (out, root))
     sink = open_out(out, owner)
-    say(sink, "# viewport stall capture: %s"
+    say(sink, "# artery stall capture: %s"
               % time.strftime("%Y-%m-%dT%H:%M:%S%z"))
     say(sink, "# socket %s" % path)
 
@@ -637,10 +641,10 @@ def run_direct(args):
     if uid == 0:
         die("refusing to run as root: the capture runs as the socket's owner, "
             "and the one capability it needs comes from "
-            "viewport-stall-capture@<user>.service")
+            "artery-stall-capture@<user>.service")
     path = args.socket or find_socket(uid)
     if path is None:
-        die("no viewport control socket in /run/user/%d" % uid)
+        die("no compositor control socket in /run/user/%d" % uid)
     path, owner = check_socket(path)
     require_owner(owner)
 
@@ -654,7 +658,7 @@ def run_direct(args):
     if not contained(out, home) and not contained(out, state_dir(uid)):
         die("refusing output %s: --direct writes inside %s" % (out, home))
     sink = open_out(out, owner)
-    say(sink, "# viewport stall capture (direct): %s"
+    say(sink, "# artery stall capture (direct): %s"
               % time.strftime("%Y-%m-%dT%H:%M:%S%z"))
     say(sink, "# socket %s" % path)
 
@@ -675,11 +679,11 @@ def run_launcher(args):
     uid = os.getuid()
     if os.geteuid() == 0:
         die("refusing to run as root: start the unit for the socket's owner "
-            "instead - systemctl start viewport-stall-capture@<user>.service")
+            "instead - systemctl start artery-stall-capture@<user>.service")
 
     path = args.socket or find_socket(uid)
     if path is None:
-        die("no viewport control socket in /run/user/%d" % uid)
+        die("no compositor control socket in /run/user/%d" % uid)
     path, owner = check_socket(path)
     require_owner(owner)
 
@@ -731,9 +735,9 @@ def run_launcher(args):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Capture backtraces from a stalled Viewport event loop.")
+        description="Capture backtraces from a stalled Artery event loop.")
     ap.add_argument("--socket", default=None,
-                    help="/run/user/<uid>/viewport-*.sock (default: newest)")
+                    help="/run/user/<uid>/{artery,viewport}-*.sock (default: newest)")
     ap.add_argument("--threshold", type=float, default=None,
                     help="seconds of unresponsiveness that counts as a stall")
     ap.add_argument("--out", default=None,
@@ -752,7 +756,7 @@ def main():
         uid = os.getuid()
         if os.geteuid() == 0:
             die("refusing to run as root: stop the socket owner's capture "
-                "with systemctl stop viewport-stall-capture@<user>.service")
+                "with systemctl stop artery-stall-capture@<user>.service")
         unit = unit_for(uid)
         if not unit_active(unit):
             die("%s is not running" % unit)

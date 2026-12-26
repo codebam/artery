@@ -7,6 +7,13 @@ pub const SERVER_NAME: str = "artery-mcp"
 pub const SERVER_VERSION: str = "0.13.0"
 pub const PROTOCOL_VERSION: str = "2025-06-18"
 pub const DEFAULT_TIMEOUT_MS: i32 = 2000
+pub const MAX_TIMEOUT_MS: i32 = 60_000
+pub const MAX_MCP_REQUEST_BYTES: u64 = 1024 * 1024
+pub const MAX_SNAPSHOT_LINES: u64 = 65_536
+pub const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024
+pub const SERVER_NOT_INITIALIZED_CODE: i32 = -32002
+const TOOL_KEY_TARGET: u32 = 1u32
+const TOOL_KEY_REQUEST: u32 = 2u32
 const POLL_SLEEP_MS: i64 = 5
 const BARRIER_JSON: str = "{\"type\":\"artery.msg.barrier\"}\n"
 
@@ -135,6 +142,7 @@ pub struct EmptyObject {}
 pub struct CliOptions {
     pub socket: Option<str> = .None
     pub help: bool = false
+    pub allow_write: bool = false
 }
 
 pub fn parse_cli(args: [str]) -> Result<CliOptions, str> {
@@ -144,6 +152,9 @@ pub fn parse_cli(args: [str]) -> Result<CliOptions, str> {
         let arg = args[i]
         if arg == "--help" || arg == "-h" {
             opts.help = true
+            i += 1
+        } else if arg == "--allow-write" {
+            opts.allow_write = true
             i += 1
         } else if arg == "--socket" {
             if i + 1 >= args.len() {
@@ -161,21 +172,266 @@ pub fn parse_cli(args: [str]) -> Result<CliOptions, str> {
     .Ok(opts)
 }
 
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `WAYLAND_DISPLAY` is a plain display name (no '/', '..', or NUL).
+pub fn valid_wayland_display(disp: str) -> bool {
+    if disp.is_empty() || disp.contains("/") || disp.contains("..") || has_nul(disp) {
+        return false
+    }
+    true
+}
+
+/// Pure socket permission/owner predicate mirroring `artery.msg.socket.validate_socket`:
+/// AF_UNIX socket (`S_IFSOCK`), exact mode `0600`, and `uid == euid`.
+pub fn socket_owner_and_mode_ok(uid: u32, mode: u32, euid: u32) -> bool {
+    (mode & 0o170000u32) == 0o140000u32 && (mode & 0o777u32) == 0o600u32 && uid == euid
+}
+
+/// Pure peer-executable predicate: non-empty peer exe must equal expected exe.
+pub fn peer_executable_matches(peer_exe: str, expected_exe: str) -> bool {
+    !peer_exe.is_empty() && peer_exe == expected_exe
+}
+
+/// Compare peer executable path against the expected executable path.
+pub fn authenticate_peer_exe(peer_exe: str, expected_exe: str) -> Result<(), str> {
+    if peer_executable_matches(peer_exe, expected_exe) {
+        return .Ok(())
+    }
+    .Err("socket peer exe ($peer_exe) does not match expected ($expected_exe)")
+}
+
+/// Validate that `path` is a non-symlink AF_UNIX socket with exact POSIX mode `0600`.
+/// Uses `lstat` (`std.sys.Fs.lstat`) so symlinks are never followed.
+/// Kernel DAC on `0600` restricts connect(2) to the socket owner UID, and peer effective
+/// UID is additionally verified by `verify_socket_peer` before exchanging data.
+pub fn validate_socket(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if path.is_empty() || has_nul(path) {
+        return .Err("socket path empty or contains NUL")
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return .Err("cannot lstat socket $path")
+    }
+    if st.kind is .Symlink {
+        return .Err("not a socket (a symlink)")
+    }
+    let mode: u32 = st.mode.to_u32()
+    if (mode & 0o170000u32) != 0o140000u32 {
+        return .Err("not a socket")
+    }
+    if (mode & 0o777u32) != 0o600u32 {
+        let perms = mode & 0o777u32
+        return .Err("socket mode $perms not 0600")
+    }
+    .Ok(())
+}
+
+priv fn lstat_or_none(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        .Some(st)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Validate a named socket path if an entry exists at it (non-following lstat).
+/// Missing paths still resolve so callers can report connect errors lazily.
+priv fn validate_named_if_present(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if has_nul(path) {
+        return .Err("socket path contains NUL")
+    }
+    if lstat_or_none(path) is .Some(_) {
+        return validate_socket(path)
+    }
+    .Ok(())
+}
+
+priv fn parse_i32_opt(s: str) -> Option<i32> {
+    let r = try {
+        Result<i32, ()>.Ok(std.num.parse_i32(s)?)
+    } catch {
+        _ => Result<i32, ()>.Err(())
+    }
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    let r = try {
+        Result<u32, ()>.Ok(std.num.parse_u32(s)?)
+    } catch {
+        _ => Result<u32, ()>.Err(())
+    }
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn process_effective_uid(pid: i32) -> Option<u32> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$pid/status") catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    for line in text.lines() {
+        if line.starts_with("Uid:") {
+            let fields = std.text.split_whitespace(line)
+            if fields.len() >= 3 {
+                return parse_u32_opt(fields[2])
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Returns `"socket:[<inode>]"` link targets for listening AF_UNIX stream sockets
+/// bound to `socket_path` according to `/proc/net/unix`.
+priv fn socket_listen_targets(socket_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let text = std.sys.Fs.read_text("/proc/net/unix") catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    for line in text.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() >= 8 && fields[7] == socket_path && fields[4] == "0001" {
+            let inode = fields[6]
+            let target = "socket:[$inode]"
+            if !out.contains(target) {
+                out.push(target)
+            }
+        }
+    }
+    out
+}
+
+priv struct PeerHolder {
+    pid: i32
+    exe: str
+}
+
+/// Find processes holding the listening socket inode for `socket_path` via `/proc`.
+/// Kernel threads and processes without a readable `/proc/<pid>/exe` are skipped.
+priv fn find_socket_peer_holders(socket_path: str) -> Vec<PeerHolder> needs { std.sys.Fs } {
+    let out: Vec<PeerHolder> = []
+    let targets = socket_listen_targets(socket_path)
+    if targets.is_empty() {
+        return out
+    }
+    let entries = std.sys.Fs.list("/proc") catch {
+        std.sys.IoError { .. } => return out
+    }
+    for entry in entries {
+        let pid_opt = parse_i32_opt(entry.name)
+        let pid = match pid_opt {
+            .Some(p) if p > 0 => p,
+            _ => continue,
+        }
+        let pstr = entry.name
+        let exe = std.sys.Fs.read_link("/proc/$pstr/exe") catch {
+            std.sys.IoError { .. } => continue
+        }
+        let fds = std.sys.Fs.list("/proc/$pstr/fd") catch {
+            std.sys.IoError { .. } => continue
+        }
+        let mut_found = false
+        for fd_entry in fds {
+            let fd_name = fd_entry.name
+            let link = std.sys.Fs.read_link("/proc/$pstr/fd/$fd_name") catch {
+                std.sys.IoError { .. } => continue
+            }
+            if targets.contains(link) {
+                mut_found = true
+                break
+            }
+        }
+        if mut_found {
+            out.push(PeerHolder { pid, exe })
+        }
+    }
+    out
+}
+
+priv fn check_socket_peer_common(socket_path: str, expected_exe: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    validate_socket(socket_path)?
+    let euid = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => return .Err("cannot determine effective uid for socket peer check"),
+    }
+    let holders = find_socket_peer_holders(socket_path)
+    if holders.is_empty() {
+        return .Err("could not identify peer process for socket $socket_path")
+    }
+    for h in holders {
+        if expected_exe is .Some(want_exe) {
+            if !peer_executable_matches(h.exe, want_exe) {
+                return authenticate_peer_exe(h.exe, want_exe)
+            }
+        }
+        let puid = match process_effective_uid(h.pid) {
+            .Some(u) => u,
+            .None => return .Err("cannot read peer uid for pid ${h.pid}"),
+        }
+        if puid != euid {
+            return .Err("socket peer uid $puid does not match euid $euid")
+        }
+    }
+    .Ok(())
+}
+
+/// Authenticate the server listening on `socket_path` against `expected_exe` and our euid.
+/// Checks socket lstat metadata, server process effective uid (from `/proc/<pid>/status`),
+/// and `/proc/<pid>/exe` before any protocol bytes are exchanged.
+pub fn verify_socket_peer(socket_path: str, expected_exe: str) -> Result<(), str> needs { std.sys.Fs } {
+    check_socket_peer_common(socket_path, .Some(expected_exe.clone()))
+}
+
+/// Authenticate the server listening on `socket_path` by effective UID (`peer euid == our euid`)
+/// without constraining the peer executable path (suitable for the standalone `artery-mcp`
+/// binary connecting to the compositor's separate executable).
+pub fn verify_socket_peer_uid(socket_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    check_socket_peer_common(socket_path, .None)
+}
+
+/// Authenticate socket peer exe against `/proc/self/exe` (mirrors `msg.socket.authenticate_peer`
+/// for callers sharing the compositor binary). Use `verify_socket_peer` with the compositor's
+/// executable path when connecting from the standalone `artery-mcp` binary.
+pub fn authenticate_socket_peer(socket_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let self_exe = std.sys.Fs.read_link("/proc/self/exe") catch {
+        std.sys.IoError { .. } => return .Err("cannot resolve /proc/self/exe to authenticate socket")
+    }
+    verify_socket_peer(socket_path, self_exe)
+}
+
 /// Resolve socket: `--socket` > `$ARTERY_SOCKET` > `$VIEWPORT_SOCKET` >
 /// `$XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock` (fallback `artery-$WAYLAND_DISPLAY.sock` / `wayland-0`).
 pub fn resolve_socket_path(explicit: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
     if explicit is .Some(p) {
         if !p.is_empty() {
+            validate_named_if_present(p)?
             return .Ok(p.clone())
         }
     }
     if std.sys.Env.var("ARTERY_SOCKET") is .Some(p) {
         if !p.is_empty() {
+            validate_named_if_present(p)?
             return .Ok(p.clone())
         }
     }
     if std.sys.Env.var("VIEWPORT_SOCKET") is .Some(p) {
         if !p.is_empty() {
+            validate_named_if_present(p)?
             return .Ok(p.clone())
         }
     }
@@ -184,18 +440,37 @@ pub fn resolve_socket_path(explicit: Option<str>) -> Result<str, str> needs { st
         _ => return .Err("no compositor socket found: set --socket, ARTERY_SOCKET, VIEWPORT_SOCKET, or XDG_RUNTIME_DIR")
     }
     let disp = match std.sys.Env.var("WAYLAND_DISPLAY") {
-        .Some(d) if !d.is_empty() => d
+        .Some(d) if !d.is_empty() => {
+            if !valid_wayland_display(d) {
+                return .Err("invalid WAYLAND_DISPLAY: must not contain '/', '..', or NUL")
+            }
+            d
+        }
         _ => "wayland-0"
     }
     let vp_path = std.path.join(runtime, "viewport-$disp.sock")
-    let vp_exists = try { std.sys.Fs.exists(vp_path)? } catch { std.sys.IoError { .. } => false }
-    if vp_exists {
-        return .Ok(vp_path)
-    }
     let ar_path = std.path.join(runtime, "artery-$disp.sock")
-    let ar_exists = try { std.sys.Fs.exists(ar_path)? } catch { std.sys.IoError { .. } => false }
-    if ar_exists {
-        return .Ok(ar_path)
+    // Probe with non-following lstat (never symlink-following Fs.exists) and validate
+    // ownership/mode/socket kind before selecting a socket to connect to.
+    let refusal: Option<str> = .None
+    if lstat_or_none(vp_path) is .Some(_) {
+        match validate_socket(vp_path) {
+            .Ok(_) => return .Ok(vp_path)
+            .Err(msg) => refusal = .Some("$vp_path unusable: $msg")
+        }
+    }
+    if lstat_or_none(ar_path) is .Some(_) {
+        match validate_socket(ar_path) {
+            .Ok(_) => return .Ok(ar_path)
+            .Err(msg) => {
+                if refusal is .None {
+                    refusal = .Some("$ar_path unusable: $msg")
+                }
+            }
+        }
+    }
+    if refusal is .Some(r) {
+        return .Err("no compositor found in $runtime ($r); pass --socket")
     }
     .Ok(vp_path)
 }
@@ -208,18 +483,20 @@ pub fn initialize_result() -> InitializeResult {
     }
 }
 
-pub fn tools_list_result() -> ToolsListResult {
+pub fn tools_list_result(allow_write: bool = false) -> ToolsListResult {
     let tools: Vec<ToolDef> = []
     tools.push(ToolDef {
         name: "artery_query"
         description: "Query live Artery compositor state (views, outputs, config, lock, session)."
         input_schema: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"enum\":[\"views\",\"outputs\",\"config\",\"lock\",\"session\"]}},\"required\":[\"target\"],\"additionalProperties\":false}"
     })
-    tools.push(ToolDef {
-        name: "artery_send"
-        description: "Send an Artery IPC JSON request object with a \"type\" field and return the reply."
-        input_schema: "{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"}},\"required\":[\"type\"]}},\"required\":[\"request\"],\"additionalProperties\":false}"
-    })
+    if allow_write {
+        tools.push(ToolDef {
+            name: "artery_send"
+            description: "Send an Artery IPC JSON request object with a \"type\" field and return the reply (requires --allow-write)."
+            input_schema: "{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"}},\"required\":[\"type\"]}},\"required\":[\"request\"],\"additionalProperties\":false}"
+        })
+    }
     ToolsListResult { tools }
 }
 
@@ -242,17 +519,72 @@ pub struct ToolAction {
 }
 
 priv fn extract_json_str(json: str, key: str) -> Option<str> {
-    let trimmed = json.trim()
-    if !trimmed.starts_with("{") {
+    if !is_json_object_text(json) {
         return .None
     }
+    let trimmed = json.trim()
     let bytes = std.bytes.of_str(trimmed)
     let cur = std.json.Cursor.new(bytes.view_of())
     cur.opt_str(key) catch { std.json.Bad { .. } => .None }
 }
 
-pub fn parse_tool_action(name: str, args_json: str) -> Result<ToolAction, str> {
+/// Returns true iff `text` is a single well-formed JSON object with nothing after `}`.
+pub fn is_json_object_text(text: str) -> bool {
+    let trimmed = text.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = cur.kind() catch { std.json.Bad { .. } => return false }
+    if !(kind is .Object) {
+        return false
+    }
+    loop {
+        let next = cur.next_field() catch { std.json.Bad { .. } => return false }
+        if next is .None {
+            break
+        }
+    }
+    cur.at_end()
+}
+
+/// Validates `args_json` is a complete JSON object carrying only the allowed top-level keys
+/// (`additionalProperties: false`), within `MAX_MCP_REQUEST_BYTES`.
+priv fn validate_arg_keys(args_json: str, allowed_mask: u32, tool_label: str) -> Result<(), str> {
+    if args_json.len() > MAX_MCP_REQUEST_BYTES {
+        return .Err("$tool_label arguments exceed maximum size ($MAX_MCP_REQUEST_BYTES bytes)")
+    }
+    let trimmed = args_json.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = cur.kind() catch { std.json.Bad { .. } => return .Err("$tool_label arguments must be valid JSON") }
+    if !(kind is .Object) {
+        return .Err("$tool_label arguments must be a JSON object")
+    }
+    loop {
+        let next = cur.next_field() catch { std.json.Bad { .. } => return .Err("malformed JSON in $tool_label arguments") }
+        match next {
+            .None => break,
+            .Some(f) => {
+                let allowed = (f.key_eq("target") && (allowed_mask & TOOL_KEY_TARGET) != 0u32)
+                    || (f.key_eq("request") && (allowed_mask & TOOL_KEY_REQUEST) != 0u32)
+                if !allowed {
+                    let k = f.key_str() catch { std.json.Bad { .. } => return .Err("invalid argument key in $tool_label arguments") }
+                    return .Err("unknown argument key \"$k\" for $tool_label (additionalProperties: false)")
+                }
+            },
+        }
+    }
+    if !cur.at_end() {
+        return .Err("trailing data after $tool_label arguments object")
+    }
+    .Ok(())
+}
+
+pub fn parse_tool_action(name: str, args_json: str, allow_write: bool = false) -> Result<ToolAction, str> {
+    if args_json.len() > MAX_MCP_REQUEST_BYTES {
+        return .Err("request exceeds maximum size ($MAX_MCP_REQUEST_BYTES bytes)")
+    }
     if name == "artery_query" {
+        validate_arg_keys(args_json, TOOL_KEY_TARGET, "artery_query")?
         let target_str = match extract_json_str(args_json, "target") {
             .Some(s) => s
             .None => return .Err("artery_query requires string argument \"target\" (views, outputs, config, lock, session)")
@@ -265,10 +597,11 @@ pub fn parse_tool_action(name: str, args_json: str) -> Result<ToolAction, str> {
         return .Ok(ToolAction { req_json: target.request_json(), mode: target.reply_mode() })
     }
     if name == "artery_send" {
-        let trimmed = args_json.trim()
-        if !trimmed.starts_with("{") {
-            return .Err("artery_send arguments must be a JSON object with \"request\"")
+        if !allow_write {
+            return .Err("artery_send is disabled: restart artery-mcp with --allow-write to enable IPC send commands")
         }
+        validate_arg_keys(args_json, TOOL_KEY_REQUEST, "artery_send")?
+        let trimmed = args_json.trim()
         let bytes = std.bytes.of_str(trimmed)
         let cur = std.json.Cursor.new(bytes.view_of())
         let req_cur = match (cur.opt_field("request") catch { std.json.Bad { .. } => .None }) {
@@ -285,6 +618,9 @@ pub fn parse_tool_action(name: str, args_json: str) -> Result<ToolAction, str> {
         }
         let raw_bytes = req_cur.raw() catch { std.json.Bad { .. } => return .Err("failed to read \"request\" JSON") }
         let req_json = std.bytes.to_str(raw_bytes) catch { std.Malformed { .. } => return .Err("invalid UTF-8 in \"request\"") }
+        if req_json.len() > MAX_MCP_REQUEST_BYTES {
+            return .Err("\"request\" exceeds maximum size ($MAX_MCP_REQUEST_BYTES bytes)")
+        }
         return .Ok(ToolAction { req_json, mode: reply_mode_for(req_type) })
     }
     .Err("unknown tool: $name")
@@ -322,6 +658,11 @@ priv fn write_all_fd(fd: i32, data: [u8], deadline_ns: u64) -> Result<(), str> n
     .Ok(())
 }
 
+/// Returns true iff `req` is a single NDJSON payload with no raw LF, CR, or NUL bytes.
+pub fn valid_ndjson_request(req: str) -> bool {
+    !req.contains("\n") && !req.contains("\r") && !has_nul(req)
+}
+
 /// Exchange one NDJSON request on an already-connected non-blocking socket fd.
 pub fn exchange_fd(
     fd: i32,
@@ -329,8 +670,12 @@ pub fn exchange_fd(
     mode: ReplyMode,
     timeout_ms: i32,
 ) -> Result<str, str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
-    let budget_ns = if timeout_ms > 0 { timeout_ms.to_u64() * 1_000_000u64 } else { 1_000_000u64 }
-    let deadline_ns = std.sys.Clock.now() + budget_ns
+    if !valid_ndjson_request(req_json) {
+        return .Err("IPC request must be a single NDJSON line (no newline, carriage return, or NUL bytes)")
+    }
+    let effective_timeout_ms = std.num.clamp(timeout_ms, 1, MAX_TIMEOUT_MS)
+    let budget_ns = std.u64.saturating_mul(effective_timeout_ms.to_u64(), 1_000_000u64)
+    let deadline_ns = std.u64.saturating_add(std.sys.Clock.now(), budget_ns)
     let payload = std.bytes.Bytes.new()
     payload.push_str(req_json)
     payload.push_byte('\n')
@@ -341,14 +686,26 @@ pub fn exchange_fd(
 
     let reader = artery.bridge.LineReader.new()
     let collected: Vec<str> = []
+    let collected_bytes: u64 = 0u64
     let buf: Vec<u8> = std.Vec.filled(16384u64, 0u8)
     let got_n = std.ffi.CSize.from_u64(0u64)
     let eof = false
     loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            if mode is .UntilSnapshot && !collected.is_empty() {
+                return .Ok(join_json_array(collected.view_of()))
+            }
+            return .Err("timed out waiting for compositor reply (${effective_timeout_ms}ms)")
+        }
         if !eof {
             let rrc = artery.bridge.read_fd_chunk(fd, mut buf, mut got_n)
             if rrc == artery.bridge.LINE_OK {
                 let n = got_n.to_u64()
+                if n == 0u64 {
+                    // Guard against zero-byte LINE_OK busy-spin: sleep, then re-check deadline.
+                    std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS))
+                    continue
+                }
                 if !reader.feed(buf[0..n]) {
                     return .Err("compositor reply exceeded maximum line length")
                 }
@@ -356,11 +713,6 @@ pub fn exchange_fd(
                 eof = true
             } else if rrc == artery.bridge.LINE_ERR || rrc == artery.bridge.LINE_OVERRUN {
                 return .Err("socket read failed from compositor")
-            } else if std.sys.Clock.now() >= deadline_ns {
-                if mode is .UntilSnapshot && !collected.is_empty() {
-                    return .Ok(join_json_array(collected.view_of()))
-                }
-                return .Err("timed out waiting for compositor reply (${timeout_ms}ms)")
             } else {
                 std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS))
                 continue
@@ -391,6 +743,14 @@ pub fn exchange_fd(
                             }
                         }
                         .UntilSnapshot => {
+                            let line_len = line.len()
+                            if collected.len() >= MAX_SNAPSHOT_LINES {
+                                return .Err("compositor snapshot exceeded maximum line count ($MAX_SNAPSHOT_LINES)")
+                            }
+                            if line_len > MAX_SNAPSHOT_BYTES || collected_bytes > MAX_SNAPSHOT_BYTES - line_len {
+                                return .Err("compositor snapshot exceeded maximum size ($MAX_SNAPSHOT_BYTES bytes)")
+                            }
+                            collected_bytes = collected_bytes + line_len
                             collected.push(line.clone())
                             if msg_type == "artery.snapshot.complete" || msg_type == "viewport.snapshot.complete" {
                                 return .Ok(join_json_array(collected.view_of()))
@@ -418,6 +778,15 @@ pub fn send_to_socket(
     mode: ReplyMode,
     timeout_ms: i32,
 ) -> Result<str, str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    if req_json.len() > MAX_MCP_REQUEST_BYTES {
+        return .Err("IPC request exceeds maximum size ($MAX_MCP_REQUEST_BYTES bytes)")
+    }
+    if !valid_ndjson_request(req_json) {
+        return .Err("IPC request must be a single NDJSON line (no newline, carriage return, or NUL bytes)")
+    }
+    if socket_path.is_empty() || has_nul(socket_path) {
+        return .Err("failed to connect to compositor socket: invalid or NUL-containing socket path")
+    }
     let fd = artery.bridge.connect_socket(socket_path)
     if fd < 0 {
         return .Err("failed to connect to compositor socket $socket_path (errno ${0 - fd})")
@@ -429,6 +798,7 @@ pub fn send_to_socket(
 /// Pure JSON-RPC 2.0 handler for MCP lifecycle and tool discovery methods.
 pub struct McpHandler {
     pub initialized: bool = false
+    pub allow_write: bool = false
 }
 
 impl jsonrpc.Handler for McpHandler {
@@ -443,7 +813,10 @@ impl jsonrpc.Handler for McpHandler {
             return
         }
         if req.method_eq("tools/list") {
-            out.value(tools_list_result())
+            if !h.initialized {
+                fail jsonrpc.RpcError.new(SERVER_NOT_INITIALIZED_CODE, "Server not initialized")
+            }
+            out.value(tools_list_result(h.allow_write))
             return
         }
         let method = req.method_str() catch { _ => "unknown" }
@@ -461,6 +834,7 @@ priv fn handle_tools_call_req(
     req: jsonrpc.Request,
     socket_path: str,
     timeout_ms: i32,
+    allow_write: bool,
 ) -> str needs { artery.bridge.BridgeSys, std.sys.Clock } {
     let out = std.bytes.Bytes.new()
     let params = try {
@@ -471,7 +845,15 @@ priv fn handle_tools_call_req(
             return out.into_str_lossy()
         }
     }
-    let result = match parse_tool_action(params.name, params.arguments) {
+    if params.arguments.len() > MAX_MCP_REQUEST_BYTES {
+        jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.invalid_params("params.arguments exceeds maximum size"), mut out)
+        return out.into_str_lossy()
+    }
+    if !is_json_object_text(params.arguments) {
+        jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.invalid_params("params.arguments must be a JSON object"), mut out)
+        return out.into_str_lossy()
+    }
+    let result = match parse_tool_action(params.name, params.arguments, allow_write) {
         .Err(msg) => tool_err(msg)
         .Ok(action) => match send_to_socket(socket_path, action.req_json, action.mode, timeout_ms) {
             .Ok(reply) => tool_ok(reply)
@@ -482,7 +864,71 @@ priv fn handle_tools_call_req(
     out.into_str_lossy()
 }
 
-/// Handle one JSON-RPC 2.0 payload line. Live `tools/call` executes against `socket_path`.
+priv fn handle_tools_call_checked(
+    initialized: bool,
+    allow_write: bool,
+    request: jsonrpc.Request,
+    socket_path: str,
+    timeout_ms: i32,
+) -> str needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    if !initialized {
+        let out = std.bytes.Bytes.new()
+        jsonrpc.encode_error_into(request.id, jsonrpc.RpcError.new(SERVER_NOT_INITIALIZED_CODE, "Server not initialized"), mut out)
+        return out.into_str_lossy()
+    }
+    handle_tools_call_req(request, socket_path, timeout_ms, allow_write)
+}
+
+/// Extracts validated raw JSON element strings from a non-empty, well-formed batch array.
+/// Returns `.None` on malformed JSON, empty array, trailing data, or too many items.
+priv fn extract_batch_items(text: str) -> Option<Vec<str>> {
+    try {
+        let bytes = std.bytes.of_str(text)
+        let p = std.json.Pull.with_surrogates(bytes.view_of(), .Reject)
+        p.enter_array()?
+        let items: Vec<str> = []
+        loop {
+            let next_kind = p.next_elem_kind()?
+            if next_kind is .None {
+                break
+            }
+            if items.len() >= jsonrpc.DEFAULT_MAX_BATCH_LEN {
+                return .None
+            }
+            let raw = p.read_raw()?
+            items.push(std.bytes.to_str(raw) catch { std.Malformed { .. } => return .None })
+        }
+        if items.is_empty() || !p.at_end() {
+            return .None
+        }
+        .Some(items)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn handle_single_tools_call_line(
+    mut server: jsonrpc.Server<McpHandler>,
+    trimmed: str,
+    socket_path: str,
+    timeout_ms: i32,
+) -> Option<str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    let parsed = try {
+        Result<jsonrpc.Incoming, ()>.Ok(jsonrpc.parse_incoming(trimmed)?)
+    } catch {
+        _ => Result<jsonrpc.Incoming, ()>.Err(())
+    }
+    if parsed is .Ok(.Single { item: .Request { request } }) {
+        if request.method == "tools/call" {
+            return .Some(handle_tools_call_checked(server.handler().initialized, server.handler().allow_write, request, socket_path, timeout_ms))
+        }
+    }
+    server.handle_str(trimmed)
+}
+
+/// Handle one JSON-RPC 2.0 payload line (single object or batch array).
+/// Live `tools/call` executes against `socket_path`; non-`tools/call` items are parsed
+/// once by `server.handle_str` so lifecycle state (`initialize`) stays consistent.
 pub fn handle_line(
     mut server: jsonrpc.Server<McpHandler>,
     line: str,
@@ -493,17 +939,53 @@ pub fn handle_line(
     if trimmed.is_empty() {
         return .None
     }
+    if trimmed.len() > MAX_MCP_REQUEST_BYTES {
+        let out = std.bytes.Bytes.new()
+        jsonrpc.encode_error_into(jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request_msg("request exceeds maximum size"), mut out)
+        return .Some(out.into_str_lossy())
+    }
     if trimmed.starts_with("{") {
-        let parsed = try {
-            Result<jsonrpc.Incoming, ()>.Ok(jsonrpc.parse_incoming(trimmed)?)
-        } catch {
-            _ => Result<jsonrpc.Incoming, ()>.Err(())
+        if extract_json_str(trimmed, "method") != .Some("tools/call") {
+            return server.handle_str(trimmed)
         }
-        if parsed is .Ok(.Single { item: .Request { request } }) {
-            if request.method == "tools/call" {
-                return .Some(handle_tools_call_req(request, socket_path, timeout_ms))
+        return handle_single_tools_call_line(mut server, trimmed, socket_path, timeout_ms)
+    }
+    if trimmed.starts_with("[") {
+        let batch = extract_batch_items(trimmed)
+        if batch is .None {
+            return server.handle_str(trimmed)
+        }
+        let items = batch.unwrap_or([])
+        let responses: Vec<str> = []
+        for item in items {
+            if item.trim().starts_with("{") && extract_json_str(item, "method") == .Some("tools/call") {
+                let parsed = try {
+                    Result<jsonrpc.Incoming, ()>.Ok(jsonrpc.parse_incoming(item)?)
+                } catch {
+                    _ => Result<jsonrpc.Incoming, ()>.Err(())
+                }
+                match parsed {
+                    .Ok(.Single { item: .Request { request } }) => {
+                        if request.method == "tools/call" {
+                            let resp = handle_tools_call_checked(server.handler().initialized, server.handler().allow_write, request, socket_path, timeout_ms)
+                            responses.push(move resp)
+                        }
+                    },
+                    .Ok(.Single { item: .Notification { .. } }) => (),
+                    _ => {
+                        if server.handle_str(item) is .Some(r) {
+                            responses.push(move r)
+                        }
+                    },
+                }
+            } else if server.handle_str(item) is .Some(r) {
+                responses.push(move r)
             }
         }
+        if responses.is_empty() {
+            return .None
+        }
+        return .Some(join_json_array(responses.view_of()))
     }
     server.handle_str(trimmed)
 }
@@ -526,21 +1008,40 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             }
         }
         if opts.help {
-            write_stdout_line("usage: artery-mcp [--socket PATH] [--help]")
+            write_stdout_line("usage: artery-mcp [--socket PATH] [--allow-write] [--help]")
             return 0
         }
         let socket_path = match resolve_socket_path(opts.socket) {
             .Ok(s) => s
-            .Err(_) => ""
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("artery-mcp: $msg")
+                return 2
+            }
         }
-        let server = jsonrpc.Server.new(McpHandler {})
-        let reader = artery.bridge.LineReader.new()
+        let limits = jsonrpc.Options { max_payload_bytes: MAX_MCP_REQUEST_BYTES }
+        let server = jsonrpc.Server.with_config(McpHandler { allow_write: opts.allow_write }, jsonrpc.Server.Config { limits: limits })
+        let reader = artery.bridge.LineReader.new(MAX_MCP_REQUEST_BYTES)
         let chunk = std.bytes.Bytes.new()
         let eof = false
         loop {
             if !eof {
                 chunk.clear()
-                let n = std.sys.Stdio.read_in(mut chunk) catch { std.sys.IoError { .. } => 0u64 }
+                let n_opt: Option<u64> = try {
+                    .Some(std.sys.Stdio.read_in(mut chunk)?)
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind is .Other { code } && code == std.os.EINTR {
+                            .None
+                        } else {
+                            std.sys.Stdio.eprintln("artery-mcp: stdin read failed")
+                            return 1
+                        }
+                    }
+                }
+                if n_opt is .None {
+                    continue
+                }
+                let n = n_opt.unwrap_or(0u64)
                 if n == 0u64 {
                     eof = true
                 } else if !reader.feed(chunk.view_of()) {
@@ -565,4 +1066,121 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             }
         }
     }
+}
+
+test "mcp_socket_validation_pure_rules" {
+    assert valid_wayland_display("wayland-1")
+    assert valid_wayland_display("wayland-0")
+    assert !valid_wayland_display("../evil")
+    assert !valid_wayland_display("foo/bar")
+    assert !valid_wayland_display("/tmp/wayland-1")
+    assert !valid_wayland_display("")
+    assert !valid_wayland_display("bad\0name")
+
+    assert socket_owner_and_mode_ok(1000u32, 0o140600u32, 1000u32)
+    assert !socket_owner_and_mode_ok(1001u32, 0o140600u32, 1000u32)
+    assert !socket_owner_and_mode_ok(1000u32, 0o140644u32, 1000u32)
+    assert !socket_owner_and_mode_ok(1000u32, 0o120600u32, 1000u32)
+
+    assert peer_executable_matches("/usr/bin/artery", "/usr/bin/artery")
+    assert !peer_executable_matches("/bin/cat", "/usr/bin/artery")
+    assert authenticate_peer_exe("/bin/cat", "/usr/bin/artery") is .Err(_)
+    assert authenticate_peer_exe("/usr/bin/artery", "/usr/bin/artery") is .Ok(_)
+}
+
+test "mcp_socket_validate_and_peer_live" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let base = "/tmp/mcp-validate-probe"
+        std.sys.Fs.remove_tree(base) catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.create_dir_mode(base, 0o700)?
+        defer std.sys.Fs.remove_tree(base) catch { std.sys.IoError { .. } => () }
+
+        // Regular file: rejected as non-socket.
+        let regular = "$base/regular.sock"
+        std.sys.Fs.write(regular, [])?
+        assert validate_socket(regular) is .Err(_)
+        assert resolve_socket_path(.Some(regular.clone())) is .Err(_)
+
+        // Symlink to socket/file: rejected by lstat-based validate_socket (never followed).
+        let sl = "$base/link.sock"
+        std.sys.Fs.symlink(regular, sl)?
+        assert validate_socket(sl) is .Err(_)
+        assert resolve_socket_path(.Some(sl.clone())) is .Err(_)
+
+        // Nonexistent explicit path still resolves (path resolution only).
+        assert resolve_socket_path(.Some("$base/missing.sock")) == .Ok("$base/missing.sock")
+    }
+}
+
+test "mcp_rejects_ndjson_frame_injection_in_requests" {
+    assert valid_ndjson_request("{\"type\":\"view.query\"}")
+    assert !valid_ndjson_request("{\"type\":\"view.query\"}\n")
+    assert !valid_ndjson_request("{\"type\":\"a\"}\n{\"type\":\"b\"}")
+    assert !valid_ndjson_request("{\"type\":\"a\"}\r{\"type\":\"b\"}")
+    assert !valid_ndjson_request("{\"type\":\"a\"}\r\n{\"type\":\"b\"}")
+    assert !valid_ndjson_request("{\"type\":\"a\"}\0{\"type\":\"b\"}")
+
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        let (client_fd, server_fd) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(client_fd)
+        defer artery.bridge.close_fd(server_fd)
+        let buf: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+        let got_n = std.ffi.CSize.from_u64(0u64)
+
+        let bad_reqs: Vec<str> = [
+            "{\"type\":\"view.query\"}\n",
+            "{\"type\":\"view.focus\",\"id\":1}\n{\"type\":\"session.lock\"}",
+            "{\"type\":\"view.focus\"}\r\n{\"type\":\"session.lock\"}",
+            "{\"type\":\"view.focus\"}\r{\"type\":\"session.lock\"}",
+            "{\"type\":\"view.foc\0us\"}",
+        ]
+        for bad in bad_reqs {
+            let r = exchange_fd(client_fd, bad, reply_mode_for("view.focus"), 100)
+            assert r is .Err(m) && m.contains("single NDJSON line")
+            // Nothing may be written to the socket before validation fails.
+            assert artery.bridge.read_fd_chunk(server_fd, mut buf, mut got_n) == artery.bridge.LINE_AGAIN
+        }
+
+        // A valid request on the same socketpair still exchanges normally.
+        let barrier_echo = "{\"type\":\"error\",\"context\":\"artery.msg.barrier\",\"message\":\"barrier\"}\n"
+        let _ = artery.bridge.write_fd(server_fd, barrier_echo)
+        let ok_r = exchange_fd(client_fd, "{\"type\":\"view.focus\"}", reply_mode_for("view.focus"), 500)
+        assert ok_r == .Ok("{\"ok\":true,\"type\":\"view.focus\"}")
+
+        // send_to_socket rejects before attempting to connect.
+        for bad in bad_reqs {
+            let s = send_to_socket("/tmp/artery-mcp-ndjson-inject-must-not-connect.sock", bad, reply_mode_for("view.focus"), 100)
+            assert s is .Err(m) && m.contains("single NDJSON line") && !m.contains("failed to connect")
+        }
+    }
+}
+
+test "mcp_rejects_trailing_garbage_in_tool_args_and_json_fields" {
+    let q_bad1 = parse_tool_action("artery_query", "{\"target\":\"views\"} trailing")
+    assert q_bad1 is .Err(_)
+    let q_bad2 = parse_tool_action("artery_query", "{\"target\":\"views\"}{\"extra\":1}")
+    assert q_bad2 is .Err(_)
+    let q_bad3 = parse_tool_action("artery_query", "{\"target\":\"views\"} null")
+    assert q_bad3 is .Err(_)
+    let q_ws = parse_tool_action("artery_query", "  {\"target\":\"views\"} \r\n\t ")
+    assert q_ws is .Ok(a) && a.req_json == "{\"type\":\"view.query\"}"
+
+    let s_bad1 = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\"}} {}", true)
+    assert s_bad1 is .Err(_)
+    let s_bad2 = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\"}}\n{\"type\":\"other\"}", true)
+    assert s_bad2 is .Err(_)
+    let s_ws = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\"}}   \n", true)
+    assert s_ws is .Ok(_)
+
+    assert extract_json_str("{\"type\":\"view.query\"} trailing", "type") is .None
+    assert extract_json_str("{\"type\":\"view.query\"}{\"type\":\"error\"}", "type") is .None
+    assert extract_json_str("{\"a\":1,\"type\":\"ok\"}false", "type") is .None
+    assert extract_json_str("{\"a\":1,\"type\":\"ok\"} [1,2]", "type") is .None
+    assert extract_json_str("{\"type\":\"view.query\"} \r\n\t ", "type") == .Some("view.query")
+    assert extract_json_str("{\"type\":\"view.query\"", "type") is .None
 }

@@ -1,5 +1,7 @@
 namespace vein.compositor
 
+pub const MAX_FRAME_CALLBACKS: u64 = 64u64
+
 /// Coordinates wl_compositor, wl_subcompositor, wl_surface, wl_region,
 /// wp_viewporter, wp_fractional_scale_manager_v1, wp_alpha_modifier_v1,
 /// wp_content_type_manager_v1, wp_tearing_control_manager_v1,
@@ -222,9 +224,11 @@ pub fn CompositorState.promote_cleared_commits(mut c: CompositorState, cleared_s
             let sync_kids = c.subcompositor.apply_parent_commit(surf_id)
             c.surfaces.insert(surf_id, move surf)
             for kid_id in sync_kids {
-                if c.surfaces.remove(kid_id) is .Some(kid) {
-                    let _k = kid.apply_cached()
-                    c.surfaces.insert(kid_id, move kid)
+                if !c.blockers.is_surface_blocked(kid_id) {
+                    if c.surfaces.remove(kid_id) is .Some(kid) {
+                        let _k = kid.apply_cached()
+                        c.surfaces.insert(kid_id, move kid)
+                    }
                 }
             }
         }
@@ -275,9 +279,11 @@ pub fn CompositorState.commit_surface(mut c: CompositorState, surface_id: u64, n
     let sync_kids = c.subcompositor.apply_parent_commit(surface_id)
     c.surfaces.insert(surface_id, move surf)
     for kid_id in sync_kids {
-        if c.surfaces.remove(kid_id) is .Some(kid) {
-            let _k = kid.apply_cached()
-            c.surfaces.insert(kid_id, move kid)
+        if !c.blockers.is_surface_blocked(kid_id) {
+            if c.surfaces.remove(kid_id) is .Some(kid) {
+                let _k = kid.apply_cached()
+                c.surfaces.insert(kid_id, move kid)
+            }
         }
     }
     true
@@ -291,6 +297,14 @@ pub fn CompositorState.tick_barriers(mut c: CompositorState, now_ns: u64, is_fra
     }
     c.promote_cleared_commits(cleared.view_of())
     cleared
+}
+
+/// Record a signaled syncobj timeline point, release satisfied SyncobjAcquire
+/// blockers, and promote cached commits on newly unblocked surfaces.
+pub fn CompositorState.signal_syncobj_timeline(mut c: CompositorState, timeline_id: u64, point: u64) {
+    c.syncobj.signal_timeline(timeline_id, point)
+    let cleared = c.blockers.signal_syncobj(timeline_id, point)
+    c.promote_cleared_commits(cleared.view_of())
 }
 
 priv fn cleanup_surface(mut c: CompositorState, surf_id: u64) needs { vein.VeinSys } {
@@ -431,6 +445,34 @@ pub fn CompositorState.handle_request(
         for bi in 0..dead_bufs.len() {
             let _ = c.dmabuf_buffers.remove(dead_bufs[bi])
         }
+
+        let dead_surfs: Vec<u64> = []
+        for k in c.surfaces.keys_view() {
+            if c.surfaces.get_view(k) is .Some(sv) {
+                if sv.client_id == r.client_id {
+                    dead_surfs.push(k)
+                }
+            }
+        }
+        for sid in dead_surfs {
+            cleanup_surface(mut c, sid)
+        }
+
+        let dead_regs: Vec<u64> = []
+        for rk in c.regions.keys_view() {
+            let rcid = vein.VeinSys.wl_obj_client(rk)
+            if rcid == r.client_id || rcid == 0u64 {
+                dead_regs.push(rk)
+            }
+        }
+        for rid in dead_regs {
+            let _ = c.regions.remove(rid)
+        }
+
+        c.pending_dmabuf_feedbacks.retain { fb_id =>
+            let fbcid = vein.VeinSys.wl_obj_client(fb_id)
+            fbcid != 0u64 && fbcid != r.client_id
+        }
         return false
     }
 
@@ -567,6 +609,16 @@ pub fn CompositorState.handle_request(
                 )
                 return true
             }
+            if c.surfaces.get_view(surf_id) is .Some(sv) {
+                if sv.client_id != r.client_id {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE,
+                        "subsurface target surface belongs to another client",
+                    )
+                    return true
+                }
+            }
             if parent_id == 0u64 || !c.surfaces.contains(parent_id) {
                 vein.wl.post_error(
                     r.obj_id,
@@ -574,6 +626,16 @@ pub fn CompositorState.handle_request(
                     "subsurface parent surface does not exist",
                 )
                 return true
+            }
+            if c.surfaces.get_view(parent_id) is .Some(pv) {
+                if pv.client_id != r.client_id {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WL_SUBCOMPOSITOR_ERROR_BAD_PARENT,
+                        "subsurface parent surface belongs to another client",
+                    )
+                    return true
+                }
             }
             if surf_id == parent_id {
                 vein.wl.post_error(
@@ -1135,14 +1197,34 @@ priv fn handle_surface_request(mut c: CompositorState, r: vein.wl.RawEvent, now_
             surf.pending.buffer_size = vein.util.SizeI32.new(db.width, db.height)
         } else {
             surf.pending.buffer = AttachedBuffer.Shm { buffer_obj_id: buf_id }
+            let shm_size = try {
+                let res = c.shm.copy_buffer(buf_id, 0u64)?
+                vein.util.SizeI32.new(res.meta.width.to_i32(), res.meta.height.to_i32())
+            } catch {
+                ShmFault.InitFailed | ShmFault.InvalidHandle | ShmFault.NotShmBuffer | ShmFault.InvalidDimensions | ShmFault.BufferTooSmall | ShmFault.NullMapping | ShmFault.Sigbus | ShmFault.Unknown { .. } => vein.util.SizeI32.zero(),
+            }
+            surf.pending.buffer_size = shm_size
         }
     } else if r.opcode == vein.proto.REQ_WL_SURFACE_DAMAGE {
         surf.pending.surface_damage.push(vein.util.RectI32.new(r.args[0].i, r.args[1].i, r.args[2].i, r.args[3].i))
     } else if r.opcode == vein.proto.REQ_WL_SURFACE_DAMAGE_BUFFER {
-        surf.pending.buffer_damage.push(vein.util.RectI32.new(r.args[0].i, r.args[1].i, r.args[2].i, r.args[3].i))
+        let ver = if r.version > 0u32 { r.version } else { vein.VeinSys.wl_obj_version(r.obj_id) }
+        if ver >= 4u32 {
+            surf.pending.buffer_damage.push(vein.util.RectI32.new(r.args[0].i, r.args[1].i, r.args[2].i, r.args[3].i))
+        } else {
+            vein.wl.post_error(
+                r.obj_id,
+                vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                "wl_surface.damage_buffer requires version 4",
+            )
+        }
     } else if r.opcode == vein.proto.REQ_WL_SURFACE_FRAME {
         if r.new_obj_id != 0u64 {
-            surf.pending.frame_callbacks.push(r.new_obj_id)
+            if surf.pending.frame_callbacks.len() < MAX_FRAME_CALLBACKS {
+                surf.pending.frame_callbacks.push(r.new_obj_id)
+            } else {
+                vein.wl.destroy_resource(r.new_obj_id)
+            }
         }
     } else if r.opcode == vein.proto.REQ_WL_SURFACE_SET_OPAQUE_REGION {
         let reg_id = r.args[0].obj_id
@@ -1191,8 +1273,17 @@ priv fn handle_surface_request(mut c: CompositorState, r: vein.wl.RawEvent, now_
         }
         surf.pending.buffer_scale = scale
     } else if r.opcode == vein.proto.REQ_WL_SURFACE_OFFSET {
-        surf.pending.attach_dx = r.args[0].i
-        surf.pending.attach_dy = r.args[1].i
+        let ver = if r.version > 0u32 { r.version } else { vein.VeinSys.wl_obj_version(r.obj_id) }
+        if ver >= 5u32 {
+            surf.pending.attach_dx = r.args[0].i
+            surf.pending.attach_dy = r.args[1].i
+        } else {
+            vein.wl.post_error(
+                r.obj_id,
+                vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                "wl_surface.offset requires version 5",
+            )
+        }
     }
 
     c.surfaces.insert(r.obj_id, move surf)
@@ -1230,6 +1321,7 @@ priv fn handle_dmabuf_request(
     let handled = c.dmabuf.handle_request(ev, dmabuf_table_fd)
     if handled && c.dmabuf.last_created_buf_obj != 0u64 {
         mirror_dmabuf_buffer(mut c, c.dmabuf.last_created_buf_obj)
+        c.dmabuf.last_created_buf_obj = 0u64
     }
     handled
 }

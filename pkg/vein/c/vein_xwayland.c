@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <xcb/xcb.h>
@@ -117,9 +118,16 @@ static int set_nonblock(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return -1;
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
 int32_t vein_xw_probe_ei_portal(void) {
+    enum { PROBE_TIMEOUT_MS = 3000 };
     int pfd[2];
-    if (pipe(pfd) < 0) return 0;
+    if (pipe2(pfd, O_CLOEXEC) < 0) return 0;
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -129,31 +137,105 @@ int32_t vein_xw_probe_ei_portal(void) {
     }
     if (pid == 0) {
         close(pfd[0]);
-        dup2(pfd[1], STDOUT_FILENO);
-        dup2(pfd[1], STDERR_FILENO);
-        close(pfd[1]);
+        if (pfd[1] != STDOUT_FILENO) {
+            if (dup2(pfd[1], STDOUT_FILENO) < 0) _exit(127);
+        } else if (clear_cloexec(STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        if (pfd[1] != STDERR_FILENO) {
+            if (dup2(pfd[1], STDERR_FILENO) < 0) _exit(127);
+        } else if (clear_cloexec(STDERR_FILENO) < 0) {
+            _exit(127);
+        }
+        if (pfd[1] != STDOUT_FILENO && pfd[1] != STDERR_FILENO) close(pfd[1]);
         char *const argv[] = { "Xwayland", "-help", NULL };
         execvp("Xwayland", argv);
         _exit(127);
     }
 
     close(pfd[1]);
+    if (set_nonblock(pfd[0]) < 0) {
+        close(pfd[0]);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        return 0;
+    }
+
     char buf[8192];
     size_t used = 0;
+    int timed_out = 0;
+    int io_failed = 0;
+    int64_t start_ms = monotonic_ms();
+
     while (used + 1 < sizeof(buf)) {
-        ssize_t n = read(pfd[0], buf + used, sizeof(buf) - 1 - used);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
+        int wait_ms = PROBE_TIMEOUT_MS;
+        if (start_ms >= 0) {
+            int64_t now = monotonic_ms();
+            int64_t rem = (now >= 0) ? (start_ms + PROBE_TIMEOUT_MS - now) : 0;
+            if (rem <= 0) {
+                timed_out = 1;
+                break;
+            }
+            wait_ms = (rem > PROBE_TIMEOUT_MS) ? PROBE_TIMEOUT_MS : (int)rem;
+        }
+
+        struct pollfd pf;
+        pf.fd = pfd[0];
+        pf.events = POLLIN;
+        pf.revents = 0;
+        int pr = poll(&pf, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            io_failed = 1;
             break;
         }
-        used += (size_t)n;
+        if (pr == 0) {
+            timed_out = 1;
+            break;
+        }
+        if (pf.revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t n = read(pfd[0], buf + used, sizeof(buf) - 1 - used);
+            if (n > 0) {
+                used += (size_t)n;
+                continue;
+            }
+            if (n == 0) break; // EOF
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            io_failed = 1;
+            break;
+        }
     }
     buf[used] = '\0';
     close(pfd[0]);
 
+    // Reap with a bounded grace period so a child that closed its stdio but hung
+    // in exit handlers cannot block the compositor either. On timeout, kill now.
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    int reaped = 0;
+    int64_t reap_start = monotonic_ms();
+    for (int iter = 0; !timed_out && !io_failed && iter < 200; iter++) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            reaped = 1;
+            break;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (reap_start >= 0) {
+            int64_t now = monotonic_ms();
+            if (now >= 0 && now - reap_start >= 1000) break;
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000L };
+        nanosleep(&ts, NULL);
+    }
+    if (!reaped) {
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
 
+    if (timed_out || !reaped || io_failed) return 0;
     return strstr(buf, "-enable-ei-portal") != NULL ? 1 : 0;
 }
 
@@ -171,27 +253,33 @@ int32_t vein_xw_socketpair(int32_t *out_fd0, int32_t *out_fd1) {
 int32_t vein_xw_pipe(int32_t *out_read_fd, int32_t *out_write_fd) {
     if (!out_read_fd || !out_write_fd) return -1;
     int fds[2];
-    if (pipe(fds) < 0) {
+    if (pipe2(fds, O_CLOEXEC) < 0) {
         return -1;
     }
-    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
-    set_nonblock(fds[0]);
+    if (set_nonblock(fds[0]) < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
     *out_read_fd = fds[0];
     *out_write_fd = fds[1];
     return 0;
 }
 
-static void add_env_if_set(char *envp[], int *count, int max_count, const char *name, char *storage[], int *scount) {
-    if (*count >= max_count - 1) return;
+#define XW_ENV_BUF_SIZE 4096
+#define XW_ENV_STORAGE_SLOTS 4
+
+static void add_env_if_set(
+    char *envp[], int *count, int max_count, const char *name,
+    char storage[][XW_ENV_BUF_SIZE], int storage_cap, int *scount
+) {
+    if (*count >= max_count - 1 || *scount >= storage_cap) return;
     const char *val = getenv(name);
     if (!val || val[0] == '\0') return;
-    size_t len = strlen(name) + 1 + strlen(val) + 1;
-    char *entry = malloc(len);
-    if (!entry) return;
-    snprintf(entry, len, "%s=%s", name, val);
-    envp[(*count)++] = entry;
-    storage[(*scount)++] = entry;
+    int n = snprintf(storage[*scount], XW_ENV_BUF_SIZE, "%s=%s", name, val);
+    if (n < 0 || n >= XW_ENV_BUF_SIZE) return;
+    envp[(*count)++] = storage[*scount];
+    (*scount)++;
 }
 
 int32_t vein_xw_spawn(
@@ -208,6 +296,62 @@ int32_t vein_xw_spawn(
     if (wm_fd < 0 || wl_fd < 0 || display_write_fd < 0 || !out_pid) return -1;
     const char *bin = (xwayland_bin && xwayland_bin[0] != '\0') ? xwayland_bin : "Xwayland";
 
+    // Construct argv and envp in the parent BEFORE fork() so the post-fork child
+    // performs no malloc/snprintf/getenv calls before execvpe().
+    char wm_str[16];
+    char dfd_str[16];
+    char lfd_str[16];
+    char dpi_str[16];
+    char ws_env[32];
+    char cs_env[32];
+    char env_storage[XW_ENV_STORAGE_SLOTS][XW_ENV_BUF_SIZE];
+    char *argv[24];
+    char *envp[16];
+    int argc = 0;
+    int ec = 0;
+    int sc = 0;
+
+    snprintf(wm_str, sizeof(wm_str), "%d", wm_fd);
+    snprintf(dfd_str, sizeof(dfd_str), "%d", display_write_fd);
+    snprintf(ws_env, sizeof(ws_env), "WAYLAND_SOCKET=%d", wl_fd);
+    snprintf(dpi_str, sizeof(dpi_str), "%d", dpi);
+    if (listen_fd >= 0) snprintf(lfd_str, sizeof(lfd_str), "%d", listen_fd);
+    if (cursor_size > 0) snprintf(cs_env, sizeof(cs_env), "XCURSOR_SIZE=%d", cursor_size);
+
+    argv[argc++] = (char *)bin;
+    // When listen_fd < 0, omit a display number and rely on -displayfd: Xwayland
+    // then allocates a free display atomically instead of racing on /tmp/.X*-lock.
+    argv[argc++] = "-rootless";
+    argv[argc++] = "-terminate";
+    argv[argc++] = "-core";
+    if (listen_fd >= 0) {
+        argv[argc++] = "-listenfd";
+        argv[argc++] = lfd_str;
+    }
+    argv[argc++] = "-wm";
+    argv[argc++] = wm_str;
+    argv[argc++] = "-displayfd";
+    argv[argc++] = dfd_str;
+    if (dpi > 0) {
+        argv[argc++] = "-dpi";
+        argv[argc++] = dpi_str;
+    }
+    if (enable_ei_portal) {
+        argv[argc++] = "-enable-ei-portal";
+    }
+    argv[argc] = NULL;
+
+    // Clean environment: PATH, XDG_RUNTIME_DIR, optional DBUS_SESSION_BUS_ADDRESS,
+    // WAYLAND_SOCKET, and isolated XCURSOR_SIZE
+    add_env_if_set(envp, &ec, 16, "PATH", env_storage, XW_ENV_STORAGE_SLOTS, &sc);
+    add_env_if_set(envp, &ec, 16, "XDG_RUNTIME_DIR", env_storage, XW_ENV_STORAGE_SLOTS, &sc);
+    add_env_if_set(envp, &ec, 16, "DBUS_SESSION_BUS_ADDRESS", env_storage, XW_ENV_STORAGE_SLOTS, &sc);
+    envp[ec++] = ws_env;
+    if (cursor_size > 0) {
+        envp[ec++] = cs_env;
+    }
+    envp[ec] = NULL;
+
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
@@ -216,78 +360,7 @@ int32_t vein_xw_spawn(
         if (clear_cloexec(display_write_fd) < 0) _exit(126);
         if (listen_fd >= 0 && clear_cloexec(listen_fd) < 0) _exit(126);
 
-        char wm_str[16];
-        char dfd_str[16];
-        char lfd_str[16];
-        char dpi_str[16];
-        char disp_arg[16];
-        char ws_env[32];
-        char cs_env[32];
-
-        snprintf(wm_str, sizeof(wm_str), "%d", wm_fd);
-        snprintf(dfd_str, sizeof(dfd_str), "%d", display_write_fd);
-        snprintf(ws_env, sizeof(ws_env), "WAYLAND_SOCKET=%d", wl_fd);
-
-        char *argv[24];
-        int argc = 0;
-        argv[argc++] = (char *)bin;
-        if (listen_fd < 0) {
-            int chosen = -1;
-            for (int d = 1; d < 100; d++) {
-                char lock_path[64];
-                char sock_path[64];
-                snprintf(lock_path, sizeof(lock_path), "/tmp/.X%d-lock", d);
-                snprintf(sock_path, sizeof(sock_path), "/tmp/.X11-unix/X%d", d);
-                if (access(lock_path, F_OK) != 0 && access(sock_path, F_OK) != 0) {
-                    chosen = d;
-                    break;
-                }
-            }
-            if (chosen > 0) {
-                snprintf(disp_arg, sizeof(disp_arg), ":%d", chosen);
-                argv[argc++] = disp_arg;
-            }
-        }
-        argv[argc++] = "-rootless";
-        argv[argc++] = "-terminate";
-        argv[argc++] = "-core";
-        if (listen_fd >= 0) {
-            snprintf(lfd_str, sizeof(lfd_str), "%d", listen_fd);
-            argv[argc++] = "-listenfd";
-            argv[argc++] = lfd_str;
-        }
-        argv[argc++] = "-wm";
-        argv[argc++] = wm_str;
-        argv[argc++] = "-displayfd";
-        argv[argc++] = dfd_str;
-        if (dpi > 0) {
-            snprintf(dpi_str, sizeof(dpi_str), "%d", dpi);
-            argv[argc++] = "-dpi";
-            argv[argc++] = dpi_str;
-        }
-        if (enable_ei_portal) {
-            argv[argc++] = "-enable-ei-portal";
-        }
-        argv[argc] = NULL;
-
-        // Clean environment: PATH, XDG_RUNTIME_DIR, optional DBUS_SESSION_BUS_ADDRESS,
-        // WAYLAND_SOCKET, and isolated XCURSOR_SIZE
-        char *envp[16];
-        char *storage[8];
-        int ec = 0;
-        int sc = 0;
-        add_env_if_set(envp, &ec, 16, "PATH", storage, &sc);
-        add_env_if_set(envp, &ec, 16, "XDG_RUNTIME_DIR", storage, &sc);
-        add_env_if_set(envp, &ec, 16, "DBUS_SESSION_BUS_ADDRESS", storage, &sc);
-        envp[ec++] = ws_env;
-        if (cursor_size > 0) {
-            snprintf(cs_env, sizeof(cs_env), "XCURSOR_SIZE=%d", cursor_size);
-            envp[ec++] = cs_env;
-        }
-        envp[ec] = NULL;
-
         execvpe(bin, argv, envp);
-        for (int i = 0; i < sc; i++) free(storage[i]);
         _exit(127);
     }
 

@@ -53,7 +53,8 @@
     # only ICD that loads is lavapipe, which owns no DRM node at all. So the
     # compositor takes GLES on the GPU that does own the display — the path
     # every virtual machine will take, and one that had never actually been
-    # run until this VM existed. See the renderer choice in udev.rs.
+    # run until this VM existed. See the renderer fallback in
+    # apps/artery/runtime.blood and pkg/vein/backend/drm.blood.
     qemu.options = [
       "-vga none"
       # OpenGL through virgl, which is the host's GPU: the compositor's EGL
@@ -154,8 +155,9 @@
       export VIEWPORT_SHELL_RATE=1
       # --config names the file the module generates from the options below
       # and the wayland-session entry passes: without it this launch reads
-      # ~/.config/viewport/config.json — which a stateless VM has not got —
-      # and programs.viewport.terminal (foot, below) never reaches the
+      # ~/.config/artery/config.json (falling back to
+      # ~/.config/viewport/config.json — which a stateless VM has not got)
+      # and programs.artery.terminal (foot, below) never reaches the
       # compositor, so Mod4+Return has no terminal to open.
       exec ${config.programs.artery.package}/bin/artery${lib.optionalString (!config.programs.artery.userConfig) " --config ${config.programs.artery.configFile}"} 2>&1 \
         | tee /tmp/xchg/artery.log

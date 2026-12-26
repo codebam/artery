@@ -31,6 +31,33 @@
  * The class, stylesheet and keyframes are named per output so two monitors can
  * run different colours at different speeds without fighting over one rule.
  */
+const DEFAULT_COLORS = ['#0f172a', '#1e3a8a', '#7c3aed', '#db2777', '#f59e0b'];
+
+function outputSuffix(root) {
+  const raw = (root && root.dataset) ? root.dataset.output : '';
+  const clean = typeof raw === 'string' ? raw.replace(/[^A-Za-z0-9_-]/g, '') : '';
+  return clean || 'page';
+}
+
+function isSafeColor(value) {
+  if (typeof value !== 'string') return false;
+  const s = value.trim();
+  if (!s || s.length > 128) return false;
+  if (/[;{}\\<>@]|url\s*\(|\/\*|\*\//i.test(s)) return false;
+  if (/^#[0-9a-f]{3,4}$|^#[0-9a-f]{6}$|^#[0-9a-f]{8}$/i.test(s)) return true;
+  const fn = /^(rgba?|hsla?|oklch)\(([^()]*)\)$/i.exec(s);
+  if (!fn) return false;
+  const body = fn[2];
+  if (!body.trim() || !/^[0-9a-z.%+\-\s,\/]+$/i.test(body)) return false;
+  // Only numeric components (with optional CSS angle/percent units) and
+  // `none` are allowed inside the parentheses — never identifiers such as
+  // `var`, `calc`, or `expression`.
+  const stripped = body.replace(/none|deg|grad|rad|turn/gi, '');
+  return !/[a-z]/i.test(stripped)
+    && /\d/.test(body)
+    && body.split(/[,\s]+/).filter((part) => part && part !== '/').length >= 3;
+}
+
 registerWallpaper('gradient', {
   /* Declared so the settings panel can draw these as real controls (see
    * docs/wallpaper-extension.md). `colors` is left to the config file — a list
@@ -42,16 +69,17 @@ registerWallpaper('gradient', {
 
   apply({ root, options }) {
     const opts = options || {};
-    const colors = Array.isArray(opts.colors) && opts.colors.length >= 2
-      ? opts.colors
-      : ['#0f172a', '#1e3a8a', '#7c3aed', '#db2777', '#f59e0b'];
+    const validColors = Array.isArray(opts.colors)
+      ? opts.colors.filter(isSafeColor).map((c) => c.trim())
+      : [];
+    const colors = validColors.length >= 2 ? validColors : DEFAULT_COLORS;
     const angle = Number.isFinite(opts.angle) ? opts.angle : 120;
     const duration = Number.isFinite(opts.duration) && opts.duration > 0
       ? opts.duration : 24;
 
     /* One namespace per output (the page-level root has no output name), so
      * each monitor's rule, class and keyframes are its own. */
-    const suffix = (root.dataset && root.dataset.output) || 'page';
+    const suffix = outputSuffix(root);
     const cls = `wallpaper-gradient-${suffix}`;
     const styleId = `wallpaper-gradient-style-${suffix}`;
     const anim = `wallpaper-gradient-shift-${suffix}`;
@@ -86,7 +114,7 @@ registerWallpaper('gradient', {
   },
 
   clear({ root }) {
-    const suffix = (root.dataset && root.dataset.output) || 'page';
+    const suffix = outputSuffix(root);
     root.classList.remove(`wallpaper-gradient-${suffix}`);
     const style = document.getElementById(`wallpaper-gradient-style-${suffix}`);
     if (style) style.remove();

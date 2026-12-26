@@ -1,0 +1,254 @@
+namespace vein.xwayland
+
+priv fn x11wm_test_wm() -> X11Wm {
+    X11Wm {
+        handle: 0u64,
+        root: 1u32,
+        wm_window: 2u32,
+        client_scale: 1i32,
+        publish_xsettings: false,
+        xsettings_serial: 1u32,
+        focus: .None,
+        keyboard_grabbed_win: 0u32,
+        auto_focus_on_map: true,
+        locked: false,
+        windows: [],
+        selection: SelectionBridgeState.new(),
+        pending_activations: [],
+        pending_parent_changes: [],
+        pending_props_changes: [],
+    }
+}
+
+priv fn x11wm_test_win(id: u32) -> X11WindowState {
+    let w = X11WindowState.new(id)
+    w.mapped = true
+    w.width = 100i32
+    w.height = 50i32
+    w
+}
+
+test "x11wm lock gates selection request xfixes and selection notify" {
+    provide { VeinXwaylandSys } {
+        let wm = x11wm_test_wm()
+        wm.locked = true
+        wm.selection.pending_wl_data_bytes = [1u8, 2u8, 3u8]
+        wm.selection.wayland_clipboard_mimes = ["text/plain"]
+        wm.selection.x11_clipboard_owner = 44u32
+
+        let req = RawX11Event { kind: X11_EV_SELECTION_REQUEST, parent: 77u32, atom: ATOM_CLIPBOARD, target: 999u32, data0: 500u32, data1: 9u32, ..RawX11Event.zero() }
+        wm.handle_event(req)
+        assert !wm.selection.incr_out_active
+        assert wm.selection.incr_out_bytes.is_empty()
+        assert wm.selection.pending_wl_data_bytes.len() == 3u64
+
+        let xfx = RawX11Event { kind: X11_EV_XFIXES_SEL_NOTIFY, window: 555u32, atom: 23u32, ..RawX11Event.zero() }
+        wm.handle_event(xfx)
+        assert wm.selection.x11_clipboard_owner == 44u32
+        assert !wm.selection.x11_owns_clipboard
+        assert !wm.selection.x11_clipboard_changed
+
+        // SELECTION_NOTIFY for a foreign requestor window is ignored even when unlocked
+        wm.locked = false
+        let sn_foreign = RawX11Event { kind: X11_EV_SELECTION_NOTIFY, window: 999u32, atom: 23u32, data0: 500u32, ..RawX11Event.zero() }
+        wm.handle_event(sn_foreign)
+        assert wm.selection.x11_clipboard_bytes.is_empty()
+        assert !wm.selection.x11_clipboard_changed
+    }
+}
+
+test "x11wm destroy and unmap clean grab owners incr and pending state" {
+    provide { VeinXwaylandSys } {
+        let wm = x11wm_test_wm()
+        wm.windows = [x11wm_test_win(10u32), x11wm_test_win(11u32)]
+        wm.windows[1].transient_for = 10u32
+        wm.windows[1].floating = true
+        wm.keyboard_grabbed_win = 10u32
+        wm.focus = FocusTarget.X11 { window: 10u32 }
+        wm.selection.x11_clipboard_owner = 10u32
+        wm.selection.x11_owns_clipboard = true
+        wm.selection.x11_clipboard_bytes = [5u8, 6u8]
+        wm.selection.x11_primary_owner = 11u32
+        wm.pending_activations = [10u32, 11u32]
+        wm.pending_props_changes = [10u32, 11u32]
+        wm.pending_parent_changes = [(11u32, 10u32)]
+        assert wm.start_incr_out(10u32, 700u32, 26u32, [1u8, 2u8])
+        assert wm.start_incr_out(11u32, 701u32, 26u32, [3u8, 4u8, 5u8])
+        assert wm.selection.incr_out_active
+        assert wm.selection.incr_out_win == 10u32
+        assert wm.selection.incr_out_extra.len() == 1u64
+
+        let destroy_ev = RawX11Event { kind: X11_EV_DESTROY_NOTIFY, window: 10u32, ..RawX11Event.zero() }
+        wm.handle_event(destroy_ev)
+        assert wm.keyboard_grabbed_win == 0u32
+        assert wm.focus is .None
+        assert wm.find_window(10u32) is .None
+        assert wm.windows.len() == 1u64
+        assert wm.windows[0].transient_for == 0u32
+        assert !wm.windows[0].floating
+        assert wm.selection.x11_clipboard_owner == 0u32
+        assert !wm.selection.x11_owns_clipboard
+        assert wm.selection.x11_clipboard_bytes.is_empty()
+        assert wm.selection.x11_clipboard_cleared
+        assert wm.pending_activations.len() == 1u64
+        assert wm.pending_activations[0] == 11u32
+        assert wm.pending_props_changes.len() == 1u64
+        assert wm.pending_props_changes[0] == 11u32
+        assert wm.pending_parent_changes.len() == 1u64
+        assert wm.pending_parent_changes[0].0 == 11u32
+        assert wm.pending_parent_changes[0].1 == 0u32
+        // Window 11's concurrent INCR transfer survived window 10's destruction
+        assert wm.selection.incr_out_active
+        assert wm.selection.incr_out_win == 11u32
+
+        let unmap_ev = RawX11Event { kind: X11_EV_UNMAP_NOTIFY, window: 11u32, ..RawX11Event.zero() }
+        wm.handle_event(unmap_ev)
+        assert wm.windows.len() == 1u64
+        assert !wm.windows[0].mapped
+        assert wm.selection.incr_out_win == 0u32
+        assert !wm.selection.incr_out_active
+        assert wm.selection.incr_out_bytes.is_empty()
+        assert wm.selection.incr_out_extra.is_empty()
+        assert wm.selection.x11_primary_owner == 0u32
+
+        // Single-slot cleanup path also fully resets incr_out_active on destroy
+        let wm2 = x11wm_test_wm()
+        wm2.windows = [x11wm_test_win(20u32)]
+        assert wm2.start_incr_out(20u32, 800u32, 26u32, [9u8, 8u8])
+        let destroy2 = RawX11Event { kind: X11_EV_DESTROY_NOTIFY, window: 20u32, ..RawX11Event.zero() }
+        wm2.handle_event(destroy2)
+        assert !wm2.selection.incr_out_active
+        assert wm2.selection.incr_out_win == 0u32
+        assert wm2.selection.incr_out_bytes.is_empty()
+    }
+}
+
+test "x11wm concurrent incr slots and SEL_MAX_BYTES abort guard" {
+    let wm = x11wm_test_wm()
+    let chunk1 = [1u8, 2u8, 3u8]
+    let chunk2 = [4u8, 5u8, 6u8, 7u8]
+    assert wm.start_incr_out(100u32, 10u32, 26u32, chunk1)
+    assert wm.start_incr_out(101u32, 10u32, 26u32, chunk2)
+    assert wm.selection.incr_out_win == 100u32
+    assert wm.selection.incr_out_bytes.len() == 3u64
+    assert wm.selection.incr_out_extra.len() == 1u64
+
+    // Re-request from the same (window, property) restarts its slot without adding duplicates
+    assert wm.start_incr_out(101u32, 10u32, 27u32, chunk1)
+    assert wm.selection.incr_out_extra.len() == 1u64
+    assert wm.selection.incr_out_extra[0].typ == 27u32
+
+    // Filling the remaining concurrent slots never clobbers slot 0 and refuses past the cap
+    for w in 102u32..133u32 {
+        let before_len = wm.selection.incr_out_extra.len()
+        let ok = wm.start_incr_out(w, 10u32, 26u32, chunk1)
+        assert ok == (before_len < MAX_INCR_EXTRA_TRANSFERS)
+    }
+    assert wm.selection.incr_out_win == 100u32
+    assert wm.selection.incr_out_bytes.len() == 3u64
+    assert wm.selection.incr_out_extra.len() == MAX_INCR_EXTRA_TRANSFERS
+
+    // Incoming INCR tracks distinct properties concurrently
+    wm.start_incr_in(false, 11u32)
+    wm.start_incr_in(true, 12u32)
+    assert wm.selection.incr_in_active
+    assert wm.selection.incr_in_prop == 11u32
+    assert wm.selection.incr_in_extra.len() == 1u64
+
+    assert incr_chunk_fits_limit(0u64, SEL_MAX_BYTES)
+    assert !incr_chunk_fits_limit(0u64, SEL_MAX_BYTES + 1u64)
+    assert incr_chunk_fits_limit(SEL_MAX_BYTES - 10u64, 10u64)
+    assert !incr_chunk_fits_limit(SEL_MAX_BYTES - 10u64, 11u64)
+}
+
+test "x11wm focus stealing prevention guards mapped and override redirect windows" {
+    let w = x11wm_test_win(42u32)
+    assert x11_window_can_receive_focus(w, false)
+    assert x11_active_window_allows_immediate_focus(2u32, w, false)
+    assert !x11_active_window_allows_immediate_focus(1u32, w, false)
+    assert !x11_active_window_allows_immediate_focus(0u32, w, false)
+    assert !x11_active_window_allows_immediate_focus(2u32, w, true)
+    assert x11_change_state_restores_focus(w, false)
+    assert !x11_change_state_restores_focus(w, true)
+
+    w.mapped = false
+    assert !x11_window_can_receive_focus(w, false)
+    assert !x11_active_window_allows_immediate_focus(2u32, w, false)
+    assert !x11_change_state_restores_focus(w, false)
+
+    w.mapped = true
+    w.override_redirect = true
+    assert !x11_window_can_receive_focus(w, false)
+    assert !x11_active_window_allows_immediate_focus(2u32, w, false)
+    assert !x11_change_state_restores_focus(w, false)
+}
+
+test "x11wm configure request clamps geometry and honors stack mode and sibling" {
+    provide { VeinXwaylandSys } {
+        let wm = x11wm_test_wm()
+        wm.windows = [x11wm_test_win(50u32), x11wm_test_win(51u32)]
+        let ev = RawX11Event {
+            kind: X11_EV_CONFIGURE_REQUEST,
+            window: 50u32,
+            x: 999999i32,
+            y: -999999i32,
+            width: 999999i32,
+            height: 0i32,
+            value_mask: XCB_CFG_X | XCB_CFG_Y | XCB_CFG_WIDTH | XCB_CFG_HEIGHT | XCB_CFG_STACK_MODE,
+            data0: 51u32,
+            data1: X11_STACK_ABOVE,
+            ..RawX11Event.zero()
+        }
+        wm.handle_event(ev)
+        assert wm.windows[0].x11_win == 51u32
+        assert wm.windows[1].x11_win == 50u32
+        assert wm.windows[1].x == 32768i32
+        assert wm.windows[1].y == -32768i32
+        assert wm.windows[1].width == 32768i32
+        assert wm.windows[1].height == 1i32
+    }
+
+    let wm = x11wm_test_wm()
+    wm.windows = [x11wm_test_win(1u32), x11wm_test_win(2u32), x11wm_test_win(3u32)]
+    wm.apply_stack_mode(1u32, 2u32, X11_STACK_ABOVE)
+    assert wm.windows[0].x11_win == 2u32
+    assert wm.windows[1].x11_win == 1u32
+    assert wm.windows[2].x11_win == 3u32
+
+    wm.apply_stack_mode(3u32, 0u32, X11_STACK_BELOW)
+    assert wm.windows[0].x11_win == 3u32
+
+    wm.apply_stack_mode(3u32, 1u32, X11_STACK_ABOVE)
+    assert wm.windows[wm.windows.len() - 1u64].x11_win == 3u32
+
+    // TopIf: window 1 (bottom) moves directly above sibling 2
+    wm.windows = [x11wm_test_win(1u32), x11wm_test_win(2u32), x11wm_test_win(3u32)]
+    wm.apply_stack_mode(1u32, 2u32, X11_STACK_TOP_IF)
+    assert wm.windows[0].x11_win == 2u32
+    assert wm.windows[1].x11_win == 1u32
+}
+
+test "x11wm on_disconnect clears wayland mimes pending bytes and incr slots" {
+    let wm = x11wm_test_wm()
+    wm.selection.wayland_clipboard_mimes = ["text/plain"]
+    wm.selection.wayland_primary_mimes = ["text/plain"]
+    wm.selection.pending_wl_data_bytes = [1u8, 2u8]
+    wm.selection.pending_wl_primary_bytes = [3u8]
+    wm.selection.x11_clipboard_owner = 99u32
+    wm.selection.x11_primary_owner = 100u32
+    assert wm.start_incr_out(100u32, 10u32, 26u32, [1u8, 2u8])
+    assert wm.start_incr_out(101u32, 10u32, 26u32, [1u8, 2u8])
+    wm.start_incr_in(false, 11u32)
+    wm.start_incr_in(true, 12u32)
+    wm.on_disconnect()
+    assert wm.selection.wayland_clipboard_mimes.is_empty()
+    assert wm.selection.wayland_primary_mimes.is_empty()
+    assert wm.selection.pending_wl_data_bytes.is_empty()
+    assert wm.selection.pending_wl_primary_bytes.is_empty()
+    assert wm.selection.x11_clipboard_owner == 0u32
+    assert wm.selection.x11_primary_owner == 0u32
+    assert !wm.selection.incr_in_active
+    assert wm.selection.incr_in_extra.is_empty()
+    assert !wm.selection.incr_out_active
+    assert wm.selection.incr_out_extra.is_empty()
+}

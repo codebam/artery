@@ -26,10 +26,19 @@
 // Exit 0 if the checks pass, 1 if they fail, 2 if the test could not run.
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
 
 static int wait_focus(Display *display, Window window, int attempts) {
     for (int attempt = 0; attempt < attempts; attempt++) {
@@ -52,16 +61,37 @@ static Window make_window(Display *display, int x, int y, int w, int h) {
     return window;
 }
 
-static void map_and_wait(Display *display, Window window) {
+static int map_and_wait(Display *display, Window window) {
     XMapWindow(display, window);
     XFlush(display);
+    const long long deadline = now_ms() + 10000;
     for (;;) {
-        XEvent event;
-        XNextEvent(display, &event);
-        if (event.type == MapNotify && event.xmap.window == window) {
+        while (XPending(display) > 0) {
+            XEvent event;
+            XNextEvent(display, &event);
+            if (event.type == MapNotify && event.xmap.window == window) {
+                return 1;
+            }
+        }
+        const long long remain = deadline - now_ms();
+        if (remain <= 0) {
+            break;
+        }
+        struct pollfd pfd = {.fd = ConnectionNumber(display), .events = POLLIN};
+        int ready = poll(&pfd, 1, remain > 10000 ? 10000 : (int)remain);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            fprintf(stderr, "poll on the X connection failed: %s\n", strerror(errno));
+            return 0;
+        }
+        if (ready == 0) {
             break;
         }
     }
+    fprintf(stderr, "timed out waiting for MapNotify on 0x%lx\n", (unsigned long)window);
+    return 0;
 }
 
 // The EWMH root-window ClientMessage shape: action (0 remove, 1 add, 2 toggle),
@@ -124,14 +154,18 @@ static int check_activate(Display *display) {
     int screen = DefaultScreen(display);
     Window root = RootWindow(display, screen);
     Window first = make_window(display, 0, 0, 800, 600);
-    map_and_wait(display, first);
+    if (!map_and_wait(display, first)) {
+        return 1;
+    }
     if (!wait_focus(display, first, 100)) {
         fprintf(stderr, "the first window never got the input focus\n");
         return 1;
     }
 
     Window second = make_window(display, 40, 40, 400, 300);
-    map_and_wait(display, second);
+    if (!map_and_wait(display, second)) {
+        return 1;
+    }
     XFlush(display);
     // Let Xwayland associate the new window's wl_surface before asking to
     // activate it; a real toolkit has already painted and committed by the
@@ -159,7 +193,9 @@ static int check_modal(Display *display) {
     int screen = DefaultScreen(display);
     Window root = RootWindow(display, screen);
     Window window = make_window(display, 0, 0, 800, 600);
-    map_and_wait(display, window);
+    if (!map_and_wait(display, window)) {
+        return 1;
+    }
     if (!wait_focus(display, window, 100)) {
         fprintf(stderr, "the window never got the input focus\n");
         return 1;
@@ -200,9 +236,10 @@ int main(int argc, char **argv) {
         return check_modal(display);
     }
 
-    int screen = DefaultScreen(display);
     Window window = make_window(display, 0, 0, 800, 600);
-    map_and_wait(display, window);
+    if (!map_and_wait(display, window)) {
+        return 1;
+    }
 
     // Polled rather than waited on: focus is set by the compositor a moment
     // after the map (the shell focuses a new window once it has seen it), and

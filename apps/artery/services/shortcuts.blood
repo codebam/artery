@@ -26,8 +26,24 @@ pub struct GrantedShortcut {
 }
 
 /// Validate a portal shortcut trigger chord:
-/// - rejects empty trigger (no auto-assigned chords)
+/// - rejects empty trigger (no auto-assigned chords) or malformed multi-key chords
 /// - rejects modifier-less single printable keys (prevents keylogging)
+/// - rejects bare/Shift-only command-hijacking keys and unmodified non-ASCII keys
+priv fn shortcut_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 0x41 && b <= 0x5a { b + 32u8 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_bare_hijack_key(lower_key: str) -> bool {
+    lower_key == "space" || lower_key == "return" || lower_key == "enter"
+        || lower_key == "tab" || lower_key == "backspace" || lower_key == "delete"
+        || lower_key == "escape" || lower_key == "esc"
+}
+
 pub fn validate_shortcut_request(req: RequestedShortcut) -> Option<GrantedShortcut> {
     let trig = req.trigger.trim()
     if trig.is_empty() || req.id.is_empty() {
@@ -37,8 +53,12 @@ pub fn validate_shortcut_request(req: RequestedShortcut) -> Option<GrantedShortc
     let has_alt = false
     let has_logo = false
     let last_part = ""
+    let key_count = 0u64
     for part in trig.split("+") {
         let p = part.trim()
+        if p.is_empty() {
+            return .None
+        }
         if p == "CTRL" || p == "Ctrl" || p == "Control" || p == "ctrl" {
             has_ctrl = true
         } else if p == "ALT" || p == "Alt" || p == "alt" {
@@ -47,12 +67,24 @@ pub fn validate_shortcut_request(req: RequestedShortcut) -> Option<GrantedShortc
             has_logo = true
         } else if p != "SHIFT" && p != "Shift" && p != "shift" {
             last_part = p
+            key_count = key_count + 1u64
         }
     }
-    if last_part.is_empty() {
+    // Require exactly one non-modifier key token so the displayed chord matches the parsed chord.
+    if key_count != 1u64 || last_part.is_empty() {
         return .None
     }
     let has_cmd = has_ctrl || has_alt || has_logo
+    if !has_cmd {
+        if is_bare_hijack_key(shortcut_ascii_lower(last_part)) {
+            return .None
+        }
+        for i in 0..last_part.len() {
+            if last_part.byte(i) >= 0x80 {
+                return .None
+            }
+        }
+    }
     // Single ASCII printable character without Ctrl/Alt/Super is refused.
     if last_part.len() == 1 && !has_cmd {
         let b = last_part.byte(0)
@@ -214,6 +246,11 @@ pub fn GlobalShortcutsState.create_session(
     app_id: str,
     owner: str,
 ) -> Result<(), str> {
+    if st.sessions.get_view(path) is .Some(existing) {
+        if owner.is_empty() || existing.owner != owner {
+            return .Err("caller does not own shortcut session")
+        }
+    }
     if !st.sessions.contains_str(path) && st.sessions.len() >= MAX_SHORTCUT_SESSIONS {
         return .Err("too many shortcut sessions")
     }
@@ -230,14 +267,19 @@ pub fn GlobalShortcutsState.create_session(
 
 /// Bind requested shortcuts. Returns `Ok(None)` when satisfied immediately from persisted grants,
 /// `Ok(Some(consent))` when queued for shell approval, or `Err` when headless/invalid.
+/// `sender` is verified against the session owner when a non-empty bus name is supplied.
 pub fn GlobalShortcutsState.bind_shortcuts(
     mut st: GlobalShortcutsState,
     req_path: str,
     path: str,
     requested: [RequestedShortcut],
+    sender: str = "",
 ) -> Result<Option<PendingShortcutConsent>, str> {
     let .Some(session) = st.sessions.get_cloned(path) else {
         return .Err("unknown shortcut session")
+    }
+    if !sender.is_empty() && session.owner != sender {
+        return .Err("caller does not own shortcut session")
     }
     if requested.len() > MAX_SHORTCUTS_PER_PICKER {
         return .Err("too many shortcuts requested")
@@ -297,7 +339,13 @@ pub fn GlobalShortcutsState.resolve_consent(
             description: sc.description.clone(),
             trigger: sc.chord.clone(),
         }) is .Some(g) {
-            clean.push(g)
+            // Every granted shortcut must be a subset of what the user was asked to consent to.
+            for req_sc in consent.requested {
+                if req_sc.id == g.id && req_sc.chord == g.chord {
+                    clean.push(g)
+                    break
+                }
+            }
         }
     }
     session.bound = clean.clone()
@@ -312,9 +360,13 @@ pub fn GlobalShortcutsState.resolve_consent(
 pub fn GlobalShortcutsState.list_shortcuts(
     st: GlobalShortcutsState,
     path: str,
+    sender: str = "",
 ) -> Result<Vec<GrantedShortcut>, str> {
     let .Some(session) = st.sessions.get_view(path) else {
         return .Err("unknown shortcut session")
+    }
+    if !sender.is_empty() && session.owner != sender {
+        return .Err("caller does not own shortcut session")
     }
     .Ok(session.bound.clone())
 }
@@ -329,7 +381,7 @@ pub fn GlobalShortcutsState.close_session(
     let .Some(session) = st.sessions.get_view(path) else {
         return .Ok([])
     }
-    if !session.owner.is_empty() && session.owner != sender {
+    if session.owner.is_empty() || session.owner != sender {
         return .Err("caller does not own shortcut session")
     }
     st.pending_consents.retain { c => c.session_handle != path }
@@ -460,4 +512,79 @@ pub fn GlobalShortcutsState.match_key_event(
         st.held = move remaining
     }
     signals
+}
+
+test "global shortcut validate rejects bare hijack keys non-ascii and multi-key chords" {
+    let hijack: Vec<str> = ["Space", "Return", "Enter", "Tab", "BackSpace", "Delete", "Escape"]
+    for k in hijack {
+        assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: k.clone() }) is .None
+        assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "Shift+$k" }) is .None
+    }
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "space" }) is .None
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "escape" }) is .None
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "é" }) is .None
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "€" }) is .None
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "CTRL+a+b" }) is .None
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "CTRL+ALT+a+b" }) is .None
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "a+b" }) is .None
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "CTRL++a" }) is .None
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "CTRL+" }) is .None
+
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "CTRL+Space" }) is .Some(_)
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "CTRL+ALT+Tab" }) is .Some(_)
+    assert validate_shortcut_request(RequestedShortcut { id: "k", description: "", trigger: "F9" }) is .Some(_)
+}
+
+test "global shortcut session ownership close and sender checks" {
+    let gs = GlobalShortcutsState.new(true)
+    assert gs.create_session("/gs/1", "org.example.app", ":1.1") is .Ok(())
+    assert gs.create_session("/gs/1", "org.evil", ":1.2") is .Err(_)
+    if gs.sessions.get_view("/gs/1") is .Some(s) {
+        assert s.owner == ":1.1"
+        assert s.app_id == "org.example.app"
+    } else {
+        assert false
+    }
+    assert gs.create_session("/gs/1", "org.example.app", ":1.1") is .Ok(())
+
+    let reqs: Vec<RequestedShortcut> = [RequestedShortcut { id: "ptt", description: "Talk", trigger: "CTRL+m" }]
+    assert gs.bind_shortcuts("/gs/r0", "/gs/1", reqs.view_of(), ":1.2") is .Err(_)
+    assert gs.bind_shortcuts("/gs/r1", "/gs/1", reqs.view_of(), ":1.1") is .Ok(.Some(_))
+    assert gs.list_shortcuts("/gs/1", ":1.2") is .Err(_)
+    assert gs.list_shortcuts("/gs/1", ":1.1") is .Ok(_)
+
+    // Empty-owner session must not be closable by arbitrary senders.
+    assert gs.create_session("/gs/empty", "org.example.app", "") is .Ok(())
+    assert gs.close_session("/gs/empty", ":1.9", 10u64) is .Err(_)
+    assert gs.close_session("/gs/1", ":1.2", 11u64) is .Err(_)
+    assert gs.close_session("/gs/1", ":1.1", 12u64) is .Ok(_)
+}
+
+test "global shortcut consent resolution only grants requested subset" {
+    let gs = GlobalShortcutsState.new(true)
+    assert gs.create_session("/gs/c1", "org.example.app", ":1.1") is .Ok(())
+    let reqs: Vec<RequestedShortcut> = [
+        RequestedShortcut { id: "mute", description: "Mute", trigger: "CTRL+m" },
+        RequestedShortcut { id: "deafen", description: "Deafen", trigger: "CTRL+d" },
+    ]
+    assert gs.bind_shortcuts("/gs/cr1", "/gs/c1", reqs.view_of(), ":1.1") is .Ok(.Some(_))
+
+    let approved: Vec<GrantedShortcut> = [
+        GrantedShortcut { id: "mute", description: "Mute", chord: "CTRL+m", has_command_mod: true },
+        GrantedShortcut { id: "unrequested", description: "Extra", chord: "CTRL+e", has_command_mod: true },
+        GrantedShortcut { id: "deafen", description: "Tampered", chord: "CTRL+ALT+d", has_command_mod: true },
+    ]
+    let res = gs.resolve_consent("/gs/cr1", approved.view_of())
+    assert res is .Ok(_)
+    if res is .Ok(granted) {
+        assert granted.len() == 1u64
+        assert granted[0].id == "mute"
+        assert granted[0].chord == "CTRL+m"
+    }
+    if gs.sessions.get_view("/gs/c1") is .Some(s) {
+        assert s.bound.len() == 1u64
+        assert s.bound[0].id == "mute"
+    } else {
+        assert false
+    }
 }

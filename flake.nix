@@ -508,8 +508,74 @@ EOF
             echo "  blood check --all-errors && blood lint && blood test"
           '';
         };
+
+        # Pure, non-compositor checks. Each runs against a read-only copy of
+        # the flake source in the Nix sandbox: no network, no /dev/dri, no
+        # host runtime directories. Scripts that follow the repository's
+        # automake-style convention exit 77 when a prerequisite (for example
+        # /run/user or /run/udev) is unavailable in the sandbox; that is
+        # reported as a skip rather than a failure.
+        mkCheck = name: command:
+          pkgs.runCommand "artery-check-${name}" {
+            src = self;
+            nativeBuildInputs = with pkgs; [
+              bash
+              coreutils
+              findutils
+              gnugrep
+              gnused
+              util-linux
+              python3
+              nodejs
+            ];
+          } ''
+            set -e
+            export HOME="$TMPDIR/home"
+            export XDG_RUNTIME_DIR="$TMPDIR/xdg-runtime"
+            export npm_config_cache="$TMPDIR/npm-cache"
+            export npm_config_update_notifier=false
+            export npm_config_audit=false
+            export npm_config_fund=false
+            mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
+            chmod 700 "$XDG_RUNTIME_DIR"
+            cp -a "$src" source
+            chmod -R u+w source
+            patchShebangs source
+            cd source
+
+            echo "=== check ${name}"
+            set +e
+            ${command}
+            status=$?
+            set -e
+            if [ "$status" -eq 77 ]; then
+              echo "=== check ${name}: skipped (exit 77: prerequisite unavailable in pure sandbox)"
+            elif [ "$status" -ne 0 ]; then
+              echo "=== check ${name}: FAILED (exit $status)" >&2
+              exit "$status"
+            else
+              echo "=== check ${name}: passed"
+            fi
+            touch "$out"
+          '';
       in
       {
+        checks = {
+          zero-rust-policy = mkCheck "zero-rust-policy"
+            "bash tests/zero-rust-policy.test.sh";
+          integration-runner = mkCheck "integration-runner"
+            "bash tests/integration-runner.test.sh";
+          bench-shell-parse = mkCheck "bench-shell-parse"
+            "bash tests/bench-shell-parse.test.sh";
+          stall-watch = mkCheck "stall-watch"
+            "bash tests/stall-watch.test.sh";
+          virtual-monitors = mkCheck "virtual-monitors"
+            "bash tests/virtual-monitors.test.sh";
+          vendor-shell-deps = mkCheck "vendor-shell-deps"
+            "bash scripts/vendor-shell-deps.sh --check";
+          npm-test = mkCheck "npm-test" "npm test";
+        };
+
         packages = {
           inherit wpe webkitgtk chromium cef servoshell wpewebkit;
           artery = arteryBin;

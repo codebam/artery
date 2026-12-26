@@ -58,14 +58,26 @@ test "anr wait leaves view open, late pong resolves, and kill closes view" {
         let flagged = state.input.anr.tick(state.views.items.view_of(), false, 8_000)
         assert flagged.len() == 1 && flagged[0] == vid
 
-        // `wait` clears flag while keeping view alive and pending ping outstanding.
+        // `wait` clears flag, keeps view alive, and restarts the pending timer
+        // from the resolution time instead of leaving the stale 2_000 stamp.
         dispatch_json(mut state, shell, "{\"type\":\"view.anr_resolve\",\"id\":$vid,\"action\":\"wait\"}")
         assert state.input.anr.flagged.lookup(vid) == .None
-        assert state.input.anr.pending.lookup(vid) == .Some(2_000)
+        let .Some(snooze_at) = state.input.anr.pending.lookup(vid) else { assert false; return }
+        assert snooze_at != 2_000
         assert state.views.find_index(vid).is_some()
 
-        // Re-flagged if still silent on next round.
-        let reflagged = state.input.anr.tick(state.views.items.view_of(), false, 9_500)
+        // A round shortly after the snooze must not immediately re-flag the view.
+        let probe = if snooze_at + 1_000 > 8_000 && (snooze_at + 1_000 - 8_000) < 1_000 {
+            snooze_at + 2_000
+        } else {
+            snooze_at + 1_000
+        }
+        let snoozed = state.input.anr.tick(state.views.items.view_of(), false, probe)
+        assert snoozed.is_empty()
+        assert state.input.anr.flagged.lookup(vid) == .None
+
+        // Re-flagged only once the refreshed ANR timeout elapses.
+        let reflagged = state.input.anr.tick(state.views.items.view_of(), false, probe + 5_000)
         assert reflagged.len() == 1 && reflagged[0] == vid
 
         // Late pong clears both pending and flagged state.
@@ -101,4 +113,82 @@ test "anr respects disable config and locked sessions" {
     assert !state.input.anr.enabled
     let off_flags = state.input.anr.tick(state.views.items.view_of(), false, 20_000)
     assert off_flags.is_empty()
+}
+
+test "anr wait resolve resets pending timer so next tick does not re-flag" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 320, height: 240 }
+    let vid = add_placed_view(mut state, 400, "hang.app", "Frozen", rect, false)
+
+    let _ = state.input.anr.tick(state.views.items.view_of(), false, 2_000)
+    let flagged = state.input.anr.tick(state.views.items.view_of(), false, 7_000)
+    assert flagged.len() == 1 && flagged[0] == vid
+    assert state.input.anr.pending.lookup(vid) == .Some(2_000)
+    assert state.input.anr.flagged.lookup(vid) == .Some(7_000)
+
+    // `wait` (kill == false) restarts pending from now_ms and clears the flag.
+    assert !state.input.anr.resolve(vid, false, 7_100)
+    assert state.input.anr.flagged.lookup(vid) == .None
+    assert state.input.anr.pending.lookup(vid) == .Some(7_100)
+
+    // The next 1s tick must see Wait, not Flag, despite the old 2_000 stamp.
+    let next = state.input.anr.tick(state.views.items.view_of(), false, 8_100)
+    assert next.is_empty()
+    assert state.input.anr.flagged.lookup(vid) == .None
+    assert state.input.anr.pending.lookup(vid) == .Some(7_100)
+
+    // Still quiet before the refreshed 5s deadline; re-flagged exactly at it.
+    let early = state.input.anr.tick(state.views.items.view_of(), false, 11_000)
+    assert early.is_empty()
+    let at_deadline = state.input.anr.tick(state.views.items.view_of(), false, 12_100)
+    assert at_deadline.len() == 1 && at_deadline[0] == vid
+    assert state.input.anr.flagged.lookup(vid) == .Some(12_100)
+}
+
+test "anr kill resolve clears pending and flagged entries" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 320, height: 240 }
+    let vid = add_placed_view(mut state, 410, "hang.app", "Frozen", rect, false)
+
+    let _ = state.input.anr.tick(state.views.items.view_of(), false, 2_000)
+    let flagged = state.input.anr.tick(state.views.items.view_of(), false, 7_000)
+    assert flagged.len() == 1 && flagged[0] == vid
+
+    // `kill` reports true and drops both tracking entries.
+    assert state.input.anr.resolve(vid, true, 7_100)
+    assert state.input.anr.pending.lookup(vid) == .None
+    assert state.input.anr.flagged.lookup(vid) == .None
+}
+
+test "anr tick prunes stale pending and flagged ids for closed and unmapped views" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 320, height: 240 }
+    let closed_id = add_placed_view(mut state, 500, "gone.app", "Gone", rect, false)
+    let unmapped_id = add_placed_view(mut state, 501, "hide.app", "Hidden", rect, false)
+    let live_id = add_placed_view(mut state, 502, "live.app", "Live", rect, false)
+
+    let _ = state.input.anr.tick(state.views.items.view_of(), false, 2_000)
+    let flagged = state.input.anr.tick(state.views.items.view_of(), false, 7_000)
+    assert flagged.len() == 3
+    assert state.input.anr.pending.lookup(closed_id) == .Some(2_000)
+    assert state.input.anr.flagged.lookup(closed_id) == .Some(7_000)
+    assert state.input.anr.pending.lookup(unmapped_id) == .Some(2_000)
+    assert state.input.anr.flagged.lookup(unmapped_id) == .Some(7_000)
+
+    // Simulate a missed `on_view_closed`: drop the view from the registry directly.
+    let _ = state.views.remove(closed_id)
+    // Simulate an unmapped view that is still in the registry.
+    let .Some(u_idx) = state.views.find_index(unmapped_id) else { assert false; return }
+    state.views.items[u_idx].mapped = false
+    // The live view pongs and must remain tracked.
+    state.input.anr.on_pong(live_id)
+
+    let flags = state.input.anr.tick(state.views.items.view_of(), false, 10_000)
+    assert flags.is_empty()
+    assert state.input.anr.pending.lookup(closed_id) == .None
+    assert state.input.anr.flagged.lookup(closed_id) == .None
+    assert state.input.anr.pending.lookup(unmapped_id) == .None
+    assert state.input.anr.flagged.lookup(unmapped_id) == .None
+    assert state.input.anr.pending.lookup(live_id) == .Some(10_000)
+    assert state.input.anr.flagged.lookup(live_id) == .None
 }

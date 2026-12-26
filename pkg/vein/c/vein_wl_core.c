@@ -223,12 +223,17 @@ static const VeinOutputDesc *find_output_desc(const DispSlot *d, uint64_t output
     return NULL;
 }
 
-static void push_event(DispSlot *d, const VeinWlEvent *ev, const uint8_t *payload, uint32_t payload_len) {
-    if (!d) return;
+static void close_event_fds(const VeinWlEvent *ev);
+
+static int push_event(DispSlot *d, const VeinWlEvent *ev, const uint8_t *payload, uint32_t payload_len) {
+    if (!d) return -1;
     if (d->q_count == d->q_cap) {
         uint32_t new_cap = d->q_cap ? d->q_cap * 2u : 256u;
         QueuedWlEvent *nq = (QueuedWlEvent *)calloc(new_cap, sizeof(QueuedWlEvent));
-        if (!nq) return;
+        if (!nq) {
+            close_event_fds(ev);
+            return -1;
+        }
         for (uint32_t i = 0; i < d->q_count; i++) {
             uint32_t src = (d->q_head + i) % d->q_cap;
             nq[i] = d->queue[src];
@@ -242,13 +247,18 @@ static void push_event(DispSlot *d, const VeinWlEvent *ev, const uint8_t *payloa
     uint8_t *p_copy = NULL;
     if (payload && payload_len > 0) {
         p_copy = malloc(payload_len);
-        if (p_copy) memcpy(p_copy, payload, payload_len);
+        if (!p_copy) {
+            close_event_fds(ev);
+            return -1;
+        }
+        memcpy(p_copy, payload, payload_len);
     }
     d->queue[d->q_tail].ev = *ev;
     d->queue[d->q_tail].payload = p_copy;
     d->queue[d->q_tail].payload_len = p_copy ? payload_len : 0u;
     d->q_tail = (d->q_tail + 1u) % d->q_cap;
     d->q_count++;
+    return 0;
 }
 
 static void set_cloexec_fd(int fd) {
@@ -496,15 +506,17 @@ static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res
             for (uint32_t i = 0; i < MAX_COLOR_CREATORS; i++) {
                 if (!d->color_creators[i].in_use) { free_idx = (int)i; break; }
             }
-            if (free_idx >= 0) {
-                VeinColorCreatorSlot *cr = &d->color_creators[free_idx];
-                memset(cr, 0, sizeof(*cr));
-                cr->in_use = 1u;
-                cr->obj_id = ev->new_obj_id;
-                cr->min_lum_0001 = 2000u;
-                cr->max_lum = 1000u;
-                cr->ref_white = 203u;
+            if (free_idx < 0) {
+                wl_client_post_no_memory(wl_resource_get_client(res));
+                return 1;
             }
+            VeinColorCreatorSlot *cr = &d->color_creators[free_idx];
+            memset(cr, 0, sizeof(*cr));
+            cr->in_use = 1u;
+            cr->obj_id = ev->new_obj_id;
+            cr->min_lum_0001 = 2000u;
+            cr->max_lum = 1000u;
+            cr->ref_white = 203u;
             return 0;
         }
         if ((opcode == 6u || opcode == 8u) && ev->new_obj_id != 0u) { // create_windows_scrgb / bt2100
@@ -560,6 +572,14 @@ static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res
         }
         VeinColorCreatorSlot *cr = color_find_creator(d, ev->obj_id);
         if (!cr) return 0;
+        if ((opcode == 1u || opcode == 3u) && ev->arg_count < 1u) {
+            wl_client_post_implementation_error(wl_resource_get_client(res), "missing required argument");
+            return 1;
+        }
+        if (opcode == 5u && ev->arg_count < 3u) {
+            wl_client_post_implementation_error(wl_resource_get_client(res), "missing required argument");
+            return 1;
+        }
         if (opcode == 1u) { // set_tf_named(tf)
             if (cr->has_tf) {
                 wl_resource_post_error(res, 1u, "tf already set");
@@ -800,9 +820,10 @@ static uint64_t lookup_obj_for_resource(uint32_t disp_idx, struct wl_resource *r
     return 0;
 }
 
-static void parse_sig_args(uint32_t disp_idx, const char *sig, const union wl_argument *wl_args, VeinWlEvent *ev,
-                           uint8_t *payload, uint32_t *payload_len, size_t payload_cap) {
+static int parse_sig_args(uint32_t disp_idx, const char *sig, const union wl_argument *wl_args, VeinWlEvent *ev,
+                          uint8_t *payload, uint32_t *payload_len, size_t payload_cap) {
     const char *p = sig;
+    int rc = 0;
     while (*p >= '0' && *p <= '9') p++;
     uint32_t wi = 0;
     uint32_t ai = 0;
@@ -829,7 +850,12 @@ static void parse_sig_args(uint32_t disp_idx, const char *sig, const union wl_ar
                 const char *s = wl_args[wi].s;
                 if (s) {
                     size_t sl = strlen(s);
-                    if (*payload_len + sl <= payload_cap) {
+                    if (sl > payload_cap || (size_t)*payload_len > payload_cap - sl || sl > UINT32_MAX) {
+                        // Keep scanning so later 'h' FD args are still recorded for close_event_fds.
+                        rc = -1;
+                        a->offset = 0;
+                        a->len = 0;
+                    } else {
                         a->offset = *payload_len;
                         a->len = (uint32_t)sl;
                         memcpy(payload + *payload_len, s, sl);
@@ -852,11 +878,18 @@ static void parse_sig_args(uint32_t disp_idx, const char *sig, const union wl_ar
             case 'a': {
                 a->kind = VEIN_ARG_ARRAY;
                 struct wl_array *arr = wl_args[wi].a;
-                if (arr && arr->size > 0 && (*payload_len + arr->size <= payload_cap)) {
-                    a->offset = *payload_len;
-                    a->len = (uint32_t)arr->size;
-                    memcpy(payload + *payload_len, arr->data, arr->size);
-                    *payload_len += (uint32_t)arr->size;
+                if (arr && arr->size > 0) {
+                    size_t alen = arr->size;
+                    if (alen > payload_cap || (size_t)*payload_len > payload_cap - alen || alen > UINT32_MAX) {
+                        rc = -1;
+                        a->offset = 0;
+                        a->len = 0;
+                    } else {
+                        a->offset = *payload_len;
+                        a->len = (uint32_t)alen;
+                        memcpy(payload + *payload_len, arr->data, alen);
+                        *payload_len += (uint32_t)alen;
+                    }
                 }
                 break;
             }
@@ -873,6 +906,7 @@ static void parse_sig_args(uint32_t disp_idx, const char *sig, const union wl_ar
         p++;
     }
     ev->arg_count = ai;
+    return rc;
 }
 
 static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
@@ -909,7 +943,12 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
         wl_client_post_no_memory(wl_resource_get_client(res));
         return 0;
     }
-    parse_sig_args(disp_idx, message->signature, args, &ev, payload, &payload_len, MAX_PAYLOAD);
+    if (parse_sig_args(disp_idx, message->signature, args, &ev, payload, &payload_len, MAX_PAYLOAD) < 0) {
+        close_event_fds(&ev);
+        free(payload);
+        wl_client_post_no_memory(wl_resource_get_client(res));
+        return 0;
+    }
 
     // Immediate new_id creation inside dispatcher so batched client requests resolve!
     if (meta->new_id_arg_index >= 0 && (uint32_t)meta->new_id_arg_index < ev.arg_count) {
@@ -942,16 +981,20 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
     }
 
     int color_handled = color_sync_dispatch(d, os, res, iface_idx, opcode, &ev);
-    if (!color_handled) {
-        push_event(d, &ev, payload, payload_len);
-    }
-    free(payload);
     if (color_handled) {
+        close_event_fds(&ev);
+        free(payload);
         if (meta->is_destructor && iface_idx != VEIN_IFACE_ext_session_lock_v1) {
             wl_resource_destroy(res);
         }
         return 0;
     }
+    if (push_event(d, &ev, payload, payload_len) < 0) {
+        free(payload);
+        wl_client_post_no_memory(wl_resource_get_client(res));
+        return 0;
+    }
+    free(payload);
 
     // Emit zwlr_foreign_toplevel_handle_v1 state + done synchronously so a
     // client's pipelined `set_fullscreen` + `wl_display.sync` always observes
@@ -1089,13 +1132,16 @@ static bool vein_global_filter(const struct wl_client *client, const struct wl_g
     }
     const GlobalSlot *gs = (const GlobalSlot *)p;
     if (!gs->in_use) return false;
-    uint32_t caps = VEIN_CLIENT_CAP_DEFAULT;
+    uint32_t caps = 0u;
+    bool registered = false;
     for (uint32_t i = 0; i < MAX_CLIENTS; i++) {
         if (g_clients[i].in_use && g_clients[i].wl == client) {
             caps = g_clients[i].cap_mask;
+            registered = true;
             break;
         }
     }
+    if (!registered) return false;
     if ((caps & gs->required_caps) != gs->required_caps) return false;
     if ((caps & gs->forbidden_caps) != 0u) return false;
     return true;
@@ -1222,6 +1268,11 @@ static void on_global_bind(struct wl_client *client, void *data, uint32_t versio
                 client, vein_wl_ifaces[VEIN_IFACE_ext_foreign_toplevel_handle_v1].iface, 1, 0);
             if (!h) continue;
             uint64_t h_oid = alloc_obj_slot(gs->disp_idx, cid, VEIN_IFACE_ext_foreign_toplevel_handle_v1, h);
+            if (h_oid == 0u) {
+                wl_resource_destroy(h);
+                wl_client_post_no_memory(client);
+                break;
+            }
             ObjSlot *hos = get_obj(h_oid);
             if (hos) hos->window_id = disp->snaps[si].win_id;
             wl_resource_post_event(res, 0u, h); // toplevel
@@ -1273,6 +1324,11 @@ uint64_t vein_wl_display_create(void) {
             g_disps[i].dmabuf_num_formats = 0;
             g_disps[i].dmabuf_linear_count = 0;
             g_disps[i].color_next_id = 3u;
+            g_disps[i].out_w = 0;
+            g_disps[i].out_h = 0;
+            g_disps[i].out_refresh_mhz = 0;
+            memset(g_disps[i].outputs, 0, sizeof(g_disps[i].outputs));
+            memset(g_disps[i].snaps, 0, sizeof(g_disps[i].snaps));
             memset(g_disps[i].color_creators, 0, sizeof(g_disps[i].color_creators));
             memset(g_disps[i].color_descs, 0, sizeof(g_disps[i].color_descs));
             g_disps[i].client_created_listener.notify = on_client_created;
@@ -1324,11 +1380,18 @@ void vein_wl_display_destroy(uint64_t disp_id) {
     d->dmabuf_num_formats = 0;
     d->dmabuf_linear_count = 0;
     memset(d->outputs, 0, sizeof(d->outputs));
+    memset(d->snaps, 0, sizeof(d->snaps));
+    memset(d->color_creators, 0, sizeof(d->color_creators));
+    memset(d->color_descs, 0, sizeof(d->color_descs));
+    d->out_w = 0;
+    d->out_h = 0;
+    d->out_refresh_mhz = 0;
     d->wl = NULL;
     d->loop = NULL;
     d->destroying = 0;
     d->in_use = 0;
     d->gen++;
+    if (d->gen == 0) d->gen = 1;
 }
 
 int32_t vein_wl_display_add_socket(uint64_t disp_id, const char *name) {
@@ -1339,11 +1402,16 @@ int32_t vein_wl_display_add_socket(uint64_t disp_id, const char *name) {
 
 int32_t vein_wl_display_add_socket_auto(uint64_t disp_id, uint8_t *out_buf, size_t out_cap) {
     DispSlot *d = get_disp(disp_id);
-    if (!d || !out_buf || out_cap == 0) return -1;
+    if (!d || !out_buf || out_cap < 128u) return -1;
     const char *s = wl_display_add_socket_auto(d->wl);
     if (!s) return -1;
     size_t len = strlen(s);
-    if (len >= out_cap) return -1;
+    if (len >= out_cap || len > (size_t)INT32_MAX) {
+        // No public name-based remove in libwayland-server; unlink the socket
+        // path so a failed copy never leaves an unreachable socket behind.
+        unlink(s);
+        return -1;
+    }
     memcpy(out_buf, s, len + 1);
     return (int32_t)len;
 }
@@ -1362,7 +1430,10 @@ uint64_t vein_wl_client_create_fd(uint64_t disp_id, int32_t fd, uint32_t cap_mas
     struct wl_client *wl = wl_client_create(d->wl, fd);
     if (!wl) return 0;
     ClientSlot *cs = find_or_register_client(disp_idx, wl);
-    if (!cs) return 0;
+    if (!cs) {
+        wl_client_destroy(wl);
+        return 0;
+    }
     cs->cap_mask = cap_mask;
     return make_handle(cs->gen, (uint32_t)(cs - g_clients));
 }
@@ -1443,15 +1514,24 @@ void vein_wl_set_dmabuf_feedback(uint64_t disp_id, int32_t table_fd, uint32_t ta
         d->dmabuf_table_fd = -1;
     }
     if (table_fd >= 0 && table_size > 0u && main_dev != 0u && num_formats > 0u) {
-        d->dmabuf_table_fd = dup(table_fd);
-        d->dmabuf_table_size = table_size;
-        d->dmabuf_main_dev = main_dev;
-        d->dmabuf_num_formats = num_formats > VEIN_MAX_DMABUF_FORMATS ? VEIN_MAX_DMABUF_FORMATS : num_formats;
-        uint32_t lc = linear_count > VEIN_MAX_DMABUF_FORMATS ? VEIN_MAX_DMABUF_FORMATS : linear_count;
-        if (linear_indices && lc > 0u) {
-            memcpy(d->dmabuf_linear_indices, linear_indices, lc * sizeof(uint16_t));
-            d->dmabuf_linear_count = lc;
+        int fd = fcntl(table_fd, F_DUPFD_CLOEXEC, 3);
+        if (fd >= 0) {
+            d->dmabuf_table_fd = fd;
+            d->dmabuf_table_size = table_size;
+            d->dmabuf_main_dev = main_dev;
+            d->dmabuf_num_formats = num_formats > VEIN_MAX_DMABUF_FORMATS ? VEIN_MAX_DMABUF_FORMATS : num_formats;
+            uint32_t lc = linear_count > VEIN_MAX_DMABUF_FORMATS ? VEIN_MAX_DMABUF_FORMATS : linear_count;
+            if (linear_indices && lc > 0u) {
+                memcpy(d->dmabuf_linear_indices, linear_indices, lc * sizeof(uint16_t));
+                d->dmabuf_linear_count = lc;
+            } else {
+                d->dmabuf_linear_count = 0u;
+            }
         } else {
+            d->dmabuf_table_fd = -1;
+            d->dmabuf_table_size = 0u;
+            d->dmabuf_main_dev = 0u;
+            d->dmabuf_num_formats = 0u;
             d->dmabuf_linear_count = 0u;
         }
     } else {
@@ -1646,9 +1726,13 @@ int32_t vein_wl_pop_event(uint64_t disp_id, VeinWlEvent *out_ev, uint8_t *payloa
     DispSlot *d = get_disp(disp_id);
     if (!d || !out_ev || d->q_count == 0) return 0;
     uint32_t idx = d->q_head;
-    *out_ev = d->queue[idx].ev;
     uint32_t plen = d->queue[idx].payload_len;
-    if (plen > 0 && payload_buf && plen <= payload_cap) {
+    if (plen > payload_cap || (plen > 0 && !payload_buf)) {
+        // Leave the event (and its FDs/payload) queued rather than dropping bytes.
+        return -EMSGSIZE;
+    }
+    *out_ev = d->queue[idx].ev;
+    if (plen > 0) {
         memcpy(payload_buf, d->queue[idx].payload, plen);
     }
     free(d->queue[idx].payload);
@@ -1679,6 +1763,7 @@ int32_t vein_wl_post_event(uint64_t obj_id, uint32_t opcode, const VeinWlArg *ar
     ObjSlot *os = get_obj(obj_id);
     if (!os || !os->wl) return -1;
     if (arg_count > VEIN_MAX_ARGS) return -1;
+    if (!args && arg_count > 0) return -1;
     // Inspect the event signature once:
     // 1. Never emit an event whose protocol `since` version exceeds the client's
     //    bound resource version (prevents libwayland-client wl_abort).
@@ -1689,6 +1774,7 @@ int32_t vein_wl_post_event(uint64_t obj_id, uint32_t opcode, const VeinWlArg *ar
     uint8_t arg_nullable[VEIN_MAX_ARGS] = {0};
     if (os->iface_idx < VEIN_WL_IFACE_COUNT) {
         const struct wl_interface *iface = vein_wl_ifaces[os->iface_idx].iface;
+        if (iface && opcode >= (uint32_t)iface->event_count) return -1;
         if (iface && opcode < (uint32_t)iface->event_count) {
             const char *sig = iface->events[opcode].signature;
             if (sig) {
@@ -1813,13 +1899,47 @@ uint64_t vein_wl_obj_client(uint64_t obj_id) {
 // SHM support using libwayland-server wl_shm_buffer + SIGBUS guard
 static _Thread_local sigjmp_buf g_shm_jmp;
 static _Thread_local volatile sig_atomic_t g_shm_active = 0;
+static struct sigaction g_shm_prev_sa;
+static pthread_once_t g_shm_sigbus_once = PTHREAD_ONCE_INIT;
 
-static void vein_shm_sigbus_handler(int sig) {
-    (void)sig;
+static void vein_shm_chain_sigbus(int sig, siginfo_t *info, void *ucontext) {
+    if ((g_shm_prev_sa.sa_flags & SA_SIGINFO) && g_shm_prev_sa.sa_sigaction) {
+        g_shm_prev_sa.sa_sigaction(sig, info, ucontext);
+        return;
+    }
+    if (g_shm_prev_sa.sa_handler == SIG_IGN) {
+        return;
+    }
+    if (g_shm_prev_sa.sa_handler != SIG_DFL && g_shm_prev_sa.sa_handler != NULL) {
+        g_shm_prev_sa.sa_handler(sig);
+        return;
+    }
+    // Restore default disposition and deliver SIGBUS synchronously.
+    struct sigaction dfl = {0};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGBUS, &dfl, NULL);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGBUS);
+    sigprocmask(SIG_UNBLOCK, &mask, NULL);
+    raise(sig);
+}
+
+static void vein_shm_sigbus_handler(int sig, siginfo_t *info, void *ucontext) {
     if (g_shm_active) {
         g_shm_active = 0;
         siglongjmp(g_shm_jmp, 1);
     }
+    vein_shm_chain_sigbus(sig, info, ucontext);
+}
+
+static void vein_shm_sigbus_install_once(void) {
+    struct sigaction sa = {0};
+    sa.sa_sigaction = vein_shm_sigbus_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS, &sa, &g_shm_prev_sa);
 }
 
 int32_t vein_wl_shm_init(uint64_t disp_id) {
@@ -1830,7 +1950,7 @@ int32_t vein_wl_shm_init(uint64_t disp_id) {
 
 int32_t vein_wl_shm_copy_buffer(uint64_t buffer_obj_id, uint8_t *dst, size_t dst_cap, VeinShmCopyMeta *out_meta) {
     ObjSlot *os = get_obj(buffer_obj_id);
-    if (!os || !os->wl || !out_meta) return -1;
+    if (!os || !os->wl || !out_meta || !dst) return -1;
     struct wl_shm_buffer *shm = wl_shm_buffer_get(os->wl);
     if (!shm) return -2; // not an shm buffer
 
@@ -1840,7 +1960,7 @@ int32_t vein_wl_shm_copy_buffer(uint64_t buffer_obj_id, uint8_t *dst, size_t dst
     uint32_t fmt = wl_shm_buffer_get_format(shm);
     if (w <= 0 || h <= 0 || stride <= 0) return -3;
     uint64_t total = (uint64_t)stride * (uint64_t)h;
-    if (total > dst_cap) return -4;
+    if (total > (uint64_t)dst_cap || total > (uint64_t)UINT32_MAX) return -4;
 
     out_meta->width = (uint32_t)w;
     out_meta->height = (uint32_t)h;
@@ -1855,11 +1975,10 @@ int32_t vein_wl_shm_copy_buffer(uint64_t buffer_obj_id, uint8_t *dst, size_t dst
         wl_shm_buffer_end_access(shm);
         return -5;
     }
-
-    struct sigaction sa = {0}, old_sa = {0};
-    sa.sa_handler = vein_shm_sigbus_handler;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGBUS, &sa, &old_sa);
+    if (pthread_once(&g_shm_sigbus_once, vein_shm_sigbus_install_once) != 0) {
+        wl_shm_buffer_end_access(shm);
+        return -5;
+    }
 
     int faulted = 0;
     g_shm_active = 1;
@@ -1869,7 +1988,6 @@ int32_t vein_wl_shm_copy_buffer(uint64_t buffer_obj_id, uint8_t *dst, size_t dst
         faulted = 1;
     }
     g_shm_active = 0;
-    sigaction(SIGBUS, &old_sa, NULL);
     wl_shm_buffer_end_access(shm);
     return faulted ? -6 : 0;
 }
@@ -1899,30 +2017,40 @@ int32_t vein_wl_shm_write_buffer(uint64_t buffer_obj_id, const uint8_t *src, siz
         wl_shm_buffer_end_access(shm);
         return -5;
     }
-
-    struct sigaction sa = {0}, old_sa = {0};
-    sa.sa_handler = vein_shm_sigbus_handler;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGBUS, &sa, &old_sa);
+    if (pthread_once(&g_shm_sigbus_once, vein_shm_sigbus_install_once) != 0) {
+        wl_shm_buffer_end_access(shm);
+        return -5;
+    }
 
     int faulted = 0;
     g_shm_active = 1;
     if (sigsetjmp(g_shm_jmp, 1) == 0) {
         for (int32_t row = 0; row < h; row++) {
             uint8_t *dst_row = data + (size_t)row * (size_t)stride;
-            int32_t sy = reg_y + row;
-            if (sy < 0 || (uint32_t)sy >= src_h) {
+            int64_t sy = (int64_t)reg_y + (int64_t)row;
+            if (sy < 0 || sy >= (int64_t)src_h) {
                 memset(dst_row, 0, (size_t)w * 4u);
                 continue;
             }
             for (int32_t col = 0; col < w; col++) {
-                int32_t sx = reg_x + col;
+                int64_t sx = (int64_t)reg_x + (int64_t)col;
                 uint8_t *dp = dst_row + (size_t)col * 4u;
-                if (sx < 0 || (uint32_t)sx >= src_w) {
+                if (sx < 0 || sx >= (int64_t)src_w) {
                     dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0xffu;
                 } else {
-                    size_t soff = (size_t)sy * (size_t)src_stride + (size_t)sx * 4u;
-                    if (soff + 4u <= src_len) {
+                    uint64_t row_off64 = (uint64_t)sy * (uint64_t)src_stride;
+                    uint64_t col_off64 = (uint64_t)sx * 4u;
+                    size_t soff = 0u;
+                    int fits = (row_off64 <= (uint64_t)SIZE_MAX);
+                    if (fits) {
+                        size_t row_off = (size_t)row_off64;
+                        if (col_off64 > (uint64_t)(SIZE_MAX - row_off)) {
+                            fits = 0;
+                        } else {
+                            soff = row_off + (size_t)col_off64;
+                        }
+                    }
+                    if (fits && soff <= src_len && (src_len - soff) >= 4u) {
                         if (is_abgr) {
                             dp[0] = src[soff + 2];
                             dp[1] = src[soff + 1];
@@ -1944,7 +2072,6 @@ int32_t vein_wl_shm_write_buffer(uint64_t buffer_obj_id, const uint8_t *src, siz
         faulted = 1;
     }
     g_shm_active = 0;
-    sigaction(SIGBUS, &old_sa, NULL);
     wl_shm_buffer_end_access(shm);
     return faulted ? -6 : 0;
 }
@@ -1966,7 +2093,11 @@ uint32_t vein_wl_shm_buffer_size(uint64_t buffer_obj_id) {
 int32_t vein_wl_create_memfd_with_bytes(const uint8_t *data, size_t len) {
     if (len > 0u && !data) return -1;
     int fd = -1;
-#ifdef MFD_CLOEXEC
+    int sealable = 0;
+#ifdef MFD_ALLOW_SEALING
+    fd = memfd_create("vein-tbl", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd >= 0) sealable = 1;
+#elif defined(MFD_CLOEXEC)
     fd = memfd_create("vein-tbl", MFD_CLOEXEC);
 #endif
     if (fd < 0) {
@@ -1989,6 +2120,12 @@ int32_t vein_wl_create_memfd_with_bytes(const uint8_t *data, size_t len) {
             return -1;
         }
         off += (size_t)n;
+    }
+    if (sealable) {
+        if (fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL) < 0) {
+            close(fd);
+            return -1;
+        }
     }
     if (lseek(fd, 0, SEEK_SET) < 0) {
         close(fd);

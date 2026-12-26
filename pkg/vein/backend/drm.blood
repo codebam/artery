@@ -49,6 +49,18 @@ pub fn GpuRecoveryLadder.on_failure(mut l: GpuRecoveryLadder) -> GpuRecoveryStat
     l.state
 }
 
+/// Advances or resets recovery from a present/page-flip return code.
+/// `rc == 0` means success; positive codes (`1` = busy/flip in flight) are
+/// transient and leave recovery untouched; negative codes are failures.
+pub fn GpuRecoveryLadder.on_flip_result(mut l: GpuRecoveryLadder, rc: i32) -> GpuRecoveryState {
+    if rc == 0i32 {
+        l.on_success()
+    } else if rc < 0i32 {
+        let _ = l.on_failure()
+    }
+    l.state
+}
+
 pub struct DrmMode {
     pub width: u32
     pub height: u32
@@ -124,11 +136,14 @@ pub enum MasterDropResult {
     Failed { code: i32 }
 }
 
+/// Lightweight Copy descriptor for an open DRM handle. Recovery state is
+/// intentionally NOT stored here: copying a `DrmDevice` (e.g. `if opt is .Some(d)`)
+/// must never fork mutable recovery state. Pass a caller-owned `GpuRecoveryLadder`
+/// via `mut ladder` to the explicit recovery-tracking methods instead.
 @derive(Copy)
 pub struct DrmDevice {
     pub handle: u64
     pub fd: i32
-    pub recovery: GpuRecoveryLadder
 }
 
 priv fn raw_conn_zero() -> RawDrmConnectorInfo {
@@ -170,7 +185,7 @@ priv fn raw_mode_zero() -> RawDrmMode {
 pub fn DrmDevice.open_fd(fd: i32) -> Option<DrmDevice> needs { VeinBackendSys } {
     let h = VeinBackendSys.drm_open_fd(fd)
     if h == 0u64 { .None } else {
-        .Some(DrmDevice { handle: h, fd, recovery: GpuRecoveryLadder.new() })
+        .Some(DrmDevice { handle: h, fd })
     }
 }
 
@@ -279,7 +294,7 @@ pub fn DrmDevice.set_ctm(d: DrmDevice, crtc_id: u32, matrix9: [i64]) -> i32 need
 }
 
 pub fn DrmDevice.atomic_modeset_commit(
-    mut d: DrmDevice,
+    d: DrmDevice,
     connector_id: u32,
     crtc_id: u32,
     plane_id: u32,
@@ -288,6 +303,7 @@ pub fn DrmDevice.atomic_modeset_commit(
     test_only: bool,
     allow_modeset: bool,
     user_data: u64,
+    mut ladder: GpuRecoveryLadder,
 ) -> i32 needs { VeinBackendSys } {
     let rc = VeinBackendSys.drm_atomic_modeset_commit(
         d.handle,
@@ -300,11 +316,7 @@ pub fn DrmDevice.atomic_modeset_commit(
         if allow_modeset { 1u32 } else { 0u32 },
         user_data,
     )
-    if rc == 0i32 {
-        d.recovery.on_success()
-    } else {
-        let _ = d.recovery.on_failure()
-    }
+    ladder.on_flip_result(rc)
     rc
 }
 
@@ -436,6 +448,8 @@ pub fn DrmDevice.rm_fb(d: DrmDevice, fb_id: u32) needs { VeinBackendSys } {
     VeinBackendSys.drm_rm_fb(d.handle, fb_id)
 }
 
+/// Pure DRM present; `fb_id == 0` is a non-mutating flip-status query.
+/// Use `present_fb_with_recovery` to record outcomes into a caller-owned ladder.
 pub fn DrmDevice.present_fb(
     d: DrmDevice,
     connector_id: u32,
@@ -446,12 +460,42 @@ pub fn DrmDevice.present_fb(
     VeinBackendSys.drm_present_fb(d.handle, connector_id, crtc_id, mode_index, fb_id)
 }
 
+/// DRM present that advances `ladder` by mutable borrow. Query-only calls
+/// (`fb_id == 0`) never alter ladder state.
+pub fn DrmDevice.present_fb_with_recovery(
+    d: DrmDevice,
+    connector_id: u32,
+    crtc_id: u32,
+    mode_index: u32,
+    fb_id: u32,
+    mut ladder: GpuRecoveryLadder,
+) -> i32 needs { VeinBackendSys } {
+    let rc = VeinBackendSys.drm_present_fb(d.handle, connector_id, crtc_id, mode_index, fb_id)
+    if fb_id != 0u32 {
+        ladder.on_flip_result(rc)
+    }
+    rc
+}
+
 pub fn DrmDevice.try_page_flip(d: DrmDevice, crtc_id: u32, fb_id: u32) -> i32 needs { VeinBackendSys } {
     VeinBackendSys.drm_try_page_flip(d.handle, crtc_id, fb_id)
 }
 
 pub fn DrmDevice.try_page_flip_ex(d: DrmDevice, crtc_id: u32, fb_id: u32, allow_tearing: bool) -> i32 needs { VeinBackendSys } {
     VeinBackendSys.drm_try_page_flip_ex(d.handle, crtc_id, fb_id, if allow_tearing { 1i32 } else { 0i32 })
+}
+
+/// DRM page-flip attempt that advances `ladder` by mutable borrow.
+pub fn DrmDevice.try_page_flip_ex_with_recovery(
+    d: DrmDevice,
+    crtc_id: u32,
+    fb_id: u32,
+    allow_tearing: bool,
+    mut ladder: GpuRecoveryLadder,
+) -> i32 needs { VeinBackendSys } {
+    let rc = VeinBackendSys.drm_try_page_flip_ex(d.handle, crtc_id, fb_id, if allow_tearing { 1i32 } else { 0i32 })
+    ladder.on_flip_result(rc)
+    rc
 }
 
 pub fn DrmDevice.has_async_page_flip(d: DrmDevice) -> bool needs { VeinBackendSys } {

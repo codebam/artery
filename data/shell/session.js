@@ -55,19 +55,7 @@ function serialiseSession() {
     workspace_homes: Object.fromEntries(workspaceHomes),
     workspace_state: Object.fromEntries(workspaceRuntime),
     notification_dnd: notificationDndManual,
-    /* Where everything sits on the canvas's planes, and where each plane is
-       being looked at from. Written whatever the layout is, so that switching
-       away from the canvas and restarting does not lose the arrangement — the
-       tree survives a layout switch for the same reason, and the plane is as
-       much a layout as the tree is. Empty until something has run the canvas,
-       and skipped entirely when it is, so the file gains nothing for a desktop
-       that never uses it. */
-    canvas: serialiseCanvas(),
   };
-  if (saved.canvas.places.length === 0
-    && Object.keys(saved.canvas.viewports).length === 0) {
-    delete saved.canvas;
-  }
 
   for (const [n, root] of workspaces) {
     const tree = serialiseNode(root);
@@ -132,8 +120,8 @@ const MAX_SAVE_FRAME_BYTES = (1 << 20) - (4 << 10);
  * budget. A nest of any shape holds depth <= nodes - 1, because every level
  * on the path to a leaf is a node — so the deepest tree the budget allows
  * is 9999 levels, and `MAX_SESSION_DEPTH = MAX_SESSION_NODES - 1` is
- * exactly that bound. It has to be: spiral and bsp build a right-leaning
- * nest whose depth is N-1 for N windows (dynamic.js `nest`), so an
+ * exactly that bound. It has to be: a chain of N windows can form a nest
+ * whose depth is N-1, so an
  * independent depth cap of 64 truncated every such workspace past 64
  * windows on restore, silently losing the tail. The node budget alone is
  * what keeps the walk finite — a chain deeper than the budget spends it
@@ -389,37 +377,6 @@ function sanitizeFloatingSlot(slot) {
   return clean;
 }
 
-/* The canvas's saved places and viewports, with the same suspicion applied.
- * restoreCanvas already rejects some of this, but a finite check here is what
- * keeps a wild number from becoming a world coordinate that is multiplied by
- * zoom and turned back into window geometry. */
-function sanitizeCanvasState(saved) {
-  if (!saved || typeof saved !== 'object') return { places: [], viewports: {} };
-  const inCanvasBounds = (value) =>
-    Number.isFinite(value) && Math.abs(value) <= MAX_CANVAS_COORD;
-  const places = (Array.isArray(saved.places) ? saved.places : [])
-    .slice(0, MAX_SESSION_NODES)
-    .filter((slot) => slot && typeof slot === 'object'
-      && typeof slot.app === 'string' && slot.app
-      && inCanvasBounds(slot.x) && inCanvasBounds(slot.y)
-      && inCanvasBounds(slot.width) && slot.width > 0
-      && inCanvasBounds(slot.height) && slot.height > 0)
-    .map((slot) => ({
-      app: slot.app,
-      workspace: Number(slot.workspace),
-      x: slot.x, y: slot.y, width: slot.width, height: slot.height,
-    }));
-  const viewports = {};
-  forEachSessionEntry(saved.viewports, (workspace, viewport) => {
-    if (!viewport || typeof viewport !== 'object'
-        || !inCanvasBounds(viewport.x) || !inCanvasBounds(viewport.y)) return;
-    viewports[workspace] = {
-      x: viewport.x, y: viewport.y, zoom: viewport.zoom,
-    };
-  });
-  return { places, viewports };
-}
-
 /* The bytes the socket will count for this frame. A title or application name
  * need not be ASCII, and the control socket counts UTF-8. */
 function sessionFrameBytes(text) {
@@ -506,7 +463,7 @@ function reviveNode(root, budget = { nodes: 0 }) {
    * becomes the result. An empty split joins nothing: a split with no
    * children is a tree nothing can walk, it has no leaf to focus, so a
    * hand-edited or truncated session file that contains one crashed the
-   * scrolling layout's firstOf/gestureSettle. */
+   * scrolling layout's firstOf. */
   const attach = (todo, revived) => {
     if (!todo) {
       /* An empty root earns no workspace: the caller leaves the workspace
@@ -699,14 +656,8 @@ function restoreSessionImpl(text) {
     if (ensureWorkspace(workspace) === null || !state || typeof state !== 'object') return;
     const restored = {};
     if (LAYOUT_MODES.includes(state.layout)) restored.layout = state.layout;
-    if (TILING_MODES.includes(state.tiling_mode)) restored.tiling_mode = state.tiling_mode;
     if (Object.keys(restored).length > 0) workspaceRuntime.set(workspace, restored);
   });
-  /* And the canvas's planes, whose places wait to be claimed by the windows as
-     they are replayed exactly as the floating rects above do. A file written
-     before this existed has no `canvas` key and restores nothing, which is the
-     same as never having run the layout. */
-  restoreCanvas(sanitizeCanvasState(saved.canvas));
 
   forEachSessionEntry(saved.outputs, (name, state) => {
     if (!state || typeof state !== 'object') return;
@@ -727,7 +678,7 @@ function restoreSessionImpl(text) {
 
   /* Nothing is showing yet — every leaf is a slot — but the workspace
      assignment and the shape are in place for the windows to arrive into. */
-  if (slotsPending > 0 || floatSlots.length > 0 || canvasSlots.length > 0) {
+  if (slotsPending > 0 || floatSlots.length > 0) {
     setTimeout(dropUnclaimedSlots, SLOT_TIMEOUT_MS);
   }
   relayoutAll();
@@ -736,10 +687,6 @@ function restoreSessionImpl(text) {
 /* Give up on slots nothing came back for. */
 function dropUnclaimedSlots() {
   floatSlots = [];
-  /* And the places on the canvas's planes, for the same reason: a window
-     opened an hour after the restart should be put where a new window goes,
-     not handed the rect of something that closed during it. */
-  dropCanvasSlots();
   if (slotsPending === 0) return;
   slotsPending = 0;
 
@@ -888,12 +835,6 @@ function moveViewToWorkspace(id, n) {
     maximized.set(n, id);
   }
 
-  /* And on the canvas, where the window has a place, that place has to be
-     rewritten for the plane it is arriving on: the two planes share no origin,
-     so the same numbers name a different spot. See canvasCarry — it is a no-op
-     in every other layout. */
-  canvasCarry(id, from, n);
-
   treeGeneration++;
   return true;
 }
@@ -964,73 +905,6 @@ function setOverview(active) {
   /* The compositor routes input to the shell while this is up: the windows on
      screen are miniatures, and a click on one means "go there". */
   send({ type: 'shell.overview', active });
-  relayoutAll();
-}
-
-/* Move the strip under the fingers. Live input supplies a cumulative screen
- * distance and the legacy command supplies one delta; the shell owns limits. */
-function gestureScroll(dx, capturedWorkspace = null, startOffset = null) {
-  if (!Number.isFinite(dx)) return;
-  if (startOffset !== null && !Number.isFinite(startOffset)) return;
-  const output = capturedWorkspace === null
-    ? outputs.get(activeOutputName())
-    : outputs.get(hostOfWorkspace(capturedWorkspace));
-  if (!output) return;
-  const workspace = capturedWorkspace ?? output.workspace;
-  if (capturedWorkspace === null && layoutModeOf(workspace) !== 'scrolling') return;
-
-  gestureWorkspace = workspace;
-  const at = startOffset ?? (scrollOffsets.get(workspace) ?? 0);
-  /* Clamped in renderStrip against the real strip length, which is only known
-     once the columns have been measured. */
-  scrollOffsets.set(workspace, Math.max(0, at + dx));
-  gestureRelayout();
-}
-
-/* The gesture ended. Focus whichever column the strip was left on, so the
- * ordinary follow logic agrees with where the user put it — otherwise the next
- * relayout would scroll back to wherever focus happened to be. */
-function gestureSettle() {
-  const workspace = gestureWorkspace;
-  gestureWorkspace = null;
-  if (workspace === null) return;
-
-  const root = workspaceRoot(workspace);
-  const columns = root.children.filter(hasLayoutView);
-  if (columns.length === 0) return;
-  const area = windowsContentAreaOf(workspace);
-  if (!area) return;
-
-  const contentWidth = Math.max(0, area.right - area.left);
-  const gap = gapPx(workspace);
-  const scroll = scrollOffsets.get(workspace) ?? 0;
-  const centre = scroll + contentWidth / 2;
-
-  /* Whichever live column contains (or sits nearest to, when `centre` lands on
-     the divider gap between two columns) the middle of the content area,
-     measured with the exact column widths and gaps `renderStrip` builds. */
-  let offset = 0;
-  let landed = columns[columns.length - 1];
-  for (let i = 0; i < columns.length; i++) {
-    const column = columns[i];
-    const width = Math.max(1,
-      Math.round((contentWidth + gap) * (column.width ?? COLUMN_WIDTHS[1]) - gap));
-    const cutoff = i + 1 < columns.length
-      ? offset + width + gap / 2
-      : Infinity;
-    if (centre < cutoff) {
-      landed = column;
-      break;
-    }
-    offset += width + gap;
-  }
-
-  /* An empty column has no leaf to focus. Reviving prunes those, but a tree
-     can still be emptied by a live command between renders. */
-  const first = landed.type === 'leaf' ? null : [...walk(landed)][0];
-  if (landed.type !== 'leaf' && !first) return;
-  const id = landed.type === 'leaf' ? landed.id : first[0].id;
-  send({ type: 'view.focus', id });
   relayoutAll();
 }
 

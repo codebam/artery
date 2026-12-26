@@ -274,12 +274,6 @@ function toggleFloating(id) {
  * ignore the drag entirely, which is what happened before. */
 function moveByDelta(id, dx, dy) {
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
-  /* On the canvas the window already has a rectangle of its own — every window
-     there does — so the drag edits that rather than floating anything. Floating
-     it instead would write a rect the canvas does not read, which is a window
-     that does not move however far it is dragged. */
-  if (canvasDragBy(id, dx, dy)) return;
-
   if (!floatingOf(id)) {
     const view = views.get(id);
     const workspace = workspaceOf(id);
@@ -350,8 +344,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   /* view.added is replayed on load and on view.query, so the same view
    * legitimately arrives more than once. */
   if (views.has(id)) return;
-  vpdbg('add-arrive', { id, app: app_id, floating, xwayland, parent,
-    w: width, h: height, replay: Boolean(replay) });
 
   /* The shell's active output decides, not the compositor's hint: focus may
    * have moved by keyboard since. The hint is only a fallback for the first
@@ -396,10 +388,8 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     naturalHeight: Number.isFinite(height) && height > 0 ? height : 0,
     /* What the client says it will not go below, kept as numbers as well as on
        the element. The element carries them so flexbox enforces them, which is
-       right where the layout is CSS — and useless where it is arithmetic: a
-       layout that draws a window *scaled* needs the minimum scaled with it, and
-       one that computes a rectangle needs to clamp before it writes it rather
-       than discover afterwards that the browser refused. See canvas.js. */
+       right where the layout is CSS or a fixed column width, both of which
+       read the minimum directly. */
     minWidth: safeMinWidth,
     minHeight: safeMinHeight,
     /* The window this one is a dialog *of*, when the compositor could name it.
@@ -435,14 +425,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   });
   syncWindowTitle(views.get(id));
   resizeObserver.observe(viewport);
-
-  /* The matrix layout's history, before the window is placed anywhere: it is
-     ordered by focus rather than by the tree, so a new window is at the top of
-     it whichever of the paths below ends up inserting this one.
-     A replayed window is not new — it is a restart's worth of windows arriving
-     at once — so it is left out and takes tree order until something focuses
-     it, rather than the replay's arrival order deciding the whole column. */
-  if (!replay) matrixOpened(id);
 
   /* A rule can send the window somewhere else entirely, float it, or set the
      width of the column it opens in. Applied before anything is inserted, so
@@ -560,7 +542,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     fadeIn(id);
     focusIt();
     saveSession();
-    vpdbg('add', { id, path: 'rule-float-or-special', ws: target });
     return;
   }
 
@@ -580,7 +561,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     fadeIn(id);
     focusIt();
     saveSession();
-    vpdbg('add', { id, path: 'float-slot', ws: floatSlot.workspace });
     return;
   }
 
@@ -591,7 +571,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     relayoutAll();
     fadeIn(id);
     saveSession();
-    vpdbg('add', { id, path: 'claim-slot', ws: target });
     return;
   }
 
@@ -602,7 +581,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     relayoutAll();
     fadeIn(id);
     saveSession();
-    vpdbg('add', { id, path: 'swallow', ws: target });
     return;
   }
 
@@ -626,7 +604,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     fadeIn(id);
     focusIt();
     saveSession();
-    vpdbg('add', { id, path: 'client-float', ws: target });
     return;
   }
 
@@ -635,7 +612,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   relayoutAll();
   fadeIn(id);
   saveSession();
-  vpdbg('add', { id, path: 'tiled', ws: target });
 }
 
 /* Existing windows keep manual state when a rule stops matching. A newly
@@ -904,7 +880,6 @@ function removeView(id) {
 
   const wasFocused = focusedId === id;
   const workspace = workspaceOf(id);
-  vpdbg('remove', { id, wasFocused, ws: workspace });
   /* Worked out while the tree still knows where this window was. */
   let successor = wasFocused ? focusAfterClosing(id) : null;
   let restoredSwallow = false;
@@ -962,19 +937,6 @@ function removeView(id) {
     if (other.parent === id) other.parent = null;
   }
   if (!restoredSwallow) removeLeaf(id);
-  /* Which window is a workspace's sun is one of the few things kept outside
-     the record, because it is a property of the workspace rather than of the
-     window — so it does have to be forgotten by hand. */
-  solarForget(id);
-  /* And the focus history the matrix layout lays itself out from, for the
-     same reason: it is state about a window kept outside the record. A stale
-     id there would hold a slot for a window that no longer exists. */
-  matrixClosed(id);
-  /* And where it sat on the canvas's plane, which is kept outside the record
-     for the same reason again. A stale place there is a rectangle nothing
-     draws — until fit-to-all measures the bounding box it is part of and fits
-     the view around a window that is gone. */
-  canvasClosed(id);
   treeGeneration++;
   /* By id, not by the workspace this window was on a moment ago: the claim is
      what the bar and the notification popups read, and one left behind under a

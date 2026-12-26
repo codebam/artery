@@ -93,7 +93,7 @@ pub fn GlesRenderer.query_dmabuf_formats(r: GlesRenderer, max_pairs: u32) -> Vec
         mut mods.slice_mut(0u64, cap),
         max_pairs,
     )
-    let count = std.num.max(n.to_i64(), 0i64).to_u64()
+    let count = std.num.min(std.num.max(n.to_i64(), 0i64).to_u64(), cap)
     let out: Vec<GlesDmabufFormat> = []
     for i in 0..count {
         out.push(GlesDmabufFormat { fourcc: fourccs[i], modifier: mods[i] })
@@ -101,7 +101,19 @@ pub fn GlesRenderer.query_dmabuf_formats(r: GlesRenderer, max_pairs: u32) -> Vec
     out
 }
 
+// Bounds check for SHM uploads before passing the pixel pointer across FFI.
+// Uses u64 arithmetic so stride * height (and width * 4) cannot wrap.
+priv fn gles_shm_layout_valid(pixels_len: u64, width: u32, height: u32, stride: u32) -> bool {
+    if width == 0u32 || height == 0u32 { return false }
+    let stride64 = stride.to_u64()
+    if stride64 < width.to_u64() * 4u64 { return false }
+    stride64 * height.to_u64() <= pixels_len
+}
+
 pub fn GlesRenderer.upload_shm(r: GlesRenderer, pixels: [u8], width: u32, height: u32, stride: u32, fourcc: u32) -> TextureId needs { VeinRenderSys } fails { RenderError } {
+    if !gles_shm_layout_valid(pixels.len(), width, height, stride) {
+        fail RenderError.TextureFailed { msg: "invalid SHM dimensions, stride, or pixel buffer length" }
+    }
     let tid = VeinRenderSys.gles_upload_shm(r.handle, pixels, width, height, stride, fourcc)
     if tid == 0u64 {
         fail RenderError.TextureFailed { msg: "vein_gles_upload_shm failed" }
@@ -117,11 +129,23 @@ pub fn GlesRenderer.import_dmabuf(r: GlesRenderer, desc: DmabufDesc) -> TextureI
     r.import_dmabuf_with_hints(desc, siting_code)?
 }
 
-pub fn GlesRenderer.import_dmabuf_with_hints(r: GlesRenderer, desc: DmabufDesc, siting_code: u32) -> TextureId needs { VeinRenderSys } fails { RenderError } {
-    let n = std.num.min(desc.fds.len(), 4u64)
-    if n == 0u64 {
-        fail RenderError.TextureFailed { msg: "empty dmabuf plane list" }
+// Validates dmabuf plane count (1..=4, no silent truncation), dimensions, fds, and strides.
+priv fn gles_dmabuf_desc_valid(desc: DmabufDesc) -> bool {
+    if desc.width == 0u32 || desc.height == 0u32 { return false }
+    let n = desc.fds.len()
+    if n == 0u64 || n > 4u64 { return false }
+    for i in 0..n {
+        if desc.fds[i] < 0i32 { return false }
+        if i >= desc.strides.len() || desc.strides[i] == 0u32 { return false }
     }
+    true
+}
+
+pub fn GlesRenderer.import_dmabuf_with_hints(r: GlesRenderer, desc: DmabufDesc, siting_code: u32) -> TextureId needs { VeinRenderSys } fails { RenderError } {
+    if !gles_dmabuf_desc_valid(desc) {
+        fail RenderError.TextureFailed { msg: "invalid dmabuf plane count, dimensions, fds, or strides" }
+    }
+    let n = desc.fds.len()
     let ycbcr = desc.ycbcr.resolve_for_height(desc.height)
     let flags = pack_gles_ycbcr_flags(ycbcr.matrix.code(), ycbcr.range.code(), siting_code)
     let raw = RawGlesDmabuf {
@@ -155,6 +179,25 @@ pub fn GlesRenderer.destroy_texture(r: GlesRenderer, tex: TextureId) needs { Vei
     }
 }
 
+priv fn gles_apply_scissor(
+    r: GlesRenderer,
+    scissor_state: Option<vein.desktop.Rect>,
+    fb_h: i32,
+) needs { VeinRenderSys } {
+    match scissor_state {
+        .Some(s) => VeinRenderSys.gles_set_scissor(r.handle, s.x, s.y, s.width, s.height, fb_h),
+        .None => VeinRenderSys.gles_disable_scissor(r.handle),
+    }
+}
+
+priv fn intersect_scissor(a: vein.desktop.Rect, b: vein.desktop.Rect) -> vein.desktop.Rect {
+    let x0 = std.num.max(a.x, b.x)
+    let y0 = std.num.max(a.y, b.y)
+    let x1 = std.num.min(a.x + a.width, b.x + b.width)
+    let y1 = std.num.min(a.y + a.height, b.y + b.height)
+    vein.desktop.Rect.new(x0, y0, std.num.max(0i32, x1 - x0), std.num.max(0i32, y1 - y0))
+}
+
 priv fn gles_draw_element(
     r: GlesRenderer,
     fbo_id: u64,
@@ -166,6 +209,7 @@ priv fn gles_draw_element(
     sx: f32,
     sy: f32,
     radii_override: Option<CornerRadii>,
+    scissor_state: Option<vein.desktop.Rect>,
 ) needs { VeinRenderSys } fails { RenderError } {
     match elem {
         .Solid { rect, color, radii, alpha } => {
@@ -242,18 +286,23 @@ priv fn gles_draw_element(
             if rc != 0i32 { fail RenderError.DrawFailed { msg: "gles memory draw failed" } }
         }
         .Crop { clip, inner } => {
-            VeinRenderSys.gles_set_scissor(r.handle, clip.x + dx, clip.y + dy, clip.width, clip.height, fb_h)
-            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx, dy, sx, sy, radii_override)?
-            VeinRenderSys.gles_disable_scissor(r.handle)
+            let clip_rect = vein.desktop.Rect.new(clip.x + dx, clip.y + dy, clip.width, clip.height)
+            let next = match scissor_state {
+                .Some(prev) => intersect_scissor(prev, clip_rect),
+                .None => clip_rect,
+            }
+            gles_apply_scissor(r, .Some(next), fb_h)
+            defer gles_apply_scissor(r, scissor_state, fb_h)
+            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx, dy, sx, sy, radii_override, .Some(next))?
         }
         .Rounded { radii, inner } => {
-            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx, dy, sx, sy, .Some(radii))?
+            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx, dy, sx, sy, .Some(radii), scissor_state)?
         }
         .Rescale { scale_x, scale_y, inner } => {
-            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx, dy, sx * scale_x, sy * scale_y, radii_override)?
+            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx, dy, sx * scale_x, sy * scale_y, radii_override, scissor_state)?
         }
         .Relocate { dx: ox, dy: oy, inner } => {
-            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx + ox, dy + oy, sx, sy, radii_override)?
+            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx + ox, dy + oy, sx, sy, radii_override, scissor_state)?
         }
     }
 }
@@ -268,13 +317,21 @@ pub fn GlesRenderer.render_frame(r: GlesRenderer, fbo_id: u64, frame: OutputFram
     let cc = frame.ctx.clear_color
     VeinRenderSys.gles_clear(r.handle, cc.r, cc.g, cc.b, cc.a)
     for elem in frame.elements {
-        gles_draw_element(r, fbo_id, w, h, elem, 0i32, 0i32, 1.0f32, 1.0f32, .None)?
+        gles_draw_element(r, fbo_id, w, h, elem, 0i32, 0i32, 1.0f32, 1.0f32, .None, .None)?
     }
 }
 
+// 256 MiB covers an 8192x8192 RGBA readback and stays well below INT32_MAX (C returns int32_t byte count).
+priv const MAX_GLES_READBACK_BYTES: u64 = 268435456u64
+
+priv fn gles_readback_valid(x: i32, y: i32, w: i32, h: i32) -> bool {
+    if x < 0i32 || y < 0i32 || w <= 0i32 || h <= 0i32 { return false }
+    w.to_u64() * h.to_u64() * 4u64 <= MAX_GLES_READBACK_BYTES
+}
+
 pub fn GlesRenderer.read_pixels(r: GlesRenderer, fbo_id: u64, x: i32, y: i32, w: i32, h: i32) -> Vec<u8> needs { VeinRenderSys } fails { RenderError } {
-    if w <= 0i32 || h <= 0i32 {
-        fail RenderError.ReadbackFailed { msg: "invalid readback dimensions" }
+    if !gles_readback_valid(x, y, w, h) {
+        fail RenderError.ReadbackFailed { msg: "invalid readback origin, dimensions, or size cap exceeded" }
     }
     let cap = w.to_u64() * h.to_u64() * 4u64
     let buf: Vec<u8> = std.Vec.filled(cap, 0u8)
@@ -294,4 +351,160 @@ pub fn GlesRenderer.export_dmabuf(r: GlesRenderer, fbo_id: u64) -> GlesDmabufExp
         fail RenderError.Unsupported { msg: "EGL_MESA_image_dma_buf_export unavailable or failed" }
     }
     GlesDmabufExport { fd, stride, fourcc, modifier }
+}
+
+test "gles shm layout validation rejects zero dimensions, narrow or overflowing strides, and short buffers" {
+    assert gles_shm_layout_valid(16u64, 2u32, 2u32, 8u32)
+    assert gles_shm_layout_valid(20u64, 2u32, 2u32, 8u32)
+    assert !gles_shm_layout_valid(16u64, 0u32, 2u32, 8u32)
+    assert !gles_shm_layout_valid(16u64, 2u32, 0u32, 8u32)
+    assert !gles_shm_layout_valid(15u64, 2u32, 2u32, 8u32)
+    assert !gles_shm_layout_valid(16u64, 2u32, 2u32, 7u32)
+    assert !gles_shm_layout_valid(16u64, 2u32, 2u32, 0u32)
+    // width * 4 overflows u32 (C's width * 4u check wraps) and stride * height overflows u32
+    assert !gles_shm_layout_valid(0xFFFFFFFFFFFFFFFFu64, 0x40000001u32, 1u32, 4u32)
+    assert !gles_shm_layout_valid(0x100000000u64, 65536u32, 65536u32, 262144u32)
+    // u64 max pixels_len cannot make stride * height overflow u64 (u32*u32 < u64 max)
+    assert !gles_shm_layout_valid(1000u64, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32)
+}
+
+test "gles dmabuf desc validation rejects >4 planes, empty planes, bad fds, and zero or missing strides" {
+    let ok = DmabufDesc.single_plane(64u32, 64u32, FOURCC_ARGB8888, 3i32, 0u32, 256u32, DRM_MOD_LINEAR)
+    assert gles_dmabuf_desc_valid(ok)
+
+    let five_planes = DmabufDesc {
+        width: 64u32,
+        height: 64u32,
+        fourcc: FOURCC_NV12,
+        fds: [3i32, 4i32, 5i32, 6i32, 7i32],
+        offsets: [0u32, 16u32, 32u32, 48u32, 64u32],
+        strides: [256u32, 128u32, 128u32, 64u32, 64u32],
+        modifiers: [DRM_MOD_LINEAR, DRM_MOD_LINEAR, DRM_MOD_LINEAR, DRM_MOD_LINEAR, DRM_MOD_LINEAR],
+        ycbcr: YcbcrInfo.auto(),
+    }
+    assert !gles_dmabuf_desc_valid(five_planes)
+
+    let empty = DmabufDesc.single_plane(64u32, 64u32, FOURCC_ARGB8888, 3i32, 0u32, 256u32, DRM_MOD_LINEAR)
+    let empty_desc = DmabufDesc { fds: [], strides: [], ..empty }
+    assert !gles_dmabuf_desc_valid(empty_desc)
+
+    let neg_fd_base = DmabufDesc.single_plane(64u32, 64u32, FOURCC_ARGB8888, 3i32, 0u32, 256u32, DRM_MOD_LINEAR)
+    assert !gles_dmabuf_desc_valid(DmabufDesc { fds: [-1i32], ..neg_fd_base })
+
+    let two_base = DmabufDesc {
+        width: 64u32, height: 64u32, fourcc: FOURCC_NV12,
+        fds: [3i32, 4i32], offsets: [0u32, 0u32], strides: [256u32, 128u32],
+        modifiers: [DRM_MOD_LINEAR, DRM_MOD_LINEAR], ycbcr: YcbcrInfo.auto(),
+    }
+    assert !gles_dmabuf_desc_valid(DmabufDesc { fds: [3i32, -1i32], ..two_base })
+
+    let zs_base = DmabufDesc.single_plane(64u32, 64u32, FOURCC_ARGB8888, 3i32, 0u32, 256u32, DRM_MOD_LINEAR)
+    assert !gles_dmabuf_desc_valid(DmabufDesc { strides: [0u32], ..zs_base })
+
+    let ss_base = DmabufDesc {
+        width: 64u32, height: 64u32, fourcc: FOURCC_NV12,
+        fds: [3i32, 4i32], offsets: [0u32, 0u32], strides: [256u32, 128u32],
+        modifiers: [DRM_MOD_LINEAR, DRM_MOD_LINEAR], ycbcr: YcbcrInfo.auto(),
+    }
+    assert !gles_dmabuf_desc_valid(DmabufDesc { strides: [256u32], ..ss_base })
+
+    let zw_base = DmabufDesc.single_plane(64u32, 64u32, FOURCC_ARGB8888, 3i32, 0u32, 256u32, DRM_MOD_LINEAR)
+    assert !gles_dmabuf_desc_valid(DmabufDesc { width: 0u32, ..zw_base })
+    let zh_base = DmabufDesc.single_plane(64u32, 64u32, FOURCC_ARGB8888, 3i32, 0u32, 256u32, DRM_MOD_LINEAR)
+    assert !gles_dmabuf_desc_valid(DmabufDesc { height: 0u32, ..zh_base })
+}
+
+test "gles readback validation rejects negative origin, nonpositive dims, and over-cap byte sizes" {
+    assert gles_readback_valid(0i32, 0i32, 64i32, 64i32)
+    assert gles_readback_valid(10i32, 10i32, 8192i32, 8192i32)
+    assert !gles_readback_valid(-1i32, 0i32, 64i32, 64i32)
+    assert !gles_readback_valid(0i32, -1i32, 64i32, 64i32)
+    assert !gles_readback_valid(0i32, 0i32, 0i32, 64i32)
+    assert !gles_readback_valid(0i32, 0i32, 64i32, 0i32)
+    assert !gles_readback_valid(0i32, 0i32, -4i32, 64i32)
+    // Near-i32-max sizes would request ~18.4 exabytes without the cap
+    assert !gles_readback_valid(0i32, 0i32, 2147483647i32, 2147483647i32)
+    assert !gles_readback_valid(0i32, 0i32, 8193i32, 8192i32)
+}
+
+test "gles renderer rejects hostile shm, dmabuf, and readback inputs before FFI" {
+    provide { VeinRenderSys } {
+        let g_opt: Option<GlesRenderer> = try {
+            .Some(GlesRenderer.create_surfaceless()?)
+        } catch {
+            _ => .None,
+        }
+        if g_opt is .Some(g) {
+            let tiny: Vec<u8> = std.Vec.filled(16u64, 0u8)
+            let bad_upload = try {
+                let _t = g.upload_shm(tiny.view_of(), 4u32, 4u32, 16u32, FOURCC_ARGB8888)?
+                false
+            } catch {
+                RenderError.TextureFailed { .. } => true,
+                _ => false,
+            }
+            assert bad_upload
+
+            let neg_x = try {
+                let _p = g.read_pixels(0u64, -1i32, 0i32, 4i32, 4i32)?
+                false
+            } catch {
+                RenderError.ReadbackFailed { .. } => true,
+                _ => false,
+            }
+            assert neg_x
+
+            let huge = try {
+                let _p = g.read_pixels(0u64, 0i32, 0i32, 2147483647i32, 2147483647i32)?
+                false
+            } catch {
+                RenderError.ReadbackFailed { .. } => true,
+                _ => false,
+            }
+            assert huge
+
+            let five_planes = DmabufDesc {
+                width: 64u32,
+                height: 64u32,
+                fourcc: FOURCC_NV12,
+                fds: [0i32, 0i32, 0i32, 0i32, 0i32],
+                offsets: [0u32, 0u32, 0u32, 0u32, 0u32],
+                strides: [256u32, 256u32, 256u32, 256u32, 256u32],
+                modifiers: [DRM_MOD_LINEAR, DRM_MOD_LINEAR, DRM_MOD_LINEAR, DRM_MOD_LINEAR, DRM_MOD_LINEAR],
+                ycbcr: YcbcrInfo.auto(),
+            }
+            let bad_dmabuf = try {
+                let _t = g.import_dmabuf(five_planes)?
+                false
+            } catch {
+                RenderError.TextureFailed { .. } => true,
+                _ => false,
+            }
+            assert bad_dmabuf
+
+            // Memory draw element with undersized buffer must fail before texture creation/draw
+            let fbo = g.create_fbo(16i32, 16i32, FOURCC_ABGR8888)?
+            let ctx = FrameContext.new(16i32, 16i32)
+            let frame = OutputFrame.new(1u64, ctx)
+            frame.push(RenderElement.Memory {
+                pixels: std.Vec.filled(16u64, 0u8),
+                width: 16u32,
+                height: 16u32,
+                stride: 64u32,
+                fourcc: FOURCC_ARGB8888,
+                dst: vein.desktop.Rect.new(0i32, 0i32, 16i32, 16i32),
+                alpha: 1.0f32,
+            })
+            let bad_mem = try {
+                g.render_frame(fbo, frame)?
+                false
+            } catch {
+                RenderError.TextureFailed { .. } => true,
+                _ => false,
+            }
+            assert bad_mem
+            g.destroy_fbo(fbo)
+            g.destroy()
+        }
+    }
 }

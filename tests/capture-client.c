@@ -36,6 +36,7 @@
  */
 #define _GNU_SOURCE
 
+#include <ctype.h>
 #include <errno.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -217,8 +218,15 @@ static void handle_handle_app_id(void *data,
 	struct ext_foreign_toplevel_handle_v1 *handle, const char *app_id)
 {
 	struct toplevel_entry *entry = data;
+	if (app_id == NULL) {
+		return;
+	}
+	char *copy = strdup(app_id);
+	if (copy == NULL) {
+		return;
+	}
 	free(entry->app_id);
-	entry->app_id = strdup(app_id);
+	entry->app_id = copy;
 }
 
 static void handle_handle_identifier(void *data,
@@ -417,8 +425,21 @@ struct shm_buffer {
 static bool shm_buffer_create(struct shm_buffer *out, struct wl_shm *shm,
 	int32_t width, int32_t height, uint32_t format)
 {
-	int stride = width * 4;
-	size_t size = (size_t)stride * height;
+	/* Keep stride and total size within int32_t: both are int32_t on the
+	 * wl_shm protocol, so larger values would wrap to negative lengths. */
+	if (shm == NULL || width <= 0 || height <= 0 ||
+			(size_t)width > SIZE_MAX / 4 ||
+			(size_t)width * 4 > (size_t)INT32_MAX) {
+		errno = EINVAL;
+		return false;
+	}
+	size_t stride_size = (size_t)width * 4;
+	if ((size_t)height > (size_t)INT32_MAX / stride_size) {
+		errno = EINVAL;
+		return false;
+	}
+	int stride = (int)stride_size;
+	size_t size = stride_size * (size_t)height;
 
 	int fd = memfd_create("capture-client", MFD_CLOEXEC);
 	if (fd < 0) {
@@ -443,6 +464,11 @@ static bool shm_buffer_create(struct shm_buffer *out, struct wl_shm *shm,
 	}
 
 	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)size);
+	if (pool == NULL) {
+		munmap(pixels, size);
+		close(fd);
+		return false;
+	}
 	struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, width, height,
 		stride, format);
 	wl_shm_pool_destroy(pool);
@@ -488,6 +514,38 @@ static bool capture_one_frame(struct capture_client *client,
 	}
 	ext_image_copy_capture_frame_v1_destroy(frame);
 	return settled;
+}
+
+static bool parse_i32_arg(const char *s, int32_t *out)
+{
+	if (s == NULL || *s == '\0' || isspace((unsigned char)*s)) {
+		return false;
+	}
+	errno = 0;
+	char *end = NULL;
+	long val = strtol(s, &end, 10);
+	if (errno == ERANGE || end == s || *end != '\0' ||
+			val < INT32_MIN || val > INT32_MAX) {
+		return false;
+	}
+	*out = (int32_t)val;
+	return true;
+}
+
+static bool parse_u32_hex_arg(const char *s, uint32_t *out)
+{
+	if (s == NULL || *s == '\0' || *s == '-' ||
+			isspace((unsigned char)*s)) {
+		return false;
+	}
+	errno = 0;
+	char *end = NULL;
+	unsigned long val = strtoul(s, &end, 16);
+	if (errno == ERANGE || end == s || *end != '\0' || val > UINT32_MAX) {
+		return false;
+	}
+	*out = (uint32_t)val;
+	return true;
 }
 
 int main(int argc, char *argv[])
@@ -556,18 +614,31 @@ int main(int argc, char *argv[])
 	const char *colour_arg = output_pixel_mixed || window_pixel_mixed ? "0"
 		: (output_pixel || output_pixel_not ? argv[4]
 		: (window_pixel_mode ? argv[5] : argv[2]));
-	uint32_t want_colour = (uint32_t)strtoul(colour_arg, NULL, 16) & 0x00FFFFFF;
-	int32_t want_x = output_coordinate_mode ? atoi(argv[2])
-		: (window_pixel_mode ? atoi(argv[3]) : 0);
-	int32_t want_y = output_coordinate_mode ? atoi(argv[3])
-		: (window_pixel_mode ? atoi(argv[4]) : 0);
-	int32_t want_width = output_mode ? 0
-		: (window_pixel_mixed ? atoi(argv[5])
-		: (window_pixel_mode ? atoi(argv[6]) : atoi(argv[3])));
-	int32_t want_height = output_mode ? 0
-		: (window_pixel_mixed ? atoi(argv[6])
-		: (window_pixel_mode ? atoi(argv[7]) : atoi(argv[4])));
-	int watch_ms = output_mode || window_pixel_mode ? 0 : atoi(argv[5]);
+	const char *x_arg = output_coordinate_mode ? argv[2]
+		: (window_pixel_mode ? argv[3] : NULL);
+	const char *y_arg = output_coordinate_mode ? argv[3]
+		: (window_pixel_mode ? argv[4] : NULL);
+	const char *width_arg = output_mode ? NULL
+		: (window_pixel_mixed ? argv[5]
+		: (window_pixel_mode ? argv[6] : argv[3]));
+	const char *height_arg = output_mode ? NULL
+		: (window_pixel_mixed ? argv[6]
+		: (window_pixel_mode ? argv[7] : argv[4]));
+	const char *watch_arg = (output_mode || window_pixel_mode) ? NULL : argv[5];
+
+	uint32_t want_colour = 0;
+	int32_t want_x = 0, want_y = 0, want_width = 0, want_height = 0;
+	int32_t watch_ms = 0;
+	if (!parse_u32_hex_arg(colour_arg, &want_colour) ||
+			(x_arg != NULL && !parse_i32_arg(x_arg, &want_x)) ||
+			(y_arg != NULL && !parse_i32_arg(y_arg, &want_y)) ||
+			(width_arg != NULL && !parse_i32_arg(width_arg, &want_width)) ||
+			(height_arg != NULL && !parse_i32_arg(height_arg, &want_height)) ||
+			(watch_arg != NULL && !parse_i32_arg(watch_arg, &watch_ms))) {
+		fprintf(stderr, "invalid numeric argument\n");
+		return 2;
+	}
+	want_colour &= 0x00FFFFFF;
 
 	struct capture_client client = {0};
 
