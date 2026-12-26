@@ -1809,7 +1809,7 @@ priv fn handle_signal(
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
     msg: artery_dbus.DbusMessage,
-) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, std.mem.Arena, std.sys.Fs } {
+) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, std.mem.Arena, std.sys.Fs } {
     defer close_msg_fds(msg)
 
     if msg.iface == "org.freedesktop.DBus" && msg.member == "NameOwnerChanged" {
@@ -1862,39 +1862,10 @@ priv fn handle_signal(
                 }
             }
 
-            // Clean up any GlobalShortcuts / InputCapture / RemoteDesktop sessions owned by departed peer.
-            let sc_drop: Vec<str> = []
-            rt.dbus_state.shortcuts_portal.sessions.for_each { path, sess =>
-                if sess.owner == old_owner { sc_drop.push(path.clone()) }
-            }
-            for sp in sc_drop {
-                if rt.dbus_state.shortcuts_portal.close_session(sp, old_owner, 0u64) is .Ok(rels) {
-                    for r in rels {
-                        rt.dbus_state.pending_shortcut_signals.push(r.clone())
-                    }
-                }
-            }
-
-            let ic_drop: Vec<str> = []
-            rt.dbus_state.input_capture.sessions.for_each { path, sess =>
-                if sess.owner == old_owner { ic_drop.push(path.clone()) }
-            }
-            for ip in ic_drop {
-                if rt.dbus_state.input_capture.close_session(ip, old_owner) is .Ok(.Some(deact)) {
-                    emit_receiver_deactivation(mut rt.dbus_state, deact, 0u64)
-                }
-                close_ei_receiver_for(mut rt.dbus_state, ip)
-                let _ = rt.dbus_state.clipboard_portal.close_session_fds(ip)
-            }
-
-            let rd_drop: Vec<str> = []
-            rt.dbus_state.rd_portal.sessions.for_each { path, sess =>
-                if sess.owner == old_owner { rd_drop.push(path.clone()) }
-            }
-            for rp in rd_drop {
-                let _ = rt.dbus_state.rd_portal.close_session(rp, old_owner)
-                close_ei_sender_for(mut rt.dbus_state, rp)
-                let _ = rt.dbus_state.clipboard_portal.close_session_fds(rp)
+            // Clean up portal sessions, ScreenCast streams, and modal picks owned by departed peer.
+            let departed_replies = cleanup_departed_portal_sessions(mut rt.dbus_state, mut state, old_owner)
+            for i in 0..departed_replies.len() {
+                reply_portal_result_raw(dc, departed_replies[i].0, departed_replies[i].1, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
             }
         }
 
@@ -2257,7 +2228,7 @@ priv fn handle_portal_session_close(
     }
 
     // Cancel any pending consent dialog for this session owned by the caller or frontend.
-    cancel_consent_picks_for_session(mut rt, mut state, dc, sess_path, msg.sender, is_fe, artery.services.PORTAL_RESPONSE_FAILED)
+    cancel_consent_picks_for_session(mut rt.dbus_state, mut state, dc, sess_path, msg.sender, is_fe, artery.services.PORTAL_RESPONSE_FAILED)
 
     if closed_any && rt.dbus_state.pw_streams.is_empty() {
         state.ipc.broadcast("{\"type\":\"screencast.active\",\"active\":false}", false)
@@ -2320,7 +2291,7 @@ priv fn handle_portal_request_close(
 }
 
 priv fn cancel_consent_picks_for_session(
-    mut rt: artery.runtime.ArteryRuntime,
+    mut d: DbusRuntimeState,
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
     sess_path: str,
@@ -2328,8 +2299,22 @@ priv fn cancel_consent_picks_for_session(
     is_fe: bool,
     code: u32,
 ) needs { artery_dbus.ArteryDbusSys, std.mem.Arena } {
+    let cancelled = take_consent_picks_for_session(mut d, mut state, sess_path, owner_sender, is_fe)
+    for i in 0..cancelled.len() {
+        reply_portal_result_raw(dc, cancelled[i].sender, cancelled[i].serial, code, artery_dbus.TlvEncoder.new())
+    }
+}
+
+priv fn take_consent_picks_for_session(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    sess_path: str,
+    owner_sender: str,
+    is_fe: bool,
+) -> Vec<PendingConsentPick> {
+    let cancelled: Vec<PendingConsentPick> = []
     let keep_c: Vec<PendingConsentPick> = []
-    let old_c = std.mem.take(mut rt.dbus_state.pending_consent_picks)
+    let old_c = std.mem.take(mut d.pending_consent_picks)
     for pk in move old_c {
         if pk.sess_path == sess_path && portal_owner_matches(pk.sender, owner_sender, is_fe) {
             let pid = pk.id
@@ -2338,12 +2323,144 @@ priv fn cancel_consent_picks_for_session(
             } else {
                 state.ipc.broadcast("{\"type\":\"screencast.pick.done\",\"id\":$pid}", false)
             }
-            reply_portal_result_raw(dc, pk.sender, pk.serial, code, artery_dbus.TlvEncoder.new())
+            cancelled.push(move pk)
         } else {
             keep_c.push(move pk)
         }
     }
-    rt.dbus_state.pending_consent_picks = move keep_c
+    d.pending_consent_picks = move keep_c
+
+    // Drop queued portal-side consents belonging to this session even when the
+    // session record was already removed or never registered in `sessions`.
+    d.shortcuts_portal.pending_consents.retain { c => c.session_handle != sess_path }
+    d.rd_portal.pending_consents.retain { c => c.session_handle != sess_path }
+    d.input_capture.pending_consents.retain { c => c.session_handle != sess_path }
+    cancelled
+}
+
+/// Release all portal state owned by a departed unique D-Bus name: GlobalShortcuts,
+/// InputCapture, RemoteDesktop, and ScreenCast sessions and PipeWire streams, plus any
+/// modal source/consent picks that would otherwise block future prompts.
+/// Returns `(sender, serial)` pairs of portal method calls to reply PORTAL_RESPONSE_FAILED to.
+priv fn cleanup_departed_portal_sessions(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    old_owner: str,
+) -> Vec<(str, u32)> needs { artery.services.ArteryPwSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, std.mem.Arena } {
+    // Clean up any GlobalShortcuts / InputCapture / RemoteDesktop sessions owned by departed peer.
+    let sc_drop: Vec<str> = []
+    d.shortcuts_portal.sessions.for_each { path, sess =>
+        if sess.owner == old_owner { sc_drop.push(path.clone()) }
+    }
+    for i in 0..sc_drop.len() {
+        let sp = sc_drop[i].clone()
+        if d.shortcuts_portal.close_session(sp, old_owner, 0u64) is .Ok(rels) {
+            for r in rels {
+                d.pending_shortcut_signals.push(r.clone())
+            }
+        }
+    }
+
+    let ic_drop: Vec<str> = []
+    d.input_capture.sessions.for_each { path, sess =>
+        if sess.owner == old_owner { ic_drop.push(path.clone()) }
+    }
+    for i in 0..ic_drop.len() {
+        let ip = ic_drop[i].clone()
+        if d.input_capture.close_session(ip, old_owner) is .Ok(.Some(deact)) {
+            emit_receiver_deactivation(mut d, deact, 0u64)
+        }
+        close_ei_receiver_for(mut d, ip)
+        let _ = d.clipboard_portal.close_session_fds(ip)
+    }
+
+    let rd_drop: Vec<str> = []
+    d.rd_portal.sessions.for_each { path, sess =>
+        if sess.owner == old_owner { rd_drop.push(path.clone()) }
+    }
+    for i in 0..rd_drop.len() {
+        let rp = rd_drop[i].clone()
+        let _ = d.rd_portal.close_session(rp, old_owner)
+        close_ei_sender_for(mut d, rp)
+        let _ = d.clipboard_portal.close_session_fds(rp)
+    }
+
+    // ScreenCast sessions and PipeWire streams owned by the departed peer.
+    let cast_drop: Vec<str> = []
+    d.cast_sessions.for_each { path, sess =>
+        if sess.owner == old_owner { cast_drop.push(path.clone()) }
+    }
+
+    let all_sess_drop: Vec<str> = []
+    for i in 0..sc_drop.len() { all_sess_drop.push(sc_drop[i].clone()) }
+    for i in 0..ic_drop.len() { all_sess_drop.push(ic_drop[i].clone()) }
+    for i in 0..rd_drop.len() { all_sess_drop.push(rd_drop[i].clone()) }
+    for i in 0..cast_drop.len() { all_sess_drop.push(cast_drop[i].clone()) }
+
+    let keep_pw: Vec<artery.services.ScreencastStream> = []
+    let closed_pw = false
+    for i in 0..d.pw_streams.len() {
+        let st = d.pw_streams[i].clone()
+        if all_sess_drop.contains(st.session_path) {
+            let _ = d.stream_cursor_modes.remove(st.node_id)
+            st.destroy()
+            closed_pw = true
+        } else {
+            keep_pw.push(st)
+        }
+    }
+    d.pw_streams = keep_pw
+    for i in 0..cast_drop.len() {
+        let _ = d.cast_sessions.remove(cast_drop[i])
+    }
+    if closed_pw && d.pw_streams.is_empty() {
+        state.ipc.broadcast("{\"type\":\"screencast.active\",\"active\":false}", false)
+    }
+
+    let replies: Vec<(str, u32)> = []
+
+    // Cancel pending ScreenCast source pick owned by the departed peer or dropped session.
+    if d.pending_pick is .Some(pk) {
+        if pk.sender == old_owner || all_sess_drop.contains(pk.sess_path) {
+            let pid = pk.id
+            let psender = pk.sender.clone()
+            let pserial = pk.serial
+            d.pending_pick = .None
+            state.ipc.broadcast("{\"type\":\"screencast.pick.done\",\"id\":$pid}", false)
+            replies.push((psender, pserial))
+        }
+    }
+
+    // Cancel consent picks and portal pending_consents queues for every dropped session.
+    for i in 0..all_sess_drop.len() {
+        let cancelled = take_consent_picks_for_session(mut d, mut state, all_sess_drop[i], old_owner, true)
+        for j in 0..cancelled.len() {
+            replies.push((cancelled[j].sender.clone(), cancelled[j].serial))
+        }
+    }
+
+    // Cancel any remaining consent picks sent by the departed peer (even if their
+    // session was never registered), and prune their queued consent requests.
+    let keep_c: Vec<PendingConsentPick> = []
+    let old_c = std.mem.take(mut d.pending_consent_picks)
+    for pk in move old_c {
+        if pk.sender == old_owner {
+            let pid = pk.id
+            if pk.kind is .GlobalShortcuts {
+                state.ipc.broadcast("{\"type\":\"shortcuts.pick.done\",\"id\":$pid}", false)
+            } else {
+                state.ipc.broadcast("{\"type\":\"screencast.pick.done\",\"id\":$pid}", false)
+            }
+            d.shortcuts_portal.pending_consents.retain { c => c.req_path != pk.req_path }
+            d.rd_portal.pending_consents.retain { c => c.req_path != pk.req_path }
+            d.input_capture.pending_consents.retain { c => c.req_path != pk.req_path }
+            replies.push((pk.sender.clone(), pk.serial))
+        } else {
+            keep_c.push(move pk)
+        }
+    }
+    d.pending_consent_picks = move keep_c
+    replies
 }
 
 // ---------------------------------------------------------------------------
@@ -7914,4 +8031,233 @@ test "SelectionRead pool cap accounts for pending_clip_reads plus active_readers
         assert artery.services.clipboard_read_slot_available(d.pending_clip_reads.len(), d.clipboard_portal.active_readers) == expected_more
     }
     assert !artery.services.clipboard_read_slot_available(d.pending_clip_reads.len(), d.clipboard_portal.active_readers)
+}
+
+test "departed portal peer cleanup closes cast streams and cancels modal picks" {
+    provide { artery.services.ArteryPwSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, std.mem.Arena } {
+        let d = DbusRuntimeState.new()
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32 })
+
+        let cs1 = CastSession { path: "/sess/c1", app_id: "app.one", owner: ":1.42" }
+        let cs2 = CastSession { path: "/sess/c2", app_id: "app.two", owner: ":1.42" }
+        let cs3 = CastSession { path: "/sess/c_other", app_id: "app.other", owner: ":1.77" }
+        d.cast_sessions.insert("/sess/c1", cs1)
+        d.cast_sessions.insert("/sess/c2", cs2)
+        d.cast_sessions.insert("/sess/c_other", cs3)
+        d.pw_streams.push(artery.services.ScreencastStream {
+            handle: artery.services.PwVideoHandle.null(),
+            node_id: 101u32,
+            width: 1920u32,
+            height: 1080u32,
+            session_path: "/sess/c1",
+        })
+        d.pw_streams.push(artery.services.ScreencastStream {
+            handle: artery.services.PwVideoHandle.null(),
+            node_id: 102u32,
+            width: 1920u32,
+            height: 1080u32,
+            session_path: "/sess/c2",
+        })
+        d.pw_streams.push(artery.services.ScreencastStream {
+            handle: artery.services.PwVideoHandle.null(),
+            node_id: 201u32,
+            width: 1920u32,
+            height: 1080u32,
+            session_path: "/sess/c_other",
+        })
+        d.stream_cursor_modes.insert(101u32, 1u32)
+        d.stream_cursor_modes.insert(102u32, 1u32)
+        d.stream_cursor_modes.insert(201u32, 1u32)
+
+        assert d.shortcuts_portal.create_session("/sess/sc1", "app.one", ":1.42") is .Ok(_)
+        assert d.shortcuts_portal.create_session("/sess/sc_keep", "app.keep", ":1.77") is .Ok(_)
+        assert d.rd_portal.create_session("/sess/rd1", "app.one", ":1.42", true) is .Ok(_)
+        assert d.input_capture.create_session2("/sess/ic1", "app.one", ":1.42") is .Ok(_)
+
+        d.pending_pick = .Some(PendingScreencastPick {
+            id: 11u32,
+            req_path: "/req/p1",
+            sess_path: "/sess/c1",
+            sender: ":1.42",
+            serial: 101u32,
+            sources: [],
+        })
+        d.pending_consent_picks.push(PendingConsentPick {
+            id: 21u32,
+            kind: .GlobalShortcuts,
+            req_path: "/req/sc1",
+            sess_path: "/sess/sc1",
+            app_id: "app.one",
+            sender: ":1.42",
+            serial: 201u32,
+        })
+        // Pick whose session was never registered in session maps, matched by sender alone.
+        d.pending_consent_picks.push(PendingConsentPick {
+            id: 22u32,
+            kind: .RemoteDesktop,
+            req_path: "/req/rd_orphan",
+            sess_path: "/sess/rd_orphan",
+            app_id: "app.one",
+            sender: ":1.42",
+            serial: 202u32,
+        })
+        d.pending_consent_picks.push(PendingConsentPick {
+            id: 31u32,
+            kind: .InputCapture,
+            req_path: "/req/keep",
+            sess_path: "/sess/keep",
+            app_id: "app.keep",
+            sender: ":1.77",
+            serial: 301u32,
+        })
+
+        d.shortcuts_portal.pending_consents.push(artery.services.PendingShortcutConsent {
+            req_path: "/req/rd_orphan",
+            session_handle: "/sess/rd_orphan",
+            app_id: "app.one",
+            requested: [],
+        })
+        d.rd_portal.pending_consents.push(artery.services.PendingRemoteConsent {
+            req_path: "/req/rd_orphan",
+            session_handle: "/sess/rd_orphan",
+            app_id: "app.one",
+            devices: 1u32,
+            clipboard_requested: false,
+            sources_selected: false,
+            source_types: 1u32,
+        })
+        d.input_capture.pending_consents.push(artery.services.PendingCaptureConsent {
+            req_path: "/req/rd_orphan",
+            session_handle: "/sess/rd_orphan",
+            app_id: "app.one",
+            capabilities: 1u32,
+            clipboard_requested: false,
+        })
+
+        let replies1 = cleanup_departed_portal_sessions(mut d, mut state, ":1.42")
+        assert replies1.len() == 3u64
+        assert !d.cast_sessions.contains_str("/sess/c1")
+        assert !d.cast_sessions.contains_str("/sess/c2")
+        assert d.cast_sessions.contains_str("/sess/c_other")
+        assert d.pw_streams.len() == 1u64
+        assert d.pw_streams[0].node_id == 201u32
+        assert d.stream_cursor_modes.lookup(101u32) is .None
+        assert d.stream_cursor_modes.lookup(102u32) is .None
+        assert d.stream_cursor_modes.lookup(201u32) is .Some(_)
+        assert d.shortcuts_portal.sessions.lookup("/sess/sc1") is .None
+        assert d.shortcuts_portal.sessions.lookup("/sess/sc_keep") is .Some(_)
+        assert d.rd_portal.sessions.lookup("/sess/rd1") is .None
+        assert d.input_capture.sessions.lookup("/sess/ic1") is .None
+        assert d.pending_pick is .None
+        assert d.pending_consent_picks.len() == 1u64
+        assert d.pending_consent_picks[0].id == 31u32
+        assert d.shortcuts_portal.pending_consents.is_empty()
+        assert d.rd_portal.pending_consents.is_empty()
+        assert d.input_capture.pending_consents.is_empty()
+
+        // Another peer's stream still active -> no screencast.active:false yet, and peer :1.77's pick untouched.
+        let tx0 = state.ipc.clients[0].tx_buf.to_str() ?? ""
+        assert !tx0.contains("\"screencast.active\"")
+        assert !tx0.contains("\"id\":31}")
+
+        // Second peer departs -> last stream closes, screencast.active:false and pick 31 cancellation emitted.
+        let replies2 = cleanup_departed_portal_sessions(mut d, mut state, ":1.77")
+        assert replies2.len() == 1u64
+        assert replies2[0].1 == 301u32
+        assert d.pending_consent_picks.is_empty()
+        assert d.pw_streams.is_empty()
+        assert d.stream_cursor_modes.lookup(201u32) is .None
+        let tx1 = state.ipc.clients[0].tx_buf.to_str() ?? ""
+        assert tx1.contains("{\"type\":\"screencast.active\",\"active\":false}")
+        assert tx1.contains("{\"type\":\"screencast.pick.done\",\"id\":11}")
+        assert tx1.contains("{\"type\":\"shortcuts.pick.done\",\"id\":21}")
+        assert tx1.contains("{\"type\":\"screencast.pick.done\",\"id\":22}")
+        assert tx1.contains("{\"type\":\"screencast.pick.done\",\"id\":31}")
+    }
+}
+
+test "cancel_consent_picks_for_session prunes all portal pending_consents queues" {
+    let d = DbusRuntimeState.new()
+    let state = artery.state.ArteryState.new(1920u32, 1080u32)
+    state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32 })
+
+    d.shortcuts_portal.pending_consents.push(artery.services.PendingShortcutConsent {
+        req_path: "/req/close1",
+        session_handle: "/sess/close",
+        app_id: "app.close",
+        requested: [],
+    })
+    d.rd_portal.pending_consents.push(artery.services.PendingRemoteConsent {
+        req_path: "/req/close2",
+        session_handle: "/sess/close",
+        app_id: "app.close",
+        devices: 1u32,
+        clipboard_requested: false,
+        sources_selected: false,
+        source_types: 1u32,
+    })
+    d.input_capture.pending_consents.push(artery.services.PendingCaptureConsent {
+        req_path: "/req/close3",
+        session_handle: "/sess/close",
+        app_id: "app.close",
+        capabilities: 1u32,
+        clipboard_requested: false,
+    })
+    d.shortcuts_portal.pending_consents.push(artery.services.PendingShortcutConsent {
+        req_path: "/req/keep",
+        session_handle: "/sess/keep",
+        app_id: "app.keep",
+        requested: [],
+    })
+    d.rd_portal.pending_consents.push(artery.services.PendingRemoteConsent {
+        req_path: "/req/keep2",
+        session_handle: "/sess/keep",
+        app_id: "app.keep",
+        devices: 1u32,
+        clipboard_requested: false,
+        sources_selected: false,
+        source_types: 1u32,
+    })
+    d.input_capture.pending_consents.push(artery.services.PendingCaptureConsent {
+        req_path: "/req/keep3",
+        session_handle: "/sess/keep",
+        app_id: "app.keep",
+        capabilities: 1u32,
+        clipboard_requested: false,
+    })
+    d.pending_consent_picks.push(PendingConsentPick {
+        id: 41u32,
+        kind: .InputCapture,
+        req_path: "/req/close3",
+        sess_path: "/sess/close",
+        app_id: "app.close",
+        sender: ":1.88",
+        serial: 401u32,
+    })
+    d.pending_consent_picks.push(PendingConsentPick {
+        id: 42u32,
+        kind: .GlobalShortcuts,
+        req_path: "/req/keep",
+        sess_path: "/sess/keep",
+        app_id: "app.keep",
+        sender: ":1.99",
+        serial: 402u32,
+    })
+
+    let cancelled = take_consent_picks_for_session(mut d, mut state, "/sess/close", ":1.88", false)
+    assert cancelled.len() == 1u64
+    assert cancelled[0].serial == 401u32
+
+    assert d.shortcuts_portal.pending_consents.len() == 1u64
+    assert d.shortcuts_portal.pending_consents[0].session_handle == "/sess/keep"
+    assert d.rd_portal.pending_consents.len() == 1u64
+    assert d.rd_portal.pending_consents[0].session_handle == "/sess/keep"
+    assert d.input_capture.pending_consents.len() == 1u64
+    assert d.input_capture.pending_consents[0].session_handle == "/sess/keep"
+    assert d.pending_consent_picks.len() == 1u64
+    assert d.pending_consent_picks[0].id == 42u32
+    let tx = state.ipc.clients[0].tx_buf.to_str() ?? ""
+    assert tx.contains("{\"type\":\"screencast.pick.done\",\"id\":41}")
+    assert !tx.contains("\"id\":42}")
 }
