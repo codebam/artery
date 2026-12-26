@@ -29,6 +29,8 @@ pub extern service ChromiumSys {
     priv fn is_devtools_fd(fd: i32) -> i32 = "artery_chromium_is_devtools_fd"
     priv fn move_wayland_socket(orig_fd: i32) -> i32 = "artery_chromium_move_wayland_socket"
     priv fn enter_devtools_fds(child_read: i32, child_write: i32) -> i32 = "artery_chromium_enter_devtools_fds"
+    priv fn catch_signals() = "artery_chromium_catch_signals"
+    priv fn is_stopping() -> i32 = "artery_chromium_is_stopping"
     priv fn write_cdp(write_fd: i32, buf: [u8]) -> i32 = "artery_chromium_write_cdp"
     priv fn read_cdp(read_fd: i32, mut buf: [u8]) -> i64 = "artery_chromium_read_cdp"
     priv fn stop(pid: i32, write_fd: i32, read_fd: i32, grace_ms: i32) -> i32 = "artery_chromium_stop"
@@ -42,6 +44,13 @@ pub extern service ChromiumSys {
         mut out_read_fd: i32,
     ) -> i32 = "artery_chromium_spawn_flat"
     priv fn poll_two(fd_a: i32, fd_b: i32, timeout_ms: i32) -> i32 = "artery_chromium_poll_two"
+    priv fn poll_three(
+        fd_a: i32,
+        fd_b: i32,
+        fd_write: i32,
+        want_write: i32,
+        timeout_ms: i32,
+    ) -> i32 = "artery_chromium_poll_three"
 }
 
 /// Reason a browser's DevTools pipe ended.
@@ -328,8 +337,80 @@ pub enum FlushOutcome {
     IpcLost
 }
 
+/// NUL-framed outbound CDP byte queue: commands are appended as `payload + NUL`
+/// and drained incrementally against a non-blocking fd 3 pipe.
+pub struct CdpWriteQueue {
+    priv data: Vec<u8>
+    priv head: u64
+}
+
+pub fn CdpWriteQueue.new() -> CdpWriteQueue {
+    CdpWriteQueue { data: [], head: 0 }
+}
+
+pub fn CdpWriteQueue.pending(q: CdpWriteQueue) -> u64 {
+    if q.head >= q.data.len() { 0 } else { q.data.len() - q.head }
+}
+
+pub fn CdpWriteQueue.is_empty(q: CdpWriteQueue) -> bool {
+    q.pending() == 0
+}
+
+pub fn CdpWriteQueue.bytes(q: CdpWriteQueue) -> Vec<u8> {
+    if q.head >= q.data.len() {
+        let empty: Vec<u8> = []
+        return empty
+    }
+    q.data.view_of()[q.head..q.data.len()].to_vec()
+}
+
+pub fn CdpWriteQueue.enqueue_frame(mut q: CdpWriteQueue, payload: str) {
+    for i in 0..payload.len() {
+        q.data.push(payload.byte(i))
+    }
+    q.data.push(0u8)
+}
+
+pub fn CdpWriteQueue.consume(mut q: CdpWriteQueue, n: u64) {
+    if n == 0u64 {
+        return
+    }
+    let avail = q.pending()
+    let take = if n > avail { avail } else { n }
+    q.head = q.head + take
+    if q.head >= q.data.len() {
+        q.data.clear()
+        q.head = 0
+    } else if q.head >= 65536u64 {
+        let rest = q.data.view_of()[q.head..q.data.len()].to_vec()
+        q.data = move rest
+        q.head = 0
+    }
+}
+
+/// Drain queued CDP bytes without blocking. Partial writes advance `q`;
+/// `EAGAIN` (0) leaves the remainder queued for the next `POLLOUT`.
+priv fn drain_cdp_queue(mut q: CdpWriteQueue, write_fd: i32) -> bool needs { ChromiumSys } {
+    while !q.is_empty() {
+        let rem = q.data.view_of()[q.head..q.data.len()]
+        let rc = ChromiumSys.write_cdp(write_fd, rem)
+        if rc < 0 {
+            return false
+        }
+        if rc == 0 {
+            return true
+        }
+        let avail = q.pending()
+        let wrote = rc.to_u64()
+        let take = if wrote > avail { avail } else { wrote }
+        q.consume(take)
+    }
+    true
+}
+
 priv fn flush_cdp_actions(
     mut actions: artery.bridge.CdpActions,
+    mut queue: CdpWriteQueue,
     write_fd: i32,
     ipc_fd: i32,
     mut outbound: OutboundPump,
@@ -348,20 +429,19 @@ priv fn flush_cdp_actions(
         .Drained | .Blocked => ()
     }
     for i in 0..actions.commands.len() {
-        let cmd = actions.commands[i]
-        let rc = ChromiumSys.write_cdp(write_fd, std.bytes.of_str(cmd).view_of())
-        if rc < 0 {
-            actions.commands.clear()
-            return .BrowserLost
-        }
+        queue.enqueue_frame(actions.commands[i])
     }
     actions.commands.clear()
+    if !drain_cdp_queue(mut queue, write_fd) {
+        return .BrowserLost
+    }
     .Proceed
 }
 
 /// Entry point for the out-of-process Chromium shell.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     provide { artery.bridge.BridgeSys, ChromiumSys } {
+        ChromiumSys.catch_signals()
         let argv = std.os.args()
         let opts = try {
             artery.bridge.parse_checked(argv.view_of())?
@@ -410,7 +490,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let ipc_closed = false
         let spawn_failed = false
 
-        while !ipc_closed {
+        while !ipc_closed && ChromiumSys.is_stopping() == 0i32 {
             let pid: i32 = -1
             let write_fd: i32 = -1
             let read_fd: i32 = -1
@@ -426,6 +506,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 
             let session = artery.bridge.CdpSession.new()
             let actions = artery.bridge.CdpActions.new()
+            let write_queue = CdpWriteQueue.new()
             let cdp_reader = CdpNulReader.new(generation)
             // Clock reading of the current uninterrupted ready interval, or
             // `.None` while the session is not ready. Backoff is only cleared
@@ -442,7 +523,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             }
             session.start(mut actions)
             let running = true
-            match flush_cdp_actions(mut actions, write_fd, ipc_fd, mut outbound) {
+            match flush_cdp_actions(mut actions, mut write_queue, write_fd, ipc_fd, mut outbound) {
                 .Proceed => ()
                 .BrowserLost => {
                     running = false
@@ -454,7 +535,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             }
 
             while running {
-                let mask = ChromiumSys.poll_two(ipc_fd, read_fd, 50i32)
+                if ChromiumSys.is_stopping() != 0i32 {
+                    ipc_closed = true
+                    running = false
+                    break
+                }
+                let want_write: i32 = if write_queue.is_empty() { 0i32 } else { 1i32 }
+                let mask = ChromiumSys.poll_three(ipc_fd, read_fd, write_fd, want_write, 50i32)
+                if ChromiumSys.is_stopping() != 0i32 {
+                    ipc_closed = true
+                    running = false
+                    break
+                }
                 if (mask & 1i32) != 0i32 {
                     match artery.bridge.read_ipc_lines(ipc_fd, mut line_reader, mut ipc_buf) {
                         .Closed | .Quit => {
@@ -528,7 +620,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 } else if !session.is_ready() {
                     ready_since_ms = .None
                 }
-                match flush_cdp_actions(mut actions, write_fd, ipc_fd, mut outbound) {
+                match flush_cdp_actions(mut actions, mut write_queue, write_fd, ipc_fd, mut outbound) {
                     .Proceed => ()
                     .BrowserLost => {
                         running = false
@@ -545,6 +637,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                     running = false
                     break
                 }
+                if (mask & 32i32) != 0i32 {
+                    running = false
+                    break
+                }
+                if (mask & 16i32) != 0i32 {
+                    if !drain_cdp_queue(mut write_queue, write_fd) {
+                        running = false
+                        break
+                    }
+                }
             }
 
             let _ = ChromiumSys.stop(pid, write_fd, read_fd, 3000i32)
@@ -554,26 +656,39 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             match backoff.next_delay_ms() {
                 .Some(wait_ms) => {
                     std.sys.Stdio.eprintln("artery_shell_chromium: browser disconnected; restarting in ${wait_ms}ms")
-                    let wait_mask = ChromiumSys.poll_two(ipc_fd, -1i32, wait_ms.to_i32())
-                    if (wait_mask & 4i32) != 0i32 {
-                        ipc_closed = true
-                        break
-                    }
-                    if (wait_mask & 1i32) != 0i32 {
-                        match artery.bridge.read_ipc_lines(ipc_fd, mut line_reader, mut ipc_buf) {
-                            .Closed | .Quit => {
-                                ipc_closed = true
-                                break
-                            }
-                            .Lines(lines) => {
-                                let dropped = false
-                                for i in 0..lines.len() {
-                                    if deferred.push(lines[i]) {
-                                        dropped = true
-                                    }
+                    let remaining = wait_ms
+                    while remaining > 0u64 {
+                        if ChromiumSys.is_stopping() != 0i32 {
+                            ipc_closed = true
+                            break
+                        }
+                        let slice = if remaining > 50u64 { 50u64 } else { remaining }
+                        let wait_mask = ChromiumSys.poll_two(ipc_fd, -1i32, slice.to_i32())
+                        remaining = remaining - slice
+                        if ChromiumSys.is_stopping() != 0i32 {
+                            ipc_closed = true
+                            break
+                        }
+                        if (wait_mask & 4i32) != 0i32 {
+                            ipc_closed = true
+                            break
+                        }
+                        if (wait_mask & 1i32) != 0i32 {
+                            match artery.bridge.read_ipc_lines(ipc_fd, mut line_reader, mut ipc_buf) {
+                                .Closed | .Quit => {
+                                    ipc_closed = true
+                                    break
                                 }
-                                if dropped {
-                                    std.sys.Stdio.eprintln("artery_shell_chromium: dropped compositor event(s) during reconnect backoff")
+                                .Lines(lines) => {
+                                    let dropped = false
+                                    for i in 0..lines.len() {
+                                        if deferred.push(lines[i]) {
+                                            dropped = true
+                                        }
+                                    }
+                                    if dropped {
+                                        std.sys.Stdio.eprintln("artery_shell_chromium: dropped compositor event(s) during reconnect backoff")
+                                    }
                                 }
                             }
                         }
