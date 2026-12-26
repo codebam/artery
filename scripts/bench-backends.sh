@@ -19,13 +19,64 @@
 # only honest way to run this: a `--shell-backend=chromium` against the wpe
 # package would go looking for a program that is not installed.
 #
-# Runs have to be on a TTY, for the reason docs/benchmarks.md gives: a nested
+# Runs have to be on a TTY, for the reason scripts/bench-drm.sh gives: a nested
 # run is paced by the host compositor, so only its CPU and memory columns mean
 # anything. `bench-drm.sh` refuses if there is no VT, which is the check that
 # matters here too.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+usage() {
+    cat <<'EOF'
+Usage: bench-backends.sh [--only BACKEND] [--out DIR] [bench-drm options...]
+
+Run the DRM benchmark once per shell backend.
+
+Options:
+  --only BACKEND   run only one of: wpe, webkitgtk, chromium, cef, servoshell
+  --out DIR        write results under DIR
+  -h, --help       show this help and exit
+
+Any other options are passed through to scripts/bench-drm.sh.
+EOF
+}
+
+# Every backend with a package. `servo` — the embedded Servo shell — has none
+# on purpose, because packaging it would package a Servo build; measure it by
+# building it by hand and pointing bench-drm.sh at the result.
+allowed_backends=(wpe webkitgtk chromium cef servoshell)
+backends=("${allowed_backends[@]}")
+passthrough=()
+stamp=$(date +%Y%m%d-%H%M%S)
+outroot="$here/bench-results/backends-$stamp"
+
+is_allowed_backend() {
+    local candidate=${1:-} allowed
+    [ -n "$candidate" ] || return 1
+    for allowed in "${allowed_backends[@]}"; do
+        [ "$candidate" = "$allowed" ] && return 0
+    done
+    return 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage; exit 0 ;;
+        --only)
+            [ $# -ge 2 ] || { echo "--only needs an argument" >&2; exit 2; }
+            if ! is_allowed_backend "$2"; then
+                echo "unknown backend '$2' (allowed: ${allowed_backends[*]})" >&2
+                exit 2
+            fi
+            backends=("$2"); shift 2 ;;
+        --out)
+            [ $# -ge 2 ] || { echo "--out needs an argument" >&2; exit 2; }
+            outroot=$2; shift 2 ;;
+        *) passthrough+=("$1"); shift ;;
+    esac
+done
 
 # The seat this is actually sitting at.
 #
@@ -54,26 +105,6 @@ if [ -z "${XDG_VTNR:-}" ] || [ -z "${XDG_SESSION_ID:-}" ]; then
     fi
 fi
 
-# Every backend with a package. `servo` — the embedded Servo shell — has none
-# on purpose, because packaging it would package a Servo build; measure it by
-# building it by hand and pointing bench-drm.sh at the result.
-backends=(wpe webkitgtk chromium cef servoshell)
-passthrough=()
-stamp=$(date +%Y%m%d-%H%M%S)
-outroot="$here/bench-results/backends-$stamp"
-
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --only)
-            [ $# -ge 2 ] || { echo "--only needs an argument" >&2; exit 2; }
-            backends=("$2"); shift 2 ;;
-        --out)
-            [ $# -ge 2 ] || { echo "--out needs an argument" >&2; exit 2; }
-            outroot=$2; shift 2 ;;
-        *) passthrough+=("$1"); shift ;;
-    esac
-done
-
 # Built before anything is measured, and all of them, so that a build failure
 # in the third does not land after two runs have already had the machine to
 # themselves. `.#wpe` is the one that can take hours — it is the backend whose
@@ -88,13 +119,20 @@ for backend in "${backends[@]}"; do
     # substitution leaves on the terminal. Merging 2>&1 into the pipe (the
     # old `| tee /dev/stderr | tail -1`) let a trailing warning or log line
     # be taken for the store path.
-    path=$(nix build "$here#$backend" --no-link --print-out-paths --print-build-logs \
-        | tail -1)
-    binary[$backend]=$path/bin/viewport
-    [ -x "${binary[$backend]}" ] || {
-        echo "no viewport binary in $path" >&2
+    paths=$(nix build "$here#$backend.out" --no-link --print-out-paths --print-build-logs)
+    path=${paths%%$'\n'*}
+    bin=""
+    for candidate in "$path/bin/artery" "$path/bin/viewport"; do
+        if [ -x "$candidate" ]; then
+            bin=$candidate
+            break
+        fi
+    done
+    [ -n "$bin" ] || {
+        echo "no artery or viewport binary in $path" >&2
         exit 1
     }
+    binary[$backend]=$bin
 done
 
 mkdir -p "$outroot"
