@@ -470,6 +470,12 @@ priv fn close_color_request_fds(r: vein.wl.RawEvent) needs { vein.VeinSys } {
     }
 }
 
+// Pure check: a stored object is accessible only to its owning client, or to any
+// requester when the record has no recorded owner (client_id == 0).
+priv fn color_owner_matches(stored_client_id: u64, request_client_id: u64) -> bool {
+    stored_client_id == 0u64 || stored_client_id == request_client_id
+}
+
 // Pure check: whether a creator request should be refused with unsupported_feature
 pub fn creator_request_refused(opcode: u32) -> bool {
     opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES
@@ -1006,16 +1012,20 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
     }
 
     if r.iface_idx == vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1 {
-        if creator_request_refused(r.opcode) {
-            s.record_error(
-                r.obj_id,
-                vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_UNSUPPORTED_FEATURE,
-                "unsupported parametric creator feature",
-            )
-            return true
-        }
         for i in 0..s.creators.len() {
             if s.creators[i].obj_id != r.obj_id { continue }
+            if !color_owner_matches(s.creators[i].client_id, r.client_id) {
+                // Foreign client: never mutate, consume, or post errors to another client's creator.
+                return true
+            }
+            if creator_request_refused(r.opcode) {
+                s.record_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_UNSUPPORTED_FEATURE,
+                    "unsupported parametric creator feature",
+                )
+                return true
+            }
             if r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_NAMED {
                 if s.creators[i].has_tf {
                     s.record_error(r.obj_id, vein.proto.ENUM_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_ALREADY_SET, "tf already set")
@@ -1135,6 +1145,10 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
         if r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_V1_GET_INFORMATION {
             for d in s.descriptions {
                 if d.obj_id != r.obj_id { continue }
+                if !color_owner_matches(d.client_id, r.client_id) {
+                    // Foreign client: do not leak information or touch r.new_obj_id.
+                    return true
+                }
                 if !d.ready {
                     s.record_error(r.obj_id, vein.proto.ENUM_WP_IMAGE_DESCRIPTION_V1_ERROR_NOT_READY, "image description not ready")
                     return true
@@ -1210,8 +1224,14 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 return true
             }
         } else if r.opcode == vein.proto.REQ_WP_IMAGE_DESCRIPTION_V1_DESTROY {
-            s.descriptions.retain { d => d.obj_id != r.obj_id }
-            vein.wl.destroy_resource(r.obj_id)
+            for i in 0..s.descriptions.len() {
+                if s.descriptions[i].obj_id != r.obj_id { continue }
+                if color_owner_matches(s.descriptions[i].client_id, r.client_id) {
+                    s.descriptions.retain { d => d.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                break
+            }
         }
         return true
     }
@@ -1221,6 +1241,10 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
             let oid: u64 = 0u64
             let found = for o in s.outputs {
                 if o.obj_id == r.obj_id {
+                    if !color_owner_matches(o.client_id, r.client_id) {
+                        // Foreign client: do not query or emit failure objects for A's output.
+                        return true
+                    }
                     oid = o.output_id
                     break true
                 }
@@ -1240,8 +1264,14 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
             let id = s.make_output_desc(r.new_obj_id, r.client_id, is_hdr)
             s.output_desc_identity.insert(oid, id)
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGEMENT_OUTPUT_V1_DESTROY {
-            s.outputs.retain { o => o.obj_id != r.obj_id }
-            vein.wl.destroy_resource(r.obj_id)
+            for i in 0..s.outputs.len() {
+                if s.outputs[i].obj_id != r.obj_id { continue }
+                if color_owner_matches(s.outputs[i].client_id, r.client_id) {
+                    s.outputs.retain { o => o.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                break
+            }
         }
         return true
     }
@@ -1253,6 +1283,10 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
             let fb_idx: i64 = -1i64
             for i in 0..s.feedback_surfaces.len() {
                 if s.feedback_surfaces[i].obj_id == r.obj_id {
+                    if !color_owner_matches(s.feedback_surfaces[i].client_id, r.client_id) {
+                        // Foreign client: do not query feedback or emit objects on another client's object.
+                        return true
+                    }
                     fb_idx = i.to_i64()
                     break
                 }
@@ -1276,19 +1310,30 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 }
             }
         } else if r.opcode == vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_DESTROY {
-            s.feedback_surfaces.retain { fb => fb.obj_id != r.obj_id }
-            vein.wl.destroy_resource(r.obj_id)
+            for i in 0..s.feedback_surfaces.len() {
+                if s.feedback_surfaces[i].obj_id != r.obj_id { continue }
+                if color_owner_matches(s.feedback_surfaces[i].client_id, r.client_id) {
+                    s.feedback_surfaces.retain { fb => fb.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                break
+            }
         }
         return true
     }
 
     if r.iface_idx == vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1 {
         if r.opcode == vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_DESTROY {
-            for cs in s.surfaces {
-                if cs.obj_id == r.obj_id && !cs.inert {
-                    let _ = s.pending_surface_unsets.insert(cs.surface_id)
-                    break
+            for i in 0..s.surfaces.len() {
+                if s.surfaces[i].obj_id != r.obj_id { continue }
+                if !color_owner_matches(s.surfaces[i].client_id, r.client_id) {
+                    // Foreign client: must not destroy or queue unsets on another client's color surface.
+                    return true
                 }
+                if !s.surfaces[i].inert {
+                    let _ = s.pending_surface_unsets.insert(s.surfaces[i].surface_id)
+                }
+                break
             }
             s.surfaces.retain { cs => cs.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
@@ -1296,6 +1341,9 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
         }
         for i in 0..s.surfaces.len() {
             if s.surfaces[i].obj_id != r.obj_id { continue }
+            if !color_owner_matches(s.surfaces[i].client_id, r.client_id) {
+                return true
+            }
             if s.surfaces[i].inert {
                 s.record_error(
                     r.obj_id,
@@ -1386,11 +1434,16 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
 
     if r.iface_idx == vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1 {
         if r.opcode == vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_DESTROY {
-            for rs in s.repr_surfaces {
-                if rs.obj_id == r.obj_id && !rs.inert {
-                    let _ = s.pending_repr_unsets.insert(rs.surface_id)
-                    break
+            for i in 0..s.repr_surfaces.len() {
+                if s.repr_surfaces[i].obj_id != r.obj_id { continue }
+                if !color_owner_matches(s.repr_surfaces[i].client_id, r.client_id) {
+                    // Foreign client: must not destroy or queue unsets on another client's repr surface.
+                    return true
                 }
+                if !s.repr_surfaces[i].inert {
+                    let _ = s.pending_repr_unsets.insert(s.repr_surfaces[i].surface_id)
+                }
+                break
             }
             s.repr_surfaces.retain { rs => rs.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
@@ -1398,6 +1451,9 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
         }
         for i in 0..s.repr_surfaces.len() {
             if s.repr_surfaces[i].obj_id != r.obj_id { continue }
+            if !color_owner_matches(s.repr_surfaces[i].client_id, r.client_id) {
+                return true
+            }
             if s.repr_surfaces[i].inert {
                 s.record_error(
                     r.obj_id,
@@ -1409,11 +1465,19 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
             if r.opcode == vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_COEFFICIENTS_AND_RANGE {
                 let coeff = r.args[0].u
                 let rng = r.args[1].u
-                if !is_supported_matrix(coeff) || !is_supported_range(rng) {
+                if !is_supported_matrix(coeff) {
                     s.record_error(
                         r.obj_id,
                         vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_COEFFICIENTS,
-                        "unsupported color representation coefficients or range",
+                        "unsupported color representation coefficients (matrix)",
+                    )
+                    return true
+                }
+                if !is_supported_range(rng) {
+                    s.record_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_COEFFICIENTS,
+                        "unsupported color representation range (quantization)",
                     )
                     return true
                 }
@@ -1435,6 +1499,9 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 s.repr_surfaces[i].pending_alpha_mode = mode
                 s.repr_surfaces[i].pending_has_alpha = true
                 s.repr_surfaces[i].has_pending = true
+                // Alpha mode is part of the double-buffered repr configuration: re-configuring
+                // any repr parameter cancels a pending unset queued by destroy.
+                let _ = s.pending_repr_unsets.remove(s.repr_surfaces[i].surface_id)
             } else if r.opcode == vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_CHROMA_LOCATION {
                 let loc = r.args[0].u
                 if !is_supported_chroma_location(loc) {
@@ -1456,4 +1523,166 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
     }
 
     false
+}
+
+priv fn color_test_req(
+    iface_idx: u32,
+    opcode: u32,
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    version: u32,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.version = version
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn color_test_has_desc(s: ColorState, obj_id: u64) -> bool {
+    for d in s.descriptions {
+        if d.obj_id == obj_id { return true }
+    }
+    false
+}
+
+test "color cross-client ownership blocks mutate destroy and query on six interfaces" {
+    provide { vein.VeinSys } {
+        let cs = ColorState.new()
+        let mgr: u64 = 10u64
+        let c1: u64 = 101u64
+        let c2: u64 = 202u64
+
+        // Client 1 owns creator 200, ready description 201, output 202, feedback 203,
+        // color surface 204 (surface 500), and repr surface 205 (surface 500).
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_PARAMETRIC_CREATOR, c1, mgr, 200u64, 3u32, []))
+        // TRANSFER_FUNCTION_SRGB is a v1 parametric TF; use v1 on set_tf_named (or EXT_LINEAR at v3).
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_NAMED, c1, 200u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES_NAMED, c1, 200u64, 0u64, 3u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_SRGB)]))
+
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_PARAMETRIC_CREATOR, c1, mgr, 206u64, 3u32, []))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_NAMED, c1, 206u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES_NAMED, c1, 206u64, 0u64, 3u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_SRGB)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_CREATE, c1, 206u64, 201u64, 3u32, []))
+        assert cs.descriptions.len() == 1u64
+
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_OUTPUT, c1, mgr, 202u64, 3u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(900u64)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE_FEEDBACK, c1, mgr, 203u64, 3u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(500u64)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_GET_SURFACE, c1, mgr, 204u64, 3u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(500u64)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_MANAGER_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_MANAGER_V1_GET_SURFACE, c1, mgr, 205u64, 1u32, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(500u64)]))
+        cs.surface_outputs.insert(500u64, 900u64)
+
+        // A second creator owned by client 2 for foreign SET_IMAGE_DESCRIPTION attempts.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGER_V1, vein.proto.REQ_WP_COLOR_MANAGER_V1_CREATE_WINDOWS_SCRGB, c2, mgr, 210u64, 3u32, []))
+        assert cs.descriptions.len() == 2u64
+
+        // 1) Foreign client 2 cannot mutate/consume creator 200 or trigger errors on it.
+        let errs0 = cs.last_error_count
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_LUMINANCES, c2, 200u64, 0u64, 3u32, [vein.wl.RawArg.uint(100u32), vein.wl.RawArg.uint(1000u32), vein.wl.RawArg.uint(200u32)]))
+        assert !cs.creators[0].has_luminances
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES, c2, 200u64, 0u64, 3u32, []))
+        assert cs.last_error_count == errs0
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_CREATE, c2, 200u64, 299u64, 3u32, []))
+        assert cs.creators.len() == 1u64
+        assert cs.descriptions.len() == 2u64
+        assert !color_test_has_desc(cs, 299u64)
+
+        // 2) Foreign client 2 cannot query or destroy description 201.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_V1_GET_INFORMATION, c2, 201u64, 297u64, 1u32, []))
+        assert cs.last_error_count == errs0
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_IMAGE_DESCRIPTION_V1, vein.proto.REQ_WP_IMAGE_DESCRIPTION_V1_DESTROY, c2, 201u64, 0u64, 1u32, []))
+        assert color_test_has_desc(cs, 201u64)
+
+        // 3) Foreign client 2 cannot query or destroy color output 202.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_OUTPUT_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_OUTPUT_V1_GET_IMAGE_DESCRIPTION, c2, 202u64, 296u64, 1u32, []))
+        assert !color_test_has_desc(cs, 296u64)
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_OUTPUT_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_OUTPUT_V1_DESTROY, c2, 202u64, 0u64, 1u32, []))
+        assert cs.outputs.len() == 1u64
+
+        // 4) Foreign client 2 cannot query or destroy feedback 203.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_GET_PREFERRED, c2, 203u64, 295u64, 1u32, []))
+        assert cs.feedback_surfaces[0].last_identity == 0u32
+        assert !color_test_has_desc(cs, 295u64)
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_FEEDBACK_V1_DESTROY, c2, 203u64, 0u64, 1u32, []))
+        assert cs.feedback_surfaces.len() == 1u64
+
+        // Owner c1 sets an image description on color surface 204 so pending state exists.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_SET_IMAGE_DESCRIPTION, c1, 204u64, 0u64, 3u32, [vein.wl.RawArg.obj(201u64), vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL)]))
+        assert cs.surfaces[0].has_pending
+        assert cs.surfaces[0].pending_desc_obj_id == 201u64
+
+        // 5) Foreign client 2 cannot set/unset/destroy color surface 204.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_SET_IMAGE_DESCRIPTION, c2, 204u64, 0u64, 3u32, [vein.wl.RawArg.obj(210u64), vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL)]))
+        assert cs.surfaces[0].pending_desc_obj_id == 201u64
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_UNSET_IMAGE_DESCRIPTION, c2, 204u64, 0u64, 3u32, []))
+        assert cs.surfaces[0].pending_desc_obj_id == 201u64
+        assert cs.surfaces[0].has_pending
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_DESTROY, c2, 204u64, 0u64, 3u32, []))
+        assert cs.surfaces.len() == 1u64
+        assert !cs.pending_surface_unsets.contains(500u64)
+
+        // 6) Foreign client 2 cannot configure or destroy repr surface 205.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_COEFFICIENTS_AND_RANGE, c2, 205u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709), vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_ALPHA_MODE, c2, 205u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ALPHA_MODE_PREMULTIPLIED_ELECTRICAL)]))
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_CHROMA_LOCATION, c2, 205u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_1)]))
+        assert !cs.repr_surfaces[0].has_pending
+        assert !cs.repr_surfaces[0].pending_has_coefficients
+        assert !cs.repr_surfaces[0].pending_has_alpha
+        assert !cs.repr_surfaces[0].pending_has_chroma
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_DESTROY, c2, 205u64, 0u64, 1u32, []))
+        assert cs.repr_surfaces.len() == 1u64
+        assert !cs.pending_repr_unsets.contains(500u64)
+    }
+}
+
+test "color unset owner allows requests and repr alpha mode clears unset while range error is distinct" {
+    provide { vein.VeinSys } {
+        let cs = ColorState.new()
+        let c1: u64 = 101u64
+
+        // Stored record with unset owner (client_id == 0) accepts a client request.
+        cs.surfaces.push(ColorSurfaceState {
+            obj_id: 300u64,
+            surface_id: 600u64,
+            desc_obj_id: 0u64,
+            render_intent: vein.proto.ENUM_WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL,
+        })
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_MANAGEMENT_SURFACE_V1, vein.proto.REQ_WP_COLOR_MANAGEMENT_SURFACE_V1_UNSET_IMAGE_DESCRIPTION, c1, 300u64, 0u64, 3u32, []))
+        assert cs.surfaces[0].has_pending
+
+        // Repr surface re-configuring via SET_ALPHA_MODE cancels a pending repr unset.
+        cs.repr_surfaces.push(ColorReprSurfaceState {
+            obj_id: 301u64,
+            surface_id: 601u64,
+            alpha_mode: vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
+            coefficients: 0u32,
+            range: 0u32,
+            chroma_location: 0u32,
+            has_coefficients: false,
+            client_id: c1,
+        })
+        assert cs.pending_repr_unsets.insert(601u64)
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_ALPHA_MODE, c1, 301u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ALPHA_MODE_PREMULTIPLIED_ELECTRICAL)]))
+        assert cs.repr_surfaces[0].has_pending
+        assert cs.repr_surfaces[0].pending_has_alpha
+        assert !cs.pending_repr_unsets.contains(601u64)
+
+        // Both invalid matrix and invalid range use ERROR_COEFFICIENTS and fail without mutating state.
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_COEFFICIENTS_AND_RANGE, c1, 301u64, 0u64, 1u32, [vein.wl.RawArg.uint(999u32), vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL)]))
+        assert cs.last_error_code == vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_COEFFICIENTS
+        assert !cs.repr_surfaces[0].pending_has_coefficients
+        assert cs.handle_event(color_test_req(vein.proto.IFACE_WP_COLOR_REPRESENTATION_SURFACE_V1, vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_COEFFICIENTS_AND_RANGE, c1, 301u64, 0u64, 1u32, [vein.wl.RawArg.uint(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709), vein.wl.RawArg.uint(999u32)]))
+        assert cs.last_error_code == vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_COEFFICIENTS
+        assert !cs.repr_surfaces[0].pending_has_coefficients
+    }
 }
