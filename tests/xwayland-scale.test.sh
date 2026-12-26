@@ -15,7 +15,7 @@
 # down in docs/protocols.md rather than tested here.
 #
 #   tests/xwayland-scale.test.sh build/viewport
-set -u
+set -uo pipefail
 
 viewport=${1:-build/viewport}
 
@@ -64,17 +64,22 @@ if ! command -v Xwayland >/dev/null 2>&1; then
 fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
+cleanup_done=
 
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	if [ -n "$viewport_pid" ] && kill -0 "$viewport_pid" 2>/dev/null; then
 		kill "$viewport_pid" 2>/dev/null
 		wait "$viewport_pid" 2>/dev/null
 	fi
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 client=$workdir/scale-client
 # shellcheck disable=SC2046 # pkg-config output is a word list on purpose

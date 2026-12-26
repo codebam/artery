@@ -167,7 +167,8 @@ priv fn valid_port(port: str) -> bool {
         value = value * 10 + (b - '0').to_u32()
         if value > 65535 { return false }
     }
-    true
+    // Port 0 is never a valid local shell listener port.
+    value != 0
 }
 
 priv fn authority_is_loopback(authority: str) -> bool {
@@ -194,6 +195,13 @@ priv fn authority_is_loopback(authority: str) -> bool {
 
 /// Origin classifier without the environment override.
 pub fn is_local_shell_url(url: str) -> bool {
+    // Reject ASCII control bytes (0x00..0x1F and DEL 0x7F) anywhere in the raw
+    // URL before trimming so tabs/newlines/NUL cannot be stripped into a
+    // different authority or path by a downstream URL parser.
+    for i in 0..url.len() {
+        let b: u8 = url.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
     let trimmed: str = url.trim()
     if trimmed.is_empty() { return false }
     if trimmed.contains("\\") {
@@ -204,15 +212,18 @@ pub fn is_local_shell_url(url: str) -> bool {
     }
     let scheme: str = ascii_lower(scheme_raw)
     if scheme == "file" {
-        if rest.starts_with("//") {
-            let after: str = rest[2..rest.len()].clone()
-            let authority: str = split_authority(after)
-            if authority.is_empty() {
-                return !after.starts_with("//")
-            }
-            return authority_is_loopback(authority)
+        // Require the explicit `file://` authority delimiter. Single-slash
+        // `file:/path` (and `file:path`) is rejected so non-standard URL
+        // parsers cannot disagree about where authority ends and path begins.
+        if !rest.starts_with("//") {
+            return false
         }
-        return rest.starts_with("/")
+        let after: str = rest[2..rest.len()].clone()
+        let authority: str = split_authority(after)
+        if authority.is_empty() {
+            return !after.starts_with("//")
+        }
+        return authority_is_loopback(authority)
     }
     if scheme == "http" || scheme == "https" {
         let after: str = if rest.starts_with("//") { rest[2..rest.len()].clone() } else { "" }
@@ -222,25 +233,55 @@ pub fn is_local_shell_url(url: str) -> bool {
     false
 }
 
+/// Narrow legacy exception for the compositor's canonical installed shell
+/// directory written with a single slash (`file:/usr/share/viewport/...`).
+/// Arbitrary local paths such as `file:/etc/passwd` are never accepted.
+priv fn legacy_installed_shell_url(url: str) -> bool {
+    for i in 0..url.len() {
+        let b: u8 = url.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    let trimmed: str = url.trim()
+    if trimmed.contains("\\") || trimmed.contains("@") {
+        return false
+    }
+    let .Some((scheme_raw, rest)) = split_once_byte(trimmed, ':') else {
+        return false
+    }
+    if ascii_lower(scheme_raw) != "file" {
+        return false
+    }
+    if !rest.starts_with("/usr/share/viewport/") {
+        return false
+    }
+    let lowered: str = ascii_lower(rest)
+    !lowered.contains("..") && !lowered.contains("%2e")
+}
+
 /// Pure default origin check (`allow_remote = false`). Pass the runtime env
 /// flag to [[shell_url_allowed_with]] when `VIEWPORT_ALLOW_REMOTE_SHELL=1`.
 pub fn shell_url_allowed(url: str) -> bool {
-    is_local_shell_url(url)
+    if is_local_shell_url(url) {
+        return true
+    }
+    legacy_installed_shell_url(url)
 }
 
 /// Origin check with explicit caller-supplied remote-shell override.
 pub fn shell_url_allowed_with(url: str, allow_remote: bool) -> bool {
-    allow_remote || is_local_shell_url(url)
+    allow_remote || shell_url_allowed(url)
 }
 
 /// Quotes `text` as a JavaScript string literal, escaping quotes, backslashes,
-/// controls, and JS-only line terminators U+2028/U+2029.
+/// `<` (as `\u003c` so `</script>`/`<!--` cannot break out of an HTML script
+/// element), controls, and JS-only line terminators U+2028/U+2029.
 pub fn string_literal(text: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 2)
     out.push_byte('"')
     for cp in text.chars() {
         let ch_quote: u32 = '"'
         let ch_bs: u32 = '\\'
+        let ch_lt: u32 = '<'
         let ch_lf: u32 = '\n'
         let ch_cr: u32 = '\r'
         let ch_tab: u32 = '\t'
@@ -248,6 +289,8 @@ pub fn string_literal(text: str) -> str {
             out.push_str("\\\"")
         } else if cp == ch_bs {
             out.push_str("\\\\")
+        } else if cp == ch_lt {
+            out.push_str("\\u003c")
         } else if cp == ch_lf {
             out.push_str("\\n")
         } else if cp == ch_cr {
@@ -305,6 +348,11 @@ pub fn bridge_script_with(token: str, vars: str, post: str, tail: str, allow_rem
     out.push("      var location = window.location;\n")
     out.push("      var protocol = (location.protocol || '').toLowerCase();\n")
     out.push("      var host = (location.hostname || '').toLowerCase();\n")
+    out.push("      /* Userinfo (`user:pass@host`) must never reach the bridge: the\n")
+    out.push("         native `is_local_shell_url` policy rejects `@` authorities too. */\n")
+    out.push("      if (location.username || location.password) {\n")
+    out.push("        return false;\n")
+    out.push("      }\n")
     out.push("      if (protocol === 'file:') {\n")
     out.push("        /* `file://host/path` with a real host is a UNC-style remote path on\n")
     out.push("           some platforms, so only an empty or loopback authority is allowed —\n")
@@ -346,9 +394,13 @@ pub fn bridge_script_with(token: str, vars: str, post: str, tail: str, allow_rem
     out.push("    if (typeof message !== 'string') {\n")
     out.push("      return;\n")
     out.push("    }\n")
+    out.push("    /* Single-line NDJSON framing only: JSON.stringify escapes line breaks\n")
+    out.push("       inside string values, so a raw CR or LF here is malformed or an\n")
+    out.push("       attempt to smuggle extra frames. Drop it instead of posting it. */\n")
     out.push("    if (message.indexOf('\\n') !== -1) {\n")
-    out.push("      flush();\n")
-    out.push("      post(message, false);\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    if (message.indexOf('\\r') !== -1) {\n")
     out.push("      return;\n")
     out.push("    }\n")
     out.push("    pending.push(message);\n")
@@ -396,4 +448,53 @@ pub fn file_url(path: str) -> str {
         }
     }
     out.to_str() ?? "file:///"
+}
+
+test "bridge_origin_allowed_rejects_userinfo" {
+    let script: str = bridge_script("tok", "", "  function post(m, b) {}\n", "")
+    assert script.contains("if (location.username || location.password)")
+    let userinfo_idx: u64 = script.find("if (location.username || location.password)")?
+    let file_branch_idx: u64 = script.find("if (protocol === 'file:')")?
+    assert userinfo_idx < file_branch_idx
+}
+
+test "viewport_send_drops_raw_multiline_messages" {
+    let script: str = bridge_script("tok", "", "  function post(m, b) {}\n", "")
+    let sender_idx: u64 = script.find("window.__viewport_send = function (message) {")?
+    let sender_end_idx: u64 = script.find("window.addEventListener('pagehide', flush)")?
+    let sender_body: str = script[sender_idx..sender_end_idx].clone()
+    assert sender_body.contains("if (message.indexOf('\\n') !== -1)")
+    assert sender_body.contains("if (message.indexOf('\\r') !== -1)")
+    assert !sender_body.contains("post(message")
+}
+
+test "is_local_shell_url_requires_double_slash_file_urls_and_nonzero_ports" {
+    let rejected: [str; 5] = [
+        "file:/etc/passwd",
+        "file:/usr/share/viewport/shell/index.html",
+        "file:/",
+        "FILE:/etc/passwd",
+        "file:etc/passwd",
+    ]
+    for i in 0..5 {
+        assert !is_local_shell_url(rejected[i])
+    }
+    let port_zero: [str; 4] = [
+        "http://127.0.0.1:0/",
+        "http://localhost:00/",
+        "https://[::1]:0/",
+        "file://127.0.0.1:0/shell.html",
+    ]
+    for i in 0..4 {
+        assert !is_local_shell_url(port_zero[i])
+        assert !shell_url_allowed(port_zero[i])
+    }
+    assert is_local_shell_url("file:///usr/share/viewport/shell/index.html")
+    assert is_local_shell_url("file://localhost/usr/share/viewport/shell/index.html")
+    assert is_local_shell_url("http://127.0.0.1:8080/")
+    assert !shell_url_allowed("file:/etc/passwd")
+    assert !shell_url_allowed("file:/usr/share/viewport/../../etc/passwd")
+    assert !shell_url_allowed("file:/usr/share/viewport/%2e%2e/etc/passwd")
+    assert !shell_url_allowed("file:/usr/share/viewport_evil/shell.html")
+    assert shell_url_allowed("file:/usr/share/viewport/shell/index.html")
 }

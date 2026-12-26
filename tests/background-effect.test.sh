@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: MIT
 #
 # ext-background-effect-v1, from registry advertisement to captured GLES pixels.
-set -u
+set -uo pipefail
 
-viewport=${1:-build/viewport}
-effect_client=${2:-build/viewport-test-background-effect-client}
-capture_client=${3:-build/viewport-test-capture-client}
+viewport=${1:-build/artery}
+effect_client=${2:-build/background-effect-client}
+capture_client=${3:-build/capture-client}
 
 for binary in "$viewport" "$effect_client" "$capture_client"; do
 	if [ ! -x "$binary" ]; then
@@ -15,7 +15,7 @@ for binary in "$viewport" "$effect_client" "$capture_client"; do
 	fi
 done
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 effect_pid=
 cleanup() {
@@ -31,7 +31,7 @@ chmod 700 "$workdir/runtime"
 export XDG_RUNTIME_DIR="$workdir/runtime"
 unset WAYLAND_DISPLAY
 
-printf '{ "layout": "tiling" }\n' >"$workdir/config.json"
+printf '{ "layout": "scrolling" }\n' >"$workdir/config.json"
 "$viewport" --headless --width 640 --height 480 \
 	--config "$workdir/config.json" >"$workdir/viewport.log" 2>&1 &
 viewport_pid=$!
@@ -39,7 +39,7 @@ viewport_pid=$!
 display=
 for _ in $(seq 1 100); do
 	display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' \
-		"$workdir/viewport.log" | head -1 | cut -d= -f2)
+		"$workdir/viewport.log" | head -1 | cut -d= -f2 || true)
 	[ -n "$display" ] && break
 	kill -0 "$viewport_pid" 2>/dev/null || break
 	sleep 0.1

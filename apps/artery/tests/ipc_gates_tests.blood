@@ -1,0 +1,203 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Trust and session-lock authorization gates shared with `artery_ipc.Request`.
+namespace artery.tests
+
+test "gates read-only allowlist matches canonical policy without config.query drift" {
+    assert artery.ipc.gates.reads_only("view.query")
+    assert artery.ipc.gates.reads_only("session.query")
+    assert artery.ipc.gates.reads_only("session.lock.query")
+    assert artery.ipc.gates.reads_only("launcher.query")
+    assert artery.ipc.gates.reads_only("output.query")
+    assert artery.ipc.gates.reads_only("extensions.query")
+    // config.query is not a read-only Request variant and must not pass untrusted trust gate.
+    assert !artery.ipc.gates.reads_only("config.query")
+    assert !artery_ipc.wire_type_reads_only("config.query")
+    // Sensitive reads are restricted to trusted clients when unlocked and refused while locked.
+    assert !artery.ipc.gates.reads_only("notification.list")
+    assert !artery.ipc.gates.reads_only("clipboard.query")
+    assert !artery_ipc.wire_type_reads_only("notification.list")
+    assert !artery_ipc.wire_type_reads_only("clipboard.query")
+    for req in ["clipboard.query", "notification.list"] {
+        assert artery.ipc.gates.authorize_request(req, 2, false, false, false, false, false) == .RejectUntrusted
+        assert artery.ipc.gates.authorize_request(req, 1, true, true, false, false, false) == .Allow
+        assert artery.ipc.gates.authorize_request(req, 1, true, true, true, true, true) == .DropLocked
+    }
+}
+
+test "all 123 Request wire types enforce fail-closed untrusted and locked verdicts" {
+    let variants = artery_ipc.request_variants()
+    assert variants.len() == 123
+    for i in 0..variants.len() {
+        let w: str = variants[i].wire_name
+        assert artery.ipc.gates.reads_only(w) == artery_ipc.wire_type_reads_only(w)
+        assert artery.ipc.gates.moves_focus(w) == artery_ipc.wire_type_moves_focus(w)
+        assert artery.ipc.gates.permitted_while_locked(w) == artery_ipc.wire_type_permitted_while_locked(w)
+
+        // Untrusted while unlocked: read-only queries allowed, everything else refused.
+        let u_unlocked = artery.ipc.gates.authorize_request(w, 2, false, false, false, false, false)
+        if artery.ipc.gates.reads_only(w) {
+            assert u_unlocked == .Allow
+        } else {
+            assert u_unlocked == .RejectUntrusted
+        }
+
+        // Untrusted while locked: non-read-only rejected by trust gate; read-only non-lock-safe dropped by lock gate.
+        let u_locked = artery.ipc.gates.authorize_request(w, 2, false, false, true, true, true)
+        if !artery.ipc.gates.reads_only(w) {
+            assert u_locked == .RejectUntrusted
+        } else if artery.ipc.gates.permitted_while_locked(w) {
+            assert u_locked == .Allow
+        } else {
+            assert u_locked == .DropLocked
+        }
+
+        // Trusted while locked: only explicit lock-safe allowlist entries pass.
+        let t_locked = artery.ipc.gates.authorize_request(w, 1, true, true, true, true, true)
+        if artery.ipc.gates.permitted_while_locked(w) {
+            assert t_locked == .Allow
+        } else if artery.ipc.gates.locked_input_context(w).is_some() {
+            assert t_locked == .RejectLockedInput
+        } else {
+            assert t_locked == .DropLocked
+        }
+    }
+}
+
+test "non-Request and previously failing-open IPC types fail closed while locked" {
+    let extra: [str; 14] = [
+        "config.query",
+        "settings.apply",
+        "cursor.warp",
+        "input.config",
+        "config.reload",
+        "output.vrr",
+        "output.gamma",
+        "night_light",
+        "output.power",
+        "view.teleport",
+        "shell.unknown",
+        "unknown",
+        "",
+        "config.magnify.extra",
+    ]
+    for i in 0..extra.len() {
+        let w: str = extra[i]
+        assert !artery.ipc.gates.permitted_while_locked(w)
+        assert artery.ipc.gates.authorize_request(w, 1, true, true, true, true, true) == .DropLocked
+        assert artery.ipc.gates.authorize_request(w, 2, false, false, false, false, false) == .RejectUntrusted
+        assert artery.ipc.gates.authorize_request(w, 2, false, false, true, true, true) == .RejectUntrusted
+    }
+
+    let previously_open: [str; 26] = [
+        "cursor.warp",
+        "input.config",
+        "config.gaps",
+        "config.keyboard",
+        "config.wallpaper",
+        "settings.apply",
+        "session.save",
+        "workspace.list",
+        "network.connect",
+        "bluetooth.device",
+        "mpris.control",
+        "power.profile",
+        "shell.command",
+        "notification.dismiss",
+        "notification.expire",
+        "notification.forget",
+        "tray.scroll",
+        "tray.menu.closed",
+        "screencast.rect",
+        "gesture.capture",
+        "output.hdr",
+        "output.confirm",
+        "output.revert",
+        "output.active",
+        "output.test_add",
+        "launcher.query",
+    ]
+    for i in 0..previously_open.len() {
+        let w: str = previously_open[i]
+        assert artery.ipc.gates.authorize_request(w, 1, true, true, true, true, true) == .DropLocked
+    }
+    assert artery.ipc.gates.authorize_request("output.test_remove", 1, true, true, true, true, true) == .DropLocked
+    // launcher.query remains untrusted-readable when unlocked, but never while locked.
+    assert artery.ipc.gates.authorize_request("launcher.query", 2, false, false, false, false, false) == .Allow
+    assert artery.ipc.gates.authorize_request("launcher.query", 2, false, false, true, true, true) == .DropLocked
+    assert artery.ipc.gates.authorize_request("config.query", 2, false, false, false, false, false) == .RejectUntrusted
+}
+
+test "lock lifecycle, OSK, and internal client gates stay exact" {
+    // Internal client_id == 0 bypasses same-UID trust gate but not lock policy.
+    assert artery.ipc.gates.authorize_request("shell.exec", 0, false, false, false, false, false) == .Allow
+    assert artery.ipc.gates.authorize_request("shell.exec", 0, false, false, true, true, true) == .DropLocked
+    assert artery.ipc.gates.authorize_request("session.lock", 2, false, false, false, false, false) == .RejectUntrusted
+
+    // Lock lifecycle and lock-screen helpers are allowed for trusted clients while locked.
+    let allowed: [str; 10] = [
+        "session.lock",
+        "session.lock.query",
+        "session.lock.drawn",
+        "session.unlock",
+        "view.query",
+        "output.query",
+        "session.query",
+        "power.action",
+        "status.refresh",
+        "quit",
+    ]
+    for i in 0..allowed.len() {
+        assert artery.ipc.gates.authorize_request(allowed[i], 1, true, true, true, true, true) == .Allow
+    }
+    assert artery.ipc.gates.authorize_request("power.action", 2, false, false, true, true, true) == .RejectUntrusted
+    assert artery.ipc.gates.authorize_request("session.unlock", 2, false, false, true, true, true) == .RejectUntrusted
+    assert artery.ipc.gates.authorize_request("session.lock.query", 2, false, false, true, true, true) == .Allow
+
+    // OSK requires shell sender + shell-owned lock + lock screen currently drawing.
+    assert artery.ipc.gates.authorize_request("osk.key", 1, true, true, true, true, true) == .Allow
+    assert artery.ipc.gates.authorize_request("osk.key", 0, false, false, true, true, true) == .Allow
+    assert artery.ipc.gates.authorize_request("osk.key", 0, false, false, true, false, true) == .RejectLockedOsk
+    assert artery.ipc.gates.authorize_request("osk.key", 1, true, false, true, true, true) == .RejectLockedOsk
+    assert artery.ipc.gates.authorize_request("osk.key", 1, true, true, true, false, true) == .RejectLockedOsk
+    assert artery.ipc.gates.authorize_request("osk.key", 1, true, true, true, true, false) == .RejectLockedOsk
+    assert artery.ipc.gates.authorize_request("osk.key", 2, false, false, true, true, true) == .RejectUntrusted
+}
+
+test "typed Request policy methods agree with canonical wire allowlists per category" {
+    let ro: artery_ipc.Request = .SessionQuery
+    assert ro.reads_only()
+    assert ro.acts_while_locked()
+    assert artery_ipc.Request.LauncherQuery { filter: .None }.reads_only()
+    assert !artery_ipc.Request.LauncherQuery { filter: .None }.acts_while_locked()
+    assert !artery_ipc.Request.ClipboardQuery.reads_only()
+    assert !artery_ipc.Request.ClipboardQuery.acts_while_locked()
+    assert !artery_ipc.Request.NotificationList.reads_only()
+    assert !artery_ipc.Request.NotificationList.acts_while_locked()
+    assert artery_ipc.Request.ExtensionsQuery.reads_only()
+    assert !artery_ipc.Request.ExtensionsQuery.acts_while_locked()
+
+    assert !artery_ipc.Request.ConfigGaps { inner: .Some(8), outer: .None, smart: .None }.reads_only()
+    assert !artery_ipc.Request.ConfigGaps { inner: .Some(8), outer: .None, smart: .None }.acts_while_locked()
+    assert !artery_ipc.Request.SessionSave { state: "{}" }.acts_while_locked()
+    assert !artery_ipc.Request.WorkspaceList { workspaces: [] }.acts_while_locked()
+    assert !artery_ipc.Request.NetworkScan { enabled: .None }.acts_while_locked()
+    assert !artery_ipc.Request.BluetoothPower { enabled: .Some(true) }.acts_while_locked()
+    assert !artery_ipc.Request.MprisControl { action: "play" }.acts_while_locked()
+    assert !artery_ipc.Request.PowerProfile { profile: "performance" }.acts_while_locked()
+    assert !artery_ipc.Request.ShellCommand { command: "workspace.switch", args: [] }.acts_while_locked()
+    assert !artery_ipc.Request.NotificationDismiss { id: 1 }.acts_while_locked()
+    assert !artery_ipc.Request.TrayScroll { id: "tray", delta: 1, orientation: "" }.acts_while_locked()
+    assert !artery_ipc.Request.ScreencastRect { x: 0, y: 0, width: 10, height: 10 }.acts_while_locked()
+    assert !artery_ipc.Request.GestureCapture { gestures: [] }.acts_while_locked()
+    assert !artery_ipc.Request.OutputHdr { name: .None, enabled: .Some(true) }.acts_while_locked()
+    assert !artery_ipc.Request.OutputConfirm.acts_while_locked()
+    assert !artery_ipc.Request.OutputRevert.acts_while_locked()
+    assert !artery_ipc.Request.OutputActive { name: "DP-1" }.acts_while_locked()
+    assert !artery_ipc.Request.OutputTestAdd.acts_while_locked()
+    assert !artery_ipc.Request.OutputTestRemove { name: .None }.acts_while_locked()
+    assert !artery.ipc.gates.permitted_while_locked("cursor.warp")
+
+    assert artery_ipc.Request.ViewFocus { id: 1 }.moves_focus()
+    assert artery.ipc.gates.moves_focus("view.focus")
+    assert !artery_ipc.Request.ViewQuery { since: .None }.moves_focus()
+}

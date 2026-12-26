@@ -96,10 +96,22 @@ pub struct InputCaptureState {
     pub shell_live: bool = false
     pub locked: bool = false
     pub suspended: bool = false
+    pub frontend_owner: str = ""
 }
 
 pub fn InputCaptureState.new(shell_live: bool) -> InputCaptureState {
     InputCaptureState { shell_live }
+}
+
+pub fn InputCaptureState.is_frontend(state: InputCaptureState, sender: str) -> bool {
+    !state.frontend_owner.is_empty() && state.frontend_owner == sender
+}
+
+/// True only when a non-empty `sender` matches the session owner or the registered portal frontend.
+pub fn InputCaptureState.owns_session(state: InputCaptureState, path: str, sender: str) -> bool {
+    if sender.is_empty() { return false }
+    let .Some(s) = state.sessions.get_view(path) else { return false }
+    (!s.owner.is_empty() && s.owner == sender) || state.is_frontend(sender)
 }
 
 /// Update active output zones, incrementing `zone_set` and clearing stale barriers.
@@ -135,6 +147,11 @@ pub fn InputCaptureState.create_session2(
     app_id: str,
     owner: str,
 ) -> Result<u64, str> {
+    if state.sessions.get_cloned(path) is .Some(existing) {
+        if existing.owner != owner {
+            return .Err("session path already owned by another sender")
+        }
+    }
     if !state.sessions.contains_str(path) && state.sessions.len() >= MAX_PORTAL_SESSIONS {
         return .Err("too many portal sessions")
     }
@@ -171,6 +188,11 @@ pub fn InputCaptureState.request_clipboard(mut state: InputCaptureState, path: s
     true
 }
 
+pub fn InputCaptureState.request_clipboard_for(mut state: InputCaptureState, path: str, sender: str) -> bool {
+    if !state.owns_session(path, sender) { return false }
+    state.request_clipboard(path)
+}
+
 /// Queue a shell consent prompt for InputCapture session start; fails closed when headless/locked/suspended.
 pub fn InputCaptureState.request_start(
     mut state: InputCaptureState,
@@ -184,6 +206,9 @@ pub fn InputCaptureState.request_start(
     }
     let .Some(s) = state.sessions.get_view(path) else {
         return .Err("unknown session")
+    }
+    if s.started {
+        return .Err("session already started")
     }
     let caps = wanted_caps & IC_SUPPORTED_CAPS
     if caps == 0u32 {
@@ -199,6 +224,20 @@ pub fn InputCaptureState.request_start(
     state.pending_consents.retain { c => c.req_path != req_path && c.session_handle != path }
     state.pending_consents.push(consent.clone())
     .Ok(consent)
+}
+
+pub fn InputCaptureState.request_start_for(
+    mut state: InputCaptureState,
+    req_path: str,
+    path: str,
+    app_id: str,
+    wanted_caps: u32,
+    sender: str,
+) -> Result<PendingCaptureConsent, str> {
+    if !state.owns_session(path, sender) {
+        return .Err("caller does not own capture session")
+    }
+    state.request_start(req_path, path, app_id, wanted_caps)
 }
 
 /// Resolve a queued InputCapture consent prompt from the shell.
@@ -231,6 +270,9 @@ pub fn InputCaptureState.resolve_consent(
     let .Some(s) = state.sessions.get_cloned(path) else {
         return .Ok((path, PORTAL_RESPONSE_FAILED, 0u32, false))
     }
+    if s.started {
+        return .Ok((path, PORTAL_RESPONSE_FAILED, 0u32, false))
+    }
     let clip = s.clipboard_requested && clipboard_allowed
     s.started = true
     s.capabilities = allowed
@@ -256,7 +298,7 @@ pub fn InputCaptureState.start_session(
     wanted_caps: u32,
     user_granted_caps: u32,
 ) -> u32 {
-    if !state.shell_live {
+    if !state.shell_live || state.locked || state.suspended {
         return PORTAL_RESPONSE_FAILED
     }
     let allowed = wanted_caps & user_granted_caps & IC_SUPPORTED_CAPS
@@ -336,6 +378,19 @@ pub fn InputCaptureState.set_barriers(
     .Ok(failed)
 }
 
+pub fn InputCaptureState.set_barriers_for(
+    mut state: InputCaptureState,
+    path: str,
+    zone_set: u32,
+    candidates: [CaptureBarrier],
+    sender: str,
+) -> Result<Vec<u32>, str> {
+    if !state.owns_session(path, sender) {
+        return .Err("caller does not own capture session")
+    }
+    state.set_barriers(path, zone_set, candidates)
+}
+
 /// Test whether pointer segment `(x0, y0) -> (x1, y1)` crosses barrier `b`.
 pub fn barrier_crossed(b: CaptureBarrier, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
     if b.y1 == b.y2 {
@@ -372,11 +427,16 @@ pub fn InputCaptureState.authorize_eis(
 ) -> Option<u32> {
     if !state.shell_live || state.locked || state.suspended { return .None }
     let s = state.sessions.get_cloned(path)?
-    if !s.started || s.capabilities == 0 { return .None }
+    if !s.started || s.capabilities == 0 || s.eis_connected { return .None }
     let caps = s.capabilities
     s.eis_connected = true
     state.sessions.insert(path.clone(), s)
     .Some(caps)
+}
+
+pub fn InputCaptureState.authorize_eis_for(mut state: InputCaptureState, path: str, sender: str) -> Option<u32> {
+    if !state.owns_session(path, sender) { return .None }
+    state.authorize_eis(path)
 }
 
 pub fn InputCaptureState.enable_session(mut state: InputCaptureState, path: str) -> Result<(), str> {
@@ -392,6 +452,13 @@ pub fn InputCaptureState.enable_session(mut state: InputCaptureState, path: str)
     s.enabled = true
     state.sessions.insert(path.clone(), s)
     .Ok(())
+}
+
+pub fn InputCaptureState.enable_session_for(mut state: InputCaptureState, path: str, sender: str) -> Result<(), str> {
+    if !state.owns_session(path, sender) {
+        return .Err("caller does not own capture session")
+    }
+    state.enable_session(path)
 }
 
 priv fn InputCaptureState.take_active_deactivation(mut state: InputCaptureState) -> Option<CaptureDeactivatedEvent> {
@@ -426,6 +493,15 @@ pub fn InputCaptureState.disable_session(
     }
 }
 
+pub fn InputCaptureState.disable_session_for(
+    mut state: InputCaptureState,
+    path: str,
+    sender: str,
+) -> Option<CaptureDeactivatedEvent> {
+    if !state.owns_session(path, sender) { return .None }
+    state.disable_session(path)
+}
+
 pub fn InputCaptureState.release_capture(
     mut state: InputCaptureState,
     path: str,
@@ -442,6 +518,16 @@ pub fn InputCaptureState.release_capture(
     }
 }
 
+pub fn InputCaptureState.release_capture_for(
+    mut state: InputCaptureState,
+    path: str,
+    activation_id: u32,
+    sender: str,
+) -> Option<CaptureDeactivatedEvent> {
+    if !state.owns_session(path, sender) { return .None }
+    state.release_capture(path, activation_id)
+}
+
 pub fn InputCaptureState.close_session(
     mut state: InputCaptureState,
     path: str,
@@ -450,7 +536,8 @@ pub fn InputCaptureState.close_session(
     let .Some(s) = state.sessions.get_view(path) else {
         return .Ok(.None)
     }
-    if !s.owner.is_empty() && s.owner != sender {
+    let owned = (!s.owner.is_empty() && s.owner == sender) || state.is_frontend(sender)
+    if !owned {
         return .Err("caller does not own capture session")
     }
     state.pending_consents.retain { c => c.session_handle != path }

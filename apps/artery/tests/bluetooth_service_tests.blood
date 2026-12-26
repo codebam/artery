@@ -1,0 +1,139 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// BlueZ service hardening: field sanitization, UTF-8 bounds, battery clamping,
+/// action parsing edge cases, and BlueZ object-path validation.
+namespace artery.tests
+
+priv fn bt_repeat_str(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * n)
+    for i in 0..n {
+        out.push_str(s)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn bt_sample_device() -> artery.services.BluetoothDevice {
+    artery.services.BluetoothDevice {
+        path: "/org/bluez/hci0/dev_11_22_33_44_55_66",
+        address: "11:22:33:44:55:66",
+        name: "Keyboard",
+        icon: "input-keyboard",
+        paired: false,
+        trusted: true,
+        connected: true,
+        battery: .Some(42u8),
+    }
+}
+
+test "bluetooth bound_bt_device strips control bytes bounds path and clamps battery" {
+    let pfx = bt_repeat_str("/org/bluez/hci0/dev_", 20)
+    let tail = bt_repeat_str("A", 300)
+    let with_ctrl = artery.services.BluetoothDevice {
+        path: "${pfx}\n\u{7f}${tail}",
+        address: "11:22\n:33:44:7F:00:66",
+        name: "Head\tset\r\nName\u{7f}",
+        icon: "audio-\u{1}headset\u{7f}",
+        battery: .Some(255u8),
+        ..bt_sample_device()
+    }
+    let clean = artery.services.bound_bt_device(with_ctrl)
+    assert !clean.path.contains("\n")
+    assert !clean.address.contains("\n")
+    assert clean.name == "HeadsetName"
+    assert clean.icon == "audio-headset"
+    assert clean.battery == .Some(100u8)
+    assert clean.path.len() == 256u64
+    assert clean.paired == false
+    assert clean.trusted == true
+    assert clean.connected == true
+
+    let at_max = artery.services.BluetoothDevice { battery: .Some(100u8), ..bt_sample_device() }
+    assert artery.services.bound_bt_device(at_max).battery == .Some(100u8)
+    let no_batt = artery.services.BluetoothDevice { battery: .None, ..bt_sample_device() }
+    assert artery.services.bound_bt_device(no_batt).battery == .None
+}
+
+test "bluetooth bound_bt_device handles raw ASCII control bytes including DEL and NUL" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Key")
+    b.push_byte(0u8)
+    b.push_byte(0x07u8)
+    b.push_byte(0x7fu8)
+    b.push_str("board")
+    let addr_b = std.bytes.Bytes.new()
+    addr_b.push_str("AA")
+    addr_b.push_byte(0x1bu8)
+    addr_b.push_str(":BB")
+    let raw = bt_sample_device()
+    let dev = artery.services.BluetoothDevice {
+        name: b.to_str() ?? "",
+        address: addr_b.to_str() ?? "",
+        ..raw
+    }
+    let clean = artery.services.bound_bt_device(dev)
+    assert clean.name == "Keyboard"
+    assert clean.address == "AA:BB"
+}
+
+test "bluetooth bound_bt_device truncates multi-byte UTF-8 at exact character boundaries" {
+    // U+20AC EURO SIGN is 3 bytes: 12 chars = 36 bytes -> 10 chars (30 bytes) fit in 32.
+    let eur = bt_repeat_str("€", 12)
+    // U+4E16 is 3 bytes: 90 chars = 270 bytes -> 85 chars (255 bytes) fit in 256.
+    let cjk = bt_repeat_str("世", 90)
+    // 22 chars = 66 bytes -> 21 chars (63 bytes) fit in 64.
+    let icon_long = bt_repeat_str("€", 22)
+    let raw = bt_sample_device()
+    let dev = artery.services.BluetoothDevice {
+        address: eur,
+        name: cjk,
+        icon: icon_long,
+        ..raw
+    }
+    let clean = artery.services.bound_bt_device(dev)
+    assert clean.address == bt_repeat_str("€", 10)
+    assert clean.address.len() == 30u64
+    assert clean.name == bt_repeat_str("世", 85)
+    assert clean.name.len() == 255u64
+    assert clean.icon == bt_repeat_str("€", 21)
+    assert clean.icon.len() == 63u64
+}
+
+test "bluetooth BtDeviceAction.parse handles trust untrust case whitespace and rejects junk" {
+    assert artery.services.BtDeviceAction.parse("trust") == .Some(.Trust)
+    assert artery.services.BtDeviceAction.parse("untrust") == .Some(.Untrust)
+    assert artery.services.BtDeviceAction.parse("  Trust\t") == .Some(.Trust)
+    assert artery.services.BtDeviceAction.parse("\nUNTRUST ") == .Some(.Untrust)
+    assert artery.services.BtDeviceAction.parse("PaIr") == .Some(.Pair)
+    assert artery.services.BtDeviceAction.parse("") == .None
+    assert artery.services.BtDeviceAction.parse("   \t\n") == .None
+    assert artery.services.BtDeviceAction.parse("untrust now") == .None
+}
+
+test "bluetooth BlueZ object path validation rejects traversal control and foreign prefixes" {
+    assert artery.services.is_bluez_device_path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+    assert !artery.services.is_bluez_device_path("")
+    assert !artery.services.is_bluez_device_path("/org/bluez")
+    assert !artery.services.is_bluez_device_path("/com/other/hci0/dev_AA")
+    assert !artery.services.is_bluez_device_path("/org/bluez/../org/freedesktop/DBus")
+    assert !artery.services.is_bluez_device_path("/org/bluez//hci0/dev_AA")
+    assert !artery.services.is_bluez_device_path("/org/bluez/hci0/dev_AA\nPair")
+    assert !artery.services.is_bluez_device_path("/org/bluez/hci0/dev_AA\u{7f}")
+
+    let nul_path_b = std.bytes.Bytes.new()
+    nul_path_b.push_str("/org/bluez/hci0/dev")
+    nul_path_b.push_byte(0u8)
+    assert !artery.services.is_bluez_device_path(nul_path_b.to_str() ?? "")
+
+    assert artery_dbus.SHORT_CALL_TIMEOUT_MS == 4000
+}
+
+test "bluetooth BLUEZ constants and size bounds match service contract" {
+    assert artery.services.BLUEZ_BUS == "org.bluez"
+    assert artery.services.BLUEZ_ROOT == "/"
+    assert artery.services.BLUEZ_AGENT_MANAGER_PATH == "/org/bluez"
+    assert artery.services.BLUEZ_AGENT_PATH == "/org/viewport/bluetooth/agent"
+    assert artery.services.MAX_BT_DEVICES == 256u64
+    assert artery.services.MAX_BT_PATH == 256u64
+    assert artery.services.MAX_BT_NAME == 256u64
+    assert artery.services.MAX_BT_ICON == 64u64
+    assert artery.services.MAX_BT_ADDRESS == 32u64
+}

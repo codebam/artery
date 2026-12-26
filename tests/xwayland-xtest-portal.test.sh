@@ -29,8 +29,8 @@
 # covered by the acceptance run on a real seat (docs/protocols.md, "XTEST
 # through the portal"). Everything above it runs on an ordinary runner.
 #
-#   tests/xwayland-xtest-portal.test.sh target/debug/viewport
-set -u
+#   tests/xwayland-xtest-portal.test.sh build/viewport
+set -uo pipefail
 
 viewport=${1:-build/viewport}
 
@@ -58,9 +58,9 @@ strict_tests() {
 # over a suite that never ran is exactly what strict mode exists to
 # prevent. Mirrors tests/view-ipc.test.sh, the one suite that already
 # enforced this. VIEWPORT_STRICT_TESTS=0 forces the old skip under CI.
-# Capability probes further down (an X server without an extension, a bus
-# with no portal frontend) stay plain 77s: they describe the machine, not
-# a package this shell is missing.
+# Every probe below goes through here, including the capability ones (an X
+# server without the extension, a bus with no portal frontend): none of
+# them is a skip strict mode may ignore.
 skip_or_fail() {
 	if strict_tests; then
 		echo "FAIL: $1" >&2
@@ -85,9 +85,9 @@ fi
 # The switch this whole feature hangs on. An Xwayland without it refuses to
 # start when handed the flag, so the compositor only offers it when the server
 # advertises it — and then there is nothing to test.
-if ! Xwayland -help 2>&1 | grep -q -- '-enable-ei-portal'; then
-	echo "SKIP: this Xwayland does not advertise -enable-ei-portal"
-	exit 77
+xwayland_help=$(Xwayland -help 2>&1 || true)
+if [[ "$xwayland_help" != *-enable-ei-portal* ]]; then
+	skip_or_fail "this Xwayland does not advertise -enable-ei-portal"
 fi
 
 # XTest.h includes XInput.h, which is a header of its own package.
@@ -113,17 +113,22 @@ if [ "${VIEWPORT_XTEST_TEST_BUS:-}" != yes ]; then
 	exec dbus-run-session --config-file="$bus_config" -- "$0" "$@"
 fi
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
+cleanup_done=
 
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	if [ -n "$viewport_pid" ] && kill -0 "$viewport_pid" 2>/dev/null; then
 		kill "$viewport_pid" 2>/dev/null
 		wait "$viewport_pid" 2>/dev/null
 	fi
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # A portal routing configuration of this test's own, and the .portal file that
 # names this compositor's backend. The alternative — using whatever the machine
@@ -210,10 +215,13 @@ for candidate in /proc/[0-9]*; do
 	[ "$pid" = "$$" ] && continue
 	exe=$(readlink "$candidate/exe" 2>/dev/null) || continue
 	[ "${exe##*/}" = "Xwayland" ] || continue
-	if tr '\0' ' ' <"$candidate/cmdline" 2>/dev/null | grep -q -- " $display "; then
+	cmdline=$(tr '\0' ' ' <"$candidate/cmdline" 2>/dev/null || true)
+	case "$cmdline" in
+	*" $display "*)
 		xwayland_pid=$pid
 		break
-	fi
+		;;
+	esac
 done
 
 check "the compositor started an Xwayland for $display" yes \
@@ -235,8 +243,7 @@ check "it was given the session bus" yes \
 DISPLAY=$display "$client"
 status=$?
 if [ "$status" -eq 2 ]; then
-	echo "SKIP: this Xwayland has no XTEST extension after all"
-	exit 77
+	skip_or_fail "this Xwayland has no XTEST extension after all"
 fi
 check "the XTEST client ran" 0 "$status"
 
@@ -249,8 +256,7 @@ for _ in $(seq 1 50); do
 	sleep 0.2
 done
 if ! grep -q "the portal frontend is now" "$log"; then
-	echo "SKIP: no xdg-desktop-portal frontend on this bus"
-	exit 77
+	skip_or_fail "no xdg-desktop-portal frontend on this bus"
 fi
 
 # The handshake is asynchronous: Xwayland answers the XTEST request first and

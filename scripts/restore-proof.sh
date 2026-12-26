@@ -11,30 +11,44 @@
 #   systemctl start viewport-bench@restore-proof.service
 #
 # The unit lives in `steamdeck/configuration/bench.nix` in codebam/nixos. Point
-# VIEWPORT_BIN at the build under test, or leave it and put that build at
-# `~/bench/viewport-restore`.
+# ARTERY_BIN (or VIEWPORT_BIN) at the build under test. Unset, the script prefers
+# `result/bin/artery` or `build/artery` (from the invocation directory or beside
+# this script), then falls back to `viewport-restore/bin/viewport` beside it.
 #
 # What it establishes:
 #
-#   * the compositor runs the atomic restore on its way out — the fork logs
-#     "trying to restore previous state" at debug, which this asks its log
-#     filter for. It is called from the compositor's own teardown, not left
-#     to the DRM device's `Drop`, which a real exit does not reach;
-#   * the restore is accepted by the kernel — no "Failed to restore previous
-#     state" line, which the old build was answered `EINVAL` on every exit;
-#   * a night-light tint does not survive the session: gammastep is still
-#     running when the compositor quits, so the only thing that can put the
-#     pre-session gamma LUT back is the restore itself.
+#   * the compositor starts on a real DRM seat, serves its Wayland display and
+#     IPC control socket, applies a client gamma tint (gammastep), and exits 0
+#     through its clean `msg quit` teardown — the teardown that calls
+#     `DrmDevice.restore_state()` before tearing down scanout framebuffers;
+#   * a night-light tint held by a still-connected client either gets restored
+#     or visibly survives on tty1 (normal colour vs orange cast).
 #
-# The last one is also a thing to look at. When this unit finishes it returns
-# the VT to tty1; a console that is its normal colour is the pass, and an
-# orange cast is the failure the fork's fifth patch exists for.
+# Caveat: Artery's Blood shutdown discards the `restore_state()` return value and
+# logs no DRM restore line, so this script cannot prove the atomic restore result
+# from a log grep. It reports that honestly (non-zero exit, unproven) rather than
+# matching deleted Smithay strings and passing vacuously.
 set -uo pipefail
+orig_pwd=$PWD
 cd "$(dirname "$0")"
 
-BIN=${VIEWPORT_BIN:-$PWD/viewport-restore/bin/viewport}
+BIN=${ARTERY_BIN:-${VIEWPORT_BIN:-}}
+if [ -z "$BIN" ]; then
+	for candidate in "$orig_pwd/result/bin/artery" "$orig_pwd/build/artery" \
+		"$PWD/result/bin/artery" "$PWD/build/artery" \
+		"$PWD/viewport-restore/bin/viewport"; do
+		if [ -x "$candidate" ]; then
+			BIN=$candidate
+			break
+		fi
+	done
+fi
+if [ -z "$BIN" ]; then
+	BIN=$PWD/viewport-restore/bin/viewport
+fi
 LOG=$PWD/restore-proof.log
-RUNTIME=${XDG_RUNTIME_DIR:-/run/user/1000}
+RUNTIME=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export XDG_RUNTIME_DIR="$RUNTIME"
 CONFIG=$PWD/restore-proof.json
 : >"$LOG"
 say() { echo "$*" | tee -a "$LOG"; }
@@ -48,6 +62,7 @@ VP=
 GAMMA=
 cleanup() {
 	trap - EXIT INT TERM HUP
+	rm -f "$CONFIG"
 	if [ -n "$VP" ]; then
 		kill "$VP" 2>/dev/null || true
 		wait "$VP" 2>/dev/null || true
@@ -72,8 +87,7 @@ fi
 # config carries a desktop worth of startup commands that would only add noise.
 printf '{}\n' >"$CONFIG"
 
-VIEWPORT_LOG="info,smithay::backend::drm=debug" \
-	"$BIN" --drm --config "$CONFIG" --exit-after 40 >>"$LOG" 2>&1 &
+"$BIN" --drm --config "$CONFIG" --exit-after 40 >>"$LOG" 2>&1 &
 VP=$!
 
 display=
@@ -88,9 +102,30 @@ if [ -z "$display" ]; then
 	tail -20 "$LOG" | sed 's/^/    /'
 	exit 1
 fi
-SOCK="$RUNTIME/viewport-$display.sock"
-if [ ! -S "$SOCK" ]; then
-	say "FAIL: no control socket at $SOCK"
+SOCK=
+for _ in $(seq 1 30); do
+	for candidate in "$RUNTIME/artery-$display.sock" "$RUNTIME/viewport-$display.sock"; do
+		if [ -S "$candidate" ]; then
+			SOCK=$candidate
+			break
+		fi
+	done
+	[ -n "$SOCK" ] && break
+	# default_socket_path() keys the socket name off the startup WAYLAND_DISPLAY
+	# env, which can differ from the bound $display. Only consider sockets bound
+	# after our config was written so a pre-existing session is never targeted.
+	for candidate in "$RUNTIME"/artery-*.sock "$RUNTIME"/viewport-*.sock; do
+		[ -S "$candidate" ] || continue
+		if [ "$candidate" -nt "$CONFIG" ]; then
+			SOCK=$candidate
+			break
+		fi
+	done
+	[ -n "$SOCK" ] && break
+	sleep 0.1
+done
+if [ -z "$SOCK" ]; then
+	say "FAIL: no control socket at $RUNTIME/artery-$display.sock or $RUNTIME/viewport-$display.sock"
 	exit 1
 fi
 # Name this session's display for everything started from here on. The quit
@@ -99,14 +134,30 @@ fi
 # runtime dir, which on a machine with a live user session is that
 # session's — and -t quit would end it instead of ours.
 export WAYLAND_DISPLAY="$display"
-say "ok: compositor up on $display"
+say "ok: compositor up on $display (control socket $SOCK)"
 
 # A tint held by a client that stays connected until the compositor is gone.
 # gammastep speaks wlr-gamma-control, which is how a night light sets the LUT.
 WAYLAND_DISPLAY="$display" nix shell nixpkgs#gammastep -c \
 	gammastep -m wayland -l 0:0 -t 3000 -T 3000 >>"$LOG" 2>&1 &
 GAMMA=$!
+if ! kill -0 "$GAMMA" 2>/dev/null; then
+	GSTATUS=0
+	wait "$GAMMA" || GSTATUS=$?
+	GAMMA=
+	say "FAIL: gammastep launcher exited immediately (status $GSTATUS)"
+	tail -20 "$LOG" | sed 's/^/    /'
+	exit 1
+fi
 sleep 5
+if ! kill -0 "$GAMMA" 2>/dev/null; then
+	GSTATUS=0
+	wait "$GAMMA" || GSTATUS=$?
+	GAMMA=
+	say "FAIL: gammastep exited during startup (status $GSTATUS); the tint was not held"
+	tail -20 "$LOG" | sed 's/^/    /'
+	exit 1
+fi
 if grep -qi "temperature" "$LOG"; then
 	say "ok: gammastep applied a 3000K tint"
 else
@@ -126,21 +177,24 @@ VP=
 kill "$GAMMA" 2>/dev/null || true
 wait "$GAMMA" 2>/dev/null || true
 GAMMA=
-say "ok: compositor exited with status $STATUS"
-
-failed=no
-grep -q "Failed to restore previous state" "$LOG" && failed=yes
-restored=no
-grep -q "trying to restore previous state" "$LOG" && restored=yes
-
-if [ "$failed" = yes ]; then
-	say "FAIL: the exit restore was refused again (the EINVAL symptom)"
-	grep -n "Failed to restore previous state" "$LOG" | sed 's/^/    /'
+if [ "$STATUS" -ne 0 ]; then
+	say "FAIL: compositor exited with status $STATUS (expected 0; crash or failed teardown)"
+	tail -30 "$LOG" | sed 's/^/    /'
 	exit 1
 fi
-if [ "$restored" != yes ]; then
-	say "FAIL: the restore never ran (no 'trying to restore previous state' in the log)"
+say "ok: compositor exited cleanly with status 0 after msg quit"
+
+# ArteryRuntime.shutdown() in apps/artery/runtime.blood runs
+# `let _ = d_ref.restore_state()`, discarding the return value from
+# vein_drm_restore_state() (pkg/vein/c/vein_drm_gbm.c), and logs nothing about
+# it. There is no Blood log line that proves the atomic restore ran or was
+# accepted by the kernel; the Smithay strings this script used to grep for do
+# not exist in Blood.
+if grep -qiE "failed to restore|restore.*(failed|error)|atomic.*(commit|restore).*(failed|error)" "$LOG"; then
+	say "FAIL: the compositor log reports a restore/atomic commit failure"
+	grep -niE "failed to restore|restore.*(failed|error)|atomic.*(commit|restore).*(failed|error)" "$LOG" | sed 's/^/    /'
 	exit 1
 fi
-say "PASS: the restore ran and the kernel accepted it"
-say "now look at this VT: tty1 must be its normal colour, not orange."
+say "FAIL (unproven): Artery/Blood has no DRM restore_state() log instrumentation; clean exit 0 cannot prove the kernel accepted the restore"
+say "look at tty1 now: normal colour (not orange) is visual evidence of gamma restore; log instrumentation around d_ref.restore_state() is needed for an automated PASS"
+exit 1

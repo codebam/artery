@@ -119,18 +119,37 @@ pub fn j_parse_partial_box(v: std.json.Value) -> Result<PartialBox, str> {
 }
 
 /// Decodes a wheel notch count clamped to `[-limit, limit]`.
+/// Fractional numbers and non-finite floats are rejected; integral floats
+/// (including exponent notation) are truncated to their exact value first.
 pub fn j_wheel_notches(obj: std.json.Value, field: str, limit: i32) -> Result<i32, str> {
     match j_get(obj, field) {
         .None => .Ok(0),
         .Some(v) => match v {
-            .Number { value } => match v.as_i64() {
+            .Number { .. } => match v.as_i64() {
                 .Some(raw) => {
                     let lo: i64 = -limit.to_i64()
                     let hi: i64 = limit.to_i64()
                     let clamped: i64 = if raw < lo { lo } else if raw > hi { hi } else { raw }
                     .Ok(clamped.to_i32())
                 },
-                .None => if value.text.starts_with("-") { .Ok(-limit) } else { .Ok(limit) },
+                .None => match v.as_f64() {
+                    .Some(f) => {
+                        let hi_f: f64 = limit.to_f64()
+                        if f > hi_f {
+                            .Ok(limit)
+                        } else if f < -hi_f {
+                            .Ok(-limit)
+                        } else {
+                            let whole: i32 = f.to_i32()
+                            if f != whole.to_f64() {
+                                .Err("invalid type: fractional number, expected i32 for '${field}'")
+                            } else {
+                                .Ok(whole)
+                            }
+                        }
+                    },
+                    .None => .Err("invalid type: number out of range for '${field}'"),
+                },
             },
             .Str { value } => .Err("invalid type: string \"${value}\", expected i32 for '${field}'"),
             _ => .Err("invalid type: expected i32 for '${field}'"),
@@ -146,36 +165,13 @@ priv fn bad_at(at: u64, expected: str) -> std.json.Bad {
     std.json.Bad { at, field: .None, expected: expected.clone(), found: .End }
 }
 
-priv fn write_opt_bezier(mut w: std.json.Writer, name: str, v: Option<[f64; 4]>) {
-    if v is .Some(a) {
-        w.key(name)
-        w.begin_array()
-        w.f64(a[0])
-        w.f64(a[1])
-        w.f64(a[2])
-        w.f64(a[3])
-        w.end_array()
-    }
-}
-
-priv fn read_opt_bezier(c: std.json.Cursor, name: str) -> Option<[f64; 4]> fails { std.json.Bad } {
-    let .Some(fv) = c.opt_field(name)? else { return .None }
-    if fv.kind()? == .Null { return .None }
-    let a0: f64 = fv.index(0)?.as_f64()?
-    let a1: f64 = fv.index(1)?.as_f64()?
-    let a2: f64 = fv.index(2)?.as_f64()?
-    let a3: f64 = fv.index(3)?.as_f64()?
-    let has_extra: bool = try { let _ = fv.index(4)?; true } catch { std.json.Bad { .. } => false }
-    if has_extra {
-        fail bad_at(fv.offset(), "4-element bezier array")
-    }
-    .Some([a0, a1, a2, a3])
-}
-
-priv fn opt_decode_field<T: std.Json>(c: std.json.Cursor, name: str) -> Option<T> fails { std.json.Bad } {
-    let .Some(fv) = c.opt_field(name)? else { return .None }
-    if fv.kind()? == .Null { return .None }
-    .Some(fv.decode<T>()?)
+priv fn decode_cursor_at<T: std.Json>(c: std.json.Cursor, depth: u64) -> T fails { std.json.Bad } {
+    let raw: [u8] = c.raw()?
+    let at: u64 = 0
+    let v: T = std.Json.from_json_at(raw, mut at, depth)?
+    let tail: u64 = std.json.skip_ws(raw, at)
+    if tail != raw.len { fail bad_at(tail, "end of value") }
+    v
 }
 
 priv fn cursor_from_raw(bytes: [u8], mut at: u64, depth: u64) -> std.json.Cursor from { bytes } fails { std.json.Bad } {
@@ -338,7 +334,7 @@ pub struct NotificationAction {
     pub label: str,
 }
 
-/// Desktop notification payload; `Show` redacts `summary` and `body`.
+/// Desktop notification payload; `Show` redacts `summary`, `body`, and action `label`s.
 @derive(std.Eq, std.Json)
 pub struct Notification {
     pub id: u32,
@@ -353,7 +349,19 @@ pub struct Notification {
 }
 
 pub fn Notification.redacted_debug(n: Notification) -> str {
-    redact_json(n, "<notification>")
+    let raw: str = std.json.encode(n)
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(v) => {
+            let secrets: Vec<str> = []
+            for k in PRIVATE_PAYLOADS {
+                secrets.push(k.clone())
+            }
+            secrets.push("label")
+            std.json.Value.encode(redact_secrets_value(v, secrets.view_of()))
+        },
+        .None => "<notification>",
+    }
 }
 
 impl std.Show for Notification {
@@ -625,6 +633,20 @@ pub struct CssGaps {
 
 pub fn CssGaps.default() -> CssGaps { std.Default.default() }
 
+priv fn gap_i32_in_range(raw: i64, at: u64) -> i32 fails { std.json.Bad } {
+    // Check i32 range and non-negativity before `.to_i32()` so out-of-range
+    // integers cannot silently wrap (or turn negative) into gaps.
+    if raw < 0 || raw > 2147483647 {
+        fail bad_at(at, "non-negative i32 gap (0..=2147483647)")
+    }
+    raw.to_i32()
+}
+
+priv fn read_gap_field(c: std.json.Cursor, name: str) -> i32 fails { std.json.Bad } {
+    let raw: i64 = c.field(name)?.as_i64()?
+    gap_i32_in_range(raw, c.offset())?
+}
+
 impl std.Json for CssGaps {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
         let w: std.json.Writer = std.json.Writer.new()
@@ -638,22 +660,29 @@ impl std.Json for CssGaps {
         let c: std.json.Cursor = cursor_from_raw(bytes, mut at, depth)?
         let k: std.json.Kind = c.kind()?
         if k == .Number {
-            let n: i32 = c.as_i64()?.to_i32()
+            let raw: i64 = c.as_i64()?
+            let n: i32 = gap_i32_in_range(raw, c.offset())?
             return CssGaps { top: n, right: n, bottom: n, left: n }
         }
         if k == .Array {
-            let vals: Vec<i32> = c.decode<Vec<i32>>()?
-            if vals.len() == 1 { return CssGaps { top: vals[0], right: vals[0], bottom: vals[0], left: vals[0] } }
-            if vals.len() == 2 { return CssGaps { top: vals[0], right: vals[1], bottom: vals[0], left: vals[1] } }
-            if vals.len() == 3 { return CssGaps { top: vals[0], right: vals[1], bottom: vals[2], left: vals[1] } }
-            if vals.len() == 4 { return CssGaps { top: vals[0], right: vals[1], bottom: vals[2], left: vals[3] } }
-            fail bad_at(c.offset(), "gaps take one, two, three or four numbers")
+            let vals: Vec<i64> = c.decode<Vec<i64>>()?
+            if vals.len() < 1 || vals.len() > 4 {
+                fail bad_at(c.offset(), "gaps take one, two, three or four numbers")
+            }
+            let v: [i32; 4] = [0i32; 4]
+            for i in 0..vals.len() {
+                v[i] = gap_i32_in_range(vals[i], c.offset())?
+            }
+            if vals.len() == 1 { return CssGaps { top: v[0], right: v[0], bottom: v[0], left: v[0] } }
+            if vals.len() == 2 { return CssGaps { top: v[0], right: v[1], bottom: v[0], left: v[1] } }
+            if vals.len() == 3 { return CssGaps { top: v[0], right: v[1], bottom: v[2], left: v[1] } }
+            return CssGaps { top: v[0], right: v[1], bottom: v[2], left: v[3] }
         }
         if k == .Object {
-            let top: i32 = c.field("top")?.as_i64()?.to_i32()
-            let right: i32 = c.field("right")?.as_i64()?.to_i32()
-            let bottom: i32 = c.field("bottom")?.as_i64()?.to_i32()
-            let left: i32 = c.field("left")?.as_i64()?.to_i32()
+            let top: i32 = read_gap_field(c, "top")?
+            let right: i32 = read_gap_field(c, "right")?
+            let bottom: i32 = read_gap_field(c, "bottom")?
+            let left: i32 = read_gap_field(c, "left")?
             return CssGaps { top, right, bottom, left }
         }
         fail bad_at(c.offset(), "gaps take one, two, three or four numbers")
@@ -781,119 +810,82 @@ pub struct MotionSpring {
     pub damping: f64,
 }
 
-@derive(std.Eq, std.Default)
-pub struct MotionCategory {
-    pub style: Option<str> = .None,
-    pub duration: Option<f64> = .None,
-    pub ease: Option<str> = .None,
-    pub bezier: Option<[f64; 4]> = .None,
-    pub spring: Option<MotionSpring> = .None,
-    pub enabled: Option<bool> = .None,
+/// A cubic-bezier curve as `x1, y1, x2, y2`; its JSON form is a 4-element array.
+@derive(Copy, std.Eq, std.Show)
+pub struct Bezier {
+    pub points: [f64; 4],
 }
 
-pub fn MotionCategory.default() -> MotionCategory { std.Default.default() }
-
-impl std.Json for MotionCategory {
+impl std.Json for Bezier {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
         let w: std.json.Writer = std.json.Writer.new()
-        w.begin_object()
-        w.field_opt("style", x.style)
-        w.field_opt("duration", x.duration)
-        w.field_opt("ease", x.ease)
-        write_opt_bezier(mut w, "bezier", x.bezier)
-        w.field_opt("spring", x.spring)
-        w.field_opt("enabled", x.enabled)
-        w.end_object()
+        w.begin_array()
+        w.f64(x.points[0])
+        w.f64(x.points[1])
+        w.f64(x.points[2])
+        w.f64(x.points[3])
+        w.end_array()
         put_via_writer(mut out, mut at, w.finish())
     }
     fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
-        MotionCategory.from_json_at(bytes, mut at, 0)?
+        Bezier.from_json_at(bytes, mut at, 0)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
         let c: std.json.Cursor = cursor_from_raw(bytes, mut at, depth)?
-        if c.kind()? != .Object { fail bad_at(c.offset(), "MotionCategory object") }
-        MotionCategory {
-            style: c.opt_str("style")?,
-            duration: c.opt_f64("duration")?,
-            ease: c.opt_str("ease")?,
-            bezier: read_opt_bezier(c, "bezier")?,
-            spring: opt_decode_field<MotionSpring>(c, "spring")?,
-            enabled: c.opt_bool("enabled")?,
+        let a0: f64 = c.index(0)?.as_f64()?
+        let a1: f64 = c.index(1)?.as_f64()?
+        let a2: f64 = c.index(2)?.as_f64()?
+        let a3: f64 = c.index(3)?.as_f64()?
+        if a0.is_nan() || a0.is_infinite()
+            || a1.is_nan() || a1.is_infinite()
+            || a2.is_nan() || a2.is_infinite()
+            || a3.is_nan() || a3.is_infinite() {
+            fail bad_at(c.offset(), "finite bezier numbers")
         }
+        let has_extra: bool = try { let _ = c.index(4)?; true } catch { std.json.Bad { .. } => false }
+        if has_extra {
+            fail bad_at(c.offset(), "4-element bezier array")
+        }
+        Bezier { points: [a0, a1, a2, a3] }
     }
-    fn absent() -> Self fails { std.json.Bad } { fail bad_at(0, "MotionCategory") }
+    fn absent() -> Self fails { std.json.Bad } { fail bad_at(0, "Bezier") }
 }
+
+@derive(std.Eq, std.Default, std.Json)
+pub struct MotionCategory {
+    @std.Json(omit_empty) pub style: Option<str> = .None,
+    @std.Json(omit_empty) pub duration: Option<f64> = .None,
+    @std.Json(omit_empty) pub ease: Option<str> = .None,
+    @std.Json(omit_empty) pub bezier: Option<Bezier> = .None,
+    @std.Json(omit_empty) pub spring: Option<MotionSpring> = .None,
+    @std.Json(omit_empty) pub enabled: Option<bool> = .None,
+}
+
+pub fn MotionCategory.default() -> MotionCategory { std.Default.default() }
 
 impl std.Show for MotionCategory {
     fn show(x: Self, mut s: str) { s.push(std.json.encode(x)) }
 }
 
-@derive(std.Eq, std.Default)
+@derive(std.Eq, std.Default, std.Json)
 pub struct Motion {
-    pub enabled: Option<bool> = .None,
-    pub duration: Option<f64> = .None,
-    pub slow: Option<f64> = .None,
-    pub ease: Option<str> = .None,
-    pub bezier: Option<[f64; 4]> = .None,
-    pub windows: Option<MotionCategory> = .None,
-    pub windows_in: Option<MotionCategory> = .None,
-    pub windows_out: Option<MotionCategory> = .None,
-    pub windows_move: Option<MotionCategory> = .None,
-    pub workspaces: Option<MotionCategory> = .None,
-    pub layers: Option<MotionCategory> = .None,
-    pub border: Option<MotionCategory> = .None,
-    pub fade_dim: Option<MotionCategory> = .None,
-    pub fade_popups: Option<MotionCategory> = .None,
+    @std.Json(omit_empty) pub enabled: Option<bool> = .None,
+    @std.Json(omit_empty) pub duration: Option<f64> = .None,
+    @std.Json(omit_empty) pub slow: Option<f64> = .None,
+    @std.Json(omit_empty) pub ease: Option<str> = .None,
+    @std.Json(omit_empty) pub bezier: Option<Bezier> = .None,
+    @std.Json(omit_empty) pub windows: Option<MotionCategory> = .None,
+    @std.Json(omit_empty) pub windows_in: Option<MotionCategory> = .None,
+    @std.Json(omit_empty) pub windows_out: Option<MotionCategory> = .None,
+    @std.Json(omit_empty) pub windows_move: Option<MotionCategory> = .None,
+    @std.Json(omit_empty) pub workspaces: Option<MotionCategory> = .None,
+    @std.Json(omit_empty) pub layers: Option<MotionCategory> = .None,
+    @std.Json(omit_empty) pub border: Option<MotionCategory> = .None,
+    @std.Json(omit_empty) pub fade_dim: Option<MotionCategory> = .None,
+    @std.Json(omit_empty) pub fade_popups: Option<MotionCategory> = .None,
 }
 
 pub fn Motion.default() -> Motion { std.Default.default() }
-
-impl std.Json for Motion {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        let w: std.json.Writer = std.json.Writer.new()
-        w.begin_object()
-        w.field_opt("enabled", x.enabled)
-        w.field_opt("duration", x.duration)
-        w.field_opt("slow", x.slow)
-        w.field_opt("ease", x.ease)
-        write_opt_bezier(mut w, "bezier", x.bezier)
-        w.field_opt("windows", x.windows)
-        w.field_opt("windows_in", x.windows_in)
-        w.field_opt("windows_out", x.windows_out)
-        w.field_opt("windows_move", x.windows_move)
-        w.field_opt("workspaces", x.workspaces)
-        w.field_opt("layers", x.layers)
-        w.field_opt("border", x.border)
-        w.field_opt("fade_dim", x.fade_dim)
-        w.field_opt("fade_popups", x.fade_popups)
-        w.end_object()
-        put_via_writer(mut out, mut at, w.finish())
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
-        Motion.from_json_at(bytes, mut at, 0)?
-    }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        let c: std.json.Cursor = cursor_from_raw(bytes, mut at, depth)?
-        if c.kind()? != .Object { fail bad_at(c.offset(), "Motion object") }
-        Motion {
-            enabled: c.opt_bool("enabled")?,
-            duration: c.opt_f64("duration")?,
-            slow: c.opt_f64("slow")?,
-            ease: c.opt_str("ease")?,
-            bezier: read_opt_bezier(c, "bezier")?,
-            windows: opt_decode_field<MotionCategory>(c, "windows")?,
-            windows_in: opt_decode_field<MotionCategory>(c, "windows_in")?,
-            windows_out: opt_decode_field<MotionCategory>(c, "windows_out")?,
-            windows_move: opt_decode_field<MotionCategory>(c, "windows_move")?,
-            workspaces: opt_decode_field<MotionCategory>(c, "workspaces")?,
-            layers: opt_decode_field<MotionCategory>(c, "layers")?,
-            border: opt_decode_field<MotionCategory>(c, "border")?,
-            fade_dim: opt_decode_field<MotionCategory>(c, "fade_dim")?,
-            fade_popups: opt_decode_field<MotionCategory>(c, "fade_popups")?,
-        }
-    }
-    fn absent() -> Self fails { std.json.Bad } { fail bad_at(0, "Motion") }
-}
 
 impl std.Show for Motion {
     fn show(x: Self, mut s: str) { s.push(std.json.encode(x)) }
@@ -952,7 +944,7 @@ impl std.Json for BarItem {
         let c: std.json.Cursor = cursor_from_raw(bytes, mut at, depth)?
         let k: std.json.Kind = c.kind()?
         if k == .Str { return .Module(c.as_str()?) }
-        if k == .Object { return .Widget(c.decode<BarWidget>()?) }
+        if k == .Object { return .Widget(decode_cursor_at<BarWidget>(c, depth)?) }
         fail bad_at(c.offset(), "BarItem string or object")
     }
     fn absent() -> Self fails { std.json.Bad } { fail bad_at(0, "BarItem") }
@@ -1050,4 +1042,99 @@ pub fn Config.minimal(layout: str) -> Config {
         logo: true,
         tutorial: true,
     }
+}
+
+test "motion_category_bezier_round_trip_omits_none_and_reads_null" {
+    let mc: MotionCategory = MotionCategory {
+        style: .Some("spring"),
+        duration: .Some(220.0),
+        ease: .Some("ease-out"),
+        bezier: .Some(Bezier { points: [0.2, 0.8, 0.2, 1.0] }),
+        spring: .Some(MotionSpring { mass: 1.0, stiffness: 180.0, damping: 20.0 }),
+        enabled: .Some(true),
+    }
+    let enc: str = std.json.encode(mc.clone())
+    assert enc.contains("\"bezier\":[0.2,0.8,0.2,1.0]")
+    assert !enc.contains(":null")
+    let decoded: MotionCategory = std.json.decode<MotionCategory>(enc)?
+    assert decoded == mc
+    let shown: str = std.text.show(mc.clone())
+    assert shown == enc
+
+    let nulled: str = r#"{"style":null,"duration":null,"ease":null,"bezier":null,"spring":null,"enabled":null}"#
+    let empty: MotionCategory = std.json.decode<MotionCategory>(nulled)?
+    assert empty == MotionCategory.default()
+    assert std.json.encode(empty.clone()) == "{}"
+    let absent: MotionCategory = std.json.decode<MotionCategory>("{}")?
+    assert absent == MotionCategory.default()
+}
+
+test "motion_bezier_and_nested_categories_round_trip" {
+    let m: Motion = Motion {
+        enabled: .Some(true),
+        duration: .Some(180.0),
+        slow: .Some(260.0),
+        ease: .Some("cubic-bezier"),
+        bezier: .Some(Bezier { points: [0.25, 0.1, 0.25, 1.0] }),
+        windows: .Some(MotionCategory {
+            bezier: .Some(Bezier { points: [0.3, 0.0, 0.7, 1.0] }),
+        }),
+        windows_in: .Some(MotionCategory { duration: .Some(120.0) }),
+        border: .Some(MotionCategory { style: .Some("fade") }),
+        fade_popups: .Some(MotionCategory { enabled: .Some(false) }),
+    }
+    let enc: str = std.json.encode(m.clone())
+    assert enc.contains("\"bezier\":[0.25,0.1,0.25,1.0]")
+    assert !enc.contains(":null")
+    let decoded: Motion = std.json.decode<Motion>(enc)?
+    assert decoded == m
+
+    let nulls: str = r#"{"enabled":null,"duration":null,"slow":null,"ease":null,"bezier":null,"windows":null,"windows_in":null,"windows_out":null,"windows_move":null,"workspaces":null,"layers":null,"border":null,"fade_dim":null,"fade_popups":null}"#
+    let empty: Motion = std.json.decode<Motion>(nulls)?
+    assert empty == Motion.default()
+    assert std.json.encode(empty.clone()) == "{}"
+    let absent: Motion = std.json.decode<Motion>("{}")?
+    assert absent == Motion.default()
+}
+
+test "motion_bezier_requires_exactly_four_numbers" {
+    let b: Bezier = std.json.decode<Bezier>("[0.1,0.2,0.3,0.4]")?
+    assert b.points == [0.1, 0.2, 0.3, 0.4]
+    let bshort: Result<Bezier, std.json.Bad> = try { .Ok(std.json.decode<Bezier>("[1,2,3]")?) } catch { e => .Err(e) }
+    assert bshort is .Err(_)
+    let blong: Result<Bezier, std.json.Bad> = try { .Ok(std.json.decode<Bezier>("[1,2,3,4,5]")?) } catch { e => .Err(e) }
+    assert blong is .Err(_)
+
+    let bad_mc: [str; 4] = [
+        r#"{"bezier":[1,2,3]}"#,
+        r#"{"bezier":[1,2,3,4,5]}"#,
+        r#"{"bezier":[1,2,3,"4"]}"#,
+        r#"{"bezier":{"x":1}}"#,
+    ]
+    for i in 0..4 {
+        let r: Result<MotionCategory, std.json.Bad> = try { .Ok(std.json.decode<MotionCategory>(bad_mc[i])?) } catch { e => .Err(e) }
+        assert r is .Err(_)
+    }
+    let bad_motion: [str; 4] = [
+        r#"{"bezier":[1,2,3]}"#,
+        r#"{"bezier":[1,2,3,4,5]}"#,
+        r#"{"windows":{"bezier":[1,2,3]}}"#,
+        r#"{"fade_popups":{"bezier":[1,2,3,4,5]}}"#,
+    ]
+    for i in 0..4 {
+        let r: Result<Motion, std.json.Bad> = try { .Ok(std.json.decode<Motion>(bad_motion[i])?) } catch { e => .Err(e) }
+        assert r is .Err(_)
+    }
+}
+
+test "motion_decoders_enforce_nesting_depth" {
+    let raw: str = r#"{"windows":{}}"#
+    let raw_bytes = std.bytes.of_str(raw)
+    let bytes: [u8] = raw_bytes.view_of()
+    let at1: u64 = 0u64
+    let ok: Result<Motion, std.json.Bad> = try { .Ok(Motion.from_json_at(bytes, mut at1, 0)?) } catch { e => .Err(e) }
+    assert ok is .Ok(_)
+    let at2: u64 = 0u64
+    let deep: Result<Motion, std.json.Bad> = try { .Ok(Motion.from_json_at(bytes, mut at2, 127)?) } catch { e => .Err(e) }
+    assert deep is .Err(_)
 }

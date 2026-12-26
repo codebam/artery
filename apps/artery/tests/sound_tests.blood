@@ -1,0 +1,174 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Covers notification sound path guards, WAV bounds/frame alignment/NaN
+/// sanitization, bounded SoundCache insertion, and sound-name validation.
+namespace artery.tests
+
+priv fn sound_push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xffu16).to_u8())
+    buf.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn sound_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn sound_push_ascii(mut buf: Vec<u8>, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        buf.push(s.byte(i))
+        i += 1
+    }
+}
+
+priv fn sound_build_wav(format: u16, channels: u16, rate: u32, bits: u16, payload: [u8]) -> Vec<u8> {
+    let data_len = payload.len().to_u32()
+    let buf: Vec<u8> = []
+    sound_push_ascii(mut buf, "RIFF")
+    sound_push_u32_le(mut buf, 36u32 + data_len)
+    sound_push_ascii(mut buf, "WAVE")
+    sound_push_ascii(mut buf, "fmt ")
+    sound_push_u32_le(mut buf, 16u32)
+    sound_push_u16_le(mut buf, format)
+    sound_push_u16_le(mut buf, channels)
+    sound_push_u32_le(mut buf, rate)
+    let byte_rate = rate * channels.to_u32() * (bits.to_u32() / 8u32)
+    sound_push_u32_le(mut buf, byte_rate)
+    let block_align = channels * (bits / 8u16)
+    sound_push_u16_le(mut buf, block_align)
+    sound_push_u16_le(mut buf, bits)
+    sound_push_ascii(mut buf, "data")
+    sound_push_u32_le(mut buf, data_len)
+    let i: u64 = 0
+    while i < payload.len() {
+        buf.push(payload[i])
+        i += 1
+    }
+    buf
+}
+
+priv fn sound_decode_ok(bytes: Vec<u8>, max_samples: u64) -> artery.services.PcmAudio {
+    artery.services.decode_wav(bytes.view_of(), max_samples) catch {
+        artery.services.SoundError { .. } => artery.services.PcmAudio {
+            rate: 0u32,
+            channels: 0u32,
+            samples: Vec.new<f32>(),
+        }
+    }
+}
+
+priv fn sound_decode_fails(bytes: Vec<u8>, max_samples: u64) -> bool {
+    let pcm = artery.services.decode_wav(bytes.view_of(), max_samples) catch {
+        artery.services.SoundError { .. } => return true
+    }
+    let _ = pcm.samples.len()
+    false
+}
+
+priv fn sound_zero_pcm(n: u64) -> artery.services.PcmAudio {
+    let samples: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        samples.push(0.0f32)
+        i += 1
+    }
+    artery.services.PcmAudio { rate: 48000u32, channels: 1u32, samples }
+}
+
+test "sound path guards normalize pseudo-fs and reject control names" {
+    assert artery.services.in_pseudo_filesystem("/proc")
+    assert artery.services.in_pseudo_filesystem("/proc/self/exe")
+    assert artery.services.in_pseudo_filesystem("//proc/self/exe")
+    assert artery.services.in_pseudo_filesystem("/sys//power/state")
+    assert artery.services.in_pseudo_filesystem("///dev//null")
+    assert artery.services.in_pseudo_filesystem("/dev")
+    assert artery.services.in_pseudo_filesystem("/tmp/../proc/self/environ")
+    assert artery.services.in_pseudo_filesystem("/tmp/..//sys/x")
+    assert artery.services.in_pseudo_filesystem("/safe/../etc/passwd")
+    assert !artery.services.in_pseudo_filesystem("/procfoo/bar")
+    assert !artery.services.in_pseudo_filesystem("/tmp/sound.wav")
+    assert !artery.services.in_pseudo_filesystem("/devices/usb")
+
+    assert artery.services.safe_sound_name("bell")
+    assert artery.services.safe_sound_name("message-new-instant")
+    assert !artery.services.safe_sound_name("")
+    assert !artery.services.safe_sound_name(".")
+    assert !artery.services.safe_sound_name("..")
+    assert !artery.services.safe_sound_name("a/b")
+    assert !artery.services.safe_sound_name("a\\b")
+    assert !artery.services.safe_sound_name("bell\n")
+    assert !artery.services.safe_sound_name("bell\t")
+}
+
+test "sound wav decoder enforces bounds alignment and sample sanitation" {
+    let payload16: Vec<u8> = []
+    sound_push_u16_le(mut payload16, 0u16)
+    sound_push_u16_le(mut payload16, 32767u16)
+    let wav16 = sound_build_wav(1u16, 1u16, 44100u32, 16u16, payload16.view_of())
+    let pcm16 = sound_decode_ok(wav16, 1024u64)
+    assert pcm16.rate == 44100u32
+    assert pcm16.channels == 1u32
+    assert pcm16.samples.len() == 2u64
+    assert pcm16.samples[0] == 0.0f32
+    assert pcm16.samples[1] > 0.999f32
+
+    let float_payload: Vec<u8> = []
+    sound_push_u32_le(mut float_payload, 0x7fc0_0000u32)
+    sound_push_u32_le(mut float_payload, 0x7f80_0000u32)
+    sound_push_u32_le(mut float_payload, 0xff80_0000u32)
+    sound_push_u32_le(mut float_payload, 0x4040_0000u32)
+    sound_push_u32_le(mut float_payload, 0xc040_0000u32)
+    sound_push_u32_le(mut float_payload, 0x3f00_0000u32)
+    let wavf = sound_build_wav(3u16, 1u16, 48000u32, 32u16, float_payload.view_of())
+    let pcmf = sound_decode_ok(wavf, 1024u64)
+    assert pcmf.samples.len() == 6u64
+    assert pcmf.samples[0] == 0.0f32
+    assert pcmf.samples[1] == 0.0f32
+    assert pcmf.samples[2] == 0.0f32
+    assert pcmf.samples[3] == 1.0f32
+    assert pcmf.samples[4] == -1.0f32
+    assert pcmf.samples[5] == 0.5f32
+
+    let tiny: Vec<u8> = []
+    tiny.push(0u8)
+    tiny.push(0u8)
+
+    let many_channels = sound_build_wav(1u16, 33u16, 44100u32, 16u16, tiny.view_of())
+    assert sound_decode_fails(many_channels, 1024u64)
+
+    let fast_rate = sound_build_wav(1u16, 1u16, 1_000_000u32, 16u16, tiny.view_of())
+    assert sound_decode_fails(fast_rate, 1024u64)
+
+    let misaligned_stereo = sound_build_wav(1u16, 2u16, 44100u32, 16u16, tiny.view_of())
+    assert sound_decode_fails(misaligned_stereo, 1024u64)
+
+    let odd_bits = sound_build_wav(1u16, 1u16, 44100u32, 12u16, tiny.view_of())
+    assert sound_decode_fails(odd_bits, 1024u64)
+
+    assert sound_decode_fails(wav16, 1u64)
+}
+
+test "sound cache refuses oversized entries and preserves lru budget" {
+    let cache = artery.services.SoundCache.new(16u64)
+    cache.insert("a", sound_zero_pcm(3u64))
+    assert cache.bytes == 12u64
+    assert cache.get("a") is .Some(_)
+
+    cache.insert("b", sound_zero_pcm(3u64))
+    assert cache.bytes == 12u64
+    assert cache.bytes <= cache.budget
+    assert cache.get("a") is .None
+    assert cache.get("b") is .Some(_)
+
+    cache.insert("big", sound_zero_pcm(5u64))
+    assert cache.bytes == 12u64
+    assert cache.bytes <= cache.budget
+    assert cache.get("big") is .None
+    assert cache.get("b") is .Some(_)
+
+    cache.insert("b", sound_zero_pcm(3u64))
+    assert cache.bytes == 12u64
+    assert cache.get("b") is .Some(_)
+}

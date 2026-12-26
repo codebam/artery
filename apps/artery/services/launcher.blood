@@ -5,6 +5,18 @@ namespace artery.services
 pub const LAUNCHER_ICON_SIZE: u32 = 48
 pub const MAX_SCAN_DEPTH: u64 = 16
 pub const MAX_DESKTOP_FILES: u64 = 8192
+pub const MAX_DESKTOP_NAME_LEN: u64 = 1024
+pub const MAX_DESKTOP_EXEC_LEN: u64 = 8192
+pub const MAX_DESKTOP_ICON_LEN: u64 = 4096
+pub const MAX_DESKTOP_LIST_LEN: u64 = 4096
+pub const DEFAULT_RANK_LIMIT: u64 = 100
+pub const MAX_DESKTOP_LIST_ITEMS: u64 = 256
+pub const MAX_DESKTOP_LIST_BYTES: u64 = 32768
+pub const MAX_DESKTOP_LIST_ITEM_BYTES: u64 = 2048
+pub const MAX_DESKTOP_ENTRY_BYTES: u64 = 262144
+pub const MAX_DESKTOP_DETAIL_BYTES: u64 = 256
+pub const MAX_LAUNCHER_QUERY_BYTES: u64 = 128
+pub const MAX_LAUNCHER_HAYSTACK_BYTES: u64 = 512
 pub struct DesktopApp {
     pub name: str
     pub exec: str
@@ -14,33 +26,57 @@ pub struct DesktopApp {
     pub terminal: bool
 }
 
+/// Convert one raw `;`-list segment to an item, explicitly skipping invalid UTF-8 or blanks.
+priv fn desktop_list_segment(cur: std.bytes.Bytes) -> Option<str> {
+    if cur.is_empty() { return .None }
+    let raw = cur.to_str() catch { std.Malformed { .. } => return .None }
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    .Some(unescape_desktop(s))
+}
+
 /// Split a `;`-separated Desktop Entry list preserving escaped `\;` literals.
+/// Stops at MAX_DESKTOP_LIST_ITEMS items or MAX_DESKTOP_LIST_BYTES scanned bytes,
+/// drops segments exceeding MAX_DESKTOP_LIST_ITEM_BYTES or invalid UTF-8, and
+/// preserves subsequent valid UTF-8 segments.
 pub fn split_desktop_list(value: str) -> Vec<str> {
     let items: Vec<str> = []
     let cur = std.bytes.Bytes.new()
     let i: u64 = 0
-    while i < value.len() {
+    let oversized = false
+    while i < value.len() && i < MAX_DESKTOP_LIST_BYTES && items.len() < MAX_DESKTOP_LIST_ITEMS {
         let b = value.byte(i)
         if b == '\\' {
-            cur.push_byte('\\')
-            if i + 1 < value.len() {
-                cur.push_byte(value.byte(i + 1))
-                i += 1
+            let esc_len = if i + 1 < value.len() { 2u64 } else { 1u64 }
+            if !oversized && cur.len() + esc_len <= MAX_DESKTOP_LIST_ITEM_BYTES {
+                cur.push_byte('\\')
+                if i + 1 < value.len() {
+                    cur.push_byte(value.byte(i + 1))
+                    i += 1
+                }
+            } else {
+                oversized = true
+                if i + 1 < value.len() { i += 1 }
             }
         } else if b == ';' {
-            let s = (cur.to_str() ?? "").trim()
-            if !s.is_empty() {
-                items.push(unescape_desktop(s))
+            if !oversized {
+                if desktop_list_segment(cur) is .Some(item) { items.push(item) }
             }
             cur.clear()
+            oversized = false
         } else {
-            cur.push_byte(b)
+            if !oversized {
+                if cur.len() + 1 <= MAX_DESKTOP_LIST_ITEM_BYTES {
+                    cur.push_byte(b)
+                } else {
+                    oversized = true
+                }
+            }
         }
         i += 1
     }
-    let last = (cur.to_str() ?? "").trim()
-    if !last.is_empty() {
-        items.push(unescape_desktop(last))
+    if i >= value.len() && !oversized {
+        if desktop_list_segment(cur) is .Some(item) { items.push(item) }
     }
     items
 }
@@ -77,18 +113,34 @@ pub fn unescape_desktop(value: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Split an `Exec=` line into tokens, stripping standalone `%f`/`%F`/`%u`/`%U`/`%d`/`%D`/`%n`/`%N`/`%v`/`%m`.
+/// Split an `Exec=` line into tokens per the Desktop Entry Exec rules:
+/// strips standalone `%f`/`%F`/`%u`/`%U`/`%i`/`%c`/`%k`/`%d`/`%D`/`%n`/`%N`/`%v`/`%m`,
+/// unescapes `%%` to a literal `%`, and inside double quotes only unescapes
+/// `\"`, `` \` ``, `\$`, and `\\`.
 pub fn exec_strip_field_codes(exec: str) -> Vec<str> {
     let tokens: Vec<str> = []
     let cur = std.bytes.Bytes.new()
     let in_quote: u8 = 0
+    let has_literal_pct = false
     let i: u64 = 0
     while i < exec.len() {
         let b = exec.byte(i)
+        if b == '%' && i + 1 < exec.len() && exec.byte(i + 1) == '%' {
+            cur.push_byte('%')
+            has_literal_pct = true
+            i += 2
+            continue
+        }
         if in_quote != 0 {
             if b == '\\' && in_quote == '"' && i + 1 < exec.len() {
-                cur.push_byte(exec.byte(i + 1))
-                i += 2
+                let next = exec.byte(i + 1)
+                if next == '"' || next == '`' || next == '$' || next == '\\' {
+                    cur.push_byte(next)
+                    i += 2
+                    continue
+                }
+                cur.push_byte(b)
+                i += 1
                 continue
             }
             if b == in_quote {
@@ -96,15 +148,20 @@ pub fn exec_strip_field_codes(exec: str) -> Vec<str> {
             } else {
                 cur.push_byte(b)
             }
+        } else if b == '\\' && i + 1 < exec.len() {
+            cur.push_byte(exec.byte(i + 1))
+            i += 2
+            continue
         } else if b == '"' || b == '\'' {
             in_quote = b
         } else if b == ' ' || b == '\t' {
             if !cur.is_empty() {
                 let tok = cur.to_str() ?? ""
-                if !is_dropped_field_code(tok) {
+                if has_literal_pct || !is_dropped_field_code(tok) {
                     tokens.push(tok)
                 }
                 cur.clear()
+                has_literal_pct = false
             }
         } else {
             cur.push_byte(b)
@@ -113,7 +170,7 @@ pub fn exec_strip_field_codes(exec: str) -> Vec<str> {
     }
     if !cur.is_empty() {
         let tok = cur.to_str() ?? ""
-        if !is_dropped_field_code(tok) {
+        if has_literal_pct || !is_dropped_field_code(tok) {
             tokens.push(tok)
         }
     }
@@ -124,16 +181,60 @@ priv fn is_dropped_field_code(tok: str) -> bool {
     tok == "%f" || tok == "%F" || tok == "%u" || tok == "%U"
         || tok == "%d" || tok == "%D" || tok == "%n" || tok == "%N"
         || tok == "%v" || tok == "%m"
+        || tok == "%i" || tok == "%c" || tok == "%k"
+}
+
+priv fn has_control_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f { return true }
+    }
+    false
+}
+
+priv fn exec_quotes_balanced(exec: str) -> bool {
+    let in_quote: u8 = 0
+    let i: u64 = 0
+    while i < exec.len() {
+        let b = exec.byte(i)
+        if b == '\\' && i + 1 < exec.len() {
+            if in_quote == '"' {
+                let next = exec.byte(i + 1)
+                if next == '"' || next == '`' || next == '$' || next == '\\' {
+                    i += 2
+                    continue
+                }
+            } else if in_quote == 0 {
+                i += 2
+                continue
+            }
+        }
+        if in_quote != 0 {
+            if b == in_quote { in_quote = 0 }
+        } else if b == '"' || b == '\'' {
+            in_quote = b
+        }
+        i += 1
+    }
+    in_quote == 0
+}
+
+priv fn is_valid_exec(exec: str) -> bool {
+    !exec.is_empty() && !has_control_chars(exec) && exec_quotes_balanced(exec)
 }
 
 /// Shell-quote tokens into a command line safe for `/bin/sh -c`.
+/// Empty token slices return `""`; embedded NUL bytes are stripped so the
+/// resulting command line cannot truncate at C-string boundaries.
 pub fn sh_quote_line(tokens: [str]) -> str {
+    if tokens.is_empty() { return "" }
     let parts: Vec<str> = []
     for t in tokens {
         let q = std.bytes.Bytes.new()
         q.push_byte('\'')
         for i in 0..t.len() {
             let b = t.byte(i)
+            if b == 0 { continue }
             if b == '\'' {
                 q.push_str("'\\''")
             } else {
@@ -167,9 +268,51 @@ priv fn ascii_eq_ci(a: str, b: str) -> bool {
     true
 }
 
+priv fn is_ascii_control_byte(b: u8) -> bool {
+    b < 0x20 || b == 0x7f
+}
+
+/// Strip ASCII control bytes (`< 0x20` including `\n`/`\r`/`\t`, and `0x7f` DEL) from a single-line field.
+priv fn strip_single_line_controls(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !is_ascii_control_byte(b) {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_list_single_line_controls(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        let clean = strip_single_line_controls(item)
+        if !clean.is_empty() {
+            out.push(clean)
+        }
+    }
+    out
+}
+
+/// Truncate `value` to at most `max_bytes` bytes without splitting a UTF-8 code point.
+priv fn truncate_utf8_bytes(value: str, max_bytes: u64) -> str {
+    if value.len() <= max_bytes { return value.clone() }
+    let end = max_bytes
+    while end > 0 {
+        let b = value.byte(end)
+        if b < 0x80 || b > 0xbf { break }
+        end -= 1
+    }
+    let prefix: view str = value[0..end]
+    prefix.to_owned()
+}
+
 /// Parse one `[Desktop Entry]` document into a `DesktopApp`, or `None` if hidden/invalid.
 pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
+    if text.len() > MAX_DESKTOP_ENTRY_BYTES { return .None }
     let in_entry = false
+    let saw_entry = false
     let r#type = ""
     let name = ""
     let exec = ""
@@ -191,7 +334,12 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
         }
         if line.starts_with("[") && line.ends_with("]") {
             let section: view str = line[1..line.len() - 1]
-            in_entry = section == "Desktop Entry"
+            if section == "Desktop Entry" && !saw_entry {
+                saw_entry = true
+                in_entry = true
+            } else {
+                in_entry = false
+            }
             continue
         }
         if !in_entry { continue }
@@ -202,17 +350,35 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
         let val: view str = line[eq + 1..]
         let val_t = val.trim()
         if key_t == "Type" { r#type = unescape_desktop(val_t) }
-        else if key_t == "Name" { name = unescape_desktop(val_t) }
-        else if key_t == "Exec" { exec = unescape_desktop(val_t) }
-        else if key_t == "Icon" { icon = unescape_desktop(val_t) }
-        else if key_t == "Categories" { categories = split_desktop_list(val_t) }
-        else if key_t == "Keywords" { keywords = split_desktop_list(val_t) }
+        else if key_t == "Name" {
+            if val_t.len() > MAX_DESKTOP_NAME_LEN { return .None }
+            name = strip_single_line_controls(unescape_desktop(val_t))
+        }
+        else if key_t == "Exec" {
+            if val_t.len() > MAX_DESKTOP_EXEC_LEN { return .None }
+            exec = val_t.clone()
+        }
+        else if key_t == "Icon" {
+            if val_t.len() > MAX_DESKTOP_ICON_LEN { return .None }
+            icon = strip_single_line_controls(unescape_desktop(val_t))
+        }
+        else if key_t == "Categories" {
+            if val_t.len() > MAX_DESKTOP_LIST_LEN { return .None }
+            categories = strip_list_single_line_controls(split_desktop_list(val_t))
+        }
+        else if key_t == "Keywords" {
+            if val_t.len() > MAX_DESKTOP_LIST_LEN { return .None }
+            keywords = strip_list_single_line_controls(split_desktop_list(val_t))
+        }
         else if key_t == "Terminal" { terminal = ascii_eq_ci(val_t, "true") }
         else if key_t == "Hidden" { hidden = ascii_eq_ci(val_t, "true") }
         else if key_t == "NoDisplay" { no_display = ascii_eq_ci(val_t, "true") }
         else if key_t == "NotShowIn" { not_show_in = split_desktop_list(val_t) }
         else if key_t == "OnlyShowIn" { only_show_in = split_desktop_list(val_t) }
-        else if key_t == "StartupWMClass" { startup_wm_class = unescape_desktop(val_t) }
+        else if key_t == "StartupWMClass" {
+            if val_t.len() > MAX_DESKTOP_NAME_LEN { return .None }
+            startup_wm_class = strip_single_line_controls(unescape_desktop(val_t))
+        }
         else if key_t == "URL" { has_url = true }
     }
 
@@ -224,7 +390,8 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
     if !ascii_eq_ci(eff_type, "application") { return .None }
     if hidden || no_display { return .None }
     let tname = name.trim()
-    if tname.is_empty() || exec.trim().is_empty() { return .None }
+    if tname.is_empty() || has_control_chars(name) { return .None }
+    if exec.trim().is_empty() || !is_valid_exec(exec) { return .None }
     if list_contains_ci(not_show_in.view_of(), desktop) { return .None }
     if !only_show_in.is_empty() && !list_contains_ci(only_show_in.view_of(), desktop) {
         return .None
@@ -235,6 +402,8 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
 
     let app_id = if !startup_wm_class.trim().is_empty() {
         startup_wm_class.trim()
+    } else if tokens[0].ends_with("/") {
+        return .None
     } else {
         let cmd = tokens[0]
         let slash = cmd.len()
@@ -253,8 +422,9 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
             cmd.clone()
         }
     }
+    if app_id.is_empty() || has_control_chars(app_id) { return .None }
 
-    let detail = if !keywords.is_empty() {
+    let detail_raw = if !keywords.is_empty() {
         let take = if keywords.len() < 3 { keywords.len() } else { 3 }
         std.text.join(keywords.slice(0, take), ", ")
     } else if !categories.is_empty() {
@@ -268,6 +438,7 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
     } else {
         ""
     }
+    let detail = truncate_utf8_bytes(detail_raw, MAX_DESKTOP_DETAIL_BYTES)
 
     .Some(DesktopApp {
         name: tname,
@@ -280,26 +451,203 @@ pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
 }
 
 /// Fuzzy-rank desktop applications using `pkg/fuzzy`.
+/// `limit == 0` means unlimited in both the empty-query and scored paths.
+/// Query and haystack bytes are capped on UTF-8 boundaries before scoring;
+/// equal scores are ordered by app name, then original index.
 pub fn rank_apps(query: str, apps: [DesktopApp], limit: u64) -> Vec<u64> {
+    let eff_limit = if limit == 0 { DEFAULT_RANK_LIMIT } else { limit }
     if query.is_empty() {
         let all: Vec<u64> = []
-        let n = if limit == 0 || apps.len() < limit { apps.len() } else { limit }
+        let n = if apps.len() < eff_limit { apps.len() } else { eff_limit }
         for i in 0..n { all.push(i) }
         return all
     }
     let m = fuzzy.Matcher.new(.Smart)
     let scored: Vec<(u64, i64)> = []
-    let q_bytes: [u8] = query
+    let q_bounded = truncate_utf8_bytes(query, MAX_LAUNCHER_QUERY_BYTES)
+    let q_bytes: [u8] = q_bounded
     for i in 0..apps.len() {
         let hay = "${apps[i].name} ${apps[i].detail} ${apps[i].app_id}"
-        let h_bytes: [u8] = hay
+        let h_bounded = truncate_utf8_bytes(hay, MAX_LAUNCHER_HAYSTACK_BYTES)
+        let h_bytes: [u8] = h_bounded
         if m.score_only(q_bytes, h_bytes) is .Some(score) {
             scored.push((i, score))
         }
     }
-    scored.sort_by { a, b => b.1.cmp(a.1) }
+    scored.sort_by { a, b =>
+        let by_score = b.1.cmp(a.1)
+        if !(by_score is std.Ordering.Equal) {
+            by_score
+        } else {
+            let by_name = apps[a.0].name.cmp(apps[b.0].name)
+            if !(by_name is std.Ordering.Equal) {
+                by_name
+            } else {
+                a.0.cmp(b.0)
+            }
+        }
+    }
     let out: Vec<u64> = []
-    let n = if limit == 0 || scored.len() < limit { scored.len() } else { limit }
+    let n = if scored.len() < eff_limit { scored.len() } else { eff_limit }
     for i in 0..n { out.push(scored[i].0) }
     out
+}
+
+test "launcher_single_line_fields_strip_control_chars_after_unescape" {
+    let text = "[Desktop Entry]\nType=Application\nName=Evil\\nInjected\\rLine\\tTab\\sOK\nExec=/bin/echo\\nhello\nIcon=icon\\nname\nStartupWMClass=wm\\rclass\nCategories=Utility;\\n;\nKeywords=one\\t;two\\nthree;\\r;\n"
+    let desktops: Vec<str> = []
+    let app_opt = parse_desktop_entry(text, desktops.view_of())
+    assert app_opt is .Some(_)
+    if app_opt is .Some(app) {
+        assert app.name == "EvilInjectedLineTab OK"
+        assert app.icon == "iconname"
+        assert app.app_id == "wmclass"
+        assert !app.detail.contains("\n")
+        assert !app.detail.contains("\r")
+        assert !app.detail.contains("\t")
+        assert app.detail == "one, twothree"
+        assert !app.exec.contains("\n")
+        assert !app.exec.contains("\r")
+    }
+}
+
+test "launcher_strip_single_line_controls_handles_raw_del_nul_and_preserves_utf8" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Café")
+    b.push_byte(0x7f)
+    b.push_byte(0)
+    b.push_byte('\n')
+    b.push_byte('\r')
+    b.push_byte('\t')
+    b.push_str("Bar")
+    let s = b.to_str() ?? ""
+    assert strip_single_line_controls(s) == "CaféBar"
+}
+
+test "launcher_sh_quote_line_guards_empty_token_slices" {
+    let empty: Vec<str> = []
+    assert sh_quote_line(empty.view_of()) == ""
+    let toks = ["echo", "a b"]
+    assert sh_quote_line(toks) == "'echo' 'a b'"
+}
+
+test "launcher_sh_quote_line_strips_embedded_nul_bytes" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("echo")
+    raw.push_byte(0)
+    raw.push_str(";id")
+    let s = raw.to_str() ?? ""
+    assert s.len() == 8
+    let nul_only = std.bytes.Bytes.new()
+    nul_only.push_byte(0)
+    let s2 = nul_only.to_str() ?? ""
+    let toks = [s, s2]
+    let line = sh_quote_line(toks)
+    for i in 0..line.len() {
+        assert line.byte(i) != 0
+    }
+    assert line == "'echo;id' ''"
+}
+
+test "launcher_duplicate_desktop_entry_section_cannot_override_first" {
+    let text = "[Desktop Entry]\nType=Application\nName=First\nExec=/usr/bin/first\n\n[Desktop Action Other]\nName=Other\nExec=/usr/bin/other\n\n[Desktop Entry]\nType=Application\nName=Second\nExec=/usr/bin/second\nHidden=true\nNoDisplay=true\n"
+    let desktops: Vec<str> = []
+    let app_opt = parse_desktop_entry(text, desktops.view_of())
+    assert app_opt is .Some(_)
+    if app_opt is .Some(app) {
+        assert app.name == "First"
+        assert app.exec == "'/usr/bin/first'"
+        assert app.app_id == "first"
+    }
+}
+
+test "launcher_parse_desktop_entry_rejects_oversized_buffers" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[Desktop Entry]\nType=Application\nName=Big\nExec=/usr/bin/big\n")
+    while b.len() <= MAX_DESKTOP_ENTRY_BYTES {
+        b.push_str("################################################################################################################################\n")
+    }
+    let text = b.to_str() ?? ""
+    assert text.len() > MAX_DESKTOP_ENTRY_BYTES
+    let desktops: Vec<str> = []
+    assert parse_desktop_entry(text, desktops.view_of()) is .None
+}
+
+test "launcher_parse_desktop_entry_rejects_trailing_slash_exec_without_wm_class" {
+    let text = "[Desktop Entry]\nType=Application\nName=Trail\nExec=/usr/bin/\n"
+    let desktops: Vec<str> = []
+    assert parse_desktop_entry(text, desktops.view_of()) is .None
+    let text2 = "[Desktop Entry]\nType=Application\nName=Trail\nExec=/usr/bin/\nStartupWMClass=trail\n"
+    let app_opt = parse_desktop_entry(text2, desktops.view_of())
+    assert app_opt is .Some(_)
+    if app_opt is .Some(app) {
+        assert app.app_id == "trail"
+    }
+}
+
+test "launcher_parse_desktop_entry_caps_detail_on_utf8_boundary" {
+    let euro = std.bytes.Bytes.new()
+    for i in 0..300 {
+        euro.push_str("€")
+    }
+    let euros = euro.to_str() ?? ""
+    let kw_text = "[Desktop Entry]\nType=Application\nName=Kw\nExec=/usr/bin/kw\nKeywords=${euros}\n"
+    let desktops: Vec<str> = []
+    let kw_opt = parse_desktop_entry(kw_text, desktops.view_of())
+    assert kw_opt is .Some(_)
+    if kw_opt is .Some(app) {
+        assert app.detail.len() <= MAX_DESKTOP_DETAIL_BYTES
+        assert app.detail.len() == 255
+    }
+    let cat = std.bytes.Bytes.new()
+    for i in 0..400 {
+        cat.push_byte('a')
+    }
+    let cats = cat.to_str() ?? ""
+    let cat_text = "[Desktop Entry]\nType=Application\nName=Cat\nExec=/usr/bin/cat\nCategories=${cats}\n"
+    let cat_opt = parse_desktop_entry(cat_text, desktops.view_of())
+    assert cat_opt is .Some(_)
+    if cat_opt is .Some(app) {
+        assert app.detail.len() <= MAX_DESKTOP_DETAIL_BYTES
+        assert app.detail.len() == 256
+    }
+}
+
+test "launcher_rank_apps_limit_zero_is_unlimited_and_ties_break_by_name_then_index" {
+    let apps: Vec<DesktopApp> = []
+    apps.push(DesktopApp { name: "appB", exec: "", icon: "", detail: "same", app_id: "same", terminal: false })
+    apps.push(DesktopApp { name: "appA", exec: "", icon: "", detail: "same", app_id: "same", terminal: false })
+    apps.push(DesktopApp { name: "appA", exec: "", icon: "", detail: "same", app_id: "same", terminal: false })
+    let empty = rank_apps("", apps.view_of(), 0)
+    assert empty.len() == 3
+    assert empty[0] == 0
+    assert empty[1] == 1
+    assert empty[2] == 2
+    let ranked = rank_apps("app", apps.view_of(), 0)
+    assert ranked.len() == 3
+    assert ranked[0] == 1
+    assert ranked[1] == 2
+    assert ranked[2] == 0
+    let limited = rank_apps("app", apps.view_of(), 2)
+    assert limited.len() == 2
+    assert limited[0] == 1
+    assert limited[1] == 2
+}
+
+test "launcher_rank_apps_bounds_query_and_haystack_utf8" {
+    let long_name = std.bytes.Bytes.new()
+    for i in 0..400 {
+        long_name.push_str("é")
+    }
+    let name = long_name.to_str() ?? ""
+    let apps: Vec<DesktopApp> = []
+    apps.push(DesktopApp { name: name.clone(), exec: "", icon: "", detail: "", app_id: "", terminal: false })
+    let long_query = std.bytes.Bytes.new()
+    for i in 0..300 {
+        long_query.push_str("é")
+    }
+    let query = long_query.to_str() ?? ""
+    let ranked = rank_apps(query, apps.view_of(), 0)
+    assert ranked.len() == 1
+    assert ranked[0] == 0
 }

@@ -2,7 +2,7 @@
 #
 # A disk somebody else can boot.
 #
-#   nix build .#vdi        # ./result/viewport.vdi, for VirtualBox
+#   nix build .#vdi        # ./result/artery.vdi, for VirtualBox
 #
 # nix/vm.nix is the same desktop for `nix run .#vm`, and is not this: it is
 # stateless, it mounts the host's /nix/store through 9p, and it is booted by
@@ -74,8 +74,8 @@
 
   # SECURITY NOTE (demo image): this disk is meant to be handed to other
   # people, so the autologin tty1 user below is a demo convenience, not a
-  # real account boundary. The `viewport` user has a known password
-  # ("viewport"), is in `wheel`, and signs in automatically on tty1; the
+  # real account boundary. The `artery` user has a known password
+  # ("artery"), is in `wheel`, and signs in automatically on tty1; the
   # firewall is disabled below. Treat this image as a throwaway demo: change
   # the password (or drop `wheel`) before exposing it to any network you do
   # not fully trust.
@@ -111,13 +111,13 @@
   # included, come from cache.nixos.org.
   #
   # Both runs name the configured backend and the generated --config. The
-  # backend is interpolated from `programs.viewport.shellBackend` rather than
+  # backend is interpolated from `programs.artery.shellBackend` rather than
   # written out, so the remote run cannot part company with the cef choice
-  # above if that choice changes: a bare `github:codebam/viewport` runs this
+  # above if that choice changes: a bare `github:codebam/artery` runs this
   # flake's default package — chromium, since the default moved — and quietly
   # overrides the backend the image was built to use, which is also why the
   # CEF dependencies are CEF's. And neither run is handed the
-  # generated config without `--config`, so `programs.viewport.terminal`
+  # generated config without `--config`, so `programs.artery.terminal`
   # (foot, above) reaches the compositor whichever of the two draws it.
   programs.bash.loginShellInit = ''
     if [ "$(tty)" = /dev/tty1 ]; then
@@ -126,8 +126,8 @@
       # and a failure leaves its reason on a console nobody can scroll back. A
       # VM whose serial port is switched off still has the device and the
       # writes go nowhere, which is the harmless half of this.
-      targets=/var/log/artery.log
-      [ -w /dev/ttyS0 ] && targets="$targets /dev/ttyS0"
+      targets=(/var/log/artery.log)
+      [ -w /dev/ttyS0 ] && targets+=(/dev/ttyS0)
       # Wait for a resolver, because tty1 is here before DHCP is. Ordering the
       # unit after `network-online.target` is what this looked like first and
       # it does nothing: the session on tty1 is started by `autovt@tty1`,
@@ -144,10 +144,16 @@
         ${pkgs.getent}/bin/getent hosts api.github.com > /dev/null 2>&1 && break
         sleep 1
       done
-      {
-        nix run --refresh github:codebam/artery#${config.programs.artery.shellBackend}${lib.optionalString (!config.programs.artery.userConfig) " -- --config ${config.programs.artery.configFile}"} \
-          || ${config.programs.artery.package}/bin/artery${lib.optionalString (!config.programs.artery.userConfig) " --config ${config.programs.artery.configFile}"}
-      } 2>&1 | tee $targets
+      # Fetch and build first, then run: falling back only when `nix build`
+      # fails avoids relaunching a second compositor when a remote build
+      # starts and then exits non-zero.
+      if remote_out=$(nix build --refresh github:codebam/artery#${config.programs.artery.shellBackend} --no-link --print-out-paths); then
+        compositor="$remote_out/bin/artery"
+      else
+        compositor="${config.programs.artery.package}/bin/artery"
+      fi
+      "$compositor"${lib.optionalString (!config.programs.artery.userConfig) " --config ${config.programs.artery.configFile}"} 2>&1 \
+        | tee "''${targets[@]}"
     fi
   '';
 
@@ -223,5 +229,5 @@
   documentation.enable = false;
   documentation.nixos.enable = false;
 
-  system.stateVersion = config.system.nixos.release;
+  system.stateVersion = lib.mkDefault config.system.nixos.release;
 }

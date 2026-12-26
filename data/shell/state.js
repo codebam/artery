@@ -105,9 +105,11 @@ function sanitizeOutboundMessage(message) {
   if (message.type === 'view.opacity_rule') {
     const opacity = Number(message.opacity);
     if (!Number.isFinite(opacity) || opacity < 0) return null;
-    return { ...message, opacity: opacity === 0 ? 0 : opacity };
+    const clamped = Math.max(0, Math.min(1, opacity));
+    return { ...message, opacity: clamped === 0 ? 0 : clamped };
   }
-  if (message.type === 'shell.overlay' && Array.isArray(message.rects)) {
+  if (message.type === 'shell.overlay') {
+    if (!Array.isArray(message.rects)) return null;
     return {
       ...message,
       rects: message.rects.map((r) => sanitizeWireRect(r, 1)).filter(Boolean),
@@ -122,11 +124,21 @@ function sanitizeOutboundMessage(message) {
   return message;
 }
 
+/* Never put an unlock password in a console line: a warn on the wire path
+   would leave the secret in the journal, which outlives the locked session. */
+function redactForLog(message) {
+  if (message && typeof message === 'object' && message.type === 'session.unlock') {
+    return { ...message, password: '[redacted]' };
+  }
+  return message;
+}
+
 function send(message) {
   const safe = sanitizeOutboundMessage(message);
   if (!safe) return;
+  const loggable = redactForLog(safe);
   if (!bridge) {
-    console.warn('not running under viewport:', safe);
+    console.warn('not running under viewport:', loggable);
     return;
   }
   /* The handler is the shell's only way out, and a throwing one — a torn-down
@@ -137,8 +149,26 @@ function send(message) {
   try {
     bridge.postMessage(JSON.stringify(safe));
   } catch (err) {
-    console.warn('viewport bridge send failed:', err, safe);
+    console.warn('viewport bridge send failed:', err, loggable);
   }
+}
+
+/* What an SSID is drawn as: the real name, minus the characters that would
+ * make it lie about itself. Also used to scrub workspace display names.
+ *
+ * An SSID is bytes on the wire and any of these is legal in one — it is the
+ * drawing that lies, not the radio: a neighbour broadcasting a bidi
+ * override draws the trusted name reordered, a zero-width character makes
+ * a spoof compare visually equal to the real one, and a control character
+ * draws as nothing or as a glyph that is not its sound. Stripped for
+ * display only: the name a join is asked for (`send`) keeps its exact
+ * characters, because that is what the compositor matches against the
+ * radio's. Applied wherever an SSID is shown — the picker row, its spoken
+ * name, the passphrase prompt and the bar tooltip — never to the wire. */
+const SSID_SPOOF_RE =
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u200b-\u200d\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\u2800\ufeff]/g;
+function displaySsid(ssid) {
+  return String(ssid ?? '').replace(SSID_SPOOF_RE, '');
 }
 
 /* ------------------------------------------------------------------------
@@ -158,7 +188,7 @@ const workspaceCatalog = new Map(); // number -> display name
  * `ensureWorkspace` because a freshly created workspace reads its
  * `default_name` and `on_created_empty` from here. The rest of the fields are
  * the layout policy the other callers read. */
-const workspaceRules = new Map(); // number -> { output, layout, tiling_mode, gaps, ... }
+const workspaceRules = new Map(); // number -> { output, layout, gaps, ... }
 
 function validWorkspaceId(value) {
   return Number.isInteger(value) && value >= 1 && value <= MAX_WORKSPACE_ID;
@@ -170,6 +200,19 @@ function validWorkspaceId(value) {
  * same reason a rule for a workspace nobody visits starts nothing. */
 let restoringSession = false;
 
+const WORKSPACE_NAME_MAX = 64;
+
+/* Workspace names are drawn in the bar and in extension output, so they get
+ * the same control/bidi scrub as an SSID and a bounded length. */
+function sanitizeWorkspaceName(name) {
+  if (typeof name !== 'string') return '';
+  const stripped = name.replace(SSID_SPOOF_RE, '').trim();
+  if (stripped === '') return '';
+  return stripped.length > WORKSPACE_NAME_MAX
+    ? stripped.slice(0, WORKSPACE_NAME_MAX)
+    : stripped;
+}
+
 function ensureWorkspace(value, name = null) {
   const n = Number(value);
   if (!validWorkspaceId(n)) return null;
@@ -178,15 +221,17 @@ function ensureWorkspace(value, name = null) {
     if (workspaceCatalog.size >= MAX_WORKSPACES) return null;
     workspaceCatalog.set(n, String(n));
   }
-  if (typeof name === 'string' && name.trim() !== '') {
-    workspaceCatalog.set(n, name.trim());
+  const displayName = sanitizeWorkspaceName(name);
+  if (displayName !== '') {
+    workspaceCatalog.set(n, displayName);
   } else if (created) {
     /* Hyprland's `default_name`: only a workspace that did not already have a
        name takes it, because a name from the session file or a command is
        somebody saying what the workspace is. */
     const rule = workspaceRules.get(n);
-    if (typeof rule?.default_name === 'string' && rule.default_name.trim() !== '') {
-      workspaceCatalog.set(n, rule.default_name.trim());
+    const defaultName = sanitizeWorkspaceName(rule?.default_name);
+    if (defaultName !== '') {
+      workspaceCatalog.set(n, defaultName);
     }
   }
   if (created && !restoringSession) {
@@ -265,7 +310,6 @@ const outputs = new Map(); // name -> desktop elements + workspace + barHidden
  * screen starts on the configured workspace and the arrangement it was showing
  * is hosted by nobody; the next save then writes that reset into the file. */
 const rememberedOutputWorkspaces = new Map(); // name -> workspace
-const physicalOutputs = new Map(); // name -> physical head info, including mirrors/off
 /* The film currently set as the wallpaper, or null when there is not one.
  * The media element is per output, but the setting is one value, so it lives
  * here where a desktop created by a later output.layout can be given it. */
@@ -286,8 +330,11 @@ let logoHeld = false;
  * the window entirely and there is nothing to keep in step by hand. */
 const views = new Map();
 // id -> { el, viewport, title, app_id, tag, box, naturalWidth, naturalHeight,
-//         floating, special, specialOutput, specialHidden, overview }
-const workspaces = new Map(); // number -> tiling tree root
+//         floating, special, specialOutput, specialHidden }
+const workspaces = new Map(); // number -> scrolling strip root (horizontal split of columns)
+/* Bumped whenever the tree changes shape. A column drag captures the value it
+ * started with and stops if it no longer matches. */
+let treeGeneration = 0;
 
 /* Which monitor each workspace was last shown on. Nothing in the shell needs
  * it — a workspace goes wherever it is asked for — but `ext-workspace-v1` puts
@@ -299,10 +346,13 @@ const workspaceHomes = new Map(); // number -> output name
 /* Changes made by layout commands. Runtime entries are separate from
  * `workspaceRules` so a config reload changes defaults without erasing choices
  * made in this session; both are resolved by workspace at use sites. */
-const workspaceRuntime = new Map(); // number -> { layout, tiling_mode }
+const workspaceRuntime = new Map(); // number -> { layout }
 let renderingWorkspace = null;
+/* Window ids the current render actually put on screen. Anything not in this
+ * set is reported to the compositor as invisible. */
+let renderedIds = new Set();
 
-/* Floating windows sit outside the tiling tree entirely: they keep their own
+/* Floating windows sit outside the column strip entirely: they keep their own
  * position and size and overlap whatever is tiled underneath. Dialogs land here
  * automatically because tiling them squeezes the window they belong to, and the
  * dialog itself usually cannot be resized to fill the slot it was given.
@@ -334,17 +384,13 @@ function* specialEntries() {
 }
 
 let focusedId = null;
-let selectedContainer = null;
 const selectedIds = new Set();
 
 function clearSelection() {
-  selectedContainer = null;
   selectedIds.clear();
 }
 
 let activeOutput = null;
-/* Direction the next new window splits in, like sway's splith/splitv. */
-let pendingSplit = 'horizontal';
 /* Fullscreen is per workspace, not per session: a workspace lives on one
  * monitor at a time, so two monitors can each have something fullscreen and
  * neither cancels the other. A single global here meant fullscreening on the
@@ -375,48 +421,7 @@ let mprisPlayer = null;
  * or null when nothing has arrived. Only sent while a battery widget is
  * on the bar — lid policy can still run without one. */
 let powerState = null;
-let powerOpen = false;
-/* The wireless radio and the Bluetooth adapter, as the compositor last read
- * them off NetworkManager and BlueZ, and whether either picker is on screen.
- * Both are null until a picker has been opened once: neither daemon is talked
- * to at all until something asks, because a scan is a radio transmitting. */
-let networkState = null;
-let networkOpen = false;
-/* The network the passphrase box is open for, or null when it is not. One at a
- * time — it is a box under one row, not a dialog — and the name is what the
- * answer is sent back with. */
-let networkAsking = null;
-let bluetoothState = null;
-let bluetoothOpen = false;
-/* The settings panel: whether it is on screen, which window had the keyboard
- * before it took it, whether a display change is waiting to be confirmed, and
- * where the last save went (null when there has not been one this opening).
- *
- * The panel keeps no copy of any setting. Everything it draws comes out of
- * `shellConfig` and the outputs map below, so a value it has just sent is not
- * shown until the compositor has echoed it back — see settings.js for why. */
-let settingsOpen = false;
-let settingsRestoreId = null;
-let settingsConfirming = false;
-let settingsSaved = null;
-/* Why the last thing the panel asked for did not happen, in the compositor's
- * words, or null when it has not been refused. It carries the `error` context
- * (`config.save`, `output.configure`, `config.wallpaper`) so the footer can
- * say "Not saved" for a file that was not written and "Not applied" for a
- * change the compositor refused. Kept apart from settingsSaved so a refusal
- * cannot be drawn as the standing "not saved yet" hint — somebody reading
- * that walks away believing the settings are on disk. */
-let settingsSaveError = null;
-/* The last `config` event, whole.
- *
- * Every other consumer of that message pulls out the one field it cares about
- * and lands it somewhere — a CSS custom property, a class on the document, a
- * variable here — which is right for the things that are *applied*. The
- * settings panel needs the opposite: the values as the compositor last stated
- * them, so it can draw a switch in the position it is really in rather than in
- * the position the page happens to have rendered. Reading them back out of the
- * stylesheet would be a parser nobody needs, and would answer with the
- * shell's fallback where the compositor said nothing. */
+/* The last `config` event, whole, as the compositor last stated it. */
 let shellConfig = {};
 /* The clipboard history, as the compositor last sent it, and whether the
  * picker is on screen. The entries are kept whether or not it is open, because
@@ -434,40 +439,19 @@ let notificationCentreOpen = false;
  * compositor, which owns the streams; picker visibility is not activity. */
 let notificationDndManual = false;
 let screencastActive = false;
-/* How the bar's clock is written, from the config file's `clock` block, and
- * the calendar hanging under it. See calendar.js, which owns both — the grid
- * and the module above it have to agree about the locale or the desk is
- * reading a German month under an American date.
- *
- * All three null is the default and the common case: the locale the engine
- * runs under, the hour that locale writes, and the shape the shell ships. A
- * locale here has already been checked against `Intl` — a tag nothing can
- * parse never reaches this. */
-let clockConfig = { locale: null, hour12: null, format: null };
-/* Whether the calendar is on screen, which month it is showing (null is
- * whichever month today is in, so an opened-and-closed calendar always comes
- * back on today rather than where it was left three months ago), the element
- * it hangs from, and the day it was drawn for — a calendar left open overnight
- * would otherwise go on marking yesterday. */
-let calendarOpen = false;
-let calendarMonth = null;
-let calendarAnchor = null;
-let calendarDrawnDay = '';
+/* How the bar's clock is written, from the config file's `clock` block. See
+ * calendar.js. Both null is the default and the common case: the locale the
+ * engine runs under, and the hour that locale writes. A locale here has
+ * already been checked against `Intl` — a tag nothing can parse never reaches
+ * this. */
+let clockConfig = { locale: null, hour12: null };
 let currentMode = 'default';
-/* The layout models the shell implements. Set by the compositor from the
- * config file, and switched at runtime with `shell layout.model`.
- *
- *   tiling     i3-style splits — tiling.js
- *   scrolling  niri's endless strip of columns — scrolling.js
- *   solar      one window in the middle, the rest in orbit — solar.js
- *   matrix     the focused window large, the focus history halving away
- *              beside it — matrix.js
- *   canvas     an unbounded plane per workspace, panned and zoomed —
- *              canvas.js
- *
+/* The built-in layout model: niri's endless strip of columns (scrolling.js).
+ * Set by the compositor from the config file, and switchable per workspace at
+ * runtime with `shell layout.model` (or to a registered layout extension).
  * Extensions append themselves through registerLayout(), after their explicit
  * scripts have loaded and before the compositor replays any windows. */
-const BUILTIN_LAYOUT_MODES = ['tiling', 'scrolling', 'solar', 'matrix', 'canvas'];
+const BUILTIN_LAYOUT_MODES = ['scrolling'];
 const LAYOUT_MODES = [...BUILTIN_LAYOUT_MODES];
 const layoutRegistry = new Map();
 const layoutSources = new Map();
@@ -558,20 +542,18 @@ function registerWidget(name, descriptor) {
   commitExtensionRegistration('widget', name, descriptor, widgetRegistry, widgetLoadGeneration);
 }
 
-/* An extension may declare its options so the settings panel can draw them as
- * real controls. The schema is an array of { key, type, ... } entries; absent
- * is fine (the extension just has no panel controls). A malformed schema is
- * refused at registration so a bad script cannot break the panel later. The
- * shape is shared by every extension family that carries options — wallpaper
- * and widget — so the panel reads them the same way.
+/* An extension may declare its options schema. The schema is an array of
+ * { key, type, ... } entries; absent is fine. A malformed schema is refused at
+ * registration so a bad script cannot break consumers later. The shape is
+ * shared by every extension family that carries options — wallpaper and
+ * widget.
  *
  * The numeric bounds are checked here as well as the key and type: a `NaN`
  * or string `min` made every `<`/`>` comparison false, silently disabling
- * the panel's refusal of out-of-range values, and a `step` of zero or less
- * cannot be stepped by at all. A `default` the entry itself would refuse is
- * a schema contradicting itself, so it is refused here too. `choice`
- * needs its list, and a type the panel does not draw is refused rather
- * than silently never appearing. */
+ * out-of-range checks, and a `step` of zero or less cannot be stepped by at
+ * all. A `default` the entry itself would refuse is a schema contradicting
+ * itself, so it is refused here too. `choice` needs its list, and a type the
+ * schema layer does not understand is refused rather than silently ignored. */
 function validOptionsSchema(options) {
   if (options === undefined) return true;
   if (!Array.isArray(options)) return false;
@@ -653,12 +635,7 @@ function registerNotification(name, descriptor) {
   commitExtensionRegistration('notification', name, descriptor, notificationRegistry, notificationLoadGeneration);
 }
 
-let layoutMode = 'tiling';
-/* How the tiling tree arranges itself: 'manual' is the splits you make, and
- * 'master-stack', 'spiral', 'bsp' and 'grid' derive the shape from which
- * windows are open. Only meaningful while layoutMode is 'tiling' — the
- * scrolling strip is its own model. See dynamic.js. */
-let tilingMode = 'manual';
+let layoutMode = 'scrolling';
 
 /* The animation a switch to this workspace runs, when its rule names one.
    Hyprland's per-workspace `animation`: the named style wins over the motion
@@ -689,12 +666,9 @@ function workspaceRule(n) {
 }
 
 function layoutModeOf(n = renderingWorkspace ?? activeWorkspace()) {
-  return workspaceRuntime.get(n)?.layout ?? workspaceRule(n).layout ?? layoutMode;
-}
-
-function tilingModeOf(n = renderingWorkspace ?? activeWorkspace()) {
-  return workspaceRuntime.get(n)?.tiling_mode
-    ?? workspaceRule(n).tiling_mode ?? tilingMode;
+  const mode = workspaceRuntime.get(n)?.layout
+    ?? workspaceRule(n).layout ?? layoutMode;
+  return mode === 'tiling' ? 'scrolling' : mode;
 }
 
 function setWorkspaceRuntime(n, key, value) {
@@ -742,29 +716,6 @@ let liveGesture = null;
  * class that turns the columns' transitions off has to be re-applied from
  * state rather than left on the element the mousedown happened to be on. */
 let columnDragWorkspace = null;
-/* The overview: every workspace at once, scaled down. Windows are drawn shrunk
- * by the compositor rather than resized, so no client is asked to relayout
- * itself into a thumbnail — which many would refuse anyway, having a minimum
- * size larger than one. */
-let overviewActive = false;
-/* What the overview does to a window — the scale it is drawn at, so
- * reportGeometry can undo it, and the thumbnail bounding it, so the clip comes
- * from that rather than from the whole output — lives on the window's own
- * record as `view.overview`, set by renderOverview and cleared by
- * clearOverviewState(). It was two Maps keyed by view id, which worked but had
- * to be kept in step with the view list by hand at three separate sites. */
-
-/* Thumbnails by workspace, so a drag can find what it was released over. This
- * one stays a Map: it is keyed by workspace, not by window, so there is no view
- * record for it to live on. */
-const overviewThumbs = new Map(); // workspace -> thumbnail element
-
-/* Forget every window's overview state. Called when the overview closes and at
- * the top of each relayout that rebuilds it. */
-function clearOverviewState() {
-  for (const view of views.values()) view.overview = null;
-  overviewThumbs.clear();
-}
 
 const outputsEl = document.getElementById('outputs');
 
@@ -793,8 +744,8 @@ const overlays = new Map();
    is on screen only while Mod4 is held — and Mod4 is the modifier every window
    gesture is on, so a bar that took the pointer took every Mod4+click and
    Mod4+drag in the strip it floats over. A window dragged up under it could
-   not be focused, moved or resized again, and the click panned the canvas
-   instead, because the compositor read it as a click on the desktop. Nothing
+   not be focused, moved or resized again, because the compositor read it
+   as a click on the desktop. Nothing
    is lost by declining: while the bar is visible Mod4 is down, and the
    compositor keeps those clicks for the gesture rather than forwarding them
    here.
@@ -841,12 +792,12 @@ function overlayRect(el, { passthrough = false, blur = false, keepFocus = false 
     y: snapped.y,
     width: snapped.width,
     height: snapped.height,
-    passthrough,
-    keep_focus: keepFocus,
+    passthrough: Boolean(passthrough),
+    keep_focus: Boolean(keepFocus),
     /* The compositor blurs the windows behind this rectangle before drawing
        the page's own pixels over it — the shell's half of
        `ext-background-effect-v1`, which a page cannot ask for itself. */
-    blur,
+    blur: Boolean(blur),
   };
 }
 
@@ -867,24 +818,6 @@ function sendOverlays() {
   send({ type: 'shell.overlay', rects: [...overlays.values()].flat() });
 }
 
-/* What an SSID is drawn as: the real name, minus the characters that would
- * make it lie about itself.
- *
- * An SSID is bytes on the wire and any of these is legal in one — it is the
- * drawing that lies, not the radio: a neighbour broadcasting a bidi
- * override draws the trusted name reordered, a zero-width character makes
- * a spoof compare visually equal to the real one, and a control character
- * draws as nothing or as a glyph that is not its sound. Stripped for
- * display only: the name a join is asked for (`send`) keeps its exact
- * characters, because that is what the compositor matches against the
- * radio's. Applied wherever an SSID is shown — the picker row, its spoken
- * name, the passphrase prompt and the bar tooltip — never to the wire. */
-const SSID_SPOOF_RE =
-  /[\u0000-\u001f\u007f-\u009f\u200b-\u200d\u202a-\u202e\u2066-\u2069\ufeff]/g;
-function displaySsid(ssid) {
-  return String(ssid ?? '').replace(SSID_SPOOF_RE, '');
-}
-
 /* Everything a departing monitor left in the map.
  *
  * The per-output rectangles are keyed `kind:name` — `notifications:DP-1`,
@@ -902,22 +835,16 @@ function displaySsid(ssid) {
 function dropOverlaysForOutput(name) {
   let changed = false;
   for (const key of [...overlays.keys()]) {
-    if (key.endsWith(`:${name}`) && overlays.delete(key)) changed = true;
+    const sep = key.indexOf(':');
+    if (sep !== -1 && key.slice(sep + 1) === name && overlays.delete(key)) changed = true;
   }
   if (changed) sendOverlays();
 }
 const screencastEl = document.getElementById('screencast');
-const anrEl = document.getElementById('anr');
 const trayMenuEl = document.getElementById('tray-menu');
 const clipboardEl = document.getElementById('clipboard');
 const launcherEl = document.getElementById('launcher');
 const notificationCentreEl = document.getElementById('notification-centre');
-const powerEl = document.getElementById('power-picker');
-const networkEl = document.getElementById('network-picker');
-const bluetoothEl = document.getElementById('bluetooth-picker');
-const calendarEl = document.getElementById('calendar');
-const settingsEl = document.getElementById('settings');
-const oskEl = document.getElementById('osk');
 const lockEl = document.getElementById('lock');
 const desktopTemplate = document.getElementById('desktop-template');
 const windowTemplate = document.getElementById('window-template');

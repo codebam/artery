@@ -1,0 +1,253 @@
+/// SPDX-License-Identifier: MIT
+/// Deterministic malformed/boundary JSON corpora and fast-path equivalence
+/// checks for `parse`, `parse_str`, and `decode_view_layout`.
+namespace artery_ipc
+
+priv fn fuzz_repeat(chunk: str, count: u64) -> str {
+    if count == 0 || chunk.is_empty() { return "" }
+    let doubled: str = chunk.clone()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk.len() * count)
+    let rem: u64 = count
+    while rem > 0 {
+        if (rem & 1u64) == 1u64 {
+            b.push_str(doubled)
+        }
+        rem = rem >> 1u64
+        if rem > 0 {
+            let next: str = doubled.clone()
+            next.push(doubled)
+            doubled = next
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn fuzz_equiv_bytes(bytes: [u8]) -> Result<Request, ParseError> {
+    let full: Result<Request, ParseError> = parse(bytes)
+    let fast: Option<ViewLayout> = decode_view_layout(bytes)
+    if fast is .Some(layout) {
+        assert full == .Ok(.ViewLayout(layout))
+    }
+    full
+}
+
+priv fn fuzz_equiv_str(text: str) -> Result<Request, ParseError> {
+    let full: Result<Request, ParseError> = parse_str(text)
+    let raw: Result<Request, ParseError> = parse(text)
+    assert full == raw
+    let fast: Option<ViewLayout> = decode_view_layout(text)
+    if fast is .Some(layout) {
+        assert full == .Ok(.ViewLayout(layout))
+    }
+    full
+}
+
+test "parse_fuzz_decode_view_layout_baseline_fast_path" {
+    let raw: str = r#"{"type":"view.layout","id":5,"x":1,"y":2,"width":640,"height":480,"scale":0.5,"clip":{"width":320,"height":240},"floating":true,"square":false}"#
+    assert decode_view_layout(raw) is .Some(_)
+    let res: Result<Request, ParseError> = fuzz_equiv_str(raw)
+    let .Ok(.ViewLayout(parsed)) = res else { assert false; return }
+    let .Some(fast) = decode_view_layout(raw) else { assert false; return }
+    assert parsed == fast
+    assert parsed.id == 5
+    assert parsed.scale == .Some(0.5)
+    assert parsed.floating
+    assert !parsed.square
+}
+
+test "parse_fuzz_decode_view_layout_unicode_escapes" {
+    let escaped_tag: str = r#"{"type":"view.la\u0079out","id":3,"width":800}"#
+    assert decode_view_layout(escaped_tag) == .None
+    assert fuzz_equiv_str(escaped_tag) is .Ok(.ViewLayout(_))
+
+    let escaped_tag_ws: str = r#"{"type": "view.la\u0079out", "id": 3, "width": 800}"#
+    assert decode_view_layout(escaped_tag_ws) == .None
+    assert fuzz_equiv_str(escaped_tag_ws) is .Ok(.ViewLayout(_))
+
+    let escaped_first: str = r#"{"type":"\u0076iew.layout","id":3,"width":800}"#
+    assert decode_view_layout(escaped_first) == .None
+    assert fuzz_equiv_str(escaped_first) is .Ok(.ViewLayout(_))
+
+    let corpus: [str; 4] = [
+        r#"{"type":"view.layout","id":3,"\u0078":5}"#,
+        r#"{"type":"view.layout","id":3,"clip":{"w\u0069dth":4}}"#,
+        r#"{"type":"view.layout","id":3,"\u0069d":4}"#,
+        r#"{"type":"view.layout","id":3,"width":800,"bad":"\u00e9"}"#,
+    ]
+    for i in 0..4 {
+        let res: Result<Request, ParseError> = fuzz_equiv_str(corpus[i])
+        let _ = res
+    }
+}
+
+test "parse_fuzz_decode_view_layout_whitespace" {
+    let compact: str = r#"{"type":"view.layout","id":1,"width":800}"#
+    let leading_trailing: str = "  {\"type\":\"view.layout\",\"id\":1,\"width\":800}  "
+    let spaced: str = "{\n\t\"type\" : \"view.layout\" ,\r\n\t\"id\" : 1 ,\n\t\"width\" : 800 ,\n\t\"floating\" : true\n}"
+    let samples: [str; 3] = [compact, leading_trailing, spaced]
+    for i in 0..3 {
+        assert decode_view_layout(samples[i]) is .Some(_)
+        assert fuzz_equiv_str(samples[i]) is .Ok(.ViewLayout(_))
+    }
+}
+
+test "parse_fuzz_decode_view_layout_trailing_bytes" {
+    let valid: str = r#"{"type":"view.layout","id":1,"width":800}"#
+    let trailing_garbage: str = "${valid} x"
+    assert decode_view_layout(trailing_garbage) == .None
+    assert fuzz_equiv_str(trailing_garbage) is .Err(.Malformed { .. })
+
+    let trailing_bytes: [str; 6] = [
+        "${valid}x",
+        "${valid}]",
+        "${valid}{}",
+        "${valid}null",
+        "${valid}0",
+        "${valid}  x",
+    ]
+    for i in 0..6 {
+        assert decode_view_layout(trailing_bytes[i]) == .None
+        let res: Result<Request, ParseError> = fuzz_equiv_str(trailing_bytes[i])
+        assert res is .Err(.Malformed { .. })
+    }
+
+    let only_space: str = "${valid} "
+    assert decode_view_layout(only_space) is .Some(_)
+    assert fuzz_equiv_str(only_space) is .Ok(.ViewLayout(_))
+}
+
+test "parse_fuzz_decode_view_layout_non_utf8" {
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    b1.push_str("{\"type\":\"view.layout\",\"id\":1}")
+    b1.push_byte(0xFFu8)
+    let bytes1: [u8] = b1.view_of()
+    assert decode_view_layout(bytes1) == .None
+    assert fuzz_equiv_bytes(bytes1) is .Err(.Malformed { .. })
+
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    b2.push_byte(0xFFu8)
+    b2.push_str("{\"type\":\"view.layout\",\"id\":1}")
+    let bytes2: [u8] = b2.view_of()
+    assert decode_view_layout(bytes2) == .None
+    assert fuzz_equiv_bytes(bytes2) is .Err(.Malformed { .. })
+
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+    b3.push_str("{\"type\":\"view.layout\",\"id\":1,\"")
+    b3.push_bytes([0xC0u8, 0xAFu8])
+    b3.push_str("\":2}")
+    let bytes3: [u8] = b3.view_of()
+    assert decode_view_layout(bytes3) == .None
+    assert fuzz_equiv_bytes(bytes3) is .Err(.Malformed { .. })
+
+    let b4: std.bytes.Bytes = std.bytes.Bytes.new()
+    b4.push_str("{\"type\":\"view.layout\",\"id\":1,\"")
+    b4.push_byte(0x80u8)
+    b4.push_str("\":2}")
+    let bytes4: [u8] = b4.view_of()
+    assert decode_view_layout(bytes4) == .None
+    assert fuzz_equiv_bytes(bytes4) is .Err(.Malformed { .. })
+
+    let b5: std.bytes.Bytes = std.bytes.Bytes.new()
+    b5.push_str("{\"type\":\"view.layout\",\"id\":1,\"")
+    b5.push_bytes([0xEDu8, 0xA0u8, 0x80u8])
+    b5.push_str("\":2}")
+    let bytes5: [u8] = b5.view_of()
+    assert decode_view_layout(bytes5) == .None
+    assert fuzz_equiv_bytes(bytes5) is .Err(.Malformed { .. })
+
+    let b6: std.bytes.Bytes = std.bytes.Bytes.new()
+    b6.push_str("{\"type\":\"view.layout\",\"id\":1}")
+    b6.push_bytes([0xE2u8, 0x82u8])
+    let bytes6: [u8] = b6.view_of()
+    assert decode_view_layout(bytes6) == .None
+    assert fuzz_equiv_bytes(bytes6) is .Err(.Malformed { .. })
+}
+
+test "parse_fuzz_decode_view_layout_truncated_frames" {
+    let line: str = r#"{"type":"view.layout","id":9,"x":1,"y":2,"width":300,"height":200,"scale":0.5}"#
+    for cut in 0..line.len() {
+        let piece: str = line[0..cut].clone()
+        assert decode_view_layout(piece) == .None
+        let res: Result<Request, ParseError> = fuzz_equiv_str(piece)
+        assert res is .Err(.Malformed { .. })
+    }
+    assert fuzz_equiv_str(line) is .Ok(.ViewLayout(_))
+}
+
+test "parse_fuzz_decode_view_layout_control_chars" {
+    let allowed: str = "{\r\n\t \"type\" : \"view.layout\",\n\t \"id\" : 1 }"
+    assert decode_view_layout(allowed) is .Some(_)
+    assert fuzz_equiv_str(allowed) is .Ok(.ViewLayout(_))
+
+    let b_ctl: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_ctl.push_str("{\"type\":\"view.layout\",\"id\":1,\"")
+    b_ctl.push_byte(0x01u8)
+    b_ctl.push_str("\":2}")
+    let bytes_ctl: [u8] = b_ctl.view_of()
+    assert decode_view_layout(bytes_ctl) == .None
+    assert fuzz_equiv_bytes(bytes_ctl) is .Err(.Malformed { .. })
+
+    let b_nul: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_nul.push_str("{\"type\":\"view.layout\",\"id\":1")
+    b_nul.push_byte(0x00u8)
+    b_nul.push_str("}")
+    let bytes_nul: [u8] = b_nul.view_of()
+    assert decode_view_layout(bytes_nul) == .None
+    assert fuzz_equiv_bytes(bytes_nul) is .Err(.Malformed { .. })
+
+    let b_vt: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_vt.push_str("{\"type\":\"view.layout\",")
+    b_vt.push_byte(0x0Bu8)
+    b_vt.push_str("\"id\":1}")
+    let bytes_vt: [u8] = b_vt.view_of()
+    assert decode_view_layout(bytes_vt) == .None
+    assert fuzz_equiv_bytes(bytes_vt) is .Err(.Malformed { .. })
+
+    let b_nl: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_nl.push_str("{\"type\":\"view.layout\",\"id\":1,\"a")
+    b_nl.push_byte(0x0Au8)
+    b_nl.push_str("b\":2}")
+    let bytes_nl: [u8] = b_nl.view_of()
+    assert decode_view_layout(bytes_nl) == .None
+    assert fuzz_equiv_bytes(bytes_nl) is .Err(.Malformed { .. })
+
+    let b_del: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_del.push_str("{\"type\":\"view.layout\",\"id\":1}")
+    b_del.push_byte(0x7Fu8)
+    let bytes_del: [u8] = b_del.view_of()
+    assert decode_view_layout(bytes_del) == .None
+    assert fuzz_equiv_bytes(bytes_del) is .Err(.Malformed { .. })
+
+    let escaped_ctl: str = r#"{"type":"view.layout","id":1,"\u0001":2}"#
+    let _ = fuzz_equiv_str(escaped_ctl)
+}
+
+test "parse_fuzz_decode_view_layout_duplicate_keys" {
+    let dup_x: str = r#"{"type":"view.layout","id":1,"x":1,"x":2}"#
+    assert decode_view_layout(dup_x) == .None
+    assert fuzz_equiv_str(dup_x) is .Err(.Malformed { .. })
+
+    let dup_id: str = r#"{"type":"view.layout","id":1,"id":2}"#
+    assert decode_view_layout(dup_id) == .None
+    assert fuzz_equiv_str(dup_id) is .Err(.Malformed { .. })
+
+    let dup_tag_same: str = r#"{"type":"view.layout","type":"view.layout","id":1}"#
+    let r1: Result<Request, ParseError> = fuzz_equiv_str(dup_tag_same)
+    assert r1 is .Err(.Malformed { .. })
+
+    let dup_tag_diff: str = r#"{"type":"view.layout","type":"quit"}"#
+    let r2: Result<Request, ParseError> = fuzz_equiv_str(dup_tag_diff)
+    assert r2 is .Err(.Malformed { .. })
+}
+
+test "parse_fuzz_decode_view_layout_deep_nesting" {
+    let depths: [u64; 11] = [1, 2, 8, 16, 31, 32, 33, 64, 128, 256, 512]
+    for i in 0..11 {
+        let d: u64 = depths[i]
+        let nested: str = "${fuzz_repeat("[", d)}1${fuzz_repeat("]", d)}"
+        let doc: str = "{\"type\":\"view.layout\",\"id\":1,\"x\":${nested}}"
+        assert decode_view_layout(doc) == .None
+        let res: Result<Request, ParseError> = fuzz_equiv_str(doc)
+        assert res is .Err(_)
+    }
+}

@@ -9,7 +9,7 @@ pub const FOURCC_XRGB8888: u32 = 0x3432_5258u32
 pub const FOURCC_ABGR8888: u32 = 0x3432_4241u32
 pub const FOURCC_XBGR8888: u32 = 0x3432_4258u32
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name, std.FromName)
 pub enum DmabufError {
     AlreadyUsed
     InvalidPlaneIdx
@@ -55,6 +55,12 @@ pub fn Dmabuf.validate(d: Dmabuf) fails { DmabufError } {
         let p = d.planes[i]
         if p.fd < 0i32 || p.stride == 0u32 {
             fail .InvalidBuffer
+        }
+        if i == 0u64
+           && (d.fourcc == FOURCC_ARGB8888 || d.fourcc == FOURCC_XRGB8888
+               || d.fourcc == FOURCC_ABGR8888 || d.fourcc == FOURCC_XBGR8888)
+           && p.stride.to_u64() < d.width.to_u64() * 4u64 {
+            fail .OutOfBounds
         }
         // Check offset + stride * height does not overflow u32.
         let row_bytes = p.stride.to_u64()
@@ -196,7 +202,7 @@ pub fn DmabufManager.new(main_device: u64) -> DmabufManager {
 
 pub fn DmabufManager.is_format_supported(m: DmabufManager, fourcc: u32, modifier: u64) -> bool {
     for fm in m.supported_formats {
-        if fm.fourcc == fourcc && (fm.modifier == modifier || modifier == MOD_INVALID) {
+        if fm.fourcc == fourcc && fm.modifier == modifier {
             return true
         }
     }
@@ -213,6 +219,7 @@ pub fn DmabufManager.add_format(mut m: DmabufManager, fourcc: u32, modifier: u64
 pub fn DmabufManager.ensure_format(mut m: DmabufManager, fourcc: u32, modifier: u64) {
     if !m.is_format_supported(fourcc, modifier) {
         m.supported_formats.push(FormatModifier { fourcc, modifier })
+        m.feedback = DmabufFeedback.build_default(m.main_device, m.supported_formats.view_of())
     }
 }
 
@@ -221,16 +228,21 @@ pub fn DmabufManager.get_buffer_view(m: DmabufManager, buf_obj_id: u64) -> Optio
 }
 
 priv fn close_params_fds(bp: BufferParams) needs { vein.VeinSys } {
+    let closed: Vec<i32> = []
     for i in 0..MAX_PLANES {
-        if bp.has_plane[i] && bp.planes[i].fd >= 0i32 {
-            vein.VeinSys.wl_close_fd(bp.planes[i].fd)
+        let fd = bp.planes[i].fd
+        if bp.has_plane[i] && fd >= 0i32 && !closed.contains(fd) {
+            closed.push(fd)
+            vein.VeinSys.wl_close_fd(fd)
         }
     }
 }
 
 priv fn close_dmabuf_fds(db: Dmabuf) needs { vein.VeinSys } {
+    let closed: Vec<i32> = []
     for p in db.planes {
-        if p.fd >= 0i32 {
+        if p.fd >= 0i32 && !closed.contains(p.fd) {
+            closed.push(p.fd)
             vein.VeinSys.wl_close_fd(p.fd)
         }
     }
@@ -309,8 +321,12 @@ pub fn DmabufManager.handle_request(mut m: DmabufManager, ev: vein.wl.WlEvent, t
         } else if r.opcode == vein.proto.REQ_ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK
                || r.opcode == vein.proto.REQ_ZWP_LINUX_DMABUF_V1_GET_SURFACE_FEEDBACK {
             let fb_obj_id = r.new_obj_id
-            if fb_obj_id != 0u64 && table_fd >= 0i32 {
-                m.feedback.send_to(fb_obj_id, table_fd)
+            if fb_obj_id != 0u64 {
+                if table_fd >= 0i32 {
+                    m.feedback.send_to(fb_obj_id, table_fd)
+                } else {
+                    vein.wl.post_event(fb_obj_id, vein.proto.EV_ZWP_LINUX_DMABUF_FEEDBACK_V1_DONE, [], [])
+                }
             }
             return true
         } else if r.opcode == vein.proto.REQ_ZWP_LINUX_DMABUF_V1_DESTROY {
@@ -327,6 +343,9 @@ pub fn DmabufManager.handle_request(mut m: DmabufManager, ev: vein.wl.WlEvent, t
             return true
         } else if r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_ADD {
             if r.arg_count < 6u32 {
+                if r.arg_count >= 1u32 && r.args[0].fd >= 0i32 {
+                    vein.VeinSys.wl_close_fd(r.args[0].fd)
+                }
                 return true
             }
             let fd = r.args[0].fd
@@ -374,6 +393,14 @@ pub fn DmabufManager.handle_request(mut m: DmabufManager, ev: vein.wl.WlEvent, t
             }
             return true
         } else if r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE {
+            if vein.VeinSys.wl_obj_version(r.obj_id) < 5u32 || r.arg_count < 1u32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "set_sampling_device requires zwp_linux_buffer_params_v1 version 5",
+                )
+                return true
+            }
             let .Some(bp) = m.params.remove(r.obj_id) else {
                 vein.wl.post_error(
                     r.obj_id,
@@ -399,6 +426,14 @@ pub fn DmabufManager.handle_request(mut m: DmabufManager, ev: vein.wl.WlEvent, t
                || r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED {
             let is_immed = r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED
             let base: u64 = if is_immed { 1u64 } else { 0u64 }
+            if r.arg_count < (base + 4u64).to_u32() {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_METHOD,
+                    "create request missing required arguments",
+                )
+                return true
+            }
             let width = r.args[base].i
             let height = r.args[base + 1u64].i
             let fourcc = r.args[base + 2u64].u
@@ -496,4 +531,55 @@ priv fn decode_u64_le(b: [u8]) -> u64 {
         out |= b[i].to_u64() << (i * 8u64)
     }
     out
+}
+
+test "dmabuf validate rejects undersized stride for packed 32bpp formats" {
+    for fourcc in [FOURCC_ARGB8888, FOURCC_XRGB8888, FOURCC_ABGR8888, FOURCC_XBGR8888] {
+        let planes: Vec<Plane> = [Plane.new(3i32, 0u32, 15u32)]
+        let bad = Dmabuf {
+            id: 1u64,
+            client_id: 1u64,
+            width: 4i32,
+            height: 4i32,
+            fourcc: fourcc,
+            modifier: MOD_LINEAR,
+            flags: 0u32,
+            planes: move planes,
+            y_inverted: false,
+        }
+        let failed = try {
+            bad.validate()?
+            false
+        } catch {
+            DmabufError.OutOfBounds => true,
+            DmabufError.InvalidBuffer => true,
+            _ => ?,
+        }
+        assert failed
+
+        let good_planes: Vec<Plane> = [Plane.new(3i32, 0u32, 16u32)]
+        let good = Dmabuf { planes: move good_planes, ..bad }
+        good.validate()?
+    }
+}
+
+test "dmabuf is_format_supported rejects MOD_INVALID wildcard unless registered" {
+    let m = DmabufManager.new(0x0000_00E2_8000_0000u64)
+    assert m.is_format_supported(FOURCC_ARGB8888, MOD_LINEAR)
+    assert !m.is_format_supported(FOURCC_ARGB8888, MOD_INVALID)
+    assert !m.is_format_supported(FOURCC_ARGB8888, 0x1234u64)
+    m.ensure_format(FOURCC_ARGB8888, MOD_INVALID)
+    assert m.is_format_supported(FOURCC_ARGB8888, MOD_INVALID)
+}
+
+test "dmabuf ensure_format keeps feedback table synchronized" {
+    let m = DmabufManager.new(0x0000_00E2_8000_0000u64)
+    let initial_len = m.feedback.table.len()
+    assert initial_len == m.supported_formats.len()
+    m.ensure_format(FOURCC_ARGB8888, 0x0102_0304_0506_0708u64)
+    assert m.supported_formats.len() == initial_len + 1u64
+    assert m.feedback.table.len() == m.supported_formats.len()
+    assert m.feedback.table[initial_len].modifier == 0x0102_0304_0506_0708u64
+    m.ensure_format(FOURCC_ARGB8888, 0x0102_0304_0506_0708u64)
+    assert m.feedback.table.len() == initial_len + 1u64
 }

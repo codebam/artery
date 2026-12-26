@@ -82,19 +82,24 @@ if ! command -v Xwayland >/dev/null 2>&1; then
 fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 watcher_pid=
 client_pid=
+cleanup_done=
 
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	for pid in "$client_pid" "$watcher_pid" "$viewport_pid"; do
 		[ -n "$pid" ] && kill "$pid" 2>/dev/null
 	done
 	wait 2>/dev/null
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 if [ -z "$ft_client" ]; then
 	if ! command -v wayland-scanner >/dev/null 2>&1; then
@@ -182,6 +187,21 @@ case_met() {
 	return 0
 }
 
+# Waits for the foreign-toplevel watcher to finish its opening Wayland
+# roundtrip: the manager is bound and listening by then, which is what this
+# suite needs before anything maps. Watch mode prints nothing on stdout until
+# a toplevel appears, so WAYLAND_DEBUG is what makes that roundtrip
+# observable; bounded rather than a fixed sleep the bind might outlast.
+await_watcher() {
+	local pid=$1 debug=$2
+	for _ in $(seq 1 100); do
+		grep -qE 'wl_callback[#@][0-9]+\.done\(' "$debug" 2>/dev/null && return 0
+		kill -0 "$pid" 2>/dev/null || return 1
+		sleep 0.05
+	done
+	return 1
+}
+
 # One phase: a compositor of its own, the watcher started before anything
 # maps, and the X client in $1's shape. The watcher must publish $2 after the
 # request, having published $3 first (the state the window started in) and
@@ -212,11 +232,21 @@ run_case() {
 		return 1
 	fi
 
-	WAYLAND_DISPLAY=$wd "$ft_client" watch >"$watch" 2>&1 &
+	WAYLAND_DEBUG=1 WAYLAND_DISPLAY=$wd "$ft_client" watch \
+		>"$watch" 2>"$workdir/watch-debug-$mode.log" &
 	watcher_pid=$!
-	# The watcher prints nothing until a toplevel exists; the bind only needs
-	# a moment before the window maps, which is the wait below.
-	sleep 0.5
+	# The watcher prints nothing until a toplevel exists; wait for its
+	# opening roundtrip (the manager is bound by then) before the client
+	# maps.
+	if ! await_watcher "$watcher_pid" "$workdir/watch-debug-$mode.log"; then
+		echo "FAIL [$mode]: the foreign-toplevel watcher never bound its manager" >&2
+		cat "$workdir/watch-debug-$mode.log" >&2
+		kill "$watcher_pid" "$viewport_pid" 2>/dev/null
+		wait 2>/dev/null
+		watcher_pid=
+		viewport_pid=
+		return 1
+	fi
 
 	DISPLAY=$display "$client" "$mode" >"$clog" 2>&1 &
 	client_pid=$!
@@ -297,9 +327,18 @@ run_minimize_case() {
 		return 1
 	fi
 
-	WAYLAND_DISPLAY=$wd "$ft_client" watch >"$watch" 2>&1 &
+	WAYLAND_DEBUG=1 WAYLAND_DISPLAY=$wd "$ft_client" watch \
+		>"$watch" 2>"$workdir/watch-debug-$mode.log" &
 	watcher_pid=$!
-	sleep 0.5
+	if ! await_watcher "$watcher_pid" "$workdir/watch-debug-$mode.log"; then
+		echo "FAIL [$mode]: the foreign-toplevel watcher never bound its manager" >&2
+		cat "$workdir/watch-debug-$mode.log" >&2
+		kill "$watcher_pid" "$viewport_pid" 2>/dev/null
+		wait 2>/dev/null
+		watcher_pid=
+		viewport_pid=
+		return 1
+	fi
 
 	DISPLAY=$display "$client" "$mode" >"$clog" 2>&1 &
 	client_pid=$!

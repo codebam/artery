@@ -1,0 +1,135 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for runtime_dbus NetworkManager SSID decoding and IPC handler fail-closed paths.
+namespace artery.tests
+
+priv fn net_new_rt() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-net-ipc-test",
+        space: vein.desktop.Space.new(),
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1280u32,
+        fb_height: 720u32,
+    }
+}
+
+priv fn net_drop_rt(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+test "network ipc: decode_ssid_bytes handles empty, 32-byte max, oversized drain, and non-array" {
+    let empty = artery_dbus.TlvEncoder.new()
+    empty.push_empty_array("y")
+    let empty_dec = artery_dbus.TlvDecoder.new(empty.buf.view_of().to_vec())
+    assert artery.runtime_dbus.decode_ssid_bytes(mut empty_dec) == ""
+    assert empty_dec.remaining() == 0u64
+
+    let exact = artery_dbus.TlvEncoder.new()
+    let exact_bytes = std.bytes.of_str("0123456789abcdefghijklmnopqrstuv")
+    assert exact_bytes.len() == 32u64
+    exact.push_byte_array(exact_bytes.view_of())
+    let exact_dec = artery_dbus.TlvDecoder.new(exact.buf.view_of().to_vec())
+    assert artery.runtime_dbus.decode_ssid_bytes(mut exact_dec) == "0123456789abcdefghijklmnopqrstuv"
+    assert exact_dec.remaining() == 0u64
+
+    let long = artery_dbus.TlvEncoder.new()
+    let long_bytes = std.bytes.of_str("0123456789abcdefghijklmnopqrstuvWXYZ")
+    assert long_bytes.len() == 36u64
+    long.push_byte_array(long_bytes.view_of())
+    let long_dec = artery_dbus.TlvDecoder.new(long.buf.view_of().to_vec())
+    let truncated = artery.runtime_dbus.decode_ssid_bytes(mut long_dec)
+    assert truncated == "0123456789abcdefghijklmnopqrstuv"
+    assert truncated.len() == 32u64
+    // Bytes past the 32-byte SSID cap must be drained so the caller's cursor stays aligned.
+    assert long_dec.remaining() == 0u64
+
+    let non_arr = artery_dbus.TlvEncoder.new()
+    non_arr.push_str("not-an-array")
+    let non_dec = artery_dbus.TlvDecoder.new(non_arr.buf.view_of().to_vec())
+    assert artery.runtime_dbus.decode_ssid_bytes(mut non_dec) == ""
+    assert non_dec.remaining() > 0u64
+
+    let bad_utf8 = artery_dbus.TlvEncoder.new()
+    let bad_bytes: Vec<u8> = [0xffu8, 0xfeu8]
+    bad_utf8.push_byte_array(bad_bytes.view_of())
+    let bad_dec = artery_dbus.TlvDecoder.new(bad_utf8.buf.view_of().to_vec())
+    // Non-UTF-8 SSID bytes decode lossily (U+FFFD replacement) rather than being dropped.
+    assert artery.runtime_dbus.decode_ssid_bytes(mut bad_dec) != ""
+    assert bad_dec.remaining() == 0u64
+}
+
+test "network ipc: scan with sys_conn == .None broadcasts unavailable update" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery_dbus.ArteryDbusSys } {
+        let rt = net_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+
+        artery.runtime_dbus.handle_network_scan(mut rt, mut state, true)
+        let lines = take_client_lines(mut state, client)
+        assert lines.len() == 1u64
+        assert lines[0].contains("\"type\":\"network.update\"")
+        assert lines[0].contains("\"available\":false")
+        assert lines[0].contains("\"wireless\":false")
+        assert lines[0].contains("\"enabled\":false")
+        assert lines[0].contains("\"scanning\":false")
+        assert lines[0].contains("\"state\":\"disconnected\"")
+        assert lines[0].contains("\"wired\":false")
+        assert lines[0].contains("\"access_points\":[]")
+        assert rt.dbus_state.nm_wifi_device == ""
+        assert !rt.dbus_state.nm_scanning
+
+        // A second rescan request with no system bus emits the same unavailable snapshot.
+        artery.runtime_dbus.handle_network_scan(mut rt, mut state, false)
+        let again = take_client_lines(mut state, client)
+        assert again.len() == 1u64
+        assert again[0] == lines[0]
+
+        net_drop_rt(move rt)
+    }
+}
+
+test "network ipc: connect rejects invalid SSID/passphrase and errors when sys_conn == .None" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery_dbus.ArteryDbusSys } {
+        let rt = net_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+
+        artery.runtime_dbus.handle_network_connect(mut rt, mut state, client, "", "")
+        let empty_err = take_client_lines(mut state, client)
+        assert empty_err.len() == 1u64
+        assert empty_err[0].contains("\"type\":\"error\"")
+        assert empty_err[0].contains("\"context\":\"network.connect\"")
+        assert empty_err[0].contains("SSID must not be empty")
+
+        artery.runtime_dbus.handle_network_connect(mut rt, mut state, client, "123456789012345678901234567890123", "secret")
+        let long_err = take_client_lines(mut state, client)
+        assert long_err.len() == 1u64
+        assert long_err[0].contains("\"type\":\"error\"")
+        assert long_err[0].contains("\"context\":\"network.connect\"")
+        assert long_err[0].contains("SSID exceeds 32 bytes")
+
+        // Weak WPA-PSK passphrase is refused with a contextual IPC error before touching D-Bus.
+        artery.runtime_dbus.handle_network_connect(mut rt, mut state, client, "HomeWiFi", "short")
+        let pass_err = take_client_lines(mut state, client)
+        assert pass_err.len() == 1u64
+        assert pass_err[0].contains("\"type\":\"error\"")
+        assert pass_err[0].contains("\"context\":\"network.connect\"")
+
+        // Valid SSID and passphrase reach the sys_conn check and report system D-Bus unavailability.
+        artery.runtime_dbus.handle_network_connect(mut rt, mut state, client, "HomeWiFi", "secret123")
+        let conn_err = take_client_lines(mut state, client)
+        assert conn_err.len() == 1u64
+        assert conn_err[0].contains("\"type\":\"error\"")
+        assert conn_err[0].contains("\"context\":\"network.connect\"")
+        assert conn_err[0].contains("system D-Bus is unavailable")
+        assert rt.dbus_state.nm_wifi_device == ""
+
+        net_drop_rt(move rt)
+    }
+}

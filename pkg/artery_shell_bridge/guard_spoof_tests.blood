@@ -1,0 +1,326 @@
+/// SPDX-License-Identifier: MIT
+///
+/// FrameGuard / DocumentGuard / LoadGate spoofing and eviction tests.
+namespace artery.bridge;
+
+test "guard spoof: events_allowed fails closed when main_url is None" {
+    let g = FrameGuard.new()
+    assert g.main_url == .None
+    assert !g.events_allowed()
+    assert !g.url_allows()
+
+    assert g.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert g.events_allowed()
+    assert g.url_allows()
+
+    g.forget_url()
+    assert g.main_url == .None
+    assert !g.events_allowed()
+    assert !g.url_allows()
+
+    assert g.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"https://evil.example/\"}}}}")
+    assert !g.events_allowed()
+    assert !g.url_allows()
+
+    // Missing url is coerced to "" which is disallowed.
+    assert g.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\"}}}}")
+    assert g.main_url == .Some("")
+    assert !g.events_allowed()
+
+    let doc = DocumentGuard.new()
+    assert !doc.guard.events_allowed()
+    assert doc.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert doc.guard.events_allowed()
+    assert doc.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"https://evil.example/\"}}}}")
+    assert !doc.guard.events_allowed()
+
+    // LoadGate itself stays closed without an allowed URL.
+    let lg = LoadGate.new()
+    assert !lg.ready()
+    lg.load_event_fired()
+    assert !lg.ready()
+    lg.frame_navigated(.Some("file:///shell/index.html"))
+    assert !lg.ready()
+    lg.load_event_fired()
+    assert lg.ready()
+    lg.url_seen(.Some("file:///shell/index.html"))
+    assert lg.ready()
+    lg.url_seen(.Some("https://evil.example/"))
+    assert !lg.ready()
+    lg.reload_requested()
+    assert !lg.ready()
+    lg.frame_navigated(.Some("http://127.0.0.1:8080/"))
+    lg.load_event_fired()
+    assert lg.ready()
+    lg.context_created()
+    assert !lg.ready()
+    lg.load_event_fired()
+    assert lg.ready()
+    lg.frame_navigated(.None)
+    assert !lg.ready()
+}
+
+test "guard spoof: executionContextDestroyed only clears matching id and ignores spoofed context" {
+    let doc = DocumentGuard.new()
+    assert doc.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc.load_event_fired()
+    assert doc.gate.ready()
+    assert doc.guard.main_context == .Some(7)
+    assert doc.guard.context_allows(.Some(7))
+
+    // Destroying an unrelated context id (even with spoofed context auxData) cannot clear main_context.
+    let unrelated = "{\"method\":\"Runtime.executionContextDestroyed\",\"params\":{\"executionContextId\":99,\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}"
+    assert doc.note(unrelated)
+    assert is_guard_critical(unrelated)
+    assert doc.guard.main_context == .Some(7)
+    assert doc.guard.context_allows(.Some(7))
+    assert !doc.guard.context_allows(.Some(99))
+    assert doc.gate.ready()
+
+    // Missing or non-integer executionContextId cannot clear main_context either.
+    assert doc.note("{\"method\":\"Runtime.executionContextDestroyed\",\"params\":{\"executionContextId\":\"7\"}}")
+    assert doc.note("{\"method\":\"Runtime.executionContextDestroyed\",\"params\":{}}")
+    assert doc.guard.main_context == .Some(7)
+    assert doc.gate.ready()
+
+    // Destroying the real main context fails closed: main_context cleared and LoadGate closed.
+    let destroyed = "{\"method\":\"Runtime.executionContextDestroyed\",\"params\":{\"executionContextId\":7,\"context\":{\"id\":99,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}"
+    assert doc.note(destroyed)
+    assert is_guard_critical(destroyed)
+    assert doc.guard.main_context == .None
+    assert !doc.guard.context_allows(.Some(7))
+    assert !doc.guard.context_allows(.Some(99))
+    assert !doc.gate.ready()
+    assert doc.guard.events_allowed()
+}
+
+test "guard spoof: missing frame.id on frameNavigated closes gate and keeps guard state" {
+    let doc = DocumentGuard.new()
+    assert doc.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc.load_event_fired()
+    assert doc.gate.ready()
+
+    let missing_id = "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"url\":\"https://evil.example/\"}}}"
+    assert is_guard_critical(missing_id)
+    assert doc.note(missing_id)
+    assert doc.guard.main_frame == .Some("main")
+    assert doc.guard.main_url == .Some("file:///shell/index.html")
+    assert doc.guard.main_context == .Some(7)
+    assert doc.guard.context_allows(.Some(7))
+    // Fail closed: missing id passes None to frame_navigated, so stale allowed URL cannot re-arm.
+    assert !doc.gate.ready()
+    assert !doc.load_event_fired()
+    assert !doc.gate.ready()
+
+    // Explicit null id behaves the same.
+    let doc2 = DocumentGuard.new()
+    assert doc2.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert doc2.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":11,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc2.load_event_fired()
+    assert doc2.gate.ready()
+    assert doc2.note("{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":null,\"parentId\":null,\"url\":\"https://evil.example/\"}}}")
+    assert doc2.guard.main_frame == .Some("main")
+    assert doc2.guard.main_url == .Some("file:///shell/index.html")
+    assert doc2.guard.main_context == .Some(11)
+    assert !doc2.gate.ready()
+    assert !doc2.load_event_fired()
+
+    // Non-string id is also rejected without corrupting state.
+    let doc3 = DocumentGuard.new()
+    assert doc3.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert doc3.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":12,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc3.load_event_fired()
+    assert doc3.note("{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":123,\"parentId\":null,\"url\":\"https://evil.example/\"}}}")
+    assert doc3.guard.main_frame == .Some("main")
+    assert doc3.guard.main_url == .Some("file:///shell/index.html")
+    assert doc3.guard.main_context == .Some(12)
+    assert !doc3.gate.ready()
+}
+
+test "guard spoof: getFrameTree main frame swap closes LoadGate" {
+    let doc = DocumentGuard.new()
+    assert doc.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert doc.load_event_fired()
+    assert doc.gate.ready()
+    assert doc.guard.main_frame == .Some("main")
+    assert doc.guard.main_context == .None
+
+    // Swapping main_frame id must close the gate even when both contexts are None.
+    assert doc.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"spoofed\",\"url\":\"file:///shell/spoofed.html\"}}}}")
+    assert doc.guard.main_frame == .Some("spoofed")
+    assert doc.guard.main_url == .Some("file:///shell/spoofed.html")
+    assert doc.guard.main_context == .None
+    assert doc.guard.url_allows()
+    assert !doc.gate.ready()
+
+    // A swap cannot keep the old main context authorized.
+    let doc2 = DocumentGuard.new()
+    assert doc2.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert doc2.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc2.load_event_fired()
+    assert doc2.gate.ready()
+    assert doc2.guard.context_allows(.Some(7))
+    assert doc2.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"spoofed\",\"url\":\"https://evil.example/\"}}}}")
+    assert doc2.guard.main_frame == .Some("spoofed")
+    assert doc2.guard.main_url == .Some("https://evil.example/")
+    assert doc2.guard.main_context == .None
+    assert !doc2.guard.context_allows(.Some(7))
+    assert !doc2.guard.url_allows()
+    assert !doc2.gate.ready()
+    assert !doc2.load_event_fired()
+}
+
+test "guard spoof: non-default and missing-isDefault contexts are ignored" {
+    let doc = DocumentGuard.new()
+    assert doc.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":1,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc.load_event_fired()
+    assert doc.gate.ready()
+    assert doc.guard.main_context == .Some(1)
+
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":2,\"auxData\":{\"isDefault\":false,\"frameId\":\"main\"}}}}")
+    assert doc.guard.main_context == .Some(1)
+    assert !doc.guard.context_allows(.Some(2))
+    assert doc.gate.ready()
+
+    // Missing isDefault is treated as non-default.
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":3,\"auxData\":{\"frameId\":\"main\"}}}}")
+    assert doc.guard.main_context == .Some(1)
+    assert !doc.guard.context_allows(.Some(3))
+    assert doc.gate.ready()
+
+    // Missing auxData is ignored as well.
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":4}}}")
+    assert doc.guard.main_context == .Some(1)
+    assert !doc.guard.context_allows(.Some(4))
+    assert doc.gate.ready()
+
+    // Non-default subframe context does not register either.
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":5,\"auxData\":{\"isDefault\":false,\"frameId\":\"sub\"}}}}")
+    assert doc.guard.main_context == .Some(1)
+    assert !doc.guard.context_allows(.Some(5))
+    assert doc.gate.ready()
+}
+
+test "guard spoof: negative context ids only authorize their exact id" {
+    let g = FrameGuard.new()
+    assert g.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert g.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":-7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    let neg: i64 = -7
+    assert g.main_context == .Some(neg)
+    assert g.context_allows(.Some(neg))
+    assert !g.context_allows(.Some(7))
+    assert !g.context_allows(.Some(0))
+    assert !g.context_allows(.None)
+
+    let doc = DocumentGuard.new()
+    assert doc.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":-9,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc.load_event_fired()
+    assert doc.gate.ready()
+    let neg9: i64 = -9
+    assert doc.guard.main_context == .Some(neg9)
+    assert doc.guard.context_allows(.Some(neg9))
+    assert !doc.guard.context_allows(.Some(9))
+
+    // A negative subframe id cannot replace the main context.
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":-10,\"auxData\":{\"isDefault\":true,\"frameId\":\"sub\"}}}}")
+    assert doc.guard.main_context == .Some(neg9)
+    assert !doc.guard.context_allows(.Some(-10))
+
+    // Recreating the main context with a positive id rotates authorization.
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":8,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc.guard.main_context == .Some(8)
+    assert doc.guard.context_allows(.Some(8))
+    assert !doc.guard.context_allows(.Some(neg9))
+}
+
+test "guard spoof: subframe navigation and contexts are isolated from main frame" {
+    let doc = DocumentGuard.new()
+    assert doc.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":1,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc.load_event_fired()
+    assert doc.gate.ready()
+
+    assert doc.note("{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"sub\",\"parentId\":\"main\",\"url\":\"https://evil.example/\"}}}")
+    assert doc.guard.main_frame == .Some("main")
+    assert doc.guard.main_url == .Some("file:///shell/index.html")
+    assert doc.guard.main_context == .Some(1)
+    assert doc.guard.context_allows(.Some(1))
+    assert doc.guard.events_allowed()
+    assert doc.gate.ready()
+
+    // Subframe context creation registers nothing as the main context.
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":99,\"auxData\":{\"isDefault\":true,\"frameId\":\"sub\"}}}}")
+    assert doc.guard.main_frame == .Some("main")
+    assert doc.guard.main_url == .Some("file:///shell/index.html")
+    assert doc.guard.main_context == .Some(1)
+    assert doc.guard.context_allows(.Some(1))
+    assert !doc.guard.context_allows(.Some(99))
+    assert doc.gate.ready()
+
+    // A subframe navigation without id still has a parentId so it is not top-frame.
+    assert doc.note("{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"parentId\":\"main\",\"url\":\"https://evil.example/\"}}}")
+    assert doc.guard.main_frame == .Some("main")
+    assert doc.guard.main_url == .Some("file:///shell/index.html")
+    assert doc.guard.main_context == .Some(1)
+    assert doc.gate.ready()
+}
+
+test "guard spoof: 200-subframe eviction stress keeps main frame context" {
+    let ft = "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}"
+
+    // Main context created before the subframe flood.
+    let doc = DocumentGuard.new()
+    assert doc.note(ft)
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":42,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc.load_event_fired()
+    assert doc.gate.ready()
+    for i in 0..200 {
+        let sub = "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":${1000 + i},\"auxData\":{\"isDefault\":true,\"frameId\":\"sub$i\"}}}}"
+        assert doc.note(sub)
+    }
+    assert doc.guard.main_context == .Some(42)
+    assert doc.guard.context_allows(.Some(42))
+    assert !doc.guard.context_allows(.Some(1000))
+    assert doc.gate.ready()
+    assert doc.note(ft)
+    assert doc.guard.main_context == .Some(42)
+    assert doc.guard.context_allows(.Some(42))
+    assert doc.gate.ready()
+
+    // Main context created after the flood, at the tail of the context table.
+    let doc2 = DocumentGuard.new()
+    assert doc2.note(ft)
+    assert doc2.load_event_fired()
+    assert doc2.gate.ready()
+    for i in 0..200 {
+        let sub = "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":${2000 + i},\"auxData\":{\"isDefault\":true,\"frameId\":\"sp$i\"}}}}"
+        assert doc2.note(sub)
+    }
+    assert doc2.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":77,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc2.guard.main_context == .Some(77)
+    assert doc2.guard.context_allows(.Some(77))
+    assert doc2.gate.ready()
+
+    // Many more eviction cycles must never select the main entry at the tail.
+    for i in 0..64 {
+        let sub = "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":${3000 + i},\"auxData\":{\"isDefault\":true,\"frameId\":\"late$i\"}}}}"
+        assert doc2.note(sub)
+    }
+    assert doc2.guard.main_context == .Some(77)
+    assert doc2.guard.context_allows(.Some(77))
+    assert doc2.gate.ready()
+
+    // Recreating main context rotates cleanly and still survives one more subframe.
+    assert doc2.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":88,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc2.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":4000,\"auxData\":{\"isDefault\":true,\"frameId\":\"late99\"}}}}")
+    assert doc2.guard.main_context == .Some(88)
+    assert doc2.guard.context_allows(.Some(88))
+    assert !doc2.guard.context_allows(.Some(77))
+    assert !doc2.guard.context_allows(.Some(4000))
+    // Replacing the main context closes LoadGate until the next load event.
+    assert !doc2.gate.ready()
+}

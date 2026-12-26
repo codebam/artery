@@ -17,10 +17,10 @@
 # On a private session bus, because the compositor claims names at startup and
 # this toggles the colour scheme, which on the live bus is somebody's desktop.
 #
-#   tests/appearance.test.sh target/debug/viewport
-set -u
+#   tests/appearance.test.sh build/artery
+set -uo pipefail
 
-viewport=${1:-target/debug/viewport}
+viewport=${1:-build/artery}
 if [ ! -x "$viewport" ]; then
 	echo "missing $viewport — build first" >&2
 	exit 2
@@ -76,19 +76,27 @@ if [ "${VIEWPORT_APPEARANCE_TEST_BUS:-}" != yes ]; then
 	exec dbus-run-session --config-file="$bus_config" -- "$0" "$viewport"
 fi
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 monitor_pid=
+cleaned_up=0
 
 # By PID, and named ones: pattern matching on "viewport" has killed a live
 # session more than once and this runs on the same machine as one.
 cleanup() {
-	[ -n "$monitor_pid" ] && kill "$monitor_pid" 2>/dev/null
-	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
-	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
+	[ "$cleaned_up" = 1 ] && return 0
+	cleaned_up=1
+	if [ -n "$monitor_pid" ]; then
+		kill "$monitor_pid" 2>/dev/null
+		wait "$monitor_pid" 2>/dev/null
+	fi
+	if [ -n "$viewport_pid" ]; then
+		kill "$viewport_pid" 2>/dev/null
+		wait "$viewport_pid" 2>/dev/null
+	fi
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {
@@ -126,7 +134,7 @@ check "the portals came up" yes "$(grep -q "portals up" "$log" && echo yes || ec
 check "and the session starts dark" yes \
 	"$(grep -q "color-scheme=1" "$log" && echo yes || echo no)"
 
-socket=$(grep -o "control socket at .*" "$log" | tail -1 | cut -d' ' -f4-)
+socket=$(grep -o "control socket at .*" "$log" | tail -1 | cut -d' ' -f4- || true)
 if [ -z "$socket" ]; then
 	echo "the compositor did not name its control socket" >&2
 	exit 2
@@ -137,7 +145,13 @@ fi
 dbus-monitor --session "interface='org.freedesktop.impl.portal.Settings'" \
 	>"$workdir/bus.log" 2>&1 &
 monitor_pid=$!
-sleep 0.5
+# dbus-monitor prints its own NameAcquired as soon as it is a monitor;
+# wait for that rather than sleeping a fixed time before the toggle.
+for _ in $(seq 1 50); do
+	grep -q "member=NameAcquired" "$workdir/bus.log" 2>/dev/null && break
+	kill -0 "$monitor_pid" 2>/dev/null || break
+	sleep 0.1
+done
 
 echo '{ "dark_mode": false }' >"$config"
 
@@ -148,16 +162,26 @@ done
 check "the reload switched the session to light" yes \
 	"$(grep -q "color-scheme now light" "$log" && echo yes || echo no)"
 
-sleep 0.5
-kill "$monitor_pid" 2>/dev/null
-monitor_pid=
-
 announced() {
 	# One dbus-monitor record per signal, so the namespace and the key of a
 	# single announcement are within a few lines of each other.
-	grep -A 4 "member=SettingChanged" "$workdir/bus.log" |
-		grep -A 2 "string \"$1\"" | grep -c "string \"$2\""
+	grep -A 4 "member=SettingChanged" "$workdir/bus.log" 2>/dev/null |
+		grep -A 2 "string \"$1\"" | grep -c "string \"$2\"" || true
 }
+
+# Wait for all three announcements the reload emits rather than a fixed
+# flush delay; a timeout leaves the checks below to report what was missed.
+for _ in $(seq 1 50); do
+	if [ "$(announced org.freedesktop.appearance color-scheme)" -ge 1 ] &&
+		[ "$(announced org.gnome.desktop.interface color-scheme)" -ge 1 ] &&
+		[ "$(announced org.gnome.desktop.interface gtk-theme)" -ge 1 ]; then
+		break
+	fi
+	sleep 0.1
+done
+kill "$monitor_pid" 2>/dev/null
+wait "$monitor_pid" 2>/dev/null
+monitor_pid=
 
 # libadwaita, Firefox and anything else reading the freedesktop namespace.
 check "the freedesktop scheme is announced" yes \
@@ -174,7 +198,7 @@ check "the GTK theme name is announced" yes \
 scheme=$(dbus-send --session --print-reply --dest=org.freedesktop.impl.portal.desktop.viewport \
 	/org/freedesktop/portal/desktop org.freedesktop.impl.portal.Settings.Read \
 	string:org.gnome.desktop.interface string:color-scheme 2>/dev/null |
-	grep -o '"prefer-[a-z]*"')
+	grep -o '"prefer-[a-z]*"' || true)
 check "and a read agrees with what was announced" '"prefer-light"' "$scheme"
 
 # And the settings panel's own way in.
@@ -197,7 +221,7 @@ check "the settings panel's switch reaches the portal" yes \
 scheme=$(dbus-send --session --print-reply --dest=org.freedesktop.impl.portal.desktop.viewport \
 	/org/freedesktop/portal/desktop org.freedesktop.impl.portal.Settings.Read \
 	string:org.gnome.desktop.interface string:color-scheme 2>/dev/null |
-	grep -o '"prefer-[a-z]*"')
+	grep -o '"prefer-[a-z]*"' || true)
 check "and a read agrees with the switch too" '"prefer-dark"' "$scheme"
 
 if [ "$failures" -ne 0 ]; then

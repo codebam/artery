@@ -6,7 +6,7 @@
 # output-order, output-revert and workspace export VIEWPORT_IPC_TRUST_EXE so
 # the python3 process driving the control socket is classified as trusted.
 # Release builds refuse that variable (docs/ipc.md § Control-socket trust), and
-# `scripts/integration.sh result/bin/viewport` is a documented invocation, so
+# `scripts/integration.sh result/bin/artery` is a documented invocation, so
 # those suites have to recognise a release binary and skip (77) with the
 # debug-build requirement named — not export the variable anyway and fail at
 # the first privileged request as if the compositor were broken.
@@ -22,8 +22,8 @@
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+work=$(mktemp -d) || exit 2
+trap 'rm -rf "$work"' EXIT INT TERM
 
 stub=$work/compositor
 cat >"$stub" <<'STUB'

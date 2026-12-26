@@ -1,0 +1,321 @@
+namespace vein
+
+priv fn syncobj_surface_with_points(
+    obj_id: u64,
+    surface_id: u64,
+    client_id: u64,
+    acquire: dmabuf.SyncPoint,
+    release: dmabuf.SyncPoint,
+) -> dmabuf.SyncobjSurfaceState {
+    let st = dmabuf.SyncobjSurfaceState.new_for_client(obj_id, surface_id, client_id)
+    st.acquire = .Some(acquire)
+    st.release = .Some(release)
+    st
+}
+
+test "dmabuf feedback tranche indices encode little-endian u16" {
+    let empty_indices: Vec<u16> = []
+    let empty_tranche = dmabuf.FeedbackTranche.new(.NativeSampling, 7u64, 0u32, empty_indices)
+    let empty_bytes = empty_tranche.encode_indices_le()
+    assert empty_bytes.len() == 0u64
+
+    let indices: Vec<u16> = [0u16, 1u16, 258u16, 65535u16]
+    let tranche = dmabuf.FeedbackTranche.new(
+        .NativeScanout,
+        0x0102_0304_0506_0708u64,
+        proto.ENUM_ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
+        indices,
+    )
+    let bytes = tranche.encode_indices_le()
+    assert bytes.len() == 8u64
+    assert bytes[0] == 0u8
+    assert bytes[1] == 0u8
+    assert bytes[2] == 1u8
+    assert bytes[3] == 0u8
+    assert bytes[4] == 2u8
+    assert bytes[5] == 1u8
+    assert bytes[6] == 255u8
+    assert bytes[7] == 255u8
+}
+
+test "dmabuf feedback build_default handles empty input and linear portable copy" {
+    let empty_formats: Vec<dmabuf.FormatModifier> = []
+    let empty_fb = dmabuf.DmabufFeedback.build_default(0x0000_00E2_8000_0000u64, empty_formats.view_of())
+    assert empty_fb.table.len() == 0u64
+    assert empty_fb.tranches.len() == 0u64
+    assert empty_fb.table_byte_len() == 0u32
+
+    let tiled: u64 = 0x0200_0000_0000_0001u64
+    let formats: Vec<dmabuf.FormatModifier> = [
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_XRGB8888, modifier: dmabuf.MOD_LINEAR },
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_XRGB8888, modifier: tiled },
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_ARGB8888, modifier: dmabuf.MOD_LINEAR },
+    ]
+    let main_device: u64 = 0x0000_00E2_8000_0000u64
+    let fb = dmabuf.DmabufFeedback.build_default(main_device, formats.view_of())
+    assert fb.main_device == main_device
+    assert fb.table.len() == 3u64
+    assert fb.table[0].fourcc == dmabuf.FOURCC_XRGB8888
+    assert fb.table[0].modifier == dmabuf.MOD_LINEAR
+    assert fb.table[1].modifier == tiled
+    assert fb.table[2].fourcc == dmabuf.FOURCC_ARGB8888
+    assert fb.table_byte_len() == 48u32
+    assert fb.tranches.len() == 3u64
+
+    let portable = fb.tranches[2]
+    assert portable.kind == .PortableCopy
+    assert portable.target_device == main_device
+    assert portable.flags == 0u32
+    assert portable.indices.len() == 2u64
+    assert portable.indices[0] == 0u16
+    assert portable.indices[1] == 2u16
+}
+
+test "dmabuf feedback build_for_output dedups partitions and adds portable fallback" {
+    let tiled: u64 = 0x0200_0000_0000_0001u64
+    let render_pairs: Vec<dmabuf.FormatModifier> = [
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_XRGB8888, modifier: dmabuf.MOD_LINEAR },
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_XRGB8888, modifier: dmabuf.MOD_LINEAR },
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_XRGB8888, modifier: tiled },
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_ARGB8888, modifier: dmabuf.MOD_LINEAR },
+    ]
+    let primary_pairs: Vec<dmabuf.FormatModifier> = [
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_XRGB8888, modifier: tiled },
+    ]
+    let fb = dmabuf.DmabufFeedback.build_for_output(42u64, render_pairs.view_of(), primary_pairs.view_of())
+    assert fb.table.len() == 3u64
+    assert fb.tranches.len() == 2u64
+    assert fb.tranches[0].kind == .NativeScanout
+    assert fb.tranches[0].flags == proto.ENUM_ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT
+    assert fb.tranches[0].indices.len() == 1u64
+    assert fb.tranches[0].indices[0] == 1u16
+    assert fb.tranches[1].kind == .NativeSampling
+    assert fb.tranches[1].indices.len() == 2u64
+    assert fb.tranches[1].indices[0] == 0u16
+    assert fb.tranches[1].indices[1] == 2u16
+
+    let no_primary: Vec<dmabuf.FormatModifier> = []
+    let fallback_pairs: Vec<dmabuf.FormatModifier> = [
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_XRGB8888, modifier: dmabuf.MOD_LINEAR },
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_XRGB8888, modifier: tiled },
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_ARGB8888, modifier: dmabuf.MOD_LINEAR },
+    ]
+    let fallback_fb = dmabuf.DmabufFeedback.build_for_output(42u64, fallback_pairs.view_of(), no_primary.view_of())
+    assert fallback_fb.table.len() == 3u64
+    assert fallback_fb.tranches.len() == 2u64
+    assert fallback_fb.tranches[0].kind == .NativeSampling
+    assert fallback_fb.tranches[0].indices.len() == 3u64
+    assert fallback_fb.tranches[1].kind == .PortableCopy
+    assert fallback_fb.tranches[1].flags == 0u32
+    assert fallback_fb.tranches[1].indices.len() == 2u64
+    assert fallback_fb.tranches[1].indices[0] == 0u16
+    assert fallback_fb.tranches[1].indices[1] == 2u16
+}
+
+test "dmabuf feedback table bytes dev_t encoding and entry cap" {
+    let dev_bytes = dmabuf.DmabufFeedback.encode_dev_t(0x0102_0304_0506_0708u64)
+    assert dev_bytes.len() == 8u64
+    assert dev_bytes[0] == 8u8
+    assert dev_bytes[1] == 7u8
+    assert dev_bytes[2] == 6u8
+    assert dev_bytes[3] == 5u8
+    assert dev_bytes[4] == 4u8
+    assert dev_bytes[5] == 3u8
+    assert dev_bytes[6] == 2u8
+    assert dev_bytes[7] == 1u8
+
+    let one: Vec<dmabuf.FormatModifier> = [
+        dmabuf.FormatModifier { fourcc: dmabuf.FOURCC_XRGB8888, modifier: dmabuf.MOD_LINEAR },
+    ]
+    let one_fb = dmabuf.DmabufFeedback.build_default(1u64, one.view_of())
+    assert one_fb.table_byte_len() == 16u32
+
+    // 65,536 render formats must cap the table at 65,535 entries so u16
+    // tranche indices cannot wrap past the last representable index.
+    let many: Vec<dmabuf.FormatModifier> = []
+    for i in 0..65_536u64 {
+        many.push(dmabuf.FormatModifier { fourcc: i.to_u32(), modifier: dmabuf.MOD_LINEAR })
+    }
+    let capped = dmabuf.DmabufFeedback.build_default(9u64, many.view_of())
+    assert capped.table.len() == 65_535u64
+    assert capped.table_byte_len() == 1_048_560u32
+    assert capped.table[65_534u64].fourcc == 65_534u32
+    assert capped.tranches[2].indices.len() == 65_535u64
+    assert capped.tranches[2].indices[65_534u64] == 65_534u16
+
+    let capped_output = dmabuf.DmabufFeedback.build_for_output(9u64, many.view_of(), one.view_of())
+    assert capped_output.table.len() == 65_535u64
+    assert capped_output.table_byte_len() == 1_048_560u32
+    assert capped_output.table[65_534u64].fourcc == 65_534u32
+}
+
+test "syncobj surface state constructors pending points and removal" {
+    let state = dmabuf.SyncobjSurfaceState.new_for_client(200u64, 10u64, 5u64)
+    assert state.obj_id == 200u64
+    assert state.surface_id == 10u64
+    assert state.client_id == 5u64
+    assert state.acquire.is_none()
+    assert state.release.is_none()
+
+    let plain = dmabuf.SyncobjSurfaceState.new(201u64, 11u64)
+    assert plain.obj_id == 201u64
+    assert plain.surface_id == 11u64
+    assert plain.client_id == 0u64
+    assert plain.acquire.is_none()
+    assert plain.release.is_none()
+
+    let mgr = dmabuf.SyncobjManager.new()
+    assert mgr.surface_obj_id(10u64) == 0u64
+
+    let acquired = dmabuf.SyncPoint.new(300u64, 0u32, 3u32)
+    let released = dmabuf.SyncPoint.new(300u64, 0u32, 4u32)
+    let st = dmabuf.SyncobjSurfaceState.new_for_client(200u64, 10u64, 1u64)
+    st.acquire = .Some(acquired)
+    st.release = .Some(released)
+    mgr.surfaces.insert(200u64, st)
+    mgr.surface_to_obj.insert(10u64, 200u64)
+
+    assert mgr.surface_obj_id(10u64) == 200u64
+    assert mgr.surface_obj_id(999u64) == 0u64
+    assert mgr.pending_acquire(10u64) == .Some(acquired)
+    assert mgr.pending_release(10u64) == .Some(released)
+    assert mgr.pending_acquire(999u64).is_none()
+    assert mgr.pending_release(999u64).is_none()
+
+    let (taken_acq, taken_rel) = mgr.take_surface_points(10u64)
+    assert taken_acq == .Some(acquired)
+    assert taken_rel == .Some(released)
+    assert mgr.pending_acquire(10u64).is_none()
+    assert mgr.pending_release(10u64).is_none()
+    if mgr.surfaces.get_view(200u64) is .Some(after) {
+        assert after.acquire.is_none()
+        assert after.release.is_none()
+    } else { assert false }
+    let (again_acq, again_rel) = mgr.take_surface_points(10u64)
+    assert again_acq.is_none()
+    assert again_rel.is_none()
+    let (missing_acq, missing_rel) = mgr.take_surface_points(999u64)
+    assert missing_acq.is_none()
+    assert missing_rel.is_none()
+
+    let cleared_st = dmabuf.SyncobjSurfaceState.new_for_client(200u64, 10u64, 1u64)
+    cleared_st.acquire = .Some(acquired)
+    cleared_st.release = .Some(released)
+    mgr.surfaces.insert(200u64, cleared_st)
+    mgr.remove_surface(10u64)
+    assert mgr.surfaces.len() == 0u64
+    assert mgr.surface_to_obj.len() == 0u64
+    assert mgr.surface_obj_id(10u64) == 0u64
+    assert mgr.pending_acquire(10u64).is_none()
+    assert mgr.pending_release(10u64).is_none()
+    mgr.remove_surface(999u64)
+    assert mgr.surfaces.len() == 0u64
+}
+
+test "syncobj signal_timeline is monotonic and point checks handle missing timelines" {
+    let mgr = dmabuf.SyncobjManager.new()
+    mgr.register_external_timeline(300u64, 1u64)
+    assert mgr.timelines.len() == 1u64
+    assert mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 0u32))
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 1u32))
+
+    mgr.signal_timeline(300u64, 5u64)
+    assert mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 5u32))
+    assert mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 4u32))
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 6u32))
+
+    // A lower point never regresses the signaled point.
+    mgr.signal_timeline(300u64, 2u64)
+    if mgr.timelines.get_view(300u64) is .Some(tl) {
+        assert tl.signaled_point == 5u64
+    } else { assert false }
+    assert mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 5u32))
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 6u32))
+
+    mgr.signal_timeline(300u64, 9u64)
+    if mgr.timelines.get_view(300u64) is .Some(tl) {
+        assert tl.signaled_point == 9u64
+    } else { assert false }
+    assert mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 9u32))
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 10u32))
+
+    // Unknown timelines are ignored by signal_timeline and never signaled.
+    mgr.signal_timeline(999u64, 42u64)
+    assert mgr.timelines.len() == 1u64
+    assert !mgr.timelines.contains(999u64)
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(999u64, 0u32, 0u32))
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(999u64, 0u32, 42u32))
+}
+
+test "syncobj validate_commit rejects missing and cross-client timelines" {
+    let mgr = dmabuf.SyncobjManager.new()
+    let surf_id: u64 = 10u64
+    let so_id: u64 = 200u64
+    mgr.surfaces.insert(so_id, dmabuf.SyncobjSurfaceState.new_for_client(so_id, surf_id, 1u64))
+    mgr.surface_to_obj.insert(surf_id, so_id)
+
+    // No pending points: valid without a buffer.
+    assert mgr.validate_commit(surf_id, false, false).is_none()
+
+    // Cross-client timeline (owned by client 2) is rejected even with valid points.
+    mgr.register_external_timeline(300u64, 2u64)
+    mgr.surfaces.insert(so_id, syncobj_surface_with_points(
+        so_id,
+        surf_id,
+        1u64,
+        dmabuf.SyncPoint.new(300u64, 0u32, 5u32),
+        dmabuf.SyncPoint.new(300u64, 0u32, 6u32),
+    ))
+    if mgr.validate_commit(surf_id, true, true) is .Some(e) {
+        let (code, _msg) = e
+        assert code == proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT
+    } else { assert false }
+
+    // Missing timeline reference is rejected.
+    mgr.surfaces.insert(so_id, syncobj_surface_with_points(
+        so_id,
+        surf_id,
+        1u64,
+        dmabuf.SyncPoint.new(777u64, 0u32, 5u32),
+        dmabuf.SyncPoint.new(777u64, 0u32, 6u32),
+    ))
+    if mgr.validate_commit(surf_id, true, true) is .Some(e) {
+        let (code, _msg) = e
+        assert code == proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT
+    } else { assert false }
+
+    // Missing release timeline is also rejected.
+    mgr.register_external_timeline(400u64, 1u64)
+    mgr.surfaces.insert(so_id, syncobj_surface_with_points(
+        so_id,
+        surf_id,
+        1u64,
+        dmabuf.SyncPoint.new(400u64, 0u32, 5u32),
+        dmabuf.SyncPoint.new(778u64, 0u32, 6u32),
+    ))
+    if mgr.validate_commit(surf_id, true, true) is .Some(e) {
+        let (code, _msg) = e
+        assert code == proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT
+    } else { assert false }
+
+    // Same-client timeline with acquire < release is valid.
+    mgr.surfaces.insert(so_id, syncobj_surface_with_points(
+        so_id,
+        surf_id,
+        1u64,
+        dmabuf.SyncPoint.new(400u64, 0u32, 5u32),
+        dmabuf.SyncPoint.new(400u64, 0u32, 6u32),
+    ))
+    assert mgr.validate_commit(surf_id, true, true).is_none()
+
+    // Distinct timelines both owned by the surface client are valid.
+    mgr.register_external_timeline(401u64, 1u64)
+    mgr.surfaces.insert(so_id, syncobj_surface_with_points(
+        so_id,
+        surf_id,
+        1u64,
+        dmabuf.SyncPoint.new(400u64, 0u32, 5u32),
+        dmabuf.SyncPoint.new(401u64, 0u32, 6u32),
+    ))
+    assert mgr.validate_commit(surf_id, true, true).is_none()
+}

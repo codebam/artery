@@ -17,17 +17,25 @@ pub struct HeadlessOutput {
     pub frame_count: u64
 }
 
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
 pub fn HeadlessOutput.new(move output: vein.desktop.Output, render_target: u64, start_ns: u64) -> HeadlessOutput {
     let m = output.physical_mode()
     let refresh_mhz = if m.refresh_mhz > 0i32 { m.refresh_mhz.to_u64() } else { 60000u64 }
-    let interval_ns = 1000000000000u64 / refresh_mhz
+    let interval_ns = std.num.max(1000000000000u64 / refresh_mhz, 1u64)
     let dt = vein.render.DamageTracker.new(m.width, m.height, 4u64)
     HeadlessOutput {
         output,
         damage: dt,
         render_target,
         frame_interval_ns: interval_ns,
-        next_vblank_ns: start_ns + interval_ns,
+        next_vblank_ns: saturating_add_u64(start_ns, interval_ns),
         last_vblank_ns: start_ns,
         frame_count: 0u64,
     }
@@ -40,9 +48,9 @@ pub fn HeadlessOutput.is_vblank_due(ho: HeadlessOutput, now_ns: u64) -> bool {
 pub fn HeadlessOutput.mark_presented(mut ho: HeadlessOutput, now_ns: u64) {
     ho.last_vblank_ns = now_ns
     ho.frame_count += 1u64
-    // Advance monotonically without drifting backwards.
-    let target = ho.next_vblank_ns + ho.frame_interval_ns
-    ho.next_vblank_ns = if target > now_ns { target } else { now_ns + ho.frame_interval_ns }
+    // Advance monotonically without drifting backwards, saturating at u64.MAX.
+    let target = saturating_add_u64(ho.next_vblank_ns, ho.frame_interval_ns)
+    ho.next_vblank_ns = if target > now_ns { target } else { saturating_add_u64(now_ns, ho.frame_interval_ns) }
 }
 
 pub struct HeadlessBackend {
@@ -52,6 +60,7 @@ pub struct HeadlessBackend {
     pub mock: vein.render.MockRenderer
     pub outputs: Vec<HeadlessOutput>
     pub next_output_id: u64
+    pub degraded_to_mock: bool
 }
 
 pub fn HeadlessBackend.create(prefer: HeadlessRendererKind) -> HeadlessBackend needs { vein.render.VeinRenderSys } {
@@ -77,13 +86,25 @@ pub fn HeadlessBackend.create(prefer: HeadlessRendererKind) -> HeadlessBackend n
         }
     }
 
+    // The 1280x720 mock framebuffer (~3.68 MB) is only needed when the mock
+    // renderer is actually in use; hardware paths keep a minimal 1x1 dummy.
+    let mock = if actual == .Mock {
+        vein.render.MockRenderer.new(1280i32, 720i32)
+    } else {
+        vein.render.MockRenderer.new(1i32, 1i32)
+    }
+    let degraded = match prefer {
+        .Mock => false,
+        .Gles | .Vulkan => actual == .Mock,
+    }
     HeadlessBackend {
         kind: actual,
         gles_handle: gles_h,
         vk_handle: vk_h,
-        mock: vein.render.MockRenderer.new(1280i32, 720i32),
+        mock,
         outputs: [],
         next_output_id: 1u64,
+        degraded_to_mock: degraded,
     }
 }
 
@@ -105,6 +126,13 @@ pub fn HeadlessBackend.destroy(move b: HeadlessBackend) needs { vein.render.Vein
     }
 }
 
+/// Add a virtual output and return its id.
+///
+/// Error contract: with a hardware renderer (`.Gles` / `.Vulkan`) the render
+/// target must be allocated successfully. If target creation fails
+/// (`tgt == 0u64`), no `HeadlessOutput` is pushed, `next_output_id` is not
+/// consumed, and `0u64` is returned. Valid output ids start at 1, so callers
+/// must treat `0u64` as failure. `.Mock` outputs legitimately have no target.
 pub fn HeadlessBackend.add_output(
     mut b: HeadlessBackend,
     name: str,
@@ -113,6 +141,19 @@ pub fn HeadlessBackend.add_output(
     refresh_mhz: i32,
     now_ns: u64,
 ) -> u64 needs { vein.render.VeinRenderSys } {
+    let tgt: u64 = 0u64
+    match b.kind {
+        .Gles => {
+            tgt = vein.render.VeinRenderSys.gles_create_fbo(b.gles_handle, width, height, vein.render.FOURCC_ABGR8888)
+        }
+        .Vulkan => {
+            tgt = vein.render.VeinRenderSys.vk_create_target(b.vk_handle, width, height, vein.render.FOURCC_ABGR8888)
+        }
+        .Mock => {}
+    }
+    if b.kind != .Mock && tgt == 0u64 {
+        return 0u64
+    }
     let oid = b.next_output_id
     b.next_output_id += 1u64
     let out = vein.desktop.Output.new(
@@ -127,16 +168,6 @@ pub fn HeadlessBackend.add_output(
         height,
         refresh_mhz,
     )
-    let tgt: u64 = 0u64
-    match b.kind {
-        .Gles => {
-            tgt = vein.render.VeinRenderSys.gles_create_fbo(b.gles_handle, width, height, vein.render.FOURCC_ABGR8888)
-        }
-        .Vulkan => {
-            tgt = vein.render.VeinRenderSys.vk_create_target(b.vk_handle, width, height, vein.render.FOURCC_ABGR8888)
-        }
-        .Mock => {}
-    }
     b.outputs.push(HeadlessOutput.new(move out, tgt, now_ns))
     oid
 }
@@ -144,7 +175,8 @@ pub fn HeadlessBackend.add_output(
 pub fn HeadlessBackend.remove_output(mut b: HeadlessBackend, output_id: u64) -> bool needs { vein.render.VeinRenderSys } {
     let removed = false
     let keep: Vec<HeadlessOutput> = []
-    for ho in b.outputs {
+    let old = std.mem.take(mut b.outputs)
+    for ho in move old {
         if ho.output.id == output_id {
             if ho.render_target != 0u64 {
                 match b.kind {
@@ -155,7 +187,7 @@ pub fn HeadlessBackend.remove_output(mut b: HeadlessBackend, output_id: u64) -> 
             }
             removed = true
         } else {
-            keep.push(ho.clone())
+            keep.push(move ho)
         }
     }
     b.outputs = keep

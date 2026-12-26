@@ -1,0 +1,486 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Consolidated unit and security regression suite for `apps/artery/services/icon.blood`.
+/// Covers all public functions and the `opt_b14_icon_sec` / `opt_b14_icon_fix` invariants.
+namespace artery.tests
+
+priv fn put_ascii(mut out: Vec<u8>, at: u64, s: str) {
+    for i in 0..s.len() {
+        out[at + i] = s.byte(i)
+    }
+}
+
+priv fn bytes_of_str(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn make_ftyp(box_size: u32, total_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(total_len, 0u8)
+    out[0] = ((box_size >> 24u32) & 0xffu32).to_u8()
+    out[1] = ((box_size >> 16u32) & 0xffu32).to_u8()
+    out[2] = ((box_size >> 8u32) & 0xffu32).to_u8()
+    out[3] = (box_size & 0xffu32).to_u8()
+    put_ascii(mut out, 4u64, "ftyp")
+    put_ascii(mut out, 8u64, "mif1")
+    out
+}
+
+priv fn put_png_magic(mut out: Vec<u8>) {
+    let magic = b"\x89PNG\r\n\x1a\n"
+    for i in 0..8u64 {
+        out[i] = magic[i]
+    }
+}
+
+priv fn png_magic_vec() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(8u64, 0u8)
+    put_png_magic(mut out)
+    out
+}
+
+test "icon safe_theme accepts single path components and rejects traversal" {
+    assert artery.services.safe_theme("Adwaita")
+    assert artery.services.safe_theme("Papirus-Dark")
+    assert artery.services.safe_theme("hicolor")
+    assert artery.services.safe_theme("a.b_c-1")
+
+    assert !artery.services.safe_theme("")
+    assert !artery.services.safe_theme(".")
+    assert !artery.services.safe_theme("..")
+    assert !artery.services.safe_theme("/")
+    assert !artery.services.safe_theme("/etc")
+    assert !artery.services.safe_theme("a/b")
+    assert !artery.services.safe_theme("a\\b")
+    assert !artery.services.safe_theme("../secret")
+    assert !artery.services.safe_theme("foo/../bar")
+}
+
+test "icon content_matches_ext accepts genuine raster magic bytes" {
+    assert artery.services.content_matches_ext("png", b"\x89PNG\r\n\x1a\n")
+    assert artery.services.content_matches_ext("jpg", b"\xff\xd8\xff\xe0")
+    assert artery.services.content_matches_ext("jpeg", b"\xff\xd8\xff\xdb")
+    assert artery.services.content_matches_ext("gif", b"GIF87a")
+    assert artery.services.content_matches_ext("gif", b"GIF89a")
+    assert artery.services.content_matches_ext("webp", b"RIFF\x00\x00\x00\x00WEBP")
+    assert artery.services.content_matches_ext("bmp", b"BM\x00\x00")
+    assert artery.services.content_matches_ext("svgz", b"\x1f\x8b\x08\x00")
+}
+
+test "icon content_matches_ext rejects spoofed extensions and short buffers" {
+    assert !artery.services.content_matches_ext("png", b"\xff\xd8\xff")
+    assert !artery.services.content_matches_ext("jpg", b"GIF89a")
+    assert !artery.services.content_matches_ext("jpeg", b"RIFF\x00\x00\x00\x00WEBP")
+    assert !artery.services.content_matches_ext("gif", b"GIF88a")
+    assert !artery.services.content_matches_ext("webp", b"RIFF\x00\x00\x00\x00WAVE")
+    assert !artery.services.content_matches_ext("webp", b"RIFF")
+    assert !artery.services.content_matches_ext("bmp", b"B")
+    assert !artery.services.content_matches_ext("svgz", b"\x1f")
+    assert !artery.services.content_matches_ext("txt", b"hello")
+    assert !artery.services.content_matches_ext("PNG", b"\x89PNG\r\n\x1a\n")
+
+    // Short buffers must not underflow or match partial magic.
+    assert !artery.services.content_matches_ext("png", b"\x89PNG\r\n\x1a")
+    assert !artery.services.content_matches_ext("jpg", b"\xff\xd8")
+    assert !artery.services.content_matches_ext("gif", b"GIF89")
+    assert !artery.services.content_matches_ext("webp", b"RIFF\x00\x00\x00\x00WEB")
+    assert !artery.services.content_matches_ext("png", b"")
+}
+
+test "icon avif_magic validates ftyp box_size bounds and compatible brands" {
+    // Major brand avif / avis with a valid ftyp box.
+    let major_avif = make_ftyp(16u32, 16u64)
+    put_ascii(mut major_avif, 8u64, "avif")
+    assert artery.services.content_matches_ext("avif", major_avif.view_of())
+
+    let major_avis = make_ftyp(16u32, 16u64)
+    put_ascii(mut major_avis, 8u64, "avis")
+    assert artery.services.content_matches_ext("avif", major_avis.view_of())
+
+    // Compatible brand within the declared box.
+    let compat = make_ftyp(24u32, 24u64)
+    put_ascii(mut compat, 16u64, "avif")
+    assert artery.services.content_matches_ext("avif", compat.view_of())
+
+    // Declared box_size smaller than the 16-byte ftyp header is rejected.
+    let tiny_box = make_ftyp(15u32, 32u64)
+    put_ascii(mut tiny_box, 8u64, "avif")
+    assert !artery.services.content_matches_ext("avif", tiny_box.view_of())
+
+    // Declared box_size beyond the buffer is rejected.
+    let past_end = make_ftyp(25u32, 24u64)
+    put_ascii(mut past_end, 8u64, "avif")
+    assert !artery.services.content_matches_ext("avif", past_end.view_of())
+
+    // Trailing-brand spoof: bytes after declared box_size must not be scanned.
+    let trailing = make_ftyp(16u32, 32u64)
+    put_ascii(mut trailing, 16u64, "avif")
+    assert !artery.services.content_matches_ext("avif", trailing.view_of())
+
+    // Non-ftyp box at offset 4 is rejected.
+    let not_ftyp = make_ftyp(24u32, 24u64)
+    put_ascii(mut not_ftyp, 4u64, "moov")
+    put_ascii(mut not_ftyp, 16u64, "avif")
+    assert !artery.services.content_matches_ext("avif", not_ftyp.view_of())
+
+    // Short ftyp header cannot match.
+    assert !artery.services.content_matches_ext("avif", b"\x00\x00\x00\x10ftyp")
+    assert !artery.services.content_matches_ext("avif", b"")
+}
+
+test "icon avif_magic caps compatible-brand scanning at MAX_FTYP_SCAN" {
+    // Brand at 4092 lies inside the 4096-byte scan window.
+    let within = make_ftyp(5000u32, 5000u64)
+    put_ascii(mut within, 4092u64, "avif")
+    assert artery.services.content_matches_ext("avif", within.view_of())
+
+    // Brand at 4100 is beyond MAX_FTYP_SCAN even though inside box_size.
+    let beyond = make_ftyp(5000u32, 5000u64)
+    put_ascii(mut beyond, 4100u64, "avif")
+    assert !artery.services.content_matches_ext("avif", beyond.view_of())
+}
+
+test "icon svg_magic accepts BOM, whitespace, and closed XML prologues" {
+    assert artery.services.content_matches_ext("svg", b"<svg>")
+    assert artery.services.content_matches_ext("svg", b"<svg/>")
+    assert artery.services.content_matches_ext("svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\">")
+    assert artery.services.content_matches_ext("svg", b"\xef\xbb\xbf<svg>")
+    assert artery.services.content_matches_ext("svg", b"\xef\xbb\xbf \t\r\n<svg >")
+    assert artery.services.content_matches_ext("svg", b" \t\r\n<svg\n")
+    assert artery.services.content_matches_ext("svg", b"<?xml version=\"1.0\"?><svg>")
+    assert artery.services.content_matches_ext("svg", b"<!-- comment --><svg>")
+    assert artery.services.content_matches_ext("svg", b"<!DOCTYPE svg><svg>")
+    assert artery.services.content_matches_ext(
+        "svg",
+        b"\xef\xbb\xbf<!-- c --><?xml version=\"1.0\"?><!DOCTYPE svg><svg>",
+    )
+}
+
+test "icon svg_magic rejects tag spoofing and unclosed prologues" {
+    // Tag-name boundary after <svg.
+    assert !artery.services.content_matches_ext("svg", b"<svgfoo")
+    assert !artery.services.content_matches_ext("svg", b"<svgfoo>")
+    assert !artery.services.content_matches_ext("svg", b"<svgx>")
+    assert !artery.services.content_matches_ext("svg", b"<svg")
+    assert !artery.services.content_matches_ext("svg", b"<SVG>")
+
+    // No arbitrary HTML/text before the root element.
+    assert !artery.services.content_matches_ext("svg", b"<html><svg></svg></html>")
+    assert !artery.services.content_matches_ext("svg", b"x<svg>")
+
+    // Empty or whitespace-only documents.
+    assert !artery.services.content_matches_ext("svg", b"")
+    assert !artery.services.content_matches_ext("svg", b"   \t\r\n")
+    assert !artery.services.content_matches_ext("svg", b"\xef\xbb\xbf")
+
+    // <svg inside a comment or PI must not count as the root element.
+    assert !artery.services.content_matches_ext("svg", b"<!-- <svg -->")
+    assert !artery.services.content_matches_ext("svg", b"<!-- <svg> -->")
+    assert !artery.services.content_matches_ext("svg", b"<?xml <svg?>")
+    assert !artery.services.content_matches_ext("svg", b"<!-- unterminated <svg>")
+    assert !artery.services.content_matches_ext("svg", b"<?xml unterminated <svg>")
+    assert !artery.services.content_matches_ext("svg", b"<!DOCTYPE svg unterminated <svg>")
+    assert !artery.services.content_matches_ext("svg", b"<!DOCTYPE svg><svgfoo>")
+}
+
+test "icon svg_magic enforces a 4096-byte prologue scan cap" {
+    let padded = std.bytes.Bytes.new()
+    padded.push_str("<?xml version=\"1.0\"?>")
+    for i in 0..4100u64 {
+        padded.push_byte(' ')
+    }
+    padded.push_str("<svg>")
+    assert !artery.services.content_matches_ext("svg", padded.view_of())
+
+    // Same prologue without the padding is accepted.
+    assert artery.services.content_matches_ext("svg", b"<?xml version=\"1.0\"?><svg>")
+}
+
+test "icon file_ext_lower handles dotfiles, dots in dirs, case, and non-ASCII" {
+    assert artery.services.file_ext_lower("icon.png") == "png"
+    assert artery.services.file_ext_lower("ICON.PNG") == "png"
+    assert artery.services.file_ext_lower("a.JpEg") == "jpeg"
+    assert artery.services.file_ext_lower("/usr/share/icons/theme/48x48/apps/foo.SVG") == "svg"
+    assert artery.services.file_ext_lower("file..png") == "png"
+    assert artery.services.file_ext_lower("./icon.png") == "png"
+    assert artery.services.file_ext_lower("/tmp/.hidden.PNG") == "png"
+
+    assert artery.services.file_ext_lower("") == ""
+    assert artery.services.file_ext_lower("noext") == ""
+    assert artery.services.file_ext_lower(".png") == ""
+    assert artery.services.file_ext_lower("/.png") == ""
+    assert artery.services.file_ext_lower("/tmp/.hidden") == ""
+    assert artery.services.file_ext_lower("/tmp/file.") == ""
+    assert artery.services.file_ext_lower("/tmp/dir.with.dot/icon") == ""
+    assert artery.services.file_ext_lower("/tmp/dir.with.dot/") == ""
+    assert artery.services.file_ext_lower("foo.bar/baz") == ""
+    assert artery.services.file_ext_lower("..") == ""
+
+    // Non-ASCII extension bytes are rejected.
+    assert artery.services.file_ext_lower("/tmp/icon.\u{e9}") == ""
+    assert artery.services.file_ext_lower("/tmp/icon.PNG\u{e9}") == ""
+    // Non-ASCII directory component does not poison a valid ASCII extension.
+    assert artery.services.file_ext_lower("/tmp/\u{e9}/icon.PNG") == "png"
+}
+
+test "icon base64_encode pads 0/1/2/3/4-byte inputs correctly" {
+    assert artery.services.base64_encode(b"") == ""
+    assert artery.services.base64_encode(b"f") == "Zg=="
+    assert artery.services.base64_encode(b"fo") == "Zm8="
+    assert artery.services.base64_encode(b"foo") == "Zm9v"
+    assert artery.services.base64_encode(b"foob") == "Zm9vYg=="
+    assert artery.services.base64_encode(b"fooba") == "Zm9vYmE="
+    assert artery.services.base64_encode(b"foobar") == "Zm9vYmFy"
+
+    // High-bit bytes must not sign-extend or leak UTF-8 behavior.
+    assert artery.services.base64_encode(b"\x00\xff") == "AP8="
+    assert artery.services.base64_encode(b"\xfb\xff\xfe") == "+//+"
+}
+
+test "icon png_data_url bounds raw PNG input at 24_558 bytes" {
+    assert artery.services.png_data_url(b"not a png") is .None
+    assert artery.services.png_data_url(b"\x89PNG\r\n\x1a") is .None
+    assert artery.services.png_data_url(b"") is .None
+
+    let tiny = artery.services.png_data_url(b"\x89PNG\r\n\x1a\n")
+    assert tiny is .Some(_)
+    if tiny is .Some(u) {
+        assert u.starts_with("data:image/png;base64,")
+        assert u.ends_with("iVBORw0KGgo=")
+        assert u.len() == 34u64
+    }
+
+    // Boundary: 24_558 raw bytes is the largest input whose base64 URL fits MAX_ICON_URL.
+    let raw_ok: Vec<u8> = Vec.filled(24_558u64, 0u8)
+    put_png_magic(mut raw_ok)
+    let ok = artery.services.png_data_url(raw_ok.view_of())
+    assert ok is .Some(_)
+    if ok is .Some(u) {
+        assert u.len() == 32_766u64
+        assert u.len() <= artery.services.MAX_ICON_URL
+        assert u.starts_with("data:image/png;base64,")
+    }
+
+    // One byte over the cap is rejected before encoding.
+    let raw_over: Vec<u8> = Vec.filled(24_559u64, 0u8)
+    put_png_magic(mut raw_over)
+    assert artery.services.png_data_url(raw_over.view_of()) is .None
+
+    // MAX_ICON_FILE is also enforced (524_288 bytes).
+    let raw_huge: Vec<u8> = Vec.filled(524_289u64, 0u8)
+    put_png_magic(mut raw_huge)
+    assert artery.services.png_data_url(raw_huge.view_of()) is .None
+}
+
+test "icon argb32_be_to_rgba8 swaps channels and guards dimensions" {
+    let one = artery.services.argb32_be_to_rgba8(1u32, 1u32, b"\x11\x22\x33\x44")
+    assert one is .Some(_)
+    if one is .Some(rgba) {
+        assert rgba.len() == 4u64
+        assert rgba[0] == 0x22u8
+        assert rgba[1] == 0x33u8
+        assert rgba[2] == 0x44u8
+        assert rgba[3] == 0x11u8
+    }
+
+    let two = artery.services.argb32_be_to_rgba8(
+        2u32,
+        1u32,
+        b"\x01\x02\x03\x04\xaa\xbb\xcc\xdd",
+    )
+    assert two is .Some(_)
+    if two is .Some(rgba) {
+        assert rgba.len() == 8u64
+        assert rgba[0] == 0x02u8 && rgba[1] == 0x03u8 && rgba[2] == 0x04u8 && rgba[3] == 0x01u8
+        assert rgba[4] == 0xbbu8 && rgba[5] == 0xccu8 && rgba[6] == 0xddu8 && rgba[7] == 0xaau8
+    }
+
+    // Zero dimensions and short buffers are rejected.
+    assert artery.services.argb32_be_to_rgba8(0u32, 1u32, b"") is .None
+    assert artery.services.argb32_be_to_rgba8(1u32, 0u32, b"") is .None
+    assert artery.services.argb32_be_to_rgba8(0u32, 0u32, b"") is .None
+    assert artery.services.argb32_be_to_rgba8(1u32, 1u32, b"\x00\x00\x00") is .None
+    assert artery.services.argb32_be_to_rgba8(2u32, 2u32, b"\x00\x00\x00\x00") is .None
+
+    // MAX_ICON_DIM (512) is inclusive; 513 and u32::MAX are rejected without trapping.
+    let wide: Vec<u8> = Vec.filled(2048u64, 0x10u8)
+    let max_ok = artery.services.argb32_be_to_rgba8(512u32, 1u32, wide.view_of())
+    assert max_ok is .Some(_)
+    if max_ok is .Some(rgba) {
+        assert rgba.len() == 2048u64
+    }
+    let tall_ok = artery.services.argb32_be_to_rgba8(1u32, 512u32, wide.view_of())
+    assert tall_ok is .Some(_)
+    assert artery.services.argb32_be_to_rgba8(513u32, 1u32, wide.view_of()) is .None
+    assert artery.services.argb32_be_to_rgba8(1u32, 513u32, wide.view_of()) is .None
+    assert artery.services.argb32_be_to_rgba8(0xFFFF_FFFFu32, 1u32, b"") is .None
+    assert artery.services.argb32_be_to_rgba8(1u32, 0xFFFF_FFFFu32, b"") is .None
+    assert artery.services.argb32_be_to_rgba8(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, b"") is .None
+}
+
+test "icon pixmap_data_url encodes tiny pixmaps and rejects oversized ones" {
+    let tiny = artery.services.pixmap_data_url(1u32, 1u32, b"\xff\x00\x00\x00")
+    assert tiny is .Some(_)
+    if tiny is .Some(u) {
+        assert u.starts_with("data:image/png;base64,")
+        assert u.len() <= artery.services.MAX_ICON_URL
+    }
+
+    let wide: Vec<u8> = Vec.filled(2048u64, 0x20u8)
+    let max_ok = artery.services.pixmap_data_url(512u32, 1u32, wide.view_of())
+    assert max_ok is .Some(_)
+
+    assert artery.services.pixmap_data_url(0u32, 1u32, b"") is .None
+    assert artery.services.pixmap_data_url(1u32, 0u32, b"") is .None
+    assert artery.services.pixmap_data_url(0u32, 0u32, b"") is .None
+    assert artery.services.pixmap_data_url(513u32, 1u32, wide.view_of()) is .None
+    assert artery.services.pixmap_data_url(1u32, 513u32, wide.view_of()) is .None
+    assert artery.services.pixmap_data_url(0xFFFF_FFFFu32, 1u32, b"") is .None
+    assert artery.services.pixmap_data_url(1u32, 0xFFFF_FFFFu32, b"") is .None
+    assert artery.services.pixmap_data_url(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, b"") is .None
+    assert artery.services.pixmap_data_url(2u32, 2u32, b"\x00\x00\x00\x00") is .None
+}
+
+test "icon svg_to_png_data_url rasterizes valid SVG and enforces size and file caps" {
+    let tiny_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"#ff0000\"/></svg>"
+    let url = artery.services.svg_to_png_data_url(tiny_svg, 8u64)
+    assert url is .Some(_)
+    if url is .Some(u) {
+        assert u.starts_with("data:image/png;base64,")
+        assert u.len() <= artery.services.MAX_ICON_URL
+    }
+
+    let max_url = artery.services.svg_to_png_data_url(tiny_svg, 512u64)
+    assert max_url is .Some(_)
+
+    // Size 0 and > 512 are rejected before rasterization.
+    assert artery.services.svg_to_png_data_url(tiny_svg, 0u64) is .None
+    assert artery.services.svg_to_png_data_url(tiny_svg, 513u64) is .None
+
+    // Spoofed/HTML documents are rejected by svg_magic.
+    assert artery.services.svg_to_png_data_url(b"<svgfoo>", 8u64) is .None
+    assert artery.services.svg_to_png_data_url(b"<html><svg></svg></html>", 8u64) is .None
+
+    // Documents over MAX_ICON_FILE (524_288) are rejected before render.
+    let oversized: Vec<u8> = Vec.filled(524_289u64, 0u8)
+    put_ascii(mut oversized, 0u64, "<svg>")
+    assert artery.services.svg_to_png_data_url(oversized.view_of(), 8u64) is .None
+}
+
+test "icon icon_bases_from preserves XDG priority order and drops relative paths" {
+    let dirs = artery.services.icon_bases_from(
+        .Some("/home/u"),
+        .Some("/data/home"),
+        "/usr/share:/opt/share",
+    )
+    assert dirs.len() == 6u64
+    assert dirs[0] == "/data/home/icons"
+    assert dirs[1] == "/home/u/.icons"
+    assert dirs[2] == "/usr/share/icons"
+    assert dirs[3] == "/usr/share/pixmaps"
+    assert dirs[4] == "/opt/share/icons"
+    assert dirs[5] == "/opt/share/pixmaps"
+
+    // data_home missing falls back to $HOME/.local/share/icons.
+    let fallback = artery.services.icon_bases_from(.Some("/home/u"), .None, "/usr/share")
+    assert fallback.len() == 4u64
+    assert fallback[0] == "/home/u/.local/share/icons"
+    assert fallback[1] == "/home/u/.icons"
+    assert fallback[2] == "/usr/share/icons"
+    assert fallback[3] == "/usr/share/pixmaps"
+
+    // Relative data_home is ignored and falls back to an absolute home.
+    let rel_data_home = artery.services.icon_bases_from(.Some("/home/u"), .Some("rel/data"), "")
+    assert rel_data_home.len() == 2u64
+    assert rel_data_home[0] == "/home/u/.local/share/icons"
+    assert rel_data_home[1] == "/home/u/.icons"
+
+    // Relative home and relative data_dirs entries are dropped.
+    let rel = artery.services.icon_bases_from(.Some("../home"), .Some("rel/data"), "/usr/share")
+    assert rel.len() == 2u64
+    assert rel[0] == "/usr/share/icons"
+    assert rel[1] == "/usr/share/pixmaps"
+
+    let rel_dirs = artery.services.icon_bases_from(.None, .Some("/dh"), "rel:/usr/share")
+    assert rel_dirs.len() == 3u64
+    assert rel_dirs[0] == "/dh/icons"
+    assert rel_dirs[1] == "/usr/share/icons"
+    assert rel_dirs[2] == "/usr/share/pixmaps"
+
+    // Empty entries never synthesize `/icons` from the root.
+    let empty = artery.services.icon_bases_from(.None, .None, "::")
+    assert empty.len() == 0u64
+    let empty_home = artery.services.icon_bases_from(.Some(""), .Some(""), "")
+    assert empty_home.len() == 0u64
+}
+
+test "icon icon_bases_from deduplicates entries and caps data_dirs segments" {
+    let dedup = artery.services.icon_bases_from(
+        .Some("/home/u"),
+        .Some("/home/u/.local/share"),
+        "/home/u/.local/share:/usr/share:/usr/share",
+    )
+    assert dedup.len() == 5u64
+    assert dedup[0] == "/home/u/.local/share/icons"
+    assert dedup[1] == "/home/u/.icons"
+    assert dedup[2] == "/home/u/.local/share/pixmaps"
+    assert dedup[3] == "/usr/share/icons"
+    assert dedup[4] == "/usr/share/pixmaps"
+
+    // 40 data_dirs segments: only the first MAX_ICON_DATA_DIRS (32) are processed.
+    let dd = std.bytes.Bytes.new()
+    for i in 0..40u64 {
+        if i > 0u64 {
+            dd.push_byte(':')
+        }
+        dd.push_str("/d${i}")
+    }
+    let dd_str = dd.to_str() ?? ""
+    let capped = artery.services.icon_bases_from(.Some("/h"), .None, dd_str)
+    assert capped.len() == 66u64
+    assert capped[2] == "/d0/icons"
+    assert capped[3] == "/d0/pixmaps"
+    assert capped[64] == "/d31/icons"
+    assert capped[65] == "/d31/pixmaps"
+    assert !capped.contains("/d32/icons")
+    assert !capped.contains("/d32/pixmaps")
+}
+
+test "icon art_data_url rejects pseudo filesystem, SVG, and missing files" {
+    provide { std.sys.SystemFs } {
+        assert artery.services.art_data_url("/proc/self/cmdline") is .None
+        assert artery.services.art_data_url("/sys/kernel/notes") is .None
+        assert artery.services.art_data_url("/dev/zero") is .None
+        assert artery.services.art_data_url("/tmp/artery-icon-service-tests-cover.svg") is .None
+        assert artery.services.art_data_url("/tmp/artery-icon-service-tests-missing.png") is .None
+    }
+}
+
+test "icon art_data_url accepts validated raster PNG and rejects spoofed magic" {
+    provide { std.sys.SystemFs } {
+        let png_path = "/tmp/artery-icon-service-tests-cover.png"
+        let png_payload = png_magic_vec()
+        let _ = try { std.sys.Fs.write(png_path, png_payload)? } catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let url = artery.services.art_data_url(png_path)
+        assert url is .Some(_)
+        if url is .Some(u) {
+            assert u.starts_with("data:image/png;base64,")
+            assert u.ends_with("iVBORw0KGgo=")
+        }
+
+        // Same .png path with GIF magic must be rejected by content validation.
+        let gif_payload = bytes_of_str("GIF89a")
+        let _ = try { std.sys.Fs.write(png_path, gif_payload)? } catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert artery.services.art_data_url(png_path) is .None
+
+        let _ = try { std.sys.Fs.remove(png_path)? } catch {
+            std.sys.IoError { .. } => ()
+        }
+    }
+}

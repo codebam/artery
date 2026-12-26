@@ -39,10 +39,21 @@ pub enum LidAction {
 }
 
 pub fn LidAction.from_str(s: str) -> LidAction {
-    LidAction.from_name(s) ?? .Ignore
+    // Fail closed to Lock on unrecognized strings; only explicit "Ignore" ignores lid close.
+    LidAction.from_name(s.trim()) ?? .Lock
 }
 
-@derive(Copy, Eq)
+test "LidAction.from_str fails closed to Lock on unknown strings and honors explicit ignore" {
+    assert LidAction.from_str("ignore") == .Ignore
+    assert LidAction.from_str("lock") == .Lock
+    assert LidAction.from_str("blank") == .Blank
+    assert LidAction.from_str("suspend") == .Suspend
+    assert LidAction.from_str("lok") == .Lock
+    assert LidAction.from_str("") == .Lock
+    assert LidAction.from_str("unknown-action") == .Lock
+}
+
+@derive(Copy, Eq, std.Name, std.FromName)
 pub enum StrayVerdict {
     Leave
     Restart
@@ -94,6 +105,11 @@ priv fn select_pam_service() -> str needs { artery.sys.ArterySys } {
 }
 
 pub fn PamAuthenticator.verify(mut r#self: PamAuthenticator, generation: u64, password: str) -> PamVerdict needs { artery.sys.ArterySys } {
+    // Fail closed before opening PAM on embedded NUL bytes; CStr truncation must never
+    // turn a NUL-containing password into a different (or empty) credential.
+    if password.contains("\0") {
+        return PamVerdict { generation, ok: false, message: .Some("password contains NUL byte") }
+    }
     let user = match artery.sys.get_current_user() {
         .Some(u) => u
         .None => return PamVerdict { generation, ok: false, message: .Some("no current user to authenticate") },
@@ -112,8 +128,8 @@ pub fn PamAuthenticator.verify(mut r#self: PamAuthenticator, generation: u64, pa
     }
     let rc = provide { std.mem.Arena } {
         let cs = std.ffi.CStr.from_str(r#self.service_name) catch { std.Malformed { .. } => c"login" }
-        let cu = std.ffi.CStr.from_str(user) catch { std.Malformed { .. } => c"" }
-        let cp = std.ffi.CStr.from_str(password) catch { std.Malformed { .. } => c"" }
+        let cu = std.ffi.CStr.from_str(user) catch { std.Malformed { .. } => return PamVerdict { generation, ok: false, message: .Some("invalid current user name") } }
+        let cp = std.ffi.CStr.from_str(password) catch { std.Malformed { .. } => return PamVerdict { generation, ok: false, message: .Some("password contains NUL byte") } }
         artery.sys.ArterySys.pam_authenticate(r#self.pam_handle, cs, cu, cp, mut err_buf, 512)
     }
     if rc == 0 {
@@ -135,6 +151,9 @@ pub fn PamAuthenticator.close(mut r#self: PamAuthenticator) needs { artery.sys.A
 /// Returns `.None` if queued (or dropped because another check is already in flight),
 /// or `.Some(verdict)` on immediate local error (e.g. unknown current user).
 pub fn PamAuthenticator.submit_async(mut r#self: PamAuthenticator, generation: u64, password: str) -> Option<PamVerdict> needs { artery.sys.ArterySys } {
+    if password.contains("\0") {
+        return .Some(PamVerdict { generation, ok: false, message: .Some("password contains NUL byte") })
+    }
     let user = match artery.sys.get_current_user() {
         .Some(u) => u
         .None => return .Some(PamVerdict { generation, ok: false, message: .Some("no current user to authenticate") }),
@@ -142,8 +161,8 @@ pub fn PamAuthenticator.submit_async(mut r#self: PamAuthenticator, generation: u
     r#self.service_name = select_pam_service()
     let rc = provide { std.mem.Arena } {
         let cs = std.ffi.CStr.from_str(r#self.service_name) catch { std.Malformed { .. } => c"login" }
-        let cu = std.ffi.CStr.from_str(user) catch { std.Malformed { .. } => c"" }
-        let cp = std.ffi.CStr.from_str(password) catch { std.Malformed { .. } => c"" }
+        let cu = std.ffi.CStr.from_str(user) catch { std.Malformed { .. } => return .Some(PamVerdict { generation, ok: false, message: .Some("invalid current user name") }) }
+        let cp = std.ffi.CStr.from_str(password) catch { std.Malformed { .. } => return .Some(PamVerdict { generation, ok: false, message: .Some("password contains NUL byte") }) }
         artery.sys.ArterySys.pam_async_submit(generation, cs, cu, cp)
     }
     if rc < 0 {
@@ -215,7 +234,9 @@ pub fn LockPowerState.perform_lock_now(mut r#self: LockPowerState) {
     r#self.lock_delay_deadline_ms = .None
     r#self.locked = true
     r#self.lock_generation += 1
+    r#self.lock_drawn_generation = 0
     r#self.lock_drawn_frames = 0
+    r#self.external_lock_surface_id = .None
     r#self.lock_owned_by_shell = r#self.mode.is_built_in()
 }
 
@@ -230,6 +251,14 @@ pub fn LockPowerState.request_lock(mut r#self: LockPowerState, now_ms: u64) {
         return
     }
     if r#self.lock_delay_ms > 0 {
+        if now_ms > std.u64.MAX - r#self.lock_delay_ms {
+            // Deadline would overflow checked u64 addition: fail closed and lock now.
+            r#self.perform_lock_now()
+            if stay_blanked {
+                r#self.outputs_blanked = true
+            }
+            return
+        }
         r#self.lock_delay_deadline_ms = .Some(now_ms + r#self.lock_delay_ms)
         r#self.lock_delay_keep_blanked = stay_blanked
         r#self.outputs_blanked = true
@@ -260,11 +289,18 @@ pub fn LockPowerState.tick_delay(mut r#self: LockPowerState, now_ms: u64) -> boo
         .Some(d) => d
         .None => return false,
     }
+    if r#self.locked && r#self.is_drawing() {
+        r#self.lock_delay_deadline_ms = .None
+        r#self.lock_delay_keep_blanked = false
+        return false
+    }
     if now_ms < deadline {
         return false
     }
     r#self.lock_delay_deadline_ms = .None
-    if !r#self.lock_delay_keep_blanked {
+    let keep_blanked = r#self.lock_delay_keep_blanked
+    r#self.lock_delay_keep_blanked = false
+    if !keep_blanked {
         r#self.outputs_blanked = false
     }
     r#self.perform_lock_now()
@@ -286,8 +322,78 @@ pub fn LockPowerState.on_frame_presented(mut r#self: LockPowerState) {
 pub fn LockPowerState.unlock(mut r#self: LockPowerState) {
     r#self.locked = false
     r#self.lock_owned_by_shell = false
+    r#self.lock_drawn_generation = 0
     r#self.lock_drawn_frames = 0
     r#self.external_lock_surface_id = .None
     r#self.lock_delay_deadline_ms = .None
+    r#self.lock_delay_keep_blanked = false
+    r#self.lock_next_stays_blanked = false
     r#self.outputs_blanked = false
+}
+
+test "perform_lock_now clears stale external_lock_surface_id on new lock generation" {
+    let lp = LockPowerState.new()
+    lp.locked = true
+    lp.lock_owned_by_shell = false
+    lp.external_lock_surface_id = .Some(777u64)
+    assert lp.is_drawing()
+
+    lp.mode = .BuiltIn
+    lp.perform_lock_now()
+    assert lp.locked
+    assert lp.lock_owned_by_shell
+    assert lp.external_lock_surface_id == .None
+    assert !lp.is_drawing()
+}
+
+test "tick_delay cancels pending delay without re-locking over an already drawing lock" {
+    let lp = LockPowerState.new()
+    lp.mode = .BuiltIn
+    lp.lock_delay_ms = 5000u64
+    lp.lock_next_stays_blanked = true
+    lp.request_lock(1000u64)
+    assert lp.lock_delay_deadline_ms.is_some()
+    assert lp.lock_delay_keep_blanked
+    assert lp.outputs_blanked
+    assert !lp.locked
+
+    // External locker draws before the delay deadline expires.
+    lp.locked = true
+    lp.lock_owned_by_shell = false
+    lp.external_lock_surface_id = .Some(888u64)
+    assert lp.is_drawing()
+    let gen_before = lp.lock_generation
+
+    assert !lp.tick_delay(6001u64)
+    assert lp.lock_generation == gen_before
+    assert !lp.lock_owned_by_shell
+    assert lp.external_lock_surface_id == .Some(888u64)
+    assert lp.is_drawing()
+    assert lp.lock_delay_deadline_ms == .None
+    assert !lp.lock_delay_keep_blanked
+}
+
+test "tick_delay consumes lock_delay_keep_blanked and unlock resets blank flags" {
+    let lp = LockPowerState.new()
+    lp.mode = .BuiltIn
+    lp.lock_delay_ms = 1000u64
+    lp.lock_next_stays_blanked = true
+    lp.request_lock(100u64)
+    assert lp.lock_delay_keep_blanked
+
+    assert lp.tick_delay(1100u64)
+    assert lp.locked
+    assert !lp.lock_delay_keep_blanked
+    assert lp.lock_delay_deadline_ms == .None
+
+    // Unlock clears both blank flags and any pending deadline.
+    lp.lock_delay_keep_blanked = true
+    lp.lock_next_stays_blanked = true
+    lp.lock_delay_deadline_ms = .Some(5000u64)
+    lp.unlock()
+    assert !lp.locked
+    assert !lp.lock_delay_keep_blanked
+    assert !lp.lock_next_stays_blanked
+    assert lp.lock_delay_deadline_ms == .None
+    assert !lp.outputs_blanked
 }

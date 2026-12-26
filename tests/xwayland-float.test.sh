@@ -25,7 +25,7 @@
 # without X11 and this is not the test to make it a requirement.
 #
 #   tests/xwayland-float.test.sh build/viewport
-set -u
+set -uo pipefail
 
 viewport=${1:-build/viewport}
 
@@ -74,19 +74,24 @@ if ! command -v Xwayland >/dev/null 2>&1; then
 fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 client_pid=
 subscriber_pid=
+cleanup_done=
 
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	for pid in "$client_pid" "$subscriber_pid" "$viewport_pid"; do
 		[ -n "$pid" ] && kill "$pid" 2>/dev/null
 	done
 	wait 2>/dev/null
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 client=$workdir/float-client
 # shellcheck disable=SC2046 # pkg-config output is a word list on purpose
@@ -128,12 +133,37 @@ if [ -z "$display" ]; then
 	exit 1
 fi
 
+# `msg -t subscribe` prints nothing until the first event arrives, so the
+# only sign it is attached is its own open control socket. Bounded wait
+# rather than a fixed sleep: a loaded machine can take longer to connect.
+await_subscriber() {
+	local pid=$1
+	for _ in $(seq 1 100); do
+		if ls -l "/proc/$pid/fd" 2>/dev/null | grep 'socket:\[' >/dev/null; then
+			return 0
+		fi
+		# Exited children stay visible to kill -0 as zombies; /proc/stat's
+		# state field is what distinguishes a dead subscriber.
+		if [ ! -r "/proc/$pid/stat" ]; then
+			return 1
+		fi
+		state=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1)
+		[ "$state" = Z ] && return 1
+		sleep 0.05
+	done
+	return 1
+}
+
 # Subscribed before the first client maps, because an announcement that has
 # already gone out is not replayed to a subscriber that arrived late.
 "$viewport" msg --socket "$socket" --timeout 0 -t subscribe view.added \
 	>"$events" 2>&1 &
 subscriber_pid=$!
-sleep 0.5
+if ! await_subscriber "$subscriber_pid"; then
+	echo "FAIL: the view.added subscriber never attached" >&2
+	cat "$events" >&2
+	exit 1
+fi
 
 status=0
 

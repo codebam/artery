@@ -12,11 +12,11 @@
 # a test that joined the live one would be watching whatever the user is
 # actually listening to.
 #
-#   tests/mpris.test.sh target/debug/viewport target/debug/examples/mpris-player
-set -u
+#   tests/mpris.test.sh build/artery build/mpris-player
+set -uo pipefail
 
-viewport=${1:-target/debug/viewport}
-player=${2:-target/debug/examples/mpris-player}
+viewport=${1:-build/artery}
+player=${2:-build/mpris-player}
 
 for binary in "$viewport" "$player"; do
 	if [ ! -x "$binary" ]; then
@@ -26,6 +26,10 @@ for binary in "$viewport" "$player"; do
 done
 viewport=$(realpath "$viewport")
 player=$(realpath "$player")
+
+# How long to watch the no-media-widget subscriber for stray updates. Short
+# by default; override with VIEWPORT_MPRIS_QUIET_SECONDS on a slow runner.
+quiet_seconds=${VIEWPORT_MPRIS_QUIET_SECONDS:-1}
 
 
 strict_tests() {
@@ -74,14 +78,17 @@ if [ "${VIEWPORT_MPRIS_TEST_BUS:-}" != yes ]; then
 	exec dbus-run-session --config-file="$bus_config" -- "$0" "$viewport" "$player"
 fi
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 player_pid=
 subscribe_pid=
+cleaned_up=0
 
 # By PID, and named ones: pattern matching on "viewport" has killed a live
 # session more than once and this runs on the same machine as one.
 cleanup() {
+	[ "$cleaned_up" = 1 ] && return 0
+	cleaned_up=1
 	[ -n "$subscribe_pid" ] && kill "$subscribe_pid" 2>/dev/null
 	[ -n "$player_pid" ] && kill "$player_pid" 2>/dev/null
 	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
@@ -90,7 +97,7 @@ cleanup() {
 	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {
@@ -118,7 +125,22 @@ start_viewport() {
 }
 
 socket_of() {
-	grep -o "control socket at .*" "$1" | tail -1 | cut -d' ' -f4-
+	grep -o "control socket at .*" "$1" | tail -1 | cut -d' ' -f4- || true
+}
+
+# Wait until the control socket has a connected client besides its listener,
+# which is the handshake a streaming subscriber does not print. Bounded, and
+# without a fixed startup sleep; /proc/net/unix is the observable connection.
+wait_for_subscriber() {
+	local _
+	for _ in $(seq 1 50); do
+		if [ "$(grep -Fc " $socket" /proc/net/unix 2>/dev/null || true)" -ge 2 ]; then
+			return 0
+		fi
+		kill -0 "$subscribe_pid" 2>/dev/null || return 1
+		sleep 0.1
+	done
+	return 1
 }
 
 # The player runs for the whole test: what changes between the two halves is
@@ -145,7 +167,7 @@ socket=$(socket_of "$workdir/with.log")
 subscribe_pid=$!
 # A message the compositor sends on its own would be missed by a subscriber
 # that started late, so the press below is what makes it send another one.
-sleep 0.5
+wait_for_subscriber || true
 "$viewport" msg --socket "$socket" -t mpris.control --action play-pause \
 	>/dev/null 2>&1
 # Two updates arrive: the one the compositor sends when the widget appears,
@@ -158,7 +180,7 @@ done
 kill "$subscribe_pid" 2>/dev/null
 wait "$subscribe_pid" 2>/dev/null
 subscribe_pid=
-update=$(grep '"mpris.update"' "$workdir/events.json" | tail -1)
+update=$(grep '"mpris.update"' "$workdir/events.json" | tail -1 || true)
 
 check "a button press reaches the player over the bus" yes \
 	"$(grep -q "^play-pause" "$workdir/player.log" && echo yes || echo no)"
@@ -190,7 +212,9 @@ check "skipping reaches the player too" yes \
 # calling.
 before=$(wc -l <"$workdir/player.log")
 "$viewport" msg --socket "$socket" -t mpris.control --action openuri >/dev/null 2>&1
-sleep 0.3
+# The control socket handles the rejected action before the barrier, so a
+# query round-trip is enough to know it was processed; no fixed sleep.
+"$viewport" msg --socket "$socket" -t session.query >/dev/null 2>&1 || true
 check "an action that is not one of the four does nothing" "$before" \
 	"$(wc -l <"$workdir/player.log")"
 
@@ -212,7 +236,15 @@ socket=$(socket_of "$workdir/without.log")
 "$viewport" msg --socket "$socket" --timeout 0 -t subscribe mpris.update \
 	>"$workdir/quiet.json" 2>&1 &
 subscribe_pid=$!
-sleep 2
+wait_for_subscriber || true
+# Watched for a bounded window and then stopped, rather than waited on: what
+# is being checked is that nothing arrives, and nothing arriving is not an
+# event to wait for. Break as soon as something does.
+quiet_tenths=$((quiet_seconds * 10))
+for _ in $(seq 1 "$quiet_tenths"); do
+	[ -s "$workdir/quiet.json" ] && break
+	sleep 0.1
+done
 kill "$subscribe_pid" 2>/dev/null
 wait "$subscribe_pid" 2>/dev/null
 subscribe_pid=

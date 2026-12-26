@@ -1,0 +1,154 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security regression tests for NotificationService ownership, MAX_OWNERS
+/// bounded eviction, fail-closed may_close, and strict Notify argument decoding.
+namespace artery.tests
+
+priv fn test_decode_notify_fails(body: Vec<u8>) -> bool {
+    try {
+        let _ = artery.services.decode_notify_args(body.clone())?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+}
+
+priv fn test_valid_notify_body() -> artery_dbus.TlvEncoder {
+    let enc = artery_dbus.TlvEncoder.new()
+    enc.push_str("test-app")
+    enc.push_u32(0u32)
+    enc.push_str("")
+    enc.push_str("Summary")
+    enc.push_str("Body text")
+    enc.push_empty_array("s")
+    enc.push_empty_array("{sv}")
+    enc.push_i32(5000i32)
+    enc
+}
+
+test "notification may_close fails closed for unknown, evicted, and non-owner ids" {
+    let svc = artery.services.NotificationService.new(16u64)
+    let (id, _) = svc.notify(
+        "app", 0u32, "", "s", "b", [], -1i32, 1u8, "", "", false, false, .Some(":1.10"), 1000u64,
+    )
+    assert svc.may_close(id, .Some(":1.10"))
+    assert !svc.may_close(id, .Some(":1.99"))
+    assert !svc.may_close(99999u32, .Some(":1.10"))
+    assert !svc.may_close(0u32, .Some(":1.10"))
+    assert svc.may_close(id, .None)
+
+    assert !svc.close_notification(id, .Some(":1.99"))
+    assert !svc.close_notification(99999u32, .Some(":1.10"))
+    assert !svc.close_notification(0u32, .Some(":1.10"))
+    assert svc.owners.contains(id)
+
+    assert svc.close_notification(id, .Some(":1.10"))
+    assert !svc.owners.contains(id)
+    // Once dismissed, the id is unknown and must fail closed for senders.
+    assert !svc.may_close(id, .Some(":1.10"))
+    assert !svc.close_notification(id, .Some(":1.10"))
+}
+
+test "notification MAX_OWNERS pressure evicts at most one entry instead of global wipe" {
+    let svc = artery.services.NotificationService.new(0u64)
+    let tracked_ids: Vec<u32> = []
+    for i in 0..artery.services.MAX_OWNERS {
+        let owner = "owner_$i"
+        let (id, _) = svc.notify(
+            "app", 0u32, "", "s", "b", [], -1i32, 1u8, "", "", false, true, .Some(owner), 1000u64,
+        )
+        if i < 16u64 {
+            tracked_ids.push(id)
+        }
+    }
+    assert svc.owners.len() == artery.services.MAX_OWNERS
+
+    for k in 0..tracked_ids.len() {
+        assert svc.may_close(tracked_ids[k], .Some("owner_$k"))
+    }
+
+    // One extra notify evicts at most ONE entry and never wipes the map.
+    let _ = svc.notify(
+        "app", 0u32, "", "s", "b", [], -1i32, 1u8, "", "", false, true, .Some(":1.spammer"), 1000u64,
+    )
+    assert svc.owners.len() == artery.services.MAX_OWNERS
+
+    let mut_remaining = 0u64
+    for k in 0..tracked_ids.len() {
+        let tid = tracked_ids[k]
+        if svc.may_close(tid, .Some("owner_$k")) {
+            mut_remaining = mut_remaining + 1
+        } else {
+            // Evicted/unknown entries fail closed for everyone.
+            assert !svc.may_close(tid, .Some(":1.spammer"))
+            assert !svc.may_close(tid, .Some("owner_$k"))
+        }
+    }
+    assert mut_remaining >= 15u64
+
+    // Repeated overflow keeps the map bounded at MAX_OWNERS instead of resetting it.
+    for _ in 0..32u64 {
+        let _ = svc.notify(
+            "app", 0u32, "", "s", "b", [], -1i32, 1u8, "", "", false, true, .Some(":1.spammer"), 1000u64,
+        )
+        assert svc.owners.len() == artery.services.MAX_OWNERS
+    }
+}
+
+test "notification decode_notify_args rejects malformed Notify and accepts valid payload" {
+    let valid = test_valid_notify_body()
+    let parsed = try { artery.services.decode_notify_args(valid.buf.view_of().to_vec())? } catch {
+        std.Malformed { .. } => {
+            assert false
+            return
+        }
+    }
+    assert parsed.app_name == "test-app"
+    assert parsed.summary == "Summary"
+    assert parsed.body == "Body text"
+    assert parsed.expire_timeout == 5000i32
+    assert parsed.actions.is_empty()
+
+    // Empty body and truncated required leading strings.
+    assert test_decode_notify_fails([])
+    let partial = artery_dbus.TlvEncoder.new()
+    partial.push_str("only-app")
+    assert test_decode_notify_fails(partial.buf.view_of().to_vec())
+
+    // Wrong tag on replaces_id (str instead of u32).
+    let bad_u32 = artery_dbus.TlvEncoder.new()
+    bad_u32.push_str("app"); bad_u32.push_str("not-u32")
+    assert test_decode_notify_fails(bad_u32.buf.view_of().to_vec())
+
+    // Valid prefix + non-array actions tag.
+    let bad_actions = artery_dbus.TlvEncoder.new()
+    bad_actions.push_str("app"); bad_actions.push_u32(0u32); bad_actions.push_str("")
+    bad_actions.push_str("s"); bad_actions.push_str("b")
+    bad_actions.push_u32(0u32)
+    assert test_decode_notify_fails(bad_actions.buf.view_of().to_vec())
+
+    // Action array declaring more elements than present.
+    let short_actions = artery_dbus.TlvEncoder.new()
+    short_actions.push_str("app"); short_actions.push_u32(0u32); short_actions.push_str("")
+    short_actions.push_str("s"); short_actions.push_str("b")
+    let inner = artery_dbus.TlvEncoder.new()
+    inner.push_str("default"); inner.push_str("Open")
+    inner.arg_count = 4u32
+    short_actions.push_array("s", inner)
+    short_actions.push_empty_array("{sv}")
+    short_actions.push_i32(5000i32)
+    assert test_decode_notify_fails(short_actions.buf.view_of().to_vec())
+
+    // Missing expire_timeout tail.
+    let no_timeout = artery_dbus.TlvEncoder.new()
+    no_timeout.push_str("app"); no_timeout.push_u32(0u32); no_timeout.push_str("")
+    no_timeout.push_str("s"); no_timeout.push_str("b")
+    no_timeout.push_empty_array("s"); no_timeout.push_empty_array("{sv}")
+    assert test_decode_notify_fails(no_timeout.buf.view_of().to_vec())
+
+    // Truncated string length field inside body (declared string length exceeds bytes left).
+    let trunc_enc = artery_dbus.TlvEncoder.new()
+    trunc_enc.push_str("app"); trunc_enc.push_u32(0u32); trunc_enc.push_str("")
+    trunc_enc.push_str("summary"); trunc_enc.push_str("body-content")
+    let raw = trunc_enc.buf.view_of()
+    assert test_decode_notify_fails(raw[0..raw.len() - 7].to_vec())
+}

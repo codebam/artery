@@ -1,0 +1,370 @@
+namespace vein
+
+// Negative protocol validation tests for zwp_virtual_keyboard_v1 and
+// zwlr_virtual_pointer_v1, plus client-disconnect / object-destroy Destroy
+// event emission on handlers.InputExtState.
+
+priv fn vin_mk_req(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, new_obj_id: u64, args: [wl.RawArg]) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn vin_mk_disconnect(client_id: u64) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_CLIENT_DISCONNECT
+    raw.client_id = client_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn vin_mk_obj_destroy(client_id: u64, obj_id: u64, iface_idx: u32) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_OBJ_DESTROY
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn vin_vkb_key_args(time_ms: u32, keycode: u32, state: u32) -> Vec<wl.RawArg> {
+    [wl.RawArg.uint(time_ms), wl.RawArg.uint(keycode), wl.RawArg.uint(state)]
+}
+
+priv fn vin_vkb_mod_args(depressed: u32, latched: u32, locked: u32, group: u32) -> Vec<wl.RawArg> {
+    [wl.RawArg.uint(depressed), wl.RawArg.uint(latched), wl.RawArg.uint(locked), wl.RawArg.uint(group)]
+}
+
+priv fn vin_vptr_abs_args(time_ms: u32, x: u32, y: u32, x_extent: u32, y_extent: u32) -> Vec<wl.RawArg> {
+    [wl.RawArg.uint(time_ms), wl.RawArg.uint(x), wl.RawArg.uint(y), wl.RawArg.uint(x_extent), wl.RawArg.uint(y_extent)]
+}
+
+// Closes keymap FDs from events already drained out of InputExtState. Drained
+// events have left pending_vkb_events, so on disconnect/destroy cleanup never
+// touches their descriptors and there is no double close.
+priv fn vin_close_drained_keymaps(evs: [handlers.VirtualKeyboardEvent]) needs { VeinSys } {
+    for ev in evs {
+        match ev {
+            .Keymap { fd, .. } => {
+                if fd >= 0i32 {
+                    VeinSys.wl_close_fd(fd)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn vin_memfd(size_bytes: u64) -> i32 needs { VeinSys } {
+    let data = [0u8]
+    VeinSys.wl_create_memfd_with_bytes(data, std.ffi.CSize.from_u64(size_bytes))
+}
+
+test "virtual_keyboard NO_KEYMAP rejects key and modifiers before keymap per object" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let mgr = proto.IFACE_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1
+        let vkb = proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1
+
+        assert ie.handle_event(vin_mk_req(1u64, 50u64, mgr, proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, 501u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+        assert ie.handle_event(vin_mk_req(1u64, 50u64, mgr, proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, 502u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+
+        // key before keymap is refused and never reaches the runtime queue
+        assert ie.handle_event(vin_mk_req(1u64, 501u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, vin_vkb_key_args(10u32, 30u32, 1u32)), space)
+        assert ie.pending_vkb_events.is_empty()
+
+        // modifiers before keymap is refused too
+        assert ie.handle_event(vin_mk_req(1u64, 501u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS, 0u64, vin_vkb_mod_args(1u32, 2u32, 4u32, 0u32)), space)
+        assert ie.pending_vkb_events.is_empty()
+
+        // keymap state is tracked per virtual-keyboard object: uploading a
+        // keymap on 501 must not unlock key/modifiers on sibling keyboard 502
+        let km_fd = vin_memfd(64u64)
+        assert km_fd >= 0i32
+        assert ie.handle_event(vin_mk_req(1u64, 501u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+            wl.RawArg.uint(proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1),
+            wl.RawArg.fd(km_fd),
+            wl.RawArg.uint(64u32),
+        ]), space)
+        let km_evs = ie.drain_vkb_events()
+        assert km_evs.len() == 1u64
+        assert km_evs[0] is handlers.VirtualKeyboardEvent.Keymap { vkb_obj_id: 501u64, format: 1u32, size: 64u32, .. }
+        vin_close_drained_keymaps(km_evs)
+
+        // 502 still has no keymap of its own
+        assert ie.handle_event(vin_mk_req(1u64, 502u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, vin_vkb_key_args(11u32, 30u32, 1u32)), space)
+        assert ie.handle_event(vin_mk_req(1u64, 502u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS, 0u64, vin_vkb_mod_args(0u32, 0u32, 1u32, 0u32)), space)
+        assert ie.pending_vkb_events.is_empty()
+
+        // 501 with an accepted keymap now delivers key and modifiers in order
+        assert ie.handle_event(vin_mk_req(1u64, 501u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, vin_vkb_key_args(12u32, 30u32, 1u32)), space)
+        assert ie.handle_event(vin_mk_req(1u64, 501u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_MODIFIERS, 0u64, vin_vkb_mod_args(1u32, 2u32, 4u32, 0u32)), space)
+        let ok_evs = ie.drain_vkb_events()
+        assert ok_evs.len() == 2u64
+        assert ok_evs[0] is handlers.VirtualKeyboardEvent.Key { vkb_obj_id: 501u64, time_ms: 12u32, keycode: 30u32, state: 1u32 }
+        assert ok_evs[1] is handlers.VirtualKeyboardEvent.Modifiers { vkb_obj_id: 501u64, depressed: 1u32, latched: 2u32, locked: 4u32, group: 0u32 }
+    }
+}
+
+test "virtual_keyboard keymap rejects unknown format and zero XKB_V1 size and keeps NO_KEYMAP valid" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let mgr = proto.IFACE_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1
+        let vkb = proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1
+
+        assert ie.handle_event(vin_mk_req(1u64, 50u64, mgr, proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, 510u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+
+        // Formats outside wl_keyboard.keymap_format {no_keymap=0, xkb_v1=1} are rejected
+        for bad_fmt in [2u32, 7u32, 4294967295u32] {
+            assert ie.handle_event(vin_mk_req(1u64, 510u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+                wl.RawArg.uint(bad_fmt),
+                wl.RawArg.fd(-1i32),
+                wl.RawArg.uint(4096u32),
+            ]), space)
+            assert ie.pending_vkb_events.is_empty()
+        }
+
+        // XKB_V1 with zero byte length is not a keymap
+        assert ie.handle_event(vin_mk_req(1u64, 510u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+            wl.RawArg.uint(proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1),
+            wl.RawArg.fd(-1i32),
+            wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.pending_vkb_events.is_empty()
+
+        // Refused keymaps did not set keymap state: key is still NO_KEYMAP
+        assert ie.handle_event(vin_mk_req(1u64, 510u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, vin_vkb_key_args(20u32, 30u32, 1u32)), space)
+        assert ie.pending_vkb_events.is_empty()
+
+        // NO_KEYMAP (format 0, size 0) is a valid explicit keymap selection
+        let no_km_fd = vin_memfd(0u64)
+        assert no_km_fd >= 0i32
+        assert ie.handle_event(vin_mk_req(1u64, 510u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+            wl.RawArg.uint(proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP),
+            wl.RawArg.fd(no_km_fd),
+            wl.RawArg.uint(0u32),
+        ]), space)
+        let km_evs = ie.drain_vkb_events()
+        assert km_evs.len() == 1u64
+        assert km_evs[0] is handlers.VirtualKeyboardEvent.Keymap { vkb_obj_id: 510u64, format: 0u32, size: 0u32, .. }
+        vin_close_drained_keymaps(km_evs)
+
+        // After an accepted keymap request, key delivery works (wtype/no_keymap path)
+        assert ie.handle_event(vin_mk_req(1u64, 510u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY, 0u64, vin_vkb_key_args(21u32, 30u32, 1u32)), space)
+        let key_evs = ie.drain_vkb_events()
+        assert key_evs.len() == 1u64
+        assert key_evs[0] is handlers.VirtualKeyboardEvent.Key { vkb_obj_id: 510u64, time_ms: 21u32, keycode: 30u32, state: 1u32 }
+    }
+}
+
+test "virtual_pointer motion_absolute rejects zero x_extent or y_extent" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let pmgr = proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1
+        let vp = proto.IFACE_ZWLR_VIRTUAL_POINTER_V1
+
+        assert ie.handle_event(vin_mk_req(2u64, 60u64, pmgr, proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER, 601u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+
+        // x_extent == 0, y_extent == 0, and both zero are all invalid
+        assert ie.handle_event(vin_mk_req(2u64, 601u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE, 0u64, vin_vptr_abs_args(1u32, 100u32, 200u32, 0u32, 1080u32)), space)
+        assert ie.pending_vptr_events.is_empty()
+
+        assert ie.handle_event(vin_mk_req(2u64, 601u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE, 0u64, vin_vptr_abs_args(2u32, 100u32, 200u32, 1920u32, 0u32)), space)
+        assert ie.pending_vptr_events.is_empty()
+
+        assert ie.handle_event(vin_mk_req(2u64, 601u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE, 0u64, vin_vptr_abs_args(3u32, 100u32, 200u32, 0u32, 0u32)), space)
+        assert ie.pending_vptr_events.is_empty()
+
+        // Non-zero extents are accepted
+        assert ie.handle_event(vin_mk_req(2u64, 601u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_MOTION_ABSOLUTE, 0u64, vin_vptr_abs_args(4u32, 960u32, 540u32, 1920u32, 1080u32)), space)
+        let evs = ie.drain_vptr_events()
+        assert evs.len() == 1u64
+        assert evs[0] is handlers.VirtualPointerEvent.MotionAbsolute {
+            vptr_obj_id: 601u64, time_ms: 4u32, x: 960u32, y: 540u32, x_extent: 1920u32, y_extent: 1080u32, ..
+        }
+    }
+}
+
+test "virtual_pointer button rejects invalid button state and accepts released and pressed" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let pmgr = proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1
+        let vp = proto.IFACE_ZWLR_VIRTUAL_POINTER_V1
+
+        assert ie.handle_event(vin_mk_req(2u64, 60u64, pmgr, proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER, 602u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+
+        for bad_state in [2u32, 3u32, 4294967295u32] {
+            assert ie.handle_event(vin_mk_req(2u64, 602u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_BUTTON, 0u64, [
+                wl.RawArg.uint(10u32), wl.RawArg.uint(272u32), wl.RawArg.uint(bad_state),
+            ]), space)
+            assert ie.pending_vptr_events.is_empty()
+        }
+
+        assert ie.handle_event(vin_mk_req(2u64, 602u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_BUTTON, 0u64, [
+            wl.RawArg.uint(11u32), wl.RawArg.uint(272u32), wl.RawArg.uint(proto.ENUM_WL_POINTER_BUTTON_STATE_PRESSED),
+        ]), space)
+        assert ie.handle_event(vin_mk_req(2u64, 602u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_BUTTON, 0u64, [
+            wl.RawArg.uint(12u32), wl.RawArg.uint(272u32), wl.RawArg.uint(proto.ENUM_WL_POINTER_BUTTON_STATE_RELEASED),
+        ]), space)
+
+        let evs = ie.drain_vptr_events()
+        assert evs.len() == 2u64
+        assert evs[0] is handlers.VirtualPointerEvent.Button { vptr_obj_id: 602u64, time_ms: 11u32, button: 272u32, state: 1u32, .. }
+        assert evs[1] is handlers.VirtualPointerEvent.Button { vptr_obj_id: 602u64, time_ms: 12u32, button: 272u32, state: 0u32, .. }
+    }
+}
+
+test "virtual_pointer axis and axis_source reject out-of-range enums on every axis opcode" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let pmgr = proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1
+        let vp = proto.IFACE_ZWLR_VIRTUAL_POINTER_V1
+
+        assert ie.handle_event(vin_mk_req(2u64, 60u64, pmgr, proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER, 603u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+
+        // axis > 1 is invalid on axis, axis_stop, and axis_discrete
+        for bad_axis in [2u32, 9u32, 4294967295u32] {
+            assert ie.handle_event(vin_mk_req(2u64, 603u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS, 0u64, [
+                wl.RawArg.uint(1u32), wl.RawArg.uint(bad_axis), wl.RawArg.fixed_raw(256i32),
+            ]), space)
+            assert ie.pending_vptr_events.is_empty()
+
+            assert ie.handle_event(vin_mk_req(2u64, 603u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS_STOP, 0u64, [
+                wl.RawArg.uint(2u32), wl.RawArg.uint(bad_axis),
+            ]), space)
+            assert ie.pending_vptr_events.is_empty()
+
+            assert ie.handle_event(vin_mk_req(2u64, 603u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS_DISCRETE, 0u64, [
+                wl.RawArg.uint(3u32), wl.RawArg.uint(bad_axis), wl.RawArg.fixed_raw(256i32), wl.RawArg.int(1i32),
+            ]), space)
+            assert ie.pending_vptr_events.is_empty()
+        }
+
+        // axis_source > wheel_tilt (3) is invalid
+        for bad_src in [4u32, 99u32] {
+            assert ie.handle_event(vin_mk_req(2u64, 603u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS_SOURCE, 0u64, [
+                wl.RawArg.uint(bad_src),
+            ]), space)
+            assert ie.pending_vptr_events.is_empty()
+        }
+
+        // Valid axis 0 and 1 and axis sources 0..3 pass
+        assert ie.handle_event(vin_mk_req(2u64, 603u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS, 0u64, [
+            wl.RawArg.uint(4u32), wl.RawArg.uint(proto.ENUM_WL_POINTER_AXIS_VERTICAL_SCROLL), wl.RawArg.fixed_raw(256i32),
+        ]), space)
+        assert ie.handle_event(vin_mk_req(2u64, 603u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS_STOP, 0u64, [
+            wl.RawArg.uint(5u32), wl.RawArg.uint(proto.ENUM_WL_POINTER_AXIS_HORIZONTAL_SCROLL),
+        ]), space)
+        assert ie.handle_event(vin_mk_req(2u64, 603u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS_DISCRETE, 0u64, [
+            wl.RawArg.uint(6u32), wl.RawArg.uint(proto.ENUM_WL_POINTER_AXIS_VERTICAL_SCROLL), wl.RawArg.fixed_raw(-256i32), wl.RawArg.int(-1i32),
+        ]), space)
+        for src in [0u32, 1u32, 2u32, 3u32] {
+            assert ie.handle_event(vin_mk_req(2u64, 603u64, vp, proto.REQ_ZWLR_VIRTUAL_POINTER_V1_AXIS_SOURCE, 0u64, [
+                wl.RawArg.uint(src),
+            ]), space)
+        }
+        let evs = ie.drain_vptr_events()
+        assert evs.len() == 7u64
+        assert evs[0] is handlers.VirtualPointerEvent.Axis { vptr_obj_id: 603u64, axis: 0u32, .. }
+        assert evs[1] is handlers.VirtualPointerEvent.AxisStop { vptr_obj_id: 603u64, axis: 1u32, .. }
+        assert evs[2] is handlers.VirtualPointerEvent.AxisDiscrete { vptr_obj_id: 603u64, axis: 0u32, discrete: -1i32, .. }
+        assert evs[3] is handlers.VirtualPointerEvent.AxisSource { vptr_obj_id: 603u64, axis_source: 0u32 }
+        assert evs[6] is handlers.VirtualPointerEvent.AxisSource { vptr_obj_id: 603u64, axis_source: 3u32 }
+    }
+}
+
+test "virtual_keyboard and virtual_pointer emit Destroy once on client disconnect and object destroy" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let mgr = proto.IFACE_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1
+        let vkb = proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1
+        let pmgr = proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1
+        let vp = proto.IFACE_ZWLR_VIRTUAL_POINTER_V1
+
+        // Client 1 owns keyboard 701 and pointer 711 (with output 777)
+        assert ie.handle_event(vin_mk_req(1u64, 50u64, mgr, proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, 701u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+        assert ie.handle_event(vin_mk_req(1u64, 60u64, pmgr, proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER_WITH_OUTPUT, 711u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.obj(777u64), wl.RawArg.empty(),
+        ]), space)
+
+        // Client 2 owns keyboard 702 and pointer 712 (with output 888)
+        assert ie.handle_event(vin_mk_req(2u64, 51u64, mgr, proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, 702u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+        assert ie.handle_event(vin_mk_req(2u64, 61u64, pmgr, proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER_WITH_OUTPUT, 712u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.obj(888u64), wl.RawArg.empty(),
+        ]), space)
+
+        // Client 1 disconnect removes only client 1 devices and emits Destroy for each
+        assert !ie.handle_event(vin_mk_disconnect(1u64), space)
+        assert !ie.virtual_keyboards.contains(701u64)
+        assert !ie.virtual_pointers.contains(711u64)
+        assert ie.virtual_keyboards.contains(702u64)
+        assert ie.virtual_pointers.contains(712u64)
+
+        let dis_vkbs = ie.drain_vkb_events()
+        assert dis_vkbs.len() == 1u64
+        assert dis_vkbs[0] is handlers.VirtualKeyboardEvent.Destroy { vkb_obj_id: 701u64 }
+        let dis_vptrs = ie.drain_vptr_events()
+        assert dis_vptrs.len() == 1u64
+        assert dis_vptrs[0] is handlers.VirtualPointerEvent.Destroy { vptr_obj_id: 711u64, output_obj_id: 777u64 }
+
+        // Replayed disconnect for an already-gone client emits nothing
+        assert !ie.handle_event(vin_mk_disconnect(1u64), space)
+        assert ie.pending_vkb_events.is_empty()
+        assert ie.pending_vptr_events.is_empty()
+
+        // Wire-level object destroy (EV_OBJ_DESTROY) emits Destroy once per object
+        assert !ie.handle_event(vin_mk_obj_destroy(2u64, 702u64, vkb), space)
+        assert !ie.handle_event(vin_mk_obj_destroy(2u64, 712u64, vp), space)
+        assert !ie.handle_event(vin_mk_obj_destroy(2u64, 702u64, vkb), space)
+        assert !ie.handle_event(vin_mk_obj_destroy(2u64, 712u64, vp), space)
+        assert !ie.virtual_keyboards.contains(702u64)
+        assert !ie.virtual_pointers.contains(712u64)
+
+        let od_vkbs = ie.drain_vkb_events()
+        assert od_vkbs.len() == 1u64
+        assert od_vkbs[0] is handlers.VirtualKeyboardEvent.Destroy { vkb_obj_id: 702u64 }
+        let od_vptrs = ie.drain_vptr_events()
+        assert od_vptrs.len() == 1u64
+        assert od_vptrs[0] is handlers.VirtualPointerEvent.Destroy { vptr_obj_id: 712u64, output_obj_id: 888u64 }
+
+        // Explicit destroy request followed by EV_OBJ_DESTROY also emits once
+        assert ie.handle_event(vin_mk_req(2u64, 51u64, mgr, proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, 703u64, [
+            wl.RawArg.obj(10u64), wl.RawArg.empty(),
+        ]), space)
+        assert ie.handle_event(vin_mk_req(2u64, 703u64, vkb, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_DESTROY, 0u64, []), space)
+        assert !ie.handle_event(vin_mk_obj_destroy(2u64, 703u64, vkb), space)
+        let req_d = ie.drain_vkb_events()
+        assert req_d.len() == 1u64
+        assert req_d[0] is handlers.VirtualKeyboardEvent.Destroy { vkb_obj_id: 703u64 }
+    }
+}

@@ -11,13 +11,13 @@
 # Run it directly, or through scripts/integration.sh which compiles the
 # clients first:
 #
-#   tests/capture.test.sh build/viewport \
-#     build/viewport-test-paint-client build/viewport-test-capture-client
-set -u
+#   tests/capture.test.sh build/artery \
+#     build/paint-client build/capture-client
+set -uo pipefail
 
-viewport=${1:-build/viewport}
-paint_client=${2:-build/viewport-test-paint-client}
-capture_client=${3:-build/viewport-test-capture-client}
+viewport=${1:-build/artery}
+paint_client=${2:-build/paint-client}
+capture_client=${3:-build/capture-client}
 # "tiling" or "scrolling". The scrolling layout clips and rescales every window
 # on every frame, which is the harder case for a capture to survive: the size
 # churn that came out of that is what froze the sharing client.
@@ -43,20 +43,30 @@ body=ffff0000
 edge=ff0000ff
 expected=$body
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 paint_pid=
 filler_pids=()
+cleaned_up=0
 
 cleanup() {
 	# By PID only. Pattern matching on "viewport" has killed a live session
 	# more than once, and this script runs on the same machine as one.
+	[ "$cleaned_up" = 1 ] && return 0
+	cleaned_up=1
+	local pid
 	for pid in "${filler_pids[@]+"${filler_pids[@]}"}"; do
 		kill "$pid" 2>/dev/null
+		wait "$pid" 2>/dev/null
 	done
-	[ -n "$paint_pid" ] && kill "$paint_pid" 2>/dev/null
-	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
-	wait 2>/dev/null
+	if [ -n "$paint_pid" ]; then
+		kill "$paint_pid" 2>/dev/null
+		wait "$paint_pid" 2>/dev/null
+	fi
+	if [ -n "$viewport_pid" ]; then
+		kill "$viewport_pid" 2>/dev/null
+		wait "$viewport_pid" 2>/dev/null
+	fi
 	rm -rf "$workdir"
 }
 trap cleanup EXIT INT TERM
@@ -90,7 +100,7 @@ viewport_pid=$!
 display=
 for _ in $(seq 1 100); do
 	display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' "$workdir/viewport.log" \
-		| head -1 | cut -d= -f2)
+		| head -1 | cut -d= -f2 || true)
 	[ -n "$display" ] && break
 	kill -0 "$viewport_pid" 2>/dev/null || break
 	sleep 0.1
@@ -201,7 +211,7 @@ if [ "$status" -eq 0 ] && [ "$privacy" = private ]; then
 	# Prove absence of red came from policy rather than from a window that was
 	# never in output capture. This also exercises the runtime allow direction.
 	view_id=$(grep -oE 'view [0-9]+:' "$workdir/viewport.log" | head -1 \
-		| cut -d' ' -f2 | tr -d ':')
+		| cut -d' ' -f2 | tr -d ':' || true)
 	if [ "$status" -eq 0 ] && [ -n "$view_id" ] && "$viewport" msg \
 			--socket "$XDG_RUNTIME_DIR/viewport-$display.sock" \
 			-t view.capture --id "$view_id" --capture true; then

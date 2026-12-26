@@ -5,6 +5,10 @@
 /// and D-Bus RemoteDesktop portal fail-closed handling for XTEST (-enable-ei-portal).
 namespace artery.runtime
 
+pub const CLIP_HISTORY_MAX_ENTRIES: u64 = 64u64
+pub const CLIP_HISTORY_MAX_BYTES: u64 = 4_194_304u64
+pub const MAX_PENDING_SOURCE_READS: u64 = 8u64
+
 pub struct ClipHistoryEntry {
     pub id: u64
     pub mime: str
@@ -24,6 +28,14 @@ pub struct PendingSourceRead {
     pub mimes: Vec<str>
     pub buf: Vec<u8>
     pub started_ms: u64
+    pub client_id: u64 = 0u64
+}
+
+pub struct PendingOfferWrite {
+    pub fd: i32
+    pub data: Vec<u8>
+    pub off: u64
+    pub last_progress_ms: u64
 }
 
 @derive(Copy)
@@ -81,6 +93,7 @@ pub struct XWaylandBridgeState {
     pub next_clip_id: u64 = 1
     pub clip_offers: Vec<ClipOfferRecord> = []
     pub pending_reads: Vec<PendingSourceRead> = []
+    pub pending_writes: Vec<PendingOfferWrite> = []
     pub pending_wl_clip_src: u64 = 0
     pub pending_wl_clip_is_wlr: bool = false
     pub pending_wl_clip_is_ext: bool = false
@@ -381,7 +394,21 @@ pub fn ArteryRuntime.clear_pointer_enter_serial(mut rt: ArteryRuntime, ptr_obj: 
     if client_id != 0u64 {
         rt.xw.last_ptr_enter_serial_by_client.insert(client_id, 0u32)
     }
-    rt.xw.pointer_enter_serial = 0u32
+    // Preserve another pointer/client's still-active serial instead of clobbering it to 0.
+    let remaining: u32 = 0u32
+    rt.xw.last_ptr_enter_serial_by_client.for_each { _, s =>
+        if s != 0u32 {
+            remaining = s
+        }
+    }
+    if remaining == 0u32 {
+        rt.xw.last_ptr_enter_serial_by_ptr.for_each { _, s =>
+            if s != 0u32 {
+                remaining = s
+            }
+        }
+    }
+    rt.xw.pointer_enter_serial = remaining
 }
 
 pub fn ArteryRuntime.set_overview_active(mut rt: ArteryRuntime, active: bool) {
@@ -408,21 +435,25 @@ priv fn ArteryRuntime.send_wl_ptr_enter_motion(mut rt: ArteryRuntime, surf_id: u
     for i in 0..rt.wl_pointers.len() {
         let ptr = rt.wl_pointers[i]
         let pc = vein.VeinSys.wl_obj_client(ptr)
+        let sent_to_ptr = false
         if prev != surf_id {
             if prev != 0u64 && vein.VeinSys.wl_obj_client(prev) == pc {
                 vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(prev)], [])
                 let _ = rt.entered_pointers.remove(ptr)
                 rt.clear_pointer_enter_serial(ptr, pc)
+                sent_to_ptr = true
             }
             if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
                 vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_ENTER, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
                 rt.entered_pointers.insert(ptr, surf_id)
                 rt.note_pointer_enter_serial(ptr, pc, serial)
+                sent_to_ptr = true
             }
         } else if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
             vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_MOTION, [vein.wl.RawArg.uint(now_ms.to_u32()), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
+            sent_to_ptr = true
         }
-        if vein.VeinSys.wl_obj_version(ptr) >= 5u32 {
+        if sent_to_ptr && vein.VeinSys.wl_obj_version(ptr) >= 5u32 {
             vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_FRAME, [], [])
         }
     }
@@ -432,22 +463,47 @@ priv fn ArteryRuntime.send_wl_ptr_enter_motion(mut rt: ArteryRuntime, surf_id: u
     rt.xw.last_pointer_y = local_y
 }
 
-priv fn ArteryRuntime.record_clip_history(mut rt: ArteryRuntime, mime: str, bytes: [u8]) {
-    if bytes.len() == 0u64 {
+priv fn clip_mime_is_secret(mime: str) -> bool {
+    let lm = ascii_lower(mime)
+    lm.contains("x-kde-passwordmanagerhint")
+        || lm.contains("application/x-password")
+        || lm.contains("secret")
+}
+
+priv fn ArteryRuntime.record_clip_history(mut rt: ArteryRuntime, mimes: [str], bytes: [u8]) {
+    if bytes.len() == 0u64 || bytes.len() > CLIP_HISTORY_MAX_BYTES {
         return
     }
+    // Inspect every offered MIME: a password-manager hint hidden behind a
+    // generic first MIME must suppress history capture too.
+    for m in mimes {
+        if clip_mime_is_secret(m) {
+            return
+        }
+    }
+    let mime = if mimes.len() > 0u64 { mimes[0].clone() } else { "text/plain;charset=utf-8" }
     let text = std.text.from_utf8_lossy(bytes)
     let id = rt.xw.next_clip_id
     rt.xw.next_clip_id += 1u64
     let bvec = bytes.to_vec()
     rt.xw.clip_history.push(ClipHistoryEntry { id, mime: mime.clone(), text, bytes: bvec })
-    if rt.xw.clip_history.len() > 64u64 {
-        let keep: Vec<ClipHistoryEntry> = []
-        let start = rt.xw.clip_history.len() - 64u64
-        for i in start..rt.xw.clip_history.len() {
-            keep.push(rt.xw.clip_history[i].clone())
+    let total = 0u64
+    for i in 0..rt.xw.clip_history.len() {
+        total += rt.xw.clip_history[i].bytes.len()
+    }
+    while rt.xw.clip_history.len() > CLIP_HISTORY_MAX_ENTRIES
+        || (total > CLIP_HISTORY_MAX_BYTES && rt.xw.clip_history.len() > 0u64) {
+        let dropped_opt: Option<ClipHistoryEntry> = try {
+            .Some(std.Vec.remove(mut rt.xw.clip_history, 0)?)
+        } catch {
+            std.NotFound { .. } => .None
         }
-        rt.xw.clip_history = keep
+        if dropped_opt is .Some(dropped) {
+            let db = dropped.bytes.len()
+            total = if db > total { 0u64 } else { total - db }
+        } else {
+            break
+        }
     }
 }
 
@@ -553,7 +609,10 @@ priv fn ArteryRuntime.broadcast_wl_offer(mut rt: ArteryRuntime, is_primary: bool
     rt.display.flush()
 }
 
-pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: bool, mimes: Vec<str>, bytes: Vec<u8>, from_x11: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: bool, mimes: Vec<str>, bytes: Vec<u8>, from_x11: bool, locked: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    if locked || rt.handlers.session_lock.locked {
+        return
+    }
     if is_primary {
         if rt.xw.primary_active && rt.xw.wl_primary_bytes == bytes && rt.xw.wl_primary_mimes == mimes {
             return
@@ -564,10 +623,8 @@ pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: 
         rt.broadcast_wl_offer(true, mimes.view_of(), !rt.xw.primary_active, from_x11)
         if !from_x11 {
             if rt.x11wm.is_some() {
-                let taken = rt.x11wm.clone()
-                rt.x11wm = .None
-                if taken is .Some(wm_in) {
-                    let wm = wm_in.clone()
+                let taken = std.mem.replace(mut rt.x11wm, .None)
+                if taken is .Some(wm) {
                     wm.notify_wayland_primary(mimes, bytes, 0u32)
                     rt.x11wm = .Some(move wm)
                 }
@@ -582,16 +639,13 @@ pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: 
         rt.xw.clip_is_x11 = from_x11
         rt.xw.clip_active = !bytes.is_empty() || !mimes.is_empty()
         if !bytes.is_empty() {
-            let m0 = if mimes.len() > 0u64 { mimes[0] } else { "text/plain;charset=utf-8" }
-            rt.record_clip_history(m0, bytes.view_of())
+            rt.record_clip_history(mimes.view_of(), bytes.view_of())
         }
         rt.broadcast_wl_offer(false, mimes.view_of(), !rt.xw.clip_active, from_x11)
         if !from_x11 {
             if rt.x11wm.is_some() {
-                let taken = rt.x11wm.clone()
-                rt.x11wm = .None
-                if taken is .Some(wm_in) {
-                    let wm = wm_in.clone()
+                let taken = std.mem.replace(mut rt.x11wm, .None)
+                if taken is .Some(wm) {
                     wm.notify_wayland_clipboard(mimes, bytes, 0u32)
                     rt.x11wm = .Some(move wm)
                 }
@@ -600,17 +654,39 @@ pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: 
     }
 }
 
+priv fn ArteryRuntime.cancel_pending_reads(mut rt: ArteryRuntime, is_primary: bool) needs { vein.xwayland.VeinXwaylandSys } {
+    let keep: Vec<PendingSourceRead> = []
+    for pr in move std.mem.take(mut rt.xw.pending_reads) {
+        if pr.is_primary == is_primary {
+            if pr.fd >= 0i32 {
+                vein.xwayland.VeinXwaylandSys.close_fd(pr.fd)
+            }
+        } else {
+            keep.push(move pr)
+        }
+    }
+    rt.xw.pending_reads = move keep
+}
+
+priv fn ArteryRuntime.prune_clip_offers(mut rt: ArteryRuntime, is_primary: bool) {
+    rt.xw.clip_offers.retain { o => o.is_primary != is_primary }
+}
+
 pub fn ArteryRuntime.clear_clipboard(mut rt: ArteryRuntime, is_primary: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    rt.cancel_pending_reads(is_primary)
+    rt.prune_clip_offers(is_primary)
     if is_primary {
         rt.xw.wl_primary_mimes = []
         rt.xw.wl_primary_bytes = []
         rt.xw.primary_active = false
+        rt.handlers.selection.primary_internal = false
+        rt.handlers.selection.primary_internal_mimes = []
+        rt.handlers.selection.primary_source = 0u64
+        rt.handlers.selection.broadcast_selection(true)
         rt.broadcast_wl_offer(true, [], true, true)
         if rt.x11wm.is_some() {
-            let taken = rt.x11wm.clone()
-            rt.x11wm = .None
-            if taken is .Some(wm_in) {
-                let wm = wm_in.clone()
+            let taken = std.mem.replace(mut rt.x11wm, .None)
+            if taken is .Some(wm) {
                 wm.notify_wayland_primary([], [], 0u32)
                 rt.x11wm = .Some(move wm)
             }
@@ -620,12 +696,11 @@ pub fn ArteryRuntime.clear_clipboard(mut rt: ArteryRuntime, is_primary: bool) ne
         rt.xw.wl_clip_bytes = []
         rt.xw.clip_active = false
         rt.xw.clip_is_x11 = false
+        rt.handlers.selection.clear_clipboard()
         rt.broadcast_wl_offer(false, [], true, true)
         if rt.x11wm.is_some() {
-            let taken = rt.x11wm.clone()
-            rt.x11wm = .None
-            if taken is .Some(wm_in) {
-                let wm = wm_in.clone()
+            let taken = std.mem.replace(mut rt.x11wm, .None)
+            if taken is .Some(wm) {
                 wm.clear_wayland_clipboard(0u32)
                 rt.x11wm = .Some(move wm)
             }
@@ -638,6 +713,7 @@ priv fn ArteryRuntime.start_source_read(mut rt: ArteryRuntime, src_obj: u64, sen
         rt.clear_clipboard(is_primary)
         return
     }
+    let src_client_id = vein.VeinSys.wl_obj_client(src_obj)
     // Look up offered mime types from ProtocolHandlers selection sources.
     let mimes: Vec<str> = []
     for i in 0..rt.handlers.selection.sources.len() {
@@ -666,24 +742,51 @@ priv fn ArteryRuntime.start_source_read(mut rt: ArteryRuntime, src_obj: u64, sen
     vein.wl.post_event(src_obj, send_opcode, [ma, vein.wl.RawArg.fd(wfd)], p.view_of())
     vein.xwayland.VeinXwaylandSys.close_fd(wfd)
     rt.display.flush()
+    // Only one in-flight read per selection slot; close any superseded FD.
+    let kept: Vec<PendingSourceRead> = []
+    for pr in move std.mem.take(mut rt.xw.pending_reads) {
+        if pr.is_primary == is_primary {
+            if pr.fd >= 0i32 {
+                vein.xwayland.VeinXwaylandSys.close_fd(pr.fd)
+            }
+        } else {
+            kept.push(move pr)
+        }
+    }
+    rt.xw.pending_reads = move kept
+    while rt.xw.pending_reads.len() >= MAX_PENDING_SOURCE_READS {
+        let old_opt: Option<PendingSourceRead> = try {
+            .Some(std.Vec.remove(mut rt.xw.pending_reads, 0)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if old_opt is .Some(old) {
+            if old.fd >= 0i32 {
+                vein.xwayland.VeinXwaylandSys.close_fd(old.fd)
+            }
+        } else {
+            break
+        }
+    }
     rt.xw.pending_reads.push(PendingSourceRead {
         fd: rfd,
         is_primary,
         mimes: if mimes.len() > 0u64 { mimes } else { ["text/plain;charset=utf-8"] },
         buf: [],
         started_ms: now_ms,
+        client_id: src_client_id,
     })
 }
 
-pub fn ArteryRuntime.poll_xw_pending_reads(mut rt: ArteryRuntime, now_ms: u64) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+pub fn ArteryRuntime.poll_xw_pending_reads(mut rt: ArteryRuntime, now_ms: u64, locked: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     if rt.xw.pending_reads.is_empty() {
         return
     }
+    let pending = std.mem.take(mut rt.xw.pending_reads)
     let keep: Vec<PendingSourceRead> = []
     let finished: Vec<PendingSourceRead> = []
     let scratch: [u8; 4096] = [0; 4096]
-    for i in 0..rt.xw.pending_reads.len() {
-        let pr = rt.xw.pending_reads[i].clone()
+    for pr in move pending {
         let done = false
         loop {
             let n = artery.sys.ArterySys.fd_read(pr.fd, mut scratch, 4096u64)
@@ -712,14 +815,69 @@ pub fn ArteryRuntime.poll_xw_pending_reads(mut rt: ArteryRuntime, now_ms: u64) n
             keep.push(move pr)
         }
     }
-    rt.xw.pending_reads = keep
-    for i in 0..finished.len() {
-        let f = finished[i].clone()
-        rt.publish_clipboard_bytes(f.is_primary, f.mimes, f.buf, false)
+    rt.xw.pending_reads = move keep
+    for f in move finished {
+        rt.publish_clipboard_bytes(f.is_primary, f.mimes, f.buf, false, locked)
     }
 }
 
-priv fn ArteryRuntime.answer_offer_receive(rt: ArteryRuntime, offer_obj: u64, fd: i32) -> bool needs { vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+/// Flush bytes left over from non-blocking offer receives. Drains at most one
+/// pipe capacity per client per tick; stalled clients are reaped after 2s
+/// without forward progress.
+pub fn ArteryRuntime.poll_xw_pending_writes(mut rt: ArteryRuntime, now_ms: u64) needs { vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    if rt.xw.pending_writes.is_empty() {
+        return
+    }
+    let pending = std.mem.take(mut rt.xw.pending_writes)
+    let keep: Vec<PendingOfferWrite> = []
+    for pw in move pending {
+        let off = pw.off
+        let last_progress_ms = pw.last_progress_ms
+        let closed = false
+        let progressed = false
+        while !closed && off < pw.data.len() {
+            let chunk = pw.data[off..]
+            let n = artery.sys.ArterySys.fd_write(pw.fd, chunk, chunk.len())
+            if n > 0 {
+                off += n.to_u64()
+                progressed = true
+            } else if n == -11i64 {
+                // EAGAIN: pipe is full, retry on a later tick.
+                break
+            } else {
+                // Broken pipe or other write error: give up on this client.
+                closed = true
+            }
+        }
+        if off >= pw.data.len() {
+            closed = true
+        }
+        if progressed && !closed {
+            last_progress_ms = now_ms
+        }
+        if !closed && now_ms > last_progress_ms && (now_ms - last_progress_ms) > 2000u64 {
+            closed = true
+        }
+        if closed {
+            vein.xwayland.VeinXwaylandSys.close_fd(pw.fd)
+        } else {
+            keep.push(PendingOfferWrite {
+                fd: pw.fd,
+                data: move pw.data,
+                off,
+                last_progress_ms,
+            })
+        }
+    }
+    rt.xw.pending_writes = move keep
+}
+
+priv fn ArteryRuntime.answer_offer_receive(
+    mut rt: ArteryRuntime,
+    offer_obj: u64,
+    fd: i32,
+    now_ms: u64,
+) -> bool needs { vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     let found = false
     let is_primary = false
     for i in 0..rt.xw.clip_offers.len() {
@@ -733,19 +891,43 @@ priv fn ArteryRuntime.answer_offer_receive(rt: ArteryRuntime, offer_obj: u64, fd
         // Offer belongs to SelectionState (Wayland-to-Wayland copy/paste) — leave fd untouched!
         return false
     }
-    let data = if is_primary { rt.xw.wl_primary_bytes.view_of() } else { rt.xw.wl_clip_bytes.view_of() }
-    if data.len() > 0u64 {
-        let off: u64 = 0u64
-        while off < data.len() {
-            let chunk = data[off..]
-            let n = artery.sys.ArterySys.fd_write(fd, chunk, chunk.len())
-            if n <= 0 {
-                break
-            }
+    let data = if is_primary { rt.xw.wl_primary_bytes.clone() } else { rt.xw.wl_clip_bytes.clone() }
+    if data.is_empty() {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+        return true
+    }
+    // Never block the main loop on a client that stops draining its receive pipe.
+    if artery.sys.ArterySys.fd_set_nonblock(fd, 1i32) != 0i32 {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+        return true
+    }
+    let off: u64 = 0u64
+    let last_err: i64 = 0i64
+    while off < data.len() {
+        let chunk = data[off..]
+        let n = artery.sys.ArterySys.fd_write(fd, chunk, chunk.len())
+        if n > 0 {
             off += n.to_u64()
+        } else {
+            last_err = n
+            break
         }
     }
-    vein.xwayland.VeinXwaylandSys.close_fd(fd)
+    if off >= data.len() {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+        return true
+    }
+    if last_err == -11i64 {
+        // EAGAIN: pipe is full; queue the remainder for asynchronous flush.
+        rt.xw.pending_writes.push(PendingOfferWrite {
+            fd,
+            data,
+            off,
+            last_progress_ms: now_ms,
+        })
+    } else {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+    }
     true
 }
 
@@ -1022,6 +1204,29 @@ pub fn ArteryRuntime.commit_xwayland_surface_serial(mut rt: ArteryRuntime, surf_
     for i in 0..rt.xw.xw_surfaces.len() {
         if rt.xw.xw_surfaces[i].wl_surface_id == surf_id && rt.xw.xw_surfaces[i].pending_serial != 0u64 {
             let ser = rt.xw.xw_surfaces[i].pending_serial
+            let conflict = if rt.xw.surface_by_serial.lookup(ser) is .Some(mapped) {
+                mapped != surf_id
+            } else {
+                false
+            }
+            if !conflict {
+                for j in 0..rt.xw.xw_surfaces.len() {
+                    if j != i && (rt.xw.xw_surfaces[j].serial == ser || rt.xw.xw_surfaces[j].pending_serial == ser) {
+                        conflict = true
+                        break
+                    }
+                }
+            }
+            if conflict {
+                let xw_obj = rt.xw.xw_surfaces[i].xw_surf_obj
+                rt.xw.xw_surfaces[i].pending_serial = 0u64
+                vein.wl.post_error(
+                    xw_obj,
+                    vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED,
+                    "xwayland_surface_v1 serial already associated with another surface"
+                )
+                return false
+            }
             rt.xw.xw_surfaces[i].serial = ser
             rt.xw.xw_surfaces[i].pending_serial = 0u64
             rt.xw.xw_surfaces[i].associated = true
@@ -1034,10 +1239,8 @@ pub fn ArteryRuntime.commit_xwayland_surface_serial(mut rt: ArteryRuntime, surf_
         return false
     }
     if rt.x11wm.is_some() {
-        let taken = rt.x11wm.clone()
-        rt.x11wm = .None
-        if taken is .Some(wm_in) {
-            let wm = wm_in.clone()
+        let taken = std.mem.replace(mut rt.x11wm, .None)
+        if taken is .Some(wm) {
             for wi in 0..wm.windows.len() {
                 if wm.windows[wi].wl_surface_serial == promoted_ser && wm.windows[wi].wl_surface_id == 0u64 {
                     wm.windows[wi].wl_surface_id = surf_id
@@ -1050,7 +1253,17 @@ pub fn ArteryRuntime.commit_xwayland_surface_serial(mut rt: ArteryRuntime, surf_
 }
 
 /// Return true if a live XWayland keyboard grab currently targets `surface_id`.
+/// Returns false while the session is locked so grabs cannot stay active behind a lock screen.
 pub fn ArteryRuntime.has_active_xw_keyboard_grab(rt: ArteryRuntime, surface_id: u64) -> bool {
+    rt.has_active_xw_keyboard_grab_checked(surface_id, rt.handlers.session_lock.locked)
+}
+
+/// Lock-aware variant of `has_active_xw_keyboard_grab` for callers (e.g. key dispatch)
+/// that already compute the combined `state.lock_power.locked || session_lock.locked` flag.
+pub fn ArteryRuntime.has_active_xw_keyboard_grab_checked(rt: ArteryRuntime, surface_id: u64, locked: bool) -> bool {
+    if locked {
+        return false
+    }
     if surface_id == 0u64 {
         return false
     }
@@ -1606,10 +1819,9 @@ priv fn ArteryRuntime.warp_serial_valid(rt: ArteryRuntime, ptr_obj: u64, client_
             return expected != 0u32 && enter_serial == expected
         }
     }
-    if rt.xw.pointer_enter_serial != 0u32 {
-        return enter_serial == rt.xw.pointer_enter_serial
-    }
-    true
+    // No per-pointer or per-client enter serial recorded: fail closed instead of
+    // accepting any non-zero guessed serial via the global fallback.
+    false
 }
 
 /// Resolve and bounds-check a surface-local cursor hint into clamped output layout coordinates.
@@ -2020,6 +2232,18 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         rt.xw.zwp_prim_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
         rt.xw.gtk_prim_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
         rt.xw.clip_offers.retain { o => vein.VeinSys.wl_obj_client(o.obj_id) != r.client_id && vein.VeinSys.wl_obj_client(o.obj_id) != 0u64 }
+        // Close and drop in-flight source reads owned by the disconnected client.
+        let keep_reads: Vec<PendingSourceRead> = []
+        for pr in move std.mem.take(mut rt.xw.pending_reads) {
+            if pr.client_id == r.client_id {
+                if pr.fd >= 0i32 {
+                    vein.xwayland.VeinXwaylandSys.close_fd(pr.fd)
+                }
+            } else {
+                keep_reads.push(move pr)
+            }
+        }
+        rt.xw.pending_reads = move keep_reads
         // Clean up xwayland_surface_v1 entries & serial mappings for disconnected client.
         let dead_xw_objs: Vec<u64> = []
         for s in rt.xw.xw_surfaces {
@@ -2166,6 +2390,9 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
     }
     if r.iface_idx == vein.proto.IFACE_XWAYLAND_SURFACE_V1 {
         if r.opcode == vein.proto.REQ_XWAYLAND_SURFACE_V1_SET_SERIAL {
+            if r.arg_count < 2u32 {
+                return true
+            }
             let lo = r.args[0].u
             let hi = r.args[1].u
             if lo == 0u32 && hi == 0u32 {
@@ -2177,24 +2404,51 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
                 return true
             }
             let ser = (hi.to_u64() << 32u64) | lo.to_u64()
-            let promote_surf: u64 = 0u64
+            let own_idx: Option<u64> = .None
             for i in 0..rt.xw.xw_surfaces.len() {
                 if rt.xw.xw_surfaces[i].xw_surf_obj == r.obj_id {
-                    if rt.xw.xw_surfaces[i].associated || rt.xw.xw_surfaces[i].serial != 0u64 {
-                        vein.wl.post_error(
-                            r.obj_id,
-                            vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED,
-                            "xwayland_surface_v1 already associated with a serial"
-                        )
-                        return true
-                    }
-                    rt.xw.xw_surfaces[i].pending_serial = ser
-                    let wsid = rt.xw.xw_surfaces[i].wl_surface_id
-                    if rt.surface_already_committed_or_mapped(state, wsid, ser) {
-                        promote_surf = wsid
-                    }
+                    own_idx = .Some(i)
                     break
                 }
+            }
+            let .Some(idx) = own_idx else {
+                return true
+            }
+            if rt.xw.xw_surfaces[idx].associated
+                || rt.xw.xw_surfaces[idx].serial != 0u64
+                || rt.xw.xw_surfaces[idx].pending_serial != 0u64 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED,
+                    "xwayland_surface_v1 already associated with a serial"
+                )
+                return true
+            }
+            let ser_claimed = for i in 0..rt.xw.xw_surfaces.len() {
+                if i != idx && (rt.xw.xw_surfaces[i].serial == ser || rt.xw.xw_surfaces[i].pending_serial == ser) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let ser_mapped_other = if rt.xw.surface_by_serial.lookup(ser) is .Some(mapped) {
+                mapped != rt.xw.xw_surfaces[idx].wl_surface_id
+            } else {
+                false
+            }
+            if ser_claimed || ser_mapped_other {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED,
+                    "xwayland_surface_v1 serial already associated with another surface"
+                )
+                return true
+            }
+            rt.xw.xw_surfaces[idx].pending_serial = ser
+            let promote_surf: u64 = 0u64
+            let wsid = rt.xw.xw_surfaces[idx].wl_surface_id
+            if rt.surface_already_committed_or_mapped(state, wsid, ser) {
+                promote_surf = wsid
             }
             if promote_surf != 0u64 {
                 let _ = rt.commit_xwayland_surface_serial(promote_surf)
@@ -2206,13 +2460,45 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         return true
     }
 
-    // Focus-gated & lock-gated zwp_xwayland_keyboard_grab_v1
+    // Focus-gated, lock/overview-gated, XWayland-client-scoped zwp_xwayland_keyboard_grab_v1
     if r.iface_idx == vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD {
-            if rt.is_session_locked(state) {
+            if r.arg_count < 3u32 {
+                return true
+            }
+            if rt.is_session_locked(state) || rt.is_overview_active(state) {
+                return true
+            }
+            if rt.xw.xw_client_id == 0u64 || r.client_id != rt.xw.xw_client_id {
+                return true
+            }
+            let seat_id = r.args[2].obj_id
+            if seat_id == 0u64 {
                 return true
             }
             let surf_id = r.args[1].obj_id
+            if surf_id == 0u64 || vein.VeinSys.wl_obj_client(surf_id) != r.client_id {
+                return true
+            }
+            if r.new_obj_id == 0u64 {
+                return true
+            }
+            let dup = for g in rt.handlers.input_ext.xw_grabs {
+                if g.obj_id == r.new_obj_id {
+                    break true
+                }
+                if g.surface_id == surf_id {
+                    let g_cid = rt.handlers.input_ext.xw_grab_clients.get_cloned(g.obj_id) ?? 0u64
+                    if g_cid == 0u64 || g_cid == r.client_id {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if dup || rt.handlers.input_ext.xw_grab_clients.lookup(r.new_obj_id) is .Some(_) {
+                return true
+            }
             let allow = false
             if rt.x11wm is .Some(wm) {
                 if wm.focus is .X11 { window } {
@@ -2233,7 +2519,7 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
                     }
                 }
             }
-            if allow && r.new_obj_id != 0u64 {
+            if allow {
                 rt.handlers.input_ext.xw_grabs.push(vein.handlers.XwKeyboardGrabRecord { obj_id: r.new_obj_id, surface_id: surf_id })
                 rt.handlers.input_ext.xw_grab_clients.insert(r.new_obj_id, r.client_id)
                 rt.send_wl_kbd_focus(surf_id)
@@ -2248,10 +2534,17 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
     if r.iface_idx == vein.proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1 {
         if r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER
             || r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER {
+            if r.arg_count < 5u32 {
+                return true
+            }
             let surf_id = r.args[1].obj_id
             let reg_id = r.args[3].obj_id
             let locked = r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER
             let lifetime = r.args[4].u
+            if lifetime != vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT
+                && lifetime != vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT {
+                return true
+            }
             let already = for pc in rt.handlers.input_ext.pointer_constraints {
                 if pc.surface_id == surf_id { break true }
             } else {
@@ -2273,10 +2566,6 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
                     break
                 }
             }
-            let kind = if locked { "lock" } else { "confine" }
-            let over_s = if rt.pointer_wl_surface == surf_id { "over" } else { "not over" }
-            let res_s = if allow { "allowed" } else { "refused" }
-            artery.sys.log_err("pointer: a client asked for a $kind, and the cursor is $over_s it; activation $res_s")
             if !allow {
                 rt.display.flush()
                 return true
@@ -2547,16 +2836,16 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
     // Receive from our compositor-owned clipboard/primary offers (X11-bridged or internal);
     // return false for SelectionState offers so Wayland-to-Wayland paste reaches the source client.
     if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_OFFER_V1 && r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_OFFER_V1_RECEIVE {
-        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd, now_ms)
     }
     if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_OFFER_V1 && r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_OFFER_V1_RECEIVE {
-        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd, now_ms)
     }
     if r.iface_idx == vein.proto.IFACE_WL_DATA_OFFER && r.opcode == vein.proto.REQ_WL_DATA_OFFER_RECEIVE {
-        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd, now_ms)
     }
     if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1 && r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE {
-        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd, now_ms)
     }
 
     // Handle set_selection / set_primary_selection from Wayland clients (bridge into X11 when XWayland is up).
@@ -2667,43 +2956,101 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
         return
     }
     if req_type == "clipboard.forget" {
-        rt.clear_clipboard(false)
-        rt.xw.clip_history = []
+        // Match server.blood trust and lock gates (this hook also sees rejected lines).
+        if !state.ipc.is_client_trusted(client_id) || state.lock_power.locked {
+            return
+        }
+        match artery.runtime_lock_clip.parse_clipboard_forget_target(line) {
+            .Some(target) => {
+                if target is .Some(fid) {
+                    // Per-id forget targets a clipboard.query history entry; never
+                    // withdraw the active X11/Wayland selection. Drop only matching
+                    // XWayland history entries (explicit-null `id` never lands here).
+                    let keep: Vec<ClipHistoryEntry> = []
+                    for i in 0..rt.xw.clip_history.len() {
+                        if rt.xw.clip_history[i].id != fid {
+                            keep.push(rt.xw.clip_history[i].clone())
+                        }
+                    }
+                    rt.xw.clip_history = keep
+                } else {
+                    // Whole-clipboard forget also wipes PRIMARY selection state.
+                    rt.clear_clipboard(false)
+                    rt.clear_clipboard(true)
+                    rt.xw.clip_history = []
+                }
+            },
+            .None => {},
+        }
         return
     }
     if req_type == "view.focus" {
+        if rt.is_session_locked(state) {
+            return
+        }
         let .Some(vid) = msg.id else { return }
         if state.views.find_index(vid.to_u32()) is .Some(vidx) {
             let v = state.views.items[vidx]
-            rt.xw.last_focused_view_id = v.id
+            if !v.mapped || !v.visible || v.minimized {
+                return
+            }
+            let v_id = v.id
+            let v_is_x11 = v.is_x11
+            let v_x11_win = v.x11_win
+            let v_surface_id = v.surface_id
+            let v_app_id = v.app_id.clone()
+            let v_title = v.title.clone()
+            if v_is_x11 {
+                let wm_class = ""
+                if rt.x11wm is .Some(wm) {
+                    for wi in 0..wm.windows.len() {
+                        let xw = wm.windows[wi]
+                        if xw.x11_win == v_x11_win {
+                            wm_class = xw.wm_class.clone()
+                            break
+                        }
+                    }
+                }
+                if !x11_rule_allows_focus(state.config.rules.view_of(), v_app_id, wm_class, v_title) {
+                    return
+                }
+            }
+            rt.xw.last_focused_view_id = v_id
             if rt.x11wm.is_some() {
-                let taken = rt.x11wm.clone()
-                rt.x11wm = .None
-                if taken is .Some(wm_in) {
-                    let wm = wm_in.clone()
-                    if v.is_x11 && v.x11_win != 0u32 {
-                        wm.set_focus(vein.xwayland.FocusTarget.X11 { window: v.x11_win }, 0u32)
+                let taken = std.mem.replace(mut rt.x11wm, .None)
+                if taken is .Some(wm) {
+                    if v_is_x11 && v_x11_win != 0u32 {
+                        wm.set_focus(vein.xwayland.FocusTarget.X11 { window: v_x11_win }, 0u32)
                     } else {
                         wm.set_focus(vein.xwayland.FocusTarget.None, 0u32)
                     }
                     rt.x11wm = .Some(move wm)
                 }
             }
-            if v.is_x11 && v.x11_win != 0u32 && v.surface_id != 0u64 {
-                rt.send_wl_kbd_focus(v.surface_id)
-                rt.focused_wl_surface = v.surface_id
+            if v_is_x11 && v_x11_win != 0u32 && v_surface_id != 0u64 {
+                rt.send_wl_kbd_focus(v_surface_id)
+                rt.focused_wl_surface = v_surface_id
             }
         }
         return
     }
     if req_type == "input.pointer" {
+        // Synthetic pointer injection is refused while either lock (built-in or ext_session_lock_v1) or overview is active.
+        if rt.is_session_locked(state) || rt.is_overview_active(state) {
+            return
+        }
         let .Some(px) = msg.x else { return }
         let .Some(py) = msg.y else { return }
+        if !is_finite_f64(px) || !is_finite_f64(py) {
+            return
+        }
         let old_x = state.input.pointer_x
         let old_y = state.input.pointer_y
-        state.input.move_pointer(px, py, now_ms)
-        let dx = px - old_x
-        let dy = py - old_y
+        // Honor zwp_confined_pointer_v1 region, window-rule confinement, and output layout bounds.
+        let (cx, cy) = rt.clamp_pointer_with_constraints(state, px, py)
+        state.input.move_pointer(cx, cy, now_ms)
+        let dx = cx - old_x
+        let dy = cy - old_y
         if rt.xw.locked_pointer_active {
             // Forward relative motion only to the locked/focused client (never broadcast).
             let fsurf = if rt.xw.locked_pointer_surface != 0u64 {
@@ -2725,28 +3072,16 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
             }
             return
         }
-        // Hit-test topmost mapped view under pointer.
-        let hit_surf: u64 = 0u64
-        let lx: f64 = 0.0
-        let ly: f64 = 0.0
-        let si = state.stack_order.len()
-        while si > 0u64 {
-            si -= 1u64
-            let vid = state.stack_order[si]
-            if state.views.find_index(vid) is .Some(vidx) {
-                let v = state.views.items[vidx]
-                if v.mapped && v.visible && v.surface_id != 0u64 {
-                    let rx = v.box_rect.x.to_f64()
-                    let ry = v.box_rect.y.to_f64()
-                    let rw = v.box_rect.width.to_f64()
-                    let rh = v.box_rect.height.to_f64()
-                    if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
-                        hit_surf = v.surface_id
-                        lx = px - rx
-                        ly = py - ry
-                        break
-                    }
-                }
+        // Full compositor hit-testing: layer surfaces, shell overlays, override-redirect X11,
+        // popups, minimized and clipped views are all respected.
+        let hit_surf = rt.surface_under_point(state, cx, cy)
+        let lx: f64 = cx
+        let ly: f64 = cy
+        if hit_surf != 0u64 {
+            if rt.surface_layout_placement(state, hit_surf) is .Some((ox, oy, scale)) {
+                let sc = if is_finite_f64(scale) && scale > 0.0 { scale } else { 1.0 }
+                lx = (cx - ox) / sc
+                ly = (cy - oy) / sc
             }
         }
         rt.send_wl_ptr_enter_motion(hit_surf, lx, ly, now_ms)
@@ -2754,14 +3089,27 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
         return
     }
     if req_type == "input.button" {
+        if rt.is_session_locked(state) { return }
         let .Some(btn_u64) = msg.button else { return }
         let .Some(pressed) = ipc_pressed_flag(msg.pressed, msg.state) else { return }
+        // Deliver button events ONLY to the client holding pointer focus — never broadcast to background clients.
+        let ptr_surf = rt.pointer_wl_surface
+        if ptr_surf == 0u64 { return }
+        let target_client = vein.VeinSys.wl_obj_client(ptr_surf)
+        if target_client == 0u64 { return }
         let btn = btn_u64.to_u32()
         let serial = rt.next_serial()
         let bstate = if pressed { 1u32 } else { 0u32 }
         // Forward button ONLY — never synthesize motion while locked!
+        let sent_any = false
         for i in 0..rt.wl_pointers.len() {
             let ptr = rt.wl_pointers[i]
+            if vein.VeinSys.wl_obj_client(ptr) != target_client {
+                continue
+            }
+            if rt.entered_pointers.get_cloned(ptr) is .Some(entered_surf) {
+                if entered_surf != ptr_surf { continue }
+            }
             vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_BUTTON, [
                 vein.wl.RawArg.uint(serial),
                 vein.wl.RawArg.uint(now_ms.to_u32()),
@@ -2771,31 +3119,41 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
             if vein.VeinSys.wl_obj_version(ptr) >= 5u32 {
                 vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_FRAME, [], [])
             }
+            sent_any = true
         }
-        rt.display.flush()
+        if sent_any {
+            rt.display.flush()
+        }
         return
     }
     if req_type == "input.key" {
+        if rt.is_session_locked(state) { return }
         let .Some(kc_u64) = msg.keycode else { return }
         let .Some(pressed) = ipc_pressed_flag(msg.pressed, msg.state) else { return }
+        let target_surf = if rt.xw.last_kbd_surface != 0u64 { rt.xw.last_kbd_surface } else { rt.focused_wl_surface }
+        let target_client: u64 = if target_surf != 0u64 { vein.VeinSys.wl_obj_client(target_surf) } else { 0u64 }
+        if target_client == 0u64 { return }
         let kc = kc_u64.to_u32()
         let serial = rt.next_serial()
         let kstate = if pressed { 1u32 } else { 0u32 }
         // Keep FocusTarget.X11 intact — send wl_keyboard.key directly without any leave!
-        let target_surf = rt.xw.last_kbd_surface
-        let target_client: u64 = if target_surf != 0u64 { vein.VeinSys.wl_obj_client(target_surf) } else { rt.xw.xw_client_id }
+        // Scoped strictly to the target client's keyboards (never broadcast).
+        let sent_any = false
         for i in 0..rt.wl_keyboards.len() {
             let kbd = rt.wl_keyboards[i]
-            if target_client == 0u64 || vein.VeinSys.wl_obj_client(kbd) == target_client {
+            if vein.VeinSys.wl_obj_client(kbd) == target_client {
                 vein.wl.post_event(kbd, vein.proto.EV_WL_KEYBOARD_KEY, [
                     vein.wl.RawArg.uint(serial),
                     vein.wl.RawArg.uint(now_ms.to_u32()),
                     vein.wl.RawArg.uint(kc),
                     vein.wl.RawArg.uint(kstate),
                 ], [])
+                sent_any = true
             }
         }
-        rt.display.flush()
+        if sent_any {
+            rt.display.flush()
+        }
         return
     }
     if req_type == "shell.overlay" {
@@ -2824,7 +3182,7 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
 
 /// Drain X11 selection changes (XFixes + SelectionNotify + INCR), prune stale keyboard grabs,
 /// and sync closed/re-parented/updated X11 foreign-toplevel handles.
-pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime, locked: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
     let parent_changes: Vec<(u32, u32)> = []
     let props_changes: Vec<u32> = []
     let props_windows: Vec<vein.xwayland.X11WindowState> = []
@@ -2847,10 +3205,8 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.Vei
         }
 
         if clip_changed || clip_cleared || prim_changed || prim_cleared || had_parents || had_props {
-            let taken = rt.x11wm.clone()
-            rt.x11wm = .None
-            if taken is .Some(wmc) {
-                let wm = wmc.clone()
+            let taken = std.mem.replace(mut rt.x11wm, .None)
+            if taken is .Some(wm) {
                 wm.selection.x11_clipboard_changed = false
                 wm.selection.x11_clipboard_cleared = false
                 wm.selection.x11_primary_changed = false
@@ -2872,7 +3228,7 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.Vei
                 rt.x11wm = .Some(move wm)
             }
             if clip_changed {
-                rt.publish_clipboard_bytes(false, clip_mimes, clip_bytes, true)
+                rt.publish_clipboard_bytes(false, clip_mimes, clip_bytes, true, locked)
             } else if clip_cleared && rt.xw.clip_is_x11 {
                 rt.xw.clip_active = false
                 rt.xw.clip_is_x11 = false
@@ -2882,7 +3238,7 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.Vei
                 rt.broadcast_wl_offer(false, [], true, true)
             }
             if prim_changed {
-                rt.publish_clipboard_bytes(true, prim_mimes, prim_bytes, true)
+                rt.publish_clipboard_bytes(true, prim_mimes, prim_bytes, true, locked)
             } else if prim_cleared {
                 rt.xw.primary_active = false
                 rt.xw.wl_primary_bytes = []

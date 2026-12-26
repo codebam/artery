@@ -5,7 +5,7 @@
 # A log on its own rarely settles anything: the same line means different things
 # on different hardware, with a different renderer, or against a different
 # build. This gathers the log together with the facts needed to read it — which
-# commit, which wlroots, which GPU, what the config actually said — into a
+# commit, which build, which GPU, what the config actually said — into a
 # single file to hand over.
 #
 #   ./scripts/collect-report.sh              # newest log it can find
@@ -29,11 +29,18 @@ find_log() {
 		return
 	fi
 	local candidates=()
-	[ -d "${VIEWPORT_LOGDIR:-$HOME/viewport-logs}" ] &&
+	# Artery paths first; the legacy viewport names remain as fallbacks.
+	local logdir
+	for logdir in "${ARTERY_LOGDIR:-$HOME/artery-logs}" \
+		"${VIEWPORT_LOGDIR:-$HOME/viewport-logs}"; do
+		[ -d "$logdir" ] || continue
 		while IFS= read -r line; do candidates+=("$line"); done < <(
-			find "${VIEWPORT_LOGDIR:-$HOME/viewport-logs}" -name '*.log' \
+			find "$logdir" -name '*.log' \
 				-printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-
 		)
+	done
+	[ -f "$HOME/artery.log" ] && candidates+=("$HOME/artery.log")
+	[ -f "$HOME/artery.log.1" ] && candidates+=("$HOME/artery.log.1")
 	[ -f "$HOME/viewport.log" ] && candidates+=("$HOME/viewport.log")
 	[ -f "$HOME/viewport.log.1" ] && candidates+=("$HOME/viewport.log.1")
 	[ ${#candidates[@]} -gt 0 ] && printf '%s\n' "${candidates[0]}"
@@ -56,6 +63,7 @@ redact_config() {
 	if command -v python3 >/dev/null 2>&1; then
 		python3 - "$file" <<'PY' && return 0
 import json
+import re
 import sys
 
 
@@ -142,6 +150,18 @@ def is_secret_key(key):
     return k in SECRET_KEYS or k.endswith(SECRET_SUFFIXES)
 
 
+URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]*@")
+SECRET_QUERY_RE = re.compile(
+    r"(^|[?&])(token|api_key|apikey|password|secret|access_token|auth|key)=[^&\s#\"']*",
+    re.IGNORECASE,
+)
+
+
+def redact_string(value):
+    value = URL_USERINFO_RE.sub(r"\1<redacted>@", value)
+    return SECRET_QUERY_RE.sub(r"\1\2=<redacted>", value)
+
+
 def walk(value):
     if isinstance(value, dict):
         out = {}
@@ -161,6 +181,8 @@ def walk(value):
         return out
     if isinstance(value, list):
         return [walk(item) for item in value]
+    if isinstance(value, str):
+        return redact_string(value)
     return value
 
 
@@ -187,12 +209,34 @@ function bracket_delta(s,   opens, closes) {
 }
 function redact_pairs(line,   out, start, len, seg) {
 	out = ""
-	while (match(line, /"[^"]*"[[:space:]]*:[[:space:]]*("[^"]*"|[^,}[:space:]][^,}]*)/)) {
+	while (match(line, /"([^"\\]|\\.)*"[[:space:]]*:[[:space:]]*("([^"\\]|\\.)*"|[^,}[:space:]][^,}]*)/)) {
 		start = RSTART
 		len = RLENGTH
 		seg = substr(line, start, len)
 		sub(/:[[:space:]]*.*$/, ": \"<redacted>\"", seg)
 		out = out substr(line, 1, start - 1) seg
+		line = substr(line, start + len)
+	}
+	return out line
+}
+function redact_urls(line,   out, start, len, seg, pos) {
+	out = ""
+	while (match(line, /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\/@[:space:]"]*@/)) {
+		start = RSTART
+		len = RLENGTH
+		seg = substr(line, start, len)
+		pos = index(seg, "://")
+		out = out substr(line, 1, start - 1) substr(seg, 1, pos + 2) "<redacted>@"
+		line = substr(line, start + len)
+	}
+	line = out line
+	out = ""
+	while (match(line, /(^|[?&])([Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii]_[Kk][Ee][Yy]|[Aa][Pp][Ii][Kk][Ee][Yy]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Aa][Cc][Cc][Ee][Ss][Ss]_[Tt][Oo][Kk][Ee][Nn]|[Aa][Uu][Tt][Hh]|[Kk][Ee][Yy])=[^&[:space:]#"]*/)) {
+		start = RSTART
+		len = RLENGTH
+		seg = substr(line, start, len)
+		pos = index(seg, "=")
+		out = out substr(line, 1, start - 1) substr(seg, 1, pos) "<redacted>"
 		line = substr(line, start + len)
 	}
 	return out line
@@ -200,7 +244,7 @@ function redact_pairs(line,   out, start, len, seg) {
 function redact_secrets(line,   out, start, len, seg) {
 	out = ""
 	# Case-insensitive via bracket classes (portable awk has no IGNORECASE).
-	while (match(line, /"[^"]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Aa][Ss][Ss][Pp][Hh][Rr][Aa][Ss][Ee]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][_-][Kk][Ee][Yy])[^"]*"[[:space:]]*:[[:space:]]*("[^"]*"|[^,}[:space:]][^,}]*)/)) {
+	while (match(line, /"[^"]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Aa][Ss][Ss][Pp][Hh][Rr][Aa][Ss][Ee]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][_-][Kk][Ee][Yy]|[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn])[^"]*"[[:space:]]*:[[:space:]]*("([^"\\]|\\.)*"|[^,}[:space:]][^,}]*)/)) {
 		start = RSTART
 		len = RLENGTH
 		seg = substr(line, start, len)
@@ -208,11 +252,11 @@ function redact_secrets(line,   out, start, len, seg) {
 		out = out substr(line, 1, start - 1) seg
 		line = substr(line, start + len)
 	}
-	return out line
+	return redact_urls(out line)
 }
 function redact_list(line,   out, start, len, seg) {
 	out = ""
-	while (match(line, /"[^"]*=[^"]*"/)) {
+	while (match(line, /"([^"\\]|\\.)*=[^"]*"/)) {
 		start = RSTART
 		len = RLENGTH
 		seg = substr(line, start, len)
@@ -229,9 +273,7 @@ BEGIN { in_env = 0; want_open = 0; is_list = 0; depth = 0 }
 		want_open = 0
 		brace = index(line, "{")
 		bracket = index(line, "[")
-		if (bracket > 0 && (brace == 0 || bracket < brace)) {
-			is_list = 1
-		}
+		is_list = (bracket > 0 && (brace == 0 || bracket < brace))
 		delta = is_list ? bracket_delta(line) : brace_delta(line)
 		if (delta > 0) {
 			in_env = 1
@@ -242,11 +284,13 @@ BEGIN { in_env = 0; want_open = 0; is_list = 0; depth = 0 }
 	}
 	if (in_env) {
 		depth += is_list ? bracket_delta(line) : brace_delta(line)
+		was_list = is_list
 		if (depth <= 0) {
 			in_env = 0
 			depth = 0
+			is_list = 0
 		}
-		print is_list ? redact_list(line) : redact_pairs(line)
+		print was_list ? redact_list(line) : redact_pairs(line)
 		next
 	}
 	if (match(line, /"env"[[:space:]]*:/)) {
@@ -278,11 +322,23 @@ BEGIN { in_env = 0; want_open = 0; is_list = 0; depth = 0 }
 ' "$file"
 }
 
-# Create/truncate the report privately before any contents are written:
-# umask 077 covers a new file, and chmod covers one that already exists
-# with looser permissions (VIEWPORT_REPORT may point at an old report).
-: > "$out"
-chmod 600 "$out" 2>/dev/null || true
+# Refuse symlink targets, then write into a private 0600 temporary file in the
+# same directory and atomically rename it over $out so $out is never followed
+# or left half-written.
+if [ -L "$out" ]; then
+	printf 'refusing to write report to symlink: %s\n' "$out" >&2
+	exit 1
+fi
+
+out_dir=$(dirname "$out")
+tmp=$(mktemp "$out_dir/.viewport-report.XXXXXX")
+cleanup() {
+	if [ -n "${tmp:-}" ]; then
+		rm -f -- "$tmp"
+	fi
+}
+trap cleanup EXIT
+chmod 600 "$tmp"
 
 {
 	printf 'viewport report, %s\n' "$(date -Is)"
@@ -293,19 +349,18 @@ chmod 600 "$out" 2>/dev/null || true
 		printf 'subject: %s\n' "$(git -C "$repo" log -1 --pretty=%s)"
 	fi
 	# The installed copy may be a different build from the checkout, and which
-	# one was running is usually the first thing worth knowing. Cargo puts
-	# binaries under target/ (release before debug) — there is no build/
-	# tree any more — and an explicit CARGO_TARGET_DIR may point at a
-	# shared target directory outside this checkout.
-	command -v viewport >/dev/null && printf 'installed: %s\n' "$(command -v viewport)"
-	candidates=()
-	case ${CARGO_TARGET_DIR:-} in
-		/*) candidates+=("$CARGO_TARGET_DIR/release/viewport" \
-			"$CARGO_TARGET_DIR/debug/viewport") ;;
-	esac
-	[ "${CARGO_TARGET_DIR:-}" = "$repo/target" ] ||
-		candidates+=("$repo/target/release/viewport" \
-			"$repo/target/debug/viewport")
+	# one was running is usually the first thing worth knowing. Prefer the
+	# Artery binary and fall back to the legacy viewport name; nix builds land
+	# under result/bin and local builds under build/artery.
+	for name in artery viewport; do
+		installed=$(command -v "$name" 2>/dev/null || true)
+		if [ -n "$installed" ]; then
+			printf 'installed: %s\n' "$installed"
+			break
+		fi
+	done
+	candidates=("$repo/result/bin/artery" "$repo/result/bin/viewport" \
+		"$repo/build/artery")
 	for candidate in "${candidates[@]}"; do
 		[ -x "$candidate" ] || continue
 		printf 'checkout build: %s (%s)\n' "$candidate" \
@@ -335,7 +390,10 @@ chmod 600 "$out" 2>/dev/null || true
 	done
 
 	section "config"
-	config=${XDG_CONFIG_HOME:-$HOME/.config}/viewport/config.json
+	config=${XDG_CONFIG_HOME:-$HOME/.config}/artery/config.json
+	if [ ! -r "$config" ]; then
+		config=${XDG_CONFIG_HOME:-$HOME/.config}/viewport/config.json
+	fi
 	if [ -r "$config" ]; then
 		printf 'from %s (secret values redacted)\n' "$config"
 		redact_config "$config"
@@ -349,9 +407,9 @@ chmod 600 "$out" 2>/dev/null || true
 	# sent a report describing the wrong session.
 	if [ -n "$log" ] && [ -r "$log" ]; then
 		case $log in
-			*viewport-logs/*) printf 'source: the container script\n' ;;
-			*viewport.log.1) printf 'source: start.sh, the run before the last one\n' ;;
-			*viewport.log)   printf 'source: start.sh\n' ;;
+			*artery-logs/*|*viewport-logs/*) printf 'source: the container script\n' ;;
+			*artery.log.1|*viewport.log.1) printf 'source: start.sh, the run before the last one\n' ;;
+			*artery.log|*viewport.log)   printf 'source: start.sh\n' ;;
 		esac
 		printf 'from %s (%s lines)\n\n' "$log" "$(wc -l < "$log")"
 		# The whole thing when it is small, otherwise the ends: a failure shows
@@ -365,11 +423,14 @@ chmod 600 "$out" 2>/dev/null || true
 			tail -260 "$log"
 		fi
 	else
-		printf 'no log found. start.sh writes ~/viewport.log; the container\n'
-		printf 'script writes into ~/viewport-logs. Pass a path to use another.\n'
+		printf 'no log found. start.sh writes ~/artery.log; the container\n'
+		printf 'script writes into ~/artery-logs. Pass a path to use another.\n'
 	fi
-} > "$out" 2>&1
-chmod 600 "$out" 2>/dev/null || true
+} > "$tmp" 2>&1
+chmod 600 "$tmp"
+mv -f -- "$tmp" "$out"
+tmp=""
+trap - EXIT
 
 echo "wrote $out"
 printf 'log used: %s\n' "${log:-none}"

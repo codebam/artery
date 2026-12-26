@@ -1,0 +1,174 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for `artery.services.status`: `/proc` parsers, rate math, and
+/// display rounding including malformed/boundary telemetry inputs.
+namespace artery.tests
+
+test "parse_cpu parses space and tab delimited aggregate rows" {
+    let spaced = "cpu  100 20 30 400 50 60 7 8 0 0\n"
+    let cpu = artery.services.parse_cpu(spaced)
+    assert cpu is .Some(_)
+    if cpu is .Some(t) {
+        assert t.total == 675u64
+        assert t.idle == 450u64
+    }
+
+    let tabbed = "cpu\t100\t20\t30\t400\t50\t60\t7\t8\t0\t0\n"
+    let cpu_tab = artery.services.parse_cpu(tabbed)
+    assert cpu_tab is .Some(_)
+    if cpu_tab is .Some(t) {
+        assert t.total == 675u64
+        assert t.idle == 450u64
+    }
+
+    // Non-aggregate per-core rows come first on real systems and must be skipped.
+    let multi = "cpu0 1 2 3 4 5 6 7 8\ncpu\t10\t20\t30\t40\t50\t60\t70\t80\n"
+    let agg = artery.services.parse_cpu(multi)
+    assert agg is .Some(_)
+    if agg is .Some(t) {
+        assert t.total == 360u64
+        assert t.idle == 90u64
+    }
+}
+
+test "parse_cpu saturates u64 overflow and rejects malformed rows" {
+    let saturated = "cpu\t18446744073709551615\t18446744073709551615\t0\t18446744073709551615\t18446744073709551615\t0\t0\t0\n"
+    let cpu = artery.services.parse_cpu(saturated)
+    assert cpu is .Some(_)
+    if cpu is .Some(t) {
+        assert t.total == std.u64.MAX
+        assert t.idle == std.u64.MAX
+    }
+
+    assert artery.services.parse_cpu("").is_none()
+    assert artery.services.parse_cpu("not a cpu row\n").is_none()
+    assert artery.services.parse_cpu("cpu 1 2 3\n").is_none()
+    assert artery.services.parse_cpu("cpu -1 -2 -3 -4 -5 -6 -7 -8\n").is_none()
+    assert artery.services.parse_cpu("cpu 99999999999999999999999999 1 2 3 4 5 6 7\n").is_none()
+    assert artery.services.parse_cpu("cpu\t\t\t\n").is_none()
+}
+
+test "parse_memory requires MemAvailable and handles tab delimiters" {
+    let spaced = "MemTotal:       1000 kB\nMemFree:         100 kB\nMemAvailable:    500 kB\n"
+    let mem = artery.services.parse_memory(spaced)
+    assert mem is .Some(_)
+    if mem is .Some(v) {
+        assert v == 50.0
+    }
+
+    let tabbed = "MemTotal:\t8000 kB\nMemAvailable:\t2000 kB\n"
+    let mem_tab = artery.services.parse_memory(tabbed)
+    assert mem_tab is .Some(_)
+    if mem_tab is .Some(v) {
+        assert v == 75.0
+    }
+
+    // Missing MemAvailable must not be reported as 100% used.
+    let no_avail = "MemTotal: 8000 kB\nMemFree: 4000 kB\nBuffers: 100 kB\n"
+    assert artery.services.parse_memory(no_avail).is_none()
+}
+
+test "parse_memory handles malformed and boundary fields" {
+    assert artery.services.parse_memory("").is_none()
+    assert artery.services.parse_memory("garbage without colon\n").is_none()
+
+    // Available larger than total clamps used to 0%.
+    let over_avail = "MemTotal:\t1000 kB\nMemAvailable:\t2000 kB\n"
+    let clamped = artery.services.parse_memory(over_avail)
+    assert clamped is .Some(_)
+    if clamped is .Some(v) {
+        assert v == 0.0
+    }
+
+    // Negative MemAvailable parses as zero, so reported usage is 100%.
+    let negative_avail = "MemTotal: 1000 kB\nMemAvailable: -500 kB\n"
+    let neg = artery.services.parse_memory(negative_avail)
+    assert neg is .Some(_)
+    if neg is .Some(v) {
+        assert v == 100.0
+    }
+
+    // Overflowing MemAvailable also parses as zero -> 100% used.
+    let overflow_avail = "MemTotal: 1000 kB\nMemAvailable: 99999999999999999999999999 kB\n"
+    let ovf = artery.services.parse_memory(overflow_avail)
+    assert ovf is .Some(_)
+    if ovf is .Some(v) {
+        assert v == 100.0
+    }
+
+    assert artery.services.parse_memory("MemAvailable: 500 kB\nMemTotal: 0 kB\n").is_none()
+    assert artery.services.parse_memory("MemAvailable: 500 kB\nMemTotal: -1000 kB\n").is_none()
+    assert artery.services.parse_memory("MemTotal: 1000 kB\nMemAvailable:\n").is_some()
+}
+
+test "parse_network handles tabs, loopback exclusion, and saturation" {
+    let text = "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n eth0:\t1000\t10\t0\t0\t0\t0\t0\t0\t2000\t20\t0\t0\t0\t0\t0\t0\n wlan0: 300 3 0 0 0 0 0 0 400 4 0 0 0 0 0 0\n lo: 999 9 0 0 0 0 0 0 888 8 0 0 0 0 0 0\n"
+    let (rx, tx) = artery.services.parse_network(text)
+    assert rx == 1300u64
+    assert tx == 2400u64
+
+    let sat = "header one\nheader two\n eth0: 18446744073709551615 1 0 0 0 0 0 0 18446744073709551610 1 0 0 0 0 0 0\n wlan0:\t10\t1\t0\t0\t0\t0\t0\t0\t20\t1\t0\t0\t0\t0\t0\t0\n"
+    let (sat_rx, sat_tx) = artery.services.parse_network(sat)
+    assert sat_rx == std.u64.MAX
+    assert sat_tx == std.u64.MAX
+}
+
+test "parse_network tolerates malformed counters and truncated lines" {
+    assert artery.services.parse_network("") == (0u64, 0u64)
+    assert artery.services.parse_network("header one\nheader two\n") == (0u64, 0u64)
+
+    let malformed = "header one\nheader two\n eth0: -1 bogus 0 0 0 0 0 0 300 0 0 0 0 0 0 0\n"
+    let (rx, tx) = artery.services.parse_network(malformed)
+    assert rx == 0u64
+    assert tx == 300u64
+
+    let truncated = "header one\nheader two\n eth0: 1 2 3\n no_colon_line\n"
+    let (trx, ttx) = artery.services.parse_network(truncated)
+    assert trx == 0u64
+    assert ttx == 0u64
+}
+
+test "net_rate rejects NaN, infinity, non-positive intervals, and resets" {
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    assert artery.services.net_rate(100u64, 200u64, nan) == 0.0
+    assert artery.services.net_rate(100u64, 200u64, inf) == 0.0
+    assert artery.services.net_rate(100u64, 200u64, neg_inf) == 0.0
+    assert artery.services.net_rate(100u64, 200u64, 0.0) == 0.0
+    assert artery.services.net_rate(100u64, 200u64, -2.0) == 0.0
+    assert artery.services.net_rate(200u64, 100u64, 1.0) == 0.0
+    assert artery.services.net_rate(100u64, 100u64, 2.0) == 0.0
+    assert artery.services.net_rate(100u64, 300u64, 2.0) == 100.0
+}
+
+test "display_percent clamps above 100 and hides invalid values" {
+    assert artery.services.display_percent(.None).is_none()
+    assert artery.services.display_percent(.Some(-0.1)).is_none()
+    assert artery.services.display_percent(.Some(0.0 / 0.0)).is_none()
+    assert artery.services.display_percent(.Some(1.0 / 0.0)).is_none()
+    assert artery.services.display_percent(.Some(-1.0 / 0.0)).is_none()
+
+    let hot = artery.services.display_percent(.Some(150.0))
+    assert hot is .Some(_)
+    if hot is .Some(v) {
+        assert v == 100i64
+    }
+
+    let just_over = artery.services.display_percent(.Some(100.6))
+    assert just_over is .Some(_)
+    if just_over is .Some(v) {
+        assert v == 100i64
+    }
+
+    let normal = artery.services.display_percent(.Some(49.6))
+    assert normal is .Some(_)
+    if normal is .Some(v) {
+        assert v == 50i64
+    }
+
+    let zero = artery.services.display_percent(.Some(0.0))
+    assert zero is .Some(_)
+    if zero is .Some(v) {
+        assert v == 0i64
+    }
+}

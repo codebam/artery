@@ -1,0 +1,128 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security-focused unit tests for artery.sys helper wrappers:
+/// cbuf_to_str, create_pipe, create_socketpair, query_peercred, read_self_exe,
+/// read_peer_exe, and resolve_realpath.
+namespace artery.tests
+
+test "gap_sys cbuf_to_str empty nul full buffer and invalid utf8" {
+    // Empty slice.
+    let b0: [u8; 4] = [0, 0, 0, 0]
+    assert artery.sys.cbuf_to_str(b0[0..0]) == ""
+
+    // All-NUL buffer decodes to empty string.
+    assert artery.sys.cbuf_to_str(b0[0..4]) == ""
+
+    // NUL-terminated string stops at first NUL and ignores trailing bytes.
+    let b1: [u8; 6] = [104, 101, 108, 0, 65, 66] // "hel\0AB"
+    assert artery.sys.cbuf_to_str(b1[0..6]) == "hel"
+
+    // Full buffer without NUL returns the whole content.
+    let b2: [u8; 3] = [97, 98, 99] // "abc"
+    assert artery.sys.cbuf_to_str(b2[0..3]) == "abc"
+
+    // Invalid UTF-8 before NUL uses lossy conversion without crashing, and NUL still truncates.
+    let b3: [u8; 6] = [0xff, 0xfe, 65, 0, 66, 67] // invalid, invalid, 'A', NUL, 'B', 'C'
+    let s3 = artery.sys.cbuf_to_str(b3[0..6])
+    assert s3.ends_with("A")
+    assert !s3.contains("BC")
+}
+
+test "gap_sys create_pipe round trip and fd close" {
+    provide { artery.sys.ArterySys } {
+        let res = artery.sys.create_pipe()
+        let .Ok(pair) = res else { assert false; return }
+        assert pair.a >= 0i32 && pair.b >= 0i32 && pair.a != pair.b
+
+        let msg = std.bytes.of_str("pipe-roundtrip")
+        let wrc = artery.sys.ArterySys.fd_write_all(pair.b, msg.view_of(), msg.len())
+        assert wrc == 0i32
+
+        let out: [u8; 64] = [0; 64]
+        let n = artery.sys.ArterySys.fd_read(pair.a, mut out, 64u64)
+        assert n == msg.len().to_i64()
+        assert artery.sys.cbuf_to_str(out[0..n.to_u64()]) == "pipe-roundtrip"
+
+        // Pipes are not AF_UNIX sockets, so query_peercred must fail closed with None.
+        assert artery.sys.query_peercred(pair.a) is .None
+
+        assert artery.sys.ArterySys.fd_close(pair.a) == 0i32
+        assert artery.sys.ArterySys.fd_close(pair.b) == 0i32
+        // Reading a closed fd fails with a negative errno (no intervening fd opens).
+        let after: [u8; 4] = [0; 4]
+        assert artery.sys.ArterySys.fd_read(pair.a, mut after, 4u64) < 0i64
+    }
+}
+
+test "gap_sys create_socketpair bidirectional round trip and fd close" {
+    provide { artery.sys.ArterySys } {
+        let res = artery.sys.create_socketpair()
+        let .Ok(pair) = res else { assert false; return }
+        assert pair.a >= 0i32 && pair.b >= 0i32 && pair.a != pair.b
+
+        let m1 = std.bytes.of_str("ping")
+        assert artery.sys.ArterySys.fd_write_all(pair.a, m1.view_of(), m1.len()) == 0i32
+        let buf1: [u8; 16] = [0; 16]
+        let n1 = artery.sys.ArterySys.fd_read(pair.b, mut buf1, 16u64)
+        assert n1 == 4i64
+        assert artery.sys.cbuf_to_str(buf1[0..n1.to_u64()]) == "ping"
+
+        let m2 = std.bytes.of_str("pong")
+        assert artery.sys.ArterySys.fd_write_all(pair.b, m2.view_of(), m2.len()) == 0i32
+        let buf2: [u8; 16] = [0; 16]
+        let n2 = artery.sys.ArterySys.fd_read(pair.a, mut buf2, 16u64)
+        assert n2 == 4i64
+        assert artery.sys.cbuf_to_str(buf2[0..n2.to_u64()]) == "pong"
+
+        assert artery.sys.ArterySys.fd_close(pair.a) == 0i32
+        assert artery.sys.ArterySys.fd_close(pair.b) == 0i32
+    }
+}
+
+test "gap_sys query_peercred invalid fd and socketpair credentials" {
+    provide { artery.sys.ArterySys } {
+        assert artery.sys.query_peercred(-1i32) is .None
+        assert artery.sys.query_peercred(-999i32) is .None
+
+        let res = artery.sys.create_socketpair()
+        let .Ok(pair) = res else { assert false; return }
+        let my_pid = artery.sys.ArterySys.getpid()
+        let my_uid = artery.sys.ArterySys.geteuid()
+
+        assert artery.sys.query_peercred(pair.a) is .Some(c) && c.pid == my_pid && c.uid == my_uid
+        assert artery.sys.query_peercred(pair.b) is .Some(c) && c.pid == my_pid && c.uid == my_uid
+        if artery.sys.query_peercred(pair.a) is .Some(c) {
+            assert c.gid >= 0u32
+        }
+
+        assert artery.sys.ArterySys.fd_close(pair.a) == 0i32
+        assert artery.sys.ArterySys.fd_close(pair.b) == 0i32
+        // Closed socket fd no longer resolves peer credentials (unless reused, which it isn't here).
+        assert artery.sys.query_peercred(pair.a) is .None
+    }
+}
+
+test "gap_sys read_self_exe and read_peer_exe match current process" {
+    provide { artery.sys.ArterySys } {
+        let self_exe = artery.sys.read_self_exe()
+        assert self_exe is .Some(p) && p.starts_with("/") && !p.is_empty()
+
+        let pid = artery.sys.ArterySys.getpid()
+        let peer_exe = artery.sys.read_peer_exe(pid)
+        assert peer_exe is .Some(p) && self_exe is .Some(q) && p == q
+
+        // Invalid pid and guaranteed-out-of-range pid return None.
+        assert artery.sys.read_peer_exe(-1i32) is .None
+        assert artery.sys.read_peer_exe(0i32) is .None
+        assert artery.sys.read_peer_exe(2_000_000_000i32) is .None
+    }
+}
+
+test "gap_sys resolve_realpath nonexistent and empty paths return none" {
+    provide { artery.sys.ArterySys } {
+        assert artery.sys.resolve_realpath("/nonexistent-artery-gap-test-9f27a/b/c") is .None
+        assert artery.sys.resolve_realpath("") is .None
+
+        // Sanity: an existing directory resolves to a canonical absolute path.
+        assert artery.sys.resolve_realpath("/proc/self") is .Some(p) && p.starts_with("/proc/")
+    }
+}
