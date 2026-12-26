@@ -106,13 +106,42 @@ test "constraint clamp_pointer covers 1x1 negative-origin empty inactive and loc
     let (n3x, n3y) = c.clamp_pointer(-100.0, 49.0)
     assert n3x == -100.0 && n3y == 49.0
 
-    // Empty rects (zero or negative dimension) pass coordinates through unchanged.
+    // activate() ignores empty rects (zero or negative dimension) rather than
+    // replacing the current constraint or leaking a remembered entry.
+    c.pointer_refresh_pending = false
     c.activate(4u64, .Confined, artery.state.views.Rect { x: 0, y: 0, width: 0, height: 100 })
+    assert !c.pointer_refresh_pending
+    assert c.remembered_confinement.get_cloned(4u64) == .None
+    if c.active is .Some(ac) {
+        assert ac.surface_id == 3u64
+    } else {
+        assert false
+    }
+
+    // Even if an empty region_rect is present on ActiveConstraint, clamp_pointer
+    // passes coordinates through unchanged.
+    c.active = .Some(artery.input.constraints.ActiveConstraint {
+        surface_id: 4u64,
+        kind: .Confined,
+        region_rect: artery.state.views.Rect { x: 0, y: 0, width: 0, height: 100 },
+        active: true,
+    })
     let (e1x, e1y) = c.clamp_pointer(123.5, 456.5)
     assert e1x == 123.5 && e1y == 456.5
-    c.activate(5u64, .Confined, artery.state.views.Rect { x: 0, y: 0, width: 10, height: -5 })
+    c.active = .Some(artery.input.constraints.ActiveConstraint {
+        surface_id: 5u64,
+        kind: .Confined,
+        region_rect: artery.state.views.Rect { x: 0, y: 0, width: 10, height: -5 },
+        active: true,
+    })
     let (e2x, e2y) = c.clamp_pointer(321.5, -654.5)
     assert e2x == 321.5 && e2y == -654.5
+
+    // Non-finite coordinates snap to the confinement box center so NaN/Inf
+    // cannot bypass confinement.
+    c.activate(8u64, .Confined, box)
+    let (nan_x, inf_y) = c.clamp_pointer(std.f64.NAN, std.f64.INFINITY)
+    assert nan_x == 499.5 && inf_y == 499.5
 
     // Inactive constraint entries also pass coordinates through unchanged.
     c.active = .Some(artery.input.constraints.ActiveConstraint {
@@ -620,14 +649,14 @@ test "idle dim_level linear ramp fallback bounds and NaN" {
     assert hi.dim_level(1_600u64) == 1.0
     assert hi.dim_level(2_100u64) == 1.0
 
-    // NaN dim_floor is not clamped by the `< 0` / `> 1` guards and propagates.
+    // NaN dim_floor is sanitized to 0.0 so an invalid floor cannot poison current_dim.
     let nanf = artery.input.idle.IdleState.new()
     nanf.dim_after_ms = 1_000u64
     nanf.blank_after_ms = 2_000u64
     nanf.dim_floor = std.f64.NAN
     nanf.notify_activity(100u64)
-    assert nanf.dim_level(1_600u64).is_nan()
-    assert nanf.dim_level(2_100u64).is_nan()
+    assert nanf.dim_level(1_600u64) == 0.5
+    assert nanf.dim_level(2_100u64) == 0.0
 
     // Inhibited dim_level returns 1.0 until the last inhibitor is removed.
     idle.add_inhibitor(77u64)
@@ -635,14 +664,19 @@ test "idle dim_level linear ramp fallback bounds and NaN" {
     idle.remove_inhibitor(77u64)
     assert idle.dim_level(200_000u64) == 0.2
 
-    // last_activity_ms == 0 and dim_after_ms == 0 are both "no dim" paths.
+    // Uninitialized activity and dim_after_ms == 0 are "no dim" paths; a notify_activity(0)
+    // timestamp of 0 is a valid anchor tracked by activity_initialized.
     let z = artery.input.idle.IdleState.new()
     z.dim_after_ms = 100u64
     z.blank_after_ms = 200u64
     z.dim_floor = 0.0
-    assert z.dim_level(500u64) == 1.0
+    assert !z.activity_initialized
+    assert z.dim_level(1_000_000u64) == 1.0
     z.notify_activity(0u64)
     assert z.last_activity_ms == 0u64
+    assert z.activity_initialized
+    assert z.dim_level(1_000_000u64) == 0.0
+    z.dim_after_ms = 0u64
     assert z.dim_level(1_000_000u64) == 1.0
 }
 
@@ -690,16 +724,16 @@ test "idle inhibitors lock blank transitions and activity reset" {
     assert s.locked_for_idle
     assert s.tick(12_000u64) == .None
 
-    // When both thresholds cross together, Lock takes precedence and Blank
-    // fires on the following tick.
+    // When lock deadline <= blank deadline and both cross together, Blank fires
+    // first so .Blank is never skipped ahead of .Lock, then Lock on the next tick.
     let both = artery.input.idle.IdleState.new()
     both.blank_after_ms = 1_000u64
     both.lock_after_ms = 1_000u64
     assert both.tick(1_000u64) == .None
-    assert both.tick(2_000u64) == .Lock
-    assert both.locked_for_idle && !both.blanked_for_idle
-    assert both.tick(2_001u64) == .Blank
-    assert both.blanked_for_idle
+    assert both.tick(2_000u64) == .Blank
+    assert !both.locked_for_idle && both.blanked_for_idle
+    assert both.tick(2_001u64) == .Lock
+    assert both.blanked_for_idle && both.locked_for_idle
     assert both.tick(2_002u64) == .None
 
     // notify_activity clears blank/lock and restores dim before timers re-arm.
@@ -711,18 +745,23 @@ test "idle inhibitors lock blank transitions and activity reset" {
     assert s.tick(25_000u64) == .Blank
     assert s.tick(30_000u64) == .Lock
 
-    // Inhibited tick keeps full dim and suppresses lock/blank.
+    // Inhibited tick keeps full dim, suppresses lock/blank, and refreshes the
+    // activity anchor so releasing the inhibitor does not count the inhibited
+    // interval as idle time.
     let inh = artery.input.idle.IdleState.new()
     inh.blank_after_ms = 100u64
-    inh.lock_after_ms = 100u64
+    inh.lock_after_ms = 200u64
     inh.notify_activity(1_000u64)
     inh.add_inhibitor(1u64)
     inh.current_dim = 0.5
     assert inh.tick(50_000u64) == .None
     assert inh.current_dim == 1.0
+    assert inh.last_activity_ms == 50_000u64
     assert !inh.blanked_for_idle && !inh.locked_for_idle
     inh.remove_inhibitor(1u64)
-    assert inh.tick(50_000u64) == .Lock
+    assert inh.tick(50_099u64) == .None
+    assert inh.tick(50_100u64) == .Blank
+    assert inh.tick(50_200u64) == .Lock
 
     // Zero thresholds never fire.
     let zt = artery.input.idle.IdleState.new()
