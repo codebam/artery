@@ -1,0 +1,1410 @@
+namespace vein
+
+// zwlr_screencopy_v1 and ext_image_copy_capture_v1 protocol compliance tests.
+
+priv struct PccWireEvent {
+    pub obj_id: u32
+    pub opcode: u32
+    pub body: Vec<u8>
+}
+
+priv fn pcc_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn pcc_i32_le(buf: [u8], off: u64) -> i32 {
+    pcc_u32_le(buf, off).to_i32()
+}
+
+priv fn pcc_u64_le(buf: [u8], off: u64) -> u64 {
+    let lo = pcc_u32_le(buf, off).to_u64()
+    let hi = pcc_u32_le(buf, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn pcc_req(
+    iface_idx: u32,
+    opcode: u32,
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    version: u32,
+    args: [wl.RawArg],
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.version = version
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn pcc_new_client(disp: wl.Display) -> (u64, i32) needs { VeinSys, vein.loop.VeinLoopSys } {
+    let srv: i32 = -1i32
+    let cli: i32 = -1i32
+    assert vein.loop.VeinLoopSys.test_socketpair(mut srv, mut cli) == 0i32
+    let cid = disp.create_client_fd(srv, wl.CAP_DEFAULT)
+    assert cid != 0u64
+    (cid, cli)
+}
+
+priv fn pcc_drain(disp: wl.Display, client_fd: i32) -> Vec<PccWireEvent> needs { VeinSys, vein.backend.VeinBackendSys } {
+    disp.flush()
+    let raw: Vec<u8> = []
+    let scratch: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    loop {
+        let n = vein.backend.VeinBackendSys.seat_fd_read(
+            client_fd,
+            mut scratch.slice_mut(0u64, 4096u64),
+            std.ffi.CSize.from_u64(4096u64),
+        )
+        if n <= 0i32 { break }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+    }
+    let out: Vec<PccWireEvent> = []
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let obj_id = pcc_u32_le(raw.view_of(), pos)
+        let word1 = pcc_u32_le(raw.view_of(), pos + 4u64)
+        let opcode = word1 & 0xffffu32
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > raw.len() { break }
+        let body = raw.view_of()[pos + 8u64..pos + size].to_vec()
+        out.push(PccWireEvent { obj_id, opcode, body })
+        pos += size
+    }
+    out
+}
+
+priv fn pcc_has_error(evs: [PccWireEvent], code: u32) -> bool {
+    for ev in evs {
+        // wl_display(1).error: object_id(u32), code(u32), message(str)
+        if ev.obj_id == 1u32 && ev.opcode == 0u32 && ev.body.len() >= 8u64 {
+            if pcc_u32_le(ev.body.view_of(), 4u64) == code {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pcc_count_opcode(evs: [PccWireEvent], opcode: u32) -> u64 {
+    let n: u64 = 0u64
+    for ev in evs {
+        if ev.opcode == opcode {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn pcc_count_error(evs: [PccWireEvent]) -> u64 {
+    let n: u64 = 0u64
+    for ev in evs {
+        if ev.obj_id == 1u32 && ev.opcode == 0u32 && ev.body.len() >= 8u64 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn pcc_space() -> desktop.Space {
+    let space = desktop.Space.new()
+    let o1 = desktop.Output.new(10u64, "DP-1", "Test", "A", "1", 600i32, 340i32, 640i32, 480i32, 60000i32)
+    space.add_output(move o1)
+    space
+}
+
+test "screencopy clamp_capture_region and shm_buffer_layout_valid boundaries" {
+    assert handlers.MAX_CAPTURE_BYTES == 536870912u64
+    assert handlers.MAX_PENDING_COPIES_PER_OUTPUT == 8u64
+    assert handlers.MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT == 8u64
+    assert handlers.MAX_PENDING_CAPTURE_FRAMES == 32u64
+
+    // Zero or negative output/extents rejected.
+    assert handlers.clamp_capture_region(10i32, 20i32, 0i32, 100i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(10i32, 20i32, 100i32, 0i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(10i32, 20i32, 100i32, 100i32, 0i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(10i32, 20i32, 100i32, 100i32, 1920i32, 0i32) is .None
+    assert handlers.clamp_capture_region(10i32, 20i32, 100i32, 100i32, -1i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(10i32, 20i32, 100i32, 100i32, 1920i32, -1i32) is .None
+    assert handlers.clamp_capture_region(10i32, 20i32, -5i32, 100i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(10i32, 20i32, 100i32, -1i32, 1920i32, 1080i32) is .None
+
+    // Wide i64 arithmetic avoids i32 overflow and rejects outside/overflowing rects.
+    assert handlers.clamp_capture_region(0x7fffffffi32, 0x7fffffffi32, 0x7fffffffi32, 0x7fffffffi32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(2147483647i32, 0i32, 2147483647i32, 100i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(-2147483648i32, -2147483648i32, 2147483647i32, 2147483647i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(-2147483648i32, 0i32, 2147483647i32, 1080i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(2147483640i32, 0i32, 100i32, 100i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(-1i32, -1i32, 1i32, 1i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(1920i32, 0i32, 100i32, 100i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(2000i32, 0i32, 100i32, 100i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(0i32, 1080i32, 100i32, 100i32, 1920i32, 1080i32) is .None
+    assert handlers.clamp_capture_region(-100i32, -100i32, 100i32, 100i32, 1920i32, 1080i32) is .None
+
+    // Clamping to output edges stays exact and preserves positive extents.
+    assert handlers.clamp_capture_region(-50i32, -50i32, 150i32, 100i32, 1920i32, 1080i32) is .Some(desktop.Rect { x: 0i32, y: 0i32, width: 100i32, height: 50i32 })
+    assert handlers.clamp_capture_region(-100i32, -100i32, 1920i32, 1080i32, 1920i32, 1080i32) is .Some(desktop.Rect { x: 0i32, y: 0i32, width: 1820i32, height: 980i32 })
+    assert handlers.clamp_capture_region(-100i32, -100i32, 2020i32, 1180i32, 1920i32, 1080i32) is .Some(desktop.Rect { x: 0i32, y: 0i32, width: 1920i32, height: 1080i32 })
+    assert handlers.clamp_capture_region(-1i32, -1i32, 2i32, 2i32, 1920i32, 1080i32) is .Some(desktop.Rect { x: 0i32, y: 0i32, width: 1i32, height: 1i32 })
+    assert handlers.clamp_capture_region(1900i32, 1060i32, 100i32, 100i32, 1920i32, 1080i32) is .Some(desktop.Rect { x: 1900i32, y: 1060i32, width: 20i32, height: 20i32 })
+    assert handlers.clamp_capture_region(100i32, 200i32, 50i32, 60i32, 1920i32, 1080i32) is .Some(desktop.Rect { x: 100i32, y: 200i32, width: 50i32, height: 60i32 })
+    assert handlers.clamp_capture_region(0i32, 0i32, 2147483647i32, 2147483647i32, 1920i32, 1080i32) is .Some(desktop.Rect { x: 0i32, y: 0i32, width: 1920i32, height: 1080i32 })
+
+    // SHM layout limits: positive extents, u32 stride, and MAX_CAPTURE_BYTES.
+    assert handlers.shm_buffer_layout_valid(0i32, 10i32) is .None
+    assert handlers.shm_buffer_layout_valid(10i32, 0i32) is .None
+    assert handlers.shm_buffer_layout_valid(-1i32, 10i32) is .None
+    assert handlers.shm_buffer_layout_valid(10i32, -1i32) is .None
+    assert handlers.shm_buffer_layout_valid(1i32, 1i32) is .Some((1u32, 1u32, 4u32))
+    assert handlers.shm_buffer_layout_valid(16384i32, 8192i32) is .Some((16384u32, 8192u32, 65536u32))
+    assert handlers.shm_buffer_layout_valid(16384i32, 8193i32) is .None
+    assert handlers.shm_buffer_layout_valid(16385i32, 8192i32) is .None
+    assert handlers.shm_buffer_layout_valid(134217728i32, 1i32) is .Some((134217728u32, 1u32, 536870912u32))
+    assert handlers.shm_buffer_layout_valid(134217729i32, 1i32) is .None
+    assert handlers.shm_buffer_layout_valid(1i32, 134217728i32) is .Some((1u32, 134217728u32, 4u32))
+    assert handlers.shm_buffer_layout_valid(1i32, 134217729i32) is .None
+    // stride = w * 4 must fit in u32 (1073741824 * 4 == 2^32).
+    assert handlers.shm_buffer_layout_valid(1073741824i32, 1i32) is .None
+    assert handlers.shm_buffer_layout_valid(1073741823i32, 1i32) is .None
+    assert handlers.shm_buffer_layout_valid(2147483647i32, 1i32) is .None
+    assert handlers.shm_buffer_layout_valid(1i32, 2147483647i32) is .None
+}
+
+test "screencopy transformed output axis swap for wlr and copy capture" {
+    provide { VeinSys } {
+        let space = desktop.Space.new()
+        let transforms: [u32; 8] = [
+            proto.ENUM_WL_OUTPUT_TRANSFORM_NORMAL,
+            proto.ENUM_WL_OUTPUT_TRANSFORM_90,
+            proto.ENUM_WL_OUTPUT_TRANSFORM_180,
+            proto.ENUM_WL_OUTPUT_TRANSFORM_270,
+            proto.ENUM_WL_OUTPUT_TRANSFORM_FLIPPED,
+            proto.ENUM_WL_OUTPUT_TRANSFORM_FLIPPED_90,
+            proto.ENUM_WL_OUTPUT_TRANSFORM_FLIPPED_180,
+            proto.ENUM_WL_OUTPUT_TRANSFORM_FLIPPED_270,
+        ]
+        for i in 0..transforms.len() {
+            let oid = 10u64 + i
+            let o = desktop.Output.new(oid, "DP-${i}", "Test", "M", "S${i}", 600i32, 340i32, 1280i32, 720i32, 60000i32)
+            o.transform = transforms[i]
+            space.add_output(move o)
+        }
+        let sc = handlers.ScreencopyState.new()
+        for i in 0..transforms.len() {
+            let oid = 10u64 + i
+            let fid = 100u64 + i
+            let swaps = transforms[i] == proto.ENUM_WL_OUTPUT_TRANSFORM_90
+                || transforms[i] == proto.ENUM_WL_OUTPUT_TRANSFORM_270
+                || transforms[i] == proto.ENUM_WL_OUTPUT_TRANSFORM_FLIPPED_90
+                || transforms[i] == proto.ENUM_WL_OUTPUT_TRANSFORM_FLIPPED_270
+            let ew: u32 = if swaps { 720u32 } else { 1280u32 }
+            let eh: u32 = if swaps { 1280u32 } else { 720u32 }
+            assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, 1u64, 1u64, fid, 3u32, [wl.RawArg.empty(), wl.RawArg.int(1i32), wl.RawArg.obj(oid)]), space)
+            assert sc.wlr_frames[i].width == ew
+            assert sc.wlr_frames[i].height == eh
+            assert sc.wlr_frames[i].resolved_output_id == oid
+            assert sc.wlr_frames[i].overlay_cursor
+            assert sc.wlr_frames[i].r#region.width == ew.to_i32()
+            assert sc.wlr_frames[i].r#region.height == eh.to_i32()
+        }
+
+        // Region requests clamp against transformed bounds (output 11 is 90 -> 720x1280).
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT_REGION, 1u64, 1u64, 200u64, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(11u64), wl.RawArg.int(0i32), wl.RawArg.int(0i32), wl.RawArg.int(1280i32), wl.RawArg.int(720i32)]), space)
+        assert sc.wlr_frames[8].width == 720u32
+        assert sc.wlr_frames[8].height == 720u32
+        assert sc.wlr_frames[8].r#region == desktop.Rect { x: 0i32, y: 0i32, width: 720i32, height: 720i32 }
+
+        // Copy capture session resolves the same transform and transformed dimensions.
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, 1u64, 2u64, 300u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(15u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, 1u64, 3u64, 301u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(300u64), wl.RawArg.uint(0u32)]), space)
+        assert sc.sessions[0].width == 720u32
+        assert sc.sessions[0].height == 1280u32
+        assert sc.sessions[0].transform == proto.ENUM_WL_OUTPUT_TRANSFORM_FLIPPED_90
+        assert sc.sessions[0].target_id == 15u64
+    }
+}
+
+test "screencopy v1 v2 v3 buffer info and copy_with_damage event gating" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid, cli) = pcc_new_client(disp)
+        let space = pcc_space()
+        let sc = handlers.ScreencopyState.new()
+        sc.register_dmabuf_buffer(700u64, 640u32, 480u32)
+        sc.register_dmabuf_buffer(701u64, 640u32, 480u32)
+
+        // v1: BUFFER only, and DAMAGE is version-gated (>= 2) even if copy_with_damage was used.
+        let r1 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 1u32)
+        assert r1 != 0u64
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r1, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let ev1 = pcc_drain(disp, cli)
+        assert ev1.len() == 1u64
+        assert ev1[0].opcode == proto.EV_ZWLR_SCREENCOPY_FRAME_V1_BUFFER
+        assert ev1[0].body.len() >= 16u64
+        assert pcc_u32_le(ev1[0].body.view_of(), 0u64) == handlers.WL_SHM_FORMAT_XRGB8888
+        assert pcc_u32_le(ev1[0].body.view_of(), 4u64) == 640u32
+        assert pcc_u32_le(ev1[0].body.view_of(), 8u64) == 480u32
+        assert pcc_u32_le(ev1[0].body.view_of(), 12u64) == 2560u32
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE, cid, r1, 0u64, 1u32, [wl.RawArg.obj(700u64)]), space)
+        assert sc.wlr_frames[0].used
+        assert sc.wlr_frames[0].with_damage
+        sc.complete_wlr_frame_with_flags(r1, true, proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT, 0x100000002u64, 999u32)
+        let ev1c = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev1c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_DAMAGE) == 0u64
+        assert pcc_count_opcode(ev1c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FLAGS) == 1u64
+        assert pcc_count_opcode(ev1c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_READY) == 1u64
+        for ev in ev1c {
+            if ev.opcode == proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FLAGS {
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT
+            }
+            if ev.opcode == proto.EV_ZWLR_SCREENCOPY_FRAME_V1_READY {
+                assert ev.body.len() >= 12u64
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == 1u32
+                assert pcc_u32_le(ev.body.view_of(), 4u64) == 2u32
+                assert pcc_u32_le(ev.body.view_of(), 8u64) == 999u32
+            }
+        }
+
+        // v2: BUFFER only, COPY_WITH_DAMAGE emits DAMAGE; plain COPY does not.
+        let r2 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 2u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r2, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let ev2 = pcc_drain(disp, cli)
+        assert ev2.len() == 1u64
+        assert ev2[0].opcode == proto.EV_ZWLR_SCREENCOPY_FRAME_V1_BUFFER
+        assert pcc_count_opcode(ev2, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_LINUX_DMABUF) == 0u64
+        assert pcc_count_opcode(ev2, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_BUFFER_DONE) == 0u64
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE, cid, r2, 0u64, 2u32, [wl.RawArg.obj(700u64)]), space)
+        sc.complete_wlr_frame_with_flags(r2, true, 0u32, 5u64, 6u32)
+        let ev2c = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev2c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_DAMAGE) == 1u64
+        assert pcc_count_opcode(ev2c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FLAGS) == 1u64
+        assert pcc_count_opcode(ev2c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_READY) == 1u64
+        for ev in ev2c {
+            if ev.opcode == proto.EV_ZWLR_SCREENCOPY_FRAME_V1_DAMAGE {
+                assert ev.body.len() >= 16u64
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == 0u32
+                assert pcc_u32_le(ev.body.view_of(), 4u64) == 0u32
+                assert pcc_u32_le(ev.body.view_of(), 8u64) == 640u32
+                assert pcc_u32_le(ev.body.view_of(), 12u64) == 480u32
+            }
+        }
+
+        let r2b = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 2u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r2b, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let _ = pcc_drain(disp, cli)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid, r2b, 0u64, 2u32, [wl.RawArg.obj(701u64)]), space)
+        assert !sc.wlr_frames[2].with_damage
+        sc.complete_wlr_frame(r2b, true, 7u64, 8u32)
+        let ev2bc = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev2bc, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_DAMAGE) == 0u64
+        assert pcc_count_opcode(ev2bc, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FLAGS) == 1u64
+        assert pcc_count_opcode(ev2bc, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_READY) == 1u64
+
+        // v3: BUFFER + LINUX_DMABUF + BUFFER_DONE in order, then full completion events.
+        let r3 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 3u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r3, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let ev3 = pcc_drain(disp, cli)
+        assert ev3.len() == 3u64
+        assert ev3[0].opcode == proto.EV_ZWLR_SCREENCOPY_FRAME_V1_BUFFER
+        assert ev3[1].opcode == proto.EV_ZWLR_SCREENCOPY_FRAME_V1_LINUX_DMABUF
+        assert ev3[1].body.len() >= 12u64
+        assert pcc_u32_le(ev3[1].body.view_of(), 0u64) == handlers.DRM_FORMAT_XRGB8888
+        assert pcc_u32_le(ev3[1].body.view_of(), 4u64) == 640u32
+        assert pcc_u32_le(ev3[1].body.view_of(), 8u64) == 480u32
+        assert ev3[2].opcode == proto.EV_ZWLR_SCREENCOPY_FRAME_V1_BUFFER_DONE
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE, cid, r3, 0u64, 3u32, [wl.RawArg.obj(700u64)]), space)
+        sc.complete_wlr_frame_with_flags(r3, true, proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT, 0u64, 123u32)
+        let ev3c = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev3c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FLAGS) == 1u64
+        assert pcc_count_opcode(ev3c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_DAMAGE) == 1u64
+        assert pcc_count_opcode(ev3c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_READY) == 1u64
+
+        // Failed completion posts FAILED only.
+        let r4 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 3u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r4, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let _ = pcc_drain(disp, cli)
+        sc.complete_wlr_frame(r4, false, 1u64, 2u32)
+        let ev4 = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev4, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 1u64
+        assert pcc_count_opcode(ev4, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_READY) == 0u64
+
+        vein.loop.VeinLoopSys.close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "screencopy invalid buffer handling and ALREADY_USED" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid, cli) = pcc_new_client(disp)
+        let space = pcc_space()
+        let sc = handlers.ScreencopyState.new()
+        sc.register_dmabuf_buffer(700u64, 640u32, 480u32)
+        sc.register_dmabuf_buffer(701u64, 640u32, 480u32)
+        sc.register_dmabuf_buffer_for_client(800u64, 640u32, 480u32, cid)
+
+        // Zero / unregistered buffers fail the frame: used=true, buffer_id=0, FAILED event.
+        // Note: current handler reports rejection via zwlr_screencopy_frame_v1.failed on COPY;
+        // the INVALID_BUFFER protocol error enum is not emitted on this path.
+        let r1 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 3u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r1, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let _ = pcc_drain(disp, cli)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid, r1, 0u64, 3u32, [wl.RawArg.obj(0u64)]), space)
+        assert sc.wlr_frames[0].used
+        assert sc.wlr_frames[0].buffer_id == 0u64
+        let ev1 = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev1, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 1u64
+        assert pcc_count_error(ev1) == 0u64
+
+        let r2 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 3u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r2, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let _ = pcc_drain(disp, cli)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid, r2, 0u64, 3u32, [wl.RawArg.obj(999u64)]), space)
+        assert sc.wlr_frames[1].used
+        assert sc.wlr_frames[1].buffer_id == 0u64
+        let ev2 = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev2, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 1u64
+
+        // Cross-client dmabuf buffer is rejected on a healthy second client.
+        let (cid2, cli2) = pcc_new_client(disp)
+        let r3 = wl.create_server_resource(cid2, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 3u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid2, 1u64, r3, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let _ = pcc_drain(disp, cli2)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid2, r3, 0u64, 3u32, [wl.RawArg.obj(800u64)]), space)
+        assert sc.wlr_frames[2].buffer_id == 0u64
+        let ev3 = pcc_drain(disp, cli2)
+        assert pcc_count_opcode(ev3, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 1u64
+        assert pcc_count_error(ev3) == 0u64
+
+        // ALREADY_USED: second copy attempt posts protocol error and preserves first buffer/flags.
+        let r4 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 2u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r4, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let _ = pcc_drain(disp, cli)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid, r4, 0u64, 2u32, [wl.RawArg.obj(700u64)]), space)
+        assert sc.wlr_frames[3].buffer_id == 700u64
+        assert !sc.wlr_frames[3].with_damage
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE, cid, r4, 0u64, 2u32, [wl.RawArg.obj(701u64)]), space)
+        assert sc.wlr_frames[3].buffer_id == 700u64
+        assert !sc.wlr_frames[3].with_damage
+        let ev4 = pcc_drain(disp, cli)
+        assert pcc_has_error(ev4, proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_ERROR_ALREADY_USED)
+        assert pcc_count_error(ev4) == 1u64
+
+        vein.loop.VeinLoopSys.close_fd(cli)
+        vein.loop.VeinLoopSys.close_fd(cli2)
+        disp.destroy()
+    }
+}
+
+test "screencopy SHM width height stride and format parity" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp = wl.Display.create()?
+        let _g_comp = disp.add_global(proto.IFACE_WL_COMPOSITOR, 6u32, wl.CAP_DEFAULT, 0u32)
+        let shm = compositor.ShmState.new()
+        shm.init(disp.handle)?
+        let (cid, cli) = pcc_new_client(disp)
+        assert vein.loop.VeinLoopSys.test_shm_client_hello(cli) == 0i32
+        let _ = disp.dispatch(50i32)
+
+        let memfd = vein.loop.VeinLoopSys.test_memfd_create(c"pcc-shm-buf", 4096u64)
+        assert memfd >= 0i32
+        assert vein.loop.VeinLoopSys.test_shm_client_attach(cli, memfd, 4096u32, 32u32, 32u32, 128u32) == 0i32
+        let _ = disp.dispatch(50i32)
+        let attached_buf: u64 = 0u64
+        for ev in disp.drain_events() {
+            let r = ev.raw
+            if r.kind == wl.EV_REQUEST && r.iface_idx == proto.IFACE_WL_SURFACE && r.opcode == proto.REQ_WL_SURFACE_ATTACH {
+                attached_buf = r.args[0].obj_id
+            }
+        }
+        assert attached_buf != 0u64
+        assert VeinSys.wl_obj_client(attached_buf) == cid
+        assert VeinSys.wl_obj_iface(attached_buf) == proto.IFACE_WL_BUFFER
+
+        let space = desktop.Space.new()
+        let o10 = desktop.Output.new(10u64, "DP-1", "Test", "A", "1", 600i32, 340i32, 640i32, 480i32, 60000i32)
+        let o99 = desktop.Output.new(99u64, "DP-99", "Test", "B", "2", 600i32, 340i32, 32i32, 32i32, 60000i32)
+        space.add_output(move o10)
+        space.add_output(move o99)
+        let sc = handlers.ScreencopyState.new()
+
+        // Exact-region wlr capture accepts matching ARGB8888 SHM metadata (32x32 stride 128).
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT_REGION, cid, 1u64, 100u64, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64), wl.RawArg.int(0i32), wl.RawArg.int(0i32), wl.RawArg.int(32i32), wl.RawArg.int(32i32)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid, 100u64, 0u64, 3u32, [wl.RawArg.obj(attached_buf)]), space)
+        assert sc.wlr_frames[0].buffer_id == attached_buf
+
+        // Buffer byte count is enough (4096) but metadata height 32 < requested 64 rejects.
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT_REGION, cid, 1u64, 101u64, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64), wl.RawArg.int(0i32), wl.RawArg.int(0i32), wl.RawArg.int(16i32), wl.RawArg.int(64i32)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid, 101u64, 0u64, 3u32, [wl.RawArg.obj(attached_buf)]), space)
+        assert sc.wlr_frames[1].buffer_id == 0u64
+
+        // Buffer byte count is enough (4096) but metadata width 32 < requested 64 rejects.
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT_REGION, cid, 1u64, 102u64, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64), wl.RawArg.int(0i32), wl.RawArg.int(0i32), wl.RawArg.int(64i32), wl.RawArg.int(16i32)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid, 102u64, 0u64, 3u32, [wl.RawArg.obj(attached_buf)]), space)
+        assert sc.wlr_frames[2].buffer_id == 0u64
+
+        // Copy capture exact match: 32x32 output session accepts the 32x32 SHM buffer.
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 2u64, 300u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(99u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 2u64, 301u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(300u64), wl.RawArg.uint(0u32)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, 301u64, 302u64, 1u32, []), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, 302u64, 0u64, 1u32, [wl.RawArg.obj(attached_buf)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, 302u64, 0u64, 1u32, []), space)
+        assert sc.sessions[0].active_frame == 302u64
+        let saw_captured = false
+        for f in sc.copy_frames {
+            if f.obj_id == 302u64 {
+                assert f.captured
+                assert f.buffer_id == attached_buf
+                saw_captured = true
+            }
+        }
+        assert saw_captured
+
+        // Copy capture exact match rejects 32x32 SHM buffer for a 640x480 session.
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 2u64, 310u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 2u64, 311u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(310u64), wl.RawArg.uint(0u32)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, 311u64, 312u64, 1u32, []), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, 312u64, 0u64, 1u32, [wl.RawArg.obj(attached_buf)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, 312u64, 0u64, 1u32, []), space)
+        assert sc.sessions[1].active_frame == 0u64
+        for f in sc.copy_frames {
+            assert f.obj_id != 312u64
+        }
+
+        vein.loop.VeinLoopSys.test_memfd_close(memfd)
+        vein.loop.VeinLoopSys.close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "screencopy pending copies cap and release after completion" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid, cli) = pcc_new_client(disp)
+        let space = pcc_space()
+        let o20 = desktop.Output.new(20u64, "DP-2", "Test", "B", "2", 600i32, 340i32, 320i32, 240i32, 60000i32)
+        space.add_output(move o20)
+        let sc = handlers.ScreencopyState.new()
+
+        let r1: u64 = 0u64
+        for i in 0..handlers.MAX_PENDING_COPIES_PER_OUTPUT {
+            let fid = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 1u32)
+            assert fid != 0u64
+            if i == 0u64 { r1 = fid }
+            assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, fid, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+            assert sc.wlr_frames[i].width == 640u32
+            assert sc.wlr_frames[i].height == 480u32
+            assert !sc.wlr_frames[i].used
+        }
+        // 9th pending copy on same output fails immediately.
+        let f9 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, f9, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        assert sc.wlr_frames.len() == 9u64
+        assert sc.wlr_frames[8].used
+        assert sc.wlr_frames[8].width == 0u32
+        assert sc.wlr_frames[8].height == 0u32
+        assert sc.wlr_frames[8].buffer_id == 0u64
+        let ev_a = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev_a, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_BUFFER) == 8u64
+        assert pcc_count_opcode(ev_a, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 1u64
+
+        // Other outputs have independent pending quotas.
+        let f20 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, f20, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(20u64)]), space)
+        assert sc.wlr_frames[9].width == 320u32
+        assert sc.wlr_frames[9].height == 240u32
+        assert !sc.wlr_frames[9].used
+        let ev_b = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev_b, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_BUFFER) == 1u64
+        assert pcc_count_opcode(ev_b, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 0u64
+
+        // Complete r1 and prune it like the runtime completion loop, releasing one slot.
+        sc.complete_wlr_frame_with_flags(r1, true, 1u32, 9u64, 8u32)
+        let ev_c = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev_c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FLAGS) == 1u64
+        assert pcc_count_opcode(ev_c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_READY) == 1u64
+        sc.wlr_frames.retain { f => f.obj_id != r1 }
+        assert sc.wlr_frames.len() == 9u64
+        let f10 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, f10, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        assert sc.wlr_frames.len() == 10u64
+        assert !sc.wlr_frames[9].used
+        assert sc.wlr_frames[9].width == 640u32
+        let ev_d = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev_d, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_BUFFER) == 1u64
+        assert pcc_count_opcode(ev_d, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 0u64
+
+        // Now 8 live pending copies again: next request fails (failed r9 did not consume quota).
+        let f11 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, f11, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        assert sc.wlr_frames.len() == 11u64
+        assert sc.wlr_frames[10].used
+        assert sc.wlr_frames[10].width == 0u32
+        let ev_e = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev_e, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 1u64
+
+        vein.loop.VeinLoopSys.close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "screencopy notify_output_removed fails frames and stops sessions" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid, cli) = pcc_new_client(disp)
+        let space = pcc_space()
+        let o20 = desktop.Output.new(20u64, "DP-2", "Test", "B", "2", 600i32, 340i32, 320i32, 240i32, 60000i32)
+        space.add_output(move o20)
+        let sc = handlers.ScreencopyState.new()
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 50u64, 201u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(20u64)]), space)
+
+        let s1 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        let s2 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 50u64, s1, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 50u64, s2, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(201u64), wl.RawArg.uint(0u32)]), space)
+        // A ForeignToplevel session targeting the same numeric id must not be stopped.
+        sc.sessions.push(handlers.CopyCaptureSession {
+            obj_id: 900u64, source_obj_id: 300u64, paint_cursors: false, width: 100u32, height: 100u32,
+            active_frame: 0u64, client_id: cid, source_kind: .ForeignToplevel, target_id: 20u64,
+        })
+        let _ = pcc_drain(disp, cli)
+
+        let w10 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 1u32)
+        let w20 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, w10, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, w20, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(20u64)]), space)
+
+        let f1 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, s1, f1, 1u32, []), space)
+        sc.register_dmabuf_buffer(700u64, 640u32, 480u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, f1, 0u64, 1u32, [wl.RawArg.obj(700u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, f1, 0u64, 1u32, []), space)
+
+        let f2 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, s2, f2, 1u32, []), space)
+        sc.register_dmabuf_buffer(701u64, 320u32, 240u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, f2, 0u64, 1u32, [wl.RawArg.obj(701u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, f2, 0u64, 1u32, []), space)
+        let _ = pcc_drain(disp, cli)
+
+        sc.notify_output_removed(10u64)
+        assert sc.wlr_frames.len() == 1u64
+        assert sc.wlr_frames[0].obj_id == w20
+        assert sc.sessions[0].stopped
+        assert sc.sessions[0].active_frame == 0u64
+        assert !sc.sessions[1].stopped
+        assert sc.sessions[1].active_frame == f2
+        assert !sc.sessions[2].stopped
+        let has_f1 = false
+        let has_f2 = false
+        for f in sc.copy_frames {
+            if f.obj_id == f1 { has_f1 = true }
+            if f.obj_id == f2 { has_f2 = true }
+        }
+        assert !has_f1
+        assert has_f2
+
+        let evs = pcc_drain(disp, cli)
+        assert pcc_count_opcode(evs, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 1u64
+        assert pcc_count_opcode(evs, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 1u64
+        assert pcc_count_opcode(evs, proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_STOPPED) == 1u64
+        for ev in evs {
+            if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED {
+                assert ev.body.len() >= 4u64
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED
+            }
+        }
+
+        vein.loop.VeinLoopSys.close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "screencopy lock reap fails pending frames and copy frames" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid, cli) = pcc_new_client(disp)
+        let space = pcc_space()
+        let sc = handlers.ScreencopyState.new()
+        let w1 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 1u32)
+        let w2 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, w1, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, w2, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        let s1 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        let s2 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 50u64, s1, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 50u64, s2, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        let f1 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        let f2 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, s1, f1, 1u32, []), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, s2, f2, 1u32, []), space)
+        sc.register_dmabuf_buffer(700u64, 640u32, 480u32)
+        sc.register_dmabuf_buffer(701u64, 640u32, 480u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, f1, 0u64, 1u32, [wl.RawArg.obj(700u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, f1, 0u64, 1u32, []), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, f2, 0u64, 1u32, [wl.RawArg.obj(701u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, f2, 0u64, 1u32, []), space)
+        let _ = pcc_drain(disp, cli)
+
+        sc.reap_all_on_lock()
+        assert sc.wlr_frames.is_empty()
+        assert sc.copy_frames.is_empty()
+        assert sc.sessions.len() == 2u64
+        assert sc.sessions[0].active_frame == 0u64
+        assert sc.sessions[1].active_frame == 0u64
+        assert !sc.sessions[0].stopped
+        assert !sc.sessions[1].stopped
+        let evs = pcc_drain(disp, cli)
+        assert pcc_count_opcode(evs, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 2u64
+        assert pcc_count_opcode(evs, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 2u64
+        assert pcc_count_opcode(evs, proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_STOPPED) == 0u64
+        for ev in evs {
+            if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED {
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED
+            }
+        }
+
+        vein.loop.VeinLoopSys.close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "image copy capture manager options and source ownership" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid1, cli1) = pcc_new_client(disp)
+        let (cid2, cli2) = pcc_new_client(disp)
+        let space = pcc_space()
+        let sc = handlers.ScreencopyState.new()
+
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid1, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert sc.sources.len() == 1u64
+        assert sc.sources[0].client_id == cid1
+        assert sc.sources[0].target_id == 10u64
+
+        // Valid own source + PAINT_CURSORS option creates an active session and emits constraints.
+        let s1 = wl.create_server_resource(cid1, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid1, 50u64, s1, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(proto.ENUM_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS)]), space)
+        assert sc.sessions.len() == 1u64
+        assert sc.sessions[0].paint_cursors
+        assert sc.sessions[0].width == 640u32
+        assert sc.sessions[0].height == 480u32
+        assert sc.sessions[0].target_id == 10u64
+        assert !sc.sessions[0].stopped
+        let ev_a = pcc_drain(disp, cli1)
+        assert ev_a.len() == 3u64
+        assert ev_a[0].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_BUFFER_SIZE
+        assert ev_a[0].body.len() >= 8u64
+        assert pcc_u32_le(ev_a[0].body.view_of(), 0u64) == 640u32
+        assert pcc_u32_le(ev_a[0].body.view_of(), 4u64) == 480u32
+        assert ev_a[1].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_SHM_FORMAT
+        assert pcc_u32_le(ev_a[1].body.view_of(), 0u64) == handlers.WL_SHM_FORMAT_XRGB8888
+        assert ev_a[2].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_DONE
+
+        // Foreign source usage by another client is rejected with a stopped session.
+        let s2 = wl.create_server_resource(cid2, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid2, 50u64, s2, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        assert sc.sessions.len() == 2u64
+        assert sc.sessions[1].client_id == cid2
+        assert sc.sessions[1].stopped
+        assert sc.sessions[1].width == 0u32
+        assert sc.sessions[1].height == 0u32
+        assert sc.sessions[1].target_id == 0u64
+        let ev_b = pcc_drain(disp, cli2)
+        assert ev_b.len() == 1u64
+        assert ev_b[0].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_STOPPED
+
+        // Invalid option bitfield posts INVALID_OPTION and creates no session.
+        let mgr1 = wl.create_server_resource(cid1, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid1, mgr1, 600u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(2u32)]), space)
+        assert sc.sessions.len() == 2u64
+        let ev_c = pcc_drain(disp, cli1)
+        assert pcc_has_error(ev_c, proto.ENUM_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_ERROR_INVALID_OPTION)
+        assert pcc_count_error(ev_c) == 1u64
+
+        let mgr2 = wl.create_server_resource(cid2, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid2, mgr2, 601u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0x80000000u32)]), space)
+        assert sc.sessions.len() == 2u64
+        let ev_d = pcc_drain(disp, cli2)
+        assert pcc_has_error(ev_d, proto.ENUM_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_ERROR_INVALID_OPTION)
+        assert pcc_count_error(ev_d) == 1u64
+
+        vein.loop.VeinLoopSys.close_fd(cli1)
+        vein.loop.VeinLoopSys.close_fd(cli2)
+        disp.destroy()
+    }
+}
+
+test "image copy capture session duplicate frame no buffer and stopped frame failures" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let space = pcc_space()
+
+        // DUPLICATE_FRAME: create_frame before previous frame destroyed.
+        let (cid1, cli1) = pcc_new_client(disp)
+        let sc1 = handlers.ScreencopyState.new()
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid1, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        let s1 = wl.create_server_resource(cid1, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid1, 50u64, s1, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        let _ = pcc_drain(disp, cli1)
+        let f1 = wl.create_server_resource(cid1, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid1, s1, f1, 1u32, []), space)
+        assert sc1.sessions[0].active_frame == f1
+        assert sc1.copy_frames.len() == 1u64
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid1, s1, 501u64, 1u32, []), space)
+        assert sc1.sessions[0].active_frame == f1
+        assert sc1.copy_frames.len() == 1u64
+        let ev1 = pcc_drain(disp, cli1)
+        assert pcc_has_error(ev1, proto.ENUM_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_ERROR_DUPLICATE_FRAME)
+        assert pcc_count_error(ev1) == 1u64
+        vein.loop.VeinLoopSys.close_fd(cli1)
+
+        // NO_BUFFER: capture without attach_buffer.
+        let (cid2, cli2) = pcc_new_client(disp)
+        let sc2 = handlers.ScreencopyState.new()
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid2, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        let s2 = wl.create_server_resource(cid2, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid2, 50u64, s2, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        let _ = pcc_drain(disp, cli2)
+        let f2 = wl.create_server_resource(cid2, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid2, s2, f2, 1u32, []), space)
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid2, f2, 0u64, 1u32, []), space)
+        assert sc2.copy_frames.len() == 1u64
+        assert !sc2.copy_frames[0].captured
+        assert sc2.sessions[0].active_frame == f2
+        let ev2 = pcc_drain(disp, cli2)
+        assert pcc_has_error(ev2, proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_NO_BUFFER)
+        assert pcc_count_error(ev2) == 1u64
+        vein.loop.VeinLoopSys.close_fd(cli2)
+
+        // Stopped session: create_frame still creates a frame, capture fails FAILURE_REASON_STOPPED.
+        let (cid3, cli3) = pcc_new_client(disp)
+        let sc3 = handlers.ScreencopyState.new()
+        assert sc3.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid3, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(999u64)]), space)
+        let s3 = wl.create_server_resource(cid3, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc3.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid3, 50u64, s3, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        assert sc3.sessions[0].stopped
+        assert sc3.sessions[0].width == 0u32
+        let ev3s = pcc_drain(disp, cli3)
+        assert pcc_count_opcode(ev3s, proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_STOPPED) == 1u64
+        let f3 = wl.create_server_resource(cid3, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc3.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid3, s3, f3, 1u32, []), space)
+        assert sc3.sessions[0].active_frame == f3
+        assert sc3.copy_frames.len() == 1u64
+        sc3.register_dmabuf_buffer(700u64, 640u32, 480u32)
+        assert sc3.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid3, f3, 0u64, 1u32, [wl.RawArg.obj(700u64)]), space)
+        assert sc3.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid3, f3, 0u64, 1u32, []), space)
+        assert sc3.sessions[0].active_frame == 0u64
+        assert sc3.copy_frames.is_empty()
+        let ev3 = pcc_drain(disp, cli3)
+        assert pcc_count_opcode(ev3, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 1u64
+        for ev in ev3 {
+            if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED {
+                assert ev.body.len() >= 4u64
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED
+            }
+        }
+        vein.loop.VeinLoopSys.close_fd(cli3)
+
+        // FAILURE_REASON_BUFFER_CONSTRAINTS for non-exact dmabuf sizes.
+        let (cid4, cli4) = pcc_new_client(disp)
+        let sc4 = handlers.ScreencopyState.new()
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid4, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        let s4 = wl.create_server_resource(cid4, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid4, 50u64, s4, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        let _ = pcc_drain(disp, cli4)
+        sc4.register_dmabuf_buffer(701u64, 641u32, 480u32)
+        sc4.register_dmabuf_buffer(702u64, 640u32, 481u32)
+        sc4.register_dmabuf_buffer(700u64, 640u32, 480u32)
+        let f4a = wl.create_server_resource(cid4, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid4, s4, f4a, 1u32, []), space)
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid4, f4a, 0u64, 1u32, [wl.RawArg.obj(701u64)]), space)
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid4, f4a, 0u64, 1u32, []), space)
+        assert sc4.sessions[0].active_frame == 0u64
+        assert sc4.copy_frames.is_empty()
+        let ev4a = pcc_drain(disp, cli4)
+        assert pcc_count_opcode(ev4a, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 1u64
+        for ev in ev4a {
+            if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED {
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS
+            }
+        }
+        let f4b = wl.create_server_resource(cid4, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid4, s4, f4b, 1u32, []), space)
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid4, f4b, 0u64, 1u32, [wl.RawArg.obj(702u64)]), space)
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid4, f4b, 0u64, 1u32, []), space)
+        assert sc4.sessions[0].active_frame == 0u64
+        let ev4b = pcc_drain(disp, cli4)
+        assert pcc_count_opcode(ev4b, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 1u64
+        for ev in ev4b {
+            if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED {
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS
+            }
+        }
+        // Exact size succeeds and stays captured until completed.
+        let f4c = wl.create_server_resource(cid4, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid4, s4, f4c, 1u32, []), space)
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid4, f4c, 0u64, 1u32, [wl.RawArg.obj(700u64)]), space)
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid4, f4c, 0u64, 1u32, []), space)
+        assert sc4.sessions[0].active_frame == f4c
+        let saw4c = false
+        for f in sc4.copy_frames {
+            if f.obj_id == f4c {
+                assert f.captured
+                assert f.buffer_id == 700u64
+                saw4c = true
+            }
+        }
+        assert saw4c
+        let ev4c = pcc_drain(disp, cli4)
+        assert pcc_count_opcode(ev4c, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 0u64
+        vein.loop.VeinLoopSys.close_fd(cli4)
+
+        disp.destroy()
+    }
+}
+
+test "image copy capture damage buffer validation clamping and ALREADY_CAPTURED" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let space = desktop.Space.new()
+        let o30 = desktop.Output.new(30u64, "DP-30", "Test", "A", "30", 600i32, 340i32, 100i32, 80i32, 60000i32)
+        space.add_output(move o30)
+
+        // Invalid negative/zero damage is rejected with INVALID_BUFFER_DAMAGE; state untouched.
+        let (cid1, cli1) = pcc_new_client(disp)
+        let sc1 = handlers.ScreencopyState.new()
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid1, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(30u64)]), space)
+        let s1 = wl.create_server_resource(cid1, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid1, 50u64, s1, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        let _ = pcc_drain(disp, cli1)
+        let f1 = wl.create_server_resource(cid1, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid1, s1, f1, 1u32, []), space)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER, cid1, f1, 0u64, 1u32, [wl.RawArg.int(-1i32), wl.RawArg.int(0i32), wl.RawArg.int(10i32), wl.RawArg.int(10i32)]), space)
+        assert !sc1.copy_frames[0].damaged
+        assert sc1.copy_frames[0].damage_x == 0i32
+        let ev1 = pcc_drain(disp, cli1)
+        assert pcc_has_error(ev1, proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_INVALID_BUFFER_DAMAGE)
+        assert pcc_count_error(ev1) == 1u64
+        // Additional negative/zero variants also leave damage unset (rejected before mutation).
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER, cid1, f1, 0u64, 1u32, [wl.RawArg.int(0i32), wl.RawArg.int(-1i32), wl.RawArg.int(10i32), wl.RawArg.int(10i32)]), space)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER, cid1, f1, 0u64, 1u32, [wl.RawArg.int(0i32), wl.RawArg.int(0i32), wl.RawArg.int(0i32), wl.RawArg.int(10i32)]), space)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER, cid1, f1, 0u64, 1u32, [wl.RawArg.int(0i32), wl.RawArg.int(0i32), wl.RawArg.int(-4i32), wl.RawArg.int(0i32)]), space)
+        assert !sc1.copy_frames[0].damaged
+        assert sc1.copy_frames[0].damage_x == 0i32
+        assert sc1.copy_frames[0].damage_y == 0i32
+        assert sc1.copy_frames[0].damage_w == 0i32
+        assert sc1.copy_frames[0].damage_h == 0i32
+        vein.loop.VeinLoopSys.close_fd(cli1)
+
+        // OOB damage is accepted and clamped when emitted; i32 overflow falls back to full damage.
+        let (cid2, cli2) = pcc_new_client(disp)
+        let sc2 = handlers.ScreencopyState.new()
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid2, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(30u64)]), space)
+        let s2 = wl.create_server_resource(cid2, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid2, 50u64, s2, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        let _ = pcc_drain(disp, cli2)
+        let f2 = wl.create_server_resource(cid2, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid2, s2, f2, 1u32, []), space)
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER, cid2, f2, 0u64, 1u32, [wl.RawArg.int(60i32), wl.RawArg.int(40i32), wl.RawArg.int(100i32), wl.RawArg.int(100i32)]), space)
+        assert sc2.copy_frames[0].damaged
+        assert sc2.copy_frames[0].damage_x == 60i32
+        assert sc2.copy_frames[0].damage_w == 100i32
+        assert pcc_drain(disp, cli2).is_empty()
+        sc2.complete_copy_frame(f2, true, 0u32, 7u64, 8u32)
+        assert sc2.sessions[0].active_frame == 0u64
+        let ev2 = pcc_drain(disp, cli2)
+        assert pcc_count_opcode(ev2, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE) == 1u64
+        for ev in ev2 {
+            if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE {
+                assert ev.body.len() >= 16u64
+                assert pcc_i32_le(ev.body.view_of(), 0u64) == 60i32
+                assert pcc_i32_le(ev.body.view_of(), 4u64) == 40i32
+                assert pcc_i32_le(ev.body.view_of(), 8u64) == 40i32
+                assert pcc_i32_le(ev.body.view_of(), 12u64) == 40i32
+            }
+        }
+        let f3 = wl.create_server_resource(cid2, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid2, s2, f3, 1u32, []), space)
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER, cid2, f3, 0u64, 1u32, [wl.RawArg.int(0x7fffffffi32), wl.RawArg.int(0x7fffffffi32), wl.RawArg.int(0x7fffffffi32), wl.RawArg.int(0x7fffffffi32)]), space)
+        assert sc2.copy_frames[0].damaged
+        sc2.complete_copy_frame(f3, true, 0u32, 9u64, 10u32)
+        let ev3 = pcc_drain(disp, cli2)
+        assert pcc_count_opcode(ev3, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE) == 1u64
+        for ev in ev3 {
+            if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE {
+                assert pcc_i32_le(ev.body.view_of(), 0u64) == 0i32
+                assert pcc_i32_le(ev.body.view_of(), 4u64) == 0i32
+                assert pcc_i32_le(ev.body.view_of(), 8u64) == 100i32
+                assert pcc_i32_le(ev.body.view_of(), 12u64) == 80i32
+            }
+        }
+        vein.loop.VeinLoopSys.close_fd(cli2)
+
+        // ALREADY_CAPTURED: DAMAGE_BUFFER, ATTACH_BUFFER, and CAPTURE post-capture each error.
+        let (cid3, cli3) = pcc_new_client(disp)
+        let sc3 = handlers.ScreencopyState.new()
+        let fdmg = wl.create_server_resource(cid3, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        sc3.copy_frames.push(handlers.CopyCaptureFrame {
+            obj_id: fdmg, session_obj_id: 900u64, buffer_id: 700u64, captured: true, damaged: true,
+            client_id: cid3, damage_x: 1i32, damage_y: 2i32, damage_w: 30i32, damage_h: 40i32,
+        })
+        assert sc3.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER, cid3, fdmg, 0u64, 1u32, [wl.RawArg.int(50i32), wl.RawArg.int(60i32), wl.RawArg.int(70i32), wl.RawArg.int(80i32)]), space)
+        assert sc3.copy_frames[0].damage_x == 1i32
+        assert sc3.copy_frames[0].damage_w == 30i32
+        let ev3a = pcc_drain(disp, cli3)
+        assert pcc_has_error(ev3a, proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED)
+        assert pcc_count_error(ev3a) == 1u64
+        vein.loop.VeinLoopSys.close_fd(cli3)
+
+        let (cid4, cli4) = pcc_new_client(disp)
+        let sc4 = handlers.ScreencopyState.new()
+        let fbuf = wl.create_server_resource(cid4, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        sc4.copy_frames.push(handlers.CopyCaptureFrame {
+            obj_id: fbuf, session_obj_id: 900u64, buffer_id: 700u64, captured: true, damaged: false,
+            client_id: cid4,
+        })
+        assert sc4.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid4, fbuf, 0u64, 1u32, [wl.RawArg.obj(999u64)]), space)
+        assert sc4.copy_frames[0].buffer_id == 700u64
+        let ev4 = pcc_drain(disp, cli4)
+        assert pcc_has_error(ev4, proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED)
+        assert pcc_count_error(ev4) == 1u64
+        vein.loop.VeinLoopSys.close_fd(cli4)
+
+        let (cid5, cli5) = pcc_new_client(disp)
+        let sc5 = handlers.ScreencopyState.new()
+        let fcap = wl.create_server_resource(cid5, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        sc5.copy_frames.push(handlers.CopyCaptureFrame {
+            obj_id: fcap, session_obj_id: 900u64, buffer_id: 700u64, captured: true, damaged: false,
+            client_id: cid5,
+        })
+        assert sc5.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid5, fcap, 0u64, 1u32, []), space)
+        assert sc5.copy_frames[0].captured
+        let ev5 = pcc_drain(disp, cli5)
+        assert pcc_has_error(ev5, proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED)
+        assert pcc_count_error(ev5) == 1u64
+        vein.loop.VeinLoopSys.close_fd(cli5)
+
+        disp.destroy()
+    }
+}
+
+test "image copy capture dmabuf constraints modifier encoding and exact buffer matching" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid, cli) = pcc_new_client(disp)
+        let space = pcc_space()
+        let sc = handlers.ScreencopyState.new()
+        let m1: Vec<u64> = [0u64, 0x0200000000000001u64]
+        let m2: Vec<u64> = [0x00ffffffffffffffu64]
+        let formats: Vec<(u32, Vec<u64>)> = []
+        formats.push((handlers.DRM_FORMAT_ARGB8888, move m1))
+        formats.push((handlers.DRM_FORMAT_XRGB8888, move m2))
+        let dev: u64 = 0x000000e280000000u64
+        sc.set_dmabuf_constraints(dev, formats)
+
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        let s1 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 50u64, s1, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        let ev = pcc_drain(disp, cli)
+        assert ev.len() == 6u64
+        assert ev[0].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_BUFFER_SIZE
+        assert ev[0].body.len() >= 8u64
+        assert pcc_u32_le(ev[0].body.view_of(), 0u64) == 640u32
+        assert pcc_u32_le(ev[0].body.view_of(), 4u64) == 480u32
+        assert ev[1].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_SHM_FORMAT
+        assert pcc_u32_le(ev[1].body.view_of(), 0u64) == handlers.WL_SHM_FORMAT_XRGB8888
+        assert ev[2].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_DMABUF_DEVICE
+        assert ev[2].body.len() >= 12u64
+        assert pcc_u32_le(ev[2].body.view_of(), 0u64) == 8u32
+        assert pcc_u64_le(ev[2].body.view_of(), 4u64) == dev
+        assert ev[3].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_DMABUF_FORMAT
+        assert ev[3].body.len() >= 24u64
+        assert pcc_u32_le(ev[3].body.view_of(), 0u64) == handlers.DRM_FORMAT_ARGB8888
+        assert pcc_u32_le(ev[3].body.view_of(), 4u64) == 16u32
+        assert pcc_u64_le(ev[3].body.view_of(), 8u64) == 0u64
+        assert pcc_u64_le(ev[3].body.view_of(), 16u64) == 0x0200000000000001u64
+        assert ev[4].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_DMABUF_FORMAT
+        assert ev[4].body.len() >= 16u64
+        assert pcc_u32_le(ev[4].body.view_of(), 0u64) == handlers.DRM_FORMAT_XRGB8888
+        assert pcc_u32_le(ev[4].body.view_of(), 4u64) == 8u32
+        assert pcc_u64_le(ev[4].body.view_of(), 8u64) == 0x00ffffffffffffffu64
+        assert ev[5].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_DONE
+        assert ev[5].body.is_empty()
+
+        // No dmabuf constraints -> only buffer_size, shm_format, done.
+        let none_fmts: Vec<(u32, Vec<u64>)> = []
+        sc.set_dmabuf_constraints(0u64, none_fmts)
+        let s2 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 50u64, s2, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        let ev2 = pcc_drain(disp, cli)
+        assert ev2.len() == 3u64
+        assert ev2[0].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_BUFFER_SIZE
+        assert ev2[1].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_SHM_FORMAT
+        assert ev2[2].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_DONE
+
+        // Exact dmabuf sizing: matching 640x480 accepted; off-by-one / smaller rejected.
+        sc.register_dmabuf_buffer(700u64, 640u32, 480u32)
+        sc.register_dmabuf_buffer(701u64, 641u32, 480u32)
+        sc.register_dmabuf_buffer(702u64, 640u32, 481u32)
+        sc.register_dmabuf_buffer(703u64, 639u32, 480u32)
+        sc.register_dmabuf_buffer(704u64, 320u32, 240u32)
+        let f_ok = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, s1, f_ok, 1u32, []), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, f_ok, 0u64, 1u32, [wl.RawArg.obj(700u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, f_ok, 0u64, 1u32, []), space)
+        assert sc.sessions[0].active_frame == f_ok
+        let saw_ok = false
+        for f in sc.copy_frames {
+            if f.obj_id == f_ok {
+                assert f.captured
+                assert f.buffer_id == 700u64
+                saw_ok = true
+            }
+        }
+        assert saw_ok
+        let _ = pcc_drain(disp, cli)
+        sc.complete_copy_frame(f_ok, true, 0u32, 1u64, 2u32)
+        let _ = pcc_drain(disp, cli)
+
+        let bad: [u64; 4] = [701u64, 702u64, 703u64, 704u64]
+        for i in 0..bad.len() {
+            let f = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+            assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, s1, f, 1u32, []), space)
+            assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, f, 0u64, 1u32, [wl.RawArg.obj(bad[i])]), space)
+            assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, f, 0u64, 1u32, []), space)
+            assert sc.sessions[0].active_frame == 0u64
+            let found = false
+            for cf in sc.copy_frames {
+                if cf.obj_id == f { found = true }
+            }
+            assert !found
+            let evf = pcc_drain(disp, cli)
+            assert pcc_count_opcode(evf, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 1u64
+            for cev in evf {
+                if cev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED {
+                    assert cev.body.len() >= 4u64
+                    assert pcc_u32_le(cev.body.view_of(), 0u64) == proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS
+                }
+            }
+        }
+
+        vein.loop.VeinLoopSys.close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "image copy capture pending frame caps per client and global" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        assert handlers.MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT == 8u64
+        assert handlers.MAX_PENDING_CAPTURE_FRAMES == 32u64
+        let disp = wl.Display.create()?
+        let (cid, cli) = pcc_new_client(disp)
+        let space = pcc_space()
+
+        // Per-client cap: 8 already-captured frames from this client; 9th capture fails.
+        let sc1 = handlers.ScreencopyState.new()
+        sc1.sessions.push(handlers.CopyCaptureSession {
+            obj_id: 300u64, source_obj_id: 1u64, paint_cursors: false, width: 640u32, height: 480u32,
+            active_frame: 0u64, client_id: cid, source_kind: .Output, target_id: 10u64,
+        })
+        for i in 0..handlers.MAX_PENDING_CAPTURE_FRAMES_PER_CLIENT {
+            sc1.copy_frames.push(handlers.CopyCaptureFrame {
+                obj_id: 600u64 + i, session_obj_id: 300u64, buffer_id: 800u64 + i,
+                captured: true, damaged: false, client_id: cid,
+            })
+        }
+        sc1.register_dmabuf_buffer(700u64, 640u32, 480u32)
+        let f9 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, 300u64, f9, 1u32, []), space)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, f9, 0u64, 1u32, [wl.RawArg.obj(700u64)]), space)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, f9, 0u64, 1u32, []), space)
+        assert sc1.sessions[0].active_frame == 0u64
+        for f in sc1.copy_frames {
+            assert f.obj_id != f9
+        }
+        let ev1 = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev1, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 1u64
+        for ev in ev1 {
+            if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED {
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN
+            }
+        }
+
+        // Completing one captured frame retires it and releases quota for a new capture.
+        sc1.complete_copy_frame(600u64, true, 0u32, 1u64, 2u32)
+        let _ = pcc_drain(disp, cli)
+        let f10 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, 300u64, f10, 1u32, []), space)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, f10, 0u64, 1u32, [wl.RawArg.obj(700u64)]), space)
+        assert sc1.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, f10, 0u64, 1u32, []), space)
+        assert sc1.sessions[0].active_frame == f10
+        let saw10 = false
+        for f in sc1.copy_frames {
+            if f.obj_id == f10 {
+                assert f.captured
+                assert f.buffer_id == 700u64
+                saw10 = true
+            }
+        }
+        assert saw10
+        let ev2 = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev2, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 0u64
+
+        // Global cap: 32 captured frames across other clients blocks a fresh client at 0.
+        let sc2 = handlers.ScreencopyState.new()
+        sc2.sessions.push(handlers.CopyCaptureSession {
+            obj_id: 300u64, source_obj_id: 1u64, paint_cursors: false, width: 640u32, height: 480u32,
+            active_frame: 0u64, client_id: cid, source_kind: .Output, target_id: 10u64,
+        })
+        for i in 0..handlers.MAX_PENDING_CAPTURE_FRAMES {
+            sc2.copy_frames.push(handlers.CopyCaptureFrame {
+                obj_id: 7000u64 + i, session_obj_id: 999u64, buffer_id: 900u64 + i,
+                captured: true, damaged: false, client_id: 999u64,
+            })
+        }
+        sc2.register_dmabuf_buffer(701u64, 640u32, 480u32)
+        let f32 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, 300u64, f32, 1u32, []), space)
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, f32, 0u64, 1u32, [wl.RawArg.obj(701u64)]), space)
+        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, f32, 0u64, 1u32, []), space)
+        assert sc2.sessions[0].active_frame == 0u64
+        for f in sc2.copy_frames {
+            assert f.obj_id != f32
+        }
+        let ev3 = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev3, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 1u64
+        for ev in ev3 {
+            if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED {
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN
+            }
+        }
+
+        vein.loop.VeinLoopSys.close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "image copy capture foreign toplevel source raw fallback and stop propagation" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid, cli) = pcc_new_client(disp)
+        let space = pcc_space()
+        let w42 = desktop.Window.new_wayland(42u64, 9u64)
+        w42.set_geometry(100i32, 50i32, 320i32, 200i32)
+        space.map_window(move w42, false)
+        let w43 = desktop.Window.new_wayland(43u64, 10u64)
+        space.map_window(move w43, false)
+        let ft = handlers.ForeignToplevelState.new()
+        ft.handles.push(handlers.ForeignToplevelHandle { obj_id: 700u64, window_id: 42u64, is_ext: true })
+        ft.handles.push(handlers.ForeignToplevelHandle { obj_id: 701u64, window_id: 43u64, is_ext: true })
+        let sc = handlers.ScreencopyState.new()
+
+        // Handle-backed foreign toplevel source resolves window 42 and its geometry.
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(700u64)]), space)
+        assert sc.sources.len() == 1u64
+        assert sc.sources[0].kind is .ForeignToplevel
+        assert sc.sources[0].target_id == 700u64
+        let s1 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc.handle_event_with_toplevels(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 50u64, s1, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space, ft)
+        assert sc.sessions.len() == 1u64
+        assert sc.sessions[0].source_kind is .ForeignToplevel
+        assert sc.sessions[0].target_id == 42u64
+        assert sc.sessions[0].width == 320u32
+        assert sc.sessions[0].height == 200u32
+        assert !sc.sessions[0].stopped
+        let _ = pcc_drain(disp, cli)
+
+        // Active frame + toplevel close -> frame FAILED(STOPPED) and session STOPPED.
+        let f1 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, s1, f1, 1u32, []), space)
+        assert sc.sessions[0].active_frame == f1
+        sc.notify_toplevel_closed(42u64)
+        assert sc.sessions[0].stopped
+        assert sc.sessions[0].active_frame == 0u64
+        assert sc.copy_frames.is_empty()
+        let ev1 = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev1, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 1u64
+        assert pcc_count_opcode(ev1, proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_STOPPED) == 1u64
+        for ev in ev1 {
+            if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED {
+                assert ev.body.len() >= 4u64
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED
+            }
+        }
+
+        // Raw window_id fallback for an unknown id is rejected with STOPPED/zero size.
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 50u64, 201u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(9999u64)]), space)
+        let s2 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc.handle_event_with_toplevels(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 50u64, s2, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(201u64), wl.RawArg.uint(0u32)]), space, ft)
+        assert sc.sessions.len() == 2u64
+        assert sc.sessions[1].stopped
+        assert sc.sessions[1].width == 0u32
+        assert sc.sessions[1].height == 0u32
+        assert sc.sessions[1].target_id == 0u64
+        let ev2 = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev2, proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_STOPPED) == 1u64
+        assert pcc_count_opcode(ev2, proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_DONE) == 0u64
+
+        // Raw id of a known window with zero geometry is also rejected (liveness check).
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 50u64, 202u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(43u64)]), space)
+        let s3 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc.handle_event_with_toplevels(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 50u64, s3, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(202u64), wl.RawArg.uint(0u32)]), space, ft)
+        assert sc.sessions.len() == 3u64
+        assert sc.sessions[2].stopped
+        assert sc.sessions[2].width == 0u32
+        let ev3 = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev3, proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_STOPPED) == 1u64
+
+        // A valid second toplevel session is unaffected by closing window 42.
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 50u64, 203u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(704u64)]), space)
+        ft.handles.push(handlers.ForeignToplevelHandle { obj_id: 704u64, window_id: 42u64, is_ext: true })
+        let w44 = desktop.Window.new_wayland(44u64, 11u64)
+        w44.set_geometry(10i32, 20i32, 100i32, 90i32)
+        space.map_window(move w44, false)
+        ft.handles.push(handlers.ForeignToplevelHandle { obj_id: 705u64, window_id: 44u64, is_ext: true })
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 50u64, 204u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(705u64)]), space)
+        let s4 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc.handle_event_with_toplevels(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid, 50u64, s4, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(204u64), wl.RawArg.uint(0u32)]), space, ft)
+        let _ = pcc_drain(disp, cli)
+        assert !sc.sessions[3].stopped
+        assert sc.sessions[3].width == 100u32
+        assert sc.sessions[3].height == 90u32
+        sc.notify_toplevel_closed(42u64)
+        assert !sc.sessions[3].stopped
+        assert sc.sessions[3].active_frame == 0u64
+
+        vein.loop.VeinLoopSys.close_fd(cli)
+        disp.destroy()
+    }
+}
+
+test "image copy capture cursor session lifecycle and stop propagation" {
+    provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid, cli) = pcc_new_client(disp)
+        let space = pcc_space()
+        let sc = handlers.ScreencopyState.new()
+        sc.cursor_width = 48u32
+        sc.cursor_height = 64u32
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        let cs = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1, 1u32)
+        assert cs != 0u64
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_POINTER_CURSOR_SESSION, cid, 50u64, cs, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.obj(77u64)]), space)
+        assert sc.cursor_sessions.len() == 1u64
+        assert sc.cursor_sessions[0].obj_id == cs
+        assert !sc.cursor_sessions[0].entered
+        assert !sc.cursor_sessions[0].stopped
+
+        let s1 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_GET_CAPTURE_SESSION, cid, cs, s1, 1u32, []), space)
+        assert sc.cursor_sessions[0].capture_session_obj_id == s1
+        assert sc.sessions.len() == 1u64
+        assert sc.sessions[0].is_cursor_session
+        assert sc.sessions[0].width == 48u32
+        assert sc.sessions[0].height == 64u32
+        assert sc.sessions[0].obj_id == s1
+        let ev0 = pcc_drain(disp, cli)
+        assert ev0.len() == 4u64
+        assert ev0[0].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_BUFFER_SIZE
+        assert pcc_u32_le(ev0[0].body.view_of(), 0u64) == 48u32
+        assert pcc_u32_le(ev0[0].body.view_of(), 4u64) == 64u32
+        assert ev0[1].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_SHM_FORMAT
+        assert pcc_u32_le(ev0[1].body.view_of(), 0u64) == handlers.WL_SHM_FORMAT_XRGB8888
+        assert ev0[2].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_SHM_FORMAT
+        assert pcc_u32_le(ev0[2].body.view_of(), 0u64) == handlers.WL_SHM_FORMAT_ARGB8888
+        assert ev0[3].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_DONE
+
+        // enter/position/hotspot/leave events and state.
+        sc.send_cursor_enter(cs)
+        sc.send_cursor_position(cs, 100i32, -20i32)
+        sc.send_cursor_hotspot(cs, 4i32, 6i32)
+        sc.send_cursor_leave(cs)
+        assert !sc.cursor_sessions[0].entered
+        assert sc.cursor_sessions[0].cursor_x == 100i32
+        assert sc.cursor_sessions[0].cursor_y == -20i32
+        assert sc.cursor_sessions[0].hotspot_x == 4i32
+        assert sc.cursor_sessions[0].hotspot_y == 6i32
+        let ev1 = pcc_drain(disp, cli)
+        assert ev1.len() == 4u64
+        assert ev1[0].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_ENTER
+        assert ev1[0].body.is_empty()
+        assert ev1[1].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_POSITION
+        assert ev1[1].body.len() >= 8u64
+        assert pcc_i32_le(ev1[1].body.view_of(), 0u64) == 100i32
+        assert pcc_i32_le(ev1[1].body.view_of(), 4u64) == -20i32
+        assert ev1[2].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_HOTSPOT
+        assert pcc_i32_le(ev1[2].body.view_of(), 0u64) == 4i32
+        assert pcc_i32_le(ev1[2].body.view_of(), 4u64) == 6i32
+        assert ev1[3].opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_LEAVE
+        assert ev1[3].body.is_empty()
+
+        // Unknown cursor session id is ignored.
+        sc.send_cursor_enter(9999u64)
+        sc.send_cursor_position(9999u64, 1i32, 1i32)
+        sc.send_cursor_hotspot(9999u64, 1i32, 1i32)
+        sc.send_cursor_leave(9999u64)
+        assert pcc_drain(disp, cli).is_empty()
+
+        // Child cursor capture frame + lock reap fails active frame and clears pending frames.
+        let f1 = wl.create_server_resource(cid, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid, s1, f1, 1u32, []), space)
+        sc.register_dmabuf_buffer(700u64, 48u32, 64u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid, f1, 0u64, 1u32, [wl.RawArg.obj(700u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid, f1, 0u64, 1u32, []), space)
+        assert sc.sessions[0].active_frame == f1
+        sc.reap_all_on_lock()
+        assert sc.sessions[0].active_frame == 0u64
+        assert sc.copy_frames.is_empty()
+        assert !sc.cursor_sessions[0].stopped
+        let ev2 = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev2, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 1u64
+        assert pcc_count_opcode(ev2, proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_STOPPED) == 0u64
+        for ev in ev2 {
+            if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED {
+                assert ev.body.len() >= 4u64
+                assert pcc_u32_le(ev.body.view_of(), 0u64) == proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED
+            }
+        }
+
+        // Stopped cursor record ignores cursor events (state and wire unchanged).
+        sc.cursor_sessions[0].stopped = true
+        sc.send_cursor_enter(cs)
+        sc.send_cursor_position(cs, 55i32, 66i32)
+        sc.send_cursor_hotspot(cs, 7i32, 8i32)
+        sc.send_cursor_leave(cs)
+        assert !sc.cursor_sessions[0].entered
+        assert sc.cursor_sessions[0].cursor_x == 100i32
+        assert sc.cursor_sessions[0].cursor_y == -20i32
+        assert sc.cursor_sessions[0].hotspot_x == 4i32
+        assert sc.cursor_sessions[0].hotspot_y == 6i32
+        assert pcc_drain(disp, cli).is_empty()
+
+        // DUPLICATE_SESSION: second get_capture_session on same cursor object errors.
+        assert sc.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_GET_CAPTURE_SESSION, cid, cs, 601u64, 1u32, []), space)
+        assert sc.sessions.len() == 1u64
+        assert sc.cursor_sessions[0].capture_session_obj_id == s1
+        let ev3 = pcc_drain(disp, cli)
+        assert pcc_has_error(ev3, proto.ENUM_EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_ERROR_DUPLICATE_SESSION)
+        assert pcc_count_error(ev3) == 1u64
+
+        vein.loop.VeinLoopSys.close_fd(cli)
+        disp.destroy()
+    }
+}
