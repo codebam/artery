@@ -650,6 +650,7 @@ int32_t artery_sys_fd_send_with_fd(int32_t sock_fd, const uint8_t *buf, size_t l
     }
     size_t off = 0;
     int sent_fd = 0;
+    int eagain_retries = 0;
     while (off < len) {
         struct iovec iov;
         iov.iov_base = (void *)(buf + off);
@@ -677,12 +678,32 @@ int32_t artery_sys_fd_send_with_fd(int32_t sock_fd, const uint8_t *buf, size_t l
             if (errno == EINTR) {
                 continue;
             }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (eagain_retries >= 20) {
+                    // Once attach_fd or partial bytes are on the wire, returning
+                    // -EAGAIN would let callers retry without resuming safely.
+                    return (sent_fd || off > 0) ? -ETIMEDOUT : -EAGAIN;
+                }
+                struct pollfd pfd = { .fd = sock_fd, .events = POLLOUT, .revents = 0 };
+                int prc = poll(&pfd, 1, 50);
+                if (prc < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return -errno;
+                }
+                if (prc == 0 || !(pfd.revents & POLLOUT)) {
+                    eagain_retries++;
+                }
+                continue;
+            }
             return -errno;
         }
         if (n == 0) {
             return -EPIPE;
         }
         sent_fd = 1;
+        eagain_retries = 0;
         off += (size_t)n;
     }
     return 0;
@@ -770,6 +791,9 @@ int32_t artery_sys_fd_set_nonblock(int32_t fd, int32_t nonblock) {
 }
 
 int32_t artery_sys_fd_poll(int32_t fd, int32_t events, int32_t timeout_ms) {
+    if (fd < 0) {
+        return -EINVAL;
+    }
     struct pollfd pfd;
     pfd.fd = fd;
     pfd.events = 0;
@@ -783,7 +807,7 @@ int32_t artery_sys_fd_poll(int32_t fd, int32_t events, int32_t timeout_ms) {
     int rc = poll(&pfd, 1, timeout_ms);
     if (rc < 0) {
         if (errno == EINTR) {
-            return 0;
+            return -EINTR;
         }
         return -errno;
     }
@@ -924,6 +948,9 @@ int32_t artery_sys_inotify_drain(int32_t inotify_fd) {
         size_t offset = 0;
         while (offset + sizeof(struct inotify_event) <= (size_t)n) {
             const struct inotify_event *ev = (const struct inotify_event *)(buf + offset);
+            if ((size_t)ev->len > (size_t)n - offset - sizeof(struct inotify_event)) {
+                break;
+            }
             count += 1;
             offset += sizeof(struct inotify_event) + (size_t)ev->len;
         }
@@ -1227,7 +1254,8 @@ int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid) {
 
 int32_t artery_sys_fd_write_all(int32_t fd, const uint8_t *buf, size_t len) {
     if (fd < 0) return -EINVAL;
-    if (!buf || len == 0) return 0;
+    if (!buf && len > 0) return -EINVAL;
+    if (len == 0) return 0;
     size_t off = 0;
     int retries = 0;
     while (off < len) {
@@ -1242,7 +1270,17 @@ int32_t artery_sys_fd_write_all(int32_t fd, const uint8_t *buf, size_t len) {
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && retries < 20) {
             struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-            (void)poll(&pfd, 1, 50);
+            int prc = poll(&pfd, 1, 50);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                return -errno;
+            }
+            if (prc > 0 && (pfd.revents & POLLNVAL)) {
+                return -EBADF;
+            }
+            if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP))) {
+                return -EPIPE;
+            }
             retries++;
             continue;
         }
