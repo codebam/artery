@@ -21,32 +21,34 @@
  * load order and shell.md for what the whole is meant to do.
  */
 
+/* The centre's open/close lifecycle — closing the competing clipboard and
+ * launcher first, taking the keyboard on the way up, handing it back on the
+ * way down and clearing the overlay rectangle. */
+const notificationCentrePicker = createPicker({
+  name: 'notifications-centre',
+  host: notificationCentreEl,
+  isOpen: () => notificationCentreOpen,
+  setOpen: (open) => { notificationCentreOpen = open; },
+  onOpen: () => {
+    /* Asked for on open rather than kept up to date: the compositor sends the
+       history whenever it changes anyway, and a centre that is not on screen
+       has no use for it. */
+    send({ type: 'notification.list' });
+    renderNotificationCentre();
+  },
+});
+
 /* Open it, or take it down. Bound to Mod4+Shift+m by default, which arrives
  * here as a shell command — the compositor routes the chord, so opening is
  * never a key handler. Steering inside it is: the centre takes the keyboard
  * on the way up so that the arrow keys reach the rows rather than the window
  * underneath, and hands it back on the way down. See keys.js. */
 function toggleNotificationCentre() {
-  if (notificationCentreOpen) {
-    closeNotificationCentre();
-    return;
-  }
-  notificationCentreOpen = true;
-  keyNavOpen('notifications-centre');
-  /* Asked for on open rather than kept up to date: the compositor sends the
-     history whenever it changes anyway, and a centre that is not on screen has
-     no use for it. */
-  send({ type: 'notification.list' });
-  renderNotificationCentre();
+  notificationCentrePicker.toggle();
 }
 
 function closeNotificationCentre() {
-  if (!notificationCentreOpen) return;
-  notificationCentreOpen = false;
-  keyNavClose('notifications-centre');
-  notificationCentreEl.replaceChildren();
-  notificationCentreEl.hidden = true;
-  setOverlay('notifications-centre', null);
+  notificationCentrePicker.close();
 }
 
 /* What the compositor last sent. Drawn only if the centre is open — the
@@ -94,18 +96,10 @@ function renderNotificationCentre() {
      lands between the monitors rather than on one. */
   dockToOutput(notificationCentreEl);
 
-  const dialog = document.createElement('div');
-  dialog.className = 'notification-centre-dialog';
-  dialog.setAttribute('role', 'dialog');
-  dialog.setAttribute('aria-modal', 'true');
-  dialog.setAttribute('aria-label', 'Notifications');
-  /* A click inside the dialog stays inside it. The clipboard picker leaves
-     this to its rows, because every row there is a button and a click that
-     missed one is a click that meant to close it; a centre is mostly text, so
-     the same rule would make reading a long message a way to dismiss the list
-     it is in. What closes it is a click outside the dialog, which the
-     document's own listener sees. */
-  dialog.addEventListener('click', (e) => e.stopPropagation?.());
+  /* A click inside the dialog stays inside it. A centre is mostly text, so a
+     click that missed the dialog is what closes it, and createPickerDialog
+     supplies both the modal frame and the stopper. */
+  const dialog = createPickerDialog('notification-centre-dialog', 'Notifications');
 
   const list = document.createElement('div');
   list.className = 'notification-centre-list';
@@ -118,13 +112,10 @@ function renderNotificationCentre() {
   list.setAttribute('aria-live', 'polite');
 
   if (notificationHistory.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'notification-centre-empty';
     /* Two reasons for an empty list — nothing has notified, or the record is
        turned off by `notifications.history: 0` — and the shell is not told
        which, so it says the one that is true either way. */
-    empty.textContent = 'No notifications.';
-    list.append(empty);
+    list.append(createPickerEmpty('notification-centre-empty', 'No notifications.'));
   }
 
   for (const entry of notificationHistory) {

@@ -128,37 +128,18 @@ function hideScreencastPicker(id) {
 }
 
 function renderScreencastPicker() {
-  /* Whether this is the chooser appearing or the chooser being redrawn.
-   *
-   * The compositor owns the highlight and answers every arrow key by sending
-   * the whole list again, so this function runs once per keypress and builds a
-   * new dialog element every time. An entrance declared on the element — which
-   * is what this was — therefore played again on each move down the list.
-   * Asked before the rebuild, because afterwards there is nothing left to ask. */
-  const wasUp = !screencastEl.hidden;
-
-  /* replaceChildren rather than clearing textContent: the second draws over
+  /* replaceChildren happens inside showPickerSurface: the second draws over
      the first only if the first is really gone, and a chooser that stacked
      would keep the old highlight visible under the new one. */
-  screencastEl.replaceChildren();
   if (!screencastPick) {
-    screencastEl.hidden = true;
     /* Nothing above the windows any more. Without this the compositor keeps
        drawing the piece of the shell the chooser was in, over whatever is
        there now. */
-    reportScreencastRect(null);
+    showPickerSurface(screencastEl, 'screencast', null);
     return;
   }
-  screencastEl.hidden = false;
 
-  /* Over the monitor being looked at, rather than centred across all of them:
-     the shell is one page spanning the whole layout, so a dialog centred in it
-     lands in the middle of the desk — between two monitors, on the usual
-     two-monitor desk. */
-  dockToOutput(screencastEl);
-
-  const dialog = document.createElement('div');
-  dialog.className = 'screencast-dialog';
+  const dialog = createPickerDialog('screencast-dialog');
 
   /* What is being asked for. An empty list — or a compositor too old to send
      one — is the screen share this dialog has always been. */
@@ -277,7 +258,19 @@ function renderScreencastPicker() {
     .join(' · ');
   dialog.append(keys);
 
-  screencastEl.append(dialog);
+  /* Whether this is the chooser appearing or the chooser being redrawn.
+   *
+   * The compositor owns the highlight and answers every arrow key by sending
+   * the whole list again, so this function runs once per keypress and builds a
+   * new dialog element every time. An entrance declared on the element — which
+   * is what this was — therefore played again on each move down the list.
+   * showPickerSurface reads the hidden flag before it clears the host.
+   *
+   * Over the monitor being looked at, rather than centred across all of them:
+   * the shell is one page spanning the whole layout, so a dialog centred in it
+   * lands in the middle of the desk — between two monitors, on the usual
+   * two-monitor desk. */
+  const wasUp = showPickerSurface(screencastEl, 'screencast', dialog);
   if (!wasUp) animateScreencastIn(dialog, [...list.children]);
 
   /* Keep the highlight in view. The list of windows is as long as the desktop
@@ -293,8 +286,6 @@ function renderScreencastPicker() {
      re-sends the list, the old row is destroyed, and without this the focus
      falls back to the page body and the selection is only a colour. */
   focusScreencastChoice(dialog, selected);
-
-  reportScreencastRect(dialog);
 }
 
 /* The third question: keys an application wants to hear without having focus.
@@ -329,19 +320,12 @@ function hideShortcutsPicker(id) {
  * the overlay bookkeeping honest: one dialog, one rectangle reported, one
  * piece of the shell drawn above the windows. */
 function renderShortcutsPicker() {
-  const wasUp = !screencastEl.hidden;
-  screencastEl.replaceChildren();
   if (!shortcutsPick) {
-    screencastEl.hidden = true;
-    reportScreencastRect(null);
+    showPickerSurface(screencastEl, 'screencast', null);
     return;
   }
-  screencastEl.hidden = false;
 
-  dockToOutput(screencastEl);
-
-  const dialog = document.createElement('div');
-  dialog.className = 'screencast-dialog';
+  const dialog = createPickerDialog('screencast-dialog');
 
   const title = document.createElement('div');
   title.className = 'screencast-title';
@@ -400,13 +384,12 @@ function renderShortcutsPicker() {
   keys.textContent = 'Enter allow · Esc cancel';
   dialog.append(keys);
 
-  screencastEl.append(dialog);
+  const wasUp = showPickerSurface(screencastEl, 'screencast', dialog);
   if (!wasUp) animateScreencastIn(dialog, [...list.children]);
   /* The question has no row to stand on, so it is the dialog that holds the
      page's focus: Enter allows the whole list and Escape refuses it, and both
      of those are said in the line under it. */
   focusScreencastChoice(dialog);
-  reportScreencastRect(dialog);
 }
 
 /* Tell the compositor where the dialog is, so it can draw that piece of the
@@ -423,3 +406,4 @@ function reportScreencastRect(dialog) {
      list rather than owning the compositor's single slot. */
   setOverlay('screencast', dialog);
 }
+
