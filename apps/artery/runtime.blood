@@ -166,6 +166,7 @@ pub struct ArteryRuntime {
     pub pending_flip_releases: Vec<(u32, u64, u64, u64)> = []
     pub surface_fourcc: Map<u64, u32> = Map.new()
     pub surface_entered_outputs: Map<u64, Vec<u64>> = Map.new()
+    pub surface_output_sync_cache: Map<u64, (u32, i32, u32, u64)> = Map.new()
     pub client_gamma_lut: Map<u64, Vec<u16>> = Map.new()
     pub touch_clients: Map<u64, u64> = Map.new()
     pub sec_ctx_listeners: Vec<(u64, u64, i32, i32)> = []
@@ -6609,6 +6610,17 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                     } else if rt.dmabuf_surface_dims.get_cloned(surf_id) is .Some((dw, dh)) {
                         nat_w = dw.to_i32()
                         nat_h = dh.to_i32()
+                    } else if rt.single_pixel_surfaces.get_cloned(surf_id).is_some() {
+                        nat_w = 1i32
+                        nat_h = 1i32
+                        if rt.compositor.surfaces.get_view(surf_id) is .Some(sv) {
+                            if sv.current.viewport_dst is .Some(vd) {
+                                if vd.w > 0i32 && vd.h > 0i32 {
+                                    nat_w = vd.w
+                                    nat_h = vd.h
+                                }
+                            }
+                        }
                     }
                     if nat_w > 0i32 && nat_h > 0i32 && !state.views.items[vidx].placed {
                         let x_pos: i32 = 0
@@ -6646,7 +6658,22 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                         }
                         let cap = if state.views.items[vidx].capture_allowed { "true" } else { "false" }
                         let fl = if state.views.items[vidx].floating { "true" } else { "false" }
+                        let box_for_out = state.views.items[vidx].box_rect
                         let out_name = if !state.outputs.list.is_empty() { state.outputs.list[0].name.clone() } else { "HEADLESS-1" }
+                        let best_overlap: i64 = 0i64
+                        let found_overlap = false
+                        for oi in 0..state.outputs.list.len() {
+                            let o = state.outputs.list[oi]
+                            if !o.enabled { continue }
+                            if o.logical_rect().intersection(box_for_out) is .Some(ov) {
+                                let area = ov.width.to_i64() * ov.height.to_i64()
+                                if !found_overlap || area > best_overlap {
+                                    best_overlap = area
+                                    found_overlap = true
+                                    out_name = o.name.clone()
+                                }
+                            }
+                        }
                         let vw_add = state.views.items[vidx].box_rect.width
                         let vh_add = state.views.items[vidx].box_rect.height
                         let icon_json = if state.views.items[vidx].icon is .Some(ic) {
@@ -7692,6 +7719,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 rt.compositor.blockers.remove_surface(r.obj_id)
                 let _ = rt.surface_fourcc.remove(r.obj_id)
                 let _ = rt.surface_entered_outputs.remove(r.obj_id)
+                let _ = rt.surface_output_sync_cache.remove(r.obj_id)
                 let _ = rt.pending_buffer_by_surface.remove(r.obj_id)
                 let _ = rt.pending_cb_by_surface.remove(r.obj_id)
                 let _ = rt.lc.surface_pending_null_attach.remove(r.obj_id)
@@ -8910,10 +8938,14 @@ priv fn ArteryRuntime.gc_retired_dmabuf_texs(mut rt: ArteryRuntime) needs { vein
     if rt.dmabuf_retired_texs.is_empty() {
         return
     }
+    let displayed: Set<u64> = Set.new()
+    for entry in rt.dmabuf_surfaces.entries() {
+        let _ = displayed.insert(entry.1)
+    }
     let keep: Vec<u64> = []
     for i in 0..rt.dmabuf_retired_texs.len() {
         let tid = rt.dmabuf_retired_texs[i]
-        if rt.is_dmabuf_tex_displayed(tid) {
+        if displayed.contains(tid) {
             keep.push(tid)
         } else if rt.vk is .Some(vk) {
             vk.destroy_texture(vein.render.TextureId.new(tid))
@@ -9871,12 +9903,21 @@ pub fn ArteryRuntime.sync_surface_outputs(
             rt.handlers.foreign_toplevel.sync_window_outputs(wl_win_id, entered_objs.view_of(), left_objs.view_of())
         }
     }
-    rt.compositor.update_surface_fractional_scale(surf_id, max_scale_120)
     let pref_int_scale = std.num.max(1i32, ((max_scale_120 + 119u32) / 120u32).to_i32())
-    rt.compositor.send_preferred_buffer_scale(surf_id, pref_int_scale)
-    rt.compositor.send_preferred_buffer_transform(surf_id, pref_transform)
-    rt.set_surface_tree_color_output(surf_id, primary_oid, 0i32)
-    rt.compositor.presentation.set_surface_output(surf_id, primary_oid)
+    let prev_sync = rt.surface_output_sync_cache.get_cloned(surf_id)
+    let same_sync = if prev_sync is .Some((ps120, pis, pt, poid)) {
+        ps120 == max_scale_120 && pis == pref_int_scale && pt == pref_transform && poid == primary_oid
+    } else {
+        false
+    }
+    if !same_sync {
+        rt.surface_output_sync_cache.insert(surf_id, (max_scale_120, pref_int_scale, pref_transform, primary_oid))
+        rt.compositor.update_surface_fractional_scale(surf_id, max_scale_120)
+        rt.compositor.send_preferred_buffer_scale(surf_id, pref_int_scale)
+        rt.compositor.send_preferred_buffer_transform(surf_id, pref_transform)
+        rt.set_surface_tree_color_output(surf_id, primary_oid, 0i32)
+        rt.compositor.presentation.set_surface_output(surf_id, primary_oid)
+    }
 }
 
 pub fn ArteryRuntime.sync_all_view_outputs(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { vein.VeinSys } {
@@ -9901,7 +9942,7 @@ pub fn ArteryRuntime.sync_all_view_outputs(mut rt: ArteryRuntime, state: artery.
 }
 
 /// Propagate output scale changes from `state.outputs.list` into `wl_set_output_scale` & `rt.space.outputs`.
-pub fn ArteryRuntime.sync_outputs_scale(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { vein.VeinSys } {
+pub fn ArteryRuntime.sync_outputs_scale(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
     let any_changed = false
     for si in 0..state.outputs.list.len() {
         let so = state.outputs.list[si]
@@ -9925,8 +9966,27 @@ pub fn ArteryRuntime.sync_outputs_scale(mut rt: ArteryRuntime, state: artery.sta
         }
     }
     if any_changed {
+        rt.space.arrange_layers()
+        for oi in 0..rt.space.outputs.len() {
+            let so = rt.space.outputs[oi]
+            let (lw, lh) = so.logical_size()
+            rt.handlers.session_lock.reconfigure_for_output(
+                so.id,
+                std.num.max(lw, 1i32).to_u32(),
+                std.num.max(lh, 1i32).to_u32(),
+            )
+        }
         rt.handlers.output_mgmt.reconcile_outputs(rt.space)
         rt.sync_all_view_outputs(state)
+        rt.mark_all_outputs_dirty()
+        // The main loop calls this with a read view of `state` (`rt.sync_outputs_scale(state)`),
+        // so `state.needs_render` cannot be assigned here; present immediately so the
+        // re-arranged layers and updated scale are composited and displayed this tick.
+        if rt.nested is .Some(_) {
+            rt.present_nested(state)
+        } else if rt.drm is .Some(_) {
+            let _ = rt.present_drm(state)
+        }
     }
 }
 
@@ -10820,6 +10880,268 @@ test "surface_xdg_geometry_origin preserves negative offsets" {
         assert zgx == 0.0 && zgy == 0.0
         let (ngx, ngy) = rt.surface_xdg_geometry_origin(0u64)
         assert ngx == 0.0 && ngy == 0.0
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "single-pixel toplevel places from viewport_dst or 1x1 and reports overlapping output" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
+        let display = vein.wl.Display.create()?
+        let comp = vein.compositor.CompositorState.new(0u64)
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let handlers = vein.handlers.ProtocolHandlers.new(true)
+
+        // list[0] ("LEFT-1") sits at x=-800..0, so a view placed at x=0 overlaps list[1] ("MAIN-2").
+        handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+            obj_id: 10u64,
+            surface_id: 42u64,
+            client_id: 1u64,
+            wm_base_id: 1u64,
+            window_id: 77u64,
+            pending_serial: 0u32,
+            acked_serial: 0u32,
+            sent_serials: [],
+            geometry: vein.desktop.Rect.new(0i32, 0i32, 64i32, 48i32),
+            has_role: true,
+            role_obj_id: 11u64,
+            initial_configure_sent: true,
+        })
+        handlers.xdg.toplevels.push(vein.handlers.XdgToplevelRecord {
+            obj_id: 11u64,
+            client_id: 1u64,
+            xdg_surface_id: 10u64,
+            surface_id: 42u64,
+            window_id: 77u64,
+            title: "sp-one",
+            app_id: "sp-one",
+            tag: "",
+            description: "",
+            tag_dirty: false,
+            parent_toplevel_id: 0u64,
+            parent_surface_id: 0u64,
+            parent_is_foreign: false,
+            min_w: 0i32,
+            min_h: 0i32,
+            max_w: 0i32,
+            max_h: 0i32,
+            maximized: false,
+            fullscreen: false,
+            fullscreen_output_obj_id: 0u64,
+            pending_state: vein.handlers.PendingToplevelState {
+                fullscreen: false,
+                maximized: false,
+                fullscreen_output_obj_id: 0u64,
+            },
+            minimized: false,
+            modal: false,
+            pending_icon_name: "",
+            pending_icon_buffer_obj_id: 0u64,
+            pending_icon_dirty: false,
+            current_icon_name: "",
+            current_icon_buffer_obj_id: 0u64,
+            wm_capabilities_sent: true,
+        })
+        // Second single-pixel toplevel without viewport_dst -> 1x1 fallback.
+        handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+            obj_id: 20u64,
+            surface_id: 43u64,
+            client_id: 1u64,
+            wm_base_id: 1u64,
+            window_id: 78u64,
+            pending_serial: 0u32,
+            acked_serial: 0u32,
+            sent_serials: [],
+            geometry: vein.desktop.Rect.new(0i32, 0i32, 1i32, 1i32),
+            has_role: true,
+            role_obj_id: 21u64,
+            initial_configure_sent: true,
+        })
+        handlers.xdg.toplevels.push(vein.handlers.XdgToplevelRecord {
+            obj_id: 21u64,
+            client_id: 1u64,
+            xdg_surface_id: 20u64,
+            surface_id: 43u64,
+            window_id: 78u64,
+            title: "sp-two",
+            app_id: "sp-two",
+            tag: "",
+            description: "",
+            tag_dirty: false,
+            parent_toplevel_id: 0u64,
+            parent_surface_id: 0u64,
+            parent_is_foreign: false,
+            min_w: 0i32,
+            min_h: 0i32,
+            max_w: 0i32,
+            max_h: 0i32,
+            maximized: false,
+            fullscreen: false,
+            fullscreen_output_obj_id: 0u64,
+            pending_state: vein.handlers.PendingToplevelState {
+                fullscreen: false,
+                maximized: false,
+                fullscreen_output_obj_id: 0u64,
+            },
+            minimized: false,
+            modal: false,
+            pending_icon_name: "",
+            pending_icon_buffer_obj_id: 0u64,
+            pending_icon_dirty: false,
+            current_icon_name: "",
+            current_icon_buffer_obj_id: 0u64,
+            wm_capabilities_sent: true,
+        })
+
+        let ss1 = vein.compositor.SurfaceState.new(42u64, 1u64)
+        ss1.current.viewport_dst = .Some(vein.util.SizeI32.new(64i32, 48i32))
+        comp.surfaces.insert(42u64, move ss1)
+        let ss2 = vein.compositor.SurfaceState.new(43u64, 1u64)
+        comp.surfaces.insert(43u64, move ss2)
+
+        let mut_rt_space = space
+        let out1 = vein.desktop.Output.new(101u64, "LEFT-1", "Artery", "Left", "0001", 508i32, 286i32, 800i32, 600i32, 60000i32)
+        mut_rt_space.add_output(move out1)
+        let out2 = vein.desktop.Output.new(102u64, "MAIN-2", "Artery", "Main", "0002", 508i32, 286i32, 1920i32, 1080i32, 60000i32)
+        mut_rt_space.add_output(move out2)
+
+        let rt = ArteryRuntime {
+            display,
+            socket_name: "wayland-test-sp-place",
+            space: mut_rt_space,
+            compositor: comp,
+            handlers,
+            event_loop: ev_loop,
+        }
+        rt.single_pixel_surfaces.insert(42u64, (255u8, 0u8, 0u8, 255u8))
+        rt.single_pixel_surfaces.insert(43u64, (0u8, 255u8, 0u8, 255u8))
+
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        state.outputs.list = [
+            artery.state.outputs.OutputInfo { name: "LEFT-1", width: 800u32, height: 600u32, x: -800i32, y: 0i32 },
+            artery.state.outputs.OutputInfo { name: "MAIN-2", width: 1920u32, height: 1080u32, x: 0i32, y: 0i32 },
+        ]
+        state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32, trusted: true })
+
+        rt.sync_views(mut state, 1000u64)
+
+        assert state.views.items.len() == 2u64
+        assert state.views.items[0].placed
+        assert state.views.items[0].box_rect.width == 64i32 && state.views.items[0].box_rect.height == 48i32
+        assert state.views.items[1].placed
+        assert state.views.items[1].box_rect.width == 1i32 && state.views.items[1].box_rect.height == 1i32
+
+        let tx = state.ipc.clients[0].tx_buf.to_str() ?? ""
+        assert tx.contains("\"type\":\"view.added\"")
+        assert tx.contains("\"output\":\"MAIN-2\"")
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "sync_surface_outputs caches last-sent tuple and skips unchanged state" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+        let display = vein.wl.Display.create()?
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let out = vein.desktop.Output.new(201u64, "HEADLESS-1", "Artery", "Headless", "0001", 508i32, 286i32, 800i32, 600i32, 60000i32)
+        space.add_output(move out)
+        let rt = ArteryRuntime {
+            display,
+            socket_name: "wayland-test-sync-out",
+            space,
+            compositor: vein.compositor.CompositorState.new(0u64),
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+        }
+        let state = artery.state.ArteryState.new(800u32, 600u32)
+        rt.sync_surface_outputs(state, 4242u64, 0u64, 0i32, 0i32, 10i32, 10i32)
+        assert rt.surface_output_sync_cache.get_cloned(4242u64) == .Some((120u32, 1i32, 0u32, 201u64))
+
+        // Unchanged second sync keeps the same cached tuple; changed scale updates it.
+        rt.sync_surface_outputs(state, 4242u64, 0u64, 0i32, 0i32, 10i32, 10i32)
+        assert rt.surface_output_sync_cache.get_cloned(4242u64) == .Some((120u32, 1i32, 0u32, 201u64))
+        rt.space.outputs[0].fractional_scale_120 = 150u32
+        rt.sync_surface_outputs(state, 4242u64, 0u64, 0i32, 0i32, 10i32, 10i32)
+        assert rt.surface_output_sync_cache.get_cloned(4242u64) == .Some((150u32, 2i32, 0u32, 201u64))
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "sync_outputs_scale rearranges, reconfigures lock surfaces, and marks dirty" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+        let display = vein.wl.Display.create()?
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let out = vein.desktop.Output.new(301u64, "DP-3", "Artery", "Main", "0001", 508i32, 286i32, 800i32, 600i32, 60000i32)
+        space.add_output(move out)
+        let rt = ArteryRuntime {
+            display,
+            socket_name: "wayland-test-scale-sync",
+            space,
+            compositor: vein.compositor.CompositorState.new(0u64),
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+        }
+        rt.space.outputs[0].fractional_scale_120 = 120u32
+        rt.space.outputs[0].scale = 1i32
+        rt.all_outputs_dirty = false
+        rt.handlers.session_lock.surfaces.push(vein.handlers.LockSurfaceState {
+            obj_id: 900u64,
+            lock_obj_id: 901u64,
+            client_id: 1u64,
+            surface_id: 902u64,
+            output_id: 301u64,
+            last_serial: 5u32,
+            acked: true,
+            has_buffer: true,
+            width: 800u32,
+            height: 600u32,
+            stale: false,
+        })
+
+        let state = artery.state.ArteryState.new(800u32, 600u32)
+        state.outputs.list = [
+            artery.state.outputs.OutputInfo { name: "DP-3", width: 800u32, height: 600u32, scale: 2.0 },
+        ]
+        rt.sync_outputs_scale(state)
+
+        assert rt.space.outputs[0].scale == 2i32
+        assert rt.space.outputs[0].fractional_scale_120 == 240u32
+        assert rt.handlers.session_lock.surfaces[0].width == 400u32
+        assert rt.handlers.session_lock.surfaces[0].height == 300u32
+        assert rt.handlers.session_lock.surfaces[0].last_serial != 5u32
+        assert rt.all_outputs_dirty
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "gc_retired_dmabuf_texs retains only displayed textures via set lookup" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+        let display = vein.wl.Display.create()?
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let rt = ArteryRuntime {
+            display,
+            socket_name: "wayland-test-dmabuf-gc",
+            space: vein.desktop.Space.new(),
+            compositor: vein.compositor.CompositorState.new(0u64),
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+        }
+        rt.dmabuf_surfaces.insert(10u64, 1001u64)
+        rt.dmabuf_surfaces.insert(11u64, 1002u64)
+        rt.dmabuf_retired_texs = [1001u64, 1003u64, 1002u64, 1004u64]
+        rt.gc_retired_dmabuf_texs()
+        assert rt.dmabuf_retired_texs.len() == 2u64
+        assert rt.dmabuf_retired_texs[0] == 1001u64
+        assert rt.dmabuf_retired_texs[1] == 1002u64
 
         rt.event_loop.destroy()
         rt.display.destroy()
