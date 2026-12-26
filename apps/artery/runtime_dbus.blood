@@ -798,6 +798,19 @@ pub fn ei_fds(d: DbusRuntimeState) -> Vec<i32> {
     out
 }
 
+/// Resolve the PipeWire stream id bound to a RemoteDesktop session's portal stream.
+priv fn stream_id_for_session(d: DbusRuntimeState, sess_path: str) -> u32 {
+    for i in 0..d.pw_streams.len() {
+        if d.pw_streams[i].session_path == sess_path && d.pw_streams[i].node_id != 0u32 {
+            return d.pw_streams[i].node_id
+        }
+    }
+    if d.rd_portal.sessions.get_view(sess_path) is .Some(s) && s.pw_node_id != 0u32 {
+        return s.pw_node_id
+    }
+    0u32
+}
+
 /// Poll all active sender and receiver `EiServer`s, draining inbound RemoteDesktop events.
 pub fn poll_ei_servers(mut d: DbusRuntimeState, now_ms: u64) needs { vein.backend.VeinBackendSys } {
     let _ = now_ms
@@ -806,6 +819,7 @@ pub fn poll_ei_servers(mut d: DbusRuntimeState, now_ms: u64) needs { vein.backen
     for slot in move senders {
         let srv = move slot.server
         let spath = slot.session_path.clone()
+        let stream_id = stream_id_for_session(d, spath)
         let prc = srv.poll_inbound()
         let _frc = srv.flush_outbound()
         let disconnected = prc < 0i32
@@ -816,7 +830,7 @@ pub fn poll_ei_servers(mut d: DbusRuntimeState, now_ms: u64) needs { vein.backen
                     d.pending_injected_inputs.push(.PointerMotion { dx: dx.to_f64(), dy: dy.to_f64() })
                 }
                 .PointerAbs { x, y } => {
-                    d.pending_injected_inputs.push(.PointerMotionAbsolute { stream_id: 0u32, x: x.to_f64(), y: y.to_f64() })
+                    d.pending_injected_inputs.push(.PointerMotionAbsolute { stream_id, x: x.to_f64(), y: y.to_f64() })
                 }
                 .Button { code, pressed } => {
                     d.pending_injected_inputs.push(.PointerButton { button: code, pressed })
@@ -828,10 +842,10 @@ pub fn poll_ei_servers(mut d: DbusRuntimeState, now_ms: u64) needs { vein.backen
                     d.pending_injected_inputs.push(.KeyboardKeycode { keycode, pressed })
                 }
                 .TouchDown { touch_id, x, y } => {
-                    d.pending_injected_inputs.push(.TouchDown { stream_id: 0u32, slot: touch_id, x: x.to_f64(), y: y.to_f64() })
+                    d.pending_injected_inputs.push(.TouchDown { stream_id, slot: touch_id, x: x.to_f64(), y: y.to_f64() })
                 }
                 .TouchMotion { touch_id, x, y } => {
-                    d.pending_injected_inputs.push(.TouchMotion { stream_id: 0u32, slot: touch_id, x: x.to_f64(), y: y.to_f64() })
+                    d.pending_injected_inputs.push(.TouchMotion { stream_id, slot: touch_id, x: x.to_f64(), y: y.to_f64() })
                 }
                 .TouchUp { touch_id } => {
                     d.pending_injected_inputs.push(.TouchUp { slot: touch_id })
@@ -944,6 +958,15 @@ priv fn close_ei_receiver_for(mut d: DbusRuntimeState, sess_path: str) needs { v
         }
     }
     d.ei_receivers = move keep
+}
+
+priv fn clear_ic_eis_state(mut d: DbusRuntimeState, sess_path: str) needs { vein.backend.VeinBackendSys } {
+    close_ei_receiver_for(mut d, sess_path)
+    let _ = d.input_capture.disable_session(sess_path)
+    if d.input_capture.sessions.get_cloned(sess_path) is .Some(s) {
+        s.eis_connected = false
+        d.input_capture.sessions.insert(sess_path.clone(), s)
+    }
 }
 
 /// Notify Clipboard portal sessions that the local desktop took selection ownership.
@@ -4227,10 +4250,13 @@ priv fn handle_portal_remote_desktop(
         srv.client_fd = -1i32
         let _ = srv.flush_outbound()
         rt.dbus_state.ei_senders.push(EiSessionSlot {
-            session_path: sess_path,
+            session_path: sess_path.clone(),
             server: move srv,
         })
-        let _ = reply_fd_and_close(dc, msg, client_fd)
+        if !reply_fd_and_close(dc, msg, client_fd) {
+            close_ei_sender_for(mut rt.dbus_state, sess_path)
+            let _ = rt.dbus_state.rd_portal.disconnect_eis(sess_path)
+        }
         return
     }
 
@@ -4687,6 +4713,19 @@ priv fn handle_portal_shortcuts(
 // org.freedesktop.impl.portal.InputCapture (v1)
 // ---------------------------------------------------------------------------
 
+priv fn read_barrier_position(mut d: artery_dbus.TlvDecoder) -> Option<(i32, i32, i32, i32)> {
+    try {
+        let _fc = d.enter_struct()?
+        let x1 = d.read_i32()?
+        let y1 = d.read_i32()?
+        let x2 = d.read_i32()?
+        let y2 = d.read_i32()?
+        .Some((x1, y1, x2, y2))
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
 priv fn handle_portal_input_capture(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -4743,12 +4782,18 @@ priv fn handle_portal_input_capture(
             }
         }
         if !rt.dbus_state.unsafe_no_consent && (rt.shell_surface_id == 0u64 || state.lock_power.locked) {
+            if is_create {
+                let _ = rt.dbus_state.input_capture.close_session(sess_path, msg.sender)
+            }
             reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
             return
         }
         let consent = match rt.dbus_state.input_capture.request_start(req_path, sess_path, app_id, wanted_caps) {
             .Ok(c) => c
             .Err(_) => {
+                if is_create {
+                    let _ = rt.dbus_state.input_capture.close_session(sess_path, msg.sender)
+                }
                 reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
                 return
             }
@@ -4783,12 +4828,20 @@ priv fn handle_portal_input_capture(
                     }
                     reply_portal_result(dc, msg, code, out)
                 }
-                .Err(_) => reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+                .Err(_) => {
+                    if is_create {
+                        let _ = rt.dbus_state.input_capture.close_session(sess_path, msg.sender)
+                    }
+                    reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+                }
             }
             return
         }
         if rt.dbus_state.pending_pick.is_some() || !rt.dbus_state.pending_consent_picks.is_empty() {
             rt.dbus_state.input_capture.pending_consents.retain { c => c.req_path != consent.req_path }
+            if is_create {
+                let _ = rt.dbus_state.input_capture.close_session(sess_path, msg.sender)
+            }
             reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_CANCELLED, artery_dbus.TlvEncoder.new())
             return
         }
@@ -4836,12 +4889,17 @@ priv fn handle_portal_input_capture(
                 if k == "barrier_id" && (vsig == "u" || vsig == "i") {
                     bid = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
                 } else if k == "position" {
-                    let _fc = try { d.enter_struct()? } catch { std.Malformed { .. } => 0u32 }
-                    x1 = try { d.read_i32()? } catch { std.Malformed { .. } => 0i32 }
-                    y1 = try { d.read_i32()? } catch { std.Malformed { .. } => 0i32 }
-                    x2 = try { d.read_i32()? } catch { std.Malformed { .. } => 0i32 }
-                    y2 = try { d.read_i32()? } catch { std.Malformed { .. } => 0i32 }
-                    has_pos = true
+                    if vsig.starts_with("(") {
+                        if read_barrier_position(mut d) is .Some((px1, py1, px2, py2)) {
+                            x1 = px1
+                            y1 = py1
+                            x2 = px2
+                            y2 = py2
+                            has_pos = true
+                        }
+                    } else {
+                        let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
+                    }
                 } else {
                     let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
                 }
@@ -4852,7 +4910,11 @@ priv fn handle_portal_input_capture(
                 candidates.push(artery.services.CaptureBarrier { id: bid, x1, y1, x2, y2 })
             }
         }
-        let zone_set = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
+        let zone_set_opt: Option<u32> = try { .Some(d.read_u32()?) } catch { std.Malformed { .. } => .None }
+        let .Some(zone_set) = zone_set_opt else {
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            return
+        }
         match rt.dbus_state.input_capture.set_barriers(sess_path, zone_set, candidates.view_of()) {
             .Ok(failed) => {
                 let uarr = artery_dbus.TlvEncoder.new()
@@ -4918,10 +4980,17 @@ priv fn handle_portal_input_capture(
             return
         }
         let regions: Vec<vein.backend.EiRegion> = []
-        for z in rt.dbus_state.input_capture.zones {
+        let zones_view = rt.dbus_state.input_capture.zones.view_of()
+        let min_x: i32 = if zones_view.is_empty() { 0i32 } else { zones_view[0].x }
+        let min_y: i32 = if zones_view.is_empty() { 0i32 } else { zones_view[0].y }
+        for z in zones_view {
+            if z.x < min_x { min_x = z.x }
+            if z.y < min_y { min_y = z.y }
+        }
+        for z in zones_view {
             regions.push(vein.backend.EiRegion {
-                x: if z.x < 0i32 { 0u32 } else { z.x.to_u32() },
-                y: if z.y < 0i32 { 0u32 } else { z.y.to_u32() },
+                x: (z.x - min_x).to_u32(),
+                y: (z.y - min_y).to_u32(),
                 w: z.width,
                 h: z.height,
                 scale: 1.0f32,
@@ -4931,12 +5000,17 @@ priv fn handle_portal_input_capture(
         match vein.backend.EiServer.open_receiver_socketpair(ic_caps_to_ei_caps(caps), regions) {
             .Ok((srv, client_fd)) => {
                 rt.dbus_state.ei_receivers.push(EiSessionSlot {
-                    session_path: sess_path,
+                    session_path: sess_path.clone(),
                     server: move srv,
                 })
-                let _ = reply_fd_and_close(dc, msg, client_fd)
+                if !reply_fd_and_close(dc, msg, client_fd) {
+                    clear_ic_eis_state(mut rt.dbus_state, sess_path)
+                }
             }
-            .Err(e) => reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", e)
+            .Err(e) => {
+                clear_ic_eis_state(mut rt.dbus_state, sess_path)
+                reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", e)
+            }
         }
         return
     }
@@ -7308,6 +7382,540 @@ test "unified config watch reloads dark_mode and window rules from one drain and
 
         state.config_watch.close()
         std.sys.Fs.remove(path)?
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "poll_ei_servers resolves session stream_id for absolute pointer and touch" {
+    provide { vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, std.mem.Arena } {
+        let d = DbusRuntimeState.new()
+        let caps = rd_devices_to_ei_caps(artery.services.DEVICE_POINTER | artery.services.DEVICE_TOUCHSCREEN)
+        let .Some(srv0) = vein.backend.EiServer.open_socketpair(caps) else {
+            assert false
+            return
+        }
+        let client_fd = srv0.client_fd
+        let ptr_abs_obj = srv0.ptr_abs_id
+        let touch_obj = srv0.touch_id
+        srv0.client_fd = -1i32
+        srv0.handshake_done = true
+        srv0.bound_caps = caps
+        d.ei_senders.push(EiSessionSlot { session_path: "/sess/rd_stream", server: move srv0 })
+
+        d.pw_streams.push(artery.services.ScreencastStream {
+            handle: artery.services.PwVideoHandle.null(),
+            node_id: 888u32,
+            width: 1920u32,
+            height: 1080u32,
+            session_path: "/sess/other",
+        })
+        d.pw_streams.push(artery.services.ScreencastStream {
+            handle: artery.services.PwVideoHandle.null(),
+            node_id: 777u32,
+            width: 1920u32,
+            height: 1080u32,
+            session_path: "/sess/rd_stream",
+        })
+
+        let pkt_abs_payload: Vec<u8> = []
+        vein.backend.ei_push_f32(mut pkt_abs_payload, 0.25f32)
+        vein.backend.ei_push_f32(mut pkt_abs_payload, 0.75f32)
+        let pkt_abs = vein.backend.ei_build_msg(ptr_abs_obj, vein.backend.EI_PTR_ABS_REQ_MOTION_ABS, pkt_abs_payload.view_of())
+
+        let td_payload: Vec<u8> = []
+        vein.backend.ei_push_u32(mut td_payload, 3u32)
+        vein.backend.ei_push_f32(mut td_payload, 0.5f32)
+        vein.backend.ei_push_f32(mut td_payload, 0.25f32)
+        let pkt_td = vein.backend.ei_build_msg(touch_obj, vein.backend.EI_TCH_REQ_DOWN, td_payload.view_of())
+
+        let tm_payload: Vec<u8> = []
+        vein.backend.ei_push_u32(mut tm_payload, 3u32)
+        vein.backend.ei_push_f32(mut tm_payload, 0.6f32)
+        vein.backend.ei_push_f32(mut tm_payload, 0.4f32)
+        let pkt_tm = vein.backend.ei_build_msg(touch_obj, vein.backend.EI_TCH_REQ_MOTION, tm_payload.view_of())
+
+        let all: Vec<u8> = []
+        for b in pkt_abs { all.push(b) }
+        for b in pkt_td { all.push(b) }
+        for b in pkt_tm { all.push(b) }
+        assert artery.sys.ArterySys.fd_write(client_fd, all.view_of(), all.len()) == all.len().to_i64()
+
+        poll_ei_servers(mut d, 100u64)
+        let evs = drain_portal_injected_inputs(mut d)
+        assert evs.len() == 3u64
+        match evs[0] {
+            .PointerMotionAbsolute { stream_id, .. } => assert stream_id == 777u32
+            _ => assert false
+        }
+        match evs[1] {
+            .TouchDown { stream_id, slot, .. } => {
+                assert stream_id == 777u32
+                assert slot == 3u32
+            }
+            _ => assert false
+        }
+        match evs[2] {
+            .TouchMotion { stream_id, slot, .. } => {
+                assert stream_id == 777u32
+                assert slot == 3u32
+            }
+            _ => assert false
+        }
+
+        let _ = artery.sys.ArterySys.fd_close(client_fd)
+        cleanup_dbus_resources(mut d)
+    }
+}
+
+test "remote desktop ConnectToEIS rolls back sender and eis_connected when fd reply fails" {
+    provide { std.sys.SystemFs, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let display = vein.wl.Display.create()?
+        let comp = vein.compositor.CompositorState.new(0u64)
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let out = vein.desktop.Output.new(
+            1u64, "DP-1", "Artery", "RD EIS Test Output", "0001",
+            508i32, 286i32, 1920i32, 1080i32, 60000i32
+        )
+        space.add_output(move out)
+        let rt = artery.runtime.ArteryRuntime {
+            display,
+            socket_name: "wayland-rd-eis-test",
+            space,
+            compositor: comp,
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+            fb_width: 1920u32,
+            fb_height: 1080u32,
+        }
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        rt.shell_surface_id = 42u64
+        let dc = artery_dbus.DbusConn.open_session()?
+
+        let bad_sender = std.text.from_utf8_lossy([102u8, 101u8, 0u8, 120u8])
+        assert rt.dbus_state.rd_portal.create_session("/sess/rd_fail", "org.test.RD", bad_sender.clone(), true) is .Ok(())
+        if rt.dbus_state.rd_portal.sessions.get_cloned("/sess/rd_fail") is .Some(s0) {
+            s0.started = true
+            s0.granted_devices = artery.services.DEVICE_POINTER
+            s0.eis_connected = false
+            rt.dbus_state.rd_portal.sessions.insert("/sess/rd_fail", s0)
+        }
+        rt.dbus_state.frontend_owner = bad_sender.clone()
+
+        let body_enc = artery_dbus.TlvEncoder.new()
+        body_enc.push_str("/sess/rd_fail")
+        body_enc.push_str("org.test.RD")
+        let msg = artery_dbus.DbusMessage {
+            kind: 1u32,
+            serial: 501u32,
+            reply_serial: 0u32,
+            sender: bad_sender.clone(),
+            path: "/org/freedesktop/portal/desktop/session/rd_fail",
+            iface: "org.freedesktop.impl.portal.RemoteDesktop",
+            member: "ConnectToEIS",
+            error_name: "",
+            body: body_enc.buf.view_of().to_vec(),
+            fds: [],
+        }
+        handle_portal_remote_desktop(mut rt, mut state, dc, msg)
+        assert rt.dbus_state.ei_senders.is_empty()
+        if rt.dbus_state.rd_portal.sessions.get_view("/sess/rd_fail") is .Some(s) {
+            assert !s.eis_connected
+        } else {
+            assert false
+        }
+
+        // Control: valid sender string succeeds and keeps the EIS slot + flag.
+        let ok_sender = ":1.88"
+        assert rt.dbus_state.rd_portal.create_session("/sess/rd_ok", "org.test.RD", ok_sender.clone(), true) is .Ok(())
+        if rt.dbus_state.rd_portal.sessions.get_cloned("/sess/rd_ok") is .Some(s0) {
+            s0.started = true
+            s0.granted_devices = artery.services.DEVICE_POINTER
+            rt.dbus_state.rd_portal.sessions.insert("/sess/rd_ok", s0)
+        }
+        rt.dbus_state.frontend_owner = ok_sender.clone()
+        let body_ok = artery_dbus.TlvEncoder.new()
+        body_ok.push_str("/sess/rd_ok")
+        body_ok.push_str("org.test.RD")
+        let msg_ok = artery_dbus.DbusMessage {
+            kind: 1u32,
+            serial: 502u32,
+            reply_serial: 0u32,
+            sender: ok_sender,
+            path: "/org/freedesktop/portal/desktop/session/rd_ok",
+            iface: "org.freedesktop.impl.portal.RemoteDesktop",
+            member: "ConnectToEIS",
+            error_name: "",
+            body: body_ok.buf.view_of().to_vec(),
+            fds: [],
+        }
+        handle_portal_remote_desktop(mut rt, mut state, dc, msg_ok)
+        assert rt.dbus_state.ei_senders.len() == 1u64
+        if rt.dbus_state.rd_portal.sessions.get_view("/sess/rd_ok") is .Some(s) {
+            assert s.eis_connected
+        } else {
+            assert false
+        }
+
+        cleanup_dbus_resources(mut rt.dbus_state)
+        dc.close()
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "input capture CreateSession closes new session on refusal branches" {
+    provide { std.sys.SystemFs, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let display = vein.wl.Display.create()?
+        let comp = vein.compositor.CompositorState.new(0u64)
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let out = vein.desktop.Output.new(
+            1u64, "DP-1", "Artery", "IC Create Test Output", "0001",
+            508i32, 286i32, 1920i32, 1080i32, 60000i32
+        )
+        space.add_output(move out)
+        let rt = artery.runtime.ArteryRuntime {
+            display,
+            socket_name: "wayland-ic-create-test",
+            space,
+            compositor: comp,
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+            fb_width: 1920u32,
+            fb_height: 1080u32,
+        }
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        let sender = ":1.66"
+        rt.dbus_state.frontend_owner = sender.clone()
+        let dc = artery_dbus.DbusConn.open_session()?
+
+        // 1. Lock/headless refusal.
+        rt.shell_surface_id = 0u64
+        rt.dbus_state.unsafe_no_consent = false
+        let b1 = artery_dbus.TlvEncoder.new()
+        b1.push_str("/req/ic1")
+        b1.push_str("/sess/ic_lock")
+        b1.push_str("org.test.IC")
+        b1.push_str("")
+        b1.push_empty_array("{sv}")
+        let m1 = artery_dbus.DbusMessage {
+            kind: 1u32, serial: 601u32, reply_serial: 0u32, sender: sender.clone(),
+            path: "/org/freedesktop/portal/desktop/session/ic_lock",
+            iface: "org.freedesktop.impl.portal.InputCapture",
+            member: "CreateSession", error_name: "",
+            body: b1.buf.view_of().to_vec(), fds: [],
+        }
+        handle_portal_input_capture(mut rt, mut state, dc, m1)
+        assert !rt.dbus_state.input_capture.sessions.contains_str("/sess/ic_lock")
+        assert rt.dbus_state.input_capture.pending_consents.is_empty()
+
+        // 2. request_start refusal (unsupported capabilities mask 0).
+        rt.shell_surface_id = 100u64
+        let opts2 = artery_dbus.TlvEncoder.new()
+        let k_cap = artery_dbus.TlvEncoder.new(); k_cap.push_str("capabilities")
+        let v_cap = artery_dbus.TlvEncoder.new(); v_cap.push_variant_u32(0u32)
+        opts2.push_dict_entry(k_cap, v_cap)
+        let b2 = artery_dbus.TlvEncoder.new()
+        b2.push_str("/req/ic2")
+        b2.push_str("/sess/ic_reqfail")
+        b2.push_str("org.test.IC")
+        b2.push_str("")
+        b2.push_array("{sv}", opts2)
+        let m2 = artery_dbus.DbusMessage {
+            kind: 1u32, serial: 602u32, reply_serial: 0u32, sender: sender.clone(),
+            path: "/org/freedesktop/portal/desktop/session/ic_reqfail",
+            iface: "org.freedesktop.impl.portal.InputCapture",
+            member: "CreateSession", error_name: "",
+            body: b2.buf.view_of().to_vec(), fds: [],
+        }
+        handle_portal_input_capture(mut rt, mut state, dc, m2)
+        assert !rt.dbus_state.input_capture.sessions.contains_str("/sess/ic_reqfail")
+        assert rt.dbus_state.input_capture.pending_consents.is_empty()
+
+        // 3. Picker contention cancellation: first session queues a pick, second is cancelled.
+        let b3a = artery_dbus.TlvEncoder.new()
+        b3a.push_str("/req/ic_first")
+        b3a.push_str("/sess/ic_first")
+        b3a.push_str("org.test.IC")
+        b3a.push_str("")
+        b3a.push_empty_array("{sv}")
+        let m3a = artery_dbus.DbusMessage {
+            kind: 1u32, serial: 603u32, reply_serial: 0u32, sender: sender.clone(),
+            path: "/org/freedesktop/portal/desktop/session/ic_first",
+            iface: "org.freedesktop.impl.portal.InputCapture",
+            member: "CreateSession", error_name: "",
+            body: b3a.buf.view_of().to_vec(), fds: [],
+        }
+        handle_portal_input_capture(mut rt, mut state, dc, m3a)
+        assert rt.dbus_state.input_capture.sessions.contains_str("/sess/ic_first")
+        assert !rt.dbus_state.pending_consent_picks.is_empty()
+
+        let b3b = artery_dbus.TlvEncoder.new()
+        b3b.push_str("/req/ic_contend")
+        b3b.push_str("/sess/ic_contend")
+        b3b.push_str("org.test.IC")
+        b3b.push_str("")
+        b3b.push_empty_array("{sv}")
+        let m3b = artery_dbus.DbusMessage {
+            kind: 1u32, serial: 604u32, reply_serial: 0u32, sender: sender.clone(),
+            path: "/org/freedesktop/portal/desktop/session/ic_contend",
+            iface: "org.freedesktop.impl.portal.InputCapture",
+            member: "CreateSession", error_name: "",
+            body: b3b.buf.view_of().to_vec(), fds: [],
+        }
+        handle_portal_input_capture(mut rt, mut state, dc, m3b)
+        assert !rt.dbus_state.input_capture.sessions.contains_str("/sess/ic_contend")
+        assert rt.dbus_state.input_capture.sessions.contains_str("/sess/ic_first")
+
+        cleanup_dbus_resources(mut rt.dbus_state)
+        dc.close()
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+priv fn test_barrier_dict(
+    bid: u32,
+    pos_sig: str,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+) -> artery_dbus.TlvEncoder {
+    let entries = artery_dbus.TlvEncoder.new()
+    let kb = artery_dbus.TlvEncoder.new(); kb.push_str("barrier_id")
+    let vb = artery_dbus.TlvEncoder.new(); vb.push_variant_u32(bid)
+    entries.push_dict_entry(kb, vb)
+    let kp = artery_dbus.TlvEncoder.new(); kp.push_str("position")
+    if pos_sig == "iiii" {
+        let st = artery_dbus.TlvEncoder.new()
+        st.push_i32(x1)
+        st.push_i32(y1)
+        st.push_i32(x2)
+        st.push_i32(y2)
+        let wrapped = artery_dbus.TlvEncoder.new()
+        wrapped.push_struct(st)
+        let vp = artery_dbus.TlvEncoder.new()
+        vp.push_variant("(iiii)", wrapped)
+        entries.push_dict_entry(kp, vp)
+    } else {
+        let vp = artery_dbus.TlvEncoder.new()
+        vp.push_variant_str("malformed-position")
+        entries.push_dict_entry(kp, vp)
+    }
+    entries
+}
+
+test "input capture SetPointerBarriers rejects malformed positions and zone_set" {
+    provide { std.sys.SystemFs, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let display = vein.wl.Display.create()?
+        let comp = vein.compositor.CompositorState.new(0u64)
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let out = vein.desktop.Output.new(
+            1u64, "DP-1", "Artery", "IC Barriers Test Output", "0001",
+            508i32, 286i32, 1920i32, 1080i32, 60000i32
+        )
+        space.add_output(move out)
+        let rt = artery.runtime.ArteryRuntime {
+            display,
+            socket_name: "wayland-ic-barriers-test",
+            space,
+            compositor: comp,
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+            fb_width: 1920u32,
+            fb_height: 1080u32,
+        }
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        let sender = ":1.77"
+        rt.dbus_state.frontend_owner = sender.clone()
+        rt.shell_surface_id = 100u64
+        let dc = artery_dbus.DbusConn.open_session()?
+
+        assert rt.dbus_state.input_capture.create_session2("/sess/ic_bar", "org.test.IC", sender.clone()) is .Ok(_)
+        if rt.dbus_state.input_capture.sessions.get_cloned("/sess/ic_bar") is .Some(s0) {
+            s0.started = true
+            s0.capabilities = artery.services.IC_SUPPORTED_CAPS
+            rt.dbus_state.input_capture.sessions.insert("/sess/ic_bar", s0)
+        }
+        rt.dbus_state.input_capture.update_zones([
+            artery.services.CaptureZone { width: 1920u32, height: 1080u32, x: 0i32, y: 0i32 },
+        ])
+
+        // Mix valid barrier 11 with a malformed string-typed position barrier 12.
+        let barrs = artery_dbus.TlvEncoder.new()
+        barrs.push_array("{sv}", test_barrier_dict(11u32, "iiii", 1920i32, 0i32, 1920i32, 1080i32))
+        barrs.push_array("{sv}", test_barrier_dict(12u32, "str", 0i32, 0i32, 0i32, 0i32))
+
+        let body1 = artery_dbus.TlvEncoder.new()
+        body1.push_str("/req/bar1")
+        body1.push_str("/sess/ic_bar")
+        body1.push_str("org.test.IC")
+        body1.push_empty_array("{sv}")
+        body1.push_array("a{sv}", barrs)
+        body1.push_u32(rt.dbus_state.input_capture.zone_set)
+
+        let msg1 = artery_dbus.DbusMessage {
+            kind: 1u32, serial: 701u32, reply_serial: 0u32, sender: sender.clone(),
+            path: "/org/freedesktop/portal/desktop/session/ic_bar",
+            iface: "org.freedesktop.impl.portal.InputCapture",
+            member: "SetPointerBarriers", error_name: "",
+            body: body1.buf.view_of().to_vec(), fds: [],
+        }
+        handle_portal_input_capture(mut rt, mut state, dc, msg1)
+        if rt.dbus_state.input_capture.sessions.get_view("/sess/ic_bar") is .Some(s) {
+            assert s.barriers.len() == 1u64
+            assert s.barriers[0].id == 11u32
+        } else {
+            assert false
+        }
+
+        // Missing/malformed zone_set must fail without touching existing barriers, even when zone_set == 0.
+        rt.dbus_state.input_capture.zone_set = 0u32
+        let barrs2 = artery_dbus.TlvEncoder.new()
+        barrs2.push_array("{sv}", test_barrier_dict(22u32, "iiii", 0i32, 0i32, 0i32, 1080i32))
+        let body2 = artery_dbus.TlvEncoder.new()
+        body2.push_str("/req/bar2")
+        body2.push_str("/sess/ic_bar")
+        body2.push_str("org.test.IC")
+        body2.push_empty_array("{sv}")
+        body2.push_array("a{sv}", barrs2)
+        // Omit zone_set entirely.
+        let msg2 = artery_dbus.DbusMessage {
+            kind: 1u32, serial: 702u32, reply_serial: 0u32, sender: sender.clone(),
+            path: "/org/freedesktop/portal/desktop/session/ic_bar",
+            iface: "org.freedesktop.impl.portal.InputCapture",
+            member: "SetPointerBarriers", error_name: "",
+            body: body2.buf.view_of().to_vec(), fds: [],
+        }
+        handle_portal_input_capture(mut rt, mut state, dc, msg2)
+        if rt.dbus_state.input_capture.sessions.get_view("/sess/ic_bar") is .Some(s) {
+            assert s.barriers.len() == 1u64
+            assert s.barriers[0].id == 11u32
+        } else {
+            assert false
+        }
+
+        // Wrong-typed zone_set must also fail.
+        let body3 = artery_dbus.TlvEncoder.new()
+        body3.push_str("/req/bar3")
+        body3.push_str("/sess/ic_bar")
+        body3.push_str("org.test.IC")
+        body3.push_empty_array("{sv}")
+        body3.push_array("a{sv}", barrs2)
+        body3.push_str("not-a-u32")
+        let msg3 = artery_dbus.DbusMessage {
+            kind: 1u32, serial: 703u32, reply_serial: 0u32, sender: sender.clone(),
+            path: "/org/freedesktop/portal/desktop/session/ic_bar",
+            iface: "org.freedesktop.impl.portal.InputCapture",
+            member: "SetPointerBarriers", error_name: "",
+            body: body3.buf.view_of().to_vec(), fds: [],
+        }
+        handle_portal_input_capture(mut rt, mut state, dc, msg3)
+        if rt.dbus_state.input_capture.sessions.get_view("/sess/ic_bar") is .Some(s) {
+            assert s.barriers.len() == 1u64
+            assert s.barriers[0].id == 11u32
+        } else {
+            assert false
+        }
+
+        cleanup_dbus_resources(mut rt.dbus_state)
+        dc.close()
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "input capture ConnectToEIS normalizes negative zones and rolls back on reply failure" {
+    provide { std.sys.SystemFs, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let display = vein.wl.Display.create()?
+        let comp = vein.compositor.CompositorState.new(0u64)
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let out = vein.desktop.Output.new(
+            1u64, "DP-1", "Artery", "IC EIS Test Output", "0001",
+            508i32, 286i32, 1920i32, 1080i32, 60000i32
+        )
+        space.add_output(move out)
+        let rt = artery.runtime.ArteryRuntime {
+            display,
+            socket_name: "wayland-ic-eis-test",
+            space,
+            compositor: comp,
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+            fb_width: 1920u32,
+            fb_height: 1080u32,
+        }
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        rt.shell_surface_id = 100u64
+        let dc = artery_dbus.DbusConn.open_session()?
+
+        rt.dbus_state.input_capture.zones = [
+            artery.services.CaptureZone { width: 1920u32, height: 1080u32, x: -1920i32, y: 0i32 },
+            artery.services.CaptureZone { width: 1920u32, height: 1080u32, x: 0i32, y: 0i32 },
+            artery.services.CaptureZone { width: 1280u32, height: 1024u32, x: 0i32, y: -1024i32 },
+        ]
+
+        let sender = ":1.99"
+        rt.dbus_state.frontend_owner = sender.clone()
+        assert rt.dbus_state.input_capture.create_session2("/sess/ic_geo", "org.test.IC", sender.clone()) is .Ok(_)
+        if rt.dbus_state.input_capture.sessions.get_cloned("/sess/ic_geo") is .Some(s0) {
+            s0.started = true
+            s0.capabilities = artery.services.IC_SUPPORTED_CAPS
+            rt.dbus_state.input_capture.sessions.insert("/sess/ic_geo", s0)
+        }
+        let body = artery_dbus.TlvEncoder.new()
+        body.push_str("/sess/ic_geo")
+        let msg = artery_dbus.DbusMessage {
+            kind: 1u32, serial: 801u32, reply_serial: 0u32, sender: sender.clone(),
+            path: "/org/freedesktop/portal/desktop/session/ic_geo",
+            iface: "org.freedesktop.impl.portal.InputCapture",
+            member: "ConnectToEIS", error_name: "",
+            body: body.buf.view_of().to_vec(), fds: [],
+        }
+        handle_portal_input_capture(mut rt, mut state, dc, msg)
+        assert rt.dbus_state.ei_receivers.len() == 1u64
+        let regs = rt.dbus_state.ei_receivers[0].server.regions.view_of().to_vec()
+        assert regs.len() == 3u64
+        assert regs[0].x == 0u32 && regs[0].y == 1024u32
+        assert regs[1].x == 1920u32 && regs[1].y == 1024u32
+        assert regs[2].x == 1920u32 && regs[2].y == 0u32
+        assert regs[0].w == 1920u32 && regs[2].w == 1280u32
+
+        // Failed fd reply rolls back receiver slot and resets InputCapture eis_connected.
+        let bad_sender = std.text.from_utf8_lossy([105u8, 99u8, 0u8, 120u8])
+        rt.dbus_state.frontend_owner = bad_sender.clone()
+        assert rt.dbus_state.input_capture.create_session2("/sess/ic_geo_fail", "org.test.IC", bad_sender.clone()) is .Ok(_)
+        if rt.dbus_state.input_capture.sessions.get_cloned("/sess/ic_geo_fail") is .Some(s0) {
+            s0.started = true
+            s0.capabilities = artery.services.IC_SUPPORTED_CAPS
+            rt.dbus_state.input_capture.sessions.insert("/sess/ic_geo_fail", s0)
+        }
+        let body_f = artery_dbus.TlvEncoder.new()
+        body_f.push_str("/sess/ic_geo_fail")
+        let msg_f = artery_dbus.DbusMessage {
+            kind: 1u32, serial: 802u32, reply_serial: 0u32, sender: bad_sender.clone(),
+            path: "/org/freedesktop/portal/desktop/session/ic_geo_fail",
+            iface: "org.freedesktop.impl.portal.InputCapture",
+            member: "ConnectToEIS", error_name: "",
+            body: body_f.buf.view_of().to_vec(), fds: [],
+        }
+        handle_portal_input_capture(mut rt, mut state, dc, msg_f)
+        assert rt.dbus_state.ei_receivers.len() == 1u64
+        assert rt.dbus_state.ei_receivers[0].session_path == "/sess/ic_geo"
+        if rt.dbus_state.input_capture.sessions.get_view("/sess/ic_geo_fail") is .Some(s) {
+            assert !s.eis_connected
+            assert !s.enabled
+        } else {
+            assert false
+        }
+
+        cleanup_dbus_resources(mut rt.dbus_state)
+        dc.close()
         rt.event_loop.destroy()
         rt.display.destroy()
     }
