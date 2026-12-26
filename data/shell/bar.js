@@ -418,11 +418,33 @@ function setModuleTitle(el, title) {
  * it: a scheme outside `data:` and `https:` is treated as no icon at all, so
  * a backend that ever passed a raw app-supplied URL through could not make
  * the shell page issue requests on an application's behalf. Mirrors the
- * scheme check the wallpaper path does in commands.js (wallpaperVideoUrl). */
+ * scheme check the wallpaper path does in commands.js (wallpaperVideoUrl).
+ *
+ * A `data:` URL is an image only when its media type says so and its payload
+ * is base64: `data:text/html` and `data:image/svg+xml` would let an
+ * application run script from the shell's own origin. An `https:` URL is
+ * parsed with `URL` so the scheme is https and any embedded credentials are
+ * rejected, since userinfo could otherwise point the fetch somewhere the
+ * string does not appear to name. */
+const SAFE_IMAGE_DATA_URL =
+  /^data:image\/(png|jpeg|webp|gif|bmp|avif|x-icon);base64,[A-Za-z0-9+/=]+$/i;
+const MAX_SAFE_IMAGE_URL_LENGTH = 8 * 1024 * 1024;
+
 function safeImageUrl(value) {
   if (typeof value !== 'string') return null;
   const url = value.trim();
-  return /^data:/i.test(url) || /^https:\/\//i.test(url) ? url : null;
+  if (url.length === 0 || url.length > MAX_SAFE_IMAGE_URL_LENGTH) return null;
+  if (SAFE_IMAGE_DATA_URL.test(url)) return url;
+  if (!/^https:\/\//i.test(url)) return null;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username !== '' || parsed.password !== '') return null;
+  return url;
 }
 
 /* The tray, replaced whole whenever the compositor sends one.
@@ -463,7 +485,9 @@ function syncTray(output) {
   const container = trayElement(output);
   if (!container) return;
 
-  syncElements(container, [...container.children], trayItems,
+  const items = (Array.isArray(trayItems) ? trayItems : [])
+    .filter((item) => item !== null && typeof item === 'object' && !Array.isArray(item));
+  syncElements(container, [...container.children], items,
     () => {
       const el = makeEl('button', 'tray-item');
       wireTrayItem(el);
@@ -488,13 +512,17 @@ function syncTray(output) {
         el._img.remove();
         el._img = undefined;
       }
+      const itemTitle = item.title == null ? '' : String(item.title);
+      const itemTooltip = item.tooltip == null ? '' : String(item.tooltip);
       /* An item with no icon draws its own first letter, so a program that
          publishes nothing this shell can show is still something to click. */
-      const fallback = icon ? '' : (item.title || '?').slice(0, 1).toUpperCase();
+      const fallback = icon ? '' : (itemTitle || '?').slice(0, 1).toUpperCase();
       if (el.dataset.fallback !== fallback) el.dataset.fallback = fallback;
 
-      setModuleTitle(el, item.tooltip || item.title || '');
-      const className = `tray-item ${item.status || 'active'}`;
+      setModuleTitle(el, itemTooltip || itemTitle || '');
+      const status = item.status === 'passive' || item.status === 'needs-attention'
+        ? item.status : 'active';
+      const className = `tray-item ${status}`;
       if (el.className !== className) el.className = className;
     });
 }
@@ -550,7 +578,8 @@ function positionTrayMenuAt(x, y, bounds) {
 }
 
 function showTrayMenu(message) {
-  if (!message || !Number.isFinite(message.x) || !Number.isFinite(message.y)
+  if (!message || typeof message.id !== 'string' || message.id === ''
+      || !Number.isFinite(message.x) || !Number.isFinite(message.y)
       || outputs.size === 0) {
     return;
   }
@@ -712,25 +741,45 @@ function redockTrayMenu() {
 /* One level of rows, and everything under it, indented.
  *
  * A row that has children is a toggle rather than a command: dbusmenu says so
- * by giving it children, and clicking one sends nothing to the application. */
-function buildTrayMenuRows(list, items, depth) {
+ * by giving it children, and clicking one sends nothing to the application.
+ * The tree comes from an application, so both its depth and its total node
+ * count are capped: a recursive menu cannot be allowed to grow the DOM until
+ * the shell wedges, and a string or array where a row or a child list belongs
+ * is ignored rather than treated as data. */
+const MAX_TRAY_MENU_DEPTH = 8;
+const MAX_TRAY_MENU_NODES = 500;
+
+function buildTrayMenuRows(list, items, depth, budget) {
+  if (!Array.isArray(items)) return;
+  if (!budget || !Number.isFinite(budget.remaining)) {
+    budget = { remaining: MAX_TRAY_MENU_NODES };
+  }
+  const depthNum = Number.isFinite(depth) ? Math.trunc(depth) : 0;
+  const clampedDepth = Math.max(0, Math.min(depthNum, MAX_TRAY_MENU_DEPTH));
+  const canDescend = depthNum < MAX_TRAY_MENU_DEPTH;
   for (const item of items) {
+    if (budget.remaining <= 0) return;
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
     if (item.kind === 'separator') {
+      budget.remaining -= 1;
       list.append(makeEl('div', 'tray-menu-separator'));
       continue;
     }
+    budget.remaining -= 1;
 
     const row = makeEl('button', 'tray-menu-row');
     /* The application's own id, so what the keyboard reports about a row —
        hovered, opened, chosen — can name it rather than a position. */
     row._itemId = item.id;
-    keyNavRowEl(row, item.label);
+    const labelText = String(item.label ?? '');
+    keyNavRowEl(row, labelText);
     /* A menu's rows are menu items, not list options. keyNavRowEl sets the
        list-shaped role every other surface wants; this one sets its own. */
     setAttr(row, 'role', item.toggle === 'radio' ? 'menuitemradio'
       : item.toggle ? 'menuitemcheckbox' : 'menuitem');
     if (item.toggle) setAttr(row, 'aria-checked', item.checked ? 'true' : 'false');
-    const hasChildren = Boolean(item.children?.length);
+    const children = canDescend && Array.isArray(item.children) ? item.children : [];
+    const hasChildren = children.length > 0;
     if (hasChildren) {
       setAttr(row, 'aria-haspopup', 'true');
       row.classList.add('parent');
@@ -740,7 +789,7 @@ function buildTrayMenuRows(list, items, depth) {
       setAttr(row, 'aria-disabled', 'true');
     }
     if (item.checked) row.classList.add('checked');
-    if (depth > 0) row.style.paddingLeft = `${8 + depth * 14}px`;
+    if (clampedDepth > 0) row.style.paddingLeft = `${8 + clampedDepth * 14}px`;
 
     /* The icon is fetched through the same allowlist as the tray's icons. */
     const icon = safeImageUrl(item.icon);
@@ -754,7 +803,7 @@ function buildTrayMenuRows(list, items, depth) {
        is the one part of a menu a stylesheet cannot supply. */
     const mark = item.toggle === 'radio' ? '◉' : '✓';
     row.append(makeEl('span', 'tray-menu-label',
-      item.checked ? `${mark} ${item.label}` : item.label));
+      item.checked ? `${mark} ${labelText}` : labelText));
     if (hasChildren) row.append(makeEl('span', 'tray-menu-chevron', '▸'));
 
     /* The pointer landing on a row is what `hovered` answers for. Disabled
@@ -798,7 +847,7 @@ function buildTrayMenuRows(list, items, depth) {
 
     if (hasChildren) {
       const before = list.children.length;
-      buildTrayMenuRows(list, item.children, depth + 1);
+      buildTrayMenuRows(list, children, depthNum + 1, budget);
       for (let i = before; i < list.children.length; i++) {
         const child = list.children[i];
         /* Which parent a row belongs to, so opening one shows exactly its own
@@ -1042,13 +1091,23 @@ function wireWidget(el) {
     } else if (w.type === 'disk') {
       /* Open the mount in the default file manager — for this user that is
          a terminal at the directory. `xdg-open` respects the system default,
-         whichever it is. */
-      cmd(`xdg-open ${shQuote(w.path || '/')}`);
+         whichever it is. `--` ends option parsing so a path starting with
+         `-` is a path rather than an `xdg-open` flag. */
+      cmd(`xdg-open -- ${shQuote(w.path || '/')}`);
     } else if (w.type === 'weather') {
-      const loc = (w.location || '').trim();
+      const loc = String(w.location ?? '').trim();
       if (!loc) return;
-      /* Open the place in a browser, pointed at where it is. */
-      cmd(`xdg-open ${shQuote(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(loc)}`)}`);
+      /* Open the place in a browser, pointed at where it is. Parse the URL
+         back so only an https: map URL can reach `xdg-open`, and end option
+         parsing before the argument. */
+      let mapsUrl;
+      try {
+        mapsUrl = new URL(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(loc)}`);
+      } catch {
+        return;
+      }
+      if (mapsUrl.protocol !== 'https:' || !mapsUrl.hostname) return;
+      cmd(`xdg-open -- ${shQuote(mapsUrl.href)}`);
     }
   });
   el.addEventListener('wheel', (e) => {
