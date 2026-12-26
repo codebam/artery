@@ -51,6 +51,26 @@ priv fn inpsel_mk_obj_destroy(client_id: u64, obj_id: u64, iface_idx: u32) -> wl
     wl.WlEvent { raw, payload: [] }
 }
 
+/// Fresh AF_UNIX listening socket fd + connected socket fd (non-regular close_fd).
+priv fn inpsel_valid_sc_pair() -> (i32, i32) needs { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+    let ns = vein.loop.VeinLoopSys.clock_monotonic_ns()
+    let path = "/tmp/artery-sc-inpsel-$ns.sock"
+    let _ = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => -1i32 }
+    let lfd_os = std.os.unix_listen(path, 16i32) catch {
+        std.os.Errno { .. } => { return (-1i32, -1i32) }
+    }
+    let _ = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => -1i32 }
+    let lfd = std.os.into_raw(move lfd_os)
+    let a: i32 = -1i32
+    let b: i32 = -1i32
+    if vein.loop.VeinLoopSys.test_socketpair(mut a, mut b) != 0i32 {
+        VeinSys.wl_close_fd(lfd)
+        return (-1i32, -1i32)
+    }
+    VeinSys.wl_close_fd(b)
+    (lfd, a)
+}
+
 test "selection dnd action negotiation, accept, drop, finish" {
     provide { VeinSys } {
         let sel = handlers.SelectionState.new()
@@ -654,7 +674,7 @@ test "ext_idle_notifier_v1 v2 get_input_idle_notification ignores inhibitors" {
 }
 
 test "security_context uncommitted FD close vs committed listener handoff" {
-    provide { VeinSys, vein.loop.VeinLoopSys } {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
         let disp = VeinSys.wl_display_create()
         assert disp != 0u64
         let cids: Vec<u64> = []
@@ -671,11 +691,9 @@ test "security_context uncommitted FD close vs committed listener handoff" {
         let cid2 = cids[1]
         let cid3 = cids[2]
         let sc = handlers.SecurityContextState.new()
-        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
 
         // 1. Uncommitted context destroyed -> FDs closed immediately, nothing queued
-        let l1 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        let c1 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let (l1, c1) = inpsel_valid_sc_pair()
         assert l1 >= 0i32 && c1 >= 0i32
         assert sc.handle_event(inpsel_mk_req(cid1, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 801u64, [
             wl.RawArg.empty(),
@@ -688,8 +706,8 @@ test "security_context uncommitted FD close vs committed listener handoff" {
         assert sc.drain_pending_listeners().is_empty()
 
         // 2. Uncommitted context client disconnect -> FDs closed immediately
-        let l2 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        let c2 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let (l2, c2) = inpsel_valid_sc_pair()
+        assert l2 >= 0i32 && c2 >= 0i32
         assert sc.handle_event(inpsel_mk_req(cid2, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 802u64, [
             wl.RawArg.empty(),
             wl.RawArg.fd(l2),
@@ -699,8 +717,8 @@ test "security_context uncommitted FD close vs committed listener handoff" {
         assert sc.listeners.is_empty()
 
         // 3. Committed context -> pushed to pending_listeners, survives destroy with metadata intact
-        let l3 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        let c3 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let (l3, c3) = inpsel_valid_sc_pair()
+        assert l3 >= 0i32 && c3 >= 0i32
         assert sc.handle_event(inpsel_mk_req(cid3, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 803u64, [
             wl.RawArg.empty(),
             wl.RawArg.fd(l3),

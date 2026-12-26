@@ -2175,6 +2175,37 @@ int32_t vein_wl_create_memfd_with_bytes(const uint8_t *data, size_t len) {
     return (int32_t)fd;
 }
 
+int32_t vein_wl_fd_is_unix_listening_socket(int32_t fd) {
+    if (fd < 0) return 0;
+    int domain = 0;
+    socklen_t dlen = (socklen_t)sizeof(domain);
+    if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &dlen) != 0) return 0;
+    if (domain != AF_UNIX) return 0;
+    int type = 0;
+    socklen_t tlen = (socklen_t)sizeof(type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tlen) != 0) return 0;
+    if (type != SOCK_STREAM) return 0;
+    int acceptconn = 0;
+    socklen_t alen = (socklen_t)sizeof(acceptconn);
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acceptconn, &alen) != 0) return 0;
+    return acceptconn == 1 ? 1 : 0;
+}
+
+int32_t vein_wl_fd_is_watchable_close_fd(int32_t fd) {
+    if (fd < 0) return 0;
+    struct stat st;
+    for (;;) {
+        if (fstat(fd, &st) == 0) break;
+        if (errno == EINTR) continue;
+        return 0;
+    }
+    mode_t ft = st.st_mode & S_IFMT;
+    // Accept pipes, sockets, and anonymous-inode fds (eventfd/timerfd/signalfd),
+    // which are non-regular and can signal HUP/POLLERR without leaking file data.
+    if (ft == S_IFIFO || ft == S_IFSOCK || ft == 0) return 1;
+    return 0;
+}
+
 void vein_wl_close_fd(int32_t fd) {
     if (fd >= 0) close(fd);
 }

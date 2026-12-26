@@ -17,6 +17,10 @@ pub const MIN_XKB_KEYMAP: str = """
 /// Maximum byte size accepted for a PNG/SVG icon file read from disk (1 MiB).
 pub const XDG_ICON_MAX_FILE_BYTES: u64 = 1_048_576u64
 
+/// Maximum accepted security-context clients per event-loop wakeup. Remaining
+/// queued connections stay on the listen backlog for the next epoll turn.
+pub const MAX_SECURITY_CONTEXT_ACCEPTS_PER_TICK: u64 = 32u64
+
 pub struct ShmSurfacePixels {
     pub surface_id: u64
     pub width: u32
@@ -10689,11 +10693,26 @@ pub fn ArteryRuntime.sync_drm_leases(mut rt: ArteryRuntime) needs { vein.VeinSys
     }
 }
 
+/// Close a security-context FD pair exactly once, skipping duplicate/negative FDs.
+priv fn close_security_context_fds(lfd: i32, cfd: i32) needs { vein.VeinSys } {
+    if lfd >= 0i32 {
+        vein.VeinSys.wl_close_fd(lfd)
+    }
+    if cfd >= 0i32 && cfd != lfd {
+        vein.VeinSys.wl_close_fd(cfd)
+    }
+}
+
 /// Register committed `wp_security_context_v1` listen_fd + close_fd pairs on `rt.event_loop`.
 pub fn ArteryRuntime.register_pending_security_contexts(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, artery.sys.ArterySys } {
     let pending = rt.handlers.security_context.drain_pending_listeners()
     for i in 0..pending.len() {
         let sc = pending[i]
+        // Defense in depth: never register duplicate or invalid descriptors; close distinct FDs only.
+        if sc.listen_fd < 0i32 || sc.close_fd < 0i32 || sc.listen_fd == sc.close_fd {
+            close_security_context_fds(sc.listen_fd, sc.close_fd)
+            continue
+        }
         let _ = artery.sys.ArterySys.fd_set_nonblock(sc.listen_fd, 1i32)
         let _ = artery.sys.ArterySys.fd_set_nonblock(sc.close_fd, 1i32)
         let ltok = rt.event_loop.register_fd(sc.listen_fd, vein.loop.MASK_IN) catch { _ => 0u64 }
@@ -10703,8 +10722,7 @@ pub fn ArteryRuntime.register_pending_security_contexts(mut rt: ArteryRuntime) n
         } else {
             if ltok != 0u64 { rt.event_loop.del_fd(sc.listen_fd) catch { _ => {} } }
             if ctok != 0u64 { rt.event_loop.del_fd(sc.close_fd) catch { _ => {} } }
-            vein.VeinSys.wl_close_fd(sc.listen_fd)
-            vein.VeinSys.wl_close_fd(sc.close_fd)
+            close_security_context_fds(sc.listen_fd, sc.close_fd)
         }
     }
 }
@@ -10732,7 +10750,10 @@ pub fn ArteryRuntime.handle_security_context_event(mut rt: ArteryRuntime, tok: u
     let .Some(idx) = idx_opt else { return false }
     let (_, _, lfd, cfd) = rt.sec_ctx_listeners[idx]
     if is_listen {
-        loop {
+        // Bounded accept: yield to the event loop after the per-tick cap so a
+        // connection burst cannot starve other clients; the level-triggered fd
+        // stays readable and is serviced on the next poll turn.
+        for _ in 0..MAX_SECURITY_CONTEXT_ACCEPTS_PER_TICK {
             let client_fd = artery.sys.ArterySys.unix_accept(lfd)
             if client_fd < 0i32 { break }
             let cid = vein.VeinSys.wl_client_create_fd(
@@ -10756,8 +10777,7 @@ pub fn ArteryRuntime.handle_security_context_event(mut rt: ArteryRuntime, tok: u
         if should_close {
             rt.event_loop.del_fd(lfd) catch { _ => {} }
             rt.event_loop.del_fd(cfd) catch { _ => {} }
-            vein.VeinSys.wl_close_fd(lfd)
-            vein.VeinSys.wl_close_fd(cfd)
+            close_security_context_fds(lfd, cfd)
             let keep: Vec<(u64, u64, i32, i32)> = []
             for i in 0..rt.sec_ctx_listeners.len() {
                 if i != idx { keep.push(rt.sec_ctx_listeners[i]) }
@@ -11837,7 +11857,7 @@ test "DRM touch gesture and tablet lock guards and zero-pcid suppression" {
         rt.handlers.session_lock.active_lock_client_id = pl.client_id
         rt.handlers.session_lock.surfaces.push(vein.handlers.LockSurfaceState {
             obj_id: 600u64, lock_obj_id: 500u64, client_id: pl.client_id, surface_id: pl.surf_id,
-            output_id: 1u64, last_serial: 1u32, acked: true, has_buffer: true, width: 1920u32, height: 1080u32, stale: false,
+            output_id: 1u64, last_serial: 1u32, acked: true, has_buffer: true, width: 1920u32, height: 1080u32, acked_width: 1920u32, acked_height: 1080u32, stale: false,
         })
 
         // Stale pointer/keyboard focus still points at background B; gestures must be gated and tablet only to lock surface.
@@ -12356,6 +12376,104 @@ test "X11 map focus is gated by builtin and external session locks" {
         }
 
         let _ = artery.sys.ArterySys.fd_close(pa.client_fd)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+priv fn rt_test_fd_open(fd: i32) -> bool needs { artery.sys.ArterySys } {
+    if fd < 0i32 {
+        return false
+    }
+    artery.sys.ArterySys.fd_set_nonblock(fd, 1i32) == 0i32
+}
+
+test "security_context accept loop is bounded per tick and preserves backlog" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, std.os.Libc } {
+        let rt = new_security_test_runtime()?
+        let pid = artery.sys.ArterySys.getpid()
+        let ns = artery.sys.ArterySys.monotonic_ns()
+        let path = "/tmp/artery-rt-sc-burst-$pid-$ns.sock"
+        let _ = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => -1i32 }
+        let lfd_os = std.os.unix_listen(path, 64i32) catch {
+            std.os.Errno { .. } => { assert false; return }
+        }
+        let lfd = std.os.into_raw(move lfd_os)
+        let _ = artery.sys.ArterySys.fd_set_nonblock(lfd, 1i32)
+
+        let queued: u64 = 40u64
+        let clients: Vec<i32> = []
+        for _ in 0..queued {
+            let cfd_os = std.os.unix_connect(path) catch {
+                std.os.Errno { .. } => { assert false; return }
+            }
+            clients.push(std.os.into_raw(move cfd_os))
+        }
+        assert clients.len() == queued
+        let _ = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => -1i32 }
+
+        let pipe_res = artery.sys.create_pipe()
+        assert pipe_res is .Ok(_)
+        let .Ok(pair) = pipe_res else { assert false }
+        rt.sec_ctx_listeners.push((70001u64, 70002u64, lfd, pair.a))
+
+        // First wakeup accepts at most the per-tick cap (32 of 40).
+        let before = vein.VeinSys.wl_event_count(rt.display.handle)
+        assert rt.handle_security_context_event(70001u64, vein.loop.MASK_IN)
+        let after1 = vein.VeinSys.wl_event_count(rt.display.handle)
+        assert after1 - before == MAX_SECURITY_CONTEXT_ACCEPTS_PER_TICK
+
+        // Remaining 8 queued connections are accepted on the next tick.
+        assert rt.handle_security_context_event(70001u64, vein.loop.MASK_IN)
+        let after2 = vein.VeinSys.wl_event_count(rt.display.handle)
+        assert after2 - after1 == queued - MAX_SECURITY_CONTEXT_ACCEPTS_PER_TICK
+
+        // Backlog drained: a further wakeup accepts nothing.
+        assert rt.handle_security_context_event(70001u64, vein.loop.MASK_IN)
+        assert vein.VeinSys.wl_event_count(rt.display.handle) == after2
+
+        for i in 0..clients.len() {
+            let _ = artery.sys.ArterySys.fd_close(clients[i])
+        }
+        let _ = artery.sys.ArterySys.fd_close(pair.a)
+        let _ = artery.sys.ArterySys.fd_close(pair.b)
+        let _ = artery.sys.ArterySys.fd_close(lfd)
+        rt.sec_ctx_listeners.clear()
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "security_context lfd == cfd never double-closes in register or event teardown" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        let rt = new_security_test_runtime()?
+        let dup_a: i32 = -1i32
+        let dup_b: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut dup_a, mut dup_b) == 0i32
+        rt.handlers.security_context.pending_listeners.push(vein.handlers.CommittedSecurityContext {
+            obj_id: 71001u64,
+            client_id: 1u64,
+            listen_fd: dup_a,
+            close_fd: dup_a,
+            sandbox_engine: "",
+            app_id: "",
+            instance_id: "",
+        })
+        rt.register_pending_security_contexts()
+        assert rt.sec_ctx_listeners.is_empty()
+        assert !rt_test_fd_open(dup_a)
+        assert rt_test_fd_open(dup_b)
+        let _ = artery.sys.ArterySys.fd_close(dup_b)
+
+        let a: i32 = -1i32
+        let b: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut a, mut b) == 0i32
+        rt.sec_ctx_listeners.push((71002u64, 71003u64, a, a))
+        assert rt.handle_security_context_event(71003u64, vein.loop.MASK_HUP)
+        assert rt.sec_ctx_listeners.is_empty()
+        assert !rt_test_fd_open(a)
+        assert rt_test_fd_open(b)
+        let _ = artery.sys.ArterySys.fd_close(b)
         rt.event_loop.destroy()
         rt.display.destroy()
     }
