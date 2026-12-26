@@ -6,6 +6,7 @@ namespace vein.handlers
 
 pub const DND_VALID_ACTIONS: u32 = 7u32 // COPY (1) | MOVE (2) | ASK (4)
 pub const MAX_RECENT_USER_SERIALS: u64 = 64u64
+pub const MAX_SOURCE_MIMES: u64 = 32u64
 
 pub struct DataSourceRecord {
     pub obj_id: u64
@@ -355,6 +356,9 @@ pub fn SelectionState.start_touch_drag(
         }
         return false
     }
+    if s.dnd_active {
+        s.dnd_cancel()
+    }
     if src_id != 0u64 {
         if s.find_source_idx(src_id) is .Some(i) {
             if s.sources[i].used {
@@ -469,20 +473,29 @@ pub fn SelectionState.touch_dnd_motion(
 
 pub fn SelectionState.dnd_drop(mut s: SelectionState) needs { vein.VeinSys } {
     if !s.dnd_active { return }
+    if s.dnd_accepted_mime.is_empty() || s.dnd_selected_action == 0u32 {
+        s.dnd_drop_performed = false
+        s.dnd_cancel()
+        return
+    }
     if s.dnd_target_device_id != 0u64 {
         vein.wl.post_event(s.dnd_target_device_id, vein.proto.EV_WL_DATA_DEVICE_DROP, [], [])
+        s.dnd_drop_performed = true
         if s.dnd_source_id != 0u64 {
             if s.find_source_idx(s.dnd_source_id) is .Some(i) {
                 if s.sources[i].iface_idx == vein.proto.IFACE_WL_DATA_SOURCE {
                     vein.wl.post_event(s.dnd_source_id, vein.proto.EV_WL_DATA_SOURCE_DND_DROP_PERFORMED, [], [])
-                    s.dnd_drop_performed = true
                 }
             }
         }
-    } else if s.dnd_source_id != 0u64 {
-        s.cancel_source(s.dnd_source_id)
+        // Keep DnD state until the target calls finish(); only stop motion.
+        s.dnd_active = false
+        s.dnd_is_touch = false
+        s.dnd_touch_slot = -1i32
+    } else {
+        s.dnd_drop_performed = false
+        s.dnd_cancel()
     }
-    s.clear_dnd_fields()
 }
 
 pub fn SelectionState.touch_dnd_drop(mut s: SelectionState) needs { vein.VeinSys } {
@@ -515,6 +528,13 @@ priv fn SelectionState.find_source_idx(s: SelectionState, src_obj: u64) -> Optio
     .None
 }
 
+priv fn SelectionState.source_is_used(s: SelectionState, src_obj: u64) -> bool {
+    if s.find_source_idx(src_obj) is .Some(i) {
+        return s.sources[i].used
+    }
+    false
+}
+
 priv fn SelectionState.add_mime(mut s: SelectionState, src_obj: u64, client_id: u64, iface_idx: u32, mime: str) {
     for i in 0..s.sources.len() {
         if s.sources[i].obj_id == src_obj {
@@ -523,10 +543,19 @@ priv fn SelectionState.add_mime(mut s: SelectionState, src_obj: u64, client_id: 
             if s.sources[i].used || s.sources[i].client_id != client_id {
                 return
             }
+            for j in 0..s.sources[i].mimes.len() {
+                if s.sources[i].mimes[j] == mime {
+                    return
+                }
+            }
+            if s.sources[i].mimes.len() >= MAX_SOURCE_MIMES {
+                return
+            }
             s.sources[i].mimes.push(mime.clone())
             return
         }
     }
+    if MAX_SOURCE_MIMES == 0u64 { return }
     s.sources.push(DataSourceRecord { obj_id: src_obj, client_id, iface_idx, mimes: [mime.clone()], dnd_actions: 0u32, used: false })
 }
 
@@ -626,6 +655,9 @@ priv fn SelectionState.send_offer_to_device(
     if cid == 0u64 { return }
     let (has_sel, src_id, is_internal, mimes) = s.current_mimes(is_primary)
     let ver = vein.VeinSys.wl_obj_version(dev_id)
+    if dev_kind == 3u32 && is_primary && ver < 2u32 {
+        return
+    }
     let (offer_iface, data_offer_ev, offer_mime_ev, sel_ev) = match dev_kind {
         0u32 => (
             vein.proto.IFACE_WL_DATA_OFFER,
@@ -703,29 +735,25 @@ pub fn SelectionState.send_selection_to_client(mut s: SelectionState, client_id:
     s.keyboard_focus_client_id = client_id
     s.prune_unfocused_offers(false)
     s.prune_unfocused_offers(true)
-    if s.clipboard_internal || s.clipboard_source != 0u64 {
-        let wl = s.wl_devices.clone()
-        for d in wl {
-            let cid = s.device_clients.get_cloned(d) ?? vein.VeinSys.wl_obj_client(d)
-            if cid == client_id {
-                s.send_offer_to_device(d, 0u32, false)
-            }
+    let wl = s.wl_devices.clone()
+    for d in wl {
+        let cid = s.device_clients.get_cloned(d) ?? vein.VeinSys.wl_obj_client(d)
+        if cid == client_id {
+            s.send_offer_to_device(d, 0u32, false)
         }
     }
-    if s.primary_internal || s.primary_source != 0u64 {
-        let zp = s.zwp_primary_devices.clone()
-        for d in zp {
-            let cid = s.device_clients.get_cloned(d) ?? vein.VeinSys.wl_obj_client(d)
-            if cid == client_id {
-                s.send_offer_to_device(d, 1u32, true)
-            }
+    let zp = s.zwp_primary_devices.clone()
+    for d in zp {
+        let cid = s.device_clients.get_cloned(d) ?? vein.VeinSys.wl_obj_client(d)
+        if cid == client_id {
+            s.send_offer_to_device(d, 1u32, true)
         }
-        let gp = s.gtk_primary_devices.clone()
-        for d in gp {
-            let cid = s.device_clients.get_cloned(d) ?? vein.VeinSys.wl_obj_client(d)
-            if cid == client_id {
-                s.send_offer_to_device(d, 2u32, true)
-            }
+    }
+    let gp = s.gtk_primary_devices.clone()
+    for d in gp {
+        let cid = s.device_clients.get_cloned(d) ?? vein.VeinSys.wl_obj_client(d)
+        if cid == client_id {
+            s.send_offer_to_device(d, 2u32, true)
         }
     }
 }
@@ -849,6 +877,26 @@ pub fn SelectionState.invalidate_data_control_client(mut s: SelectionState, clie
 
     if !removed.is_empty() {
         s.offers.retain { o => !removed.contains(o.device_id) }
+    }
+
+    let lost_clip = false
+    let lost_prim = false
+    if s.clipboard_source != 0u64 && s.source_client_id(s.clipboard_source) == client_id {
+        s.clipboard_source = 0u64
+        s.clipboard_internal_mimes = []
+        s.clipboard_changed = true
+        lost_clip = true
+    }
+    if s.primary_source != 0u64 && s.source_client_id(s.primary_source) == client_id {
+        s.primary_source = 0u64
+        s.primary_internal_mimes = []
+        lost_prim = true
+    }
+    if lost_clip && !s.clipboard_internal {
+        s.broadcast_selection(false)
+    }
+    if lost_prim && !s.primary_internal {
+        s.broadcast_selection(true)
     }
 }
 
@@ -982,9 +1030,12 @@ pub fn SelectionState.on_client_disconnect(mut s: SelectionState, client_id: u64
     }
     s.sources.retain { src => src.client_id != client_id }
     if lost_clip && !s.clipboard_internal {
+        s.clipboard_changed = true
+        s.clipboard_internal_mimes = []
         s.broadcast_selection(false)
     }
     if lost_prim && !s.primary_internal {
+        s.primary_internal_mimes = []
         s.broadcast_selection(true)
     }
 }
@@ -1077,6 +1128,14 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
         if r.opcode == vein.proto.REQ_WL_DATA_SOURCE_OFFER {
             s.add_mime(r.obj_id, r.client_id, vein.proto.IFACE_WL_DATA_SOURCE, ev.arg_str(0u64))
         } else if r.opcode == vein.proto.REQ_WL_DATA_SOURCE_SET_ACTIONS {
+            if s.source_is_used(r.obj_id) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DATA_SOURCE_ERROR_INVALID_SOURCE,
+                    "set_actions after source used",
+                )
+                return true
+            }
             let actions = r.args[0].u
             if (actions & (0xFFFF_FFFFu32 ^ DND_VALID_ACTIONS)) != 0u32 {
                 vein.wl.post_error(
@@ -1151,7 +1210,8 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             }
             s.clipboard_source = src
             s.clipboard_internal = false
-            s.clipboard_changed = src != 0u64
+            s.clipboard_internal_mimes = []
+            s.clipboard_changed = true
             s.broadcast_selection(false)
         } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_START_DRAG {
             let src = r.args[0].obj_id
@@ -1184,6 +1244,9 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
                 // existing active drag untouched.
                 s.cancel_owned_source(src, r.client_id)
                 return true
+            }
+            if s.dnd_active {
+                s.dnd_cancel()
             }
             if !s.check_and_mark_source_used(src, r.obj_id, vein.proto.ENUM_WL_DATA_DEVICE_ERROR_USED_SOURCE, true) {
                 return true
@@ -1258,6 +1321,18 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
                     )
                     return true
                 }
+                let accepted = s.offers[oi].accepted
+                let sel_action = s.offers[oi].selected_action
+                let finished = s.offers[oi].finished
+                let ask = vein.proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK
+                if !accepted || sel_action == 0u32 || sel_action == ask || !s.dnd_drop_performed || finished {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WL_DATA_OFFER_ERROR_INVALID_FINISH,
+                        "finish preconditions not met",
+                    )
+                    return true
+                }
                 let src_id = s.offers[oi].source_id
                 s.offers[oi].finished = true
                 s.dnd_finished = true
@@ -1268,6 +1343,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
                         }
                     }
                 }
+                s.clear_dnd_fields()
             }
         } else if r.opcode == vein.proto.REQ_WL_DATA_OFFER_SET_ACTIONS {
             let dnd_actions = r.args[0].u
@@ -1289,6 +1365,22 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
                 return true
             }
             if s.find_offer_idx(r.obj_id) is .Some(oi) {
+                if !s.offers[oi].is_dnd {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WL_DATA_OFFER_ERROR_INVALID_OFFER,
+                        "set_actions called on non-dnd offer",
+                    )
+                    return true
+                }
+                if preferred != 0u32 && (preferred & dnd_actions) == 0u32 {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WL_DATA_OFFER_ERROR_INVALID_ACTION,
+                        "preferred action not in dnd action mask",
+                    )
+                    return true
+                }
                 s.offers[oi].dnd_actions = dnd_actions
                 s.offers[oi].preferred_action = preferred
                 s.emit_dnd_action_events(oi)
@@ -1380,6 +1472,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             }
             s.primary_source = src
             s.primary_internal = false
+            s.primary_internal_mimes = []
             s.broadcast_selection(true)
         } else if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_DESTROY {
             s.zwp_primary_devices.retain { d => d != r.obj_id }
@@ -1462,6 +1555,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             }
             s.primary_source = src
             s.primary_internal = false
+            s.primary_internal_mimes = []
             s.broadcast_selection(true)
         } else if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_DESTROY {
             s.gtk_primary_devices.retain { d => d != r.obj_id }
@@ -1492,7 +1586,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             if s.clipboard_internal || s.clipboard_source != 0u64 {
                 s.send_offer_to_device(r.new_obj_id, 3u32, false)
             }
-            if s.primary_internal || s.primary_source != 0u64 {
+            if (s.primary_internal || s.primary_source != 0u64) && vein.VeinSys.wl_obj_version(r.new_obj_id) >= 2u32 {
                 s.send_offer_to_device(r.new_obj_id, 3u32, true)
             }
         } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_DESTROY {
@@ -1503,6 +1597,14 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1 {
         if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER {
+            if s.source_is_used(r.obj_id) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWLR_DATA_CONTROL_SOURCE_V1_ERROR_INVALID_OFFER,
+                    "offer after source used",
+                )
+                return true
+            }
             s.add_mime(r.obj_id, r.client_id, vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, ev.arg_str(0u64))
         } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_DESTROY {
             let was_clip = s.clipboard_source == r.obj_id
@@ -1539,9 +1641,13 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             }
             s.clipboard_source = src
             s.clipboard_internal = false
-            s.clipboard_changed = src != 0u64
+            s.clipboard_internal_mimes = []
+            s.clipboard_changed = true
             s.broadcast_selection(false)
         } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
+            if vein.VeinSys.wl_obj_version(r.obj_id) < 2u32 {
+                return true
+            }
             let src = r.args[0].obj_id
             if !s.device_client_matches(r.obj_id, r.client_id)
                 || !s.owns_source_with_iface(src, r.client_id, vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1)
@@ -1562,6 +1668,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             }
             s.primary_source = src
             s.primary_internal = false
+            s.primary_internal_mimes = []
             s.broadcast_selection(true)
         } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_DESTROY {
             s.wlr_control_devices.retain { d => d != r.obj_id }
@@ -1603,6 +1710,14 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1 {
         if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER {
+            if s.source_is_used(r.obj_id) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_EXT_DATA_CONTROL_SOURCE_V1_ERROR_INVALID_OFFER,
+                    "offer after source used",
+                )
+                return true
+            }
             s.add_mime(r.obj_id, r.client_id, vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, ev.arg_str(0u64))
         } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_DESTROY {
             let was_clip = s.clipboard_source == r.obj_id
@@ -1639,7 +1754,8 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             }
             s.clipboard_source = src
             s.clipboard_internal = false
-            s.clipboard_changed = src != 0u64
+            s.clipboard_internal_mimes = []
+            s.clipboard_changed = true
             s.broadcast_selection(false)
         } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
             let src = r.args[0].obj_id
@@ -1662,6 +1778,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             }
             s.primary_source = src
             s.primary_internal = false
+            s.primary_internal_mimes = []
             s.broadcast_selection(true)
         } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_DESTROY {
             s.ext_control_devices.retain { d => d != r.obj_id }
@@ -2119,5 +2236,265 @@ test "selection set_selection and start_drag enforce source iface and client own
         assert s.handle_event(sel_test_req(1u64, 51u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION, 0u64, [vein.wl.RawArg.obj(105u64)]))
         // 105 is a wl_data_source so must be refused on wlr primary selection even though owned by client 1
         assert s.primary_source == 103u64
+    }
+}
+
+priv fn sel_fix_req(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    new_obj_id: u64,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn sel_fix_req_str(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    new_obj_id: u64,
+    str_idx: u64,
+    s: str,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let payload: Vec<u8> = []
+    payload.push_str(s)
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    raw.args[str_idx].kind = vein.wl.ARG_STR
+    raw.args[str_idx].offset = 0u32
+    raw.args[str_idx].len = payload.len().to_u32()
+    vein.wl.WlEvent { raw, payload }
+}
+
+priv fn sel_fix_offer(oid: u64, dev: u64, cid: u64, src: u64) -> DataOfferRecord {
+    DataOfferRecord {
+        obj_id: oid,
+        device_id: dev,
+        client_id: cid,
+        source_id: src,
+        is_internal: false,
+        is_primary: false,
+        is_dnd: true,
+        dnd_actions: 0u32,
+        preferred_action: 0u32,
+        selected_action: 0u32,
+        accepted: false,
+        finished: false,
+    }
+}
+
+test "selection source mime dedup cap and used offer/set_actions rejection" {
+    provide { vein.VeinSys } {
+        let s = SelectionState.new()
+        assert s.handle_event(sel_fix_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+        // Duplicate MIME is ignored.
+        assert s.handle_event(sel_fix_req_str(1u64, 101u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, 0u64, "text/plain", [vein.wl.RawArg.empty()]))
+        assert s.handle_event(sel_fix_req_str(1u64, 101u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, 0u64, "text/plain", [vein.wl.RawArg.empty()]))
+        assert s.sources[0].mimes.len() == 1u64
+        // Distinct MIME count is capped at MAX_SOURCE_MIMES.
+        for i in 0..40u64 {
+            let m = "text/x-${i}"
+            assert s.handle_event(sel_fix_req_str(1u64, 101u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, 0u64, m, [vein.wl.RawArg.empty()]))
+        }
+        assert s.sources[0].mimes.len() == MAX_SOURCE_MIMES
+
+        // wl_data_source set_actions after the source is used must not mutate state.
+        assert s.handle_event(sel_fix_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 11u64, [vein.wl.RawArg.obj(1u64)]))
+        s.send_selection_to_client(1u64)
+        s.note_user_serial(1u32)
+        assert s.handle_event(sel_fix_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(101u64), vein.wl.RawArg.uint(1u32)]))
+        assert s.sources[0].used
+        let copy = vein.proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+        assert s.handle_event(sel_fix_req(1u64, 101u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [vein.wl.RawArg.uint(copy)]))
+        assert s.sources[0].dnd_actions == 0u32
+
+        // zwlr data control source OFFER after used is rejected.
+        assert s.handle_event(sel_fix_req(2u64, 20u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE, 201u64, []))
+        assert s.handle_event(sel_fix_req_str(2u64, 201u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER, 0u64, 0u64, "text/plain", [vein.wl.RawArg.empty()]))
+        assert s.handle_event(sel_fix_req(2u64, 21u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE, 21u64, [vein.wl.RawArg.obj(1u64)]))
+        assert s.handle_event(sel_fix_req(2u64, 21u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(201u64)]))
+        assert s.sources[1].used
+        assert s.handle_event(sel_fix_req_str(2u64, 201u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER, 0u64, 0u64, "text/evil", [vein.wl.RawArg.empty()]))
+        assert s.sources[1].mimes.len() == 1u64
+
+        // ext data control source OFFER after used is rejected.
+        assert s.handle_event(sel_fix_req(3u64, 30u64, vein.proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, vein.proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE, 301u64, []))
+        assert s.handle_event(sel_fix_req_str(3u64, 301u64, vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, vein.proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER, 0u64, 0u64, "text/plain", [vein.wl.RawArg.empty()]))
+        assert s.handle_event(sel_fix_req(3u64, 31u64, vein.proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1, vein.proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE, 31u64, [vein.wl.RawArg.obj(1u64)]))
+        assert s.handle_event(sel_fix_req(3u64, 31u64, vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(301u64)]))
+        assert s.sources[2].used
+        assert s.handle_event(sel_fix_req_str(3u64, 301u64, vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, vein.proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER, 0u64, 0u64, "text/evil", [vein.wl.RawArg.empty()]))
+        assert s.sources[2].mimes.len() == 1u64
+    }
+}
+
+test "selection dnd drop finish preconditions and active drag replacement" {
+    provide { vein.VeinSys } {
+        let s = SelectionState.new()
+        let copy = vein.proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+        let mov = vein.proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+        // Source 101 setup before starting the drag.
+        assert s.handle_event(sel_fix_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+        assert s.handle_event(sel_fix_req_str(1u64, 101u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, 0u64, "text/plain", [vein.wl.RawArg.empty()]))
+        assert s.handle_event(sel_fix_req(1u64, 101u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [vein.wl.RawArg.uint(copy | mov)]))
+        assert s.handle_event(sel_fix_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 11u64, [vein.wl.RawArg.obj(1u64)]))
+        s.send_selection_to_client(1u64)
+        s.note_user_serial(5u32)
+        s.note_user_serial(6u32)
+        s.note_user_serial(7u32)
+        assert s.handle_event(sel_fix_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            vein.wl.RawArg.obj(101u64), vein.wl.RawArg.obj(12u64), vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(5u32),
+        ]))
+        assert s.dnd_active
+        assert s.dnd_source_id == 101u64
+
+        // Seed target + offer and negotiate COPY/MOVE preferring MOVE.
+        s.dnd_target_device_id = 22u64
+        s.dnd_target_surface_id = 30u64
+        s.offers.push(sel_fix_offer(201u64, 22u64, 2u64, 101u64))
+        assert s.handle_event(sel_fix_req_str(2u64, 201u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_ACCEPT, 0u64, 1u64, "text/plain", [
+            vein.wl.RawArg.uint(5u32), vein.wl.RawArg.empty(),
+        ]))
+        assert s.handle_event(sel_fix_req(2u64, 201u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_SET_ACTIONS, 0u64, [
+            vein.wl.RawArg.uint(copy | mov), vein.wl.RawArg.uint(mov),
+        ]))
+        assert s.offers[0].selected_action == mov
+        assert s.dnd_selected_action == mov
+
+        // A second START_DRAG while active cancels the prior drag and leaves the prior target.
+        assert s.handle_event(sel_fix_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 102u64, []))
+        assert s.handle_event(sel_fix_req_str(1u64, 102u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, 0u64, "text/plain", [vein.wl.RawArg.empty()]))
+        assert s.handle_event(sel_fix_req(1u64, 102u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [vein.wl.RawArg.uint(copy | mov)]))
+        assert s.handle_event(sel_fix_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            vein.wl.RawArg.obj(102u64), vein.wl.RawArg.obj(13u64), vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(6u32),
+        ]))
+        assert s.dnd_active
+        assert s.dnd_source_id == 102u64
+        assert s.dnd_target_surface_id == 0u64
+        assert s.dnd_accepted_mime == ""
+
+        // Seed second target + offer; finish before accept/drop is rejected.
+        s.dnd_target_device_id = 23u64
+        s.dnd_target_surface_id = 31u64
+        s.offers.push(sel_fix_offer(202u64, 23u64, 2u64, 102u64))
+        assert s.handle_event(sel_fix_req(2u64, 202u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_FINISH, 0u64, []))
+        assert !s.offers[1].finished
+        assert s.handle_event(sel_fix_req_str(2u64, 202u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_ACCEPT, 0u64, 1u64, "text/plain", [
+            vein.wl.RawArg.uint(6u32), vein.wl.RawArg.empty(),
+        ]))
+        assert s.handle_event(sel_fix_req(2u64, 202u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_SET_ACTIONS, 0u64, [
+            vein.wl.RawArg.uint(copy | mov), vein.wl.RawArg.uint(mov),
+        ]))
+
+        // Drop retains DnD state until finish() runs.
+        s.dnd_drop()
+        assert !s.dnd_active
+        assert s.dnd_drop_performed
+        assert s.dnd_selected_action == mov
+        assert s.dnd_accepted_mime == "text/plain"
+        assert s.dnd_source_id == 102u64
+        assert s.handle_event(sel_fix_req(2u64, 202u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_FINISH, 0u64, []))
+        assert s.offers[1].finished
+        assert s.dnd_finished
+        assert s.dnd_source_id == 0u64
+
+        // Drop without accept/selected action cancels instead of performing a drop.
+        assert s.handle_event(sel_fix_req(1u64, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 103u64, []))
+        assert s.handle_event(sel_fix_req_str(1u64, 103u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, 0u64, "text/plain", [vein.wl.RawArg.empty()]))
+        assert s.handle_event(sel_fix_req(1u64, 103u64, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_SET_ACTIONS, 0u64, [vein.wl.RawArg.uint(copy | mov)]))
+        assert s.handle_event(sel_fix_req(1u64, 11u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            vein.wl.RawArg.obj(103u64), vein.wl.RawArg.obj(14u64), vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(7u32),
+        ]))
+        s.dnd_target_device_id = 24u64
+        s.dnd_target_surface_id = 32u64
+        s.offers.push(sel_fix_offer(203u64, 24u64, 2u64, 103u64))
+        s.dnd_drop()
+        assert !s.dnd_active
+        assert !s.dnd_drop_performed
+    }
+}
+
+test "selection empty clear sync and data control invalidation clear" {
+    provide { vein.VeinSys } {
+        let s = SelectionState.new()
+        // Client 5 owns clipboard + primary sources through data-control/primary devices.
+        assert s.handle_event(sel_fix_req(5u64, 50u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE, 501u64, []))
+        assert s.handle_event(sel_fix_req(5u64, 51u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE, 510u64, [vein.wl.RawArg.obj(1u64)]))
+        assert s.handle_event(sel_fix_req(5u64, 510u64, vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(501u64)]))
+        assert s.clipboard_source == 501u64
+        assert s.clipboard_changed
+        assert s.handle_event(sel_fix_req(5u64, 52u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE, 502u64, []))
+        assert s.handle_event(sel_fix_req(5u64, 53u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE, 520u64, [vein.wl.RawArg.obj(1u64)]))
+        s.send_selection_to_client(5u64)
+        s.note_user_serial(10u32)
+        assert s.handle_event(sel_fix_req(5u64, 520u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(502u64), vein.wl.RawArg.uint(10u32)]))
+        assert s.primary_source == 502u64
+
+        s.invalidate_data_control_client(5u64)
+        assert s.clipboard_source == 0u64
+        assert s.primary_source == 0u64
+        assert s.wlr_control_devices.is_empty()
+        assert s.clipboard_changed
+
+        // SET_SELECTION(null) clears selection, resets internal MIMEs and marks changed.
+        assert s.handle_event(sel_fix_req(6u64, 60u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 601u64, []))
+        assert s.handle_event(sel_fix_req(6u64, 61u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 610u64, [vein.wl.RawArg.obj(1u64)]))
+        s.send_selection_to_client(6u64)
+        s.note_user_serial(2u32)
+        s.note_user_serial(3u32)
+        assert s.handle_event(sel_fix_req(6u64, 610u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(601u64), vein.wl.RawArg.uint(2u32)]))
+        assert s.clipboard_source == 601u64
+        s.clipboard_internal_mimes = ["text/plain"]
+        s.clipboard_changed = false
+        assert s.handle_event(sel_fix_req(6u64, 610u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(0u64), vein.wl.RawArg.uint(3u32)]))
+        assert s.clipboard_source == 0u64
+        assert s.clipboard_changed
+        assert s.clipboard_internal_mimes.is_empty()
+
+        // Disconnect clearing the clipboard source marks changed and resets internal MIME state.
+        assert s.handle_event(sel_fix_req(7u64, 70u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 701u64, []))
+        assert s.handle_event(sel_fix_req(7u64, 71u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 710u64, [vein.wl.RawArg.obj(1u64)]))
+        s.send_selection_to_client(7u64)
+        s.note_user_serial(4u32)
+        assert s.handle_event(sel_fix_req(7u64, 710u64, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(701u64), vein.wl.RawArg.uint(4u32)]))
+        assert s.handle_event(sel_fix_req(7u64, 72u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE, 702u64, []))
+        assert s.handle_event(sel_fix_req(7u64, 73u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE, 720u64, [vein.wl.RawArg.obj(1u64)]))
+        s.note_user_serial(11u32)
+        assert s.handle_event(sel_fix_req(7u64, 720u64, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(702u64), vein.wl.RawArg.uint(11u32)]))
+        assert s.clipboard_source == 701u64
+        assert s.primary_source == 702u64
+        s.clipboard_changed = false
+        s.clipboard_internal_mimes = ["text/plain"]
+        s.primary_internal_mimes = ["text/plain"]
+        s.on_client_disconnect(7u64)
+        assert s.clipboard_source == 0u64
+        assert s.primary_source == 0u64
+        assert s.clipboard_changed
+        assert s.clipboard_internal_mimes.is_empty()
+        assert s.primary_internal_mimes.is_empty()
     }
 }
