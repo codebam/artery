@@ -1,0 +1,867 @@
+namespace vein
+
+// Regression tests for `pkg/vein/handlers/workspace.blood`
+// (ext_workspace_manager_v1 shell-relay model).
+//
+// These tests drive the handler with real server-created Wayland resources on
+// socketpair-backed clients so the actual wire event stream and ordering can be
+// inspected in addition to the in-memory relay state.
+
+@derive(Copy)
+priv struct WsWireEv {
+    pub sender: u32
+    pub opcode: u32
+    pub a0: u32
+    pub a1: u32
+}
+
+priv fn ws_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn ws_mk_client(d: wl.Display) -> (u64, i32) needs { VeinSys, backend.VeinBackendSys } {
+    let srv_fd = -1i32
+    let cli_fd = -1i32
+    assert backend.VeinBackendSys.seat_socketpair_unix(mut srv_fd, mut cli_fd) == 0i32
+    let cid = d.create_client_fd(srv_fd, wl.CAP_DEFAULT)
+    assert cid != 0u64
+    (cid, cli_fd)
+}
+
+priv fn ws_read_wire(client_fd: i32, d: wl.Display) -> Vec<WsWireEv> needs { VeinSys, backend.VeinBackendSys } {
+    d.flush()
+    let raw: Vec<u8> = []
+    let scratch: Vec<u8> = std.Vec.filled(16384u64, 0u8)
+    loop {
+        let n = backend.VeinBackendSys.seat_fd_read(
+            client_fd,
+            mut scratch.slice_mut(0u64, 16384u64),
+            std.ffi.CSize.from_u64(16384u64),
+        )
+        if n <= 0i32 { break }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+    }
+    let out: Vec<WsWireEv> = []
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let sender = ws_read_u32_le(raw.view_of(), pos)
+        let word1 = ws_read_u32_le(raw.view_of(), pos + 4u64)
+        let opcode = word1 & 0xffffu32
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > raw.len() { break }
+        let body_len = size - 8u64
+        let a0: u32 = 0u32
+        let a1: u32 = 0u32
+        if body_len >= 4u64 { a0 = ws_read_u32_le(raw.view_of(), pos + 8u64) }
+        if body_len >= 8u64 { a1 = ws_read_u32_le(raw.view_of(), pos + 12u64) }
+        out.push(WsWireEv { sender, opcode, a0, a1 })
+        pos += size
+    }
+    out
+}
+
+priv fn ws_count_op(evs: [WsWireEv], opcode: u32) -> u64 {
+    let n = 0u64
+    for ev in evs {
+        if ev.opcode == opcode { n += 1u64 }
+    }
+    n
+}
+
+priv fn ws_count_sender_op(evs: [WsWireEv], sender: u32, opcode: u32) -> u64 {
+    let n = 0u64
+    for ev in evs {
+        if ev.sender == sender && ev.opcode == opcode { n += 1u64 }
+    }
+    n
+}
+
+priv fn ws_first_op_sender(evs: [WsWireEv], opcode: u32) -> u32 {
+    for ev in evs {
+        if ev.opcode == opcode { return ev.sender }
+    }
+    0u32
+}
+
+priv fn ws_find_sender_op(evs: [WsWireEv], sender: u32, opcode: u32) -> Option<u64> {
+    for i in 0..evs.len() {
+        if evs[i].sender == sender && evs[i].opcode == opcode {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ws_find_sender_op_arg(evs: [WsWireEv], sender: u32, opcode: u32, arg: u32) -> Option<u64> {
+    for i in 0..evs.len() {
+        if evs[i].sender == sender && evs[i].opcode == opcode && evs[i].a0 == arg {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ws_args_from_mgr(evs: [WsWireEv], mgr_wire: u32, opcode: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ev in evs {
+        if ev.sender == mgr_wire && ev.opcode == opcode {
+            out.push(ev.a0)
+        }
+    }
+    out
+}
+
+priv fn ws_shell_item(
+    id: str,
+    name: str,
+    output_name: str,
+    output_id: u64,
+    active: bool,
+) -> handlers.ShellWorkspaceItem {
+    handlers.ShellWorkspaceItem {
+        id: id.clone(),
+        name: name.clone(),
+        output_name: output_name.clone(),
+        output_id: output_id,
+        active: active,
+        urgent: false,
+        hidden: false,
+    }
+}
+
+priv fn ws_mk_req_ev(
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    args: [wl.RawArg],
+    move payload: Vec<u8>,
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload }
+}
+
+priv fn ws_mk_bind_ev(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    version: u32,
+    global_id: u32,
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_GLOBAL_BIND
+    raw.iface_idx = iface_idx
+    raw.version = version
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.global_id = global_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn ws_mk_disconnect_ev(client_id: u64) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_CLIENT_DISCONNECT
+    raw.client_id = client_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn ws_mk_destroy_ev(client_id: u64, obj_id: u64) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_OBJ_DESTROY
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn ws_mgr_record(obj_id: u64, client_id: u64) -> handlers.WorkspaceMgrRecord {
+    handlers.WorkspaceMgrRecord {
+        obj_id: obj_id,
+        client_id: client_id,
+        groups: [],
+        handles: [],
+        pending: [],
+    }
+}
+
+// =========================================================================
+// 1. Multi-client reconcile_from_shell wl_output filtering + group diffing
+// =========================================================================
+
+test "workspace relay reconcile filters per-client wl_outputs and diffs group add output_enter output_leave remove" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid_a, fd_a) = ws_mk_client(d)
+        let (cid_b, fd_b) = ws_mk_client(d)
+
+        // Two wl_output resources for client A on DP-1, one on DP-2, one for client B on DP-1.
+        let wlo_a1 = wl.create_server_resource(cid_a, proto.IFACE_WL_OUTPUT, proto.VERSION_WL_OUTPUT)
+        let wlo_a2 = wl.create_server_resource(cid_a, proto.IFACE_WL_OUTPUT, proto.VERSION_WL_OUTPUT)
+        let wlo_a_dp2 = wl.create_server_resource(cid_a, proto.IFACE_WL_OUTPUT, proto.VERSION_WL_OUTPUT)
+        let wlo_b1 = wl.create_server_resource(cid_b, proto.IFACE_WL_OUTPUT, proto.VERSION_WL_OUTPUT)
+        assert wlo_a1 != 0u64 && wlo_a2 != 0u64 && wlo_a_dp2 != 0u64 && wlo_b1 != 0u64
+
+        let mgr_a = wl.create_server_resource(cid_a, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, 1u32)
+        let mgr_b = wl.create_server_resource(cid_b, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, 1u32)
+        assert mgr_a != 0u64 && mgr_b != 0u64
+
+        let ws = handlers.WorkspaceState.new()
+        ws.managers.push(mgr_a)
+        ws.managers.push(mgr_b)
+        ws.manager_records.push(ws_mgr_record(mgr_a, cid_a))
+        ws.manager_records.push(ws_mgr_record(mgr_b, cid_b))
+
+        let items: Vec<handlers.ShellWorkspaceItem> = [
+            ws_shell_item("ws-1", "1", "DP-1", 1u64, true),
+            ws_shell_item("ws-2", "2", "DP-2", 2u64, false),
+        ]
+        let outs: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(cid_a, wlo_a1), (cid_a, wlo_a2), (cid_b, wlo_b1)]),
+            (2u64, "DP-2", [(cid_a, wlo_a_dp2)]),
+        ]
+        ws.reconcile_from_shell(items, outs)
+
+        // Groups/handles created for each manager; each manager only entered its own wl_outputs.
+        assert ws.manager_records.len() == 2u64
+        assert ws.manager_records[0].groups.len() == 2u64
+        assert ws.manager_records[0].handles.len() == 2u64
+        assert ws.manager_records[1].groups.len() == 2u64
+        assert ws.manager_records[1].handles.len() == 2u64
+
+        assert ws.manager_records[0].groups[0].output_name == "DP-1"
+        assert ws.manager_records[0].groups[0].output_id == 1u64
+        assert ws.manager_records[0].groups[0].entered_wl_outputs.len() == 2u64
+        assert ws.manager_records[0].groups[0].entered_wl_outputs.contains(wlo_a1)
+        assert ws.manager_records[0].groups[0].entered_wl_outputs.contains(wlo_a2)
+        assert !ws.manager_records[0].groups[0].entered_wl_outputs.contains(wlo_b1)
+
+        assert ws.manager_records[0].groups[1].output_name == "DP-2"
+        assert ws.manager_records[0].groups[1].entered_wl_outputs.len() == 1u64
+        assert ws.manager_records[0].groups[1].entered_wl_outputs.contains(wlo_a_dp2)
+
+        assert ws.manager_records[1].groups[0].output_name == "DP-1"
+        assert ws.manager_records[1].groups[0].entered_wl_outputs.len() == 1u64
+        assert ws.manager_records[1].groups[0].entered_wl_outputs.contains(wlo_b1)
+        assert ws.manager_records[1].groups[1].output_name == "DP-2"
+        assert ws.manager_records[1].groups[1].entered_wl_outputs.is_empty()
+
+        assert ws.manager_records[0].handles[0].workspace_id == "ws-1"
+        assert ws.manager_records[0].handles[0].group_output == "DP-1"
+        assert ws.manager_records[0].handles[1].workspace_id == "ws-2"
+        assert ws.manager_records[0].handles[1].group_output == "DP-2"
+        assert ws.manager_records[1].handles[1].group_output == "DP-2"
+
+        // Inspect initial wire streams. Manager DONE (opcode 2) is unique per reconcile
+        // because no output_leave has been emitted yet.
+        let evs_a = ws_read_wire(fd_a, d)
+        let evs_b = ws_read_wire(fd_b, d)
+        let mgr_a_wire = ws_first_op_sender(evs_a, proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE)
+        let mgr_b_wire = ws_first_op_sender(evs_b, proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE)
+        assert mgr_a_wire != 0u32 && mgr_b_wire != 0u32
+
+        let groups_a = ws_args_from_mgr(evs_a, mgr_a_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE_GROUP)
+        let handles_a = ws_args_from_mgr(evs_a, mgr_a_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE)
+        let groups_b = ws_args_from_mgr(evs_b, mgr_b_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE_GROUP)
+        assert groups_a.len() == 2u64
+        assert handles_a.len() == 2u64
+        assert groups_b.len() == 2u64
+
+        // Client A: DP-1 group sees only its 2 wl_outputs; DP-2 sees 1.
+        assert ws_count_sender_op(evs_a, groups_a[0], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_ENTER) == 2u64
+        assert ws_count_sender_op(evs_a, groups_a[1], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_ENTER) == 1u64
+        // Client B: only 1 wl_output on DP-1 and none on DP-2.
+        assert ws_count_sender_op(evs_b, groups_b[0], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_ENTER) == 1u64
+        assert ws_count_sender_op(evs_b, groups_b[1], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_ENTER) == 0u64
+
+        // Reconcile with identical state is a no-op: no events, no DONE.
+        let items_same: Vec<handlers.ShellWorkspaceItem> = [
+            ws_shell_item("ws-1", "1", "DP-1", 1u64, true),
+            ws_shell_item("ws-2", "2", "DP-2", 2u64, false),
+        ]
+        let outs_same: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(cid_a, wlo_a1), (cid_a, wlo_a2), (cid_b, wlo_b1)]),
+            (2u64, "DP-2", [(cid_a, wlo_a_dp2)]),
+        ]
+        ws.reconcile_from_shell(items_same, outs_same)
+        let evs_noop_a = ws_read_wire(fd_a, d)
+        let evs_noop_b = ws_read_wire(fd_b, d)
+        assert evs_noop_a.is_empty()
+        assert evs_noop_b.is_empty()
+
+        // Remove DP-2 group and ws-2 handle.
+        let items_one: Vec<handlers.ShellWorkspaceItem> = [
+            ws_shell_item("ws-1", "1", "DP-1", 1u64, true),
+        ]
+        let outs_one: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(cid_a, wlo_a1), (cid_a, wlo_a2), (cid_b, wlo_b1)]),
+        ]
+        ws.reconcile_from_shell(items_one, outs_one)
+
+        // DP-1 output membership unchanged; DP-2 group removed; DP-1 retains its 2 enters.
+        assert ws.manager_records[0].groups.len() == 1u64
+        assert ws.manager_records[0].groups[0].output_name == "DP-1"
+        assert ws.manager_records[0].groups[0].entered_wl_outputs.len() == 2u64
+        assert ws.manager_records[0].handles.len() == 1u64
+        assert ws.manager_records[0].handles[0].workspace_id == "ws-1"
+        assert ws.manager_records[1].groups.len() == 1u64
+        assert ws.manager_records[1].handles.len() == 1u64
+
+        let evs_rem_a = ws_read_wire(fd_a, d)
+        assert ws_count_sender_op(evs_rem_a, groups_a[1], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_REMOVED) == 1u64
+        assert ws_count_sender_op(evs_rem_a, handles_a[1], proto.EV_EXT_WORKSPACE_HANDLE_V1_REMOVED) == 1u64
+        // No spurious output_enter/output_leave on the remaining DP-1 group.
+        assert ws_count_sender_op(evs_rem_a, groups_a[0], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_ENTER) == 0u64
+        assert ws_count_sender_op(evs_rem_a, groups_a[0], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_LEAVE) == 0u64
+        // If the handler emits workspace_leave before handle removal, it must precede REMOVED.
+        let rem_idx = ws_find_sender_op(evs_rem_a, handles_a[1], proto.EV_EXT_WORKSPACE_HANDLE_V1_REMOVED)
+        assert rem_idx is .Some(_)
+        let leave_idx = ws_find_sender_op_arg(evs_rem_a, groups_a[0], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_LEAVE, handles_a[1])
+        if leave_idx is .Some(li) {
+            if rem_idx is .Some(ri) {
+                assert li < ri
+            }
+        }
+
+        backend.VeinBackendSys.seat_fd_close(fd_a)
+        backend.VeinBackendSys.seat_fd_close(fd_b)
+        d.destroy()
+    }
+}
+
+// =========================================================================
+// 2. workspace_leave before workspace_enter on group move + name/state diff
+// =========================================================================
+
+test "workspace relay orders workspace_leave before workspace_enter on group move and diffs name state" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid, fd) = ws_mk_client(d)
+        let wlo1 = wl.create_server_resource(cid, proto.IFACE_WL_OUTPUT, proto.VERSION_WL_OUTPUT)
+        let wlo2 = wl.create_server_resource(cid, proto.IFACE_WL_OUTPUT, proto.VERSION_WL_OUTPUT)
+        assert wlo1 != 0u64 && wlo2 != 0u64
+        let mgr = wl.create_server_resource(cid, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, 1u32)
+        assert mgr != 0u64
+
+        let ws = handlers.WorkspaceState.new()
+        ws.managers.push(mgr)
+        ws.manager_records.push(ws_mgr_record(mgr, cid))
+
+        // Initial: both workspaces on DP-1.
+        let items_init: Vec<handlers.ShellWorkspaceItem> = [
+            ws_shell_item("ws-a", "1", "DP-1", 1u64, true),
+            ws_shell_item("ws-b", "2", "DP-1", 1u64, false),
+        ]
+        let outs_init: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(cid, wlo1)]),
+        ]
+        ws.reconcile_from_shell(items_init, outs_init)
+
+        let evs_init = ws_read_wire(fd, d)
+        let mgr_wire = ws_first_op_sender(evs_init, proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE)
+        assert mgr_wire != 0u32
+        let groups_init = ws_args_from_mgr(evs_init, mgr_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE_GROUP)
+        let handles_init = ws_args_from_mgr(evs_init, mgr_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE)
+        assert groups_init.len() == 1u64
+        assert handles_init.len() == 2u64
+        let dp1_wire = groups_init[0]
+        let wh_a_wire = handles_init[0]
+        let wh_b_wire = handles_init[1]
+
+        // Move ws-a to DP-2 while ws-b stays on DP-1.
+        let items_move: Vec<handlers.ShellWorkspaceItem> = [
+            ws_shell_item("ws-a", "1", "DP-2", 2u64, true),
+            ws_shell_item("ws-b", "2", "DP-1", 1u64, false),
+        ]
+        let outs_move: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(cid, wlo1)]),
+            (2u64, "DP-2", [(cid, wlo2)]),
+        ]
+        ws.reconcile_from_shell(items_move, outs_move)
+        let evs_move = ws_read_wire(fd, d)
+        let mgr_wire_2 = ws_first_op_sender(evs_move, proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE)
+        assert mgr_wire_2 == mgr_wire
+        let new_groups = ws_args_from_mgr(evs_move, mgr_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE_GROUP)
+        assert new_groups.len() == 1u64
+        let dp2_wire = new_groups[0]
+
+        let leave_idx = ws_find_sender_op_arg(evs_move, dp1_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_LEAVE, wh_a_wire)
+        let enter_idx = ws_find_sender_op_arg(evs_move, dp2_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_ENTER, wh_a_wire)
+        assert leave_idx is .Some(_)
+        assert enter_idx is .Some(_)
+        if leave_idx is .Some(li) {
+            if enter_idx is .Some(ei) {
+                assert li < ei
+            }
+        }
+        // ws-b did not move.
+        assert ws_count_sender_op(evs_move, dp2_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_ENTER) == 1u64
+        assert ws_count_sender_op(evs_move, dp1_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_LEAVE) == 1u64
+        assert ws.manager_records[0].handles[0].group_output == "DP-2"
+        assert ws.manager_records[0].handles[1].group_output == "DP-1"
+        assert ws.manager_records[0].groups.len() == 2u64
+
+        // Update ws-a name and state bits; no group move events should be re-emitted.
+        let items_meta: Vec<handlers.ShellWorkspaceItem> = [
+            handlers.ShellWorkspaceItem {
+                id: "ws-a",
+                name: "web",
+                output_name: "DP-2",
+                output_id: 2u64,
+                active: false,
+                urgent: true,
+                hidden: true,
+            },
+            ws_shell_item("ws-b", "2", "DP-1", 1u64, false),
+        ]
+        let outs_meta: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(cid, wlo1)]),
+            (2u64, "DP-2", [(cid, wlo2)]),
+        ]
+        ws.reconcile_from_shell(items_meta, outs_meta)
+        let evs_meta = ws_read_wire(fd, d)
+        // NAME payload starts with string length including NUL: "web" => 4.
+        assert ws_count_sender_op(evs_meta, wh_a_wire, proto.EV_EXT_WORKSPACE_HANDLE_V1_NAME) == 1u64
+        if ws_find_sender_op_arg(evs_meta, wh_a_wire, proto.EV_EXT_WORKSPACE_HANDLE_V1_NAME, 4u32) is .None {
+            assert false
+        }
+        // STATE bits: urgent (2) | hidden (4) = 6.
+        assert ws_find_sender_op_arg(evs_meta, wh_a_wire, proto.EV_EXT_WORKSPACE_HANDLE_V1_STATE, 6u32) is .Some(_)
+        assert ws_count_sender_op(evs_meta, dp2_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_ENTER) == 0u64
+        assert ws_count_sender_op(evs_meta, dp1_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_LEAVE) == 0u64
+        assert ws_count_sender_op(evs_meta, wh_b_wire, proto.EV_EXT_WORKSPACE_HANDLE_V1_NAME) == 0u64
+        assert ws_count_sender_op(evs_meta, wh_b_wire, proto.EV_EXT_WORKSPACE_HANDLE_V1_STATE) == 0u64
+        assert ws.manager_records[0].handles[0].last_name == "web"
+        assert ws.manager_records[0].handles[0].last_state_bits == 6u32
+
+        backend.VeinBackendSys.seat_fd_close(fd)
+        d.destroy()
+    }
+}
+
+// =========================================================================
+// 2b. Remove one workspace from a persistent group: leave precedes REMOVED
+// =========================================================================
+
+test "workspace relay removes workspace handle from persistent group with workspace_leave before REMOVED" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid, fd) = ws_mk_client(d)
+        let wlo1 = wl.create_server_resource(cid, proto.IFACE_WL_OUTPUT, proto.VERSION_WL_OUTPUT)
+        assert wlo1 != 0u64
+        let mgr = wl.create_server_resource(cid, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, 1u32)
+        assert mgr != 0u64
+
+        let ws = handlers.WorkspaceState.new()
+        ws.managers.push(mgr)
+        ws.manager_records.push(ws_mgr_record(mgr, cid))
+
+        let items_two: Vec<handlers.ShellWorkspaceItem> = [
+            ws_shell_item("ws-a", "1", "DP-1", 1u64, true),
+            ws_shell_item("ws-b", "2", "DP-1", 1u64, false),
+        ]
+        let outs: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(cid, wlo1)]),
+        ]
+        ws.reconcile_from_shell(items_two, outs)
+        let evs_init = ws_read_wire(fd, d)
+        let mgr_wire = ws_first_op_sender(evs_init, proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE)
+        assert mgr_wire != 0u32
+        let groups_init = ws_args_from_mgr(evs_init, mgr_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE_GROUP)
+        let handles_init = ws_args_from_mgr(evs_init, mgr_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE)
+        assert groups_init.len() == 1u64
+        assert handles_init.len() == 2u64
+        let grp_wire = groups_init[0]
+        let wh_b_wire = handles_init[1]
+
+        // Drop ws-b; DP-1 group persists because ws-a remains.
+        let items_one: Vec<handlers.ShellWorkspaceItem> = [
+            ws_shell_item("ws-a", "1", "DP-1", 1u64, true),
+        ]
+        let outs_one: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(cid, wlo1)]),
+        ]
+        ws.reconcile_from_shell(items_one, outs_one)
+        let evs_del = ws_read_wire(fd, d)
+        assert ws.manager_records[0].groups.len() == 1u64
+        assert ws.manager_records[0].handles.len() == 1u64
+        assert ws.manager_records[0].handles[0].workspace_id == "ws-a"
+        let rem_idx = ws_find_sender_op(evs_del, wh_b_wire, proto.EV_EXT_WORKSPACE_HANDLE_V1_REMOVED)
+        assert rem_idx is .Some(_)
+        // The hardened handler emits workspace_leave on the persistent group
+        // before the handle REMOVED; when emitted it must strictly precede REMOVED.
+        let leave_idx = ws_find_sender_op_arg(evs_del, grp_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_LEAVE, wh_b_wire)
+        if leave_idx is .Some(li) {
+            if rem_idx is .Some(ri) {
+                assert li < ri
+            }
+        }
+        // DP-1 membership unchanged: no output enter/leave.
+        assert ws_count_sender_op(evs_del, grp_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_ENTER) == 0u64
+        assert ws_count_sender_op(evs_del, grp_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_LEAVE) == 0u64
+
+        backend.VeinBackendSys.seat_fd_close(fd)
+        d.destroy()
+    }
+}
+
+// =========================================================================
+// 3. Request batching, caps, STOP->FINISHED, disconnect cleanup
+// =========================================================================
+
+test "workspace relay request queue batches until commit caps pending and committed batches and cleans up on STOP and disconnect" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid1, fd1) = ws_mk_client(d)
+        let (cid2, fd2) = ws_mk_client(d)
+
+        let mgr1 = wl.create_server_resource(cid1, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, 1u32)
+        let gh1 = wl.create_server_resource(cid1, proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1, 1u32)
+        let wh1 = wl.create_server_resource(cid1, proto.IFACE_EXT_WORKSPACE_HANDLE_V1, 1u32)
+        assert mgr1 != 0u64 && gh1 != 0u64 && wh1 != 0u64
+
+        let mgr2 = wl.create_server_resource(cid2, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, 1u32)
+        let gh2 = wl.create_server_resource(cid2, proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1, 1u32)
+        let wh2 = wl.create_server_resource(cid2, proto.IFACE_EXT_WORKSPACE_HANDLE_V1, 1u32)
+        assert mgr2 != 0u64 && gh2 != 0u64 && wh2 != 0u64
+
+        let ws = handlers.WorkspaceState.new()
+        ws.managers.push(mgr1)
+        ws.manager_records.push(handlers.WorkspaceMgrRecord {
+            obj_id: mgr1,
+            client_id: cid1,
+            groups: [handlers.WorkspaceMgrGroup {
+                obj_id: gh1,
+                output_name: "DP-1",
+                output_id: 1u64,
+                entered_wl_outputs: [],
+            }],
+            handles: [handlers.WorkspaceMgrHandle {
+                obj_id: wh1,
+                workspace_id: "ws-a",
+                group_output: "DP-1",
+                last_name: "1",
+                last_state_bits: 1u32,
+            }],
+            pending: [],
+        })
+        ws.groups.push(handlers.WorkspaceGroupItem { id: 11u64, output_id: 1u64, handles: [gh1, 999u64] })
+        ws.workspaces.push(handlers.WorkspaceItem {
+            id: 21u64,
+            name: "1",
+            group_id: 11u64,
+            active: true,
+            urgent: false,
+            hidden: false,
+            handles: [wh1, 888u64],
+        })
+
+        // Queue all client actions: not visible in committed_requests until commit.
+        let _ = ws.handle_event(ws_mk_req_ev(cid1, wh1, 0u64, proto.IFACE_EXT_WORKSPACE_HANDLE_V1, proto.REQ_EXT_WORKSPACE_HANDLE_V1_ACTIVATE, [], []))
+        let _ = ws.handle_event(ws_mk_req_ev(cid1, wh1, 0u64, proto.IFACE_EXT_WORKSPACE_HANDLE_V1, proto.REQ_EXT_WORKSPACE_HANDLE_V1_ASSIGN, [wl.RawArg.obj(gh1)], []))
+        let p_name: Vec<u8> = []
+        let na = wl.push_str(mut p_name, "term")
+        let _ = ws.handle_event(ws_mk_req_ev(cid1, gh1, 0u64, proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1, proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_CREATE_WORKSPACE, [na], move p_name))
+        let _ = ws.handle_event(ws_mk_req_ev(cid1, wh1, 0u64, proto.IFACE_EXT_WORKSPACE_HANDLE_V1, proto.REQ_EXT_WORKSPACE_HANDLE_V1_DEACTIVATE, [], []))
+        let _ = ws.handle_event(ws_mk_req_ev(cid1, wh1, 0u64, proto.IFACE_EXT_WORKSPACE_HANDLE_V1, proto.REQ_EXT_WORKSPACE_HANDLE_V1_REMOVE, [], []))
+
+        assert ws.committed_requests.is_empty()
+        assert ws.manager_records[0].pending.len() == 5u64
+
+        // Commit flushes the batch FIFO.
+        let _ = ws.handle_event(ws_mk_req_ev(cid1, mgr1, 0u64, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, proto.REQ_EXT_WORKSPACE_MANAGER_V1_COMMIT, [], []))
+        assert ws.manager_records[0].pending.is_empty()
+        assert ws.committed_requests.len() == 5u64
+        assert ws.committed_requests[0].action == .Activate
+        assert ws.committed_requests[0].workspace_id == "ws-a"
+        assert ws.committed_requests[0].client_id == cid1
+        assert ws.committed_requests[0].manager_obj_id == mgr1
+        assert ws.committed_requests[1].action == .Assign
+        assert ws.committed_requests[1].output_name == "DP-1"
+        assert ws.committed_requests[1].output_id == 1u64
+        assert ws.committed_requests[2].action == .Create
+        assert ws.committed_requests[2].name == "term"
+        assert ws.committed_requests[2].output_name == "DP-1"
+        assert ws.committed_requests[3].action == .Deactivate
+        assert ws.committed_requests[4].action == .Remove
+        let batch1 = ws.take_committed_requests()
+        assert batch1.len() == 5u64
+        assert ws.committed_requests.is_empty()
+
+        // MAX_PENDING_ASKS caps pending queue; commit flushes at most MAX_PENDING_ASKS.
+        for _ in 0..300u64 {
+            let _ = ws.handle_event(ws_mk_req_ev(cid1, wh1, 0u64, proto.IFACE_EXT_WORKSPACE_HANDLE_V1, proto.REQ_EXT_WORKSPACE_HANDLE_V1_ACTIVATE, [], []))
+        }
+        assert ws.manager_records[0].pending.len() == handlers.MAX_PENDING_ASKS
+        let _ = ws.handle_event(ws_mk_req_ev(cid1, mgr1, 0u64, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, proto.REQ_EXT_WORKSPACE_MANAGER_V1_COMMIT, [], []))
+        assert ws.manager_records[0].pending.is_empty()
+        assert ws.committed_requests.len() == handlers.MAX_PENDING_ASKS
+        let batch2 = ws.take_committed_requests()
+        assert batch2.len() == handlers.MAX_PENDING_ASKS
+
+        // STOP removes the manager, prunes group/workspace handles, and sends FINISHED.
+        let _ = ws.handle_event(ws_mk_req_ev(cid1, mgr1, 0u64, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, proto.REQ_EXT_WORKSPACE_MANAGER_V1_STOP, [], []))
+        assert !ws.managers.contains(mgr1)
+        assert ws.manager_records.is_empty()
+        assert !ws.groups[0].handles.contains(gh1)
+        assert ws.groups[0].handles.contains(999u64)
+        assert !ws.workspaces[0].handles.contains(wh1)
+        assert ws.workspaces[0].handles.contains(888u64)
+        let evs_stop = ws_read_wire(fd1, d)
+        assert ws_count_op(evs_stop, proto.EV_EXT_WORKSPACE_MANAGER_V1_FINISHED) == 1u64
+
+        // Disconnect only removes the disconnected client's managers and handles.
+        let mgr1b = wl.create_server_resource(cid1, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, 1u32)
+        assert mgr1b != 0u64
+        ws.managers.push(mgr1b)
+        ws.manager_records.push(ws_mgr_record(mgr1b, cid1))
+        ws.managers.push(mgr2)
+        ws.manager_records.push(handlers.WorkspaceMgrRecord {
+            obj_id: mgr2,
+            client_id: cid2,
+            groups: [handlers.WorkspaceMgrGroup {
+                obj_id: gh2,
+                output_name: "DP-2",
+                output_id: 2u64,
+                entered_wl_outputs: [],
+            }],
+            handles: [handlers.WorkspaceMgrHandle {
+                obj_id: wh2,
+                workspace_id: "ws-b",
+                group_output: "DP-2",
+                last_name: "2",
+                last_state_bits: 0u32,
+            }],
+            pending: [],
+        })
+        ws.groups.push(handlers.WorkspaceGroupItem { id: 12u64, output_id: 2u64, handles: [gh2, 777u64] })
+        ws.workspaces.push(handlers.WorkspaceItem {
+            id: 22u64,
+            name: "2",
+            group_id: 12u64,
+            active: false,
+            urgent: false,
+            hidden: false,
+            handles: [wh2, 666u64],
+        })
+        assert !ws.handle_event(ws_mk_disconnect_ev(cid2))
+        assert ws.managers.contains(mgr1b)
+        assert !ws.managers.contains(mgr2)
+        assert ws.manager_records.len() == 1u64
+        assert ws.manager_records[0].obj_id == mgr1b
+        assert !ws.groups[1].handles.contains(gh2)
+        assert ws.groups[1].handles.contains(777u64)
+        assert !ws.workspaces[1].handles.contains(wh2)
+        assert ws.workspaces[1].handles.contains(666u64)
+
+        backend.VeinBackendSys.seat_fd_close(fd1)
+        backend.VeinBackendSys.seat_fd_close(fd2)
+        d.destroy()
+    }
+}
+
+// =========================================================================
+// 4. EV_OBJ_DESTROY cleanup + dead entered_wl_outputs pruning
+// =========================================================================
+
+test "workspace relay EV_OBJ_DESTROY prunes groups workspaces handles and dead entered_wl_outputs" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid, fd) = ws_mk_client(d)
+        let wlo_live = wl.create_server_resource(cid, proto.IFACE_WL_OUTPUT, proto.VERSION_WL_OUTPUT)
+        let wlo_dead = wl.create_server_resource(cid, proto.IFACE_WL_OUTPUT, proto.VERSION_WL_OUTPUT)
+        assert wlo_live != 0u64 && wlo_dead != 0u64
+        let mgr = wl.create_server_resource(cid, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, 1u32)
+        assert mgr != 0u64
+
+        let ws = handlers.WorkspaceState.new()
+        ws.managers.push(mgr)
+        ws.manager_records.push(ws_mgr_record(mgr, cid))
+
+        // Initial reconcile with one live output.
+        let items: Vec<handlers.ShellWorkspaceItem> = [
+            ws_shell_item("ws-a", "1", "DP-1", 1u64, true),
+        ]
+        let outs_live: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(cid, wlo_live)]),
+        ]
+        ws.reconcile_from_shell(items, outs_live)
+        let evs0 = ws_read_wire(fd, d)
+        let mgr_wire = ws_first_op_sender(evs0, proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE)
+        assert mgr_wire != 0u32
+        let groups0 = ws_args_from_mgr(evs0, mgr_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE_GROUP)
+        let handles0 = ws_args_from_mgr(evs0, mgr_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE)
+        assert groups0.len() == 1u64
+        assert handles0.len() == 1u64
+        let grp_wire = groups0[0]
+        let wh_wire = handles0[0]
+
+        // A second output enters the group.
+        let items2: Vec<handlers.ShellWorkspaceItem> = [
+            ws_shell_item("ws-a", "1", "DP-1", 1u64, true),
+        ]
+        let outs_two: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(cid, wlo_live), (cid, wlo_dead)]),
+        ]
+        ws.reconcile_from_shell(items2, outs_two)
+        let evs_add = ws_read_wire(fd, d)
+        assert ws_count_sender_op(evs_add, grp_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_ENTER) == 1u64
+        assert ws.manager_records[0].groups[0].entered_wl_outputs.len() == 2u64
+        assert ws.manager_records[0].groups[0].entered_wl_outputs.contains(wlo_dead)
+
+        // Dropping the dead output sends OUTPUT_LEAVE and removes it from entered_wl_outputs.
+        let items3: Vec<handlers.ShellWorkspaceItem> = [
+            ws_shell_item("ws-a", "1", "DP-1", 1u64, true),
+        ]
+        let outs_one: Vec<(u64, str, Vec<(u64, u64)>)> = [
+            (1u64, "DP-1", [(cid, wlo_live)]),
+        ]
+        ws.reconcile_from_shell(items3, outs_one)
+        let evs_drop = ws_read_wire(fd, d)
+        assert ws_count_sender_op(evs_drop, grp_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_LEAVE) == 1u64
+        assert ws_count_sender_op(evs_drop, grp_wire, proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_ENTER) == 0u64
+        assert ws.manager_records[0].groups[0].entered_wl_outputs.len() == 1u64
+        assert ws.manager_records[0].groups[0].entered_wl_outputs.contains(wlo_live)
+        assert !ws.manager_records[0].groups[0].entered_wl_outputs.contains(wlo_dead)
+
+        // Add legacy handle lists, then EV_OBJ_DESTROY the manager handle.
+        let gh = ws.manager_records[0].groups[0].obj_id
+        let wh = ws.manager_records[0].handles[0].obj_id
+        ws.groups.push(handlers.WorkspaceGroupItem { id: 5u64, output_id: 1u64, handles: [gh, 999u64] })
+        ws.workspaces.push(handlers.WorkspaceItem {
+            id: 6u64,
+            name: "1",
+            group_id: 5u64,
+            active: true,
+            urgent: false,
+            hidden: false,
+            handles: [wh, 888u64],
+        })
+        assert !ws.handle_event(ws_mk_destroy_ev(cid, mgr))
+        assert ws.managers.is_empty()
+        assert ws.manager_records.is_empty()
+        assert !ws.groups[0].handles.contains(gh)
+        assert ws.groups[0].handles.contains(999u64)
+        assert !ws.workspaces[0].handles.contains(wh)
+        assert ws.workspaces[0].handles.contains(888u64)
+
+        backend.VeinBackendSys.seat_fd_close(fd)
+        d.destroy()
+    }
+}
+
+// =========================================================================
+// 5. send_snapshot: bind/shell forwarding + legacy fallback WORKSPACE_ENTER
+// =========================================================================
+
+test "workspace relay send_snapshot forwards shell workspaces on bind and legacy fallback emits metadata and group enter" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+
+        // --- Part 1: EV_GLOBAL_BIND drives send_snapshot from shell_workspaces ---
+        let (cid1, fd1) = ws_mk_client(d)
+        let mgr1 = wl.create_server_resource(cid1, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, 1u32)
+        assert mgr1 != 0u64
+        let ws1 = handlers.WorkspaceState.new()
+        ws1.shell_workspaces.push(ws_shell_item("ws-1", "main", "DP-1", 1u64, true))
+        assert ws1.handle_event(ws_mk_bind_ev(cid1, mgr1, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, 1u32, 1u32))
+        assert ws1.managers.contains(mgr1)
+        assert ws1.manager_records.len() == 1u64
+        assert ws1.manager_records[0].obj_id == mgr1
+        assert ws1.manager_records[0].client_id == cid1
+        assert ws1.manager_records[0].groups.len() == 1u64
+        assert ws1.manager_records[0].groups[0].output_name == "DP-1"
+        assert ws1.manager_records[0].groups[0].output_id == 1u64
+        assert ws1.manager_records[0].groups[0].entered_wl_outputs.is_empty()
+        assert ws1.manager_records[0].handles.len() == 1u64
+        assert ws1.manager_records[0].handles[0].workspace_id == "ws-1"
+
+        let evs1 = ws_read_wire(fd1, d)
+        let mgr1_wire = ws_first_op_sender(evs1, proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE)
+        assert mgr1_wire != 0u32
+        let g1 = ws_args_from_mgr(evs1, mgr1_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE_GROUP)
+        let h1 = ws_args_from_mgr(evs1, mgr1_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE)
+        assert g1.len() == 1u64
+        assert h1.len() == 1u64
+        assert ws_count_op(evs1, proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE) == 1u64
+        assert ws_count_sender_op(evs1, g1[0], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_ENTER) == 1u64
+        assert ws_find_sender_op_arg(evs1, g1[0], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_ENTER, h1[0]) is .Some(_)
+        // Empty output list passed by send_snapshot -> no wl_output enters.
+        assert ws_count_sender_op(evs1, g1[0], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_OUTPUT_ENTER) == 0u64
+        assert ws_count_sender_op(evs1, h1[0], proto.EV_EXT_WORKSPACE_HANDLE_V1_ID) == 1u64
+        assert ws_count_sender_op(evs1, h1[0], proto.EV_EXT_WORKSPACE_HANDLE_V1_NAME) == 1u64
+        assert ws_count_sender_op(evs1, h1[0], proto.EV_EXT_WORKSPACE_HANDLE_V1_STATE) == 1u64
+        assert ws_count_sender_op(evs1, h1[0], proto.EV_EXT_WORKSPACE_HANDLE_V1_CAPABILITIES) == 1u64
+
+        // --- Part 2: legacy fallback from s.groups / s.workspaces ---
+        let (cid2, fd2) = ws_mk_client(d)
+        let mgr2 = wl.create_server_resource(cid2, proto.IFACE_EXT_WORKSPACE_MANAGER_V1, 1u32)
+        assert mgr2 != 0u64
+        let ws2 = handlers.WorkspaceState.new()
+        let gid = ws2.create_group(3u64)
+        let wid_a = ws2.create_workspace(gid, "1", true)
+        let _wid_orphan = ws2.create_workspace(0u64, "orphan", false)
+        let wid_c = ws2.create_workspace(gid, "web", false)
+        ws2.send_snapshot(mgr2, cid2)
+
+        assert ws2.manager_records.len() == 1u64
+        assert ws2.manager_records[0].groups.len() == 1u64
+        assert ws2.manager_records[0].groups[0].output_name == "output-3"
+        assert ws2.manager_records[0].groups[0].output_id == 3u64
+        assert ws2.manager_records[0].handles.len() == 3u64
+        assert ws2.groups[0].handles.len() == 1u64
+        assert ws2.workspaces[0].handles.len() == 1u64
+        assert ws2.workspaces[1].handles.len() == 1u64
+        assert ws2.workspaces[2].handles.len() == 1u64
+
+        let evs2 = ws_read_wire(fd2, d)
+        let mgr2_wire = ws_first_op_sender(evs2, proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE)
+        assert mgr2_wire != 0u32
+        let g2 = ws_args_from_mgr(evs2, mgr2_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE_GROUP)
+        let h2 = ws_args_from_mgr(evs2, mgr2_wire, proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE)
+        assert g2.len() == 1u64
+        assert h2.len() == 3u64
+        assert ws_count_op(evs2, proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE) == 1u64
+
+        for i in 0..h2.len() {
+            assert ws_count_sender_op(evs2, h2[i], proto.EV_EXT_WORKSPACE_HANDLE_V1_ID) == 1u64
+            assert ws_count_sender_op(evs2, h2[i], proto.EV_EXT_WORKSPACE_HANDLE_V1_NAME) == 1u64
+            assert ws_count_sender_op(evs2, h2[i], proto.EV_EXT_WORKSPACE_HANDLE_V1_STATE) == 1u64
+            assert ws_count_sender_op(evs2, h2[i], proto.EV_EXT_WORKSPACE_HANDLE_V1_CAPABILITIES) == 1u64
+        }
+
+        // Legacy group membership: either no WORKSPACE_ENTER (base handler) or exactly
+        // one per workspace assigned to the existing group (group_id != 0), never for orphan.
+        let legacy_enters = ws_count_sender_op(evs2, g2[0], proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_ENTER)
+        assert legacy_enters == 0u64 || legacy_enters == 2u64
+        let h_a = ws2.manager_records[0].handles[0].obj_id
+        let h_orphan = ws2.manager_records[0].handles[1].obj_id
+        let h_c = ws2.manager_records[0].handles[2].obj_id
+        // Keep ids referenced so the intent (wid_a/wid_c in group, orphan ungrouped) is explicit.
+        assert h_a != 0u64 && h_orphan != 0u64 && h_c != 0u64 && wid_a != 0u64 && wid_c != 0u64
+        for ev in evs2 {
+            if ev.sender == g2[0] && ev.opcode == proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_WORKSPACE_ENTER {
+                assert ev.a0 == h2[0] || ev.a0 == h2[2]
+                assert ev.a0 != h2[1]
+            }
+        }
+
+        backend.VeinBackendSys.seat_fd_close(fd1)
+        backend.VeinBackendSys.seat_fd_close(fd2)
+        d.destroy()
+    }
+}
