@@ -3,6 +3,11 @@ namespace artery
 
 pub const VERSION: str = "0.13.0"
 
+/// Largest `--exit-after` value whose millisecond conversion (`limit_s * 1000`) cannot overflow `u64`.
+pub const MAX_EXIT_AFTER_SECS: u64 = 18_446_744_073_709_551u64
+/// Largest `VIEWPORT_OUTPUT_REVERT_SECS` accepted before converting to milliseconds.
+pub const MAX_OUTPUT_REVERT_SECS: f64 = 1_000_000_000.0
+
 /// Single source of truth for compositor CLI options (feeds --help & unknown-flag validation).
 pub struct CliOpt {
     pub flag: str
@@ -71,6 +76,7 @@ pub struct LaunchOptions {
     pub url_span: bool = false
     pub watch_shell: bool = false
     pub watch_config: bool = false
+    pub background_terminal: Option<str> = .None
     pub wallpaper: Option<str> = .None
     pub wallpaper_mode: Option<str> = .None
     pub socket_path: Option<str> = .None
@@ -165,16 +171,17 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
             }
             "--config" | "-c" => opts.config_path = val
             "--layout" => opts.layout = val
-            "--renderer" => opts.renderer = val
+            "--renderer" => return .Err("--renderer is not supported by this build (renderer selection is automatic)"),
             "--pixel-format" => opts.pixel_format = val
-            "--gpu" => opts.gpu = val
+            "--gpu" => return .Err("--gpu is not supported by this build (no GPU selector)"),
             "--cross-gpu" => opts.cross_gpu = val
             "--shell-backend" => opts.shell_backend = val
             "--no-shell" => opts.no_shell = true
             "--url" => opts.url = val
-            "--url-span" => opts.url_span = true
+            "--url-span" => return .Err("--url-span is not supported by this build"),
             "--watch-shell" => opts.watch_shell = true
             "--watch-config" => opts.watch_config = true
+            "--background-terminal" => opts.background_terminal = .Some(val ?? ""),
             "--wallpaper" => opts.wallpaper = val
             "--wallpaper-mode" => opts.wallpaper_mode = val
             "--socket" => opts.socket_path = val
@@ -182,6 +189,9 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
                 let s = val ?? "0"
                 let secs = std.num.parse_u64(s) catch {
                     std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid --exit-after: $s")
+                }
+                if secs > MAX_EXIT_AFTER_SECS {
+                    return .Err("--exit-after out of range (max $MAX_EXIT_AFTER_SECS): $s")
                 }
                 opts.exit_after_secs = .Some(secs)
             }
@@ -194,7 +204,6 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
             }
             "--debug" => opts.log_level = .Debug
             "--trace" => opts.log_level = .Trace
-            "--background-terminal" => {}
             "--version" => {}
             _ => {}
         }
@@ -247,10 +256,21 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     // Raise soft RLIMIT_NOFILE early so multi-client DMA-BUF/syncobj sessions never hit the 1024 default.
     let _ = artery.sys.ArterySys.raise_nofile(65536u32)
 
-    if opts.cross_gpu is .Some(cg) {
-        if artery.state.multigpu.parse_cross_gpu(cg) is .Err(e) {
-            std.sys.Stdio.eprintln("artery: $e")
-            return 2
+    if opts.background_terminal is .Some(_) {
+        std.sys.Stdio.eprintln("artery: --background-terminal is not supported by this build")
+        return 2
+    }
+    if opts.log_level != .Info {
+        let lvl_name = match opts.log_level {
+            .Info => "info"
+            .Debug => "debug"
+            .Trace => "trace"
+        }
+        artery.sys.log_err("artery: log level $lvl_name")
+        if opts.log_level == .Trace {
+            let _ = artery.sys.ArterySys.setenv(c"VIEWPORT_LOG", c"trace")
+        } else {
+            let _ = artery.sys.ArterySys.setenv(c"VIEWPORT_LOG", c"debug")
         }
     }
 
@@ -279,9 +299,28 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     let state = artery.state.ArteryState.new(opts.width, opts.height)
     state.config_path = cfg_path.clone()
     artery.apply.config.apply_config(mut state, cfg)
+    if opts.wallpaper is .Some(wp) {
+        state.config.wallpaper = .Some(wp.clone())
+    }
+    if opts.wallpaper_mode is .Some(wm) {
+        state.config.wallpaper_mode = .Some(wm.clone())
+    }
+    if opts.cross_gpu is .Some(cg) {
+        match artery.state.multigpu.parse_cross_gpu(cg) {
+            .Ok(mode) => { state.multigpu.mode = mode }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("artery: $e")
+                return 2
+            }
+        }
+    }
     if std.sys.Env.var("VIEWPORT_OUTPUT_REVERT_SECS") is .Some(rs) {
         let secs = std.num.parse_f64(rs) catch { std.Malformed { .. } => 0.0 }
-        if secs > 0.0 && !secs.is_nan() {
+        if secs > 0.0
+            && !secs.is_nan()
+            && !secs.is_infinite()
+            && secs <= MAX_OUTPUT_REVERT_SECS
+        {
             state.outputs.revert_ms = (secs * 1000.0).round().to_u64()
         }
     }
@@ -487,8 +526,8 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
     let start_ns = artery.sys.ArterySys.monotonic_ns()
     let start_ms = start_ns / 1_000_000
-    rt.shell_rate_verbose = std.sys.Env.var("VIEWPORT_SHELL_RATE").is_some()
-    rt.drm_trace = std.sys.Env.var("VIEWPORT_DRM_TRACE").is_some()
+    rt.shell_rate_verbose = std.sys.Env.var("VIEWPORT_SHELL_RATE").is_some() || opts.log_level != .Info
+    rt.drm_trace = std.sys.Env.var("VIEWPORT_DRM_TRACE").is_some() || opts.log_level == .Trace
     rt.shell_rate_mark_ns = start_ns
     let last_vblank_ms: u64 = start_ms
     let last_status_ms: u64 = 0u64
