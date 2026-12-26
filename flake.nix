@@ -7,7 +7,7 @@
   };
 
   outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachDefaultSystem (system:
+    flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
       let
         pkgs = import nixpkgs { inherit system; };
 
@@ -89,21 +89,35 @@
         cefArchiveName = pkgs.lib.removeSuffix ".tar.bz2"
           (builtins.baseNameOf pkgs.cef-binary.src.url);
 
+        # CEF's archive.json is metadata consumed by the CEF loader: `name` is the
+        # upstream archive name and `sha1` is meant to identify that archive.
+        # cefDistribution is a flattened, rewritten tree in the Nix store rather
+        # than the original tarball, so a digest of the upstream archive does not
+        # describe this output. We therefore keep the schema-required 40-hex
+        # `sha1` field zeroed (matching nixpkgs' cef-binary packaging) instead of
+        # miscomputing it over a different artifact.
         cefDistribution = pkgs.runCommand "cef-flat-${pkgs.cef-binary.version}" { } ''
+          set -euo pipefail
           mkdir -p $out
+          shopt -s nullglob
           for entry in ${pkgs.cef-binary}/Release/* ${pkgs.cef-binary}/Resources/*; do
-            ln -s "$entry" "$out/$(basename "$entry")"
+            base="$(basename "$entry")"
+            if [ -e "$out/$base" ] || [ -L "$out/$base" ]; then
+              echo "cefDistribution: basename collision for '$base' from '$entry'" >&2
+              exit 1
+            fi
+            ln -s "$entry" "$out/$base"
           done
           for entry in include libcef_dll cmake; do
             ln -s ${pkgs.cef-binary}/$entry $out/$entry
           done
           cp ${pkgs.cef-binary}/CMakeLists.txt ${pkgs.cef-binary}/CREDITS.html $out/
           cat > $out/archive.json <<'JSON'
-          {
-            "type": "minimal",
-            "name": "${cefArchiveName}",
-            "sha1": "0000000000000000000000000000000000000000"
-          }
+          ${builtins.toJSON {
+            type = "minimal";
+            name = cefArchiveName;
+            sha1 = "0000000000000000000000000000000000000000";
+          }}
           JSON
         '';
 
@@ -140,14 +154,19 @@
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = arteryCLibs;
         } ''
+          set -euo pipefail
           mkdir -p $out
           cflags=""
           ldflags=""
           for pkg in wayland-server libdrm gbm egl glesv2 vulkan libseat libudev libinput xkbcommon xcb xcb-icccm xcb-ewmh xcb-xfixes xcb-composite xcb-render xcb-res dbus-1 libpipewire-0.3 gtk4 webkitgtk-6.0 glib-2.0 gobject-2.0; do
-            c="$(pkg-config --cflags "$pkg" 2>/dev/null || true)"
-            l="$(pkg-config --libs-only-L "$pkg" 2>/dev/null || true)"
-            [ -n "$c" ] && cflags="$cflags $c"
-            [ -n "$l" ] && ldflags="$ldflags $l"
+            if ! pkg-config --exists "$pkg"; then
+              echo "arteryCFlags: required pkg-config package '$pkg' not found" >&2
+              exit 1
+            fi
+            c="$(pkg-config --cflags "$pkg")"
+            l="$(pkg-config --libs-only-L "$pkg")"
+            if [ -n "$c" ]; then cflags="$cflags $c"; fi
+            if [ -n "$l" ]; then ldflags="$ldflags $l"; fi
           done
           printf '%s' "$cflags" > $out/cflags
           printf '%s' "$ldflags" > $out/ldflags
@@ -249,7 +268,9 @@
           hash = "sha256-LKzx5iMjU1Lq6JYbFE41nig5EGx1qQXlvPa0In381O4=";
         };
 
-        bloodToolchain = pkgs.stdenv.mkDerivation {
+        bloodToolchain = assert pkgs.lib.assertMsg (system == "x86_64-linux")
+          "bloodToolchain only supports x86_64-linux: the blood-0.0.21 release archive is an x86_64 ELF";
+        pkgs.stdenv.mkDerivation {
           pname = "blood";
           version = "0.0.21";
           src = pkgs.fetchurl {
@@ -371,8 +392,8 @@
             done
             for h in portal-frontend tray-item mpris-player inhibit-holder notification-sender; do
               cat > "$out/bin/$h" <<EOF
-#!/bin/sh
-exec "\$(dirname "\$0")/artery-test-helpers" --helper $h "\$@"
+#!${pkgs.runtimeShell}
+exec "\$(dirname "\$0")/artery-test-helpers" --helper "$h" "\$@"
 EOF
               chmod 755 "$out/bin/$h"
             done
@@ -432,7 +453,7 @@ EOF
               cp ${viewportAssets}/docs/viewport.1 $out/share/man/man1/viewport.1
 
               wrapProgram $out/bin/artery \
-                --set VIEWPORT_SHELL_BACKEND ${shellBackend} \
+                --set VIEWPORT_SHELL_BACKEND ${pkgs.lib.escapeShellArg shellBackend} \
                 --set-default XKB_CONFIG_ROOT ${pkgs.xkeyboard_config}/share/X11/xkb \
                 --prefix LD_LIBRARY_PATH : ${runtimeLibraryPath}
             '' + pkgs.lib.optionalString (shellBackend == "webkitgtk") ''
