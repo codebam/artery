@@ -250,6 +250,7 @@ pub struct ArteryRuntime {
     pub shell_ipc_socket: str = ""
     pub shell_runtime_dir: str = ""
     pub shell_surface_id: u64 = 0
+    pub shell_client_id: u64 = 0
     pub shell_toplevel_obj_id: u64 = 0
     pub shell_xdg_surface_obj_id: u64 = 0
     pub shell_cfg_w: i32 = 0
@@ -278,7 +279,9 @@ pub struct ArteryRuntime {
     pub wl_outputs: Vec<(u64, u64)> = []
     pub wl_output_clients: Map<u64, u64> = Map.new()
     pub xdg_outputs: Vec<(u64, u64)> = []
+    pub xdg_output_clients: Map<u64, u64> = Map.new()
     pub wl_seats: Vec<u64> = []
+    pub wl_seat_clients: Map<u64, u64> = Map.new()
     pub wl_keyboards: Vec<u64> = []
     pub wl_pointers: Vec<u64> = []
     pub wl_touches: Vec<u64> = []
@@ -6789,10 +6792,12 @@ pub fn ArteryRuntime.spawn_shell_if_configured(
     rt.shell_ipc_socket = ipc_socket.clone()
     rt.shell_runtime_dir = runtime_dir.clone()
     rt.shell_surface_id = 0u64
+    rt.shell_client_id = 0u64
     rt.shell_toplevel_obj_id = 0u64
     rt.shell_xdg_surface_obj_id = 0u64
     rt.shell_cfg_w = 0i32
     rt.shell_cfg_h = 0i32
+    state.overlays = []
     state.shell.next_restart_ms = 0u64
     if state.lock_power.locked && state.lock_power.lock_owned_by_shell {
         state.lock_power.lock_drawn_frames = 0u64
@@ -6816,6 +6821,28 @@ pub fn ArteryRuntime.spawn_shell_if_configured(
     }
     artery.sys.log_err("failed to spawn shell $shell_bin (errno ${0 - rc})")
     false
+}
+
+/// Terminate and fully reap a partially-started Xwayland child so startup failure
+/// never leaves a zombie behind.
+priv fn reap_xwayland_child(pid: i32) needs { vein.xwayland.VeinXwaylandSys } {
+    if pid <= 0i32 {
+        return
+    }
+    let status: i32 = 0i32
+    let _ = vein.xwayland.VeinXwaylandSys.kill(pid, 15i32)
+    let reaped = for _ in 0..20 {
+        let r = vein.xwayland.VeinXwaylandSys.waitpid(pid, 1i32, mut status)
+        if r != 0i32 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !reaped {
+        let _ = vein.xwayland.VeinXwaylandSys.kill(pid, 9i32)
+        let _ = vein.xwayland.VeinXwaylandSys.waitpid(pid, 0i32, mut status)
+    }
 }
 
 pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, vein.loop.VeinLoopSys, artery.sys.ArterySys, std.sys.Env } {
@@ -6870,15 +6897,17 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
         return
     }
     let client_id = rt.display.create_client_fd(wl_parent, vein.wl.CAP_DEFAULT | vein.wl.CAP_XWAYLAND)
-    rt.xw.xw_client_id = client_id
-    rt.handlers.selection.xw_client_id = client_id
     if client_id == 0u64 {
         vein.xwayland.VeinXwaylandSys.close_fd(wm_parent)
         vein.xwayland.VeinXwaylandSys.close_fd(wl_parent)
         vein.xwayland.VeinXwaylandSys.close_fd(disp_read)
-        let _ = vein.xwayland.VeinXwaylandSys.kill(pid, 15i32)
+        rt.xw.xw_client_id = 0u64
+        rt.handlers.selection.xw_client_id = 0u64
+        reap_xwayland_child(pid)
         return
     }
+    rt.xw.xw_client_id = client_id
+    rt.handlers.selection.xw_client_id = client_id
 
     // Pump Wayland display while waiting for Xwayland -displayfd so it never deadlocks!
     let dbuf: Vec<u8> = std.Vec.filled(32u64, 0u8)
@@ -6892,6 +6921,7 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
             let ev = evs[ei]
             if ev.raw.kind == vein.wl.EV_GLOBAL_BIND && ev.raw.iface_idx == vein.proto.IFACE_WL_OUTPUT {
                 let oid = vein.VeinSys.wl_obj_output_id(ev.raw.obj_id)
+                rt.wl_output_clients.insert(ev.raw.obj_id, ev.raw.client_id)
                 if oid != 0u64 {
                     rt.wl_outputs.push((ev.raw.obj_id, oid))
                 } else {
@@ -6902,6 +6932,7 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
             }
             if ev.raw.kind == vein.wl.EV_GLOBAL_BIND && ev.raw.iface_idx == vein.proto.IFACE_WL_SEAT {
                 rt.wl_seats.push(ev.raw.obj_id)
+                rt.wl_seat_clients.insert(ev.raw.obj_id, ev.raw.client_id)
                 continue
             }
             if ev.raw.kind == vein.wl.EV_REQUEST && ev.raw.iface_idx == vein.proto.IFACE_WL_SEAT {
@@ -6920,6 +6951,7 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
             if ev.raw.kind == vein.wl.EV_REQUEST && ev.raw.iface_idx == vein.proto.IFACE_ZXDG_OUTPUT_MANAGER_V1 && ev.raw.opcode == vein.proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT {
                 if ev.raw.new_obj_id != 0u64 {
                     rt.xdg_outputs.push((ev.raw.new_obj_id, ev.raw.args[1].obj_id))
+                    rt.xdg_output_clients.insert(ev.raw.new_obj_id, ev.raw.client_id)
                     rt.send_xdg_output_info_scaled(ev.raw.new_obj_id)
                 }
             }
@@ -6940,23 +6972,33 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
     vein.xwayland.VeinXwaylandSys.close_fd(disp_read)
     if got_n <= 0i32 {
         vein.xwayland.VeinXwaylandSys.close_fd(wm_parent)
-        let _ = vein.xwayland.VeinXwaylandSys.kill(pid, 15i32)
+        rt.xw.xw_client_id = 0u64
+        rt.handlers.selection.xw_client_id = 0u64
+        reap_xwayland_child(pid)
         return
     }
     let len = std.num.max(got_n.to_i64(), 0i64).to_u64()
     let display_num = std.text.from_utf8_slice(dbuf.view_of()[0..len]) ?? "0"
     let disp_name = ":$display_num"
+    let x11_conn = vein.xwayland.X11Wm.connect_with_xsettings(wm_parent, rt.xw.client_scale, rt.xw.publish_xsettings)
+    if x11_conn is .None {
+        if wm_parent >= 0i32 {
+            vein.xwayland.VeinXwaylandSys.close_fd(wm_parent)
+        }
+        rt.xw.xw_client_id = 0u64
+        rt.handlers.selection.xw_client_id = 0u64
+        reap_xwayland_child(pid)
+        artery.sys.log_err("Xwayland WM connect failed; aborting startup")
+        return
+    }
+    if x11_conn is .Some(wm_in) {
+        let wm = wm_in.clone()
+        wm.auto_focus_on_map = !rt.xw.has_no_focus_rule
+        rt.x11wm = .Some(move wm)
+    }
     let _ = provide { std.mem.Arena } {
         let cd = std.ffi.CStr.from_str(disp_name) catch { std.Malformed { .. } => c"" }
         artery.sys.ArterySys.setenv(c"DISPLAY", cd)
-    }
-    rt.x11wm = vein.xwayland.X11Wm.connect_with_xsettings(wm_parent, rt.xw.client_scale, rt.xw.publish_xsettings)
-    if rt.x11wm.is_some() {
-        let taken = std.mem.replace(mut rt.x11wm, .None)
-        if taken is .Some(wm) {
-            wm.auto_focus_on_map = !rt.xw.has_no_focus_rule
-            rt.x11wm = .Some(move wm)
-        }
     }
     if wm_parent >= 0 {
         rt.xwayland_tok = rt.event_loop.register_fd(wm_parent, vein.loop.MASK_IN) catch {
@@ -7322,6 +7364,7 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
         if is_shell_win {
             let newly_bound = rt.shell_surface_id != surf_id
             rt.shell_surface_id = surf_id
+            rt.shell_client_id = rt.surface_client_id(surf_id)
             rt.shell_toplevel_obj_id = tl_obj_id
             rt.shell_xdg_surface_obj_id = tl_xdg_surface_id
             let sw = rt.fb_width.to_i32()
@@ -8870,6 +8913,18 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 if rt.wl_output_clients.get_cloned(k) == .Some(r.client_id) { dead_outs.push(k) }
             }
             for do_id in dead_outs { let _ = rt.wl_output_clients.remove(do_id) }
+            rt.wl_seats.retain { sid => rt.wl_seat_clients.get_cloned(sid) != .Some(r.client_id) && vein.VeinSys.wl_obj_client(sid) != r.client_id && vein.VeinSys.wl_obj_client(sid) != 0u64 }
+            let dead_seats: Vec<u64> = []
+            for k in rt.wl_seat_clients.keys_view() {
+                if rt.wl_seat_clients.get_cloned(k) == .Some(r.client_id) { dead_seats.push(k) }
+            }
+            for ds in dead_seats { let _ = rt.wl_seat_clients.remove(ds) }
+            rt.xdg_outputs.retain { pair => rt.xdg_output_clients.get_cloned(pair.0) != .Some(r.client_id) && vein.VeinSys.wl_obj_client(pair.0) != r.client_id && vein.VeinSys.wl_obj_client(pair.0) != 0u64 }
+            let dead_xdg: Vec<u64> = []
+            for k in rt.xdg_output_clients.keys_view() {
+                if rt.xdg_output_clients.get_cloned(k) == .Some(r.client_id) { dead_xdg.push(k) }
+            }
+            for dx in dead_xdg { let _ = rt.xdg_output_clients.remove(dx) }
             // Destroy any per-virtual-keyboard XKB states owned by disconnecting client
             // and restore the seat (or next remaining sibling vkb) keymap once.
             let need_restore_vkb = false
@@ -8885,6 +8940,12 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             if rt.pointer_wl_surface != 0u64 && rt.surface_client_id(rt.pointer_wl_surface) == r.client_id {
                 rt.pointer_wl_surface = 0u64
             }
+            if r.client_id != 0u64 && rt.cursor_surface_id != 0u64
+                && (rt.surface_client_id(rt.cursor_surface_id) == r.client_id || vein.VeinSys.wl_obj_client(rt.cursor_surface_id) == r.client_id) {
+                rt.cursor_surface_id = 0u64
+                rt.cursor_hot_x = 0i32
+                rt.cursor_hot_y = 0i32
+            }
             if rt.focused_wl_surface != 0u64 && rt.surface_client_id(rt.focused_wl_surface) == r.client_id {
                 rt.focused_wl_surface = 0u64
                 if state.focused_view_id > 0u32 {
@@ -8897,12 +8958,15 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                     }
                 }
             }
-            if rt.shell_surface_id != 0u64 && rt.surface_client_id(rt.shell_surface_id) == r.client_id {
+            if (rt.shell_surface_id != 0u64 && rt.surface_client_id(rt.shell_surface_id) == r.client_id)
+                || (rt.shell_client_id != 0u64 && rt.shell_client_id == r.client_id) {
                 rt.shell_surface_id = 0u64
+                rt.shell_client_id = 0u64
                 rt.shell_toplevel_obj_id = 0u64
                 rt.shell_xdg_surface_obj_id = 0u64
                 rt.shell_cfg_w = 0i32
                 rt.shell_cfg_h = 0i32
+                state.overlays = []
                 if state.lock_power.locked && state.lock_power.lock_owned_by_shell {
                     state.lock_power.lock_drawn_frames = 0u64
                     rt.handlers.session_lock.builtin_drawing = false
@@ -8953,6 +9017,12 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             } else if r.iface_idx == vein.proto.IFACE_WL_TOUCH {
                 rt.wl_touches.retain { tid => tid != r.obj_id }
                 let _ = rt.touch_clients.remove(r.obj_id)
+            } else if r.iface_idx == vein.proto.IFACE_WL_SEAT {
+                rt.wl_seats.retain { sid => sid != r.obj_id }
+                let _ = rt.wl_seat_clients.remove(r.obj_id)
+            } else if r.iface_idx == vein.proto.IFACE_ZXDG_OUTPUT_V1 {
+                rt.xdg_outputs.retain { pair => pair.0 != r.obj_id }
+                let _ = rt.xdg_output_clients.remove(r.obj_id)
             } else if r.iface_idx == vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1 {
                 rt.remove_vkb_keymap(r.obj_id)
             }
@@ -8970,10 +9040,12 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             if r.iface_idx == vein.proto.IFACE_WL_SURFACE {
                 if rt.shell_surface_id == r.obj_id {
                     rt.shell_surface_id = 0u64
+                    rt.shell_client_id = 0u64
                     rt.shell_toplevel_obj_id = 0u64
                     rt.shell_xdg_surface_obj_id = 0u64
                     rt.shell_cfg_w = 0i32
                     rt.shell_cfg_h = 0i32
+                    state.overlays = []
                     if state.lock_power.locked && state.lock_power.lock_owned_by_shell {
                         state.lock_power.lock_drawn_frames = 0u64
                         rt.handlers.session_lock.builtin_drawing = false
@@ -8984,6 +9056,11 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 }
                 if rt.focused_wl_surface == r.obj_id {
                     rt.focused_wl_surface = 0u64
+                }
+                if rt.cursor_surface_id == r.obj_id {
+                    rt.cursor_surface_id = 0u64
+                    rt.cursor_hot_x = 0i32
+                    rt.cursor_hot_y = 0i32
                 }
                 for pi in 0..rt.wl_pointers.len() {
                     let pid = rt.wl_pointers[pi]
@@ -9041,6 +9118,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             }
             if r.iface_idx == vein.proto.IFACE_WL_SEAT {
                 rt.wl_seats.push(r.obj_id)
+                rt.wl_seat_clients.insert(r.obj_id, r.client_id)
                 continue
             }
             if r.iface_idx == vein.proto.IFACE_WP_PRESENTATION {
@@ -9161,6 +9239,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 if r.new_obj_id != 0u64 {
                     if rt.reject_short_wire_args(r, 2u64) { continue }
                     rt.xdg_outputs.push((r.new_obj_id, r.args[1].obj_id))
+                    rt.xdg_output_clients.insert(r.new_obj_id, r.client_id)
                     // Non-XWayland clients go straight to output_mgmt so hotplug/reconfig stay live.
                     if r.client_id != rt.xw.xw_client_id || rt.xw.xw_client_id == 0u64 {
                         let _ = rt.handlers.output_mgmt.handle_event(ev, mut rt.space)
@@ -9612,7 +9691,11 @@ pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.sta
         if link_idx is .Some(li) {
             vid = rt.x11_links[li].view_id
             if state.views.find_index(vid) is .Some(vidx) {
-                if resolved_surf != 0u64 && state.views.items[vidx].surface_id == 0u64 {
+                if resolved_surf != 0u64 && state.views.items[vidx].surface_id != resolved_surf {
+                    let old_surf = state.views.items[vidx].surface_id
+                    if old_surf != 0u64 && state.views.by_surface.get_cloned(old_surf) == .Some(vid) {
+                        let _ = state.views.by_surface.remove(old_surf)
+                    }
                     state.views.items[vidx].surface_id = resolved_surf
                     state.views.by_surface.insert(resolved_surf, vid)
                     let tree_hdr = rt.surface_tree_is_hdr(resolved_surf)
@@ -9768,7 +9851,7 @@ pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.sta
     for li in 0..rt.x11_links.len() {
         let xid = rt.x11_links[li].x11_win
         let alive = for wi in 0..snapshot_wins.len() {
-            if snapshot_wins[wi].x11_win == xid && snapshot_wins[wi].mapped {
+            if snapshot_wins[wi].x11_win == xid && snapshot_wins[wi].mapped && !snapshot_wins[wi].override_redirect {
                 break true
             }
         } else {
@@ -11829,7 +11912,7 @@ priv fn ArteryRuntime.drain_foreign_toplevel_actions(
     mut rt: ArteryRuntime,
     mut state: artery.state.ArteryState,
     _now_ms: u64,
-) needs { vein.VeinSys, artery.sys.ArterySys } {
+) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     let acts = rt.handlers.foreign_toplevel.take_pending_actions()
     if acts.is_empty() {
         return
@@ -11839,6 +11922,7 @@ priv fn ArteryRuntime.drain_foreign_toplevel_actions(
         let act = acts[ai]
         let vid: u32 = 0u32
         let surf_id: u64 = 0u64
+        let x11_win: u32 = 0u32
         for li in 0..rt.links.len() {
             if rt.links[li].wl_win_id == act.window_id {
                 vid = rt.links[li].view_id
@@ -11851,6 +11935,7 @@ priv fn ArteryRuntime.drain_foreign_toplevel_actions(
             for xi in 0..rt.x11_links.len() {
                 if rt.x11_links[xi].x11_win == maybe_xwin {
                     vid = rt.x11_links[xi].view_id
+                    x11_win = maybe_xwin
                     break
                 }
             }
@@ -11860,16 +11945,37 @@ priv fn ArteryRuntime.drain_foreign_toplevel_actions(
             .Activate => {
                 if !locked_any {
                     if state.views.find_index(vid) is .Some(vidx) {
-                        state.views.items[vidx].minimized = false
-                        state.focused_view_id = vid
-                        state.raise_view(vid)
-                        if surf_id != 0u64 {
-                            rt.focus_wl_surface(surf_id)
-                            rt.refresh_pointer_constraints(mut state)
+                        let v_mapped = state.views.items[vidx].mapped
+                        let v_visible = state.views.items[vidx].visible
+                        if v_mapped && v_visible {
+                            let v_is_x11 = state.views.items[vidx].is_x11
+                            let v_x11_win = if state.views.items[vidx].x11_win != 0u32 { state.views.items[vidx].x11_win } else { x11_win }
+                            let v_surf = if surf_id != 0u64 { surf_id } else { state.views.items[vidx].surface_id }
+                            state.views.items[vidx].minimized = false
+                            state.focused_view_id = vid
+                            state.raise_view(vid)
+                            if v_is_x11 && v_x11_win != 0u32 {
+                                state.input.keyboard_focus = .X11 { window_id: v_x11_win, view_id: vid }
+                                if rt.x11wm.is_some() {
+                                    let taken = rt.x11wm.clone()
+                                    rt.x11wm = .None
+                                    if taken is .Some(wm_in) {
+                                        let wm = wm_in.clone()
+                                        wm.set_focus(vein.xwayland.FocusTarget.X11 { window: v_x11_win }, 0u32)
+                                        rt.x11wm = .Some(move wm)
+                                    }
+                                }
+                            } else if v_surf != 0u64 {
+                                state.input.keyboard_focus = .Wayland { surface_id: v_surf, view_id: vid }
+                            }
+                            if v_surf != 0u64 {
+                                rt.focus_wl_surface(v_surf)
+                                rt.refresh_pointer_constraints(mut state)
+                            }
+                            state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.minimized.set\",\"args\":[\"$vid\",\"0\"]}", false)
+                            state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$vid}", false)
+                            state.needs_render = true
                         }
-                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.minimized.set\",\"args\":[\"$vid\",\"0\"]}", false)
-                        state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$vid}", false)
-                        state.needs_render = true
                     }
                 }
             }
@@ -11879,16 +11985,36 @@ priv fn ArteryRuntime.drain_foreign_toplevel_actions(
                 }
             }
             .SetMaximized => {
-                if state.views.find_index(vid) is .Some(vidx) {
-                    state.views.items[vidx].maximized = true
+                if state.views.find_index(vid) is .Some(idx) {
+                    let prev_flags = artery.handlers.policy.NetWmStateFlags {
+                        fullscreen: state.views.items[idx].fullscreen,
+                        maximized: state.views.items[idx].maximized,
+                        hidden: state.views.items[idx].minimized,
+                    }
+                    let next_flags = artery.handlers.policy.NetWmStateFlags {
+                        fullscreen: prev_flags.fullscreen,
+                        maximized: true,
+                        hidden: prev_flags.hidden,
+                    }
+                    artery.handlers.policy.on_x11_net_wm_state(mut state, vid, prev_flags, next_flags)
                     state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.maximized.set\",\"args\":[\"$vid\",\"1\"]}", false)
                     rt.configures_dirty = true
                     state.needs_render = true
                 }
             }
             .UnsetMaximized => {
-                if state.views.find_index(vid) is .Some(vidx) {
-                    state.views.items[vidx].maximized = false
+                if state.views.find_index(vid) is .Some(idx) {
+                    let prev_flags = artery.handlers.policy.NetWmStateFlags {
+                        fullscreen: state.views.items[idx].fullscreen,
+                        maximized: state.views.items[idx].maximized,
+                        hidden: state.views.items[idx].minimized,
+                    }
+                    let next_flags = artery.handlers.policy.NetWmStateFlags {
+                        fullscreen: prev_flags.fullscreen,
+                        maximized: false,
+                        hidden: prev_flags.hidden,
+                    }
+                    artery.handlers.policy.on_x11_net_wm_state(mut state, vid, prev_flags, next_flags)
                     state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.maximized.set\",\"args\":[\"$vid\",\"0\"]}", false)
                     rt.configures_dirty = true
                     state.needs_render = true
