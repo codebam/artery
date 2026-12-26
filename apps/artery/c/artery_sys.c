@@ -2545,8 +2545,7 @@ static size_t collect_app_dirs(char dirs[16][512]) {
     return n;
 }
 
-#define DESKTOP_SEEN_MAX 128u
-#define DESKTOP_SEEN_SLOTS 256u
+#define DESKTOP_SEEN_INIT_SLOTS 256u
 #define DESKTOP_ICON_URL_CAP 24576u
 
 static uint32_t desktop_name_hash(const char *s) {
@@ -2558,42 +2557,60 @@ static uint32_t desktop_name_hash(const char *s) {
     return h;
 }
 
-static int desktop_seen_contains(
-    const char seen[DESKTOP_SEEN_MAX][128],
-    const int *slots,
-    size_t nseen,
-    const char *name
-) {
-    if (nseen == 0u) return 0;
-    const uint32_t mask = DESKTOP_SEEN_SLOTS - 1u;
-    const uint32_t h = desktop_name_hash(name) & mask;
-    for (size_t probe = 0; probe < DESKTOP_SEEN_SLOTS; probe++) {
-        const int idx = slots[(h + (uint32_t)probe) & mask];
-        if (idx < 0) return 0;
-        if (strcmp(seen[idx], name) == 0) return 1;
+typedef struct {
+    char **slots;   /* open-addressing table of heap-allocated full names; NULL = empty */
+    size_t cap;     /* number of slots (power of two) */
+    size_t nseen;   /* number of stored names */
+} desktop_seen_set;
+
+static int desktop_seen_contains(const desktop_seen_set *set, const char *name) {
+    if (set->nseen == 0u || set->cap == 0u) return 0;
+    const size_t mask = set->cap - 1u;
+    const size_t h = (size_t)desktop_name_hash(name) & mask;
+    for (size_t probe = 0; probe < set->cap; probe++) {
+        const char *entry = set->slots[(h + probe) & mask];
+        if (!entry) return 0;
+        if (strcmp(entry, name) == 0) return 1;
     }
     return 0;
 }
 
-static void desktop_seen_insert(
-    char seen[DESKTOP_SEEN_MAX][128],
-    int *slots,
-    size_t *nseen,
-    const char *name
-) {
-    if (*nseen >= DESKTOP_SEEN_MAX) return;
-    const uint32_t mask = DESKTOP_SEEN_SLOTS - 1u;
-    const uint32_t h = desktop_name_hash(name) & mask;
-    for (size_t probe = 0; probe < DESKTOP_SEEN_SLOTS; probe++) {
-        const uint32_t slot = (h + (uint32_t)probe) & mask;
-        if (slots[slot] < 0) {
-            const size_t idx = *nseen;
-            snprintf(seen[idx], 128, "%s", name);
-            slots[slot] = (int)idx;
-            *nseen = idx + 1u;
-            return;
-        }
+static int desktop_seen_grow(desktop_seen_set *set) {
+    const size_t new_cap = set->cap ? set->cap * 2u : DESKTOP_SEEN_INIT_SLOTS;
+    char **new_slots = (char **)calloc(new_cap, sizeof(*new_slots));
+    if (!new_slots) return -1;
+    const size_t mask = new_cap - 1u;
+    for (size_t i = 0; i < set->cap; i++) {
+        char *entry = set->slots[i];
+        if (!entry) continue;
+        size_t slot = (size_t)desktop_name_hash(entry) & mask;
+        while (new_slots[slot]) slot = (slot + 1u) & mask;
+        new_slots[slot] = entry;
     }
+    free(set->slots);
+    set->slots = new_slots;
+    set->cap = new_cap;
+    return 0;
+}
+
+static void desktop_seen_insert(desktop_seen_set *set, const char *name) {
+    if (desktop_seen_contains(set, name)) return;
+    /* Keep load factor <= 0.7 so linear probes stay short. */
+    if (set->cap == 0u || (set->nseen + 1u) * 10u > set->cap * 7u) {
+        if (desktop_seen_grow(set) != 0) return;
+    }
+    char *copy = strdup(name);
+    if (!copy) return; /* OOM: degrade dedup gracefully rather than abort scan */
+    const size_t mask = set->cap - 1u;
+    size_t slot = (size_t)desktop_name_hash(copy) & mask;
+    while (set->slots[slot]) slot = (slot + 1u) & mask;
+    set->slots[slot] = copy;
+    set->nseen++;
+}
+
+static void desktop_seen_free(desktop_seen_set *set) {
+    for (size_t i = 0; i < set->cap; i++) free(set->slots[i]);
+    free(set->slots);
 }
 
 int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_t out_cap) {
@@ -2608,10 +2625,7 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
 
     char dirs[16][512];
     size_t ndirs = collect_app_dirs(dirs);
-    char seen[DESKTOP_SEEN_MAX][128];
-    int seen_slots[DESKTOP_SEEN_SLOTS];
-    for (size_t i = 0; i < DESKTOP_SEEN_SLOTS; i++) seen_slots[i] = -1;
-    size_t nseen = 0;
+    desktop_seen_set seen = { 0 };
     size_t emitted = 0;
 
     for (size_t di = 0; di < ndirs && emitted < 64; di++) {
@@ -2621,14 +2635,14 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
         while ((ent = readdir(d)) != NULL && emitted < 64) {
             size_t nlen = strlen(ent->d_name);
             if (nlen < 9 || strcmp(ent->d_name + nlen - 8, ".desktop") != 0) continue;
-            if (desktop_seen_contains(seen, seen_slots, nseen, ent->d_name)) continue;
+            if (desktop_seen_contains(&seen, ent->d_name)) continue;
             char full[1024];
             snprintf(full, sizeof(full), "%s/%s", dirs[di], ent->d_name);
             char name[256], detail[256], exec_cmd[512], icon_name[256];
             if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd), icon_name, sizeof(icon_name)) != 0) {
                 continue;
             }
-            desktop_seen_insert(seen, seen_slots, &nseen, ent->d_name);
+            desktop_seen_insert(&seen, ent->d_name);
             if (filter && filter[0]) {
                 if (!str_contains_ci(name, filter) && !str_contains_ci(detail, filter) && !str_contains_ci(ent->d_name, filter)) {
                     continue;
@@ -2664,6 +2678,7 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
         closedir(d);
     }
 
+    desktop_seen_free(&seen);
     dst[pos++] = ']';
     dst[pos] = '\0';
     return (int32_t)pos;
