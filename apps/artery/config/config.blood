@@ -225,10 +225,47 @@ pub fn parse_pixel_format(s: str) -> Result<str, str> {
     }
 }
 
+/// Pre-parse structural scan: true once `{`/`[` nesting exceeds
+/// MAX_CONFIG_VALUE_DEPTH. Braces/brackets inside JSON strings (and bytes after
+/// a string escape `\`) are ignored. Runs iteratively before any recursive JSON
+/// parser/decoder so deeply nested inputs are rejected without stack growth.
+priv fn config_nesting_exceeds_limit(text: str) -> bool {
+    let n = text.len()
+    let depth = 0u64
+    let in_str = false
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if in_str && b == 92u8 {
+            // Escaped byte (e.g. \" or \\): skip both bytes so an escaped quote
+            // cannot terminate the string early.
+            i = i + 2
+        } else {
+            if in_str {
+                if b == 34u8 { in_str = false }
+            } else {
+                if b == 34u8 {
+                    in_str = true
+                } else if b == 123u8 || b == 91u8 {
+                    depth = depth + 1
+                    if depth > MAX_CONFIG_VALUE_DEPTH { return true }
+                } else if b == 125u8 || b == 93u8 {
+                    if depth > 0 { depth = depth - 1 }
+                }
+            }
+            i = i + 1
+        }
+    }
+    false
+}
+
 /// Parse bootstrap config JSON string. Unknown keys are ignored for forward compat.
 pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     if text.len() > MAX_CONFIG_VALUE_BYTES {
         return .Err("config exceeds maximum size of $MAX_CONFIG_VALUE_BYTES bytes")
+    }
+    if config_nesting_exceeds_limit(text) {
+        return .Err("config nesting exceeds maximum depth of $MAX_CONFIG_VALUE_DEPTH")
     }
     let raw = std.bytes.of_str(text)
     let root = std.json.Cursor.new(raw.view_of())
@@ -562,4 +599,57 @@ pub fn ConfigWatcher.close(mut r#self: ConfigWatcher) needs { artery.sys.ArteryS
         r#self.inotify_fd = -1
         r#self.watch_fd = -1
     }
+}
+
+priv fn repeat_config_token(token: str, count: u64) -> str fails { std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..count {
+        buf.push_str(token)
+    }
+    buf.to_str()?
+}
+
+test "parse_config_json enforces MAX_CONFIG_VALUE_DEPTH on nested objects" {
+    let open32 = repeat_config_token("{", MAX_CONFIG_VALUE_DEPTH)?
+    let close32 = repeat_config_token("}", MAX_CONFIG_VALUE_DEPTH)?
+    let at_cap = "${open32}\"x\":1${close32}"
+    assert parse_config_json(at_cap) is .Ok
+
+    let open33 = repeat_config_token("{", MAX_CONFIG_VALUE_DEPTH + 1)?
+    let close33 = repeat_config_token("}", MAX_CONFIG_VALUE_DEPTH + 1)?
+    let over_cap = "${open33}\"x\":1${close33}"
+    match parse_config_json(over_cap) {
+        .Err(msg) => assert msg.contains("depth"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "parse_config_json enforces MAX_CONFIG_VALUE_DEPTH on mixed arrays and strings" {
+    let open31 = repeat_config_token("[", MAX_CONFIG_VALUE_DEPTH - 1)?
+    let close31 = repeat_config_token("]", MAX_CONFIG_VALUE_DEPTH - 1)?
+    let arr_at_cap = "{\"v\":${open31}1${close31}}"
+    assert parse_config_json(arr_at_cap) is .Ok
+
+    let open32 = repeat_config_token("[", MAX_CONFIG_VALUE_DEPTH)?
+    let close32 = repeat_config_token("]", MAX_CONFIG_VALUE_DEPTH)?
+    let arr_over_cap = "{\"v\":${open32}1${close32}}"
+    assert parse_config_json(arr_over_cap) is .Err
+
+    // Brackets inside a JSON string, including after escaped quotes, do not nest.
+    let brackets = repeat_config_token("[{", 200)?
+    let text_with_escaped_quotes = "{\"layout\":\"\\\"${brackets}\\\"\"}"
+    let parsed = parse_config_json(text_with_escaped_quotes)
+    match parsed {
+        .Ok(c) => {
+            let layout = c.layout ?? ""
+            assert layout.len() == 402
+        }
+        .Err(_) => assert false,
+    }
+
+    // Very deep hostile nesting is rejected pre-parse without stack overflow.
+    let opens = repeat_config_token("[", 20000)?
+    let closes = repeat_config_token("]", 20000)?
+    let huge = "${opens}${closes}"
+    assert parse_config_json(huge) is .Err
 }
