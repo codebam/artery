@@ -5,6 +5,10 @@
 /// and D-Bus RemoteDesktop portal fail-closed handling for XTEST (-enable-ei-portal).
 namespace artery.runtime
 
+pub const CLIP_HISTORY_MAX_ENTRIES: u64 = 64u64
+pub const CLIP_HISTORY_MAX_BYTES: u64 = 4_194_304u64
+pub const MAX_PENDING_SOURCE_READS: u64 = 8u64
+
 pub struct ClipHistoryEntry {
     pub id: u64
     pub mime: str
@@ -24,6 +28,7 @@ pub struct PendingSourceRead {
     pub mimes: Vec<str>
     pub buf: Vec<u8>
     pub started_ms: u64
+    pub client_id: u64 = 0u64
 }
 
 pub struct PendingOfferWrite {
@@ -444,22 +449,47 @@ priv fn ArteryRuntime.send_wl_ptr_enter_motion(mut rt: ArteryRuntime, surf_id: u
     rt.xw.last_pointer_y = local_y
 }
 
-priv fn ArteryRuntime.record_clip_history(mut rt: ArteryRuntime, mime: str, bytes: [u8]) {
-    if bytes.len() == 0u64 {
+priv fn clip_mime_is_secret(mime: str) -> bool {
+    let lm = ascii_lower(mime)
+    lm.contains("x-kde-passwordmanagerhint")
+        || lm.contains("application/x-password")
+        || lm.contains("secret")
+}
+
+priv fn ArteryRuntime.record_clip_history(mut rt: ArteryRuntime, mimes: [str], bytes: [u8]) {
+    if bytes.len() == 0u64 || bytes.len() > CLIP_HISTORY_MAX_BYTES {
         return
     }
+    // Inspect every offered MIME: a password-manager hint hidden behind a
+    // generic first MIME must suppress history capture too.
+    for m in mimes {
+        if clip_mime_is_secret(m) {
+            return
+        }
+    }
+    let mime = if mimes.len() > 0u64 { mimes[0].clone() } else { "text/plain;charset=utf-8" }
     let text = std.text.from_utf8_lossy(bytes)
     let id = rt.xw.next_clip_id
     rt.xw.next_clip_id += 1u64
     let bvec = bytes.to_vec()
     rt.xw.clip_history.push(ClipHistoryEntry { id, mime: mime.clone(), text, bytes: bvec })
-    if rt.xw.clip_history.len() > 64u64 {
-        let keep: Vec<ClipHistoryEntry> = []
-        let start = rt.xw.clip_history.len() - 64u64
-        for i in start..rt.xw.clip_history.len() {
-            keep.push(rt.xw.clip_history[i].clone())
+    let total = 0u64
+    for i in 0..rt.xw.clip_history.len() {
+        total += rt.xw.clip_history[i].bytes.len()
+    }
+    while rt.xw.clip_history.len() > CLIP_HISTORY_MAX_ENTRIES
+        || (total > CLIP_HISTORY_MAX_BYTES && rt.xw.clip_history.len() > 0u64) {
+        let dropped_opt: Option<ClipHistoryEntry> = try {
+            .Some(std.Vec.remove(mut rt.xw.clip_history, 0)?)
+        } catch {
+            std.NotFound { .. } => .None
         }
-        rt.xw.clip_history = keep
+        if dropped_opt is .Some(dropped) {
+            let db = dropped.bytes.len()
+            total = if db > total { 0u64 } else { total - db }
+        } else {
+            break
+        }
     }
 }
 
@@ -565,7 +595,10 @@ priv fn ArteryRuntime.broadcast_wl_offer(mut rt: ArteryRuntime, is_primary: bool
     rt.display.flush()
 }
 
-pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: bool, mimes: Vec<str>, bytes: Vec<u8>, from_x11: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: bool, mimes: Vec<str>, bytes: Vec<u8>, from_x11: bool, locked: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    if locked || rt.handlers.session_lock.locked {
+        return
+    }
     if is_primary {
         if rt.xw.primary_active && rt.xw.wl_primary_bytes == bytes && rt.xw.wl_primary_mimes == mimes {
             return
@@ -594,8 +627,7 @@ pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: 
         rt.xw.clip_is_x11 = from_x11
         rt.xw.clip_active = !bytes.is_empty() || !mimes.is_empty()
         if !bytes.is_empty() {
-            let m0 = if mimes.len() > 0u64 { mimes[0] } else { "text/plain;charset=utf-8" }
-            rt.record_clip_history(m0, bytes.view_of())
+            rt.record_clip_history(mimes.view_of(), bytes.view_of())
         }
         rt.broadcast_wl_offer(false, mimes.view_of(), !rt.xw.clip_active, from_x11)
         if !from_x11 {
@@ -612,11 +644,35 @@ pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: 
     }
 }
 
+priv fn ArteryRuntime.cancel_pending_reads(mut rt: ArteryRuntime, is_primary: bool) needs { vein.xwayland.VeinXwaylandSys } {
+    let keep: Vec<PendingSourceRead> = []
+    for pr in move std.mem.take(mut rt.xw.pending_reads) {
+        if pr.is_primary == is_primary {
+            if pr.fd >= 0i32 {
+                vein.xwayland.VeinXwaylandSys.close_fd(pr.fd)
+            }
+        } else {
+            keep.push(move pr)
+        }
+    }
+    rt.xw.pending_reads = move keep
+}
+
+priv fn ArteryRuntime.prune_clip_offers(mut rt: ArteryRuntime, is_primary: bool) {
+    rt.xw.clip_offers.retain { o => o.is_primary != is_primary }
+}
+
 pub fn ArteryRuntime.clear_clipboard(mut rt: ArteryRuntime, is_primary: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    rt.cancel_pending_reads(is_primary)
+    rt.prune_clip_offers(is_primary)
     if is_primary {
         rt.xw.wl_primary_mimes = []
         rt.xw.wl_primary_bytes = []
         rt.xw.primary_active = false
+        rt.handlers.selection.primary_internal = false
+        rt.handlers.selection.primary_internal_mimes = []
+        rt.handlers.selection.primary_source = 0u64
+        rt.handlers.selection.broadcast_selection(true)
         rt.broadcast_wl_offer(true, [], true, true)
         if rt.x11wm.is_some() {
             let taken = rt.x11wm.clone()
@@ -632,6 +688,7 @@ pub fn ArteryRuntime.clear_clipboard(mut rt: ArteryRuntime, is_primary: bool) ne
         rt.xw.wl_clip_bytes = []
         rt.xw.clip_active = false
         rt.xw.clip_is_x11 = false
+        rt.handlers.selection.clear_clipboard()
         rt.broadcast_wl_offer(false, [], true, true)
         if rt.x11wm.is_some() {
             let taken = rt.x11wm.clone()
@@ -650,6 +707,7 @@ priv fn ArteryRuntime.start_source_read(mut rt: ArteryRuntime, src_obj: u64, sen
         rt.clear_clipboard(is_primary)
         return
     }
+    let src_client_id = vein.VeinSys.wl_obj_client(src_obj)
     // Look up offered mime types from ProtocolHandlers selection sources.
     let mimes: Vec<str> = []
     for i in 0..rt.handlers.selection.sources.len() {
@@ -678,16 +736,43 @@ priv fn ArteryRuntime.start_source_read(mut rt: ArteryRuntime, src_obj: u64, sen
     vein.wl.post_event(src_obj, send_opcode, [ma, vein.wl.RawArg.fd(wfd)], p.view_of())
     vein.xwayland.VeinXwaylandSys.close_fd(wfd)
     rt.display.flush()
+    // Only one in-flight read per selection slot; close any superseded FD.
+    let kept: Vec<PendingSourceRead> = []
+    for pr in move std.mem.take(mut rt.xw.pending_reads) {
+        if pr.is_primary == is_primary {
+            if pr.fd >= 0i32 {
+                vein.xwayland.VeinXwaylandSys.close_fd(pr.fd)
+            }
+        } else {
+            kept.push(move pr)
+        }
+    }
+    rt.xw.pending_reads = move kept
+    while rt.xw.pending_reads.len() >= MAX_PENDING_SOURCE_READS {
+        let old_opt: Option<PendingSourceRead> = try {
+            .Some(std.Vec.remove(mut rt.xw.pending_reads, 0)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if old_opt is .Some(old) {
+            if old.fd >= 0i32 {
+                vein.xwayland.VeinXwaylandSys.close_fd(old.fd)
+            }
+        } else {
+            break
+        }
+    }
     rt.xw.pending_reads.push(PendingSourceRead {
         fd: rfd,
         is_primary,
         mimes: if mimes.len() > 0u64 { mimes } else { ["text/plain;charset=utf-8"] },
         buf: [],
         started_ms: now_ms,
+        client_id: src_client_id,
     })
 }
 
-pub fn ArteryRuntime.poll_xw_pending_reads(mut rt: ArteryRuntime, now_ms: u64) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+pub fn ArteryRuntime.poll_xw_pending_reads(mut rt: ArteryRuntime, now_ms: u64, locked: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     if rt.xw.pending_reads.is_empty() {
         return
     }
@@ -726,7 +811,7 @@ pub fn ArteryRuntime.poll_xw_pending_reads(mut rt: ArteryRuntime, now_ms: u64) n
     }
     rt.xw.pending_reads = move keep
     for f in move finished {
-        rt.publish_clipboard_bytes(f.is_primary, f.mimes, f.buf, false)
+        rt.publish_clipboard_bytes(f.is_primary, f.mimes, f.buf, false, locked)
     }
 }
 
@@ -2144,6 +2229,18 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         rt.xw.zwp_prim_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
         rt.xw.gtk_prim_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
         rt.xw.clip_offers.retain { o => vein.VeinSys.wl_obj_client(o.obj_id) != r.client_id && vein.VeinSys.wl_obj_client(o.obj_id) != 0u64 }
+        // Close and drop in-flight source reads owned by the disconnected client.
+        let keep_reads: Vec<PendingSourceRead> = []
+        for pr in move std.mem.take(mut rt.xw.pending_reads) {
+            if pr.client_id == r.client_id {
+                if pr.fd >= 0i32 {
+                    vein.xwayland.VeinXwaylandSys.close_fd(pr.fd)
+                }
+            } else {
+                keep_reads.push(move pr)
+            }
+        }
+        rt.xw.pending_reads = move keep_reads
         // Clean up xwayland_surface_v1 entries & serial mappings for disconnected client.
         let dead_xw_objs: Vec<u64> = []
         for s in rt.xw.xw_surfaces {
@@ -2874,7 +2971,9 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
                     }
                     rt.xw.clip_history = keep
                 } else {
+                    // Whole-clipboard forget also wipes PRIMARY selection state.
                     rt.clear_clipboard(false)
+                    rt.clear_clipboard(true)
                     rt.xw.clip_history = []
                 }
             },
@@ -3054,7 +3153,7 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
 
 /// Drain X11 selection changes (XFixes + SelectionNotify + INCR), prune stale keyboard grabs,
 /// and sync closed/re-parented/updated X11 foreign-toplevel handles.
-pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime, locked: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
     let parent_changes: Vec<(u32, u32)> = []
     let props_changes: Vec<u32> = []
     let props_windows: Vec<vein.xwayland.X11WindowState> = []
@@ -3102,7 +3201,7 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.Vei
                 rt.x11wm = .Some(move wm)
             }
             if clip_changed {
-                rt.publish_clipboard_bytes(false, clip_mimes, clip_bytes, true)
+                rt.publish_clipboard_bytes(false, clip_mimes, clip_bytes, true, locked)
             } else if clip_cleared && rt.xw.clip_is_x11 {
                 rt.xw.clip_active = false
                 rt.xw.clip_is_x11 = false
@@ -3112,7 +3211,7 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.Vei
                 rt.broadcast_wl_offer(false, [], true, true)
             }
             if prim_changed {
-                rt.publish_clipboard_bytes(true, prim_mimes, prim_bytes, true)
+                rt.publish_clipboard_bytes(true, prim_mimes, prim_bytes, true, locked)
             } else if prim_cleared {
                 rt.xw.primary_active = false
                 rt.xw.wl_primary_bytes = []
