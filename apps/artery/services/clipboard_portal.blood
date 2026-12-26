@@ -155,6 +155,7 @@ pub fn ClipboardPortalState.grant_session(
 ) -> bool {
     if session_handle.is_empty() { return false }
     let entry = st.sessions.get_cloned(session_handle) ?? ClipboardSessionEntry {}
+    if entry.started { return entry.enabled }
     entry.started = true
     entry.enabled = entry.requested && granted
     let enabled = entry.enabled
@@ -429,6 +430,12 @@ pub fn ClipboardPortalState.claim_selection_write(
     read_fd: i32,
     now_ms: u64,
 ) -> TransferAnswer {
+    if !st.is_enabled(session_handle) {
+        return .Unknown
+    }
+    if st.active_readers >= MAX_CLIPBOARD_READERS {
+        return .Unknown
+    }
     let .Some(tr) = st.outstanding.remove(serial) else {
         return .Unknown
     }
@@ -827,4 +834,80 @@ test "clipboard_read_slot_available combines pending SelectionRead pipes and act
     assert !clipboard_read_slot_available(18_446_744_073_709_551_615u64, 0u64)
     assert !clipboard_read_slot_available(18_446_744_073_709_551_000u64, 10_000u64)
     assert !clipboard_read_slot_available(1u64, 18_446_744_073_709_551_615u64)
+}
+
+test "clipboard portal grant_session freezes consent after Start" {
+    let cb = ClipboardPortalState.new()
+    assert cb.request_clipboard("/cp/freeze-denied")
+    assert !cb.grant_session("/cp/freeze-denied", false)
+    let denied_before = cb.sessions.get_cloned("/cp/freeze-denied") ?? ClipboardSessionEntry {}
+    let sessions_before = cb.sessions.len()
+    // Post-Start grant_session(true) must not flip a denied Start grant back on.
+    assert !cb.grant_session("/cp/freeze-denied", true)
+    assert !cb.is_enabled("/cp/freeze-denied")
+    let denied_after = cb.sessions.get_cloned("/cp/freeze-denied") ?? ClipboardSessionEntry {}
+    assert denied_after.started == denied_before.started
+    assert denied_after.enabled == denied_before.enabled
+    assert denied_after.requested == denied_before.requested
+    assert denied_after.owns_selection == denied_before.owns_selection
+    assert cb.sessions.len() == sessions_before
+
+    // Conversely, a granted session cannot be revoked or mutated after Start.
+    assert cb.request_clipboard("/cp/freeze-granted")
+    assert cb.grant_session("/cp/freeze-granted", true)
+    assert cb.grant_session("/cp/freeze-granted", false)
+    assert cb.is_enabled("/cp/freeze-granted")
+    let granted_after = cb.sessions.get_cloned("/cp/freeze-granted") ?? ClipboardSessionEntry {}
+    assert granted_after.started
+    assert granted_after.enabled
+    assert cb.sessions.len() == sessions_before + 1u64
+}
+
+test "clipboard portal claim_selection_write enforces grant and reader pool cap" {
+    provide { artery.sys.ArterySys } {
+        let cb = ClipboardPortalState.new()
+        assert cb.request_clipboard("/cp/claim")
+        assert cb.grant_session("/cp/claim", true)
+        let set1 = cb.set_selection_at("/cp/claim", ["text/plain"], 1000u64)
+        let .Ok(sr) = set1 else { assert false; return }
+        let .Some(ts) = sr.transfer_signal else { assert false; return }
+
+        // Revoke grant in state while an outstanding transfer exists: claim must refuse
+        // before touching outstanding/writing/active_readers.
+        if cb.sessions.get_cloned("/cp/claim") is .Some(entry) {
+            entry.enabled = false
+            cb.sessions.insert("/cp/claim", entry)
+        }
+        assert cb.claim_selection_write("/cp/claim", ts.serial, -1i32, -1i32, 1500u64) is .Unknown
+        assert cb.outstanding.contains(ts.serial)
+        assert !cb.writing.contains(ts.serial)
+        assert cb.active_readers == 0u64
+
+        // Restored grant at full reader pool must also refuse without consuming serial.
+        if cb.sessions.get_cloned("/cp/claim") is .Some(entry) {
+            entry.enabled = true
+            cb.sessions.insert("/cp/claim", entry)
+        }
+        cb.active_readers = MAX_CLIPBOARD_READERS
+        assert cb.claim_selection_write("/cp/claim", ts.serial, -1i32, -1i32, 1500u64) is .Unknown
+        assert cb.outstanding.contains(ts.serial)
+        assert cb.writing.is_empty()
+        assert cb.active_readers == MAX_CLIPBOARD_READERS
+        assert cb.begin_selection_write_at("/cp/claim", ts.serial, 1500u64) is .Err(_)
+
+        // Below cap, a direct claim succeeds and active_readers balances on finish.
+        cb.active_readers = MAX_CLIPBOARD_READERS - 1u64
+        assert cb.claim_selection_write("/cp/claim", ts.serial, -1i32, -1i32, 1500u64) is .Ready
+        assert cb.active_readers == MAX_CLIPBOARD_READERS
+        assert cb.finish_selection_write("/cp/claim", ts.serial, true) is .Ok(true)
+        assert cb.active_readers == MAX_CLIPBOARD_READERS - 1u64
+
+        // begin_selection_read must not leak active_readers on success.
+        let rr = cb.begin_selection_read("/cp/claim", "text/plain")
+        assert rr is .Ok(_)
+        let .Ok(req) = rr else { assert false; return }
+        let _ = artery.sys.ArterySys.fd_close(req.read_fd)
+        let _ = artery.sys.ArterySys.fd_close(req.write_fd)
+        assert cb.active_readers == MAX_CLIPBOARD_READERS - 1u64
+    }
 }
