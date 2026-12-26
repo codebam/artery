@@ -436,16 +436,22 @@ priv fn ArteryRuntime.send_wl_kbd_focus(mut rt: ArteryRuntime, surf_id: u64) nee
     for i in 0..rt.wl_keyboards.len() {
         let kbd = rt.wl_keyboards[i]
         let kc = vein.VeinSys.wl_obj_client(kbd)
+        if kc == 0u64 {
+            continue
+        }
         if prev != 0u64 && vein.VeinSys.wl_obj_client(prev) == kc {
             vein.wl.post_event(kbd, vein.proto.EV_WL_KEYBOARD_LEAVE, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(prev)], [])
         }
         if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == kc {
-            let empty: [u8; 0] = []
+            let key_bytes = std.bytes.Bytes.new()
+            for held in rt.pressed_keys {
+                key_bytes.push_u32_le(held)
+            }
             let a = vein.wl.RawArg.empty()
             a.kind = vein.wl.ARG_ARRAY
             a.offset = 0u32
-            a.len = 0u32
-            vein.wl.post_event(kbd, vein.proto.EV_WL_KEYBOARD_ENTER, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(surf_id), a], empty)
+            a.len = key_bytes.len().to_u32()
+            vein.wl.post_event(kbd, vein.proto.EV_WL_KEYBOARD_ENTER, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(surf_id), a], key_bytes.view_of())
         }
     }
     rt.xw.last_kbd_surface = surf_id
@@ -500,30 +506,48 @@ priv fn ArteryRuntime.is_session_locked(rt: ArteryRuntime, state: artery.state.A
     state.lock_power.locked || rt.handlers.session_lock.locked
 }
 
+priv fn wl_fixed_raw_clamped(v: f64) -> i32 {
+    if !is_finite_f64(v) {
+        return 0i32
+    }
+    let raw = v * 256.0
+    if raw <= -2147483648.0f64 {
+        return (-2147483648.0f64).to_i32()
+    }
+    if raw >= 2147483647.0f64 {
+        return (2147483647.0f64).to_i32()
+    }
+    raw.to_i32()
+}
+
 priv fn ArteryRuntime.send_wl_ptr_enter_motion(mut rt: ArteryRuntime, surf_id: u64, local_x: f64, local_y: f64, now_ms: u64) needs { vein.VeinSys } {
     if rt.xw.locked_pointer_active {
         // Locked pointer: never synthesize absolute motion/leave/enter!
         return
     }
-    let fx = (local_x * 256.0).to_i32()
-    let fy = (local_y * 256.0).to_i32()
+    let fx = wl_fixed_raw_clamped(local_x)
+    let fy = wl_fixed_raw_clamped(local_y)
     let prev = rt.xw.last_pointer_surface
-    let serial = rt.next_serial()
     for i in 0..rt.wl_pointers.len() {
         let ptr = rt.wl_pointers[i]
         let pc = vein.VeinSys.wl_obj_client(ptr)
+        if pc == 0u64 {
+            continue
+        }
         let sent_to_ptr = false
         if prev != surf_id {
             if prev != 0u64 && vein.VeinSys.wl_obj_client(prev) == pc {
-                vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(prev)], [])
+                let leave_serial = rt.next_serial()
+                vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(leave_serial), vein.wl.RawArg.obj(prev)], [])
                 let _ = rt.entered_pointers.remove(ptr)
                 rt.clear_pointer_enter_serial(ptr, pc)
                 sent_to_ptr = true
             }
             if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
-                vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_ENTER, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
+                let enter_serial = rt.next_serial()
+                vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_ENTER, [vein.wl.RawArg.uint(enter_serial), vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
                 rt.entered_pointers.insert(ptr, surf_id)
-                rt.note_pointer_enter_serial(ptr, pc, serial)
+                rt.note_pointer_enter_serial(ptr, pc, enter_serial)
                 sent_to_ptr = true
             }
         } else if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
@@ -1476,7 +1500,7 @@ pub fn ArteryRuntime.prune_xw_keyboard_grabs_for_surface(mut rt: ArteryRuntime, 
 }
 
 /// Remove XWayland keyboard grabs whose X11 window is no longer mapped/live.
-pub fn ArteryRuntime.prune_stale_xw_keyboard_grabs(mut rt: ArteryRuntime) {
+pub fn ArteryRuntime.prune_stale_xw_keyboard_grabs(mut rt: ArteryRuntime) needs { vein.VeinSys } {
     if rt.handlers.input_ext.xw_grabs.is_empty() {
         return
     }
@@ -1499,7 +1523,9 @@ pub fn ArteryRuntime.prune_stale_xw_keyboard_grabs(mut rt: ArteryRuntime) {
     }
     let keep: Vec<vein.handlers.XwKeyboardGrabRecord> = []
     for g in move std.mem.take(mut rt.handlers.input_ext.xw_grabs) {
-        if live_surfs.contains(g.surface_id) {
+        let obj_client = vein.VeinSys.wl_obj_client(g.obj_id)
+        let map_client = rt.handlers.input_ext.xw_grab_clients.get_cloned(g.obj_id) ?? 0u64
+        if obj_client != 0u64 && map_client == obj_client && live_surfs.contains(g.surface_id) {
             keep.push(move g)
         } else {
             let _ = rt.handlers.input_ext.xw_grab_clients.remove(g.obj_id)
@@ -2521,6 +2547,9 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
             let _ = rt.xw.last_ptr_enter_serial_by_ptr.remove(r.obj_id)
         } else if r.iface_idx == vein.proto.IFACE_ZXDG_OUTPUT_V1 {
             rt.xdg_outputs.retain { pair => pair.0 != r.obj_id }
+        } else if r.iface_idx == vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_V1 {
+            rt.handlers.input_ext.xw_grabs.retain { g => g.obj_id != r.obj_id }
+            let _ = rt.handlers.input_ext.xw_grab_clients.remove(r.obj_id)
         } else if r.iface_idx == vein.proto.IFACE_ZWP_LOCKED_POINTER_V1 {
             let _ = rt.xw.defunct_oneshot_constraints.remove(r.obj_id)
             if rt.xw.locked_pointer_obj == r.obj_id {
@@ -2848,8 +2877,15 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
             if !rt.warp_serial_valid(ptr_obj, r.client_id, enter_serial) {
                 return true
             }
-            if rt.is_surface_or_root_constrained_active(surf_id) {
+            if rt.is_surface_or_root_constrained_active(surf_id)
+                || rt.xw.locked_pointer_active
+                || rt.xw.confined_pointer_active {
                 return true
+            }
+            for pc in rt.handlers.input_ext.pointer_constraints {
+                if pc.active {
+                    return true
+                }
             }
             let wx = raw_fx.to_f64() / 256.0
             let wy = raw_fy.to_f64() / 256.0
@@ -3193,7 +3229,13 @@ priv struct IpcXwaylandMsg {
 
 priv fn ipc_pressed_flag(pressed: Option<bool>, state: Option<str>) -> Option<bool> {
     if pressed is .Some(p) { return .Some(p) }
-    if state is .Some(s) { return .Some(s == "pressed") }
+    if state is .Some(s) {
+        return match s {
+            "pressed" => .Some(true),
+            "released" => .Some(false),
+            _ => .None,
+        }
+    }
     .None
 }
 
