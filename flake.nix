@@ -242,6 +242,9 @@
         ];
 
         # Pure-data assets shared by packaged backends.
+        # Legacy viewport.* names (viewport.portal, viewport-session.target,
+        # viewport.1) are preserved for compatibility; mkArtery additionally
+        # installs an artery.1 manpage symlink beside viewport.1.
         # data/shell/shell.md is developer documentation, not runtime UI:
         # exclude it from the installed share/viewport/shell/ tree.
         viewportAssets = pkgs.lib.fileset.toSource {
@@ -451,6 +454,8 @@ EOF
               cp ${viewportAssets}/data/config.example.json $out/share/viewport/config.example.json
               mkdir -p $out/share/man/man1
               cp ${viewportAssets}/docs/viewport.1 $out/share/man/man1/viewport.1
+              # Keep viewport.1 for compatibility and expose the artery.1 alias.
+              ln -s viewport.1 $out/share/man/man1/artery.1
 
               wrapProgram $out/bin/artery \
                 --set VIEWPORT_SHELL_BACKEND ${pkgs.lib.escapeShellArg shellBackend} \
@@ -669,11 +674,15 @@ EOF
                 pkgs.xdg-desktop-portal-gtk
                 (cfg.package or self.packages.${pkgs.stdenv.hostPlatform.system}.chromium)
               ];
+              # Legacy `viewport` portal-config name is kept for compatibility
+              # and mirrors data/portal-config/xdg-desktop-portal/viewport-portals.conf.
               config.viewport = {
                 default = [ "gtk" "*" ];
                 "org.freedesktop.impl.portal.Settings" = [ "viewport" "gtk" ];
                 "org.freedesktop.impl.portal.ScreenCast" = [ "viewport" "wlr" ];
                 "org.freedesktop.impl.portal.RemoteDesktop" = [ "viewport" "wlr" ];
+                "org.freedesktop.impl.portal.Clipboard" = [ "viewport" ];
+                "org.freedesktop.impl.portal.InputCapture" = [ "viewport" ];
                 "org.freedesktop.impl.portal.Screenshot" = [ "viewport" "wlr" ];
                 "org.freedesktop.impl.portal.Inhibit" = [ "viewport" "gtk" ];
                 "org.freedesktop.impl.portal.GlobalShortcuts" = [ "viewport" "gnome" ];
@@ -727,7 +736,7 @@ EOF
             userConfig = mkOption {
               type = types.bool;
               default = false;
-              description = "Leave the bootstrap config to the user (~/.config/viewport/config.json).";
+              description = "Leave the bootstrap config to the user (~/.config/artery/config.json, falling back to ~/.config/viewport/config.json).";
             };
             url = mkOption {
               type = types.nullOr types.str;
@@ -787,6 +796,7 @@ EOF
                 chromiumBin = cfg.chromiumBinary;
               });
             environment.systemPackages = [ cfg.package pkgs.gdb ];
+            # Legacy `viewport-session` target name is kept for compatibility.
             systemd.user.targets.viewport-session = {
               description = "Artery compositor session";
               bindsTo = [ "graphical-session.target" ];
@@ -814,6 +824,7 @@ EOF
                 Environment = [ "PATH=/run/current-system/sw/bin" ];
               };
             };
+            # Legacy `viewport` PAM service is kept for compatibility alongside `artery`.
             security.pam.services.viewport = { };
             security.pam.services.artery = { };
             services.gnome.at-spi2-core.enable = lib.mkDefault true;
