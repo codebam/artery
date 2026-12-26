@@ -394,25 +394,12 @@ let notificationCentreOpen = false;
  * compositor, which owns the streams; picker visibility is not activity. */
 let notificationDndManual = false;
 let screencastActive = false;
-/* How the bar's clock is written, from the config file's `clock` block, and
- * the calendar hanging under it. See calendar.js, which owns both — the grid
- * and the module above it have to agree about the locale or the desk is
- * reading a German month under an American date.
- *
- * All three null is the default and the common case: the locale the engine
- * runs under, the hour that locale writes, and the shape the shell ships. A
- * locale here has already been checked against `Intl` — a tag nothing can
- * parse never reaches this. */
-let clockConfig = { locale: null, hour12: null, format: null };
-/* Whether the calendar is on screen, which month it is showing (null is
- * whichever month today is in, so an opened-and-closed calendar always comes
- * back on today rather than where it was left three months ago), the element
- * it hangs from, and the day it was drawn for — a calendar left open overnight
- * would otherwise go on marking yesterday. */
-let calendarOpen = false;
-let calendarMonth = null;
-let calendarAnchor = null;
-let calendarDrawnDay = '';
+/* How the bar's clock is written, from the config file's `clock` block. See
+ * calendar.js. Both null is the default and the common case: the locale the
+ * engine runs under, and the hour that locale writes. A locale here has
+ * already been checked against `Intl` — a tag nothing can parse never reaches
+ * this. */
+let clockConfig = { locale: null, hour12: null };
 let currentMode = 'default';
 /* The built-in layout model: niri's endless strip of columns (scrolling.js).
  * Set by the compositor from the config file, and switchable per workspace at
@@ -812,7 +799,6 @@ const trayMenuEl = document.getElementById('tray-menu');
 const clipboardEl = document.getElementById('clipboard');
 const launcherEl = document.getElementById('launcher');
 const notificationCentreEl = document.getElementById('notification-centre');
-const calendarEl = document.getElementById('calendar');
 const lockEl = document.getElementById('lock');
 const desktopTemplate = document.getElementById('desktop-template');
 const windowTemplate = document.getElementById('window-template');

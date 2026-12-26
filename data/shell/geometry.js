@@ -1289,7 +1289,6 @@ function syncOutputBar(name, output, fullscreenHere) {
   output.barShown = onScreen;
   output.el.classList.toggle('bar-hidden', hidden);
   if (revealed) animateBarIn(output);
-  if (!onScreen) closeCalendarOff(output);
   if (fullscreenHere) suppressNotificationPopups(output);
   output.el.classList.toggle('bar-auto', barMode === 'auto');
   const barFloats = barMode === 'auto' && onScreen;

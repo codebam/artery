@@ -156,12 +156,6 @@ function handleShellCommand(command, args) {
       setNotificationDnd(arg === 'on' ? true
         : arg === 'off' ? false : !notificationDndManual);
       break;
-    /* The calendar under the clock. A shell verb as well as a click on the
-       module: the pointer is the obvious way in, and a desk driven from the
-       keyboard should not have to reach for one to see what the date is. */
-    case 'calendar':
-      toggleCalendar();
-      break;
 
     case 'bar.toggle':
       toggleBar();
@@ -656,8 +650,8 @@ let pendingOutputLayoutConfigSkip = false;
 let lastConfigSignature = null;
 /* Per-block signatures so an identical (or mostly identical) Config does not
  * re-run the expensive apply pipeline: writing every theme/motion property on
- * the root, clearing the clock cache and rebuilding an open calendar, or
- * restarting layout/wallpaper pipelines. `shellConfig` is still replaced on every
+ * the root, clearing the clock cache, or restarting layout/wallpaper
+ * pipelines. `shellConfig` is still replaced on every
  * Config, and async extension callbacks already in flight are left alone by
  * not bumping their generations when their manifest has not changed. */
 let lastThemeSignature = null;
@@ -1007,12 +1001,11 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
       'wallpaper',
     );
   }
-  /* How the clock is written, and with it the calendar under it: the
-     locale, the twelve-or-twenty-four-hour choice and an optional format
-     string. Absent is not en-US and not any other tag written down here —
-     it is the locale the engine is running under, which is what the
-     session already said with LANG. Guarded so a duplicate Config does not
-     clear the formatter cache or rebuild an open calendar. */
+  /* How the clock is written: the locale and the twelve-or-twenty-four-hour
+     choice. Absent is not en-US and not any other tag written down here — it
+     is the locale the engine is running under, which is what the session
+     already said with LANG. Guarded so a duplicate Config does not clear the
+     formatter cache. */
   const clockSignature = configSignatureOf(message.clock);
   if (clockSignature !== lastClockSignature) {
     lastClockSignature = clockSignature;
@@ -1492,11 +1485,6 @@ document.addEventListener('click', () => {
      that act — forget, and an action button — so what reaches here is a click
      on the list's own background or beyond it. */
   closeNotificationCentre();
-  /* And the calendar, on the same terms as the notification centre: it is
-     mostly text, so its panel stops the clicks that land on it rather than
-     leaving that to rows that mostly are not buttons. What reaches here is a
-     click past it — and the click on the clock that opens it stops itself. */
-  closeCalendar();
 });
 
 /* Escape closes the topmost open surface.

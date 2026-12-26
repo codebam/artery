@@ -124,17 +124,13 @@ function setActiveOutput(name) {
   syncGestureCapture();
 }
 
-/* Re-dock page-level singleton overlays (and the calendar) onto the surviving
- * active output or updated output coordinates after an output layout change. */
+/* Re-dock page-level singleton overlays onto the surviving active output or
+ * updated output coordinates after an output layout change. */
 function redockOpenOverlays() {
   if (outputs.size === 0) {
     if (typeof closeTrayMenu === 'function' && typeof trayMenuOpen !== 'undefined'
         && trayMenuOpen !== null) {
       closeTrayMenu();
-    }
-    if (typeof calendarOpen !== 'undefined' && calendarOpen
-        && typeof closeCalendar === 'function') {
-      closeCalendar();
     }
     if (typeof closeClipboard === 'function') closeClipboard();
     if (typeof closeLauncher === 'function') closeLauncher();
@@ -151,11 +147,6 @@ function redockOpenOverlays() {
   }
   if (typeof redockTrayMenu === 'function') {
     redockTrayMenu();
-  }
-  if (typeof calendarOpen !== 'undefined' && calendarOpen
-      && typeof positionCalendar === 'function') {
-    positionCalendar();
-    setOverlay('calendar', calendarEl);
   }
   if (typeof dockToOutput !== 'function') return;
   for (const [el, key] of [
@@ -252,19 +243,6 @@ function syncOutputs(list) {
          one, and the record reads the longer spelling of what it is. */
       output.wallpaperMediaEl = output.wallpaperEl;
       el.dataset.output = info.name;
-      /* The clock answers a click by opening the calendar under itself, wired
-         here because this is the shipped markup's own element — a `bar_items`
-         override builds its own clock and wires it through `wireWidget`. The
-         element goes with the call so the panel hangs off this output's clock:
-         the shell is one page across every monitor, and "the clock" is not a
-         single thing on a desk with two of them. */
-      if (output.modules.clock) {
-        output.modules.clock.title = 'calendar';
-        output.modules.clock.addEventListener('click', (e) => {
-          e.stopPropagation?.();
-          toggleCalendar(output.modules.clock);
-        });
-      }
       el.addEventListener('mouseenter', () => setActiveOutput(info.name));
       outputsEl.append(el);
       outputs.set(info.name, output);
@@ -363,24 +341,15 @@ function syncOutputs(list) {
     /* And so does every custom widget mounted on its bar. The element is
        about to be removed, and destroy is the only hook a widget gets to
        stop what mount started — a timer, an observer, a live subscription,
-       the contract's own words. The wallpaper extension, the film and the
-       calendar in this same loop are each cleared for exactly this reason;
-       without this, an unplugged monitor leaves every widget it carried
-       running whatever mount left behind, and a replug mounts a fresh
-       instance beside it. `widgetsEls` is the bar's widget-slot list, which
-       covers the bar_widgets placement and the custom entries of a
-       bar_items override alike. */
+       the contract's own words. The wallpaper extension and the film in this
+       same loop are each cleared for exactly this reason; without this, an
+       unplugged monitor leaves every widget it carried running whatever mount
+       left behind, and a replug mounts a fresh instance beside it. `widgetsEls`
+       is the bar's widget-slot list, which covers the bar_widgets placement
+       and the custom entries of a bar_items override alike. */
     if (typeof clearCustomWidget === 'function') {
       for (const el of output.widgetsEls ?? []) clearCustomWidget(el);
     }
-    /* A calendar hanging off this output's clock has to come down with it.
-       closeCalendarOff is otherwise only reached from the per-output relayout
-       in geometry.js, and that never visits an output this loop has dropped:
-       the calendar, its overlay rectangle and its detached anchor would
-       outlive the screen and go on being painted over the windows. Before
-       `outputs.delete` so the active-output fallback inside it still sees this
-       name. */
-    closeCalendarOff(output);
     output.el.remove();
     /* Remembered before the record and its workspace field are dropped: the
        name comes back on the next wake and with it the desk that was here. */
