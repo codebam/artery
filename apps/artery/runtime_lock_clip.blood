@@ -7,6 +7,7 @@
 namespace artery.runtime_lock_clip
 
 pub const MAX_CLIP_BYTES: u64 = 1_048_576u64
+pub const CLIP_WRITE_TIMEOUT_MS: u64 = 5_000u64
 pub const OPACITY_HEAL_GRACE_MS: u64 = 350u64
 pub const LOCK_UNDRAWN_WARN_MS: u64 = 3_000u64
 
@@ -14,6 +15,7 @@ pub struct ClipHistoryEntry {
     pub id: u64
     pub text: str
     pub mimes: Vec<str>
+    pub truncated: bool = false
 }
 
 pub struct ActiveClipPipe {
@@ -21,12 +23,22 @@ pub struct ActiveClipPipe {
     pub buf: Vec<u8>
     pub mimes: Vec<str>
     pub started_ms: u64
+    pub truncated: bool = false
+}
+
+/// Non-blocking write queue entry for an internal clipboard `receive` pipe fd.
+pub struct PendingClipWrite {
+    pub fd: i32
+    pub data: Vec<u8>
+    pub off: u64
+    pub started_ms: u64
 }
 
 pub struct LockClipState {
     pub clip_history: Vec<ClipHistoryEntry> = []
     pub next_clip_id: u64 = 1u64
     pub active_clip_pipes: Vec<ActiveClipPipe> = []
+    pub pending_clip_writes: Vec<PendingClipWrite> = []
     pub internal_clip_bytes: Vec<u8> = []
     pub internal_clip_mimes: Vec<str> = []
     pub kbd_clients: Map<u64, u64> = Map.new()
@@ -52,6 +64,7 @@ pub fn LockClipState.new(now_ms: u64) -> LockClipState {
 
 priv fn escape_json_str(s: str) -> str {
     let b = std.bytes.Bytes.new()
+    let hex = "0123456789abcdef"
     for i in 0..s.len() {
         let ch = s.byte(i)
         if ch == '"' { b.push_str("\\\"") }
@@ -59,9 +72,39 @@ priv fn escape_json_str(s: str) -> str {
         else if ch == '\n' { b.push_str("\\n") }
         else if ch == '\r' { b.push_str("\\r") }
         else if ch == '\t' { b.push_str("\\t") }
+        else if ch == 0x08u8 { b.push_str("\\b") }
+        else if ch == 0x0cu8 { b.push_str("\\f") }
+        else if ch < 0x20u8 {
+            b.push_str("\\u00")
+            b.push_byte(hex.byte((ch / 16u8).to_u64()))
+            b.push_byte(hex.byte((ch % 16u8).to_u64()))
+        }
         else { b.push_byte(ch) }
     }
     b.to_str() ?? ""
+}
+
+priv fn utf8_slice_or_none(bytes: [u8]) -> Option<str> {
+    try { Option<str>.Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => Option<str>.None }
+}
+
+/// Return a valid UTF-8 string that never cuts a multi-byte sequence in half.
+priv fn clean_utf8_prefix(bytes: [u8]) -> str {
+    let n = bytes.len()
+    if n == 0u64 { return "" }
+    if utf8_slice_or_none(bytes) is .Some(s) { return s }
+    let floor = if n > 4u64 { n - 4u64 } else { 0u64 }
+    let cut = n
+    while cut > floor {
+        if utf8_slice_or_none(bytes[0..cut]) is .Some(s) { return s }
+        cut -= 1u64
+    }
+    // Interior bytes are invalid UTF-8: drop the trailing partial/invalid char and lossy-clean the rest.
+    let s = n - 1u64
+    while s > 0u64 && (bytes[s] & 0xc0u8) == 0x80u8 && (n - s) < 4u64 {
+        s -= 1u64
+    }
+    std.text.from_utf8_lossy(bytes[0..s])
 }
 
 priv fn is_text_mime(m: str) -> bool {
@@ -483,26 +526,27 @@ pub fn format_clipboard_history(lc: LockClipState) -> str {
     for i in 0..lc.clip_history.len() {
         if i > 0 { b.push_byte(',') }
         let e = lc.clip_history[i]
-        b.push_str("{\"id\":${e.id},\"text\":\"${escape_json_str(e.text)}\"}")
+        let tstr = if e.truncated { "true" } else { "false" }
+        b.push_str("{\"id\":${e.id},\"text\":\"${escape_json_str(e.text)}\",\"truncated\":$tstr}")
     }
     b.push_str("]}")
     b.to_str() ?? "{\"type\":\"clipboard.history\",\"entries\":[]}"
 }
 
-priv fn push_history_entry(mut lc: LockClipState, max_cap: u64, text: str, mimes: Vec<str>) {
+priv fn push_history_entry(mut lc: LockClipState, max_cap: u64, text: str, mimes: Vec<str>, truncated: bool) {
     if max_cap == 0u64 || text.is_empty() {
         return
     }
     // Deduplicate existing identical text and move to front (newest first).
     let keep: Vec<ClipHistoryEntry> = []
     for i in 0..lc.clip_history.len() {
-        if lc.clip_history[i].text != text {
+        if lc.clip_history[i].text != text || lc.clip_history[i].truncated != truncated {
             keep.push(lc.clip_history[i].clone())
         }
     }
     let id = lc.next_clip_id
     lc.next_clip_id += 1u64
-    let next: Vec<ClipHistoryEntry> = [ClipHistoryEntry { id, text: text.clone(), mimes: mimes.clone() }]
+    let next: Vec<ClipHistoryEntry> = [ClipHistoryEntry { id, text: text.clone(), mimes: mimes.clone(), truncated }]
     for i in 0..keep.len() {
         if next.len() >= max_cap { break }
         next.push(keep[i].clone())
@@ -609,6 +653,10 @@ pub fn forget_clipboard(
         let _ = artery.sys.ArterySys.fd_close(lc.active_clip_pipes[i].fd)
     }
     lc.active_clip_pipes = []
+    for i in 0..lc.pending_clip_writes.len() {
+        let _ = artery.sys.ArterySys.fd_close(lc.pending_clip_writes[i].fd)
+    }
+    lc.pending_clip_writes = []
     sel.clear_clipboard()
 }
 
@@ -626,13 +674,18 @@ pub fn service_clipboard_pipes(
         if req.fd < 0i32 { continue }
         if req.is_internal {
             if !req.is_primary && !lc.internal_clip_bytes.is_empty() {
-                let _ = artery.sys.ArterySys.fd_write_all(
-                    req.fd,
-                    lc.internal_clip_bytes.view_of(),
-                    lc.internal_clip_bytes.len(),
-                )
+                // Never block the compositor main loop on a slow reader: write nonblockingly
+                // and keep any unsent remainder in `pending_clip_writes` for later ticks.
+                let _ = artery.sys.ArterySys.fd_set_nonblock(req.fd, 1i32)
+                lc.pending_clip_writes.push(PendingClipWrite {
+                    fd: req.fd,
+                    data: lc.internal_clip_bytes.clone(),
+                    off: 0u64,
+                    started_ms: now_ms,
+                })
+            } else {
+                let _ = artery.sys.ArterySys.fd_close(req.fd)
             }
-            let _ = artery.sys.ArterySys.fd_close(req.fd)
         } else if req.source_id != 0u64 {
             let _ = sel.send_from_source(req.source_id, req.mime, req.fd)
             let _ = artery.sys.ArterySys.fd_close(req.fd)
@@ -640,6 +693,46 @@ pub fn service_clipboard_pipes(
             let _ = artery.sys.ArterySys.fd_close(req.fd)
         }
     }
+
+    // 1b. Progress queued non-blocking internal clipboard writes without stalling the loop.
+    let write_list = std.mem.take(mut lc.pending_clip_writes)
+    let keep_writes: Vec<PendingClipWrite> = []
+    for w in move write_list {
+        let done = false
+        loop {
+            if w.off >= w.data.len() {
+                done = true
+                break
+            }
+            let off = w.off
+            let rem = w.data.len() - off
+            let n = artery.sys.ArterySys.fd_write(w.fd, w.data.view_of()[off..], rem)
+            if n > 0i64 {
+                w.off += n.to_u64()
+                continue
+            }
+            if n == 0i64 {
+                done = true
+                break
+            }
+            let err = 0i64 - n
+            if err == 11i64 { // EAGAIN / EWOULDBLOCK
+                break
+            }
+            if err == 4i64 { // EINTR (shim already retries)
+                continue
+            }
+            artery.sys.log_err("clipboard: non-blocking client write failed (errno $err); closing fd")
+            done = true
+            break
+        }
+        if done || (now_ms > w.started_ms && (now_ms - w.started_ms) > CLIP_WRITE_TIMEOUT_MS) {
+            let _ = artery.sys.ArterySys.fd_close(w.fd)
+        } else {
+            keep_writes.push(move w)
+        }
+    }
+    lc.pending_clip_writes = keep_writes
 
     // 2. If clipboard changed to a live client source and history is enabled, capture text via pipe.
     if sel.clipboard_changed {
@@ -667,6 +760,7 @@ pub fn service_clipboard_pipes(
                             buf: [],
                             mimes: kept_mimes,
                             started_ms: now_ms,
+                            truncated: false,
                         })
                     } else {
                         let _ = artery.sys.ArterySys.fd_close(fds.a)
@@ -692,6 +786,7 @@ pub fn service_clipboard_pipes(
                     p.buf.push(scratch[j])
                 }
                 if take < un {
+                    p.truncated = true
                     closed = true
                     break
                 }
@@ -713,8 +808,8 @@ pub fn service_clipboard_pipes(
         if closed {
             let _ = artery.sys.ArterySys.fd_close(p.fd)
             if !p.buf.is_empty() {
-                let text = std.text.from_utf8_lossy(p.buf.view_of())
-                push_history_entry(mut lc, max_history, text, p.mimes)
+                let text = clean_utf8_prefix(p.buf.view_of())
+                push_history_entry(mut lc, max_history, text, p.mimes, p.truncated)
             }
         } else {
             still_open.push(move p)
@@ -862,7 +957,22 @@ pub fn tick_lock_idle_and_heal(
             .Command(cmd) => {
                 if lc.spawned_lock_gen != state.lock_power.lock_generation {
                     lc.spawned_lock_gen = state.lock_power.lock_generation
-                    let _ = artery.sys.spawn_sh(cmd)
+                    match artery.sys.spawn_sh(cmd) {
+                        .Ok(pid) => {
+                            artery.sys.log_err("lock: spawned external lock command (pid $pid)")
+                        }
+                        .Err(err) => {
+                            artery.sys.log_err("lock: failed to spawn lock command (err $err); falling back to built-in lock screen")
+                            state.lock_power.lock_owned_by_shell = true
+                            state.lock_power.external_lock_surface_id = .None
+                            let _ = sl.supersede_for_builtin()
+                            let gen = state.lock_power.lock_generation
+                            if state.lock_power.lock_broadcast_generation != gen {
+                                state.lock_power.lock_broadcast_generation = gen
+                                state.ipc.broadcast("{\"locked\":true,\"generation\":$gen,\"can_unlock\":true,\"can_authenticate\":true,\"type\":\"session.lock\"}", false)
+                            }
+                        }
+                    }
                 }
             }
             .BuiltIn => {
@@ -1014,9 +1124,9 @@ pub fn poll_config_watch(
 
 test "clipboard forget_clipboard_entry removes only target id and stays consistent on next copy" {
     let lc = LockClipState.new(0u64)
-    push_history_entry(mut lc, 16u64, "alpha", ["text/plain"])
-    push_history_entry(mut lc, 16u64, "beta", ["text/plain"])
-    push_history_entry(mut lc, 16u64, "gamma", ["text/plain"])
+    push_history_entry(mut lc, 16u64, "alpha", ["text/plain"], false)
+    push_history_entry(mut lc, 16u64, "beta", ["text/plain"], false)
+    push_history_entry(mut lc, 16u64, "gamma", ["text/plain"], false)
     assert lc.clip_history.len() == 3u64
     let target_id = lc.clip_history[1].id
     let other_newer_id = lc.clip_history[0].id
@@ -1039,7 +1149,7 @@ test "clipboard forget_clipboard_entry removes only target id and stays consiste
     assert json_after.contains("gamma")
 
     // Simulate runtime.blood next-copy refresh: forgotten id is never resurrected.
-    push_history_entry(mut lc, 16u64, "delta", ["text/plain"])
+    push_history_entry(mut lc, 16u64, "delta", ["text/plain"], false)
     let json_next_copy = format_clipboard_history(lc)
     assert json_next_copy.contains("delta")
     assert json_next_copy.contains("alpha")
