@@ -9115,7 +9115,7 @@ priv fn ArteryRuntime.apply_session_unlock(
     rt.handlers.session_lock.just_unlocked = false
     rt.handlers.selection.session_locked = false
     rt.handlers.output_mgmt.session_locked = false
-    if !state.lock_power.lock_owned_by_shell {
+    if state.lock_power.locked && !state.lock_power.lock_owned_by_shell {
         state.lock_power.locked = false
         state.ipc.broadcast("{\"type\":\"session.unlock\",\"generation\":${state.lock_power.lock_generation}}", false)
         if state.focused_view_id > 0u32 {
@@ -9740,7 +9740,9 @@ pub fn ArteryRuntime.dispatch_wayland_events(
     if rt.handlers.session_lock.just_locked {
         rt.handlers.session_lock.just_locked = false
         state.lock_power.locked = true
-        state.lock_power.lock_owned_by_shell = false
+        if !rt.handlers.session_lock.builtin_locked {
+            state.lock_power.lock_owned_by_shell = false
+        }
         rt.lc.last_lock_gen_logged = state.lock_power.lock_generation
         rt.reap_on_session_lock(mut state)
     }
@@ -16014,4 +16016,66 @@ test "shell watch url stripping and xwayland displayfd validation helpers" {
     assert parse_xwayland_display_num([49u8, 97u8, 10u8]) is .None
     assert parse_xwayland_display_num([48u8, 59u8, 10u8]) is .None
     assert parse_xwayland_display_num([255u8, 10u8]) is .None
+}
+
+test "builtin lock preserves shell ownership across supersede_for_builtin and dispatch_wayland_events" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = edge_test_runtime()?
+        let state = artery.state.ArteryState.new(1920, 1080)
+        let cid = state.ipc.next_client_id
+        state.ipc.next_client_id += 1u64
+        state.ipc.clients.push(artery.ipc.server.IpcClient {
+            id: cid,
+            fd: -1i32,
+            pid: 1002i32,
+            exe: .Some("/usr/bin/artery"),
+            trusted: true,
+            is_shell: true,
+        })
+
+        state.lock_power.mode = artery.state.lock_power.LockMode.BuiltIn
+        state.lock_power.perform_lock_now()
+        let gen = state.lock_power.lock_generation
+        assert state.lock_power.locked
+        assert state.lock_power.lock_owned_by_shell
+
+        // Tick 1: tick_lock_idle_and_heal calls supersede_for_builtin (sets builtin_locked + just_locked).
+        // Tick 2: dispatch_wayland_events drains just_locked without clobbering lock_owned_by_shell.
+        rt.dispatch_wayland_events(mut state, 1000u64)
+        assert state.lock_power.locked
+        assert state.lock_power.lock_owned_by_shell
+        assert rt.handlers.session_lock.builtin_locked
+        assert rt.handlers.session_lock.just_locked
+
+        rt.dispatch_wayland_events(mut state, 1016u64)
+        assert state.lock_power.locked
+        assert state.lock_power.lock_owned_by_shell
+        assert rt.is_builtin_locked(state)
+        assert !rt.handlers.session_lock.just_locked
+        assert rt.handlers.selection.session_locked
+
+        // Shell reports drawn for current generation -> dispatch_wayland_events presents frame and transitions to drawing.
+        rt.shell_surface_id = 42u64
+        state.lock_power.mark_drawn(gen)
+        assert state.lock_power.lock_drawn_generation == gen
+        rt.dispatch_wayland_events(mut state, 1032u64)
+        assert state.lock_power.is_drawing()
+        assert rt.handlers.session_lock.builtin_drawing
+        assert rt.is_builtin_locked(state)
+
+        // Built-in unlock via PAM (unlock + unlock_from_builtin) must not double-broadcast on next tick.
+        state.ipc.clients[0].tx_buf = std.bytes.Bytes.new()
+        state.lock_power.unlock()
+        rt.handlers.session_lock.unlock_from_builtin()
+        assert rt.handlers.session_lock.just_unlocked
+        rt.dispatch_wayland_events(mut state, 1048u64)
+        assert !state.lock_power.locked
+        assert !rt.handlers.session_lock.just_unlocked
+        assert !rt.handlers.selection.session_locked
+        let raw_unlock = state.ipc.clients[0].tx_buf.to_str() ?? ""
+        assert !raw_unlock.contains("session.unlock")
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
 }
