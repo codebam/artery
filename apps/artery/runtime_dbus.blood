@@ -37,6 +37,8 @@ pub const MAX_PIXMAP_DIM: u32 = 512u32
 pub const MAX_PIXMAP_BYTES: u64 = 1_048_576u64
 /// Maximum nested submenu entries tracked per open tray menu stack.
 pub const MAX_SUBMENU_DEPTH: u64 = 16u64
+pub const SYSTEM_BUS_RECONNECT_MIN_MS: u64 = 1_000u64
+pub const SYSTEM_BUS_RECONNECT_MAX_MS: u64 = 30_000u64
 
 pub struct InhibitHold {
     pub cookie: u32
@@ -224,6 +226,10 @@ pub struct DbusRuntimeState {
     pub bt_adapter_path: str = ""
     pub bt_discovering: bool = false
     pub bt_devices: Vec<CachedBtDevice> = []
+    pub system_bus_disconnected: bool = false
+    pub system_bus_reconnect_pending: bool = false
+    pub system_bus_retry_delay_ms: u64 = 0u64
+    pub system_bus_retry_at_ms: u64 = 0u64
 }
 
 pub fn DbusRuntimeState.new() -> DbusRuntimeState {
@@ -1643,7 +1649,7 @@ pub fn on_dbus_connected(
     }
 
     // Open system D-Bus non-fatally for logind, UPower, power-profiles-daemon, NM, BlueZ.
-    init_system_bus(mut rt, mut state)
+    let _ = init_system_bus(mut rt, mut state)
 
     let dc = match rt.dbus_session {
         .Some(c) => c
@@ -1849,7 +1855,7 @@ pub fn poll_dbus(
     flush_persisted_state(mut rt.dbus_state)
 
     // Poll system D-Bus (logind PrepareForSleep, UPower, PPD).
-    poll_system_bus(mut rt, mut state)
+    poll_system_bus(mut rt, mut state, now_ms)
 
     // Reap stale screenshots periodically (~60s).
     if rt.dbus_state.screenshots_reaped_ms == 0u64 || now_ms >= rt.dbus_state.screenshots_reaped_ms + SCREENSHOT_REAP_INTERVAL_MS {
@@ -5651,16 +5657,38 @@ priv fn handle_portal_input_capture(
 // System Bus: logind, UPower, power-profiles-daemon, NetworkManager, BlueZ
 // ---------------------------------------------------------------------------
 
+priv fn system_bus_next_retry_delay_ms(prev: u64) -> u64 {
+    if prev < SYSTEM_BUS_RECONNECT_MIN_MS { return SYSTEM_BUS_RECONNECT_MIN_MS }
+    if prev >= SYSTEM_BUS_RECONNECT_MAX_MS / 2u64 { return SYSTEM_BUS_RECONNECT_MAX_MS }
+    prev * 2u64
+}
+
+priv fn reset_system_bus_caches(mut d: DbusRuntimeState) {
+    d.logind_owner = ""
+    d.nm_wifi_device = ""
+    d.nm_scanning = false
+    d.bt_adapter_path = ""
+    d.bt_discovering = false
+    d.bt_devices = []
+    d.power_profiles = []
+    d.sleep_lock_pending = false
+    d.sleep_wake_pending = false
+}
+
 priv fn init_system_bus(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
-) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys } {
+) -> bool needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys } {
     let sc = try {
         artery_dbus.DbusConn.open_system()?
     } catch {
         artery_dbus.DbusError { message } => {
             artery.sys.log_err("system dbus unavailable: $message")
-            return
+            rt.dbus_state.system_bus_disconnected = true
+            rt.dbus_state.system_bus_reconnect_pending = true
+            rt.dbus_state.system_bus_retry_delay_ms = SYSTEM_BUS_RECONNECT_MIN_MS
+            rt.dbus_state.system_bus_retry_at_ms = 0u64
+            return false
         }
     }
     let _ = provide { std.mem.Arena } {
@@ -5681,15 +5709,32 @@ priv fn init_system_bus(
         refresh_power_snapshot(mut rt, mut state, sc)
     }
     rt.dbus_state.sys_conn = .Some(sc)
+    rt.dbus_state.system_bus_disconnected = false
+    rt.dbus_state.system_bus_reconnect_pending = false
+    rt.dbus_state.system_bus_retry_delay_ms = 0u64
+    rt.dbus_state.system_bus_retry_at_ms = 0u64
+    true
 }
 
 priv fn poll_system_bus(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
+    now_ms: u64,
 ) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys } {
     let sc = match rt.dbus_state.sys_conn {
         .Some(c) => c
-        .None => return
+        .None => {
+            if rt.dbus_state.system_bus_reconnect_pending && now_ms >= rt.dbus_state.system_bus_retry_at_ms {
+                if init_system_bus(mut rt, mut state) {
+                    artery.sys.log_err("system dbus reconnected")
+                } else {
+                    let delay = system_bus_next_retry_delay_ms(rt.dbus_state.system_bus_retry_delay_ms)
+                    rt.dbus_state.system_bus_retry_delay_ms = delay
+                    rt.dbus_state.system_bus_retry_at_ms = now_ms + delay
+                }
+            }
+            return
+        }
     }
     let _ = sc.dispatch(0i32)
     let disconnected = false
@@ -5712,7 +5757,13 @@ priv fn poll_system_bus(
         }
     }
     if disconnected {
+        artery.sys.log_err("system dbus disconnected — resetting cached state and scheduling reconnect")
         close_system_bus(mut rt.dbus_state)
+        reset_system_bus_caches(mut rt.dbus_state)
+        rt.dbus_state.system_bus_disconnected = true
+        rt.dbus_state.system_bus_reconnect_pending = true
+        rt.dbus_state.system_bus_retry_delay_ms = SYSTEM_BUS_RECONNECT_MIN_MS
+        rt.dbus_state.system_bus_retry_at_ms = now_ms + SYSTEM_BUS_RECONNECT_MIN_MS
     }
 }
 
@@ -5743,6 +5794,14 @@ priv fn apply_logind_name_owner(
         release_sleep_inhibitor(mut d)
         return true
     }
+    false
+}
+
+priv fn is_power_properties_iface(iface: str) -> bool {
+    if iface == "org.freedesktop.UPower" { return true }
+    if iface == "org.freedesktop.UPower.Device" { return true }
+    if iface == "org.freedesktop.UPower.PowerProfiles" { return true }
+    if iface == artery.services.PPD_BUS { return true }
     false
 }
 
@@ -5791,7 +5850,11 @@ priv fn handle_system_signal(
     }
 
     if msg.iface == "org.freedesktop.DBus.Properties" && msg.member == "PropertiesChanged" {
-        refresh_power_snapshot(mut rt, mut state, sc)
+        let d = artery_dbus.TlvDecoder.new(msg.body.clone())
+        let changed_iface = try { d.read_str()? } catch { std.Malformed { .. } => return }
+        if is_power_properties_iface(changed_iface) {
+            refresh_power_snapshot(mut rt, mut state, sc)
+        }
     }
 }
 
@@ -6951,28 +7014,43 @@ pub fn handle_service_ipc(
         let prof = req.profile ?? ""
         let valid = prof == "power-saver" || prof == "balanced" || prof == "performance"
         if !valid && !rt.dbus_state.power_profiles.contains(prof) {
+            send_ipc_error(mut state, client_id, "power.profile", "power.profile: invalid profile: $prof")
             return
         }
-        if rt.dbus_state.sys_conn is .Some(sc) {
-            let _ = provide { std.mem.Arena } {
-                let ppd_bus = ""
-                let ppd_path = ""
-                if name_has_owner(sc, "org.freedesktop.UPower.PowerProfiles") {
-                    ppd_bus = "org.freedesktop.UPower.PowerProfiles"
-                    ppd_path = "/org/freedesktop/UPower/PowerProfiles"
-                } else if name_has_owner(sc, artery.services.PPD_BUS) {
-                    ppd_bus = artery.services.PPD_BUS
-                    ppd_path = artery.services.PPD_PATH
-                }
-                if !ppd_bus.is_empty() {
-                    let args = artery_dbus.TlvEncoder.new()
-                    args.push_str(ppd_bus)
-                    args.push_str("ActiveProfile")
-                    args.push_variant_str(prof)
-                    let _ = dbus_call_opt(sc, ppd_bus, ppd_path, "org.freedesktop.DBus.Properties", "Set", args, 2000i32)
+        let sc = match rt.dbus_state.sys_conn {
+            .Some(c) => c
+            .None => {
+                send_ipc_error(mut state, client_id, "power.profile", "power.profile: system bus unavailable")
+                return
+            }
+        }
+        let err_msg = ""
+        let _ = provide { std.mem.Arena } {
+            let ppd_bus = ""
+            let ppd_path = ""
+            if name_has_owner(sc, "org.freedesktop.UPower.PowerProfiles") {
+                ppd_bus = "org.freedesktop.UPower.PowerProfiles"
+                ppd_path = "/org/freedesktop/UPower/PowerProfiles"
+            } else if name_has_owner(sc, artery.services.PPD_BUS) {
+                ppd_bus = artery.services.PPD_BUS
+                ppd_path = artery.services.PPD_PATH
+            }
+            if ppd_bus.is_empty() {
+                err_msg = "power.profile: power profiles daemon unavailable"
+            } else {
+                let args = artery_dbus.TlvEncoder.new()
+                args.push_str(ppd_bus)
+                args.push_str("ActiveProfile")
+                args.push_variant_str(prof)
+                if dbus_call_opt(sc, ppd_bus, ppd_path, "org.freedesktop.DBus.Properties", "Set", args, 2000i32) is .None {
+                    err_msg = "power.profile: failed to set active profile: $prof"
+                } else {
                     refresh_power_snapshot(mut rt, mut state, sc)
                 }
             }
+        }
+        if !err_msg.is_empty() {
+            send_ipc_error(mut state, client_id, "power.profile", err_msg)
         }
         return
     }
@@ -10663,4 +10741,44 @@ test "screensaver active state and elapsed active seconds track lock/idle state"
     assert screensaver_active_seconds(true, .Some(9000u64), 1000u64) == 0u32
     assert screensaver_active_seconds(true, .None, 9000u64) == 0u32
     assert screensaver_active_seconds(true, .Some(0u64), 5_000_000_000_000u64) == 4_294_967_295u32
+}
+
+test "power PropertiesChanged filter accepts only UPower, PowerProfiles, and PPD interfaces" {
+    assert is_power_properties_iface("org.freedesktop.UPower")
+    assert is_power_properties_iface("org.freedesktop.UPower.Device")
+    assert is_power_properties_iface("org.freedesktop.UPower.PowerProfiles")
+    assert is_power_properties_iface("net.hadess.PowerProfiles")
+    assert !is_power_properties_iface("org.freedesktop.NetworkManager.Device")
+    assert !is_power_properties_iface("org.freedesktop.login1.Manager")
+    assert !is_power_properties_iface("com.example.Unrelated")
+    assert !is_power_properties_iface("")
+}
+
+test "system bus reconnect backoff doubles up to cap and cache reset clears stale peers" {
+    assert system_bus_next_retry_delay_ms(0u64) == SYSTEM_BUS_RECONNECT_MIN_MS
+    assert system_bus_next_retry_delay_ms(1_000u64) == 2_000u64
+    assert system_bus_next_retry_delay_ms(8_000u64) == 16_000u64
+    assert system_bus_next_retry_delay_ms(20_000u64) == SYSTEM_BUS_RECONNECT_MAX_MS
+    assert system_bus_next_retry_delay_ms(SYSTEM_BUS_RECONNECT_MAX_MS) == SYSTEM_BUS_RECONNECT_MAX_MS
+
+    let d = DbusRuntimeState.new()
+    d.logind_owner = ":1.5"
+    d.nm_wifi_device = "/org/freedesktop/NetworkManager/Devices/3"
+    d.nm_scanning = true
+    d.bt_adapter_path = "/org/bluez/hci0"
+    d.bt_discovering = true
+    d.bt_devices.push(CachedBtDevice { path: "/org/bluez/hci0/dev_AA", address: "AA:BB" })
+    d.power_profiles = ["balanced", "performance"]
+    d.sleep_lock_pending = true
+    d.sleep_wake_pending = true
+    reset_system_bus_caches(mut d)
+    assert d.logind_owner.is_empty()
+    assert d.nm_wifi_device.is_empty()
+    assert !d.nm_scanning
+    assert d.bt_adapter_path.is_empty()
+    assert !d.bt_discovering
+    assert d.bt_devices.is_empty()
+    assert d.power_profiles.is_empty()
+    assert !d.sleep_lock_pending
+    assert !d.sleep_wake_pending
 }
