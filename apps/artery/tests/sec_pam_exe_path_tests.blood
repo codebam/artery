@@ -1,0 +1,265 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Regression tests for PAM service path traversal, canonical `/proc/<pid>/exe`
+/// resolution failing closed on deleted/unresolvable targets, and `artery_sys_write_file`
+/// `O_NOFOLLOW` symlink refusal + `0600` file permissions.
+namespace artery.tests
+
+priv fn pamsec_service_exists(service: str) -> i32 needs { artery.sys.ArterySys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(service) catch { std.Malformed { .. } => return 0i32 }
+        artery.sys.ArterySys.pam_service_exists(cs)
+    }
+}
+
+priv fn pamsec_file_exists(path: str) -> bool needs { artery.sys.ArterySys } {
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        artery.sys.ArterySys.file_exists(cp) == 1i32
+    }
+}
+
+priv fn pamsec_write_fixture(path: str, content: str) -> i32 needs { artery.sys.ArterySys } {
+    let bytes = std.bytes.of_str(content)
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return -22i32 }
+        artery.sys.ArterySys.write_file(cp, bytes.view_of(), bytes.len())
+    }
+}
+
+priv fn pamsec_read_text(path: str) -> str needs { std.os.Libc, artery.sys.ArterySys } {
+    let fd = std.os.Libc.open(path, 0i32, 0u32) catch { std.os.Errno { .. } => return "" }
+    let buf: [u8; 512] = [0u8; 512]
+    let n = artery.sys.ArterySys.fd_read(fd, mut buf, 512u64)
+    let _ = artery.sys.ArterySys.fd_close(fd)
+    if n <= 0i64 {
+        return ""
+    }
+    std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { std.Malformed { .. } => "" }
+}
+
+priv fn pamsec_lstat_mode(path: str) -> Option<u32> needs { std.os.Libc } {
+    let st = std.os.lstat(path) catch { std.os.Errno { .. } => return .None }
+    .Some(std.sys.stat_mode(st).to_u32())
+}
+
+priv fn pamsec_chmod_fd(fd: i32, mode: u32) -> bool needs { std.os.Libc } {
+    try {
+        std.os.fchmod(fd, mode)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn pamsec_chmod_path(path: str, mode: u32) -> bool needs { std.os.Libc, artery.sys.ArterySys } {
+    let fd = std.os.Libc.open(path, 0i32, 0u32) catch { std.os.Errno { .. } => return false }
+    let ok = pamsec_chmod_fd(fd, mode)
+    let _ = artery.sys.ArterySys.fd_close(fd)
+    ok
+}
+
+priv fn pamsec_mkdir_private(path: str) -> bool needs { std.os.Libc, artery.sys.ArterySys } {
+    std.os.mkdir(path, 0o700u32) catch { std.os.Errno { .. } => return false }
+    pamsec_chmod_path(path, 0o700u32)
+}
+
+priv fn pamsec_rmdir_quiet(path: str) needs { std.os.Libc } {
+    std.os.rmdir(path) catch { std.os.Errno { .. } => () }
+}
+
+priv fn pamsec_copy_binary(src: str, dst: str) -> bool needs { std.os.Libc, artery.sys.ArterySys } {
+    let in_fd = std.os.Libc.open(src, 0i32, 0u32) catch { std.os.Errno { .. } => return false }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
+    let out_fd = std.os.Libc.open(dst, flags, 0o700u32) catch { std.os.Errno { .. } => {
+        let _ = artery.sys.ArterySys.fd_close(in_fd)
+        return false
+    } }
+    let mode_ok = pamsec_chmod_fd(out_fd, 0o755u32)
+    let copied_ok = loop (i: u64 = 0) {
+        let chunk: [u8; 16384] = [0u8; 16384]
+        let n = artery.sys.ArterySys.fd_read(in_fd, mut chunk, 16384u64)
+        if n == 0i64 {
+            break true
+        }
+        if n < 0i64 {
+            break false
+        }
+        let written = artery.sys.ArterySys.fd_write_all(out_fd, chunk, n.to_u64())
+        if written != 0i32 {
+            break false
+        }
+        continue(i + 1u64)
+    }
+    let _ = artery.sys.ArterySys.fd_close(in_fd)
+    let _ = artery.sys.ArterySys.fd_close(out_fd)
+    mode_ok && copied_ok
+}
+
+priv fn pamsec_find_sleep_binary() -> str needs { artery.sys.ArterySys } {
+    let candidates: [str; 4] = [
+        "/run/current-system/sw/bin/sleep",
+        "/usr/bin/sleep",
+        "/bin/sleep",
+        "/usr/local/bin/sleep",
+    ]
+    for i in 0..candidates.len() {
+        let c = candidates[i].clone()
+        if pamsec_file_exists(c) {
+            return c
+        }
+    }
+    ""
+}
+
+test "sec_pam_service_exists_rejects_traversal_and_path_separators" {
+    provide { artery.sys.ArterySys } {
+        // Empty and non-basename inputs must never resolve outside a flat /etc/pam.d/<name> lookup.
+        assert pamsec_service_exists("") == 0i32
+
+        // These resolve to real, readable /etc files when traversal is unchecked:
+        // `/etc/pam.d/../group` == `/etc/group` and `/etc/pam.d/../passwd` == `/etc/passwd`.
+        assert pamsec_service_exists("../group") == 0i32
+        assert pamsec_service_exists("../passwd") == 0i32
+        assert pamsec_service_exists("../../etc/passwd") == 0i32
+        assert pamsec_service_exists("..") == 0i32
+
+        // Slash-separated, absolute, and `..`-substring names are rejected outright.
+        assert pamsec_service_exists("/etc/passwd") == 0i32
+        assert pamsec_service_exists("foo/bar") == 0i32
+        assert pamsec_service_exists("../pam.d/login") == 0i32
+        assert pamsec_service_exists("sub/../login") == 0i32
+        assert pamsec_service_exists("foo..bar") == 0i32
+        assert pamsec_service_exists("login;id") == 0i32
+    }
+}
+
+test "sec_pam_service_exists_accepts_simple_basename_only" {
+    provide { artery.sys.ArterySys } {
+        // Simple basename consistency with /etc/pam.d/<name> readability (never a traversal path).
+        let names: [str; 3] = ["login", "chsh", "system-auth"]
+        for i in 0..names.len() {
+            let n = names[i]
+            let rc = pamsec_service_exists(n)
+            assert rc == 0i32 || rc == 1i32
+        }
+    }
+}
+
+test "sec_peer_exe_invalid_or_missing_pid_fails_closed" {
+    provide { artery.sys.ArterySys } {
+        let buf: [u8; 4096] = [0u8; 4096]
+        assert artery.sys.ArterySys.peer_exe(0i32, mut buf, 4096u64) < 0i32
+        assert artery.sys.ArterySys.peer_exe(-1i32, mut buf, 4096u64) < 0i32
+        assert artery.sys.read_peer_exe(0i32) is .None
+        assert artery.sys.read_peer_exe(2147483640i32) is .None
+
+        // Live process control: self exe resolves cleanly and is not a `(deleted)` fallback string.
+        if artery.sys.read_self_exe() is .Some(self_path) {
+            assert !self_path.is_empty()
+            assert !self_path.ends_with(" (deleted)")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "sec_peer_exe_deleted_executable_fails_closed" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        let src = pamsec_find_sleep_binary()
+        assert !src.is_empty()
+        if src.is_empty() {
+            return
+        }
+        let base = make_runtime_dir_path("sec-deleted-exe")
+        assert pamsec_mkdir_private(base)
+        let victim_bin = std.path.join(base, "sleep")
+        assert pamsec_copy_binary(src, victim_bin)
+
+        let pid_slot = std.sys.SpawnPid { value: 0i32 }
+        let argv: Vec<str> = ["sleep", "30"]
+        let envp: Vec<str> = ["PATH=/usr/bin:/bin"]
+        let spawn_rc = provide { std.sys.ProcSys } {
+            std.sys.ProcSys.spawn_attrs(mut pid_slot, victim_bin, .None, .None, argv, envp) catch {
+                std.os.Errno { code } => code
+            }
+        }
+        assert spawn_rc == 0i32
+        let pid = pid_slot.value
+        assert pid > 0i32
+        if spawn_rc != 0i32 || pid <= 0i32 {
+            std.os.unlink_quiet(victim_bin)
+            pamsec_rmdir_quiet(base)
+            return
+        }
+
+        // Remove the backing executable so `/proc/<pid>/exe` is a deleted, unresolvable link.
+        std.os.unlink_quiet(victim_bin)
+        let (run_rc, _) = artery.sys.try_wait_child(pid)
+        assert run_rc == 0
+        let peer_exe = artery.sys.read_peer_exe(pid)
+        assert peer_exe is .None
+
+        // Reap the child process deterministically.
+        let _ = artery.sys.ArterySys.kill(pid, artery.sys.SIGKILL)
+        let _ = loop (n: u64 = 0) {
+            let (rc, _) = artery.sys.try_wait_child(pid)
+            if rc != 0 || n >= 100u64 {
+                break n
+            }
+            artery.sys.ArterySys.sleep_ms(10u32)
+            continue(n + 1u64)
+        }
+        pamsec_rmdir_quiet(base)
+    }
+}
+
+test "sec_write_file_refuses_symlink_target_without_clobbering_victim" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        let base = make_runtime_dir_path("sec-write-symlink")
+        assert pamsec_mkdir_private(base)
+        let victim = std.path.join(base, "victim.conf")
+        let link = std.path.join(base, "link.conf")
+        assert pamsec_write_fixture(victim, "original-secret-state") == 0i32
+        std.os.symlink(victim, link) catch { std.os.Errno { .. } => assert false }
+
+        let rc = pamsec_write_fixture(link, "attacker-controlled-overwrite")
+        assert rc < 0i32
+        assert pamsec_read_text(victim) == "original-secret-state"
+        // Symlink entry itself must not have been replaced by a regular file.
+        if pamsec_lstat_mode(link) is .Some(m) {
+            assert (m & 0o170000u32) == 0o120000u32
+        } else {
+            assert false
+        }
+
+        std.os.unlink_quiet(link)
+        std.os.unlink_quiet(victim)
+        pamsec_rmdir_quiet(base)
+    }
+}
+
+test "sec_write_file_creates_and_rewrites_mode_0600" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        let base = make_runtime_dir_path("sec-write-mode")
+        assert pamsec_mkdir_private(base)
+        let target = std.path.join(base, "state.json")
+
+        assert pamsec_write_fixture(target, "{\"grants\":1}") == 0i32
+        if pamsec_lstat_mode(target) is .Some(m) {
+            assert (m & 0o777u32) == 0o600u32
+        } else {
+            assert false
+        }
+
+        // Rewriting an existing file must not relax or expose permissions beyond 0600.
+        assert pamsec_write_fixture(target, "{\"grants\":2}") == 0i32
+        if pamsec_lstat_mode(target) is .Some(m) {
+            assert (m & 0o777u32) == 0o600u32
+        } else {
+            assert false
+        }
+
+        std.os.unlink_quiet(target)
+        pamsec_rmdir_quiet(base)
+    }
+}

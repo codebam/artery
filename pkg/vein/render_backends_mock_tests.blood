@@ -1,0 +1,187 @@
+namespace vein
+
+priv fn render_mock_expect_gles_init_failed(res: Result<render.GlesRenderer, render.RenderError>) needs { render.VeinRenderSys } {
+    match res {
+        .Ok(g) => {
+            g.destroy()
+            assert false
+        }
+        .Err(render.RenderError.InitFailed { .. }) => {}
+        .Err(_) => assert false,
+    }
+}
+
+priv fn render_mock_expect_texture_failed(res: Result<render.TextureId, render.RenderError>) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(render.RenderError.TextureFailed { .. }) => {}
+        .Err(_) => assert false,
+    }
+}
+
+priv fn render_mock_expect_readback_failed(res: Result<Vec<u8>, render.RenderError>) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(render.RenderError.ReadbackFailed { .. }) => {}
+        .Err(_) => assert false,
+    }
+}
+
+test "gles and vulkan renderer create failures report InitFailed" {
+    provide { render.VeinRenderSys } {
+        // Negative DRM fd is rejected before any EGL/GBM initialization.
+        let gbm_res = try render.GlesRenderer.create_gbm(-1i32)
+        render_mock_expect_gles_init_failed(gbm_res)
+
+        // Vulkan create failure: if no ICD is present the first call fails; if a
+        // driver is present, exhausting the four context slots makes the fifth
+        // call fail. Either way the wrapper reports InitFailed and cleans up.
+        let held: Vec<render.VulkanRenderer> = []
+        let attempts = 0u64
+        let failed = false
+        let init_failed = false
+        let other_error = false
+        while attempts < 5u64 && !failed {
+            attempts = attempts + 1u64
+            let res = try render.VulkanRenderer.create(0u64, false)
+            match res {
+                .Ok(v) => held.push(v),
+                .Err(render.RenderError.InitFailed { .. }) => {
+                    init_failed = true
+                    failed = true
+                }
+                .Err(_) => {
+                    other_error = true
+                    failed = true
+                }
+            }
+        }
+        for h in held {
+            h.destroy()
+        }
+        assert !other_error
+        assert init_failed
+        assert attempts <= 5u64
+    }
+}
+
+test "gles and vulkan wrappers guard dmabuf formats and empty import" {
+    provide { render.VeinRenderSys } {
+        let g = render.GlesRenderer { handle: 0u64 }
+        let v = render.VulkanRenderer { handle: 0u64 }
+
+        // Private helper branches return empty without touching FFI or a context.
+        assert g.query_dmabuf_formats(0u32).len() == 0u64
+        assert v.query_dmabuf_formats(0u32).len() == 0u64
+
+        let empty_desc = render.DmabufDesc {
+            width: 64u32,
+            height: 64u32,
+            fourcc: render.FOURCC_ARGB8888,
+            fds: [],
+            offsets: [],
+            strides: [],
+            modifiers: [],
+            ycbcr: render.YcbcrInfo.auto(),
+        }
+
+        let g_import_res = try g.import_dmabuf(empty_desc)
+        render_mock_expect_texture_failed(g_import_res)
+
+        let v_import_res = try v.import_dmabuf(empty_desc)
+        render_mock_expect_texture_failed(v_import_res)
+    }
+}
+
+test "gles and vulkan wrappers guard readback dimensions and short buffers" {
+    provide { render.VeinRenderSys } {
+        let g = render.GlesRenderer { handle: 0u64 }
+        let v = render.VulkanRenderer { handle: 0u64 }
+
+        // Zero / negative dimensions fail before touching FFI.
+        let g_w0 = try g.read_pixels(0u64, 0i32, 0i32, 0i32, 10i32)
+        render_mock_expect_readback_failed(g_w0)
+        let g_h0 = try g.read_pixels(0u64, 0i32, 0i32, 10i32, 0i32)
+        render_mock_expect_readback_failed(g_h0)
+        let g_neg = try g.read_pixels(0u64, 0i32, 0i32, -2i32, -3i32)
+        render_mock_expect_readback_failed(g_neg)
+
+        let v_w0 = try v.read_pixels(0u64, 0i32, 0i32, 0i32, 10i32)
+        render_mock_expect_readback_failed(v_w0)
+        let v_h0 = try v.read_pixels(0u64, 0i32, 0i32, 10i32, 0i32)
+        render_mock_expect_readback_failed(v_h0)
+        let v_neg = try v.read_pixels(0u64, 0i32, 0i32, -1i32, -1i32)
+        render_mock_expect_readback_failed(v_neg)
+
+        // read_pixels_bgra_into rejects bad dimensions and undersized buffers.
+        let short_buf: Vec<u8> = std.Vec.filled(10u64, 0u8)
+        let rc_short = v.read_pixels_bgra_into(
+            0u64,
+            0i32,
+            0i32,
+            4i32,
+            4i32,
+            mut short_buf.slice_mut(0u64, 10u64),
+        )
+        assert rc_short == -1i32
+
+        let edge_buf: Vec<u8> = std.Vec.filled(63u64, 0u8)
+        let rc_edge = v.read_pixels_bgra_into(
+            0u64,
+            0i32,
+            0i32,
+            4i32,
+            4i32,
+            mut edge_buf.slice_mut(0u64, 63u64),
+        )
+        assert rc_edge == -1i32
+
+        let full_buf: Vec<u8> = std.Vec.filled(64u64, 0u8)
+        let rc_zero_w = v.read_pixels_bgra_into(
+            0u64,
+            0i32,
+            0i32,
+            0i32,
+            4i32,
+            mut full_buf.slice_mut(0u64, 64u64),
+        )
+        assert rc_zero_w == -1i32
+        let rc_zero_h = v.read_pixels_bgra_into(
+            0u64,
+            0i32,
+            0i32,
+            4i32,
+            0i32,
+            mut full_buf.slice_mut(0u64, 64u64),
+        )
+        assert rc_zero_h == -1i32
+        let rc_neg_w = v.read_pixels_bgra_into(
+            0u64,
+            0i32,
+            0i32,
+            -1i32,
+            4i32,
+            mut full_buf.slice_mut(0u64, 64u64),
+        )
+        assert rc_neg_w == -1i32
+    }
+}
+
+test "vulkan update_shm rejects zero fields and short pixel slices" {
+    provide { render.VeinRenderSys } {
+        let v = render.VulkanRenderer { handle: 0u64 }
+        let data: Vec<u8> = std.Vec.filled(16u64, 0u8)
+        let short_data: Vec<u8> = std.Vec.filled(15u64, 0u8)
+
+        // tex_id == 0
+        assert !v.update_shm(0u64, data.view_of(), 4u32, 4u32, 4u32, render.FOURCC_ARGB8888)
+        // width == 0
+        assert !v.update_shm(1u64, data.view_of(), 0u32, 4u32, 4u32, render.FOURCC_ARGB8888)
+        // height == 0
+        assert !v.update_shm(1u64, data.view_of(), 4u32, 0u32, 4u32, render.FOURCC_ARGB8888)
+        // pixels.len() < stride * height (16 needed, 15 supplied)
+        assert !v.update_shm(1u64, short_data.view_of(), 4u32, 4u32, 4u32, render.FOURCC_ARGB8888)
+        // stride * height is larger than supplied pixels even for a narrow width
+        assert !v.update_shm(1u64, short_data.view_of(), 1u32, 4u32, 4u32, render.FOURCC_ARGB8888)
+    }
+}

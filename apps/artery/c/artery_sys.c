@@ -20,10 +20,12 @@
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -322,8 +324,25 @@ int32_t artery_sys_current_user(char *out_buf, size_t out_cap) {
     return (int32_t)n;
 }
 
+/* Strict PAM service name allowlist: [A-Za-z0-9._-]+ with no ".." substring. */
+static int pam_service_name_valid(const char *service) {
+    if (!service || !service[0] || strstr(service, "..") != NULL) {
+        return 0;
+    }
+    for (const unsigned char *p = (const unsigned char *)service; *p; p++) {
+        unsigned char c = *p;
+        if (!((c >= 'A' && c <= 'Z') ||
+              (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') ||
+              c == '.' || c == '_' || c == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int32_t artery_sys_pam_service_exists(const char *service) {
-    if (!service || !service[0]) {
+    if (!pam_service_name_valid(service)) {
         return 0;
     }
     char path[256];
@@ -421,6 +440,15 @@ int32_t artery_pam_async_submit(
     if (!service || !user || !password) {
         return -EINVAL;
     }
+    size_t service_len = strlen(service);
+    size_t user_len = strlen(user);
+    if (service_len >= sizeof(g_pam_async.job_service) ||
+        user_len >= sizeof(g_pam_async.job_user)) {
+        return -ENAMETOOLONG;
+    }
+    if (!pam_service_name_valid(service)) {
+        return -EINVAL;
+    }
     pthread_mutex_lock(&g_pam_async.mu);
     if (g_pam_async.busy || g_pam_async.has_job || g_pam_async.has_result) {
         pthread_mutex_unlock(&g_pam_async.mu);
@@ -447,8 +475,8 @@ int32_t artery_pam_async_submit(
     }
     memcpy(pw_copy, password, pw_len + 1);
     g_pam_async.job_gen = generation;
-    snprintf(g_pam_async.job_service, sizeof(g_pam_async.job_service), "%s", service);
-    snprintf(g_pam_async.job_user, sizeof(g_pam_async.job_user), "%s", user);
+    memcpy(g_pam_async.job_service, service, service_len + 1);
+    memcpy(g_pam_async.job_user, user, user_len + 1);
     g_pam_async.job_password = pw_copy;
     g_pam_async.busy = 1;
     g_pam_async.has_job = 1;
@@ -536,41 +564,174 @@ static int fill_sun_addr(struct sockaddr_un *addr, const char *path) {
     return 0;
 }
 
+static pthread_mutex_t g_unix_listen_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Create missing parent directories of path with mode 0700. Existing directories
+ * are left untouched (never chmod system dirs such as /tmp or $XDG_RUNTIME_DIR). */
+static int ensure_parent_dirs_0700(const char *path) {
+    if (!path || !path[0]) {
+        return -EINVAL;
+    }
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path) {
+        return 0;
+    }
+    size_t dlen = (size_t)(slash - path);
+    char *dir = (char *)malloc(dlen + 1);
+    if (!dir) {
+        return -ENOMEM;
+    }
+    memcpy(dir, path, dlen);
+    dir[dlen] = '\0';
+    for (size_t i = 1; i <= dlen; i++) {
+        if (dir[i] == '/' || dir[i] == '\0') {
+            char saved = dir[i];
+            dir[i] = '\0';
+            if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+                int err = errno;
+                free(dir);
+                return -err;
+            }
+            struct stat st;
+            if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                free(dir);
+                return -ENOTDIR;
+            }
+            /* The socket's immediate parent directory must not be world-writable
+             * without the sticky bit: otherwise another user could unlink/replace
+             * or pre-create the socket (sticky /tmp is safe against unlink). */
+            if (i == dlen && (st.st_mode & S_IWOTH) != 0 && (st.st_mode & S_ISVTX) == 0) {
+                free(dir);
+                return -EACCES;
+            }
+            dir[i] = saved;
+        }
+    }
+    free(dir);
+    return 0;
+}
+
+/* Refuse to bind in a parent directory that is not a non-symlink directory owned
+ * by our euid with exact 0700 permissions (e.g. /tmp 01777 or 0777 subdirs). */
+static int verify_parent_dir_0700(const char *path) {
+    if (!path || !path[0]) {
+        return -EINVAL;
+    }
+    const char *slash = strrchr(path, '/');
+    char *dir = NULL;
+    if (!slash) {
+        dir = (char *)malloc(2);
+        if (!dir) {
+            return -ENOMEM;
+        }
+        dir[0] = '.';
+        dir[1] = '\0';
+    } else if (slash == path) {
+        dir = (char *)malloc(2);
+        if (!dir) {
+            return -ENOMEM;
+        }
+        dir[0] = '/';
+        dir[1] = '\0';
+    } else {
+        size_t dlen = (size_t)(slash - path);
+        dir = (char *)malloc(dlen + 1);
+        if (!dir) {
+            return -ENOMEM;
+        }
+        memcpy(dir, path, dlen);
+        dir[dlen] = '\0';
+    }
+    struct stat st;
+    int rc = 0;
+    if (lstat(dir, &st) != 0) {
+        rc = -errno;
+    } else if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode) ||
+               st.st_uid != geteuid() || (st.st_mode & 0777) != 0700) {
+        rc = -EACCES;
+    }
+    free(dir);
+    return rc;
+}
+
 int32_t artery_sys_unix_listen(const char *path, int32_t backlog, int32_t unlink_existing) {
     struct sockaddr_un addr;
     int rc = fill_sun_addr(&addr, path);
     if (rc < 0) {
         return rc;
     }
-    if (unlink_existing) {
-        if (unlink(path) != 0 && errno != ENOENT) {
-            return -errno;
-        }
+    rc = ensure_parent_dirs_0700(path);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = verify_parent_dir_0700(path);
+    if (rc != 0) {
+        return rc;
     }
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
         return -errno;
     }
-    mode_t old_umask = umask(0177);
-    int bind_rc = bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
-    int bind_err = errno;
-    umask(old_umask);
-    if (bind_rc != 0) {
+    /* Serialize unlink+bind+chmod without touching process-wide umask: mutating
+     * umask would race with unrelated worker threads creating files. */
+    pthread_mutex_lock(&g_unix_listen_mu);
+    if (unlink_existing) {
+        struct stat st;
+        if (lstat(path, &st) == 0) {
+            if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) {
+                int err = S_ISSOCK(st.st_mode) ? -EPERM : -EEXIST;
+                pthread_mutex_unlock(&g_unix_listen_mu);
+                close(fd);
+                return err;
+            }
+            if (unlink(path) != 0 && errno != ENOENT) {
+                int err = errno;
+                pthread_mutex_unlock(&g_unix_listen_mu);
+                close(fd);
+                return -err;
+            }
+        } else if (errno != ENOENT) {
+            int err = errno;
+            pthread_mutex_unlock(&g_unix_listen_mu);
+            close(fd);
+            return -err;
+        }
+    }
+    if (bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        int bind_err = errno;
+        pthread_mutex_unlock(&g_unix_listen_mu);
         close(fd);
         return -bind_err;
     }
     if (chmod(path, 0600) != 0) {
         int err = errno;
-        close(fd);
         unlink(path);
+        pthread_mutex_unlock(&g_unix_listen_mu);
+        close(fd);
         return -err;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        int err = errno;
+        unlink(path);
+        pthread_mutex_unlock(&g_unix_listen_mu);
+        close(fd);
+        return -err;
+    }
+    if (!S_ISSOCK(st.st_mode) || (st.st_mode & 0777) != 0600) {
+        unlink(path);
+        pthread_mutex_unlock(&g_unix_listen_mu);
+        close(fd);
+        return -EACCES;
     }
     if (listen(fd, backlog > 0 ? backlog : 64) != 0) {
         int err = errno;
-        close(fd);
         unlink(path);
+        pthread_mutex_unlock(&g_unix_listen_mu);
+        close(fd);
         return -err;
     }
+    pthread_mutex_unlock(&g_unix_listen_mu);
     return (int32_t)fd;
 }
 
@@ -650,6 +811,7 @@ int32_t artery_sys_fd_send_with_fd(int32_t sock_fd, const uint8_t *buf, size_t l
     }
     size_t off = 0;
     int sent_fd = 0;
+    int eagain_retries = 0;
     while (off < len) {
         struct iovec iov;
         iov.iov_base = (void *)(buf + off);
@@ -677,12 +839,32 @@ int32_t artery_sys_fd_send_with_fd(int32_t sock_fd, const uint8_t *buf, size_t l
             if (errno == EINTR) {
                 continue;
             }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (eagain_retries >= 20) {
+                    // Once attach_fd or partial bytes are on the wire, returning
+                    // -EAGAIN would let callers retry without resuming safely.
+                    return (sent_fd || off > 0) ? -ETIMEDOUT : -EAGAIN;
+                }
+                struct pollfd pfd = { .fd = sock_fd, .events = POLLOUT, .revents = 0 };
+                int prc = poll(&pfd, 1, 50);
+                if (prc < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return -errno;
+                }
+                if (prc == 0 || !(pfd.revents & POLLOUT)) {
+                    eagain_retries++;
+                }
+                continue;
+            }
             return -errno;
         }
         if (n == 0) {
             return -EPIPE;
         }
         sent_fd = 1;
+        eagain_retries = 0;
         off += (size_t)n;
     }
     return 0;
@@ -718,12 +900,34 @@ int64_t artery_sys_fd_recv_with_fds(
     msg.msg_controllen = sizeof(u.buf);
 
     for (;;) {
+        msg.msg_controllen = sizeof(u.buf);
         ssize_t n = recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
             return -(int64_t)errno;
+        }
+        if (msg.msg_flags & MSG_CTRUNC) {
+            /* Ancillary data overflowed the control buffer: some fds were lost.
+             * Close any fds that did arrive and fail explicitly rather than
+             * returning a partial fd set. */
+            for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+                if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                    size_t data_len = cmsg->cmsg_len > CMSG_LEN(0) ? (size_t)(cmsg->cmsg_len - CMSG_LEN(0)) : 0u;
+                    size_t count = data_len / sizeof(int);
+                    const int *fds = (const int *)CMSG_DATA(cmsg);
+                    for (size_t i = 0; i < count; i++) {
+                        if (fds[i] >= 0) {
+                            close(fds[i]);
+                        }
+                    }
+                }
+            }
+            if (out_fd_count) {
+                *out_fd_count = 0u;
+            }
+            return -EOVERFLOW;
         }
         uint32_t nfds = 0u;
         for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
@@ -770,6 +974,9 @@ int32_t artery_sys_fd_set_nonblock(int32_t fd, int32_t nonblock) {
 }
 
 int32_t artery_sys_fd_poll(int32_t fd, int32_t events, int32_t timeout_ms) {
+    if (fd < 0) {
+        return -EINVAL;
+    }
     struct pollfd pfd;
     pfd.fd = fd;
     pfd.events = 0;
@@ -783,7 +990,7 @@ int32_t artery_sys_fd_poll(int32_t fd, int32_t events, int32_t timeout_ms) {
     int rc = poll(&pfd, 1, timeout_ms);
     if (rc < 0) {
         if (errno == EINTR) {
-            return 0;
+            return -EINTR;
         }
         return -errno;
     }
@@ -852,17 +1059,27 @@ static int32_t read_canonical_link(const char *link_path, char *out_buf, size_t 
     if (n < 0) {
         return -errno;
     }
-    raw[n] = '\0';
-    char resolved[PATH_MAX];
-    const char *src = realpath(raw, resolved);
-    if (!src) {
-        src = raw;
+    if ((size_t)n >= sizeof(raw) - 1) {
+        return -ENAMETOOLONG;
     }
-    size_t len = strlen(src);
+    raw[n] = '\0';
+    static const char deleted_suffix[] = " (deleted)";
+    const size_t suffix_len = sizeof(deleted_suffix) - 1;
+    size_t raw_len = (size_t)n;
+    if (raw_len >= suffix_len &&
+        memcmp(raw + raw_len - suffix_len, deleted_suffix, suffix_len) == 0) {
+        return -ENOENT;
+    }
+    char resolved[PATH_MAX];
+    if (!realpath(raw, resolved)) {
+        int err = errno;
+        return -(err != 0 ? err : ENOENT);
+    }
+    size_t len = strlen(resolved);
     if (len >= out_cap) {
         return -ENAMETOOLONG;
     }
-    memcpy(out_buf, src, len + 1);
+    memcpy(out_buf, resolved, len + 1);
     return (int32_t)len;
 }
 
@@ -924,6 +1141,9 @@ int32_t artery_sys_inotify_drain(int32_t inotify_fd) {
         size_t offset = 0;
         while (offset + sizeof(struct inotify_event) <= (size_t)n) {
             const struct inotify_event *ev = (const struct inotify_event *)(buf + offset);
+            if ((size_t)ev->len > (size_t)n - offset - sizeof(struct inotify_event)) {
+                break;
+            }
             count += 1;
             offset += sizeof(struct inotify_event) + (size_t)ev->len;
         }
@@ -1075,10 +1295,10 @@ void artery_sys_flush_stdio(void) {
 }
 
 int32_t artery_sys_is_debug_build(void) {
-#ifdef ARTERY_RELEASE
-    return 0;
-#else
+#if defined(ARTERY_DEBUG) && !defined(ARTERY_RELEASE)
     return 1;
+#else
+    return 0;
 #endif
 }
 
@@ -1185,6 +1405,11 @@ int32_t artery_sys_create_keymap_fd(const char *keymap_data, size_t len) {
         }
         off += (size_t)n;
     }
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL) != 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
     lseek(fd, 0, SEEK_SET);
     return (int32_t)fd;
 }
@@ -1206,6 +1431,41 @@ int32_t artery_sys_pipe(int32_t *out_fds) {
     return 0;
 }
 
+static void close_non_stdio_fds_child(void) {
+#if defined(SYS_close_range)
+    if (syscall(SYS_close_range, 3UL, ~0UL, 0UL) == 0) {
+        return;
+    }
+#endif
+    DIR *dir = opendir("/proc/self/fd");
+    if (dir) {
+        int dfd = dirfd(dir);
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (ent->d_name[0] == '.') {
+                continue;
+            }
+            char *end = NULL;
+            long fd = strtol(ent->d_name, &end, 10);
+            if (!end || *end != '\0') {
+                continue;
+            }
+            if (fd >= 3 && fd != (long)dfd) {
+                close((int)fd);
+            }
+        }
+        closedir(dir);
+        return;
+    }
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    if (maxfd < 3 || maxfd > 1048576) {
+        maxfd = 1048576;
+    }
+    for (long fd = 3; fd < maxfd; fd++) {
+        close((int)fd);
+    }
+}
+
 int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid) {
     if (!cmd || !cmd[0] || !out_pid) return -EINVAL;
     pid_t pid = fork();
@@ -1216,6 +1476,7 @@ int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid) {
         sigset_t empty_mask;
         sigemptyset(&empty_mask);
         sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        close_non_stdio_fds_child();
         char *argv[] = { (char *)"sh", (char *)"-c", (char *)cmd, NULL };
         execv("/bin/sh", argv);
         execvp("sh", argv);
@@ -1227,7 +1488,8 @@ int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid) {
 
 int32_t artery_sys_fd_write_all(int32_t fd, const uint8_t *buf, size_t len) {
     if (fd < 0) return -EINVAL;
-    if (!buf || len == 0) return 0;
+    if (!buf && len > 0) return -EINVAL;
+    if (len == 0) return 0;
     size_t off = 0;
     int retries = 0;
     while (off < len) {
@@ -1242,7 +1504,17 @@ int32_t artery_sys_fd_write_all(int32_t fd, const uint8_t *buf, size_t len) {
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && retries < 20) {
             struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-            (void)poll(&pfd, 1, 50);
+            int prc = poll(&pfd, 1, 50);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                return -errno;
+            }
+            if (prc > 0 && (pfd.revents & POLLNVAL)) {
+                return -EBADF;
+            }
+            if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP))) {
+                return -EPIPE;
+            }
             retries++;
             continue;
         }
@@ -1259,21 +1531,257 @@ int32_t artery_sys_file_exists(const char *path) {
 
 int32_t artery_sys_write_file(const char *path, const uint8_t *buf, size_t len) {
     if (!path || !path[0]) return -EINVAL;
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (!buf && len > 0) return -EINVAL;
+
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (S_ISLNK(st.st_mode)) return -ELOOP;
+    } else if (errno != ENOENT) {
+        return -errno;
+    }
+
+    size_t plen = strlen(path);
+    size_t tmp_cap = plen + 64;
+    char *tmp = (char *)malloc(tmp_cap);
+    if (!tmp) return -ENOMEM;
+
+    int fd = -1;
+    for (unsigned int attempt = 0; attempt < 128; attempt++) {
+        snprintf(tmp, tmp_cap, "%s.tmp.%ld.%u", path, (long)getpid(), attempt);
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) {
+            int err = errno;
+            free(tmp);
+            return -err;
+        }
+    }
+    if (fd < 0) {
+        free(tmp);
+        return -EEXIST;
+    }
+
+    int err = 0;
+    if (fchmod(fd, 0600) != 0) {
+        err = errno;
+    }
+    size_t off = 0;
+    while (!err && off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            err = errno;
+            break;
+        }
+        if (n == 0) {
+            err = EIO;
+            break;
+        }
+        off += (size_t)n;
+    }
+    if (!err && fsync(fd) != 0) {
+        err = errno;
+    }
+    if (close(fd) != 0 && !err) {
+        err = errno;
+    }
+    if (err != 0) {
+        unlink(tmp);
+        free(tmp);
+        return -err;
+    }
+    if (rename(tmp, path) != 0) {
+        err = errno;
+        unlink(tmp);
+        free(tmp);
+        return -err;
+    }
+    free(tmp);
+    return 0;
+}
+
+/* Ensure path is a non-symlink directory owned by getuid() with exact mode 0700.
+ * Creates it with 0700 if missing; refuses pre-existing symlinks, non-directories,
+ * wrong owners, or group/world permissions. Returns 0 or negative errno. */
+int32_t artery_sys_ensure_private_dir_0700(const char *path) {
+    if (!path || !path[0]) return -EINVAL;
+    int created = 0;
+    if (mkdir(path, 0700) != 0) {
+        if (errno != EEXIST) return -errno;
+    } else {
+        created = 1;
+    }
+    if (created && chmod(path, 0700) != 0) return -errno;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    struct stat st;
+    int32_t rc = 0;
+    if (fstat(fd, &st) != 0) {
+        rc = -errno;
+    } else if (!S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+        rc = -EPERM;
+    } else if ((st.st_mode & 07777) != 0700) {
+        rc = -EPERM;
+    }
+    if (close(fd) != 0 && rc == 0) rc = -errno;
+    return rc;
+}
+
+/* Write a brand-new file exclusively with O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC
+ * mode 0600. Never follows symlinks or overwrites an existing path; on any write/fsync/close
+ * error unlinks the partial file. Returns 0 or negative errno. */
+int32_t artery_sys_write_file_exclusive(const char *path, const uint8_t *buf, size_t len) {
+    if (!path || !path[0] || (!buf && len > 0)) return -EINVAL;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return -errno;
     size_t off = 0;
+    int32_t rc = 0;
     while (off < len) {
         ssize_t n = write(fd, buf + off, len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
-            int err = errno;
-            close(fd);
-            return -err;
+            rc = -errno;
+            break;
+        }
+        if (n == 0) {
+            rc = -EIO;
+            break;
         }
         off += (size_t)n;
     }
-    close(fd);
+    if (rc == 0 && fchmod(fd, 0600) != 0) rc = -errno;
+    if (rc == 0 && fsync(fd) != 0) rc = -errno;
+    if (close(fd) != 0 && rc == 0) rc = -errno;
+    if (rc != 0) (void)unlink(path);
+    return rc;
+}
+
+/* Fill out_buf with cryptographically secure random bytes from getrandom(2),
+ * falling back to /dev/urandom when getrandom is unavailable or fails.
+ * Returns 0 only when every byte was filled, or -errno. */
+int32_t artery_sys_random_bytes(uint8_t *out_buf, size_t len) {
+    if (len == 0) return 0;
+    if (!out_buf) return -EINVAL;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = getrandom(out_buf + off, len - off, 0);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (off == len) return 0;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -errno;
+    while (off < len) {
+        ssize_t n = read(fd, out_buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        int err = n < 0 ? errno : EIO;
+        (void)close(fd);
+        return -err;
+    }
+    (void)close(fd);
     return 0;
+}
+
+/* Atomically persist buf to path as a private 0600 file.
+ * Writes a same-directory temp file opened O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC
+ * mode 0600, fsyncs it, then rename(2)s over path. On any failure the temp file
+ * is unlinked and the pre-existing path (if any) is left untouched.
+ * Returns 0 on success or -errno. */
+int32_t artery_sys_write_private_file(const char *path, const uint8_t *buf, size_t len) {
+    if (!path || !path[0]) return -EINVAL;
+    if (!buf && len > 0) return -EINVAL;
+    size_t path_len = strlen(path);
+    if (path[path_len - 1u] == '/') return -EISDIR;
+    if (path_len + 48u >= PATH_MAX) return -ENAMETOOLONG;
+
+    char tmp[PATH_MAX];
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        uint8_t rnd[8];
+        int32_t rrc = artery_sys_random_bytes(rnd, sizeof(rnd));
+        if (rrc != 0) return rrc;
+        int n = snprintf(
+            tmp,
+            sizeof(tmp),
+            "%s.tmp-%ld-%02x%02x%02x%02x%02x%02x%02x%02x",
+            path,
+            (long)getpid(),
+            rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]
+        );
+        if (n < 0 || (size_t)n >= sizeof(tmp)) return -ENAMETOOLONG;
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return -errno;
+    }
+    if (fd < 0) return -EEXIST;
+
+    int err = 0;
+    if (fchmod(fd, 0600) != 0) {
+        err = errno;
+        goto fail;
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        err = n < 0 ? errno : EIO;
+        goto fail;
+    }
+    if (fsync(fd) != 0) {
+        err = errno;
+        goto fail;
+    }
+    {
+        int cerr = 0;
+        if (close(fd) != 0) cerr = errno;
+        fd = -1;
+        if (cerr != 0) {
+            err = cerr;
+            goto fail;
+        }
+    }
+    if (rename(tmp, path) != 0) {
+        err = errno;
+        (void)unlink(tmp);
+        return -err;
+    }
+    /* Best-effort parent directory fsync so the rename survives power loss. */
+    char dir[PATH_MAX];
+    const char *slash = strrchr(path, '/');
+    if (!slash) {
+        dir[0] = '.';
+        dir[1] = '\0';
+    } else if (slash == path) {
+        dir[0] = '/';
+        dir[1] = '\0';
+    } else {
+        size_t dlen = (size_t)(slash - path);
+        memcpy(dir, path, dlen);
+        dir[dlen] = '\0';
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        (void)close(dfd);
+    }
+    return 0;
+
+fail:
+    if (fd >= 0) (void)close(fd);
+    (void)unlink(tmp);
+    return -err;
 }
 
 void artery_sys_blit_surface_alpha(
@@ -1294,30 +1802,48 @@ void artery_sys_blit_surface_alpha(
     uint8_t alpha
 ) {
     if (!dst || !src || fw <= 0 || fh <= 0 || sw <= 0 || sh <= 0 || alpha == 0u) return;
+    if ((uint64_t)stride < (uint64_t)(uint32_t)sw * 4u) return;
     int opaque = (fmt == 1u);
     uint32_t ga = (uint32_t)alpha;
-    int32_t y0 = dst_y < 0 ? -dst_y : 0;
-    int32_t y1 = sh;
-    if (dst_y + y1 > fh) y1 = fh - dst_y;
-    int32_t x0 = dst_x < 0 ? -dst_x : 0;
-    int32_t x1 = sw;
-    if (dst_x + x1 > fw) x1 = fw - dst_x;
-    if (x0 >= x1 || y0 >= y1) return;
+    int64_t y0_64 = dst_y < 0 ? -(int64_t)dst_y : 0;
+    int64_t y1_64 = sh;
+    if ((int64_t)dst_y + y1_64 > (int64_t)fh) y1_64 = (int64_t)fh - (int64_t)dst_y;
+    int64_t x0_64 = dst_x < 0 ? -(int64_t)dst_x : 0;
+    int64_t x1_64 = sw;
+    if ((int64_t)dst_x + x1_64 > (int64_t)fw) x1_64 = (int64_t)fw - (int64_t)dst_x;
+    if (x0_64 >= x1_64 || y0_64 >= y1_64) return;
+    int32_t y0 = (int32_t)y0_64;
+    int32_t y1 = (int32_t)y1_64;
+    int32_t x0 = (int32_t)x0_64;
+    int32_t x1 = (int32_t)x1_64;
+    uint64_t count = (uint64_t)(x1 - x0);
+    uint64_t nbytes64 = count * 4u;
+    if ((uint64_t)stride < nbytes64) return;
+    int64_t dx_base = (int64_t)dst_x + (int64_t)x0;
+    if (dx_base < 0) return;
+    uint64_t dcol_bytes = (uint64_t)dx_base * 4u;
 
     for (int32_t row = y0; row < y1; row++) {
-        int32_t ry = src_y + row;
-        if (ry < 0) continue;
-        size_t srow = (size_t)ry * (size_t)stride + (size_t)(src_x + x0) * 4u;
-        size_t drow = ((size_t)(dst_y + row) * (size_t)fw + (size_t)(dst_x + x0)) * 4u;
-        size_t count = (size_t)(x1 - x0);
-        if (srow + count * 4u > src_len || drow + count * 4u > dst_len) continue;
+        int64_t ry = (int64_t)src_y + (int64_t)row;
+        if (ry < 0 || ry >= (int64_t)sh) continue;
+        int64_t sx = (int64_t)src_x + (int64_t)x0;
+        if (sx < 0) continue;
+        int64_t dy = (int64_t)dst_y + (int64_t)row;
+        if (dy < 0 || dy >= (int64_t)fh) continue;
+        uint64_t srow64 = (uint64_t)ry * (uint64_t)stride + (uint64_t)sx * 4u;
+        uint64_t drow64 = (uint64_t)dy * (uint64_t)fw * 4u + dcol_bytes;
+        if (srow64 > (uint64_t)src_len || drow64 > (uint64_t)dst_len) continue;
+        if (nbytes64 > (uint64_t)src_len - srow64 || nbytes64 > (uint64_t)dst_len - drow64) continue;
+        size_t srow = (size_t)srow64;
+        size_t drow = (size_t)drow64;
+        size_t count_sz = (size_t)count;
         if (opaque && ga == 255u) {
-            memcpy(dst + drow, src + srow, count * 4u);
+            memcpy(dst + drow, src + srow, count_sz * 4u);
         } else if (opaque) {
             const uint8_t *sp = src + srow;
             uint8_t *dp = dst + drow;
             uint32_t inv = 255u - ga;
-            for (size_t i = 0; i < count; i++) {
+            for (size_t i = 0; i < count_sz; i++) {
                 uint32_t b = (sp[i * 4u + 0u] * ga + dp[i * 4u + 0u] * inv) / 255u;
                 uint32_t g = (sp[i * 4u + 1u] * ga + dp[i * 4u + 1u] * inv) / 255u;
                 uint32_t r = (sp[i * 4u + 2u] * ga + dp[i * 4u + 2u] * inv) / 255u;
@@ -1329,7 +1855,7 @@ void artery_sys_blit_surface_alpha(
         } else if (ga == 255u) {
             const uint8_t *sp = src + srow;
             uint8_t *dp = dst + drow;
-            for (size_t i = 0; i < count; i++) {
+            for (size_t i = 0; i < count_sz; i++) {
                 uint32_t sa = sp[i * 4u + 3u];
                 if (sa == 255u) {
                     dp[i * 4u + 0u] = sp[i * 4u + 0u];
@@ -1350,7 +1876,7 @@ void artery_sys_blit_surface_alpha(
         } else {
             const uint8_t *sp = src + srow;
             uint8_t *dp = dst + drow;
-            for (size_t i = 0; i < count; i++) {
+            for (size_t i = 0; i < count_sz; i++) {
                 uint32_t sp_a = sp[i * 4u + 3u];
                 if (sp_a > 0u) {
                     uint32_t sa = (sp_a * ga) / 255u;
@@ -1545,7 +2071,7 @@ void artery_sys_fill_rect_alpha(
             size_t row_off = (size_t)dy * (size_t)fw * 4u;
             size_t end_off = row_off + (size_t)x1 * 4u;
             if (row_off >= dst_len) break;
-            if (end_off <= dst_len) {
+            if (end_off <= dst_len && ((uintptr_t)(dst + row_off) & 3u) == 0u) {
                 uint32_t *dp = (uint32_t *)(dst + row_off);
                 for (int32_t dx = x0; dx < x1; dx++) {
                     dp[dx] = px;
@@ -1676,19 +2202,29 @@ static int str_contains_ci(const char *hay, const char *needle) {
     return 0;
 }
 
-static size_t json_esc_append(char *dst, size_t cap, size_t pos, const char *s) {
-    if (!s) return pos;
-    for (const char *p = s; *p && pos + 2 < cap; p++) {
-        unsigned char c = (unsigned char)*p;
+static int json_append_bytes(char *dst, size_t cap, size_t *pos, const char *s, size_t n) {
+    if (!dst || !pos || *pos > cap || n > cap - *pos) return 0;
+    if (n > 0) memcpy(dst + *pos, s, n);
+    *pos += n;
+    return 1;
+}
+
+static int json_append_str(char *dst, size_t cap, size_t *pos, const char *s) {
+    return json_append_bytes(dst, cap, pos, s, strlen(s));
+}
+
+static int json_esc_append(char *dst, size_t cap, size_t *pos, const char *s) {
+    if (!s) return 1;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = *p;
         if (c == '"' || c == '\\') {
-            if (pos + 3 >= cap) break;
-            dst[pos++] = '\\';
-            dst[pos++] = (char)c;
+            char esc[2] = { '\\', (char)c };
+            if (!json_append_bytes(dst, cap, pos, esc, sizeof(esc))) return 0;
         } else if (c >= 0x20) {
-            dst[pos++] = (char)c;
+            if (!json_append_bytes(dst, cap, pos, (const char *)&c, 1)) return 0;
         }
     }
-    return pos;
+    return 1;
 }
 
 static int parse_desktop_file(
@@ -1742,9 +2278,7 @@ static int parse_desktop_file(
 }
 
 static int encode_icon_file_data_url(const char *path, char *out_url, size_t out_cap) {
-    struct stat st;
-    if (!path || stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
-    if (st.st_size <= 0 || st.st_size > 16384) return -1;
+    if (!path || !out_url || out_cap == 0) return -1;
     size_t plen = strlen(path);
     const char *mime = NULL;
     if (plen >= 4 && strcasecmp(path + plen - 4, ".png") == 0) {
@@ -1756,15 +2290,29 @@ static int encode_icon_file_data_url(const char *path, char *out_url, size_t out
     } else {
         return -1;
     }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 16384) {
+        close(fd);
+        return -1;
+    }
     size_t raw_len = (size_t)st.st_size;
     size_t b64_len = ((raw_len + 2u) / 3u) * 4u;
     size_t prefix_len = 5u + strlen(mime) + 8u; /* "data:" + mime + ";base64," */
-    if (prefix_len + b64_len + 1u > out_cap) return -1;
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
+    if (prefix_len + b64_len + 1u > out_cap) {
+        close(fd);
+        return -1;
+    }
     uint8_t raw[16384];
-    size_t got = fread(raw, 1, raw_len, f);
-    fclose(f);
+    size_t got = 0;
+    while (got < raw_len) {
+        ssize_t n = read(fd, raw + got, raw_len - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
     if (got != raw_len) return -1;
     static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t pos = (size_t)snprintf(out_url, out_cap, "data:%s;base64,", mime);
@@ -1789,13 +2337,20 @@ static int encode_icon_file_data_url(const char *path, char *out_url, size_t out
     return 0;
 }
 
-static void resolve_icon_url(const char *icon_name, char *out_url, size_t out_cap) {
-    out_url[0] = '\0';
-    if (!icon_name || !icon_name[0]) return;
-    if (icon_name[0] == '/') {
-        (void)encode_icon_file_data_url(icon_name, out_url, out_cap);
-        return;
+static int icon_name_is_safe(const char *icon_name) {
+    if (!icon_name || !icon_name[0]) return 0;
+    if (icon_name[0] == '/' || icon_name[0] == '\\') return 0;
+    if (strstr(icon_name, "..") || strchr(icon_name, '\\')) return 0;
+    for (const unsigned char *p = (const unsigned char *)icon_name; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) return 0;
     }
+    return 1;
+}
+
+static void resolve_icon_url(const char *icon_name, char *out_url, size_t out_cap) {
+    if (!out_url || out_cap == 0) return;
+    out_url[0] = '\0';
+    if (!icon_name_is_safe(icon_name)) return;
     static const char *themes[] = { "hicolor", "Adwaita", "Papirus", "breeze", "gnome" };
     static const char *sizes[]  = { "48x48", "64x64", "32x32", "128x128", "scalable", "256x256" };
     static const char *exts[]   = { "png", "svg" };
@@ -1822,7 +2377,8 @@ static void resolve_icon_url(const char *icon_name, char *out_url, size_t out_ca
         for (size_t ti = 0; ti < 5; ti++) {
             for (size_t si = 0; si < 6; si++) {
                 for (size_t ei = 0; ei < 2; ei++) {
-                    snprintf(cand, sizeof(cand), "%s/icons/%s/%s/apps/%s.%s", bases[bi], themes[ti], sizes[si], icon_name, exts[ei]);
+                    int cn = snprintf(cand, sizeof(cand), "%s/icons/%s/%s/apps/%s.%s", bases[bi], themes[ti], sizes[si], icon_name, exts[ei]);
+                    if (cn < 0 || (size_t)cn >= sizeof(cand)) continue;
                     if (encode_icon_file_data_url(cand, out_url, out_cap) == 0) {
                         return;
                     }
@@ -1830,7 +2386,8 @@ static void resolve_icon_url(const char *icon_name, char *out_url, size_t out_ca
             }
         }
         for (size_t ei = 0; ei < 2; ei++) {
-            snprintf(cand, sizeof(cand), "%s/pixmaps/%s.%s", bases[bi], icon_name, exts[ei]);
+            int cn = snprintf(cand, sizeof(cand), "%s/pixmaps/%s.%s", bases[bi], icon_name, exts[ei]);
+            if (cn < 0 || (size_t)cn >= sizeof(cand)) continue;
             if (encode_icon_file_data_url(cand, out_url, out_cap) == 0) {
                 return;
             }
@@ -1866,18 +2423,72 @@ static size_t collect_app_dirs(char dirs[16][512]) {
     return n;
 }
 
+#define DESKTOP_SEEN_MAX 128u
+#define DESKTOP_SEEN_SLOTS 256u
+#define DESKTOP_ICON_URL_CAP 24576u
+
+static uint32_t desktop_name_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) {
+        h ^= (uint8_t)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int desktop_seen_contains(
+    const char seen[DESKTOP_SEEN_MAX][128],
+    const int *slots,
+    size_t nseen,
+    const char *name
+) {
+    if (nseen == 0u) return 0;
+    const uint32_t mask = DESKTOP_SEEN_SLOTS - 1u;
+    const uint32_t h = desktop_name_hash(name) & mask;
+    for (size_t probe = 0; probe < DESKTOP_SEEN_SLOTS; probe++) {
+        const int idx = slots[(h + (uint32_t)probe) & mask];
+        if (idx < 0) return 0;
+        if (strcmp(seen[idx], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static void desktop_seen_insert(
+    char seen[DESKTOP_SEEN_MAX][128],
+    int *slots,
+    size_t *nseen,
+    const char *name
+) {
+    if (*nseen >= DESKTOP_SEEN_MAX) return;
+    const uint32_t mask = DESKTOP_SEEN_SLOTS - 1u;
+    const uint32_t h = desktop_name_hash(name) & mask;
+    for (size_t probe = 0; probe < DESKTOP_SEEN_SLOTS; probe++) {
+        const uint32_t slot = (h + (uint32_t)probe) & mask;
+        if (slots[slot] < 0) {
+            const size_t idx = *nseen;
+            snprintf(seen[idx], 128, "%s", name);
+            slots[slot] = (int)idx;
+            *nseen = idx + 1u;
+            return;
+        }
+    }
+}
+
 int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_t out_cap) {
     if (!out_buf || out_cap < 4) return -EINVAL;
     char *dst = (char *)out_buf;
     size_t pos = 0;
     dst[pos++] = '[';
 
-    char *icon_url = (char *)malloc(24576u);
-    if (!icon_url) return -ENOMEM;
+    /* Reused per-thread scratch for the base64 icon data URL; avoids a 24 KiB
+       malloc/free on every scan and is safe across concurrent callers. */
+    static _Thread_local char icon_url[DESKTOP_ICON_URL_CAP];
 
     char dirs[16][512];
     size_t ndirs = collect_app_dirs(dirs);
-    char seen[128][128];
+    char seen[DESKTOP_SEEN_MAX][128];
+    int seen_slots[DESKTOP_SEEN_SLOTS];
+    for (size_t i = 0; i < DESKTOP_SEEN_SLOTS; i++) seen_slots[i] = -1;
     size_t nseen = 0;
     size_t emitted = 0;
 
@@ -1888,85 +2499,236 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
         while ((ent = readdir(d)) != NULL && emitted < 64) {
             size_t nlen = strlen(ent->d_name);
             if (nlen < 9 || strcmp(ent->d_name + nlen - 8, ".desktop") != 0) continue;
-            int dup = 0;
-            for (size_t si = 0; si < nseen; si++) {
-                if (strcmp(seen[si], ent->d_name) == 0) { dup = 1; break; }
-            }
-            if (dup) continue;
+            if (desktop_seen_contains(seen, seen_slots, nseen, ent->d_name)) continue;
             char full[1024];
             snprintf(full, sizeof(full), "%s/%s", dirs[di], ent->d_name);
             char name[256], detail[256], exec_cmd[512], icon_name[256];
             if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd), icon_name, sizeof(icon_name)) != 0) {
                 continue;
             }
-            if (nseen < 128) {
-                snprintf(seen[nseen++], sizeof(seen[0]), "%s", ent->d_name);
-            }
+            desktop_seen_insert(seen, seen_slots, &nseen, ent->d_name);
             if (filter && filter[0]) {
                 if (!str_contains_ci(name, filter) && !str_contains_ci(detail, filter) && !str_contains_ci(ent->d_name, filter)) {
                     continue;
                 }
             }
             icon_url[0] = '\0';
-            resolve_icon_url(icon_name, icon_url, 24576u);
-            size_t ilen = strlen(icon_url);
-            size_t need = strlen(ent->d_name) + strlen(name) + strlen(detail) + 128u;
-            if (pos + need + ilen + 32u >= out_cap) {
-                icon_url[0] = '\0';
-                ilen = 0u;
-                if (pos + need + 32u >= out_cap) break;
+            resolve_icon_url(icon_name, icon_url, DESKTOP_ICON_URL_CAP);
+            /* Reserve 2 bytes for closing ']' and NUL; build transactionally into cur. */
+            const size_t body_cap = out_cap - 2u;
+            for (int with_icon = (icon_url[0] != '\0') ? 1 : 0; with_icon >= 0; with_icon--) {
+                size_t cur = pos;
+                int ok = 1;
+                if (emitted > 0) ok = json_append_str(dst, body_cap, &cur, ",");
+                if (ok) ok = json_append_str(dst, body_cap, &cur, "{\"id\":\"");
+                if (ok) ok = json_esc_append(dst, body_cap, &cur, ent->d_name);
+                if (ok) ok = json_append_str(dst, body_cap, &cur, "\",\"name\":\"");
+                if (ok) ok = json_esc_append(dst, body_cap, &cur, name);
+                if (ok) ok = json_append_str(dst, body_cap, &cur, "\",\"detail\":\"");
+                if (ok) ok = json_esc_append(dst, body_cap, &cur, detail);
+                if (ok && with_icon) {
+                    ok = json_append_str(dst, body_cap, &cur, "\",\"icon\":\"");
+                    if (ok) ok = json_esc_append(dst, body_cap, &cur, icon_url);
+                }
+                if (ok) ok = json_append_str(dst, body_cap, &cur, "\"}");
+                if (ok) {
+                    pos = cur;
+                    emitted++;
+                    break;
+                }
+                if (!with_icon) break;
             }
-            if (emitted > 0) dst[pos++] = ',';
-            pos += (size_t)snprintf(dst + pos, out_cap - pos, "{\"id\":\"");
-            pos = json_esc_append(dst, out_cap, pos, ent->d_name);
-            pos += (size_t)snprintf(dst + pos, out_cap - pos, "\",\"name\":\"");
-            pos = json_esc_append(dst, out_cap, pos, name);
-            pos += (size_t)snprintf(dst + pos, out_cap - pos, "\",\"detail\":\"");
-            pos = json_esc_append(dst, out_cap, pos, detail);
-            if (ilen > 0u) {
-                pos += (size_t)snprintf(dst + pos, out_cap - pos, "\",\"icon\":\"");
-                pos = json_esc_append(dst, out_cap, pos, icon_url);
-            }
-            pos += (size_t)snprintf(dst + pos, out_cap - pos, "\"}");
-            emitted++;
         }
         closedir(d);
     }
 
-    free(icon_url);
-    if (pos + 2 <= out_cap) {
-        dst[pos++] = ']';
-        dst[pos] = '\0';
-    }
+    dst[pos++] = ']';
+    dst[pos] = '\0';
     return (int32_t)pos;
 }
 
+static int desktop_app_id_valid(const char *app_id) {
+    if (!app_id) return 0;
+    size_t len = strlen(app_id);
+    if (len < 9 || len >= 256) return 0;
+    if (strcmp(app_id + len - 8, ".desktop") != 0) return 0;
+    if (strchr(app_id, '/') || strchr(app_id, '\\')) return 0;
+    if (strstr(app_id, "..")) return 0;
+    return 1;
+}
+
+/* Reads Exec= from an already-open fd; takes ownership of fd and always closes it. */
+static int read_desktop_exec_fd(int fd, char *exec_out, size_t exec_cap) {
+    if (fd < 0 || !exec_out || exec_cap == 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    char line[4096];
+    int in_entry = 0;
+    int no_display = 0;
+    int hidden = 0;
+    int is_app = 0;
+    char name[256] = "";
+    exec_out[0] = '\0';
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        if (len > 0 && line[len - 1] != '\n') {
+            int ch = fgetc(f);
+            if (ch != EOF) {
+                while (ch != '\n' && ch != EOF) ch = fgetc(f);
+                continue;
+            }
+        }
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        if (len == 0 || line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_entry = (strcmp(line, "[Desktop Entry]") == 0);
+            continue;
+        }
+        if (!in_entry) continue;
+        if (strncmp(line, "Type=", 5) == 0) {
+            is_app = (strcmp(line + 5, "Application") == 0);
+        } else if (strncmp(line, "NoDisplay=", 10) == 0) {
+            no_display = (strcmp(line + 10, "true") == 0);
+        } else if (strncmp(line, "Hidden=", 7) == 0) {
+            hidden = (strcmp(line + 7, "true") == 0);
+        } else if (strncmp(line, "Name=", 5) == 0 && !name[0]) {
+            snprintf(name, sizeof(name), "%s", line + 5);
+        } else if (strncmp(line, "Exec=", 5) == 0 && !exec_out[0]) {
+            if (len - 5 >= exec_cap) {
+                exec_out[0] = '\0';
+                continue;
+            }
+            memcpy(exec_out, line + 5, len - 4);
+        }
+    }
+    fclose(f);
+    if (!is_app || no_display || hidden || !name[0] || !exec_out[0]) return -1;
+    return 0;
+}
+
+#define DESKTOP_EXEC_MAX_ARGS 64
+
+/*
+ * Tokenize a freedesktop Exec= value per the Desktop Entry Specification:
+ * arguments split on unquoted whitespace, double quotes group arguments, and
+ * backslash escapes ("\\\"", "\\`", "\\$", "\\\\" inside quotes; any char outside).
+ * Field codes (%% and f/F/u/U/d/D/n/N/v/m/c/i/k) never invoke a shell; %% yields a
+ * literal '%', and other supported codes expand to empty (tokens consisting solely
+ * of such codes are omitted). Returns argc >= 1 or -1 on malformed input.
+ */
+static int desktop_exec_tokenize(const char *exec, char *argv[DESKTOP_EXEC_MAX_ARGS + 1], char *storage, size_t storage_cap) {
+    if (!exec || !argv || !storage || storage_cap < 2) return -1;
+    size_t sp = 0;
+    size_t argc = 0;
+    const char *p = exec;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        if (argc >= DESKTOP_EXEC_MAX_ARGS) return -1;
+        size_t start = sp;
+        int in_quotes = 0;
+        int has_literal = 0;
+        while (*p) {
+            char c = *p;
+            if (!in_quotes && (c == ' ' || c == '\t')) break;
+            if (c == '"') {
+                in_quotes = !in_quotes;
+                has_literal = 1;
+                p++;
+                continue;
+            }
+            if (c == '\\') {
+                p++;
+                if (!*p) return -1;
+                char next = *p;
+                if (in_quotes && next != '"' && next != '`' && next != '$' && next != '\\') {
+                    return -1;
+                }
+                if (sp + 1 >= storage_cap) return -1;
+                storage[sp++] = next;
+                has_literal = 1;
+                p++;
+                continue;
+            }
+            if (c == '%') {
+                char code = p[1];
+                if (!code) return -1;
+                if (code == '%') {
+                    if (sp + 1 >= storage_cap) return -1;
+                    storage[sp++] = '%';
+                    has_literal = 1;
+                    p += 2;
+                    continue;
+                }
+                if (strchr("fFuUdDnNvcmick", code) == NULL) return -1;
+                p += 2;
+                continue;
+            }
+            if (sp + 1 >= storage_cap) return -1;
+            storage[sp++] = c;
+            has_literal = 1;
+            p++;
+        }
+        if (in_quotes) return -1;
+        if (!has_literal) continue;
+        if (sp >= storage_cap) return -1;
+        storage[sp++] = '\0';
+        argv[argc++] = &storage[start];
+    }
+    if (argc == 0 || !argv[0][0]) return -1;
+    argv[argc] = NULL;
+    return (int)argc;
+}
+
 int32_t artery_sys_launch_desktop_app(const char *app_id) {
-    if (!app_id || !app_id[0]) return -EINVAL;
+    if (!desktop_app_id_valid(app_id)) return -EINVAL;
     char dirs[16][512];
     size_t ndirs = collect_app_dirs(dirs);
     for (size_t di = 0; di < ndirs; di++) {
-        char full[1024];
-        snprintf(full, sizeof(full), "%s/%s", dirs[di], app_id);
-        char name[256], detail[256], exec_cmd[512];
-        if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd), NULL, 0) == 0) {
-            /* Strip desktop entry % field codes (%f, %F, %u, %U, %i, %c, %k, etc.) */
-            char clean[512];
-            size_t ci = 0;
-            for (size_t i = 0; exec_cmd[i] && ci + 1 < sizeof(clean); i++) {
-                if (exec_cmd[i] == '%' && exec_cmd[i + 1]) {
-                    if (exec_cmd[i + 1] == '%') {
-                        clean[ci++] = '%';
-                    }
-                    i++;
-                    continue;
-                }
-                clean[ci++] = exec_cmd[i];
-            }
-            clean[ci] = '\0';
-            int32_t pid = -1;
-            return artery_sys_spawn_sh(clean, &pid);
+        int dir_fd = open(dirs[di], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir_fd < 0) continue;
+        int fd = openat(dir_fd, app_id, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        close(dir_fd);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            continue;
         }
+        char exec_cmd[4096];
+        if (read_desktop_exec_fd(fd, exec_cmd, sizeof(exec_cmd)) != 0) {
+            continue;
+        }
+        char argv_storage[8192];
+        char *argv[DESKTOP_EXEC_MAX_ARGS + 1];
+        if (desktop_exec_tokenize(exec_cmd, argv, argv_storage, sizeof(argv_storage)) < 0) {
+            return -EINVAL;
+        }
+        posix_spawn_file_actions_t fa;
+        if (posix_spawn_file_actions_init(&fa) != 0) return -ENOMEM;
+        posix_spawnattr_t attr;
+        if (posix_spawnattr_init(&attr) != 0) {
+            posix_spawn_file_actions_destroy(&fa);
+            return -ENOMEM;
+        }
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+        if (rc == 0) rc = posix_spawnattr_setsigmask(&attr, &empty_mask);
+        pid_t pid = -1;
+        if (rc == 0) {
+            rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, environ);
+        }
+        posix_spawn_file_actions_destroy(&fa);
+        posix_spawnattr_destroy(&attr);
+        if (rc != 0 || pid <= 0) return -(rc > 0 ? rc : EIO);
+        return 0;
     }
     return -ENOENT;
 }
@@ -1974,10 +2736,16 @@ int32_t artery_sys_launch_desktop_app(const char *app_id) {
 void artery_sys_fill_bg(uint8_t *dst, size_t dst_len, uint8_t b, uint8_t g, uint8_t r) {
     if (!dst || dst_len < 4) return;
     uint32_t px = (uint32_t)b | ((uint32_t)g << 8) | ((uint32_t)r << 16) | (0xffu << 24);
-    uint32_t *p = (uint32_t *)dst;
     size_t n = dst_len / 4u;
-    for (size_t i = 0; i < n; i++) {
-        p[i] = px;
+    if (((uintptr_t)dst & 3u) == 0u) {
+        uint32_t *p = (uint32_t *)dst;
+        for (size_t i = 0; i < n; i++) {
+            p[i] = px;
+        }
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            memcpy(dst + i * 4u, &px, 4u);
+        }
     }
 }
 

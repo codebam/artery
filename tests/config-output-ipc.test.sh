@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 #
 # The config setters, the output messages, the runtime binds and the launcher,
-# over `viewport msg`.
+# over `artery msg`.
 #
 # These are the messages a settings panel and a script drive, and each has a
 # different way of answering: the setters below change what the next
@@ -16,7 +16,7 @@
 # carries it, because the whole answer (config plus one `view.added` per
 # window, of which there are none) is printed line by line.
 #
-#   tests/config-output-ipc.test.sh target/debug/viewport
+#   tests/config-output-ipc.test.sh build/artery
 set -uo pipefail
 
 VIEWPORT=${1:?usage: config-output-ipc.test.sh VIEWPORT}
@@ -33,12 +33,17 @@ esac
 root=$(cd "$here/.." && pwd)
 . "$root/scripts/integration-run.sh"
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 2
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 skipped=
+cleanup_done=
 
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
 		kill -TERM "$COMPOSITOR_PID" 2>/dev/null
 		for _ in $(seq 20); do
@@ -47,9 +52,10 @@ cleanup() {
 		done
 		kill -KILL "$COMPOSITOR_PID" 2>/dev/null
 	fi
+	[ -n "$COMPOSITOR_PID" ] && wait "$COMPOSITOR_PID" 2>/dev/null
 	rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {
@@ -69,7 +75,7 @@ export XDG_CONFIG_HOME="$WORK/config"
 mkdir -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME/viewport"
 
 mkdir -p "$XDG_CONFIG_HOME/viewport"
-printf '{ "layout": "tiling", "tray": false }\n' >"$XDG_CONFIG_HOME/viewport/config.json"
+printf '{ "layout": "scrolling", "tray": false }\n' >"$XDG_CONFIG_HOME/viewport/config.json"
 
 "$VIEWPORT" --headless --config "$XDG_CONFIG_HOME/viewport/config.json" >"$LOG" 2>&1 &
 COMPOSITOR_PID=$!
@@ -112,6 +118,33 @@ config_field() {
 # The first `output.layout` line (queries print exactly one).
 layout_now() {
 	msg -t output.query 2>/dev/null | tail -1
+}
+
+# Bounded polling on output.query (0.05s ticks) instead of a fixed settle.
+wait_for_output() {
+	local pattern=$1 tries=${2:-100}
+	for _ in $(seq 1 "$tries"); do
+		if layout_now 2>/dev/null | grep -- "$pattern" >/dev/null; then
+			return 0
+		fi
+		kill -0 "$COMPOSITOR_PID" 2>/dev/null || return 1
+		sleep 0.05
+	done
+	return 1
+}
+
+output_count() {
+	msg -t output.query 2>/dev/null | grep -o '"name":"HEADLESS-' | wc -l
+}
+
+wait_output_count() {
+	local want=$1 tries=${2:-100}
+	for _ in $(seq 1 "$tries"); do
+		[ "$(output_count)" -eq "$want" ] && return 0
+		kill -0 "$COMPOSITOR_PID" 2>/dev/null || return 1
+		sleep 0.05
+	done
+	return 1
 }
 
 err() {
@@ -232,7 +265,7 @@ except Exception:
 ' "$SAVED_PATH" 2>/dev/null || echo missing)"
 # The config file itself is never rewritten (comments and formatting survive
 # a round trip, or the panel has no config file left to edit).
-check "and the config file was not rewritten" '{ "layout": "tiling", "tray": false }' \
+check "and the config file was not rewritten" '{ "layout": "scrolling", "tray": false }' \
 	"$(cat "$XDG_CONFIG_HOME/viewport/config.json")"
 
 # --- output.active (needs a second output) -----------------------------------
@@ -242,7 +275,7 @@ else
 	echo "FAIL: output.test_add was refused" >&2
 	failures=$((failures + 1))
 fi
-sleep 0.5
+wait_for_output '"name":"HEADLESS-2"' 100 || true
 SECOND=$(layout_now | grep -o '"name":"HEADLESS-2"' | head -1 | cut -d'"' -f4)
 if [ -z "$SECOND" ]; then
 	echo "FAIL no second output after output.test_add" >&2
@@ -293,7 +326,7 @@ if [ -n "$SECOND" ]; then
 		echo "FAIL: output.test_remove was refused" >&2
 		failures=$((failures + 1))
 	fi
-	sleep 0.5
+	wait_output_count 1 100 || true
 	check "and there is one output again" "1" \
 		"$(layout_now | grep -o '"type":"output.layout"' >/dev/null && msg -t output.query 2>/dev/null | grep -o '"name":"HEADLESS-' | wc -l)"
 fi
@@ -316,14 +349,14 @@ check "bind.add without an action is a usage error" yes \
 	"$(err -t bind.add --chord Mod4+F21 | grep -q "^2 .*missing field" && echo yes || echo no)"
 # Re-adding the same chord replaces it (that is how a runtime bind is taken
 # back), which must not be refused as a duplicate.
-if msg -t bind.add --chord Mod4+F20 --action shell.overview >/dev/null 2>&1; then
+if msg -t bind.add --chord Mod4+F20 --action shell.bar.toggle >/dev/null 2>&1; then
 	echo "ok: re-adding a chord replaces it"
 else
 	echo "FAIL: re-adding a chord was refused" >&2
 	failures=$((failures + 1))
 fi
 check "and the keymap carries the replacement" yes \
-	"$(config_now | grep '"chord":"Mod4+F20"' | grep -q '"action":"shell shell.overview"' && echo yes || echo no)"
+	"$(config_now | grep '"chord":"Mod4+F20"' | grep -q '"action":"shell shell.bar.toggle"' && echo yes || echo no)"
 
 # --- shell.exec ---------------------------------------------------------------
 # The bar's widgets use this to drive the sink through wpctl or to open a
@@ -476,9 +509,9 @@ if [ "$failures" -ne 0 ]; then
 	tail -30 "$LOG" >&2
 	exit 1
 fi
-# foot is a rustDeps package in the dev shell, so a launch that never mapped is
-# a skip only where strict mode is not watching; under VIEWPORT_STRICT_TESTS/CI
-# it is a failure like every other skipped check in the suite.
+# foot is in the dev shell, so a launch that never mapped is a skip only where
+# strict mode is not watching; under VIEWPORT_STRICT_TESTS/CI it is a failure
+# like every other skipped check in the suite.
 if [ -n "$skipped" ]; then
 	if strict_tests; then
 		echo "FAIL: $skipped under VIEWPORT_STRICT_TESTS/CI" >&2

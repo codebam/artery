@@ -30,7 +30,7 @@
 # without X11 and this is not the test to make it a requirement.
 #
 #   tests/xwayland-clipboard.test.sh build/viewport
-set -u
+set -uo pipefail
 
 viewport=${1:-build/viewport}
 if [ ! -x "$viewport" ]; then
@@ -79,10 +79,15 @@ if ! command -v wl-copy >/dev/null 2>&1 || ! command -v wl-paste >/dev/null 2>&1
 fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
+cleanup_done=
 
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	if [ -n "${client_pid:-}" ] && kill -0 "$client_pid" 2>/dev/null; then
 		kill "$client_pid" 2>/dev/null
 		wait "$client_pid" 2>/dev/null
@@ -97,7 +102,7 @@ cleanup() {
 	fi
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 client=$workdir/clipboard-client
 # shellcheck disable=SC2046 # pkg-config output is a word list on purpose
@@ -198,9 +203,15 @@ wait_view() {
 wait_view_gone() {
 	local title=$1
 	for _ in $(seq 1 100); do
-		"$viewport" msg --socket "$socket" -t view.query 2>/dev/null \
-			| grep -q "\"title\":\"$title\"" || return 0
-		sleep 0.1
+		# Consume the whole snapshot rather than grep -q: under pipefail a
+		# match that closes the pipe early would leave the producer at 141
+		# and read as "the view is already gone".
+		if "$viewport" msg --socket "$socket" -t view.query 2>/dev/null \
+			| grep "\"title\":\"$title\"" >/dev/null; then
+			sleep 0.1
+			continue
+		fi
+		return 0
 	done
 	return 1
 }

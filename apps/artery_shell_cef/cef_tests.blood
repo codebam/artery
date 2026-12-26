@@ -3,19 +3,67 @@
 /// Unit tests for `artery.shell.cef`.
 namespace artery.shell.cef;
 
-test "build_cef_args sets wayland, no-sandbox, and default in-process-gpu" {
+test "build_cef_args sets wayland, sandboxed default, and default in-process-gpu" {
     let base: Vec<str> = ["artery_shell_cef"]
     let none: Vec<str> = []
     let args = build_cef_args(base.view_of(), false, none.view_of())
     assert args.contains("--ozone-platform=wayland")
-    assert args.contains("--no-sandbox")
+    assert !args.contains("--no-sandbox")
     assert args.contains("--enable-logging=stderr")
     assert args.contains("--in-process-gpu")
+
+    let opted_in = build_cef_args(base.view_of(), false, none.view_of(), true, false)
+    assert opted_in.contains("--no-sandbox")
+
+    // `--no-sandbox` via extra_args is also gated behind explicit opt-in.
+    let extra_no_sandbox: Vec<str> = ["--no-sandbox"]
+    let filtered_ns = build_cef_args(base.view_of(), false, extra_no_sandbox.view_of(), false, true)
+    assert !filtered_ns.contains("--no-sandbox")
 
     let extra: Vec<str> = ["--force-renderer-accessibility"]
     let gpu_args = build_cef_args(base.view_of(), true, extra.view_of())
     assert !gpu_args.contains("--in-process-gpu")
     assert gpu_args.contains("--force-renderer-accessibility")
+}
+
+test "build_cef_args rejects dangerous extra flags unless debug opted in" {
+    let base: Vec<str> = ["artery_shell_cef"]
+    let extra: Vec<str> = [
+        "--remote-debugging-port"
+        "--remote-debugging-port=9222"
+        "--remote-debugging-address"
+        "--remote-debugging-address=0.0.0.0"
+        "--disable-web-security"
+        "--disable-web-security=true"
+        "--allow-file-access-from-files"
+        "--allow-file-access-from-files=1"
+        "--ignore-certificate-errors"
+        "--ignore-certificate-errors=1"
+        "--host-resolver-rules"
+        "--host-resolver-rules=MAP * 127.0.0.1"
+        "--force-renderer-accessibility"
+    ]
+    for flag in extra.view_of() {
+        if flag != "--force-renderer-accessibility" {
+            assert is_dangerous_extra_flag(flag)
+        }
+    }
+    assert !is_dangerous_extra_flag("--remote-debugging-portal")
+    assert !is_dangerous_extra_flag("--force-renderer-accessibility")
+
+    let filtered = build_cef_args(base.view_of(), false, extra.view_of())
+    for flag in extra.view_of() {
+        if flag == "--force-renderer-accessibility" {
+            assert filtered.contains(flag)
+        } else {
+            assert !filtered.contains(flag)
+        }
+    }
+
+    let debug_args = build_cef_args(base.view_of(), false, extra.view_of(), false, true)
+    for flag in extra.view_of() {
+        assert debug_args.contains(flag)
+    }
 }
 
 test "cef bridge state defers reload before browser exists and resets gate on reload" {
@@ -27,6 +75,28 @@ test "cef bridge state defers reload before browser exists and resets gate on re
     assert s.doc.load_event_fired()
     assert s.doc.gate.ready()
 
+    assert s.on_compositor_event("{\"type\":\"shell.reload\"}", true)
+    assert !s.doc.gate.ready()
+}
+
+test "cef bridge state gates non-reload events on allowed origin" {
+    let s = CefBridgeState.new()
+    // Before the frame tree arrives, pre-load queueing is preserved.
+    let _ = s.on_compositor_event("{\"type\":\"surface.resized\"}", false)
+    assert s.queue.len() == 1u64
+
+    assert s.doc.note("{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert s.doc.guard.events_allowed()
+    let _ = s.on_compositor_event("{\"type\":\"surface.resized\"}", false)
+    assert s.queue.len() == 2u64
+
+    // Leaving the allowed origin drops non-reload events immediately.
+    assert s.doc.note("{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"main\",\"url\":\"https://evil.example/\"}}}")
+    assert !s.doc.guard.events_allowed()
+    let _ = s.on_compositor_event("{\"type\":\"surface.resized\"}", false)
+    assert s.queue.len() == 2u64
+
+    // Reload lines still pass the gate so error pages can recover.
     assert s.on_compositor_event("{\"type\":\"shell.reload\"}", true)
     assert !s.doc.gate.ready()
 }

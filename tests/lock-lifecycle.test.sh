@@ -18,17 +18,23 @@ set -uo pipefail
 VIEWPORT=${1:?usage: lock-lifecycle.test.sh VIEWPORT LOCK_CLIENT}
 LOCK_CLIENT=${2:?}
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 2
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 LOCKER_PID=
 PIDS=()
 status=0
+CLEANUP_DONE=
 
 cleanup() {
+	[ -n "$CLEANUP_DONE" ] && return
+	CLEANUP_DONE=1
 	local pid
 	for pid in "${PIDS[@]}"; do
 		kill "$pid" 2>/dev/null
+	done
+	for pid in "${PIDS[@]}"; do
+		wait "$pid" 2>/dev/null
 	done
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
 		kill -TERM "$COMPOSITOR_PID" 2>/dev/null
@@ -38,9 +44,12 @@ cleanup() {
 		done
 		kill -KILL "$COMPOSITOR_PID" 2>/dev/null
 	fi
+	if [ -n "$COMPOSITOR_PID" ]; then
+		wait "$COMPOSITOR_PID" 2>/dev/null
+	fi
 	rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 unset WAYLAND_DISPLAY
 mkdir -p "$WORK/runtime"
@@ -127,6 +136,37 @@ stop_locker() {
 	wait "$pid" 2>/dev/null
 }
 
+log_locker_exits() {
+	grep -c "session lock client exited without unlocking; session stays locked" "$LOG" 2>/dev/null || true
+}
+
+# Wait (bounded) for the compositor's dead-locker line to have been said at
+# least $1 times. It is written when the compositor processes a locked
+# client's dropped connection and clears its lock surfaces, which is what the
+# next fresh lock needs.
+wait_locker_exit_count() {
+	local want=$1 _
+	for _ in $(seq 100); do
+		[ "$(log_locker_exits)" -ge "$want" ] && return 0
+		kill -0 "$COMPOSITOR_PID" 2>/dev/null || return 1
+		sleep 0.1
+	done
+	return 1
+}
+
+# Kill one or more lockers and wait for the compositor to notice the active
+# one's dropped connection. $1 is the dead-locker count before the kills.
+stop_locker_and_settle() {
+	local before=$1
+	shift
+	local pid
+	for pid in "$@"; do
+		stop_locker "$pid"
+	done
+	wait_locker_exit_count "$((before + 1))" ||
+		fail "the compositor never noticed a dead locker"
+}
+
 compositor_alive() {
 	if kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
 		return 0
@@ -206,8 +246,7 @@ else
 	fail "the new locker did not configure and draw after relock"
 	cat "$WORK/relock-green.log"
 fi
-stop_locker "$LOCKER_PID"
-sleep 1
+stop_locker_and_settle "$(log_locker_exits)" "$LOCKER_PID"
 fresh_unlock relock
 
 # A drawing lock refuses a second one. Both the early unlock and the attempt to
@@ -243,8 +282,18 @@ fresh_second second-draw
 REFUSED_FRAMES=$(frame_count "$WORK/refused-hold.log")
 wait_next_frame "$WORK/refused-hold.log" "$REFUSED_FRAMES" \
 	"the accepted locker still reaches the render pass after the refused draw"
-sleep 0.5
-if grep -q '^frame-done' "$WORK/second-draw.log"; then
+# The refused connection was closed by its protocol error; watch its output
+# bounded, rather than sleeping a fixed moment, for a frame callback that
+# must never arrive.
+refused_leaked=
+for _ in $(seq 10); do
+	if grep -q '^frame-done' "$WORK/second-draw.log"; then
+		refused_leaked=yes
+		break
+	fi
+	sleep 0.05
+done
+if [ -n "$refused_leaked" ]; then
 	fail "the refused locker's surface reached the render pass"
 else
 	ok "the refused locker's surface never reaches the render pass"
@@ -264,8 +313,7 @@ if msg -t session.query >/dev/null 2>&1; then
 else
 	fail "the control socket stopped answering after refused-lock probes"
 fi
-stop_locker "$LOCKER_PID"
-sleep 1
+stop_locker_and_settle "$(log_locker_exits)" "$LOCKER_PID"
 fresh_unlock refused-draw
 
 # No lock surface at all: another locker may take over, and the superseded lock
@@ -291,8 +339,7 @@ else
 fi
 wait_next_frame "$WORK/idle-survivor.log" 0 \
 	"the survivor reaches the render pass after a surfaceless takeover"
-stop_locker "$LOCKER_PID"
-sleep 1
+stop_locker_and_settle "$(log_locker_exits)" "$LOCKER_PID"
 fresh_unlock idle-takeover
 
 # A configured surface with no buffer is also not drawing. Once superseded it
@@ -318,8 +365,17 @@ fi
 STALE_SURVIVOR_FRAMES=$(frame_count "$WORK/stale-survivor.log")
 wait_next_frame "$WORK/stale-survivor.log" "$STALE_SURVIVOR_FRAMES" \
 	"the survivor still reaches the render pass after a legal stale draw"
-sleep 0.5
-if grep -q '^frame-done' "$WORK/stale-surface.log"; then
+# Watch the superseded locker's output bounded for a frame callback that
+# must never arrive, rather than sleeping a fixed moment.
+stale_leaked=
+for _ in $(seq 10); do
+	if grep -q '^frame-done' "$WORK/stale-surface.log"; then
+		stale_leaked=yes
+		break
+	fi
+	sleep 0.05
+done
+if [ -n "$stale_leaked" ]; then
 	fail "the superseded locker's stale surface reached the render pass"
 else
 	ok "the superseded locker's legal stale draw never reaches the render pass"
@@ -336,9 +392,7 @@ if grep -q 'keyboard-enter' "$WORK/stale-surface.log"; then
 else
 	ok "the superseded locker never receives keyboard focus"
 fi
-stop_locker "$STALE_PID"
-stop_locker "$LOCKER_PID"
-sleep 1
+stop_locker_and_settle "$(log_locker_exits)" "$STALE_PID" "$LOCKER_PID"
 fresh_unlock stale-surface
 
 # The stale lock object cannot unlock its replacement. Smithay answers
@@ -367,8 +421,7 @@ if msg -t session.query >/dev/null 2>&1; then
 else
 	fail "the accepted lock stopped answering after a stale unlock"
 fi
-stop_locker "$LOCKER_PID"
-sleep 1
+stop_locker_and_settle "$(log_locker_exits)" "$LOCKER_PID"
 fresh_unlock stale-unlock
 
 # The built-in recovery path retires an undrawing external lock by the same
@@ -399,8 +452,7 @@ if wait_text "$WORK/builtin-survivor.log" "locked and drawing"; then
 else
 	fail "an external locker could not recover the built-in lock"
 fi
-stop_locker "$LOCKER_PID"
-sleep 1
+stop_locker_and_settle "$(log_locker_exits)" "$LOCKER_PID"
 fresh_unlock builtin-takeover
 
 compositor_alive

@@ -1,0 +1,97 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for runtime_dbus power IPC validation, system bus fd, and sleep pending flags.
+namespace artery.tests
+
+priv fn pwr_new_rt() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-power-ipc-test",
+        space: vein.desktop.Space.new(),
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1280u32,
+        fb_height: 720u32,
+    }
+}
+
+priv fn pwr_drop_rt(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+test "power ipc: action and profile validation plus missing-bus in-flight reset" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = pwr_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+
+        // Unknown action reports an error and never marks action_in_flight.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"power.action\",\"action\":\"explode\"}")
+        let unknown = take_client_lines(mut state, client)
+        assert unknown.len() == 1u64
+        assert unknown[0].contains("\"type\":\"error\"")
+        assert unknown[0].contains("\"context\":\"power.action\"")
+        assert unknown[0].contains("no such power action: explode")
+        assert !rt.dbus_state.power_state.action_in_flight
+
+        // Missing sys_conn clears the in-flight bit and reports the unavailable system bus.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"power.action\",\"action\":\"suspend\"}")
+        let no_bus = take_client_lines(mut state, client)
+        assert no_bus.len() == 1u64
+        assert no_bus[0].contains("\"context\":\"power.action\"")
+        assert no_bus[0].contains("power.action: system bus unavailable")
+        assert !rt.dbus_state.power_state.action_in_flight
+
+        // A concurrent action is rejected while the in-flight flag stays set.
+        rt.dbus_state.power_state.action_in_flight = true
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"power.action\",\"action\":\"reboot\"}")
+        let inflight = take_client_lines(mut state, client)
+        assert inflight.len() == 1u64
+        assert inflight[0].contains("\"context\":\"power.action\"")
+        assert inflight[0].contains("power.action: action already in flight")
+        assert rt.dbus_state.power_state.action_in_flight
+        rt.dbus_state.power_state.action_in_flight = false
+
+        // Invalid profile names are dropped silently without IPC output or state changes.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"power.profile\",\"profile\":\"bogus\"}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert rt.dbus_state.power_profiles.is_empty()
+
+        // Standard profile with no system bus is accepted (no error), but performs no D-Bus work.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"power.profile\",\"profile\":\"balanced\"}")
+        assert take_client_lines(mut state, client).is_empty()
+
+        // A profile advertised by power-profiles-daemon is accepted too.
+        rt.dbus_state.power_profiles = ["custom-profile"]
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"power.profile\",\"profile\":\"custom-profile\"}")
+        assert take_client_lines(mut state, client).is_empty()
+
+        pwr_drop_rt(move rt)
+    }
+}
+
+test "power ipc: system_bus_fd returns -1 when missing and sleep flags clear on read" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = pwr_new_rt()?
+
+        assert artery.runtime_dbus.system_bus_fd(rt.dbus_state) == -1i32
+
+        assert !artery.runtime_dbus.take_sleep_lock_pending(mut rt.dbus_state)
+        assert !artery.runtime_dbus.take_sleep_wake_pending(mut rt.dbus_state)
+
+        rt.dbus_state.sleep_lock_pending = true
+        rt.dbus_state.sleep_wake_pending = true
+        assert artery.runtime_dbus.take_sleep_lock_pending(mut rt.dbus_state)
+        assert !artery.runtime_dbus.take_sleep_lock_pending(mut rt.dbus_state)
+        // Consuming the lock flag must not clear the independent wake flag.
+        assert rt.dbus_state.sleep_wake_pending
+        assert artery.runtime_dbus.take_sleep_wake_pending(mut rt.dbus_state)
+        assert !artery.runtime_dbus.take_sleep_wake_pending(mut rt.dbus_state)
+
+        pwr_drop_rt(move rt)
+    }
+}

@@ -7,12 +7,15 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -55,8 +58,18 @@ static const struct wl_buffer_listener buffer_listener = {
 static struct wl_buffer *make_buffer(struct layer *layer, int32_t width,
 	int32_t height)
 {
+	if (width <= 0 || height <= 0 || width > INT32_MAX / 4) {
+		fprintf(stderr, "invalid buffer dimensions: %dx%d\n", width,
+			height);
+		return NULL;
+	}
 	int32_t stride = width * 4;
-	size_t size = (size_t)stride * height;
+	if ((uint64_t)stride * (uint64_t)height > (uint64_t)INT32_MAX ||
+		(uint64_t)stride * (uint64_t)height > (uint64_t)SIZE_MAX) {
+		fprintf(stderr, "buffer size overflow: %dx%d\n", width, height);
+		return NULL;
+	}
+	size_t size = (size_t)stride * (size_t)height;
 	int fd = memfd_create("background-effect-client", MFD_CLOEXEC);
 	if (fd < 0 || ftruncate(fd, (off_t)size) < 0) {
 		fprintf(stderr, "allocating buffer: %s\n", strerror(errno));
@@ -233,8 +246,48 @@ int main(void)
 		region);
 	wl_region_destroy(region);
 
+	/* Bound the wait for both layer configures (5s): a compositor that
+	 * accepts the layer requests but never configures them must fail the
+	 * test, not hang it in wl_display_dispatch. */
+	struct timespec start;
+	clock_gettime(CLOCK_MONOTONIC, &start);
 	while (!client.closed &&
 			(!client.background.painted || !client.overlay.painted)) {
+		if (wl_display_dispatch_pending(client.display) < 0) {
+			return 1;
+		}
+		if (client.background.painted && client.overlay.painted) {
+			break;
+		}
+		if (wl_display_flush(client.display) < 0 && errno != EAGAIN) {
+			perror("flushing layer requests");
+			return 1;
+		}
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000
+			+ (now.tv_nsec - start.tv_nsec) / 1000000;
+		long remain = 5000 - elapsed_ms;
+		if (remain <= 0) {
+			fputs("timed out awaiting layer configure\n", stderr);
+			return 1;
+		}
+		struct pollfd pfd = {
+			.fd = wl_display_get_fd(client.display),
+			.events = POLLIN,
+		};
+		int ready = poll(&pfd, 1, (int)remain);
+		if (ready < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			perror("polling display");
+			return 1;
+		}
+		if (ready == 0) {
+			fputs("timed out awaiting layer configure\n", stderr);
+			return 1;
+		}
 		if (wl_display_dispatch(client.display) < 0) {
 			return 1;
 		}

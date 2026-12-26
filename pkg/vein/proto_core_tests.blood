@@ -160,33 +160,93 @@ test "wl_surface rejects invalid scale and transform without mutating pending st
         let s: u64 = 100u64
         core_mk_surface(mut comp, 1u64, s)
 
-        let _ = comp.handle_request(
+        // Establish an initial committed scale/transform pair.
+        assert comp.handle_request(
             core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_SCALE, 1u64, s, 0u64, [wl.RawArg.int(2i32)], []),
             0u64, -1i32,
         )
-        let _ = comp.handle_request(
-            core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_SCALE, 1u64, s, 0u64, [wl.RawArg.int(0i32)], []),
-            0u64, -1i32,
-        )
-        let _ = comp.handle_request(
-            core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_SCALE, 1u64, s, 0u64, [wl.RawArg.int(-3i32)], []),
-            0u64, -1i32,
-        )
-        let _ = comp.handle_request(
+        assert comp.handle_request(
             core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_TRANSFORM, 1u64, s, 0u64, [wl.RawArg.int(1i32)], []),
             0u64, -1i32,
         )
-        let _ = comp.handle_request(
+        assert comp.commit_surface(s, 50u64)
+        if comp.get_surface_view(s) is .Some(sv) {
+            assert sv.current.buffer_scale == 2i32
+            assert sv.current.buffer_transform is .Rot90
+            assert sv.pending.buffer_scale == 2i32
+            assert sv.pending.buffer_transform is .Rot90
+        } else {
+            assert false
+        }
+
+        // Invalid scale values: zero, negative, and i32.MIN. Each request is
+        // handled (returns true) but must not mutate pending/current state.
+        assert comp.handle_request(
+            core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_SCALE, 1u64, s, 0u64, [wl.RawArg.int(0i32)], []),
+            0u64, -1i32,
+        )
+        assert comp.handle_request(
+            core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_SCALE, 1u64, s, 0u64, [wl.RawArg.int(-3i32)], []),
+            0u64, -1i32,
+        )
+        assert comp.handle_request(
+            core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_SCALE, 1u64, s, 0u64, [wl.RawArg.int(std.i32.MIN)], []),
+            0u64, -1i32,
+        )
+        // Invalid transform values: 8, -1, i32.MIN, and i32.MAX.
+        assert comp.handle_request(
             core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_TRANSFORM, 1u64, s, 0u64, [wl.RawArg.int(8i32)], []),
             0u64, -1i32,
         )
-        let _ = comp.handle_request(
+        assert comp.handle_request(
             core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_TRANSFORM, 1u64, s, 0u64, [wl.RawArg.int(-1i32)], []),
             0u64, -1i32,
         )
+        assert comp.handle_request(
+            core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_TRANSFORM, 1u64, s, 0u64, [wl.RawArg.int(std.i32.MIN)], []),
+            0u64, -1i32,
+        )
+        assert comp.handle_request(
+            core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_TRANSFORM, 1u64, s, 0u64, [wl.RawArg.int(std.i32.MAX)], []),
+            0u64, -1i32,
+        )
+
+        // Pending state must remain untouched after rejected requests, and a
+        // subsequent commit must preserve current state.
         if comp.get_surface_view(s) is .Some(sv) {
             assert sv.pending.buffer_scale == 2i32
             assert sv.pending.buffer_transform is .Rot90
+        } else {
+            assert false
+        }
+        assert comp.commit_surface(s, 100u64)
+        if comp.get_surface_view(s) is .Some(sv) {
+            assert sv.current.buffer_scale == 2i32
+            assert sv.current.buffer_transform is .Rot90
+        } else {
+            assert false
+        }
+
+        // i32.MAX is a valid positive buffer scale and must round-trip through
+        // pending and commit without overflowing signed arithmetic.
+        assert comp.handle_request(
+            core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_SCALE, 1u64, s, 0u64, [wl.RawArg.int(std.i32.MAX)], []),
+            0u64, -1i32,
+        )
+        assert comp.handle_request(
+            core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_SET_BUFFER_TRANSFORM, 1u64, s, 0u64, [wl.RawArg.int(0i32)], []),
+            0u64, -1i32,
+        )
+        if comp.get_surface_view(s) is .Some(sv) {
+            assert sv.pending.buffer_scale == std.i32.MAX
+            assert sv.pending.buffer_transform is .Normal
+        } else {
+            assert false
+        }
+        assert comp.commit_surface(s, 200u64)
+        if comp.get_surface_view(s) is .Some(sv) {
+            assert sv.current.buffer_scale == std.i32.MAX
+            assert sv.current.buffer_transform is .Normal
         } else {
             assert false
         }
@@ -838,4 +898,308 @@ test "dmabuf on_client_disconnect closes pending params and created buffer fds c
         assert !comp.dmabuf_buffers.contains(600u64)
         assert vein.loop.VeinLoopSys.waker_wake(fd_other) < 0i32
     }
+}
+
+test "compositor SHM buffer viewport validation reports OUT_OF_BUFFER" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp = wl.Display.create()?
+        let _g_comp = disp.add_global(proto.IFACE_WL_COMPOSITOR, 6u32, wl.CAP_DEFAULT, 0u32)
+        let comp = compositor.CompositorState.new(0u64)
+        comp.shm.init(disp.handle)?
+
+        let srv_fd: i32 = -1i32
+        let cli_fd: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd) == 0i32
+        let _cid = disp.create_client_fd(srv_fd, wl.CAP_DEFAULT)
+
+        assert vein.loop.VeinLoopSys.test_shm_client_hello(cli_fd) == 0i32
+        let _ = disp.dispatch(50i32)
+
+        let memfd = vein.loop.VeinLoopSys.test_memfd_create(c"vein-shm-viewport", 4096u64)
+        assert memfd >= 0i32
+        assert vein.loop.VeinLoopSys.test_shm_client_attach(cli_fd, memfd, 4096u32, 16u32, 16u32, 64u32) == 0i32
+        let _ = disp.dispatch(50i32)
+
+        let events = disp.drain_events()
+        let found = false
+        let sid: u64 = 0u64
+        let cid: u64 = 0u64
+        let buf_id: u64 = 0u64
+        for ev in events {
+            let r = ev.raw
+            if r.kind == wl.EV_REQUEST
+                && r.iface_idx == proto.IFACE_WL_SURFACE
+                && r.opcode == proto.REQ_WL_SURFACE_ATTACH {
+                sid = r.obj_id
+                cid = r.client_id
+                buf_id = r.args[0].obj_id
+                found = true
+            }
+        }
+        assert found
+        assert sid != 0u64
+        assert buf_id != 0u64
+
+        // Register the real surface id so attach resolves it and populates
+        // pending.buffer_size from the SHM buffer metadata.
+        comp.surfaces.insert(sid, compositor.SurfaceState.new(sid, cid))
+        assert comp.handle_request(
+            core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_ATTACH, cid, sid, 0u64, [
+                wl.RawArg.obj(buf_id), wl.RawArg.int(0i32), wl.RawArg.int(0i32),
+            ], []),
+            0u64, -1i32,
+        )
+        if comp.get_surface_view(sid) is .Some(sv) {
+            assert sv.pending.buffer_size.w == 16i32
+            assert sv.pending.buffer_size.h == 16i32
+        } else {
+            assert false
+        }
+
+        // Attach a viewport and request a 24x24 source from the 16x16 SHM buffer.
+        let vp: u64 = 500u64
+        assert comp.handle_request(
+            core_mk_req(proto.IFACE_WP_VIEWPORTER, proto.REQ_WP_VIEWPORTER_GET_VIEWPORT, cid, 1u64, vp, [
+                wl.RawArg.obj(vp), wl.RawArg.obj(sid),
+            ], []),
+            0u64, -1i32,
+        )
+        assert comp.handle_request(
+            core_mk_req(proto.IFACE_WP_VIEWPORT, proto.REQ_WP_VIEWPORT_SET_SOURCE, cid, vp, 0u64, [
+                wl.RawArg.fixed_raw(0i32), wl.RawArg.fixed_raw(0i32),
+                wl.RawArg.fixed_raw(24i32 * 256i32), wl.RawArg.fixed_raw(24i32 * 256i32),
+            ], []),
+            0u64, -1i32,
+        )
+        if comp.validate_viewport_commit(sid, 16i32, 16i32, 1i32, .Normal) is .Some(ep) {
+            let (code, _msg) = ep
+            assert code == proto.ENUM_WP_VIEWPORT_ERROR_OUT_OF_BUFFER
+        } else {
+            assert false
+        }
+
+        // Commit must be rejected and leave current state untouched.
+        assert comp.handle_request(
+            core_mk_req(proto.IFACE_WL_SURFACE, proto.REQ_WL_SURFACE_COMMIT, cid, sid, 0u64, [], []),
+            0u64, -1i32,
+        )
+        if comp.get_surface_view(sid) is .Some(sv) {
+            assert sv.current.viewport_src.is_none()
+            assert sv.current.buffer_size.w == 0i32
+        } else {
+            assert false
+        }
+
+        vein.loop.VeinLoopSys.test_memfd_close(memfd)
+        vein.loop.VeinLoopSys.close_fd(cli_fd)
+        disp.destroy()
+    }
+}
+
+test "compositor EV_CLIENT_DISCONNECT cleans all client-owned state" {
+    provide { VeinSys } {
+        let comp = compositor.CompositorState.new(0u64)
+        let s1: u64 = 10u64
+        let kid: u64 = 11u64
+        let s2: u64 = 20u64
+        core_mk_surface(mut comp, 1u64, s1)
+        core_mk_surface(mut comp, 1u64, kid)
+        core_mk_surface(mut comp, 2u64, s2)
+
+        // Attach every auxiliary protocol object to client 1's surface s1.
+        let vp: u64 = 101u64
+        let fs: u64 = 102u64
+        let al: u64 = 103u64
+        let ct: u64 = 104u64
+        let tc: u64 = 105u64
+        let ff: u64 = 106u64
+        let tm: u64 = 107u64
+        assert comp.handle_request(core_mk_req(proto.IFACE_WP_VIEWPORTER, proto.REQ_WP_VIEWPORTER_GET_VIEWPORT, 1u64, 1u64, vp, [wl.RawArg.obj(vp), wl.RawArg.obj(s1)], []), 0u64, -1i32)
+        assert comp.handle_request(core_mk_req(proto.IFACE_WP_FRACTIONAL_SCALE_MANAGER_V1, proto.REQ_WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE, 1u64, 2u64, fs, [wl.RawArg.obj(fs), wl.RawArg.obj(s1)], []), 0u64, -1i32)
+        assert comp.handle_request(core_mk_req(proto.IFACE_WP_ALPHA_MODIFIER_V1, proto.REQ_WP_ALPHA_MODIFIER_V1_GET_SURFACE, 1u64, 3u64, al, [wl.RawArg.obj(al), wl.RawArg.obj(s1)], []), 0u64, -1i32)
+        assert comp.handle_request(core_mk_req(proto.IFACE_WP_CONTENT_TYPE_MANAGER_V1, proto.REQ_WP_CONTENT_TYPE_MANAGER_V1_GET_SURFACE_CONTENT_TYPE, 1u64, 4u64, ct, [wl.RawArg.obj(ct), wl.RawArg.obj(s1)], []), 0u64, -1i32)
+        assert comp.handle_request(core_mk_req(proto.IFACE_WP_TEARING_CONTROL_MANAGER_V1, proto.REQ_WP_TEARING_CONTROL_MANAGER_V1_GET_TEARING_CONTROL, 1u64, 5u64, tc, [wl.RawArg.obj(tc), wl.RawArg.obj(s1)], []), 0u64, -1i32)
+        assert comp.handle_request(core_mk_req(proto.IFACE_WP_FIFO_MANAGER_V1, proto.REQ_WP_FIFO_MANAGER_V1_GET_FIFO, 1u64, 6u64, ff, [wl.RawArg.obj(ff), wl.RawArg.obj(s1)], []), 0u64, -1i32)
+        assert comp.handle_request(core_mk_req(proto.IFACE_WP_COMMIT_TIMING_MANAGER_V1, proto.REQ_WP_COMMIT_TIMING_MANAGER_V1_GET_TIMER, 1u64, 7u64, tm, [wl.RawArg.obj(tm), wl.RawArg.obj(s1)], []), 0u64, -1i32)
+        comp.update_surface_fractional_scale(s1, 180u32)
+
+        // Subsurface parented to s1, regions for both clients, syncobj objects
+        // for both clients, presentation feedback for both clients, pending
+        // dmabuf feedbacks, a dmabuf params object, and a commit blocker.
+        assert comp.subcompositor.add_subsurface(200u64, kid, s1)
+        assert comp.handle_request(core_mk_req(proto.IFACE_WL_COMPOSITOR, proto.REQ_WL_COMPOSITOR_CREATE_REGION, 1u64, 1u64, 301u64, [wl.RawArg.obj(301u64)], []), 0u64, -1i32)
+        assert comp.handle_request(core_mk_req(proto.IFACE_WL_COMPOSITOR, proto.REQ_WL_COMPOSITOR_CREATE_REGION, 2u64, 2u64, 302u64, [wl.RawArg.obj(302u64)], []), 0u64, -1i32)
+        comp.presentation.queue_feedback_for_output(401u64, s1, 1u64, 1u64, 1u64)
+        comp.presentation.queue_feedback_for_output(402u64, s2, 2u64, 1u64, 1u64)
+        comp.syncobj.register_external_timeline(501u64, 1u64)
+        comp.syncobj.register_external_timeline(502u64, 2u64)
+        comp.syncobj.surfaces.insert(601u64, dmabuf.SyncobjSurfaceState.new_for_client(601u64, s1, 1u64))
+        comp.syncobj.surfaces.insert(602u64, dmabuf.SyncobjSurfaceState.new_for_client(602u64, s2, 2u64))
+        comp.syncobj.surface_to_obj.insert(s1, 601u64)
+        comp.syncobj.surface_to_obj.insert(s2, 602u64)
+        comp.pending_dmabuf_feedbacks.push(801u64)
+        comp.pending_dmabuf_feedbacks.push(802u64)
+        comp.dmabuf.params.insert(701u64, dmabuf.BufferParams.new(701u64, 1u64))
+
+        if comp.surfaces.remove(s1) is .Some(surf) {
+            surf.pending.commit_target_ns = .Some(1_000_000_000u64)
+            comp.surfaces.insert(s1, move surf)
+        }
+        assert !comp.commit_surface(s1, 0u64)
+        assert comp.blockers.is_surface_blocked(s1)
+
+        // Disconnect client 1: every client-owned record and aux map is cleared,
+        // while client 2's surface, feedback, timeline and syncobj surface survive.
+        let _ = comp.handle_request(core_mk_disconnect(1u64), 0u64, -1i32)
+        assert comp.surfaces.get_view(s1).is_none()
+        assert comp.surfaces.get_view(kid).is_none()
+        assert comp.surfaces.get_view(s2).is_some()
+        assert comp.viewport_to_surface.len() == 0u64
+        assert comp.surface_has_viewport.len() == 0u64
+        assert comp.frac_scale_to_surface.len() == 0u64
+        assert comp.surface_has_frac_scale.len() == 0u64
+        assert comp.surface_preferred_scale_120.len() == 0u64
+        assert comp.alpha_to_surface.len() == 0u64
+        assert comp.surface_has_alpha.len() == 0u64
+        assert comp.content_type_to_surface.len() == 0u64
+        assert comp.surface_has_content_type.len() == 0u64
+        assert comp.tearing_to_surface.len() == 0u64
+        assert comp.surface_has_tearing.len() == 0u64
+        assert comp.fifo_to_surface.len() == 0u64
+        assert comp.surface_has_fifo.len() == 0u64
+        assert comp.commit_timer_to_surface.len() == 0u64
+        assert comp.surface_has_commit_timer.len() == 0u64
+        assert comp.regions.len() == 0u64
+        assert !comp.subcompositor.is_subsurface(kid)
+        assert comp.subcompositor.children_z_order(s1).is_empty()
+        assert !comp.blockers.is_surface_blocked(s1)
+        assert comp.blockers.pending_count() == 0u64
+        assert !comp.dmabuf.params.contains(701u64)
+        assert comp.pending_dmabuf_feedbacks.len() == 0u64
+        assert comp.presentation.pending_count() == 1u64
+        assert comp.syncobj.timelines.len() == 1u64
+        assert comp.syncobj.surfaces.len() == 1u64
+        assert comp.syncobj.surface_to_obj.len() == 1u64
+        assert !comp.syncobj.timelines.contains(501u64)
+        assert comp.syncobj.timelines.contains(502u64)
+        assert !comp.syncobj.surfaces.contains(601u64)
+        assert comp.syncobj.surfaces.contains(602u64)
+
+        // Disconnecting client 2 drains the remaining state.
+        let _ = comp.handle_request(core_mk_disconnect(2u64), 0u64, -1i32)
+        assert comp.surfaces.get_view(s2).is_none()
+        assert comp.presentation.pending_count() == 0u64
+        assert comp.syncobj.timelines.len() == 0u64
+        assert comp.syncobj.surfaces.len() == 0u64
+        assert comp.syncobj.surface_to_obj.len() == 0u64
+    }
+}
+
+test "dmabuf ensure_format rebuilds feedback table and stays in sync" {
+    let mgr = dmabuf.DmabufManager.new(0x0000_00E2_8000_0000u64)
+    let initial = mgr.supported_formats.len()
+    assert initial == 4u64
+    assert mgr.feedback.table.len() == initial
+
+    let new_fourcc: u32 = 0x1111_2222u32
+    let tiled: u64 = 0x0200_0000_0000_0001u64
+    mgr.ensure_format(new_fourcc, tiled)
+    assert mgr.supported_formats.len() == initial + 1u64
+    assert mgr.is_format_supported(new_fourcc, tiled)
+    assert mgr.feedback.table.len() == initial + 1u64
+    let last = mgr.feedback.table.len() - 1u64
+    assert mgr.feedback.table[last].fourcc == new_fourcc
+    assert mgr.feedback.table[last].modifier == tiled
+    assert mgr.feedback.tranches.len() == 3u64
+    assert mgr.feedback.tranches[0].indices.len() == initial
+    assert mgr.feedback.tranches[1].indices.len() == initial + 1u64
+    assert mgr.feedback.tranches[2].indices.len() == initial
+
+    // Re-ensuring the same pair must be a no-op for supported formats and feedback.
+    mgr.ensure_format(new_fourcc, tiled)
+    assert mgr.supported_formats.len() == initial + 1u64
+    assert mgr.feedback.table.len() == initial + 1u64
+
+    // Adding a linear format grows the portable-copy tranche too.
+    let linear_fourcc: u32 = 0x1111_3333u32
+    mgr.ensure_format(linear_fourcc, dmabuf.MOD_LINEAR)
+    assert mgr.supported_formats.len() == initial + 2u64
+    assert mgr.feedback.table.len() == initial + 2u64
+    assert mgr.feedback.tranches[2].indices.len() == initial + 1u64
+}
+
+test "syncobj import_timeline closes overwritten timeline fd" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let mgr = dmabuf.SyncobjManager.new()
+        let fd1 = vein.loop.VeinLoopSys.waker_create()
+        let fd2 = vein.loop.VeinLoopSys.waker_create()
+        assert fd1 >= 0i32 && fd2 >= 0i32
+
+        let tl: u64 = 300u64
+        assert mgr.handle_request(core_mk_req(
+            proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1,
+            proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE,
+            1u64, 1u64, tl,
+            [wl.RawArg.obj(tl), wl.RawArg.fd(fd1)],
+            [],
+        ))
+        if mgr.timelines.get_view(tl) is .Some(t) {
+            assert t.fd == fd1
+        } else {
+            assert false
+        }
+
+        // Re-importing the same timeline object must close the previous fd
+        // before overwriting the map entry.
+        assert mgr.handle_request(core_mk_req(
+            proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1,
+            proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE,
+            1u64, 1u64, tl,
+            [wl.RawArg.obj(tl), wl.RawArg.fd(fd2)],
+            [],
+        ))
+        if mgr.timelines.get_view(tl) is .Some(t) {
+            assert t.fd == fd2
+        } else {
+            assert false
+        }
+        assert vein.loop.VeinLoopSys.waker_wake(fd1) < 0i32
+        assert vein.loop.VeinLoopSys.waker_wake(fd2) >= 0i32
+
+        // Destroying the timeline closes the active fd.
+        assert mgr.handle_request(core_mk_req(
+            proto.IFACE_WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1,
+            proto.REQ_WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_DESTROY,
+            1u64, tl, 0u64,
+            [],
+            [],
+        ))
+        assert mgr.timelines.len() == 0u64
+        assert vein.loop.VeinLoopSys.waker_wake(fd2) < 0i32
+    }
+}
+
+test "MonotonicTime.from_sec_nsec clamps overflow and round-trips bounds" {
+    let t = util.MonotonicTime.from_sec_nsec(0u32, 5u32, 123u32)
+    assert t.as_ns() == 5u64 * util.NS_PER_SEC + 123u64
+    assert t.tv_sec_hi() == 0u32
+    assert t.tv_sec_lo() == 5u32
+    assert t.tv_nsec() == 123u32
+
+    // High 32-bit seconds component.
+    let hi = util.MonotonicTime.from_sec_nsec(1u32, 0u32, 0u32)
+    assert hi.as_ns() == (1u64 << 32u64) * util.NS_PER_SEC
+    assert hi.tv_sec_hi() == 1u32
+    assert hi.tv_sec_lo() == 0u32
+
+    // Largest u64 nanosecond value representable as sec/nsec.
+    let max_t = util.MonotonicTime.from_sec_nsec(4u32, 1266874889u32, 709551615u32)
+    assert max_t.as_ns() == std.u64.MAX
+    assert max_t.tv_nsec() == 709551615u32
+
+    // Hostile overflow values saturate at u64.MAX instead of trapping.
+    let sat = util.MonotonicTime.from_sec_nsec(std.u32.MAX, std.u32.MAX, std.u32.MAX)
+    assert sat.as_ns() == std.u64.MAX
+    let sat2 = util.MonotonicTime.from_sec_nsec(std.u32.MAX, 0u32, 1_000_000_000u32)
+    assert sat2.as_ns() == std.u64.MAX
 }

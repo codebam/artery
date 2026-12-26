@@ -1,0 +1,403 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Covers sound service WAV validation/alignment, hostile chunk boundaries,
+/// SoundCache entry/byte caps, safe_sound_name control-byte rejection, and
+/// find_sound_in empty-base-dir skipping.
+namespace artery.tests
+
+priv fn sound_test_push_fmt(
+    mut b: std.bytes.Bytes,
+    format_tag: u16,
+    channels: u16,
+    rate: u32,
+    bits: u16,
+) {
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(format_tag)
+    b.push_u16_le(channels)
+    b.push_u32_le(rate)
+    let block_align: u16 = channels * (bits / 8u16)
+    b.push_u32_le(rate * block_align.to_u32())
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits)
+}
+
+priv fn sound_test_make_wav(
+    format_tag: u16,
+    channels: u16,
+    rate: u32,
+    bits: u16,
+    data: [u8],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(36u32 + data.len().to_u32())
+    b.push_str("WAVE")
+    sound_test_push_fmt(mut b, format_tag, channels, rate, bits)
+    b.push_str("data")
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn sound_test_make_wav_zero_chunk(
+    format_tag: u16,
+    channels: u16,
+    rate: u32,
+    bits: u16,
+    data: [u8],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(44u32 + data.len().to_u32())
+    b.push_str("WAVE")
+    b.push_str("JUNK")
+    b.push_u32_le(0u32)
+    sound_test_push_fmt(mut b, format_tag, channels, rate, bits)
+    b.push_str("data")
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn sound_test_wav_rejected(bytes: [u8], max_samples: u64) -> bool {
+    let ok = try {
+        let _pcm = artery.services.decode_wav(bytes, max_samples)?
+        true
+    } catch {
+        _ => false
+    }
+    !ok
+}
+
+priv fn sound_test_str_with_byte(prefix: str, byte: u8, suffix: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(prefix)
+    b.push_byte(byte)
+    b.push_str(suffix)
+    b.to_str() ?? ""
+}
+
+test "sound decode_wav accepts valid PCM and rejects misaligned frames and caps" {
+    let stereo_data: [u8] = [0u8, 64u8, 0u8, 0u8]
+    let good = sound_test_make_wav(1u16, 2u16, 44100u32, 16u16, stereo_data)
+    let good_ok = try {
+        let pcm = artery.services.decode_wav(good.view_of(), 1024u64)?
+        pcm.rate == 44100u32
+            && pcm.channels == 2u32
+            && pcm.samples.len() == 2u64
+            && pcm.samples[0] == 0.5f32
+            && pcm.samples[1] == 0.0f32
+    } catch {
+        _ => false
+    }
+    assert good_ok
+
+    // Valid boundary sample rates and 8/24/32-bit depths decode.
+    let mono16: [u8] = [0u8, 0u8]
+    let rate_low = sound_test_make_wav(1u16, 1u16, 1000u32, 16u16, mono16)
+    let rate_low_ok = try {
+        let pcm = artery.services.decode_wav(rate_low.view_of(), 1024u64)?
+        pcm.rate == 1000u32 && pcm.samples.len() == 1u64
+    } catch {
+        _ => false
+    }
+    assert rate_low_ok
+    let rate_high = sound_test_make_wav(1u16, 1u16, 384000u32, 16u16, mono16)
+    let rate_high_ok = try {
+        let pcm = artery.services.decode_wav(rate_high.view_of(), 1024u64)?
+        pcm.rate == 384000u32 && pcm.samples.len() == 1u64
+    } catch {
+        _ => false
+    }
+    assert rate_high_ok
+
+    let mono8: [u8] = [128u8]
+    let wav8 = sound_test_make_wav(1u16, 1u16, 48000u32, 8u16, mono8)
+    let wav8_ok = try {
+        let pcm = artery.services.decode_wav(wav8.view_of(), 1024u64)?
+        pcm.samples.len() == 1u64 && pcm.samples[0] == 0.0f32
+    } catch {
+        _ => false
+    }
+    assert wav8_ok
+
+    let mono24: [u8] = [0u8, 0u8, 0u8]
+    let wav24 = sound_test_make_wav(1u16, 1u16, 48000u32, 24u16, mono24)
+    let wav24_ok = try {
+        let pcm = artery.services.decode_wav(wav24.view_of(), 1024u64)?
+        pcm.samples.len() == 1u64
+    } catch {
+        _ => false
+    }
+    assert wav24_ok
+
+    let mono32: [u8] = [0u8, 0u8, 0u8, 0u8]
+    let wav32 = sound_test_make_wav(1u16, 1u16, 48000u32, 32u16, mono32)
+    let wav32_ok = try {
+        let pcm = artery.services.decode_wav(wav32.view_of(), 1024u64)?
+        pcm.samples.len() == 1u64
+    } catch {
+        _ => false
+    }
+    assert wav32_ok
+
+    let float32 = sound_test_make_wav(3u16, 1u16, 48000u32, 32u16, mono32)
+    let float32_ok = try {
+        let pcm = artery.services.decode_wav(float32.view_of(), 1024u64)?
+        pcm.samples.len() == 1u64
+    } catch {
+        _ => false
+    }
+    assert float32_ok
+
+    // Data chunk length must be a whole number of samples and whole frames.
+    let odd_bytes: [u8] = [0u8, 1u8, 2u8]
+    let misaligned = sound_test_make_wav(1u16, 1u16, 44100u32, 16u16, odd_bytes)
+    assert sound_test_wav_rejected(misaligned.view_of(), 1024u64)
+
+    let odd_frames: [u8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let frame_misaligned = sound_test_make_wav(1u16, 2u16, 44100u32, 16u16, odd_frames)
+    assert sound_test_wav_rejected(frame_misaligned.view_of(), 1024u64)
+
+    // Channel count must be within 1..=32.
+    let chan_zero = sound_test_make_wav(1u16, 0u16, 44100u32, 16u16, mono16)
+    assert sound_test_wav_rejected(chan_zero.view_of(), 1024u64)
+    let many_channels: [u8] = [0u8; 66]
+    let chan_many = sound_test_make_wav(1u16, 33u16, 44100u32, 16u16, many_channels)
+    assert sound_test_wav_rejected(chan_many.view_of(), 1024u64)
+
+    // Sample rate must be within 1000..=384000.
+    let rate_too_low = sound_test_make_wav(1u16, 1u16, 999u32, 16u16, mono16)
+    assert sound_test_wav_rejected(rate_too_low.view_of(), 1024u64)
+    let rate_zero = sound_test_make_wav(1u16, 1u16, 0u32, 16u16, mono16)
+    assert sound_test_wav_rejected(rate_zero.view_of(), 1024u64)
+    let rate_too_high = sound_test_make_wav(1u16, 1u16, 384001u32, 16u16, mono16)
+    assert sound_test_wav_rejected(rate_too_high.view_of(), 1024u64)
+
+    // Bit depth and format tag edge cases are rejected without out-of-bounds reads.
+    let bit_zero = sound_test_make_wav(1u16, 1u16, 44100u32, 0u16, mono16)
+    assert sound_test_wav_rejected(bit_zero.view_of(), 1024u64)
+    let bit_unaligned = sound_test_make_wav(1u16, 1u16, 44100u32, 12u16, mono16)
+    assert sound_test_wav_rejected(bit_unaligned.view_of(), 1024u64)
+    let bit_64 = sound_test_make_wav(1u16, 1u16, 44100u32, 64u16, mono16)
+    assert sound_test_wav_rejected(bit_64.view_of(), 1024u64)
+    let float16 = sound_test_make_wav(3u16, 1u16, 44100u32, 16u16, mono16)
+    assert sound_test_wav_rejected(float16.view_of(), 1024u64)
+    let bad_tag = sound_test_make_wav(2u16, 1u16, 44100u32, 16u16, mono16)
+    assert sound_test_wav_rejected(bad_tag.view_of(), 1024u64)
+
+    // Decoded sample cap is enforced.
+    let capped = sound_test_make_wav(1u16, 1u16, 44100u32, 16u16, mono16)
+    assert sound_test_wav_rejected(capped.view_of(), 0u64)
+}
+
+test "sound decode_wav handles hostile and truncated chunk boundaries" {
+    let data: [u8] = [0u8, 0u8]
+
+    // Truncated buffers and bad RIFF/WAVE magic are rejected.
+    let tiny: [u8] = [0u8, 1u8, 2u8, 3u8]
+    assert sound_test_wav_rejected(tiny, 1024u64)
+    let bad_riff = sound_test_make_wav(1u16, 1u16, 44100u32, 16u16, data)
+    bad_riff[0] = 88u8
+    assert sound_test_wav_rejected(bad_riff.view_of(), 1024u64)
+    let bad_wave = sound_test_make_wav(1u16, 1u16, 44100u32, 16u16, data)
+    bad_wave[8] = 88u8
+    assert sound_test_wav_rejected(bad_wave.view_of(), 1024u64)
+
+    // A zero-length ancillary chunk must be skipped without stalling parsing.
+    let zero_chunk = sound_test_make_wav_zero_chunk(1u16, 1u16, 44100u32, 16u16, data)
+    let zero_ok = try {
+        let pcm = artery.services.decode_wav(zero_chunk.view_of(), 1024u64)?
+        pcm.samples.len() == 1u64
+    } catch {
+        _ => false
+    }
+    assert zero_ok
+
+    // Declared data size beyond the real buffer is rejected (not trusted).
+    let oversized_data = sound_test_make_wav(1u16, 1u16, 44100u32, 16u16, data)
+    oversized_data[40] = 255u8
+    oversized_data[41] = 255u8
+    oversized_data[42] = 255u8
+    oversized_data[43] = 127u8
+    assert sound_test_wav_rejected(oversized_data.view_of(), 1024u64)
+
+    // Declared fmt size beyond the real buffer is rejected.
+    let oversized_fmt = sound_test_make_wav(1u16, 1u16, 44100u32, 16u16, data)
+    oversized_fmt[16] = 255u8
+    oversized_fmt[17] = 255u8
+    oversized_fmt[18] = 255u8
+    oversized_fmt[19] = 127u8
+    assert sound_test_wav_rejected(oversized_fmt.view_of(), 1024u64)
+
+    // Zero-length data chunk is not accepted as audio.
+    let empty_data = sound_test_make_wav(1u16, 1u16, 44100u32, 16u16, [])
+    assert sound_test_wav_rejected(empty_data.view_of(), 1024u64)
+}
+
+test "sound SoundCache enforces entry cap and byte budget" {
+    assert artery.services.MAX_CACHE_ENTRIES == 128u64
+    let cache = artery.services.SoundCache.new(1_000_000u64)
+    let clip_samples: Vec<f32> = [0.0f32, 0.5f32]
+    for i in 0..130u64 {
+        let path = "clip-$i"
+        cache.insert(path, artery.services.PcmAudio {
+            rate: 48000u32,
+            channels: 1u32,
+            samples: clip_samples.clone(),
+        })
+    }
+    assert cache.entries.len() == artery.services.MAX_CACHE_ENTRIES
+    assert cache.order.len() == artery.services.MAX_CACHE_ENTRIES
+    assert !cache.entries.contains("clip-0")
+    assert !cache.entries.contains("clip-1")
+    assert cache.entries.contains("clip-2")
+    assert cache.entries.contains("clip-129")
+    assert cache.bytes == 128u64 * 8u64
+
+    // Replacing an existing key does not increase entry count or double-count bytes.
+    cache.insert("clip-129", artery.services.PcmAudio {
+        rate: 48000u32,
+        channels: 1u32,
+        samples: clip_samples.clone(),
+    })
+    assert cache.entries.len() == artery.services.MAX_CACHE_ENTRIES
+    assert cache.bytes == 128u64 * 8u64
+
+    // Byte budget still evicts oldest entries alongside the count cap.
+    let budgeted = artery.services.SoundCache.new(100u64)
+    let tiny_samples: Vec<f32> = [0.0f32]
+    for i in 0..30u64 {
+        let path = "tiny-$i"
+        budgeted.insert(path, artery.services.PcmAudio {
+            rate: 48000u32,
+            channels: 1u32,
+            samples: tiny_samples.clone(),
+        })
+    }
+    assert budgeted.bytes <= 100u64
+    assert budgeted.entries.len() == 25u64
+    assert budgeted.bytes == 100u64
+
+    // A single clip larger than the whole budget is refused.
+    let tiny_budget = artery.services.SoundCache.new(3u64)
+    let one_sample: Vec<f32> = [0.0f32]
+    tiny_budget.insert("oversized", artery.services.PcmAudio {
+        rate: 48000u32,
+        channels: 1u32,
+        samples: one_sample,
+    })
+    assert tiny_budget.entries.len() == 0u64
+    assert tiny_budget.bytes == 0u64
+}
+
+test "sound safe_sound_name rejects control bytes and separators" {
+    assert artery.services.safe_sound_name("bell")
+    assert artery.services.safe_sound_name("bell-ring_1")
+    assert artery.services.safe_sound_name("bell sound")
+    assert !artery.services.safe_sound_name("")
+    assert !artery.services.safe_sound_name(".")
+    assert !artery.services.safe_sound_name("..")
+    assert !artery.services.safe_sound_name("a/b")
+    assert !artery.services.safe_sound_name("a\\b")
+    assert !artery.services.safe_sound_name("bell\n")
+    assert !artery.services.safe_sound_name("bell\t")
+
+    let with_nul = sound_test_str_with_byte("bell", 0u8, "x")
+    assert with_nul.len() == 6u64
+    assert !artery.services.safe_sound_name(with_nul)
+    let ctrl_onef = sound_test_str_with_byte("a", 31u8, "b")
+    assert ctrl_onef.len() == 3u64
+    assert !artery.services.safe_sound_name(ctrl_onef)
+    let del = sound_test_str_with_byte("a", 127u8, "b")
+    assert del.len() == 3u64
+    assert !artery.services.safe_sound_name(del)
+}
+
+test "sound find_sound_in skips empty base dirs and resolves themed files" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let pid = artery.sys.ArterySys.getpid()
+        let ns = artery.sys.ArterySys.monotonic_ns()
+        let theme = "artery-sound-theme-$pid-$ns"
+        let name = "probe"
+        let decoy_dir = std.path.join(theme, "stereo")
+        let decoy_file = std.path.join(decoy_dir, "$name.wav")
+        let decoy_ok = try {
+            std.sys.Fs.make_dir_all(decoy_dir)?
+            let bytes: Vec<u8> = [0u8]
+            std.sys.Fs.write(decoy_file, bytes)?
+            true
+        } catch {
+            _ => false
+        }
+        let found_empty: Option<str> = if decoy_ok {
+            let dirs: [str] = [""]
+            artery.services.find_sound_in(dirs, theme, name)
+        } else {
+            .None
+        }
+        let cleaned_decoy = try {
+            std.sys.Fs.remove_tree(theme)?
+            true
+        } catch {
+            _ => false
+        }
+        assert decoy_ok
+        // A relative decoy under the current directory must not match via an empty base.
+        assert found_empty is .None
+        assert cleaned_decoy
+
+        let root = "/tmp/artery-sound-test-$pid-$ns"
+        let theme_dir = std.path.join(root, "ui")
+        let stereo_dir = std.path.join(theme_dir, "stereo")
+        let real_file = std.path.join(stereo_dir, "bell.wav")
+        let real_ok = try {
+            std.sys.Fs.make_dir_all(stereo_dir)?
+            let bytes: Vec<u8> = [0u8]
+            std.sys.Fs.write(real_file, bytes)?
+            true
+        } catch {
+            _ => false
+        }
+        assert real_ok
+        let found = artery.services.find_sound_in([root.clone()], "ui", "bell")
+        let cleaned_root = try {
+            std.sys.Fs.remove_tree(root.clone())?
+            true
+        } catch {
+            _ => false
+        }
+        assert found is .Some(_)
+        if found is .Some(found_path) {
+            assert found_path == real_file
+        }
+        assert cleaned_root
+
+        // Invalid sound names and themes never perform a lookup.
+        assert artery.services.find_sound_in([root.clone()], "ui", "../bell") is .None
+        assert artery.services.find_sound_in([root], "../ui", "bell") is .None
+    }
+}
+
+test "sound play_pcm rejects empty or zero-rate/zero-channel PCM before opening" {
+    provide { artery.services.ArteryPwSys } {
+        let empty_samples: Vec<f32> = []
+        assert !artery.services.play_pcm(artery.services.PcmAudio {
+            rate: 48000u32,
+            channels: 1u32,
+            samples: empty_samples,
+        })
+        let one_sample: Vec<f32> = [0.0f32]
+        assert !artery.services.play_pcm(artery.services.PcmAudio {
+            rate: 0u32,
+            channels: 1u32,
+            samples: one_sample.clone(),
+        })
+        assert !artery.services.play_pcm(artery.services.PcmAudio {
+            rate: 48000u32,
+            channels: 0u32,
+            samples: one_sample,
+        })
+    }
+}

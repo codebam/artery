@@ -29,8 +29,7 @@ const EXPORT_SNIPPET = `
   inboundId,
   inboundSignedId,
   inboundAmount,
-  inboundRatio,
-  inboundWorkspaceRef,
+  INBOUND_WS_REF,
   inboundNotification,
   sanitizeInbound,
   dispatchViewport,
@@ -247,28 +246,17 @@ test('inboundAmount rounds and clamps to [min, max], rejecting non-numbers', () 
   }
 });
 
-test('inboundRatio preserves fractions, clamps bounds, rejects non-finite', () => {
+test('INBOUND_WS_REF requires workspace >= 1 or a bounded non-empty string', () => {
   const { api } = createCommandsEnv();
-  assert.equal(api.inboundRatio(0.375, 0, 1), 0.375);
-  assert.equal(api.inboundRatio(-0.25, 0, 1), 0);
-  assert.equal(api.inboundRatio(4.5, 0, 1), 1);
-  assert.equal(api.inboundRatio(-0.5, -1, 1), -0.5);
-  for (const bad of ['0.5', null, NaN, Infinity, -Infinity, {}]) {
-    assert.equal(api.inboundRatio(bad, -1, 1), null);
-  }
-});
-
-test('inboundWorkspaceRef requires workspace >= 1 or a bounded non-empty string', () => {
-  const { api } = createCommandsEnv();
-  assert.equal(api.inboundWorkspaceRef(1), true);
-  assert.equal(api.inboundWorkspaceRef(0xffffffff), true);
+  assert.equal(api.INBOUND_WS_REF(1), 1);
+  assert.equal(api.INBOUND_WS_REF(0xffffffff), 0xffffffff);
   for (const bad of [0, -1, 2.5, 0x100000000, NaN, Infinity]) {
-    assert.equal(api.inboundWorkspaceRef(bad), false, `numeric ref ${bad}`);
+    assert.equal(api.INBOUND_WS_REF(bad), null, `numeric ref ${bad}`);
   }
-  assert.equal(api.inboundWorkspaceRef('scratchpad'), true);
-  assert.equal(api.inboundWorkspaceRef('a'.repeat(128)), true);
+  assert.equal(api.INBOUND_WS_REF('scratchpad'), 'scratchpad');
+  assert.equal(api.INBOUND_WS_REF('a'.repeat(128)), 'a'.repeat(128));
   for (const bad of ['', 'a'.repeat(129), null, undefined, true, []]) {
-    assert.equal(api.inboundWorkspaceRef(bad), false, `ref ${String(bad)}`);
+    assert.equal(api.INBOUND_WS_REF(bad), null, `ref ${String(bad)}`);
   }
 });
 
@@ -465,7 +453,10 @@ test('sanitizeInbound mpris.update rejects array players', () => {
   assert.equal(api.sanitizeInbound({ type: 'mpris.update', player: 'spotify' }), null);
   assert.equal(api.sanitizeInbound({ type: 'mpris.update', player: 5 }), null);
   const ok = { type: 'mpris.update', player: { bus_name: 'org.mpris.MediaPlayer2.test' } };
-  assert.equal(api.sanitizeInbound(ok), ok);
+  const sanitized = api.sanitizeInbound(ok);
+  assert.notEqual(sanitized, null);
+  assert.deepEqual({ ...sanitized }, ok);
+  assert.equal(sanitized.player, ok.player);
   const omitted = api.sanitizeInbound({ type: 'mpris.update' });
   assert.ok(omitted !== null);
 });
@@ -477,7 +468,7 @@ test('sanitizeInbound session.restore enforces 1 MiB UTF-8 byte cap', () => {
   assert.equal(api.sanitizeInbound({ type: 'session.restore' }), null);
 
   const exactAscii = { type: 'session.restore', state: 'a'.repeat(CAP) };
-  assert.equal(api.sanitizeInbound(exactAscii), exactAscii);
+  assert.equal(api.sanitizeInbound(exactAscii)?.state, exactAscii.state);
   assert.equal(api.sanitizeInbound({ type: 'session.restore', state: 'a'.repeat(CAP + 1) }), null);
 
   // Multi-byte text can fit the JS length cap while exceeding 1 MiB of UTF-8.
@@ -486,8 +477,8 @@ test('sanitizeInbound session.restore enforces 1 MiB UTF-8 byte cap', () => {
   assert.ok(Buffer.byteLength(multibyteTooBig, 'utf8') > CAP);
   assert.equal(api.sanitizeInbound({ type: 'session.restore', state: multibyteTooBig }), null);
 
-  const exactMultibyte = { type: 'session.restore', state: 'é'.repeat(CAP / 2) };
-  assert.equal(api.sanitizeInbound(exactMultibyte), exactMultibyte);
+  const exactMultibyte = { type: 'session.restore', state: '\u00e9'.repeat(CAP / 2) };
+  assert.equal(api.sanitizeInbound(exactMultibyte)?.state, exactMultibyte.state);
 });
 
 test('sanitizeInbound shell.command rejects NaN/Infinity and malformed args', () => {

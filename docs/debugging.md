@@ -44,7 +44,8 @@ there is no outer compositor to screenshot it from, so without this there is no
 way to see what the desktop looks like, and debugging a *visual* shell becomes
 guesswork.
 
-Pair it with `VIEWPORT_LOG=debug`, which mirrors the page console into the
+Pair it with `--debug` (or `--trace` for the expensive tier), the compositor's
+logging flags (`apps/artery/main.blood`), which mirror the page console into the
 compositor log:
 
 ```
@@ -93,7 +94,8 @@ content origin lands one margin right and down — measured (408, 308) for a
 ### XWayland
 
 X11 clients are tiled like any other window. The difference is confined to
-`crates/viewport/src/views.rs` (and `crates/viewport/src/handlers/xwayland.rs`):
+`apps/artery/state/views.blood`, `apps/artery/runtime_xwayland.blood`, and
+`pkg/vein/xwayland/x11wm.blood`:
 an X11 window is not an `xdg_toplevel`, so title, class, sizing,
 activation and closing go through accessors, and everything above — tiling,
 workspaces, focus, the IPC view model — is unaware of which kind it has.
@@ -216,15 +218,19 @@ input still works, the compositor is not wedged, and the log says nothing. Two
 things can produce it, and they are told apart from the shell process's own
 Wayland traffic rather than from the compositor's log.
 
-`VIEWPORT_SHELL_WAYLAND_DEBUG=1` sets `WAYLAND_DEBUG=1` on the shell process
-only — the compositor's own client traffic, which on the nested backend is
-substantial, stays out of the way. What to look for after the first
+`VIEWPORT_SHELL_WAYLAND_DEBUG=1` is unread in the live Blood code; to get the
+equivalent today, run the shell process with `WAYLAND_DEBUG=1` in its
+environment so the compositor's own client traffic — which on the nested backend
+is substantial — stays out of the way. What to look for after the first
 `wl_surface.commit`:
 
 * **no `wl_callback.done`** — nothing is inviting the page to draw. It is not in
   the `Space` and not in a layer map, so every path that sends frame callbacks
-  has to name it: `udev.rs` in both `on_vblank` and the render pass, `winit.rs`
-  after submit, `headless.rs` on its timer, and `state.rs`'s frame clock.
+  has to name it: `pkg/vein/backend/udev.blood` in both `on_vblank` and the
+  render pass, `pkg/vein/backend/nested.blood` after submit,
+  `pkg/vein/backend/headless.blood` on its timer, and
+  `apps/artery/state/frame_clock.blood` / `apps/artery/runtime.blood`'s frame
+  clock.
 
 * **`wl_callback.done` but no `wp_presentation_feedback.presented`** — the page
   is being invited and cannot use the invitation. GTK4 presents through Mesa's
@@ -234,7 +240,7 @@ substantial, stays out of the way. What to look for after the first
   has to.
 
 Neither is what a *third* cause looks like. Running the compositor from
-`nix develop .#rust` puts that flake's Mesa in `__EGL_VENDOR_LIBRARY_DIRS`,
+`nix develop` puts that flake's Mesa in `__EGL_VENDOR_LIBRARY_DIRS`,
 which the shell process inherits — and nixpkgs' WebKit against a different Mesa
 segfaults in `driQueryOptionb` while creating its GL context, before it has
 rendered anything. The window then shows GTK's empty first frame and stops. The
@@ -242,15 +248,24 @@ tell is `WebKitWebProcess` in `coredumpctl`, and the fix is to leave the system
 driver in place for the child:
 
 ```sh
-nix develop .#rust --command bash -c \
+nix develop --command bash -c \
   'unset __EGL_VENDOR_LIBRARY_DIRS
    export LD_LIBRARY_PATH=/run/opengl-driver/lib:$LD_LIBRARY_PATH
-   exec ./target/debug/viewport --url https://example.com'
+   blood build artery.main -o out-bin/artery &&
+   exec out-bin/artery --url https://example.com'
 ```
 
 `VIEWPORT_SHELL_RATE=1` is the quick check for all three: it logs what the shell
 painted every second, including the zeroes. One frame and then `0.0 frames/s`
-for ever is this section; a rate that is merely low is `docs/benchmarks.md`.
+for ever is this section; a rate that is merely low is a pacing problem, not a
+stalled page.
+
+`VIEWPORT_DRM_TRACE=1` is the other active switch (`apps/artery/main.blood`): it
+prints `drm-trace:` lines for the DRM flip path — `direct-addfb`, `direct-skip`,
+`direct-flip`, `direct-reject` and `direct-geom` decisions, plus a capped run of
+`flip-done` lines with `cnt`, `dt_us`, deferred commits (`def`), active barriers
+(`bar`) and queued frame callbacks (`cbs`) — which is what to watch when a frame
+is late at the kernel boundary.
 
 The same line now says how *evenly* as well as how fast, because a rate cannot
 separate a steady 26 frames a second from a 26 that stops for 200 ms once a
@@ -269,8 +284,8 @@ Read `gap_max_ms` first: a desktop that is keeping up has one close to
 `gap_p50_ms`, and a stall of a few hundred milliseconds is the shape of "the
 whole thing froze for a moment" that a frame count is by construction unable
 to show. A line with a `count` and no `gap_*` keys is a second in which the
-shell painted fewer than twice — an idle desk, not a hitch; `docs/benchmarks.md`
-says what the columns mean on a desktop that is painting.
+shell painted fewer than twice — an idle desk, not a hitch; when the desktop is
+painting, the gap columns are what say whether it is keeping up.
 
 ## A page that is up and deaf
 
@@ -278,8 +293,9 @@ Clicking works, the page draws, and nothing typed reaches it.
 
 The out-of-process shell is a Wayland client, so keys reach it the way they
 reach any client — `wl_keyboard.enter`, then `wl_keyboard.key` — and nothing
-was sending the enter. `VIEWPORT_SHELL_WAYLAND_DEBUG=1` shows it plainly: the
-shell binds the keyboard, receives `keymap`, and is never entered.
+was sending the enter. `VIEWPORT_SHELL_WAYLAND_DEBUG=1` (unread in the live
+Blood code; set `WAYLAND_DEBUG=1` on the shell process instead) shows it plainly:
+the shell binds the keyboard, receives `keymap`, and is never entered.
 
 Worse than losing the keys: with no focused surface the key path decides they
 belong to the shell and hands them to `shell_keyboard_key`, which posts to the
@@ -352,11 +368,11 @@ everything on the primary and copying each frame across PCIe.
 The cost of that choice is that a client buffer allocated against the primary
 has to be importable by the secondary, which is what a shared modifier is for.
 Where it cannot be, the buffer is copied through a card that can import it
-(`crates/viewport/src/cross_gpu.rs`) and the copy is shown; if even the copy
-cannot be made, that surface does not appear on that screen — the session
-carries on. A GPU that cannot be opened at all is skipped with a warning, on the
-same reasoning: one card failing is a monitor that stays dark, and refusing to
-start is every monitor dark.
+(`apps/artery/state/multigpu.blood`, `pkg/vein/`) and the copy is shown; if even
+the copy cannot be made, that surface does not appear on that screen — the
+session carries on. A GPU that cannot be opened at all is skipped with a
+warning, on the same reasoning: one card failing is a monitor that stays dark,
+and refusing to start is every monitor dark.
 
 ### A window missing from one monitor and not the other
 
@@ -393,7 +409,7 @@ scanout card, cached for as long as the client keeps the source buffer
 (`MAX_COPIED_BUFFERS` caps the cache). The shape of the copy — a wrapper around
 the scanout renderer, the other cards' renderers moved out for the pass, the
 GPU blit preferred and a CPU readback behind it — is written down in
-`crates/viewport/src/cross_gpu.rs` and `crates/viewport/src/multigpu.rs`.
+`apps/artery/state/multigpu.blood` and the renderer/dmabuf code under `pkg/vein/`.
 
 A buffer that *no* card can import is refused instead, which over
 `linux-dmabuf` disconnects the client. That is the honest answer: the
@@ -470,14 +486,14 @@ sampled has nowhere to go. Advertising it would trade a rare zero-copy frame for
 a window that vanishes when a notification appears over it.
 
 Sharing a rendered frame between devices is implemented as a cross-GPU copy
-(`crates/viewport/src/cross_gpu.rs`): where a client buffer cannot be imported
-on the scanout card, it is copied through a helper card that can import it
-(helper-card blit, with a CPU readback behind it), cached per buffer
+(`apps/artery/state/multigpu.blood`, `pkg/vein/`): where a client buffer cannot
+be imported on the scanout card, it is copied through a helper card that can
+import it (helper-card blit, with a CPU readback behind it), cached per buffer
 (`MAX_COPIED_BUFFERS`) for as long as the client keeps the source buffer, and
 the copy is shown. **Untested on real
 multi-GPU hardware.** Every part of this was written on a machine with one GPU,
 where every secondary path is unreachable: what can be checked without a second
-card is checked by unit tests (`crates/viewport/src/multigpu.rs`), and the rest
+card is checked by unit tests (`apps/artery/state/multigpu.blood`), and the rest
 is reasoning. Read it that way, and if you have two cards, the first thing to
 look at is the startup log — it names every card, which is primary, and how many
 outputs each brought up.
@@ -489,18 +505,18 @@ that test, which one gets used came down to the order the seat listed them.
 That is a preference (battery or frames), not something the hardware answers.
 
 ```
-VIEWPORT_GPU=card1 viewport
+artery --gpu card1
 ```
 
-— or `--gpu card1`, or `"gpu": "card1"` in the config file, with the flag
-winning over the variable and the variable over the file —
-
-names one. Matched as a substring of the device path, so `card1`, `renderD129`
-or a whole `/dev/dri/by-path/pci-0000:01:00.0-card` all work — the by-path names
-are the only ones stable across reboots. A value matching nothing is reported
-and then ignored, rather than silently falling back: that combination is
-indistinguishable from the variable not existing, which is the state this was
-added from.
+`--gpu card1` (or `"gpu": "card1"` in the config file, with the flag winning
+over the file) names one. The legacy `VIEWPORT_GPU` environment variable is
+unread in the live Blood code; use the `--gpu` flag
+(`apps/artery/main.blood`). Matched as a substring of the device path, so
+`card1`, `renderD129` or a whole `/dev/dri/by-path/pci-0000:01:00.0-card` all
+work — the by-path names are the only ones stable across reboots. A value
+matching nothing is reported and then ignored, rather than silently falling
+back: that combination is indistinguishable from no selector being given at all,
+which is the state this was added from.
 
 The startup log names every GPU it found and which it took whenever there is
 more than one, so the wrong choice is visible without guessing.
@@ -514,12 +530,13 @@ several; if that does not take, the driver falls back to a bus reset, which
 unregisters the DRM device and registers it again. From userspace the second one
 is indistinguishable from the card being unplugged and plugged back in.
 
-Neither should cost the session, and `crates/viewport/src/recovery.rs` is what
-makes sure it does not. The failure it exists for is quieter than a crash: a page
-flip is queued, the reset eats it, the vblank that would say "that frame is on
-screen" never arrives, and the output is skipped from then on as having a frame
-already in flight. The compositor keeps running, keeps taking input and keeps
-answering the control socket, with a frozen screen and nothing in the log.
+Neither should cost the session, and `apps/artery/state/multigpu.blood` plus the
+DRM backend under `pkg/vein/` are what make sure it does not. The failure it
+exists for is quieter than a crash: a page flip is queued, the reset eats it,
+the vblank that would say "that frame is on screen" never arrives, and the
+output is skipped from then on as having a frame already in flight. The
+compositor keeps running, keeps taking input and keeps answering the control
+socket, with a frozen screen and nothing in the log.
 
 So every queued flip is timed. One that has not come back within 1.2 seconds —
 or a commit that failed outright, which is the same thing without the waiting —
@@ -709,10 +726,11 @@ desktop, and a terminal in it composites and reads back:
       -drive file=arch.qcow2,if=virtio \
       -device virtio-gpu-gl-pci -display egl-headless
 
-`VIEWPORT_RENDERER=gles` or `--renderer gles` asks for it outright.
-`VIEWPORT_RENDERER=vulkan` means Vulkan on whatever device there is, including
-a software one that does not own the display — which is how to reproduce the
-black screen above deliberately, and the only reason to want it.
+`--renderer gles` asks for it outright (`VIEWPORT_RENDERER` is unread in the
+live Blood code; use the `--renderer` flag in `apps/artery/main.blood`).
+`--renderer vulkan` means Vulkan on whatever device there is, including a
+software one that does not own the display — which is how to reproduce the black
+screen above deliberately, and the only reason to want it.
 
 ## Render churn, and the frame-clock throttle
 
@@ -735,42 +753,65 @@ and the compositor went from 87% of a core to 10% with the video still smooth.
 This is what wlroots does, and why sway answers the same traffic without the
 heat.
 
-The obstacle was the GLib bridge, and it is gone. GLib owns the blocking wait
-and watches calloop's epoll fd as a single source, so a calloop timer only fires
-if GLib comes back round to let calloop dispatch it — and calloop keeps its
-timers in a wheel it consults while *it* is the one waiting. A wheel entry is
-not an fd, so it is invisible to the poll that is actually blocking. `prepare`
-setting `*timeout = -1` was not the cause, only the thing that made it obvious.
+The compositor's event loop is Vein's epoll `EventLoop`
+(`pkg/vein/loop/loop.blood`, created in `apps/artery/runtime.blood`). It owns an
+epoll fd and registers every wake source on it as an ordinary fd: the Wayland
+display, nested/DRM/libinput/udev/input fds, IPC and status sockets, syncobj
+acquire eventfds, a signalfd, an eventfd waker, and a **timerfd**. There is no
+outer GLib bridge any more: `EventLoop.poll` is the blocking `epoll_wait`, and an
+expiring timerfd makes the epoll fd readable like any other event.
 
-The frame clock is now armed on a **timerfd**, watched as an ordinary calloop
-`Generic` source. An expiring timerfd makes the epoll fd readable like any other
-event, so GLib wakes for it. `crates/viewport/tests/frame_clock.rs` runs the
-experiment both ways and is the record: a timerfd wakes an outer poll, a calloop
-`Timer` does not.
+The frame clock is on that timerfd. `apps/artery/runtime.blood` arms it
+periodically at 16 ms (60 Hz) at startup, and `EventLoop.arm_timer_once_ns` /
+`arm_timer_periodic_ns` / `disarm_timer` retarget it. On DRM, real vblanks flush
+queued frame callbacks in `poll_drm_flips` (`apps/artery/runtime_drm_ext.blood`);
+a 33 ms DRM fallback (16 ms on nested/headless) in the main loop keeps callbacks
+moving when no vblank or commit arrives, and pauses while every DRM output is
+DPMS-off so the shell and animated wallpapers do not spin GPU buffers against
+unpresented surfaces. Frame callbacks are queued in `pending_frame_cbs` on
+surface commit and flushed by `flush_frame_callbacks`, so they never depend on a
+render happening: without that, damage-driven rendering deadlocks — no damage,
+no render, no callback, and a client that paints only when invited never paints
+again.
 
-Ways round it that were tried before that and did not work, so they are not
-tried again:
+The same epoll loop carries `wp_fifo_v1` and `wp_commit_timing_v1` pacing.
+`apps/artery/state/frame_clock.blood` holds the `FrameClock`: per-output vblank
+timestamps (`last_vblank_by_output`), a queue of `FrameBarrier`s, and a 1-second
+safety tick (`BARRIER_TICK_MS`) that releases a stalled barrier when outputs are
+blank or idle. `apps/artery/runtime.blood`'s `release_fifo_barriers` clears
+active barriers on a real DRM vblank or after `BARRIER_IDLE_INTERVAL_NS`, and
+pops at most one deferred commit per surface once its FIFO barrier and
+commit-timing deadline are clear; `sync_commit_timer` arms the timerfd once for
+an urgent `wp_commit_timing_v1` deadline (<16 ms away) and restores the 16 ms
+periodic cadence when none remains.
+`apps/artery/tests/frame_clock_tests.blood` covers per-output vblank/barrier
+release and the 1 s safety tick, including that a vblank on one output does not
+swallow another output's barrier.
 
-- Hand GLib the clock's deadline as the poll timeout. The clock ticked — 199
-  times a second with the browser stopped — and the desktop still froze, which
-  never made sense at the time and still doesn't; the timerfd made the question
-  moot.
-- Return readiness from `prepare` when the frame is due. Broke input outright.
+Ways round the old blocking-wait mismatch that were tried and did not work, so
+they are not tried again:
+
+- Hand the outer wait the clock's deadline as the poll timeout. The clock ticked
+  — 199 times a second with the browser stopped — and the desktop still froze,
+  which never made sense at the time and still doesn't; the timerfd made the
+  question moot.
+- Return readiness from the old bridge's `prepare` when the frame is due. Broke
+  input outright.
 - Report the same from `check`. Also broke input.
 
 Two smaller pieces go with it:
 
-- `prepare` and `dispatch` no longer arm the clock on every pass. With a tick
-  that actually fires, arming there re-arms the clock immediately after each of
-  its own ticks, and it never stops. Commits arm it, which is where the work
-  comes from.
-- A tick remembers whether one was asked for while it was pending
-  (`frame_pending`) and arms one more, so the surface whose invitation this tick
-  was too early to send gets it on the next one rather than never.
+- The timerfd stays armed as a 16 ms periodic tick rather than being re-armed on
+  every loop pass, which with a tick that actually fires would push it forever
+  into the future. `sync_commit_timer` only switches it to a one-shot for an
+  urgent `wp_commit_timing_v1` deadline and restores the periodic cadence after.
+- Frame callbacks queued in `pending_frame_cbs` are flushed on the DRM vblank or
+  the fallback cadence, so a surface that committed between ticks still receives
+  `wl_callback.done` rather than waiting for a render that might never come.
 
 ## A terminal on an empty workspace shows nothing of what is typed
 
-Fixed. The same root cause as above, in the other clock, and worth its own
+Fixed. The same root cause as above, in the barrier clock, and worth its own
 section because it is the one a person actually notices.
 
 Open one terminal on an otherwise empty workspace and type. Sometimes it works
@@ -782,36 +823,32 @@ rio paints through Mesa, and Mesa's Wayland WSI paces FIFO present mode with
 `wp_fifo_v1` — `strings libvulkan_radeon.so` has `wp_fifo_v1` and
 `wp_commit_timing` in it. So every frame rio draws commits with a barrier, and
 the *next* commit is held until the compositor releases it. There are exactly
-two things that release one: `on_vblank`, and `arm_barrier_tick`. A held commit
-makes no damage, so there is no frame, so there is no vblank, so `on_vblank`
-never runs — the tick is the only way out, and the tick was a `calloop::Timer`.
+two things that release one: a real vblank, and the safety tick. A held commit
+makes no damage, so there is no frame, so there is no vblank, so only the tick
+can release it. When the tick was a timer wheel entry invisible to the blocking
+poll, it fired only when something else happened to wake the loop — the shell is
+a WebKit page with a clock in it, so the loop does wake, at whatever moment
+WebKit's own timers happen to fall. That is the intermittency exactly — a
+barrier due in four milliseconds released after however long it takes something
+unrelated to happen. Two windows, or a moving mouse, mean the loop is being
+woken constantly and the tick is never late.
 
-Which is invisible to GLib's poll, as above. It fired only when GLib woke for
-some other reason: the shell is a WebKit page with a clock in it, so GLib does
-wake, at whatever moment WebKit's own timers happen to fall. That is the
-intermittency exactly — a barrier due in four milliseconds released after
-however long it takes something unrelated to happen. Two windows, or a moving
-mouse, mean the loop is being woken constantly and the tick is never late.
-
-Both clocks are on timerfds now, one each. Not one shared fd: they are armed
-from different places and fall due independently, so arming either on a shared
-timer would move the other's deadline, and the loser would be the one nothing
-else can rescue. `two_clocks_do_not_swallow_each_other` in
-`tests/frame_clock.rs` is the guard.
-
-Still on calloop timers, and so still late by however long GLib sleeps: the
-one-second idle and lock check, the two-second status tick, the layout watchdog
-and the pick timeout. All of them are slow enough that lateness is cosmetic
-rather than a freeze, but a bar clock that stutters on an idle desktop is this,
-not the shell.
+In the live Blood code the clocks are on Vein's epoll `EventLoop` timerfd plus
+the per-output `FrameClock` state, not on an outer wait. The 1 s `tick_barriers`
+tick is driven from the 16 ms housekeeping pass, and urgent
+`wp_commit_timing_v1` deadlines re-arm the same timerfd from `sync_commit_timer`
+so they do not wait for the next housekeeping tick.
+`apps/artery/tests/frame_clock_tests.blood` is the guard for independent
+per-output barriers.
 
 Whatever touches this has to be verified with **every other client closed**, not
 just with a video playing.
 
-Four earlier attempts cost more than they saved, all by trying to do less work
-per commit rather than fewer renders. `VIEWPORT_COALESCE`, the env var that
-switched the first of them on for A/B testing, is gone with them. Recorded so they are not tried again in
-the same form:
+Four earlier commit-coalescing attempts cost more than they saved, all by trying
+to do less work per commit rather than fewer renders. `VIEWPORT_COALESCE`, the
+env var that switched the first of them on for A/B testing, is **removed
+historical context**: it is not read by the live Blood compositor. Recorded so
+they are not tried again in the same form:
 
 - Holding attempts to one a frame, anchored to the last attempt. Merges any two
   commits sharing a window, which halves a client already at panel rate.
@@ -824,12 +861,6 @@ the same form:
   frame clock clears it. Correct only if something always comes back for the
   output — and with no client committing, nothing armed the clock, so the
   screen stayed dirty and never drew.
-
-What is genuinely fixed is that frame callbacks no longer depend on a render
-happening. They have their own clock (`arm_frame_clock`), which ticks at the
-refresh rate while clients are committing and stops when they stop. Without it
-any damage-driven rendering deadlocks: no damage, no render, no callback, and a
-client that paints only when invited never paints again.
 
 The lesson for anything that changes pacing: CPU and delivered frames move in
 opposite directions, and only one of them is visible to a person. Count frames

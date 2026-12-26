@@ -76,7 +76,8 @@ ArteryShimDisplay *artery_shim_display_new(
 
 void artery_shim_display_free(ArteryShimDisplay *display);
 
-/* Underlying WPEDisplay pointer (borrowed), or NULL in stub/unconnected mode. */
+/* Borrowed underlying WPEDRMDevice pointer in both direct and dlopen modes,
+ * or NULL when no DRM device is open. Never freed by the caller. */
 void *artery_shim_display_handle(ArteryShimDisplay *display);
 
 /* Non-zero if a real WPE display/runtime is active on this handle. */

@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,18 +47,21 @@ typedef struct {
 } WlClientApi;
 
 static WlClientApi g_wlc;
+static pthread_once_t g_wlc_once = PTHREAD_ONCE_INIT;
+static int g_wlc_ok = 0;
 
-static int load_wlc(void) {
-    if (g_wlc.loaded) return g_wlc.so ? 0 : -1;
-    g_wlc.loaded = 1;
+static void load_wlc_once(void) {
     void *so = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_LOCAL);
     if (!so) so = dlopen("libwayland-client.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!so) return -1;
+    if (!so) return;
+
+    WlClientApi api;
+    memset(&api, 0, sizeof(api));
 
     #define LOAD_SYM(field, name) do { \
         void *s = dlsym(so, name); \
-        if (!s) { dlclose(so); return -1; } \
-        memcpy(&g_wlc.field, &s, sizeof(s)); \
+        if (!s) { dlclose(so); return; } \
+        memcpy(&api.field, &s, sizeof(s)); \
     } while (0)
 
     LOAD_SYM(display_connect, "wl_display_connect");
@@ -85,8 +89,15 @@ static int load_wlc(void) {
     LOAD_SYM(i_pointer, "wl_pointer_interface");
     #undef LOAD_SYM
 
-    g_wlc.so = so;
-    return 0;
+    api.so = so;
+    g_wlc = api;
+    __atomic_store_n(&g_wlc.loaded, 1, __ATOMIC_RELEASE);
+    g_wlc_ok = 1;
+}
+
+static int load_wlc(void) {
+    if (pthread_once(&g_wlc_once, load_wlc_once) != 0) return -1;
+    return g_wlc_ok ? 0 : -1;
 }
 
 // Minimal static wl_interface descriptors for xdg-shell (v1) and
@@ -157,11 +168,7 @@ static const struct wl_message k_kbsi_inh_evs[2] = {
     { "inactive", "", k_null_types },
 };
 
-static void init_custom_ifaces(void) {
-    static int inited = 0;
-    if (inited) return;
-    inited = 1;
-
+static void init_custom_ifaces_once(void) {
     k_xdg_wm_get_surf_types[1] = g_wlc.i_surface;
     k_kbsi_inhibit_types[1] = g_wlc.i_surface;
     k_kbsi_inhibit_types[2] = g_wlc.i_seat;
@@ -200,6 +207,11 @@ static void init_custom_ifaces(void) {
     g_kbsi_inh_iface.methods = k_kbsi_inh_reqs;
     g_kbsi_inh_iface.event_count = 2;
     g_kbsi_inh_iface.events = k_kbsi_inh_evs;
+}
+
+static pthread_once_t g_iface_once = PTHREAD_ONCE_INIT;
+static void init_custom_ifaces(void) {
+    (void)pthread_once(&g_iface_once, init_custom_ifaces_once);
 }
 
 typedef struct {
@@ -435,11 +447,23 @@ static void on_seat_caps(void *data, struct wl_proxy *seat, uint32_t caps) {
     NestedSlot *s = (NestedSlot *)data;
     if ((caps & 2u /* keyboard */) && !s->keyboard) {
         s->keyboard = g_wlc.proxy_marshal_flags(seat, 1 /* get_keyboard */, g_wlc.i_keyboard, g_wlc.proxy_get_version(seat), 0, NULL);
-        if (s->keyboard) g_wlc.proxy_add_listener(s->keyboard, k_kb_listener, s);
+        if (s->keyboard && g_wlc.proxy_add_listener(s->keyboard, k_kb_listener, s) != 0) {
+            g_wlc.proxy_destroy(s->keyboard);
+            s->keyboard = NULL;
+        }
+    } else if (!(caps & 2u) && s->keyboard) {
+        g_wlc.proxy_destroy(s->keyboard);
+        s->keyboard = NULL;
     }
     if ((caps & 1u /* pointer */) && !s->pointer) {
         s->pointer = g_wlc.proxy_marshal_flags(seat, 0 /* get_pointer */, g_wlc.i_pointer, g_wlc.proxy_get_version(seat), 0, NULL);
-        if (s->pointer) g_wlc.proxy_add_listener(s->pointer, k_ptr_listener, s);
+        if (s->pointer && g_wlc.proxy_add_listener(s->pointer, k_ptr_listener, s) != 0) {
+            g_wlc.proxy_destroy(s->pointer);
+            s->pointer = NULL;
+        }
+    } else if (!(caps & 1u) && s->pointer) {
+        g_wlc.proxy_destroy(s->pointer);
+        s->pointer = NULL;
     }
 }
 static void on_seat_name(void *d, struct wl_proxy *p, const char *name) {
@@ -452,14 +476,20 @@ static void (*k_seat_listener[2])(void) = {
 
 static void on_reg_global(void *data, struct wl_proxy *reg, uint32_t name, const char *iface, uint32_t ver) {
     NestedSlot *s = (NestedSlot *)data;
-    if (strcmp(iface, "wl_compositor") == 0) {
+    if (strcmp(iface, "wl_compositor") == 0 && !s->compositor) {
         uint32_t v = ver < 4u ? ver : 4u;
         s->compositor = g_wlc.proxy_marshal_flags(reg, 0 /* bind */, g_wlc.i_compositor, v, 0, name, g_wlc.i_compositor->name, v, NULL);
-    } else if (strcmp(iface, "wl_shm") == 0) {
+    } else if (strcmp(iface, "wl_shm") == 0 && !s->shm) {
         s->shm = g_wlc.proxy_marshal_flags(reg, 0, g_wlc.i_shm, 1, 0, name, g_wlc.i_shm->name, 1, NULL);
-    } else if (strcmp(iface, "xdg_wm_base") == 0) {
-        s->xdg_wm = g_wlc.proxy_marshal_flags(reg, 0, &g_xdg_wm_base_iface, 1, 0, name, g_xdg_wm_base_iface.name, 1, NULL);
-        if (s->xdg_wm) g_wlc.proxy_add_listener(s->xdg_wm, k_xdg_wm_listener, s);
+    } else if (strcmp(iface, "xdg_wm_base") == 0 && !s->xdg_wm) {
+        struct wl_proxy *wm = g_wlc.proxy_marshal_flags(reg, 0, &g_xdg_wm_base_iface, 1, 0, name, g_xdg_wm_base_iface.name, 1, NULL);
+        if (wm) {
+            if (g_wlc.proxy_add_listener(wm, k_xdg_wm_listener, s) != 0) {
+                g_wlc.proxy_destroy(wm);
+            } else {
+                s->xdg_wm = wm;
+            }
+        }
     } else if (strcmp(iface, "wl_seat") == 0 && !s->seat) {
         uint32_t v = ver < 5u ? ver : 5u;
         s->seat = g_wlc.proxy_marshal_flags(reg, 0, g_wlc.i_seat, v, 0, name, g_wlc.i_seat->name, v, NULL);
@@ -506,11 +536,13 @@ uint64_t vein_nested_create(const char *title, int32_t width, int32_t height, in
     if (!s->dpy) return 0u;
 
     s->registry = g_wlc.proxy_marshal_flags((struct wl_proxy *)s->dpy, 1 /* get_registry */, g_wlc.i_registry, 1, 0, NULL);
-    if (!s->registry) {
+    if (!s->registry || g_wlc.proxy_add_listener(s->registry, k_reg_listener, s) != 0) {
+        if (s->registry) g_wlc.proxy_destroy(s->registry);
+        s->registry = NULL;
         g_wlc.display_disconnect(s->dpy);
+        s->dpy = NULL;
         return 0u;
     }
-    g_wlc.proxy_add_listener(s->registry, k_reg_listener, s);
     g_wlc.display_roundtrip(s->dpy);
     g_wlc.display_roundtrip(s->dpy);
 
@@ -522,10 +554,26 @@ uint64_t vein_nested_create(const char *title, int32_t width, int32_t height, in
     }
 
     s->surface = g_wlc.proxy_marshal_flags(s->compositor, 0 /* create_surface */, g_wlc.i_surface, g_wlc.proxy_get_version(s->compositor), 0, NULL);
+    if (!s->surface) {
+        s->gen = (s->gen + 1u) ? (s->gen + 1u) : 1u;
+        s->in_use = 1;
+        vein_nested_destroy(((uint64_t)s->gen << 32) | (uint64_t)(slot + 1u));
+        return 0u;
+    }
     s->xdg_surface = g_wlc.proxy_marshal_flags(s->xdg_wm, 2 /* get_xdg_surface */, &g_xdg_surface_iface, 1, 0, NULL, s->surface);
-    g_wlc.proxy_add_listener(s->xdg_surface, k_xdg_surf_listener, s);
+    if (!s->xdg_surface || g_wlc.proxy_add_listener(s->xdg_surface, k_xdg_surf_listener, s) != 0) {
+        s->gen = (s->gen + 1u) ? (s->gen + 1u) : 1u;
+        s->in_use = 1;
+        vein_nested_destroy(((uint64_t)s->gen << 32) | (uint64_t)(slot + 1u));
+        return 0u;
+    }
     s->xdg_toplevel = g_wlc.proxy_marshal_flags(s->xdg_surface, 1 /* get_toplevel */, &g_xdg_toplevel_iface, 1, 0, NULL);
-    g_wlc.proxy_add_listener(s->xdg_toplevel, k_xdg_top_listener, s);
+    if (!s->xdg_toplevel || g_wlc.proxy_add_listener(s->xdg_toplevel, k_xdg_top_listener, s) != 0) {
+        s->gen = (s->gen + 1u) ? (s->gen + 1u) : 1u;
+        s->in_use = 1;
+        vein_nested_destroy(((uint64_t)s->gen << 32) | (uint64_t)(slot + 1u));
+        return 0u;
+    }
 
     g_wlc.proxy_marshal_flags(s->xdg_toplevel, 2 /* set_title */, NULL, 1, 0, title ? title : "vein");
     g_wlc.proxy_marshal_flags(s->xdg_toplevel, 3 /* set_app_id */, NULL, 1, 0, "vein");
@@ -572,7 +620,9 @@ int32_t vein_nested_dispatch(uint64_t handle, int32_t timeout_ms) {
     if (!s || !s->dpy) return -1;
 
     while (g_wlc.display_prepare_read(s->dpy) != 0) {
-        g_wlc.display_dispatch_pending(s->dpy);
+        if (g_wlc.display_dispatch_pending(s->dpy) < 0) {
+            return -1;
+        }
     }
     g_wlc.display_flush(s->dpy);
 
@@ -580,14 +630,37 @@ int32_t vein_nested_dispatch(uint64_t handle, int32_t timeout_ms) {
     pfd.fd = g_wlc.display_get_fd(s->dpy);
     pfd.events = POLLIN;
     pfd.revents = 0;
-    int pr = poll(&pfd, 1, timeout_ms);
-    if (pr > 0 && (pfd.revents & POLLIN)) {
-        g_wlc.display_read_events(s->dpy);
-        return g_wlc.display_dispatch_pending(s->dpy);
-    } else {
+    if (pfd.fd < 0) {
         g_wlc.display_cancel_read(s->dpy);
-        return pr < 0 ? -1 : 0;
+        return -1;
     }
+
+    int pr;
+    do {
+        pfd.revents = 0;
+        pr = poll(&pfd, 1, timeout_ms);
+    } while (pr < 0 && errno == EINTR);
+
+    if (pr < 0) {
+        g_wlc.display_cancel_read(s->dpy);
+        return -1;
+    }
+    if (pr == 0) {
+        g_wlc.display_cancel_read(s->dpy);
+        return 0;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        g_wlc.display_cancel_read(s->dpy);
+        return -1;
+    }
+    if (pfd.revents & POLLIN) {
+        if (g_wlc.display_read_events(s->dpy) < 0) {
+            return -1;
+        }
+        return g_wlc.display_dispatch_pending(s->dpy);
+    }
+    g_wlc.display_cancel_read(s->dpy);
+    return 0;
 }
 
 int32_t vein_nested_pop_event(uint64_t handle, VeinNestedEvent *out_ev) {
@@ -601,18 +674,23 @@ int32_t vein_nested_pop_event(uint64_t handle, VeinNestedEvent *out_ev) {
 
 int32_t vein_nested_present_shm(uint64_t handle, const uint8_t *rgba, int32_t width, int32_t height, int32_t stride) {
     NestedSlot *s = get_nested(handle);
-    if (!s || !s->shm || !s->surface || !rgba || width <= 0 || height <= 0 || stride < width * 4) {
+    if (!s || !s->shm || !s->surface || !rgba || width <= 0 || height <= 0 || stride <= 0) {
         return -1;
     }
-    size_t out_stride = (size_t)width * 4u;
-    size_t size = out_stride * (size_t)height;
-    int fd = memfd_create("vein-nested-shm", MFD_CLOEXEC);
+    uint64_t out_stride = (uint64_t)width * 4u;
+    uint64_t size = out_stride * (uint64_t)height;
+    if (out_stride > (uint64_t)INT32_MAX || size == 0u || size > (uint64_t)INT32_MAX || (uint64_t)stride < out_stride) {
+        return -1;
+    }
+    size_t map_size = (size_t)size;
+    size_t row_stride = (size_t)out_stride;
+    int fd = memfd_create("vein-nested-shm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) return -1;
     if (ftruncate(fd, (off_t)size) != 0) {
         close(fd);
         return -1;
     }
-    uint8_t *map = (uint8_t *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint8_t *map = (uint8_t *)mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
         close(fd);
         return -1;
@@ -620,7 +698,7 @@ int32_t vein_nested_present_shm(uint64_t handle, const uint8_t *rgba, int32_t wi
     // Convert RGBA -> ARGB8888 (little-endian B,G,R,A)
     for (int32_t y = 0; y < height; y++) {
         const uint8_t *src = rgba + (size_t)y * (size_t)stride;
-        uint8_t *dst = map + (size_t)y * out_stride;
+        uint8_t *dst = map + (size_t)y * row_stride;
         for (int32_t x = 0; x < width; x++) {
             dst[x*4+0] = src[x*4+2];
             dst[x*4+1] = src[x*4+1];
@@ -628,7 +706,13 @@ int32_t vein_nested_present_shm(uint64_t handle, const uint8_t *rgba, int32_t wi
             dst[x*4+3] = src[x*4+3];
         }
     }
-    munmap(map, size);
+    munmap(map, map_size);
+
+    // Seal after writing so the compositor gets a size-fixed, write-protected pool.
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE) != 0) {
+        close(fd);
+        return -1;
+    }
 
     struct wl_proxy *pool = g_wlc.proxy_marshal_flags(s->shm, 0 /* create_pool */, g_wlc.i_shm_pool, 1, 0, NULL, fd, (int32_t)size);
     close(fd);
@@ -637,12 +721,15 @@ int32_t vein_nested_present_shm(uint64_t handle, const uint8_t *rgba, int32_t wi
     struct wl_proxy *buf = g_wlc.proxy_marshal_flags(pool, 0 /* create_buffer */, g_wlc.i_buffer, 1, 0, NULL, 0, width, height, (int32_t)out_stride, WL_SHM_FORMAT_ARGB8888);
     g_wlc.proxy_destroy(pool);
     if (!buf) return -1;
-    g_wlc.proxy_add_listener(buf, k_buf_listener, s);
+    if (g_wlc.proxy_add_listener(buf, k_buf_listener, s) != 0) {
+        g_wlc.proxy_destroy(buf);
+        return -1;
+    }
 
     g_wlc.proxy_marshal_flags(s->surface, 1 /* attach */, NULL, g_wlc.proxy_get_version(s->surface), 0, buf, 0, 0);
     g_wlc.proxy_marshal_flags(s->surface, 2 /* damage */, NULL, g_wlc.proxy_get_version(s->surface), 0, 0, 0, width, height);
     g_wlc.proxy_marshal_flags(s->surface, 6 /* commit */, NULL, g_wlc.proxy_get_version(s->surface), 0);
-    g_wlc.display_flush(s->dpy);
+    if (g_wlc.display_flush(s->dpy) < 0) return -1;
     return 0;
 }
 

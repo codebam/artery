@@ -1,6 +1,6 @@
 namespace vein
 
-test "damage tracker age ring, partial union, and reset" {
+test "damage tracker age ring, partial union, empty/disjoint damage, and reset" {
     let dt = render.DamageTracker.new(1920i32, 1080i32, 3u64)
 
     // Initial state always demands full damage regardless of age.
@@ -10,6 +10,12 @@ test "damage tracker age ring, partial union, and reset" {
     assert init[0].height == 1080i32
 
     let _ = dt.commit_frame()
+
+    // Empty damage rects are ignored (zero or negative extents).
+    dt.add_damage(desktop.Rect.new(10i32, 10i32, 0i32, 50i32))
+    dt.add_damage(desktop.Rect.new(10i32, 10i32, 50i32, -1i32))
+    dt.add_damage(desktop.Rect.new(0i32, 0i32, -3i32, 4i32))
+    assert dt.pending.len() == 0u64
 
     // Partial overlapping rects union cleanly.
     dt.add_damage(desktop.Rect.new(10i32, 10i32, 50i32, 50i32))
@@ -33,13 +39,44 @@ test "damage tracker age ring, partial union, and reset" {
         assert false
     }
 
+    // Disjoint pending rects remain separate entries (count preserved).
+    dt.add_damage(desktop.Rect.new(400i32, 500i32, 30i32, 40i32))
+    assert dt.pending.len() == 2u64
+    assert dt.pending[0].x == 200i32 && dt.pending[0].y == 200i32
+    assert dt.pending[0].width == 20i32 && dt.pending[0].height == 20i32
+    assert dt.pending[1].x == 400i32 && dt.pending[1].y == 500i32
+    assert dt.pending[1].width == 30i32 && dt.pending[1].height == 40i32
+    dt.add_damage(desktop.Rect.new(200i32, 200i32, 0i32, 0i32))
+    assert dt.pending.len() == 2u64
+    if dt.union_for_age(1u64) is .Some(up) {
+        assert up.x == 200i32 && up.y == 200i32
+        assert up.width == 230i32 && up.height == 340i32
+    } else {
+        assert false
+    }
+
     // Age == 0 or age > max_age returns full output damage.
     let d0 = dt.damage_for_age(0u64)
     assert d0.len() == 1u64
-    assert d0[0].width == 1920i32
+    assert d0[0].x == 0i32 && d0[0].y == 0i32
+    assert d0[0].width == 1920i32 && d0[0].height == 1080i32
     let dover = dt.damage_for_age(9u64)
     assert dover.len() == 1u64
     assert dover[0].height == 1080i32
+
+    // union_for_age falls back to full output for age 0 and max_age + 1.
+    if dt.union_for_age(0u64) is .Some(u0) {
+        assert u0.x == 0i32 && u0.y == 0i32
+        assert u0.width == 1920i32 && u0.height == 1080i32
+    } else {
+        assert false
+    }
+    if dt.union_for_age(4u64) is .Some(uover) {
+        assert uover.x == 0i32 && uover.y == 0i32
+        assert uover.width == 1920i32 && uover.height == 1080i32
+    } else {
+        assert false
+    }
 
     // reset() forces full damage again.
     dt.reset()
@@ -86,10 +123,50 @@ test "mock renderer records elements and rasterizes deterministically" {
     m.render_frame(frame)
     assert m.frames_rendered == 1u64
     assert m.ops.len() == 4u64
+
+    // Recorded ops preserve element metadata.
+    assert m.ops[0].kind is .Clear
+    assert m.ops[1].kind is .Solid
+    assert m.ops[1].rect.x == 16i32 && m.ops[1].rect.width == 32i32
+    assert m.ops[1].tex_id == 0u64 && m.ops[1].alpha == 1.0f32
+    assert m.ops[2].kind is .Blur
+    assert m.ops[2].rect.x == 0i32 && m.ops[2].rect.width == 32i32
+    assert m.ops[2].alpha == 0.75f32 && m.ops[2].blur_radius == 2.0f32
+    assert m.ops[2].tex_id == 0u64
+    assert m.ops[3].kind is .Texture
+    assert m.ops[3].rect.x == 4i32 && m.ops[3].rect.y == 4i32
+    assert m.ops[3].rect.width == 8i32 && m.ops[3].rect.height == 8i32
+    assert m.ops[3].alpha == 1.0f32 && m.ops[3].blur_radius == 0.0f32
+    assert m.ops[3].tex_id == tex.raw
+
+    // Solid rasterizes; Blur and Texture are record-only in the mock renderer,
+    // so they leave the clear/solid pixels untouched.
     let (cr, cg, cb, ca) = m.read_pixel(32i32, 32i32)
     assert cr == 255u8 && cg == 0u8 && cb == 0u8 && ca == 255u8
     let (br, bg, bb, ba) = m.read_pixel(2i32, 2i32)
     assert br == 0u8 && bg == 0u8 && bb == 255u8 && ba == 255u8
+    let (tr, tg, tb, ta) = m.read_pixel(6i32, 6i32)
+    assert tr == 0u8 && tg == 0u8 && tb == 255u8 && ta == 255u8
+    let (ur, ug, ub, ua) = m.read_pixel(20i32, 20i32)
+    assert ur == 255u8 && ug == 0u8 && ub == 0u8 && ua == 255u8
+    let (fr, fg, fb, fa) = m.read_pixel(0i32, 0i32)
+    assert fr == 0u8 && fg == 0u8 && fb == 255u8 && fa == 255u8
+    let (lr, lg, lb, la) = m.read_pixel(63i32, 63i32)
+    assert lr == 0u8 && lg == 0u8 && lb == 255u8 && la == 255u8
+
+    // Out-of-bounds reads return transparent black.
+    let (o1r, o1g, o1b, o1a) = m.read_pixel(-1i32, 0i32)
+    assert o1r == 0u8 && o1g == 0u8 && o1b == 0u8 && o1a == 0u8
+    let (o2r, o2g, o2b, o2a) = m.read_pixel(0i32, -1i32)
+    assert o2r == 0u8 && o2g == 0u8 && o2b == 0u8 && o2a == 0u8
+    let (o3r, o3g, o3b, o3a) = m.read_pixel(64i32, 0i32)
+    assert o3r == 0u8 && o3g == 0u8 && o3b == 0u8 && o3a == 0u8
+    let (o4r, o4g, o4b, o4a) = m.read_pixel(0i32, 64i32)
+    assert o4r == 0u8 && o4g == 0u8 && o4b == 0u8 && o4a == 0u8
+    let (o5r, o5g, o5b, o5a) = m.read_pixel(64i32, 64i32)
+    assert o5r == 0u8 && o5g == 0u8 && o5b == 0u8 && o5a == 0u8
+    let (o6r, o6g, o6b, o6a) = m.read_pixel(1000i32, -1000i32)
+    assert o6r == 0u8 && o6g == 0u8 && o6b == 0u8 && o6a == 0u8
 }
 
 test "ycbcr fallback and vulkan push constant color conversion" {

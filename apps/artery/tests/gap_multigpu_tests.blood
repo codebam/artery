@@ -1,0 +1,126 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for `artery.state.multigpu`: cross-GPU mode parsing, recovery
+/// ladder escalation (including sticky `.Lost`), output name dedup, and
+/// shadow-copy first-report dedup accounting.
+namespace artery.tests
+
+test "gap_multigpu parse_cross_gpu accepts modes and rejects unknown" {
+    match artery.state.multigpu.parse_cross_gpu("native") {
+        .Ok(m) => assert m == artery.state.multigpu.CrossGpu.Native
+        .Err(_) => assert false
+    }
+    match artery.state.multigpu.parse_cross_gpu("portable") {
+        .Ok(m) => assert m == artery.state.multigpu.CrossGpu.Portable
+        .Err(_) => assert false
+    }
+    // Whitespace around the mode is trimmed before lookup.
+    match artery.state.multigpu.parse_cross_gpu("  portable \t\n") {
+        .Ok(m) => assert m == artery.state.multigpu.CrossGpu.Portable
+        .Err(_) => assert false
+    }
+    // FromName lookup agrees with the wrapper.
+    assert artery.state.multigpu.CrossGpu.from_name("native") == .Some(.Native)
+    assert artery.state.multigpu.CrossGpu.from_name("portable") == .Some(.Portable)
+    assert artery.state.multigpu.CrossGpu.from_name("bogus") == .None
+
+    // Invalid values surface the original input and the expected choices.
+    match artery.state.multigpu.parse_cross_gpu("bogus") {
+        .Ok(_) => assert false
+        .Err(msg) => {
+            assert msg.contains("unknown cross_gpu mode")
+            assert msg.contains("bogus")
+            assert msg.contains("native or portable")
+        }
+    }
+    assert artery.state.multigpu.parse_cross_gpu("") is .Err(_)
+    assert artery.state.multigpu.parse_cross_gpu("   ") is .Err(_)
+}
+
+test "gap_multigpu next_recovery_step escalates and stays sticky at Lost" {
+    let healthy = artery.state.multigpu.RecoveryStep.Healthy
+    let retry = artery.state.multigpu.RecoveryStep.RetryAtomic
+    let reimport = artery.state.multigpu.RecoveryStep.ReimportBuffers
+    let rebuild = artery.state.multigpu.RecoveryStep.RebuildPipeline
+    let soft = artery.state.multigpu.RecoveryStep.SoftReset
+    let lost = artery.state.multigpu.RecoveryStep.Lost
+
+    assert artery.state.multigpu.next_recovery_step(healthy) == retry
+    assert artery.state.multigpu.next_recovery_step(retry) == reimport
+    assert artery.state.multigpu.next_recovery_step(reimport) == rebuild
+    assert artery.state.multigpu.next_recovery_step(rebuild) == soft
+    assert artery.state.multigpu.next_recovery_step(soft) == lost
+    // Sticky terminal step: Lost never escalates further or recovers by itself.
+    assert artery.state.multigpu.next_recovery_step(lost) == lost
+    let again = artery.state.multigpu.next_recovery_step(lost)
+    assert artery.state.multigpu.next_recovery_step(again) == lost
+
+    // MultiGpuState defaults to a healthy ladder and native advert mode.
+    let state = artery.state.multigpu.MultiGpuState.new()
+    assert state.recovery == healthy
+    assert state.mode == artery.state.multigpu.CrossGpu.Native
+    assert state.primary_gpu_index == 0
+    assert state.shadow_copies == 0
+    assert state.reported_pairs.len() == 0
+}
+
+test "gap_multigpu unique_output_name resolves collisions by device suffix" {
+    let empty: [str] = []
+    assert artery.state.multigpu.unique_output_name("DP-1", 1, empty) == "DP-1"
+
+    let base_only: [str] = ["DP-1", "HDMI-A-1"]
+    assert artery.state.multigpu.unique_output_name("DP-1", 1, base_only) == "DP-1-gpu1"
+    // A suffixed name referring to another base does not force a suffix.
+    assert artery.state.multigpu.unique_output_name("HDMI-A-1", 2, base_only) == "HDMI-A-1-gpu2"
+    // Device 0 still receives its own -gpu0 suffix.
+    assert artery.state.multigpu.unique_output_name("DP-1", 0, base_only) == "DP-1-gpu0"
+
+    let two_taken: [str] = ["DP-1", "DP-1-gpu1"]
+    assert artery.state.multigpu.unique_output_name("DP-1", 1, two_taken) == "DP-1-gpu1-2"
+
+    let three_taken: [str] = ["DP-1", "DP-1-gpu1", "DP-1-gpu1-2"]
+    assert artery.state.multigpu.unique_output_name("DP-1", 1, three_taken) == "DP-1-gpu1-3"
+
+    let four_taken: [str] = ["DP-1", "DP-1-gpu1", "DP-1-gpu1-2", "DP-1-gpu1-3"]
+    assert artery.state.multigpu.unique_output_name("DP-1", 1, four_taken) == "DP-1-gpu1-4"
+
+    // Other devices walk their own numbering sequence.
+    assert artery.state.multigpu.unique_output_name("DP-1", 2, three_taken) == "DP-1-gpu2"
+
+    // A suffixed entry without the base still leaves the base available.
+    let suffix_only: [str] = ["DP-1-gpu1"]
+    assert artery.state.multigpu.unique_output_name("DP-1", 1, suffix_only) == "DP-1"
+}
+
+test "gap_multigpu record_shadow_copy dedups first report per pair and format" {
+    let state = artery.state.multigpu.MultiGpuState.new()
+    assert state.record_shadow_copy(0, 1, "ARGB8888")
+    assert state.shadow_copies == 1
+    assert state.reported_pairs.len() == 1
+
+    // Repeated reports of the same pair+format count copies but not reports.
+    assert !state.record_shadow_copy(0, 1, "ARGB8888")
+    assert state.shadow_copies == 2
+    assert state.reported_pairs.len() == 1
+
+    // A different format on the same GPU pair is a distinct report.
+    assert state.record_shadow_copy(0, 1, "ABGR2101010")
+    assert state.shadow_copies == 3
+    assert state.reported_pairs.len() == 2
+
+    // A different destination GPU is distinct.
+    assert state.record_shadow_copy(0, 2, "ARGB8888")
+    assert state.shadow_copies == 4
+    assert state.reported_pairs.len() == 3
+
+    // Reverse direction is distinct too.
+    assert state.record_shadow_copy(1, 0, "ARGB8888")
+    assert state.shadow_copies == 5
+    assert state.reported_pairs.len() == 4
+
+    // Repeating any previously seen triple reports false again.
+    assert !state.record_shadow_copy(0, 1, "ABGR2101010")
+    assert !state.record_shadow_copy(0, 2, "ARGB8888")
+    assert !state.record_shadow_copy(1, 0, "ARGB8888")
+    assert state.shadow_copies == 8
+    assert state.reported_pairs.len() == 4
+}

@@ -13,17 +13,15 @@
  *
  * There is no titlebar: the window template is a border and a hole, and
  * the compositor requests server-side decorations so clients draw none
- * either. The places a title *is* shown are the `.tab` buttons in a
- * tabbed/stacked strip (tiling.js) and the taskbar buttons (bar.js).
- * Both ellipsise in CSS, so both carry the full text in `title` and
- * `aria-label` — set here, once, at the moment the view is created, and
- * again whenever `view.props` changes it (commands.js calls this).
- * Setting it on the window element too gives a screen reader pointed
- * at the window itself the title, not the truncated tab text.
+ * either. The places a title *is* shown are the taskbar buttons (bar.js) and
+ * the window's own tooltip and accessible name. The taskbar buttons ellipsise in
+ * CSS, so they carry the full text in `title` and `aria-label` — set here, once,
+ * at the moment the view is created, and again whenever `view.props` changes it
+ * (commands.js calls this). Setting it on the window element too gives a
+ * screen reader pointed at the window itself the title.
  *
  * Exported as `syncWindowTitleForTest` purely so the harness can check
- * the tooltip without building a whole tabbed group; the function itself
- * is the production path. */
+ * the tooltip directly; the function itself is the production path. */
 function syncWindowTitle(view) {
   if (!view || !view.el) return;
   const full = view.title || view.app_id || '';
@@ -40,11 +38,6 @@ function syncWindowTitle(view) {
  * setting a flag. Its rect is remembered while tiled, so toggling back and
  * forth returns it to where it was. */
 const MAX_PSEUDO_DIMENSION = 32768;
-
-/* The window the compositor is dragging, while a `layout.move.delta` stream is
- * running. The drag ends at `layout.drag.end`, which is when a drop on a group
- * is decided — see finishWindowDrag in tiling.js. */
-let draggedWindowId = null;
 
 function safePseudoDimensions(value) {
   if (!value || typeof value !== 'object') return null;
@@ -120,8 +113,7 @@ function togglePseudotile(id) {
   const ws = workspaceOf(id);
   const wsMode = layoutModeOf(ws);
   if (!view || isFloating(id) || view.special || isFullscreen(id)
-      || view.parent != null
-      || (wsMode !== 'tiling' && wsMode !== 'scrolling')) return;
+      || view.parent != null || wsMode !== 'scrolling') return;
   view.pseudotile = view.pseudotile ? null : preferredPseudoDimensions(view);
   relayoutAll();
   saveSession();
@@ -171,7 +163,7 @@ function trySwallow(id, ancestors, rule, compositorFloating, target = activeWork
   if (!child || compositorFloating || child.parent != null || rule?.swallow === false
       || rule?.floating === true || specialName(rule) !== null
       || rule?.pinned === true || Number.isFinite(rule?.workspace)
-      || (wsMode !== 'tiling' && wsMode !== 'scrolling')) return false;
+      || wsMode !== 'scrolling') return false;
 
   for (const parentId of Array.isArray(ancestors) ? ancestors : []) {
     const parent = views.get(parentId);
@@ -233,8 +225,10 @@ function setFloating(id, floating, rect = null) {
     const rawHeight = Number.isFinite(rect?.height) && rect.height > 0
       ? rect.height
       : (Number.isFinite(view.naturalHeight) && view.naturalHeight > 0 ? view.naturalHeight : 480);
-    const width = Math.max(1, Math.min(rawWidth, area.width));
-    const height = Math.max(1, Math.min(rawHeight, area.height));
+    const minWidth = Math.max(1, view.minWidth || 1);
+    const minHeight = Math.max(1, view.minHeight || 1);
+    const width = Math.min(area.width, Math.max(rawWidth, minWidth));
+    const height = Math.min(area.height, Math.max(rawHeight, minHeight));
 
     view.floating = {
       workspace,
@@ -274,12 +268,7 @@ function toggleFloating(id) {
  * ignore the drag entirely, which is what happened before. */
 function moveByDelta(id, dx, dy) {
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
-  /* On the canvas the window already has a rectangle of its own — every window
-     there does — so the drag edits that rather than floating anything. Floating
-     it instead would write a rect the canvas does not read, which is a window
-     that does not move however far it is dragged. */
-  if (canvasDragBy(id, dx, dy)) return;
-
+  if (isFullscreen(id) || isMaximized(id)) return;
   if (!floatingOf(id)) {
     const view = views.get(id);
     const workspace = workspaceOf(id);
@@ -306,7 +295,6 @@ function moveByDelta(id, dx, dy) {
 
   const floating = floatingOf(id);
   if (!floating) return;
-  draggedWindowId = id;
 
   /* Follow the pointer exactly for the duration of the drag; the class is
      dropped once the window stops moving. */
@@ -350,8 +338,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   /* view.added is replayed on load and on view.query, so the same view
    * legitimately arrives more than once. */
   if (views.has(id)) return;
-  vpdbg('add-arrive', { id, app: app_id, floating, xwayland, parent,
-    w: width, h: height, replay: Boolean(replay) });
 
   /* The shell's active output decides, not the compositor's hint: focus may
    * have moved by keyboard since. The hint is only a fallback for the first
@@ -370,10 +356,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   viewport.dataset.viewId = String(id);
   el.addEventListener('mousedown', (event) => {
     if (!selectedIds.has(id)) clearSelection();
-    if (overviewActive) {
-      beginOverviewDrag(event, id);
-      return;
-    }
     send({ type: 'view.focus', id });
   });
 
@@ -396,10 +378,8 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     naturalHeight: Number.isFinite(height) && height > 0 ? height : 0,
     /* What the client says it will not go below, kept as numbers as well as on
        the element. The element carries them so flexbox enforces them, which is
-       right where the layout is CSS — and useless where it is arithmetic: a
-       layout that draws a window *scaled* needs the minimum scaled with it, and
-       one that computes a rectangle needs to clamp before it writes it rather
-       than discover afterwards that the browser refused. See canvas.js. */
+       right where the layout is CSS or a fixed column width, both of which
+       read the minimum directly. */
     minWidth: safeMinWidth,
     minHeight: safeMinHeight,
     /* The window this one is a dialog *of*, when the compositor could name it.
@@ -420,8 +400,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
        keeps it stacked over the tiled ones. Separate from `floating` above:
        that is the rect, this is what went out on the wire. */
     reportedFloating: false,
-    /* Set while the overview is up; see clearOverviewState(). */
-    overview: null,
     pseudotile: null,
     swallow: false,
     swallowParent: null,
@@ -436,14 +414,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   syncWindowTitle(views.get(id));
   resizeObserver.observe(viewport);
 
-  /* The matrix layout's history, before the window is placed anywhere: it is
-     ordered by focus rather than by the tree, so a new window is at the top of
-     it whichever of the paths below ends up inserting this one.
-     A replayed window is not new — it is a restart's worth of windows arriving
-     at once — so it is left out and takes tree order until something focuses
-     it, rather than the replay's arrival order deciding the whole column. */
-  if (!replay) matrixOpened(id);
-
   /* A rule can send the window somewhere else entirely, float it, or set the
      width of the column it opens in. Applied before anything is inserted, so
      the window goes straight where it belongs rather than appearing in one
@@ -454,7 +424,7 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   const view = views.get(id);
   /* Hyprland's `animation` rule effect: this window opens and closes without
      the fade every other one gets. Kept on the view because fadeIn is also
-     called on the way back from the overview and from a workspace switch. */
+     called from a workspace switch. */
   view.noAnimation = rule?.animation === false;
   /* Hyprland's `keep_aspect_ratio`: the window keeps its width-to-height
      ratio when resized by hand. Read by the floating resize path, which is
@@ -494,8 +464,8 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   /* And `decorate`: null hands the decision back to the global policy, so a
      rule that stopped matching takes its override with it. */
   send({ type: 'view.decorations', id, decorate: view.ruleDecorate });
-  const ruleOpacity = Number.isFinite(rule?.opacity) && rule.opacity >= 0
-    ? rule.opacity : 1;
+  const ruleOpacity = Number.isFinite(rule?.opacity)
+    ? Math.min(1, Math.max(0, rule.opacity)) : 1;
   view.ruleOpacity = ruleOpacity;
   send({ type: 'view.opacity_rule', id, opacity: ruleOpacity });
   view.ruleSignature = JSON.stringify(rule ?? null);
@@ -560,7 +530,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     fadeIn(id);
     focusIt();
     saveSession();
-    vpdbg('add', { id, path: 'rule-float-or-special', ws: target });
     return;
   }
 
@@ -580,7 +549,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     fadeIn(id);
     focusIt();
     saveSession();
-    vpdbg('add', { id, path: 'float-slot', ws: floatSlot.workspace });
     return;
   }
 
@@ -591,7 +559,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     relayoutAll();
     fadeIn(id);
     saveSession();
-    vpdbg('add', { id, path: 'claim-slot', ws: target });
     return;
   }
 
@@ -602,7 +569,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     relayoutAll();
     fadeIn(id);
     saveSession();
-    vpdbg('add', { id, path: 'swallow', ws: target });
     return;
   }
 
@@ -626,7 +592,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     fadeIn(id);
     focusIt();
     saveSession();
-    vpdbg('add', { id, path: 'client-float', ws: target });
     return;
   }
 
@@ -635,7 +600,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   relayoutAll();
   fadeIn(id);
   saveSession();
-  vpdbg('add', { id, path: 'tiled', ws: target });
 }
 
 /* Existing windows keep manual state when a rule stops matching. A newly
@@ -648,14 +612,14 @@ function reapplyWindowRule(id) {
   if (!view) return;
   const rule = ruleFor(view.app_id, view.title, view.tag, view.openingWorkspace,
     { xwayland: view.xwayland, modal: view.parent != null && isFloating(id),
-      content: view.content, group: isGroup(findLeaf(id)?.parent) });
+      content: view.content, group: false });
   const capture = typeof rule?.capture === 'boolean' ? rule.capture : true;
   if (view.ruleCapture !== capture) {
     view.ruleCapture = capture;
     send({ type: 'view.capture', id, capture });
   }
-  const opacity = Number.isFinite(rule?.opacity) && rule.opacity >= 0
-    ? rule.opacity : 1;
+  const opacity = Number.isFinite(rule?.opacity)
+    ? Math.min(1, Math.max(0, rule.opacity)) : 1;
   if (view.ruleOpacity !== opacity) {
     view.ruleOpacity = opacity;
     send({ type: 'view.opacity_rule', id, opacity });
@@ -848,33 +812,23 @@ function firstLeafIn(node) {
  *
  * Picked before the window is removed, because afterwards the tree has already
  * collapsed around the hole and there is nothing left to say where it was.
- *
- * The two layouts want different answers. In the strip, closing a window should
- * leave you on the column to its left — the strip has a direction, and being
- * dropped at its start after closing something in the middle means scrolling
- * back. In a tiling tree the meaningful neighbour is the one it shared a
- * container with, which is what "the parent" amounts to: the split it was part
- * of, not whatever happens to be first on the workspace. */
+ * Another window stacked in the same column comes first, then the column to
+ * the left, then the one to the right. */
 function focusAfterClosing(id) {
   const workspace = workspaceOf(id);
   if (workspace === null) return null;
 
-  const found = findLeaf(id);
-
-  if (layoutModeOf(workspace) === 'scrolling' && found) {
+  if (findLeaf(id)) {
     const root = workspaceRoot(workspace);
     const index = columnIndexOf(workspace, id);
     const column = root.children[index];
 
-    /* Another window stacked in the same column comes first: closing one of a
-       pair should not move you to a different column. */
     if (column && column.type === 'split') {
       const leaves = [...walk(column)].map(([leaf]) => leaf)
         .filter((leaf) => leaf.id !== id && views.has(leaf.id));
       if (leaves.length > 0) return leaves[0].id;
     }
 
-    /* Then the column to the left, and only if there is none, the right. */
     for (const next of [index - 1, index + 1]) {
       const neighbour = root.children[next];
       const pick = neighbour ? firstLeafIn(neighbour) : null;
@@ -882,18 +836,8 @@ function focusAfterClosing(id) {
     }
   }
 
-  if (found) {
-    const siblings = found.parent.children;
-    const at = siblings.indexOf(found.leaf);
-    for (const next of [at - 1, at + 1]) {
-      const sibling = siblings[next];
-      const pick = sibling ? firstLeafIn(sibling) : null;
-      if (pick !== null && pick !== id) return pick;
-    }
-  }
-
-  /* Nothing beside it — a floating window, or the last one in its container.
-     Anything still on the workspace beats dropping focus to the shell. */
+  /* A floating window, or the last one in its column: anything still on the
+     workspace beats dropping focus to the shell. */
   const remaining = idsOf(workspace).filter((other) => other !== id);
   return remaining.length > 0 ? remaining[0] : null;
 }
@@ -904,7 +848,6 @@ function removeView(id) {
 
   const wasFocused = focusedId === id;
   const workspace = workspaceOf(id);
-  vpdbg('remove', { id, wasFocused, ws: workspace });
   /* Worked out while the tree still knows where this window was. */
   let successor = wasFocused ? focusAfterClosing(id) : null;
   let restoredSwallow = false;
@@ -946,7 +889,6 @@ function removeView(id) {
     clearTimeout(view.dragTimer);
     view.dragTimer = null;
   }
-  if (draggedWindowId === id) draggedWindowId = null;
   selectedIds.delete(id);
   view.entranceTween = false;
   view.entrance = null;
@@ -954,27 +896,14 @@ function removeView(id) {
 
   resizeObserver.unobserve(view.viewport);
   view.el.remove();
-  /* The floating rect and the overview state live on the record, so they go
-     with it — there is no second structure left to forget. Clear any stale
-     parent references pointing at the removed view. */
+  /* The floating rect lives on the record, so it goes with it — there is no
+     second structure left to forget. Clear any stale parent references
+     pointing at the removed view. */
   views.delete(id);
   for (const other of views.values()) {
     if (other.parent === id) other.parent = null;
   }
   if (!restoredSwallow) removeLeaf(id);
-  /* Which window is a workspace's sun is one of the few things kept outside
-     the record, because it is a property of the workspace rather than of the
-     window — so it does have to be forgotten by hand. */
-  solarForget(id);
-  /* And the focus history the matrix layout lays itself out from, for the
-     same reason: it is state about a window kept outside the record. A stale
-     id there would hold a slot for a window that no longer exists. */
-  matrixClosed(id);
-  /* And where it sat on the canvas's plane, which is kept outside the record
-     for the same reason again. A stale place there is a rectangle nothing
-     draws — until fit-to-all measures the bounding box it is part of and fits
-     the view around a window that is gone. */
-  canvasClosed(id);
   treeGeneration++;
   /* By id, not by the workspace this window was on a moment ago: the claim is
      what the bar and the notification popups read, and one left behind under a
@@ -1095,9 +1024,17 @@ function toggleMaximized() {
 function setMinimized(id, minimized, notifyCompositor = true) {
   const view = views.get(id);
   if (!view || view.minimized === minimized) return;
+  const wasFocused = minimized === true && focusedId === id;
+  const successor = wasFocused ? focusAfterClosing(id) : null;
   view.minimized = minimized;
   if (notifyCompositor) {
     send({ type: 'view.minimized', id, minimized });
+  }
+  if (wasFocused) {
+    focusedId = successor;
+    if (successor !== null) {
+      send({ type: 'view.focus', id: successor });
+    }
   }
   relayoutAll();
 }
@@ -1139,11 +1076,11 @@ function applyGaps(gaps) {
   const style = document.documentElement.style;
   if (gaps.inner !== null && gaps.inner !== undefined) {
     const px = Number(gaps.inner);
-    if (Number.isFinite(px)) style.setProperty('--gap', px + 'px');
+    if (Number.isFinite(px)) style.setProperty('--gap', Math.max(0, px) + 'px');
   }
   if (gaps.outer !== null && gaps.outer !== undefined) {
     const px = Number(gaps.outer);
-    if (Number.isFinite(px)) style.setProperty('--gap-outer', px + 'px');
+    if (Number.isFinite(px)) style.setProperty('--gap-outer', Math.max(0, px) + 'px');
   }
   if (gaps.smart !== null && gaps.smart !== undefined) {
     gapsSmart = gaps.smart === true;
@@ -1234,6 +1171,9 @@ function borderFocusHue() {
 }
 
 function tickBorderDrift() {
+  if (typeof lockIsUp === 'function' && lockIsUp()) return;
+  if (typeof gameMode !== 'undefined' && gameMode === true) return;
+  if (typeof focusedId === 'undefined' || focusedId === null) return;
   const { h, s } = borderFocusHue();
   const t = (performance.now() - borderDriftStart) / 1000;
   const hue = (h + 60 * Math.sin(2 * Math.PI * t / 47)
@@ -1281,11 +1221,11 @@ function applyBorder(border) {
   const style = document.documentElement.style;
   if (border.radius !== null && border.radius !== undefined) {
     const px = Number(border.radius);
-    if (Number.isFinite(px)) style.setProperty('--window-radius', px + 'px');
+    if (Number.isFinite(px)) style.setProperty('--window-radius', Math.max(0, px) + 'px');
   }
   if (border.width !== null && border.width !== undefined) {
     const px = Number(border.width);
-    if (Number.isFinite(px)) style.setProperty('--window-border', px + 'px');
+    if (Number.isFinite(px)) style.setProperty('--window-border', Math.max(0, px) + 'px');
   }
   /* Smart radius, which is not a length and so is remembered rather than set
      on a property. Absent is off: it is its own setting and does not follow
@@ -1341,52 +1281,17 @@ function activeWorkspace() {
   return output ? output.workspace : 1;
 }
 
-function nodeContains(node, id) {
-  if (!node) return false;
-  if (node.type === 'leaf') return node.id === id;
-  return [...walk(node)].some(([leaf]) => leaf.id === id);
-}
-
 function focusParent() {
   const ws = activeWorkspace();
+  const allIds = idsOf(ws);
+  if (allIds.length === 0) return;
 
-  if (layoutModeOf(ws) === 'scrolling') {
-    const allIds = idsOf(ws);
-    if (allIds.length === 0) return;
-
-    const allSelected = allIds.length > 0 && allIds.every((id) => selectedIds.has(id));
-    if (allSelected) {
-      selectedIds.clear();
-      if (focusedId != null) selectedIds.add(focusedId);
-    } else {
-      selectedIds.clear();
-      allIds.forEach((id) => selectedIds.add(id));
-    }
-    relayoutAll();
-    return;
-  }
-
-  if (focusedId == null) return;
-  const root = workspaces.get(ws);
-  if (!root) return;
-
-  const found = findLeaf(focusedId);
-  if (!found) return;
-
-  if (selectedContainer == null || !nodeContains(selectedContainer, focusedId)) {
-    selectedContainer = found.parent;
-  } else {
-    const parentOfContainer = findParentOf(root, selectedContainer);
-    if (parentOfContainer != null) {
-      selectedContainer = parentOfContainer;
-    }
-  }
-
+  const allSelected = allIds.every((id) => selectedIds.has(id));
   selectedIds.clear();
-  if (selectedContainer) {
-    for (const [leaf] of walk(selectedContainer)) {
-      selectedIds.add(leaf.id);
-    }
+  if (allSelected) {
+    if (focusedId != null) selectedIds.add(focusedId);
+  } else {
+    allIds.forEach((id) => selectedIds.add(id));
   }
   relayoutAll();
 }

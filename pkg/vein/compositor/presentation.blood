@@ -1,6 +1,8 @@
 namespace vein.compositor
 
 pub const CLOCK_MONOTONIC_ID: u32 = 1u32
+pub const MAX_PENDING_FEEDBACKS: u64 = 1024u64
+pub const MAX_TV_NSEC: u32 = 1_000_000_000u32
 
 @derive(Copy, Eq, Show)
 pub struct PresentationFeedbackEntry {
@@ -33,7 +35,7 @@ pub fn PresentationState.queue_feedback(
     surface_id: u64,
     client_id: u64,
     commit_seq: u64,
-) {
+) needs { vein.VeinSys } {
     p.queue_feedback_for_output(feedback_obj_id, surface_id, client_id, commit_seq, 0u64)
 }
 
@@ -44,8 +46,18 @@ pub fn PresentationState.queue_feedback_for_output(
     client_id: u64,
     commit_seq: u64,
     output_id: u64,
-) {
+) needs { vein.VeinSys } {
     if feedback_obj_id == 0u64 { return }
+    for entry in p.pending {
+        if entry.feedback_obj_id == feedback_obj_id {
+            return
+        }
+    }
+    if p.pending.len() >= MAX_PENDING_FEEDBACKS {
+        vein.wl.post_event(feedback_obj_id, vein.proto.EV_WP_PRESENTATION_FEEDBACK_DISCARDED, [], [])
+        vein.wl.destroy_resource(feedback_obj_id)
+        return
+    }
     p.pending.push(PresentationFeedbackEntry {
         feedback_obj_id,
         surface_id,
@@ -94,11 +106,16 @@ pub fn PresentationState.mark_presented(
     flags: u32,
 ) needs { vein.VeinSys } {
     let keep: Vec<PresentationFeedbackEntry> = []
+    let target_output_id = if output_obj_id != 0u64 { vein.VeinSys.wl_obj_output_id(output_obj_id) } else { 0u64 }
     for entry in p.pending {
-        if entry.surface_id == surface_id {
+        let matches_output = target_output_id == 0u64 || entry.output_id == target_output_id
+        if entry.surface_id == surface_id && matches_output {
             if output_obj_id != 0u64 {
-                let sync_args: [vein.wl.RawArg; 1] = [vein.wl.RawArg.obj(output_obj_id)]
-                vein.wl.post_event(entry.feedback_obj_id, vein.proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT, sync_args, [])
+                let owner = vein.VeinSys.wl_obj_client(output_obj_id)
+                if owner != 0u64 && owner == entry.client_id {
+                    let sync_args: [vein.wl.RawArg; 1] = [vein.wl.RawArg.obj(output_obj_id)]
+                    vein.wl.post_event(entry.feedback_obj_id, vein.proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT, sync_args, [])
+                }
             }
             let seq_hi = (seq >> 32u64).to_u32()
             let seq_lo = (seq & 0xFFFF_FFFFu64).to_u32()
@@ -130,22 +147,26 @@ pub fn PresentationState.present_for_output_with_flags(
     seq: u64,
     flags: u32,
 ) needs { vein.VeinSys } {
+    let tv_nsec_safe = if tv_nsec >= MAX_TV_NSEC { MAX_TV_NSEC - 1u32 } else { tv_nsec }
     let tv_sec_hi = (tv_sec >> 32u64).to_u32()
     let tv_sec_lo = (tv_sec & 0xFFFF_FFFFu64).to_u32()
     let seq_hi = (seq >> 32u64).to_u32()
     let seq_lo = (seq & 0xFFFF_FFFFu64).to_u32()
     let keep: Vec<PresentationFeedbackEntry> = []
     for entry in p.pending {
-        let matches = output_id == 0u64 || entry.output_id == 0u64 || entry.output_id == output_id
+        let matches = output_id == 0u64 || entry.output_id == output_id
         if matches {
             if wl_output_obj_id != 0u64 {
-                let sync_args: [vein.wl.RawArg; 1] = [vein.wl.RawArg.obj(wl_output_obj_id)]
-                vein.wl.post_event(entry.feedback_obj_id, vein.proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT, sync_args, [])
+                let owner = vein.VeinSys.wl_obj_client(wl_output_obj_id)
+                if owner != 0u64 && owner == entry.client_id {
+                    let sync_args: [vein.wl.RawArg; 1] = [vein.wl.RawArg.obj(wl_output_obj_id)]
+                    vein.wl.post_event(entry.feedback_obj_id, vein.proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT, sync_args, [])
+                }
             }
             let args: [vein.wl.RawArg; 7] = [
                 vein.wl.RawArg.uint(tv_sec_hi),
                 vein.wl.RawArg.uint(tv_sec_lo),
-                vein.wl.RawArg.uint(tv_nsec),
+                vein.wl.RawArg.uint(tv_nsec_safe),
                 vein.wl.RawArg.uint(refresh_ns),
                 vein.wl.RawArg.uint(seq_hi),
                 vein.wl.RawArg.uint(seq_lo),
@@ -178,4 +199,123 @@ pub fn PresentationState.present_all_for_output(
 
 pub fn PresentationState.pending_count(p: PresentationState) -> u64 {
     p.pending.len()
+}
+
+test "presentation rejects duplicate feedback_obj_id and caps pending queue" {
+    provide { vein.VeinSys } {
+        let p = PresentationState.new()
+        p.queue_feedback_for_output(42u64, 7u64, 3u64, 1u64, 10u64)
+        p.queue_feedback_for_output(42u64, 99u64, 8u64, 2u64, 99u64)
+        assert p.pending_count() == 1u64
+        assert p.pending[0].surface_id == 7u64
+        assert p.pending[0].client_id == 3u64
+
+        p.queue_feedback_for_output(0u64, 1u64, 1u64, 1u64, 0u64)
+        assert p.pending_count() == 1u64
+
+        for i in 1u64..MAX_PENDING_FEEDBACKS {
+            p.queue_feedback_for_output(1000u64 + i, i, 1u64, i, 0u64)
+        }
+        assert p.pending_count() == MAX_PENDING_FEEDBACKS
+
+        // Overflow is rejected and not appended beyond the cap.
+        p.queue_feedback_for_output(999_999u64, 555u64, 9u64, 9u64, 0u64)
+        assert p.pending_count() == MAX_PENDING_FEEDBACKS
+        assert p.pending[MAX_PENDING_FEEDBACKS - 1u64].feedback_obj_id != 999_999u64
+
+        // Removing one frees a single slot.
+        p.on_obj_destroy(1000u64 + 1u64)
+        assert p.pending_count() == MAX_PENDING_FEEDBACKS - 1u64
+        p.queue_feedback_for_output(999_999u64, 555u64, 9u64, 9u64, 0u64)
+        assert p.pending_count() == MAX_PENDING_FEEDBACKS
+    }
+}
+
+test "presentation specific-output present leaves unassigned feedback pending" {
+    provide { vein.VeinSys } {
+        let p = PresentationState.new()
+        p.queue_feedback_for_output(101u64, 1u64, 11u64, 1u64, 0u64)
+        p.queue_feedback_for_output(102u64, 1u64, 12u64, 1u64, 100u64)
+        p.queue_feedback_for_output(103u64, 1u64, 13u64, 1u64, 200u64)
+
+        p.present_for_output_with_flags(100u64, 0u64, 10u64, 123u32, 16_666_666u32, 1u64, 0u32)
+        assert p.pending_count() == 2u64
+        assert p.pending[0].feedback_obj_id == 101u64
+        assert p.pending[1].feedback_obj_id == 103u64
+
+        // Broadcast (output_id == 0) still completes remaining feedback.
+        p.present_all_for_output(10u64, 124u32, 16_666_666u32, 2u64, 0u32)
+        assert p.pending_count() == 0u64
+    }
+}
+
+test "presentation clamps out-of-range tv_nsec without trapping" {
+    provide { vein.VeinSys } {
+        let p = PresentationState.new()
+        p.queue_feedback_for_output(201u64, 1u64, 11u64, 1u64, 0u64)
+        p.present_for_output_with_flags(0u64, 0u64, 5u64, 1_000_000_000u32, 16_666_666u32, 1u64, 0u32)
+        assert p.pending_count() == 0u64
+
+        p.queue_feedback_for_output(202u64, 1u64, 11u64, 1u64, 0u64)
+        p.present_for_output_with_flags(0u64, 0u64, 0xFFFF_FFFF_FFFF_FFFFu64, 4_294_967_295u32, 16_666_666u32, 1u64, 0u32)
+        assert p.pending_count() == 0u64
+    }
+}
+
+test "presentation ownership-gates sync_output and cleanly discards real overflow resource" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys } {
+        let disp = vein.wl.Display.create()?
+        let srv1 = -1i32
+        let cli1 = -1i32
+        let srv2 = -1i32
+        let cli2 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv1, mut cli1) == 0i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv2, mut cli2) == 0i32
+        let cid1 = disp.create_client_fd(srv1, vein.wl.CAP_DEFAULT)
+        let cid2 = disp.create_client_fd(srv2, vein.wl.CAP_DEFAULT)
+        assert cid1 != 0u64 && cid2 != 0u64 && cid1 != cid2
+
+        let out_c1 = vein.wl.create_server_resource(cid1, vein.proto.IFACE_WL_OUTPUT, 4u32)
+        let out_c2 = vein.wl.create_server_resource(cid2, vein.proto.IFACE_WL_OUTPUT, 4u32)
+        assert vein.VeinSys.wl_obj_client(out_c1) == cid1
+        assert vein.VeinSys.wl_obj_client(out_c2) == cid2
+
+        // Client 1 feedback presented with a wl_output owned by client 2 must complete cleanly.
+        let fb1 = vein.wl.create_server_resource(cid1, vein.proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        assert fb1 != 0u64
+        let p = PresentationState.new()
+        p.queue_feedback_for_output(fb1, 50u64, cid1, 1u64, 100u64)
+
+        // Duplicate feedback_obj_id must not double-queue or destroy the live original resource.
+        p.queue_feedback_for_output(fb1, 60u64, cid2, 2u64, 100u64)
+        assert p.pending_count() == 1u64
+        assert vein.VeinSys.wl_obj_client(fb1) == cid1
+
+        p.present_for_output_with_flags(100u64, out_c2, 10u64, 500u32, 16_666_666u32, 1u64, 0u32)
+        assert p.pending_count() == 0u64
+        assert vein.VeinSys.wl_obj_client(fb1) == 0u64
+
+        // mark_presented with foreign wl_output obj must also complete and destroy feedback cleanly.
+        let fb2 = vein.wl.create_server_resource(cid2, vein.proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        assert fb2 != 0u64
+        p.queue_feedback_for_output(fb2, 60u64, cid2, 1u64, 0u64)
+        p.mark_presented(60u64, out_c1, vein.util.MonotonicTime.from_ms(123u64), 16_666_666u32, 2u64, 0u32)
+        assert p.pending_count() == 0u64
+        assert vein.VeinSys.wl_obj_client(fb2) == 0u64
+
+        // Overflow on a real feedback resource destroys the overflow resource without queueing it.
+        for i in 0u64..MAX_PENDING_FEEDBACKS {
+            p.queue_feedback_for_output(0x4000_0000_0000_0000u64 + i, i, cid1, i, 0u64)
+        }
+        let fb_over = vein.wl.create_server_resource(cid1, vein.proto.IFACE_WP_PRESENTATION_FEEDBACK, 1u32)
+        assert fb_over != 0u64
+        p.queue_feedback_for_output(fb_over, 777u64, cid1, 1u64, 0u64)
+        assert p.pending_count() == MAX_PENDING_FEEDBACKS
+        assert vein.VeinSys.wl_obj_client(fb_over) == 0u64
+
+        p.pending.clear()
+        vein.VeinSys.wl_close_fd(cli1)
+        vein.VeinSys.wl_close_fd(cli2)
+        disp.destroy()
+    }
 }

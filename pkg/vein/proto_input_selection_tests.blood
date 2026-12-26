@@ -51,6 +51,113 @@ priv fn inpsel_mk_obj_destroy(client_id: u64, obj_id: u64, iface_idx: u32) -> wl
     wl.WlEvent { raw, payload: [] }
 }
 
+/// Fresh AF_UNIX listening socket fd + connected socket fd (non-regular close_fd).
+priv fn inpsel_valid_sc_pair() -> (i32, i32) needs { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+    let ns = vein.loop.VeinLoopSys.clock_monotonic_ns()
+    let path = "/tmp/artery-sc-inpsel-$ns.sock"
+    let _ = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => -1i32 }
+    let lfd_os = std.os.unix_listen(path, 16i32) catch {
+        std.os.Errno { .. } => { return (-1i32, -1i32) }
+    }
+    let _ = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => -1i32 }
+    let lfd = std.os.into_raw(move lfd_os)
+    let a: i32 = -1i32
+    let b: i32 = -1i32
+    if vein.loop.VeinLoopSys.test_socketpair(mut a, mut b) != 0i32 {
+        VeinSys.wl_close_fd(lfd)
+        return (-1i32, -1i32)
+    }
+    VeinSys.wl_close_fd(b)
+    (lfd, a)
+}
+
+priv fn inpsel_fd_open(fd: i32) -> bool needs { vein.loop.VeinLoopSys } {
+    if fd < 0i32 { return false }
+    vein.loop.VeinLoopSys.test_memfd_truncate(fd, 4u64) == 0i32
+}
+
+/// fcntl(F_GETFD) liveness probe that also works for socket FDs (not just memfds).
+priv fn inpsel_sock_fd_open(fd: i32) -> bool needs { std.os.Libc } {
+    if fd < 0i32 { return false }
+    let rc = std.os.Libc.fcntl(fd, 1i32, 0i32) catch { std.os.Errno { .. } => -1i32 }
+    rc >= 0i32
+}
+
+priv fn inpsel_make_client(disp_id: u64, cap_mask: u32) -> u64 needs { VeinSys, vein.loop.VeinLoopSys } {
+    let srv_fd: i32 = -1i32
+    let cli_fd: i32 = -1i32
+    if vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd) != 0i32 {
+        return 0u64
+    }
+    let cid = VeinSys.wl_client_create_fd(disp_id, srv_fd, cap_mask)
+    VeinSys.wl_close_fd(cli_fd)
+    if cid == 0u64 {
+        VeinSys.wl_close_fd(srv_fd)
+    }
+    cid
+}
+
+priv fn inpsel_mk_req_payload(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, move payload: Vec<u8>) -> wl.WlEvent {
+    let plen = payload.len().to_u32()
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.arg_count = 1u32
+    raw.args[0].kind = wl.ARG_STR
+    raw.args[0].offset = 0u32
+    raw.args[0].len = plen
+    wl.WlEvent { raw, payload }
+}
+
+priv fn inpsel_offer_record(obj_id: u64, device_id: u64, client_id: u64, source_id: u64, is_dnd: bool) -> handlers.DataOfferRecord {
+    handlers.DataOfferRecord {
+        obj_id,
+        device_id,
+        client_id,
+        source_id,
+        is_internal: false,
+        is_primary: false,
+        is_dnd,
+        dnd_actions: 0u32,
+        preferred_action: 0u32,
+        selected_action: 0u32,
+        accepted: false,
+        finished: false,
+    }
+}
+
+priv fn inpsel_source_count(s: handlers.SelectionState, client_id: u64) -> u64 {
+    let n = 0u64
+    for src in s.sources {
+        if src.client_id == client_id {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+priv fn inpsel_ti_pos(s: handlers.InputExtState, obj_id: u64) -> u64 {
+    for i in 0..s.text_input_records.len() {
+        if s.text_input_records[i].obj_id == obj_id {
+            return i
+        }
+    }
+    0u64
+}
+
+priv fn inpsel_sc_listener_count(s: handlers.SecurityContextState, client_id: u64) -> u64 {
+    let n = 0u64
+    for l in s.listeners {
+        if l.client_id == client_id {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
 test "selection dnd action negotiation, accept, drop, finish" {
     provide { VeinSys } {
         let sel = handlers.SelectionState.new()
@@ -654,48 +761,61 @@ test "ext_idle_notifier_v1 v2 get_input_idle_notification ignores inhibitors" {
 }
 
 test "security_context uncommitted FD close vs committed listener handoff" {
-    provide { VeinSys } {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = VeinSys.wl_display_create()
+        assert disp != 0u64
+        let cids: Vec<u64> = []
+        for _ in 0..3u64 {
+            let sfd: i32 = -1i32
+            let pfd: i32 = -1i32
+            assert vein.loop.VeinLoopSys.test_socketpair(mut sfd, mut pfd) == 0i32
+            let cid = VeinSys.wl_client_create_fd(disp, sfd, wl.CAP_DEFAULT)
+            assert cid != 0u64
+            VeinSys.wl_close_fd(pfd)
+            cids.push(cid)
+        }
+        let cid1 = cids[0]
+        let cid2 = cids[1]
+        let cid3 = cids[2]
         let sc = handlers.SecurityContextState.new()
-        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
 
         // 1. Uncommitted context destroyed -> FDs closed immediately, nothing queued
-        let l1 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        let c1 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let (l1, c1) = inpsel_valid_sc_pair()
         assert l1 >= 0i32 && c1 >= 0i32
-        assert sc.handle_event(inpsel_mk_req(1u64, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 801u64, [
+        assert sc.handle_event(inpsel_mk_req(cid1, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 801u64, [
             wl.RawArg.empty(),
             wl.RawArg.fd(l1),
             wl.RawArg.fd(c1),
         ]))
         assert sc.listeners.len() == 1u64
-        assert sc.handle_event(inpsel_mk_req(1u64, 801u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY, 0u64, []))
+        assert sc.handle_event(inpsel_mk_req(cid1, 801u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY, 0u64, []))
         assert sc.listeners.is_empty()
         assert sc.drain_pending_listeners().is_empty()
 
         // 2. Uncommitted context client disconnect -> FDs closed immediately
-        let l2 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        let c2 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        assert sc.handle_event(inpsel_mk_req(2u64, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 802u64, [
+        let (l2, c2) = inpsel_valid_sc_pair()
+        assert l2 >= 0i32 && c2 >= 0i32
+        assert sc.handle_event(inpsel_mk_req(cid2, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 802u64, [
             wl.RawArg.empty(),
             wl.RawArg.fd(l2),
             wl.RawArg.fd(c2),
         ]))
-        assert !sc.handle_event(inpsel_mk_disconnect(2u64))
+        assert !sc.handle_event(inpsel_mk_disconnect(cid2))
         assert sc.listeners.is_empty()
 
         // 3. Committed context -> pushed to pending_listeners, survives destroy with metadata intact
-        let l3 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        let c3 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
-        assert sc.handle_event(inpsel_mk_req(3u64, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 803u64, [
+        let (l3, c3) = inpsel_valid_sc_pair()
+        assert l3 >= 0i32 && c3 >= 0i32
+        assert sc.handle_event(inpsel_mk_req(cid3, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 803u64, [
             wl.RawArg.empty(),
             wl.RawArg.fd(l3),
             wl.RawArg.fd(c3),
         ]))
-        assert sc.handle_event(inpsel_mk_req_str(3u64, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE, 0u64, 0u64, "org.flatpak", [wl.RawArg.empty()]))
-        assert sc.handle_event(inpsel_mk_req_str(3u64, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID, 0u64, 0u64, "org.example.App", [wl.RawArg.empty()]))
-        assert sc.handle_event(inpsel_mk_req_str(3u64, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, 0u64, 0u64, "inst-42", [wl.RawArg.empty()]))
-        assert sc.handle_event(inpsel_mk_req(3u64, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_COMMIT, 0u64, []))
-        assert sc.handle_event(inpsel_mk_req(3u64, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY, 0u64, []))
+        assert sc.handle_event(inpsel_mk_req_str(cid3, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE, 0u64, 0u64, "org.flatpak", [wl.RawArg.empty()]))
+        assert sc.handle_event(inpsel_mk_req_str(cid3, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID, 0u64, 0u64, "org.example.App", [wl.RawArg.empty()]))
+        assert sc.handle_event(inpsel_mk_req_str(cid3, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, 0u64, 0u64, "inst-42", [wl.RawArg.empty()]))
+        assert sc.handle_event(inpsel_mk_req(cid3, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_COMMIT, 0u64, []))
+        assert sc.handle_event(inpsel_mk_req(cid3, 803u64, proto.IFACE_WP_SECURITY_CONTEXT_V1, proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY, 0u64, []))
         assert sc.listeners.is_empty()
         let pending = sc.drain_pending_listeners()
         assert pending.len() == 1u64
@@ -707,6 +827,10 @@ test "security_context uncommitted FD close vs committed listener handoff" {
         // Clean up committed test FDs (runtime would own them until close_fd HUP)
         VeinSys.wl_close_fd(pending[0].listen_fd)
         VeinSys.wl_close_fd(pending[0].close_fd)
+        VeinSys.wl_client_destroy(cid1)
+        VeinSys.wl_client_destroy(cid2)
+        VeinSys.wl_client_destroy(cid3)
+        VeinSys.wl_display_destroy(disp)
     }
 }
 
@@ -767,5 +891,988 @@ test "InputExtState on_client_disconnect prunes all 18 resource collections clea
 
         // Also smoke-test EV_OBJ_DESTROY path is idempotent
         assert !ie.handle_event(inpsel_mk_obj_destroy(cid, 918u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1), space)
+    }
+}
+
+test "selection focus gating and zero/u32-max serial rejection for set_selection and start_drag" {
+    provide { VeinSys } {
+        let sel = handlers.SelectionState.new()
+
+        // Register data devices for client 1 and client 2.
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 110u64, [wl.RawArg.obj(1u64)]))
+        assert sel.handle_event(inpsel_mk_req(2u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 120u64, [wl.RawArg.obj(1u64)]))
+
+        // Client 1 sources 101/102/103, client 2 source 104.
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 102u64, []))
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 103u64, []))
+        assert sel.handle_event(inpsel_mk_req(2u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 104u64, []))
+
+        // Keyboard focus is on client 1; record a recent user serial.
+        sel.send_selection_to_client(1u64)
+        sel.note_user_serial(100u32)
+
+        // Unfocused client 2 cannot claim selection even with a valid recent serial.
+        assert sel.handle_event(inpsel_mk_req(2u64, 120u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(104u64),
+            wl.RawArg.uint(100u32),
+        ]))
+        assert sel.clipboard_source == 0u64
+
+        // Focused client 1 serial 0 is rejected.
+        assert sel.handle_event(inpsel_mk_req(1u64, 110u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(101u64),
+            wl.RawArg.uint(0u32),
+        ]))
+        assert sel.clipboard_source == 0u64
+
+        // u32::MAX serial is rejected and must not poison last_input_serial.
+        assert sel.handle_event(inpsel_mk_req(1u64, 110u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(101u64),
+            wl.RawArg.uint(0xFFFF_FFFFu32),
+        ]))
+        assert sel.clipboard_source == 0u64
+        assert sel.last_input_serial == 100u32
+
+        // Focused client 1 with valid recent serial succeeds.
+        assert sel.handle_event(inpsel_mk_req(1u64, 110u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [
+            wl.RawArg.obj(101u64),
+            wl.RawArg.uint(100u32),
+        ]))
+        assert sel.clipboard_source == 101u64
+
+        // Unfocused client 2 cannot start a drag.
+        assert sel.handle_event(inpsel_mk_req(2u64, 120u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(104u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.uint(100u32),
+        ]))
+        assert !sel.dnd_active
+
+        // Focused client 1 start_drag rejects serial 0 and u32::MAX without marking source used.
+        assert sel.handle_event(inpsel_mk_req(1u64, 110u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(103u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.uint(0u32),
+        ]))
+        assert !sel.dnd_active
+        assert sel.handle_event(inpsel_mk_req(1u64, 110u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(103u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.uint(0xFFFF_FFFFu32),
+        ]))
+        assert !sel.dnd_active
+        assert sel.last_input_serial == 100u32
+        let used_103 = false
+        for src in sel.sources {
+            if src.obj_id == 103u64 {
+                used_103 = src.used
+            }
+        }
+        assert !used_103
+
+        // Valid recent serial from focused client 1 starts the drag.
+        assert sel.handle_event(inpsel_mk_req(1u64, 110u64, proto.IFACE_WL_DATA_DEVICE, proto.REQ_WL_DATA_DEVICE_START_DRAG, 0u64, [
+            wl.RawArg.obj(103u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.uint(100u32),
+        ]))
+        assert sel.dnd_active
+        assert sel.dnd_source_id == 103u64
+    }
+}
+
+test "selection receive closes fd for unknown offer" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let sel = handlers.SelectionState.new()
+        let sample: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        let fd = VeinSys.wl_create_memfd_with_bytes(sample, std.ffi.CSize.from_u64(4u64))
+        assert fd >= 0i32
+        assert inpsel_fd_open(fd)
+
+        assert sel.handle_event(inpsel_mk_req_str(1u64, 999u64, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_RECEIVE, 0u64, 0u64, "text/plain", [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(fd),
+        ]))
+        assert sel.pending_receives.is_empty()
+        assert !inpsel_fd_open(fd)
+    }
+}
+
+test "selection disconnect closes pending receive fds and drops dead-source offers" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let sel = handlers.SelectionState.new()
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+        assert sel.handle_event(inpsel_mk_req(2u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 201u64, []))
+        sel.offers.push(inpsel_offer_record(301u64, 110u64, 3u64, 101u64, false))
+        sel.offers.push(inpsel_offer_record(302u64, 111u64, 3u64, 201u64, false))
+
+        let sample: [u8; 4] = [5u8, 6u8, 7u8, 8u8]
+        let fd_dead = VeinSys.wl_create_memfd_with_bytes(sample, std.ffi.CSize.from_u64(4u64))
+        let fd_live = VeinSys.wl_create_memfd_with_bytes(sample, std.ffi.CSize.from_u64(4u64))
+        assert fd_dead >= 0i32 && fd_live >= 0i32
+        assert sel.handle_event(inpsel_mk_req_str(3u64, 301u64, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_RECEIVE, 0u64, 0u64, "text/plain", [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(fd_dead),
+        ]))
+        assert sel.handle_event(inpsel_mk_req_str(3u64, 302u64, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_RECEIVE, 0u64, 0u64, "text/plain", [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(fd_live),
+        ]))
+        assert sel.pending_receives.len() == 2u64
+
+        assert !sel.handle_event(inpsel_mk_disconnect(1u64))
+        assert sel.sources.len() == 1u64
+        assert sel.sources[0].obj_id == 201u64
+        assert sel.offers.len() == 1u64
+        assert sel.offers[0].obj_id == 302u64
+        assert sel.pending_receives.len() == 1u64
+        assert sel.pending_receives[0].source_id == 201u64
+        assert sel.pending_receives[0].fd == fd_live
+        assert !inpsel_fd_open(fd_dead)
+        assert inpsel_fd_open(fd_live)
+        VeinSys.wl_close_fd(fd_live)
+    }
+}
+
+test "selection EV_OBJ_DESTROY prunes sources offers and devices" {
+    provide { VeinSys } {
+        let sel = handlers.SelectionState.new()
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, 110u64, [wl.RawArg.obj(1u64)]))
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+        assert sel.handle_event(inpsel_mk_req(2u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 201u64, []))
+        sel.offers.push(inpsel_offer_record(301u64, 110u64, 1u64, 101u64, false))
+        sel.offers.push(inpsel_offer_record(302u64, 111u64, 2u64, 201u64, false))
+        sel.clipboard_source = 101u64
+
+        // Destroying the clipboard source clears selection and drops its offer.
+        assert !sel.handle_event(inpsel_mk_obj_destroy(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE))
+        assert sel.clipboard_source == 0u64
+        assert sel.sources.len() == 1u64
+        assert sel.sources[0].obj_id == 201u64
+        assert sel.offers.len() == 1u64
+        assert sel.offers[0].obj_id == 302u64
+
+        // Destroying the device removes it from device tracking.
+        assert !sel.handle_event(inpsel_mk_obj_destroy(1u64, 110u64, proto.IFACE_WL_DATA_DEVICE))
+        assert sel.wl_devices.is_empty()
+        assert sel.device_clients.get_cloned(110u64).is_none()
+
+        // Destroying an offer object prunes its record.
+        assert !sel.handle_event(inpsel_mk_obj_destroy(2u64, 302u64, proto.IFACE_WL_DATA_OFFER))
+        assert sel.offers.is_empty()
+    }
+}
+
+test "selection bounds per-source mime count and per-client source count across managers" {
+    provide { VeinSys } {
+        let sel = handlers.SelectionState.new()
+        assert sel.handle_event(inpsel_mk_req(1u64, 10u64, proto.IFACE_WL_DATA_DEVICE_MANAGER, proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, 101u64, []))
+
+        // Duplicate mime offers are deduplicated.
+        assert sel.handle_event(inpsel_mk_req_str(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, 0u64, "text/plain", [wl.RawArg.empty()]))
+        assert sel.handle_event(inpsel_mk_req_str(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, 0u64, "text/plain", [wl.RawArg.empty()]))
+        assert sel.sources[0].mimes.len() == 1u64
+
+        // Distinct mime count is capped at 32.
+        for i in 0..40u64 {
+            let mime = "text/x-${i}"
+            assert sel.handle_event(inpsel_mk_req_str(1u64, 101u64, proto.IFACE_WL_DATA_SOURCE, proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, 0u64, mime, [wl.RawArg.empty()]))
+        }
+        assert sel.sources[0].mimes.len() == 32u64
+
+        // Per-client source cap is 64 on all five manager interfaces.
+        let mgr_ifaces: [u32; 5] = [
+            proto.IFACE_WL_DATA_DEVICE_MANAGER,
+            proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1,
+            proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE_MANAGER,
+            proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1,
+            proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1,
+        ]
+        let mgr_ops: [u32; 5] = [
+            proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE,
+            proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE,
+            proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_CREATE_SOURCE,
+            proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE,
+            proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE,
+        ]
+        for m in 0..5u64 {
+            let cid = 20u64 + m
+            let base_id = 1000u64 + m * 100u64
+            let iface = mgr_ifaces[m]
+            let op = mgr_ops[m]
+            for i in 0..72u64 {
+                assert sel.handle_event(inpsel_mk_req(cid, 10u64, iface, op, base_id + i, []))
+            }
+            assert inpsel_source_count(sel, cid) == 64u64
+        }
+    }
+}
+
+test "selection data offer finish and set_actions enforce v3, accepted, and DnD checks" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp = VeinSys.wl_display_create()
+        assert disp != 0u64
+        let cid = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        assert cid != 0u64
+        let copy = proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+        let mov = proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+        let v2_id = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_DATA_OFFER, 2u32)
+        let v3_act = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_DATA_OFFER, 3u32)
+        let v3_nd = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_DATA_OFFER, 3u32)
+        let v3_fin = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_DATA_OFFER, 3u32)
+        assert v2_id != 0u64 && v3_act != 0u64 && v3_nd != 0u64 && v3_fin != 0u64
+        assert VeinSys.wl_obj_version(v2_id) == 2u32
+        assert VeinSys.wl_obj_version(v3_fin) == 3u32
+
+        let sel = handlers.SelectionState.new()
+        sel.offers.push(inpsel_offer_record(v3_act, 0u64, cid, 0u64, true))
+        sel.offers.push(inpsel_offer_record(v3_nd, 0u64, cid, 0u64, false))
+        sel.offers.push(inpsel_offer_record(v2_id, 0u64, cid, 0u64, true))
+        sel.offers.push(inpsel_offer_record(v3_fin, 0u64, cid, 0u64, true))
+        sel.offers[2].accepted = true
+        sel.offers[2].selected_action = copy
+        sel.offers[3].selected_action = copy
+        sel.dnd_drop_performed = true
+
+        // v3 DnD offer accepts set_actions.
+        assert sel.handle_event(inpsel_mk_req(cid, v3_act, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_SET_ACTIONS, 0u64, [
+            wl.RawArg.uint(copy | mov),
+            wl.RawArg.uint(copy),
+        ]))
+        assert sel.offers[0].dnd_actions == (copy | mov)
+        assert sel.offers[0].preferred_action == copy
+
+        // v3 non-DnD offer rejects set_actions without mutating state.
+        assert sel.handle_event(inpsel_mk_req(cid, v3_nd, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_SET_ACTIONS, 0u64, [
+            wl.RawArg.uint(copy | mov),
+            wl.RawArg.uint(copy),
+        ]))
+        assert sel.offers[1].dnd_actions == 0u32
+        assert sel.offers[1].preferred_action == 0u32
+
+        // Pre-v3 offer rejects set_actions.
+        assert sel.handle_event(inpsel_mk_req(cid, v2_id, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_SET_ACTIONS, 0u64, [
+            wl.RawArg.uint(copy | mov),
+            wl.RawArg.uint(copy),
+        ]))
+        assert sel.offers[2].dnd_actions == 0u32
+        assert sel.offers[2].preferred_action == 0u32
+
+        // Unaccepted v3 DnD offer rejects finish.
+        assert sel.handle_event(inpsel_mk_req(cid, v3_fin, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_FINISH, 0u64, []))
+        assert !sel.offers[3].finished
+
+        // Accepted offer with NONE action rejects finish.
+        sel.offers[3].accepted = true
+        sel.offers[3].selected_action = proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE
+        assert sel.handle_event(inpsel_mk_req(cid, v3_fin, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_FINISH, 0u64, []))
+        assert !sel.offers[3].finished
+
+        // Accepted v3 DnD offer with COPY action finishes.
+        sel.offers[3].selected_action = copy
+        assert sel.handle_event(inpsel_mk_req(cid, v3_fin, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_FINISH, 0u64, []))
+        assert sel.offers[3].finished
+        assert sel.dnd_finished
+
+        // Pre-v3 accepted DnD offer rejects finish.
+        assert sel.handle_event(inpsel_mk_req(cid, v2_id, proto.IFACE_WL_DATA_OFFER, proto.REQ_WL_DATA_OFFER_FINISH, 0u64, []))
+        assert !sel.offers[2].finished
+
+        VeinSys.wl_client_destroy(cid)
+        VeinSys.wl_display_destroy(disp)
+    }
+}
+
+test "input_ext text_input_v3 pending state is isolated per client and unfocused commit is inert" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp = VeinSys.wl_display_create()
+        assert disp != 0u64
+        let cid_a = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        let cid_b = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        assert cid_a != 0u64 && cid_b != 0u64 && cid_a != cid_b
+        let surf_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_WL_SURFACE, 1u32)
+        let surf_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_SURFACE, 1u32)
+        assert surf_a != 0u64 && surf_b != 0u64
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let ti_a = 401u64
+        let ti_b = 402u64
+        assert ie.handle_event(inpsel_mk_req(cid_a, 40u64, proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, ti_a, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(cid_b, 40u64, proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, ti_b, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.text_input_records.len() == 2u64
+        let pos_a = inpsel_ti_pos(ie, ti_a)
+        let pos_b = inpsel_ti_pos(ie, ti_b)
+        assert ie.text_input_records[pos_a].client_id == cid_a
+        assert ie.text_input_records[pos_b].client_id == cid_b
+
+        // Keyboard focus moves to client A's surface.
+        ie.focus_text_input_surface(0u64, surf_a)
+        assert ie.text_input_records[pos_a].focused_surface_id == surf_a
+        assert ie.text_input_records[pos_b].focused_surface_id == 0u64
+
+        // Client A stages cursor rectangle + enable without committing.
+        assert ie.handle_event(inpsel_mk_req(cid_a, ti_a, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE, 0u64, [
+            wl.RawArg.int(120i32),
+            wl.RawArg.int(240i32),
+            wl.RawArg.int(4i32),
+            wl.RawArg.int(20i32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(cid_a, ti_a, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_ENABLE, 0u64, []), space)
+
+        // Unfocused client B stages and commits its own state; it must not disturb A or global state.
+        assert ie.handle_event(inpsel_mk_req(cid_b, ti_b, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE, 0u64, [
+            wl.RawArg.int(500i32),
+            wl.RawArg.int(600i32),
+            wl.RawArg.int(8i32),
+            wl.RawArg.int(30i32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(cid_b, ti_b, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_ENABLE, 0u64, []), space)
+        assert ie.handle_event(inpsel_mk_req(cid_b, ti_b, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert !ie.ti_enabled
+        assert ie.active_text_input == ti_a
+        assert ie.ti_cursor_rect.x == 0i32
+        assert ie.ti_cursor_rect.y == 0i32
+
+        // Focused client A now commits: its own pending cursor rect is applied.
+        assert ie.handle_event(inpsel_mk_req(cid_a, ti_a, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert ie.ti_enabled
+        assert ie.active_text_input == ti_a
+        assert ie.ti_cursor_rect.x == 120i32
+        assert ie.ti_cursor_rect.y == 240i32
+        assert ie.text_input_records[pos_a].cursor_rect.x == 120i32
+        assert ie.text_input_records[pos_a].cursor_rect.y == 240i32
+
+        VeinSys.wl_client_destroy(cid_a)
+        VeinSys.wl_client_destroy(cid_b)
+        VeinSys.wl_display_destroy(disp)
+    }
+}
+
+test "input_ext wp_pointer_warp_v1 validates ownership, serial, coordinates, and active lock constraint" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp = VeinSys.wl_display_create()
+        assert disp != 0u64
+        let cid_a = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        let cid_b = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        assert cid_a != 0u64 && cid_b != 0u64 && cid_a != cid_b
+        let surf_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_WL_SURFACE, 1u32)
+        let surf_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_SURFACE, 1u32)
+        let ptr_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_WL_POINTER, 1u32)
+        let ptr_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_POINTER, 1u32)
+        assert surf_a != 0u64 && surf_b != 0u64 && ptr_a != 0u64 && ptr_b != 0u64
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        // Owned surface/pointer with non-zero serial and non-negative coordinates is accepted.
+        assert ie.handle_event(inpsel_mk_req(cid_a, 700u64, proto.IFACE_WP_POINTER_WARP_V1, proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, 0u64, [
+            wl.RawArg.obj(surf_a),
+            wl.RawArg.obj(ptr_a),
+            wl.RawArg.fixed_raw(200 * 256),
+            wl.RawArg.fixed_raw(150 * 256),
+            wl.RawArg.uint(7u32),
+        ]), space)
+        assert ie.warp_x == 200i32
+        assert ie.warp_y == 150i32
+
+        // Foreign client cannot warp another client's surface.
+        assert ie.handle_event(inpsel_mk_req(cid_b, 700u64, proto.IFACE_WP_POINTER_WARP_V1, proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, 0u64, [
+            wl.RawArg.obj(surf_a),
+            wl.RawArg.obj(ptr_b),
+            wl.RawArg.fixed_raw(500 * 256),
+            wl.RawArg.fixed_raw(150 * 256),
+            wl.RawArg.uint(7u32),
+        ]), space)
+        assert ie.warp_x == 200i32
+        assert ie.warp_y == 150i32
+
+        // Serial 0 is rejected.
+        assert ie.handle_event(inpsel_mk_req(cid_a, 700u64, proto.IFACE_WP_POINTER_WARP_V1, proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, 0u64, [
+            wl.RawArg.obj(surf_a),
+            wl.RawArg.obj(ptr_a),
+            wl.RawArg.fixed_raw(600 * 256),
+            wl.RawArg.fixed_raw(150 * 256),
+            wl.RawArg.uint(0u32),
+        ]), space)
+        assert ie.warp_x == 200i32
+
+        // Negative coordinates are rejected.
+        assert ie.handle_event(inpsel_mk_req(cid_a, 700u64, proto.IFACE_WP_POINTER_WARP_V1, proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, 0u64, [
+            wl.RawArg.obj(surf_a),
+            wl.RawArg.obj(ptr_a),
+            wl.RawArg.fixed_raw(-256i32),
+            wl.RawArg.fixed_raw(150 * 256),
+            wl.RawArg.uint(7u32),
+        ]), space)
+        assert ie.warp_x == 200i32
+
+        // An active locked pointer constraint blocks warps on the surface.
+        ie.pointer_constraints.push(handlers.PointerConstraintRecord {
+            obj_id: 750u64,
+            client_id: cid_a,
+            surface_id: surf_a,
+            locked: true,
+            lifetime: 2u32,
+            active: true,
+            pending_region_obj_id: 0u64,
+            has_pending_region: false,
+            region_rects: [],
+            hint_x: 0.0,
+            hint_y: 0.0,
+            has_hint: false,
+        })
+        assert ie.handle_event(inpsel_mk_req(cid_a, 700u64, proto.IFACE_WP_POINTER_WARP_V1, proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, 0u64, [
+            wl.RawArg.obj(surf_a),
+            wl.RawArg.obj(ptr_a),
+            wl.RawArg.fixed_raw(700 * 256),
+            wl.RawArg.fixed_raw(150 * 256),
+            wl.RawArg.uint(7u32),
+        ]), space)
+        assert ie.warp_x == 200i32
+        assert ie.warp_y == 150i32
+
+        VeinSys.wl_client_destroy(cid_a)
+        VeinSys.wl_client_destroy(cid_b)
+        VeinSys.wl_display_destroy(disp)
+    }
+}
+
+test "input_ext shortcuts_inhibit created while unfocused stays inactive until focus" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        // Keyboard focus is known and on another surface.
+        ie.sync_shortcuts_inhibit_focus(0u64, 999u64)
+        assert ie.handle_event(inpsel_mk_req(1u64, 30u64, proto.IFACE_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1, proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_INHIBIT_SHORTCUTS, 301u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(888u64),
+            wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.shortcut_inhibitors.len() == 1u64
+        assert !ie.shortcut_inhibitors[0].active
+        assert !ie.is_shortcuts_inhibited(888u64)
+
+        // Focus moves to the inhibited surface -> active.
+        ie.sync_shortcuts_inhibit_focus(999u64, 888u64)
+        assert ie.shortcut_inhibitors[0].active
+        assert ie.is_shortcuts_inhibited(888u64)
+
+        // Focus leaves -> inactive.
+        ie.sync_shortcuts_inhibit_focus(888u64, 0u64)
+        assert !ie.shortcut_inhibitors[0].active
+        assert !ie.is_shortcuts_inhibited(888u64)
+    }
+}
+
+test "input_ext virtual_keyboard unconsumed keymap fds close on client disconnect" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        assert ie.handle_event(inpsel_mk_req(101u64, 10u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, 501u64, [
+            wl.RawArg.obj(10u64),
+            wl.RawArg.empty(),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(102u64, 10u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD, 502u64, [
+            wl.RawArg.obj(10u64),
+            wl.RawArg.empty(),
+        ]), space)
+        assert ie.virtual_keyboards.len() == 2u64
+
+        let sample: [u8; 4] = [0x78u8, 0x6bu8, 0x6du8, 0u8]
+        let fd1 = VeinSys.wl_create_memfd_with_bytes(sample, std.ffi.CSize.from_u64(4u64))
+        let fd2 = VeinSys.wl_create_memfd_with_bytes(sample, std.ffi.CSize.from_u64(4u64))
+        assert fd1 >= 0i32 && fd2 >= 0i32
+        assert ie.handle_event(inpsel_mk_req(101u64, 501u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+            wl.RawArg.uint(1u32),
+            wl.RawArg.fd(fd1),
+            wl.RawArg.uint(4u32),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(102u64, 502u64, proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1, proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP, 0u64, [
+            wl.RawArg.uint(1u32),
+            wl.RawArg.fd(fd2),
+            wl.RawArg.uint(4u32),
+        ]), space)
+        assert ie.pending_vkb_events.len() == 2u64
+
+        ie.on_client_disconnect(101u64)
+        assert !inpsel_fd_open(fd1)
+        assert inpsel_fd_open(fd2)
+        assert ie.virtual_keyboards.len() == 1u64
+        assert ie.virtual_keyboards[0] == 502u64
+
+        let evs = ie.drain_vkb_events()
+        let saw_501_keymap = false
+        let saw_502_keymap = false
+        let saw_501_destroy = false
+        for ev in evs {
+            match ev {
+                .Keymap { vkb_obj_id, fd, .. } => {
+                    if vkb_obj_id == 501u64 || fd == fd1 {
+                        saw_501_keymap = true
+                    }
+                    if vkb_obj_id == 502u64 && fd == fd2 {
+                        saw_502_keymap = true
+                    }
+                }
+                .Destroy { vkb_obj_id } => {
+                    if vkb_obj_id == 501u64 {
+                        saw_501_destroy = true
+                    }
+                }
+                _ => ()
+            }
+        }
+        assert !saw_501_keymap
+        assert saw_502_keymap
+        assert saw_501_destroy
+        VeinSys.wl_close_fd(fd2)
+    }
+}
+
+test "input_ext tablet_seat destroy cascades tablet objects and tools" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let cid = 55u64
+        assert ie.handle_event(inpsel_mk_req(cid, 60u64, proto.IFACE_ZWP_TABLET_MANAGER_V2, proto.REQ_ZWP_TABLET_MANAGER_V2_GET_TABLET_SEAT, 801u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(10u64),
+        ]), space)
+        assert ie.handle_event(inpsel_mk_req(cid, 60u64, proto.IFACE_ZWP_TABLET_MANAGER_V2, proto.REQ_ZWP_TABLET_MANAGER_V2_GET_TABLET_SEAT, 802u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(11u64),
+        ]), space)
+        assert ie.tablet_seats.len() == 2u64
+        ie.tablet_objs.push(handlers.TabletObjRecord { obj_id: 811u64, client_id: cid, seat_obj_id: 801u64, device_id: 1u64 })
+        ie.tablet_objs.push(handlers.TabletObjRecord { obj_id: 812u64, client_id: cid, seat_obj_id: 801u64, device_id: 2u64 })
+        ie.tablet_objs.push(handlers.TabletObjRecord { obj_id: 821u64, client_id: cid, seat_obj_id: 802u64, device_id: 1u64 })
+        ie.tablet_tools.push(handlers.TabletToolRecord { obj_id: 831u64, client_id: cid, tablet_seat_obj_id: 801u64, tool_serial: 1u64, tool_id: 1u64, tool_type: 0x140u32 })
+        ie.tablet_tools.push(handlers.TabletToolRecord { obj_id: 832u64, client_id: cid, tablet_seat_obj_id: 802u64, tool_serial: 2u64, tool_id: 2u64, tool_type: 0x140u32 })
+
+        // Explicit tablet_seat.destroy prunes seat 801's tablet objects and tools.
+        assert ie.handle_event(inpsel_mk_req(cid, 801u64, proto.IFACE_ZWP_TABLET_SEAT_V2, proto.REQ_ZWP_TABLET_SEAT_V2_DESTROY, 0u64, []), space)
+        assert ie.tablet_seats.len() == 1u64
+        assert ie.tablet_seats[0].obj_id == 802u64
+        assert ie.tablet_objs.len() == 1u64
+        assert ie.tablet_objs[0].obj_id == 821u64
+        assert ie.tablet_tools.len() == 1u64
+        assert ie.tablet_tools[0].obj_id == 832u64
+
+        // EV_OBJ_DESTROY path cascades seat 802's records as well.
+        assert !ie.handle_event(inpsel_mk_obj_destroy(cid, 802u64, proto.IFACE_ZWP_TABLET_SEAT_V2), space)
+        assert ie.tablet_seats.is_empty()
+        assert ie.tablet_objs.is_empty()
+        assert ie.tablet_tools.is_empty()
+    }
+}
+
+test "security_context rejects nested contexts and negative listen fds" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp = VeinSys.wl_display_create()
+        assert disp != 0u64
+        let cid_sbox = inpsel_make_client(disp, wl.CAP_DEFAULT | wl.CAP_SANDBOXED)
+        let cid_plain = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        assert cid_sbox != 0u64 && cid_plain != 0u64 && cid_sbox != cid_plain
+        let sc = handlers.SecurityContextState.new()
+        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        let mgr = proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1
+        let cop = proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER
+
+        // Sandboxed (nested) client is rejected with both FDs closed.
+        let l1 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let c1 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert l1 >= 0i32 && c1 >= 0i32
+        assert sc.handle_event(inpsel_mk_req(cid_sbox, 80u64, mgr, cop, 801u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(l1),
+            wl.RawArg.fd(c1),
+        ]))
+        assert sc.listeners.is_empty()
+        assert !inpsel_fd_open(l1)
+        assert !inpsel_fd_open(c1)
+
+        // Negative listen_fd with valid close_fd: rejected and open FD closed.
+        let c2 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert c2 >= 0i32
+        assert sc.handle_event(inpsel_mk_req(cid_plain, 80u64, mgr, cop, 802u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(-1i32),
+            wl.RawArg.fd(c2),
+        ]))
+        assert sc.listeners.is_empty()
+        assert !inpsel_fd_open(c2)
+
+        // Negative close_fd with valid listen_fd: rejected and open FD closed.
+        let l3 = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert l3 >= 0i32
+        assert sc.handle_event(inpsel_mk_req(cid_plain, 80u64, mgr, cop, 803u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(l3),
+            wl.RawArg.fd(-1i32),
+        ]))
+        assert sc.listeners.is_empty()
+        assert !inpsel_fd_open(l3)
+
+        // Both negative FDs: rejected without touching state.
+        assert sc.handle_event(inpsel_mk_req(cid_plain, 80u64, mgr, cop, 804u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(-1i32),
+            wl.RawArg.fd(-1i32),
+        ]))
+        assert sc.listeners.is_empty()
+
+        VeinSys.wl_client_destroy(cid_sbox)
+        VeinSys.wl_client_destroy(cid_plain)
+        VeinSys.wl_display_destroy(disp)
+    }
+}
+
+test "security_context fails closed when client credentials are missing" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp = VeinSys.wl_display_create()
+        assert disp != 0u64
+        let sc = handlers.SecurityContextState.new()
+        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        let lfd = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        let cfd = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert lfd >= 0i32 && cfd >= 0i32
+        assert inpsel_fd_open(lfd)
+        assert inpsel_fd_open(cfd)
+        let unknown_cid = 0xDEAD_BEEFu64
+        assert sc.handle_event(inpsel_mk_req(unknown_cid, 80u64, proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 805u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(lfd),
+            wl.RawArg.fd(cfd),
+        ]))
+        assert sc.listeners.is_empty()
+        assert !inpsel_fd_open(lfd)
+        assert !inpsel_fd_open(cfd)
+        VeinSys.wl_display_destroy(disp)
+    }
+}
+
+test "security_context enforces already-set metadata and already-used after commit" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = VeinSys.wl_display_create()
+        assert disp != 0u64
+        let cid = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        assert cid != 0u64
+        let sc = handlers.SecurityContextState.new()
+        let (lfd, cfd) = inpsel_valid_sc_pair()
+        assert lfd >= 0i32 && cfd >= 0i32
+        let mgr = proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1
+        let viface = proto.IFACE_WP_SECURITY_CONTEXT_V1
+        assert sc.handle_event(inpsel_mk_req(cid, 80u64, mgr, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 806u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(lfd),
+            wl.RawArg.fd(cfd),
+        ]))
+        assert sc.listeners.len() == 1u64
+
+        assert sc.handle_event(inpsel_mk_req_str(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE, 0u64, 0u64, "org.flatpak", [wl.RawArg.empty()]))
+        assert sc.listeners[0].has_engine
+        assert sc.listeners[0].sandbox_engine == "org.flatpak"
+        assert sc.handle_event(inpsel_mk_req_str(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE, 0u64, 0u64, "org.other", [wl.RawArg.empty()]))
+        assert sc.listeners[0].sandbox_engine == "org.flatpak"
+
+        assert sc.handle_event(inpsel_mk_req_str(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID, 0u64, 0u64, "org.example.App", [wl.RawArg.empty()]))
+        assert sc.listeners[0].has_app_id
+        assert sc.listeners[0].app_id == "org.example.App"
+        assert sc.handle_event(inpsel_mk_req_str(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID, 0u64, 0u64, "org.evil.App", [wl.RawArg.empty()]))
+        assert sc.listeners[0].app_id == "org.example.App"
+
+        assert sc.handle_event(inpsel_mk_req_str(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, 0u64, 0u64, "inst-42", [wl.RawArg.empty()]))
+        assert sc.listeners[0].has_instance_id
+        assert sc.listeners[0].instance_id == "inst-42"
+        assert sc.handle_event(inpsel_mk_req_str(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, 0u64, 0u64, "inst-99", [wl.RawArg.empty()]))
+        assert sc.listeners[0].instance_id == "inst-42"
+
+        // Commit then attempted mutation/commit again is ALREADY_USED.
+        assert sc.handle_event(inpsel_mk_req(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_COMMIT, 0u64, []))
+        assert sc.listeners[0].committed
+        assert sc.pending_listeners.len() == 1u64
+        assert sc.handle_event(inpsel_mk_req_str(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID, 0u64, 0u64, "late", [wl.RawArg.empty()]))
+        assert sc.listeners[0].app_id == "org.example.App"
+        assert sc.handle_event(inpsel_mk_req_str(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE, 0u64, 0u64, "late", [wl.RawArg.empty()]))
+        assert sc.listeners[0].sandbox_engine == "org.flatpak"
+        assert sc.handle_event(inpsel_mk_req_str(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, 0u64, 0u64, "late", [wl.RawArg.empty()]))
+        assert sc.listeners[0].instance_id == "inst-42"
+        assert sc.handle_event(inpsel_mk_req(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_COMMIT, 0u64, []))
+        assert sc.pending_listeners.len() == 1u64
+
+        // Committed context destroy releases listener record but preserves pending handoff.
+        assert sc.handle_event(inpsel_mk_req(cid, 806u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY, 0u64, []))
+        assert sc.listeners.is_empty()
+        let pending = sc.drain_pending_listeners()
+        assert pending.len() == 1u64
+        assert pending[0].sandbox_engine == "org.flatpak"
+        assert pending[0].app_id == "org.example.App"
+        assert pending[0].instance_id == "inst-42"
+        VeinSys.wl_close_fd(pending[0].listen_fd)
+        VeinSys.wl_close_fd(pending[0].close_fd)
+        VeinSys.wl_client_destroy(cid)
+        VeinSys.wl_display_destroy(disp)
+    }
+}
+
+test "security_context rejects control characters in sandbox metadata" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = VeinSys.wl_display_create()
+        assert disp != 0u64
+        let cid = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        assert cid != 0u64
+        let sc = handlers.SecurityContextState.new()
+        let (lfd, cfd) = inpsel_valid_sc_pair()
+        assert lfd >= 0i32 && cfd >= 0i32
+        let mgr = proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1
+        let viface = proto.IFACE_WP_SECURITY_CONTEXT_V1
+        assert sc.handle_event(inpsel_mk_req(cid, 80u64, mgr, proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER, 807u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(lfd),
+            wl.RawArg.fd(cfd),
+        ]))
+
+        let bad_nul: Vec<u8> = []
+        bad_nul.push(0x61u8)
+        bad_nul.push(0x00u8)
+        bad_nul.push(0x62u8)
+        assert sc.handle_event(inpsel_mk_req_payload(cid, 807u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE, move bad_nul))
+        assert !sc.listeners[0].has_engine
+
+        let bad_esc: Vec<u8> = []
+        bad_esc.push(0x61u8)
+        bad_esc.push(0x1bu8)
+        assert sc.handle_event(inpsel_mk_req_payload(cid, 807u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID, move bad_esc))
+        assert !sc.listeners[0].has_app_id
+
+        let bad_nl: Vec<u8> = []
+        bad_nl.push(0x61u8)
+        bad_nl.push(0x0au8)
+        assert sc.handle_event(inpsel_mk_req_payload(cid, 807u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, move bad_nl))
+        assert !sc.listeners[0].has_instance_id
+
+        let bad_del: Vec<u8> = []
+        bad_del.push(0x7fu8)
+        assert sc.handle_event(inpsel_mk_req_payload(cid, 807u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, move bad_del))
+        assert !sc.listeners[0].has_instance_id
+
+        // Clean metadata retries are accepted afterwards.
+        assert sc.handle_event(inpsel_mk_req_str(cid, 807u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE, 0u64, 0u64, "bubblewrap", [wl.RawArg.empty()]))
+        assert sc.listeners[0].has_engine
+        assert sc.listeners[0].sandbox_engine == "bubblewrap"
+        assert sc.handle_event(inpsel_mk_req_str(cid, 807u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID, 0u64, 0u64, "org.example.App", [wl.RawArg.empty()]))
+        assert sc.listeners[0].has_app_id
+        assert sc.handle_event(inpsel_mk_req_str(cid, 807u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, 0u64, 0u64, "inst-1", [wl.RawArg.empty()]))
+        assert sc.listeners[0].has_instance_id
+
+        sc.on_client_disconnect(cid)
+        assert sc.listeners.is_empty()
+        assert !inpsel_sock_fd_open(lfd)
+        assert !inpsel_sock_fd_open(cfd)
+        VeinSys.wl_client_destroy(cid)
+        VeinSys.wl_display_destroy(disp)
+    }
+}
+
+test "security_context rejects duplicate listen-close fds and caps listeners per client" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = VeinSys.wl_display_create()
+        assert disp != 0u64
+        let c1 = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        let c2 = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        assert c1 != 0u64 && c2 != 0u64 && c1 != c2
+        let sc = handlers.SecurityContextState.new()
+        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        let mgr = proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1
+        let cop = proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER
+
+        // Duplicate listen_fd == close_fd is rejected and the FD is closed once.
+        let dupfd = VeinSys.wl_create_memfd_with_bytes(b, std.ffi.CSize.from_u64(4u64))
+        assert dupfd >= 0i32
+        assert sc.handle_event(inpsel_mk_req(c1, 90u64, mgr, cop, 900u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(dupfd),
+            wl.RawArg.fd(dupfd),
+        ]))
+        assert sc.listeners.is_empty()
+        assert !inpsel_fd_open(dupfd)
+
+        // Client c1 may create at most 16 uncommitted listeners.
+        for i in 0..16u64 {
+            let (lfd, cfd) = inpsel_valid_sc_pair()
+            assert lfd >= 0i32 && cfd >= 0i32 && lfd != cfd
+            let obj_id = 1000u64 + i
+            assert sc.handle_event(inpsel_mk_req(c1, 90u64, mgr, cop, obj_id, [
+                wl.RawArg.empty(),
+                wl.RawArg.fd(lfd),
+                wl.RawArg.fd(cfd),
+            ]))
+        }
+        assert sc.listeners.len() == 16u64
+        assert inpsel_sc_listener_count(sc, c1) == 16u64
+
+        // The 17th listener is refused and its FDs are closed.
+        let (xlfd, xcfd) = inpsel_valid_sc_pair()
+        assert xlfd >= 0i32 && xcfd >= 0i32
+        assert sc.handle_event(inpsel_mk_req(c1, 90u64, mgr, cop, 1999u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(xlfd),
+            wl.RawArg.fd(xcfd),
+        ]))
+        assert sc.listeners.len() == 16u64
+        assert !inpsel_sock_fd_open(xlfd)
+        assert !inpsel_sock_fd_open(xcfd)
+
+        // Cap is per-client: c2 is unaffected.
+        let (ylfd, ycfd) = inpsel_valid_sc_pair()
+        assert sc.handle_event(inpsel_mk_req(c2, 91u64, mgr, cop, 2000u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(ylfd),
+            wl.RawArg.fd(ycfd),
+        ]))
+        assert sc.listeners.len() == 17u64
+        assert inpsel_sc_listener_count(sc, c2) == 1u64
+
+        // Disconnect closes all uncommitted FDs and drops each client's listeners.
+        assert !sc.handle_event(inpsel_mk_disconnect(c1))
+        assert sc.listeners.len() == 1u64
+        assert inpsel_sc_listener_count(sc, c2) == 1u64
+        assert !sc.handle_event(inpsel_mk_disconnect(c2))
+        assert sc.listeners.is_empty()
+
+        VeinSys.wl_client_destroy(c1)
+        VeinSys.wl_client_destroy(c2)
+        VeinSys.wl_display_destroy(disp)
+    }
+}
+
+test "security_context closes uncommitted fds and hands off committed listeners" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = VeinSys.wl_display_create()
+        assert disp != 0u64
+        let cid1 = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        let cid2 = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        assert cid1 != 0u64 && cid2 != 0u64 && cid1 != cid2
+        let sc = handlers.SecurityContextState.new()
+        let b: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        let mgr = proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1
+        let cop = proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER
+        let viface = proto.IFACE_WP_SECURITY_CONTEXT_V1
+
+        // Uncommitted context destroy closes both FDs immediately.
+        let (lfd1, cfd1) = inpsel_valid_sc_pair()
+        assert lfd1 >= 0i32 && cfd1 >= 0i32
+        assert sc.handle_event(inpsel_mk_req(cid1, 90u64, mgr, cop, 801u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(lfd1),
+            wl.RawArg.fd(cfd1),
+        ]))
+        assert sc.listeners.len() == 1u64
+        assert inpsel_sock_fd_open(lfd1)
+        assert inpsel_sock_fd_open(cfd1)
+        assert sc.handle_event(inpsel_mk_req(cid1, 801u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY, 0u64, []))
+        assert sc.listeners.is_empty()
+        assert !inpsel_sock_fd_open(lfd1)
+        assert !inpsel_sock_fd_open(cfd1)
+
+        // Uncommitted context disconnect closes both FDs immediately.
+        let (lfd2, cfd2) = inpsel_valid_sc_pair()
+        assert lfd2 >= 0i32 && cfd2 >= 0i32
+        assert sc.handle_event(inpsel_mk_req(cid2, 90u64, mgr, cop, 802u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(lfd2),
+            wl.RawArg.fd(cfd2),
+        ]))
+        assert inpsel_sock_fd_open(lfd2)
+        assert inpsel_sock_fd_open(cfd2)
+        assert !sc.handle_event(inpsel_mk_disconnect(cid2))
+        assert sc.listeners.is_empty()
+        assert !inpsel_sock_fd_open(lfd2)
+        assert !inpsel_sock_fd_open(cfd2)
+
+        // Committed listener survives destroy and is handed off intact via drain_pending_listeners.
+        let (lfd3, cfd3) = inpsel_valid_sc_pair()
+        assert lfd3 >= 0i32 && cfd3 >= 0i32
+        assert sc.handle_event(inpsel_mk_req(cid1, 90u64, mgr, cop, 803u64, [
+            wl.RawArg.empty(),
+            wl.RawArg.fd(lfd3),
+            wl.RawArg.fd(cfd3),
+        ]))
+        assert sc.handle_event(inpsel_mk_req_str(cid1, 803u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE, 0u64, 0u64, "org.flatpak", [wl.RawArg.empty()]))
+        assert sc.handle_event(inpsel_mk_req_str(cid1, 803u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID, 0u64, 0u64, "org.example.App", [wl.RawArg.empty()]))
+        assert sc.handle_event(inpsel_mk_req_str(cid1, 803u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID, 0u64, 0u64, "inst-42", [wl.RawArg.empty()]))
+        assert sc.handle_event(inpsel_mk_req(cid1, 803u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_COMMIT, 0u64, []))
+        assert sc.handle_event(inpsel_mk_req(cid1, 803u64, viface, proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY, 0u64, []))
+        assert sc.listeners.is_empty()
+        assert inpsel_sock_fd_open(lfd3)
+        assert inpsel_sock_fd_open(cfd3)
+        let pending = sc.drain_pending_listeners()
+        assert pending.len() == 1u64
+        assert pending[0].listen_fd == lfd3
+        assert pending[0].close_fd == cfd3
+        assert pending[0].sandbox_engine == "org.flatpak"
+        assert pending[0].app_id == "org.example.App"
+        assert pending[0].instance_id == "inst-42"
+        assert sc.drain_pending_listeners().is_empty()
+        assert inpsel_sock_fd_open(lfd3)
+        assert inpsel_sock_fd_open(cfd3)
+        VeinSys.wl_close_fd(pending[0].listen_fd)
+        VeinSys.wl_close_fd(pending[0].close_fd)
+
+        VeinSys.wl_client_destroy(cid1)
+        VeinSys.wl_client_destroy(cid2)
+        VeinSys.wl_display_destroy(disp)
+    }
+}
+
+test "security_context tag_accepted_client marks clients CAP_SANDBOXED" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp = VeinSys.wl_display_create()
+        assert disp != 0u64
+        let c1 = inpsel_make_client(disp, wl.CAP_DEFAULT)
+        let c2 = inpsel_make_client(disp, wl.CAP_DEFAULT | wl.CAP_XWAYLAND)
+        assert c1 != 0u64 && c2 != 0u64 && c1 != c2
+        if wl.client_creds(c2) is .Some(creds) {
+            assert (creds.cap_mask & wl.CAP_XWAYLAND) != 0u32
+            assert (creds.cap_mask & wl.CAP_SANDBOXED) == 0u32
+        } else {
+            assert false
+        }
+
+        handlers.SecurityContextState.tag_accepted_client(c1)
+        handlers.SecurityContextState.tag_accepted_client(c2)
+        let unknown = 0xDEAD_BEEFu64
+        handlers.SecurityContextState.tag_accepted_client(unknown)
+
+        if wl.client_creds(c1) is .Some(creds) {
+            assert (creds.cap_mask & wl.CAP_SANDBOXED) != 0u32
+            assert (creds.cap_mask & wl.CAP_DEFAULT) != 0u32
+        } else {
+            assert false
+        }
+        if wl.client_creds(c2) is .Some(creds) {
+            assert (creds.cap_mask & wl.CAP_SANDBOXED) != 0u32
+            assert (creds.cap_mask & wl.CAP_XWAYLAND) != 0u32
+        } else {
+            assert false
+        }
+        assert wl.client_creds(unknown).is_none()
+
+        VeinSys.wl_client_destroy(c1)
+        VeinSys.wl_client_destroy(c2)
+        VeinSys.wl_display_destroy(disp)
     }
 }

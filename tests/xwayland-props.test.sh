@@ -22,7 +22,7 @@
 # without X11 and this is not the test to make it a requirement.
 #
 #   tests/xwayland-props.test.sh build/viewport
-set -u
+set -uo pipefail
 
 viewport=${1:-build/viewport}
 
@@ -71,14 +71,19 @@ if ! command -v Xwayland >/dev/null 2>&1; then
 fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 client_pid=
 subscriber_pid=
 # Set once the write end of the client's cue FIFO is open; the trap reads it.
 client_in_open=
+cleanup_done=
 
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	# The client blocks on its stdin for the retitle cue, so closing the write
 	# end (only if it is open: `exec 3>&- 2>/dev/null` would leave this
 	# shell's stderr on /dev/null) is what lets a client that is still waiting
@@ -93,7 +98,7 @@ cleanup() {
 	wait 2>/dev/null
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # A private runtime dir: this starts its own compositor and must not join,
 # or be joined to, the one the developer is sitting in — and a private config
@@ -172,6 +177,27 @@ check() {
 	fi
 }
 
+# `msg -t subscribe` prints nothing until the first event arrives, so the
+# only sign it is attached is its own open control socket. Bounded wait
+# rather than a fixed sleep: a loaded machine can take longer to connect.
+await_subscriber() {
+	local pid=$1
+	for _ in $(seq 1 100); do
+		if ls -l "/proc/$pid/fd" 2>/dev/null | grep 'socket:\[' >/dev/null; then
+			return 0
+		fi
+		# Exited children stay visible to kill -0 as zombies; /proc/stat's
+		# state field is what distinguishes a dead subscriber.
+		if [ ! -r "/proc/$pid/stat" ]; then
+			return 1
+		fi
+		state=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1)
+		[ "$state" = Z ] && return 1
+		sleep 0.05
+	done
+	return 1
+}
+
 # The window, announced with the title it had at map. Its stdin is a FIFO the
 # test writes one cue into, rather than the client guessing how long the
 # subscriber below takes to attach.
@@ -217,7 +243,11 @@ echo "ok: the window is up as view $id, \"Before Retitle\""
 "$viewport" msg --socket "$socket" --timeout 0 -t subscribe view.props \
 	>"$sub" 2>&1 &
 subscriber_pid=$!
-sleep 0.3
+if ! await_subscriber "$subscriber_pid"; then
+	echo "FAIL: the view.props subscriber never attached" >&2
+	cat "$sub" >&2
+	exit 1
+fi
 
 # The cue the client waits for, sent only now that the subscriber is attached:
 # a client that retitled on its own schedule sent the change before there was
@@ -239,7 +269,8 @@ done
 # facts of the same line rather than one line-shaped pattern.
 got=
 for _ in $(seq 1 100); do
-	if grep '"After Retitle"' "$sub" 2>/dev/null | grep -q '"type":"view.props"'; then
+	if awk 'index($0, "\"After Retitle\"") && index($0, "\"type\":\"view.props\"") { seen = 1 } END { exit !seen }' \
+		"$sub" 2>/dev/null; then
 		got=yes
 		break
 	fi
@@ -250,9 +281,14 @@ check "a retitle arrives as view.props with the new title" "${got:-no}"
 
 # The same line must name the window: a props event about some other view
 # would satisfy a grep for the title alone.
-line=$(grep '"After Retitle"' "$sub" 2>/dev/null | grep '"type":"view.props"' | head -1)
-check "and it names the window it belongs to" \
-	"$(printf '%s' "$line" | grep -q "\"id\":$id" && echo yes || echo no)"
+line=$(awk 'index($0, "\"After Retitle\"") && index($0, "\"type\":\"view.props\"") { print; exit }' \
+	"$sub" 2>/dev/null)
+if [[ "$line" == *"\"id\":$id"* ]]; then
+	id_named=yes
+else
+	id_named=no
+fi
+check "and it names the window it belongs to" "$id_named"
 
 if [ "$status" -ne 0 ]; then
 	echo "--- subscriber ---" >&2
@@ -264,5 +300,7 @@ if [ "$status" -ne 0 ]; then
 fi
 
 kill "$client_pid" 2>/dev/null
+wait "$client_pid" 2>/dev/null
+client_pid=
 
 exit "$status"

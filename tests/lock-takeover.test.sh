@@ -21,15 +21,24 @@ set -uo pipefail
 VIEWPORT=${1:?usage: lock-takeover.test.sh VIEWPORT LOCK_CLIENT}
 LOCK_CLIENT=${2:?}
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 2
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 HOLD_PID=
 SUB_PID=
+CLEANUP_DONE=
 
 cleanup() {
-	[ -n "$HOLD_PID" ] && kill "$HOLD_PID" 2>/dev/null
-	[ -n "$SUB_PID" ] && kill "$SUB_PID" 2>/dev/null
+	[ -n "$CLEANUP_DONE" ] && return
+	CLEANUP_DONE=1
+	if [ -n "$HOLD_PID" ]; then
+		kill "$HOLD_PID" 2>/dev/null
+		wait "$HOLD_PID" 2>/dev/null
+	fi
+	if [ -n "$SUB_PID" ]; then
+		kill "$SUB_PID" 2>/dev/null
+		wait "$SUB_PID" 2>/dev/null
+	fi
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
 		kill -TERM "$COMPOSITOR_PID" 2>/dev/null
 		# By pid, never by name: this runs on developer machines where the
@@ -40,9 +49,12 @@ cleanup() {
 		done
 		kill -KILL "$COMPOSITOR_PID" 2>/dev/null
 	fi
+	if [ -n "$COMPOSITOR_PID" ]; then
+		wait "$COMPOSITOR_PID" 2>/dev/null
+	fi
 	rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # Its own compositor, not the developer's session. See lock.test.sh.
 unset WAYLAND_DISPLAY
@@ -87,6 +99,20 @@ export WAYLAND_DISPLAY
 echo "ok   the compositor is up on $WAYLAND_DISPLAY"
 
 status=0
+
+# Wait (bounded) for the compositor's dead-locker log line to have been said
+# at least $1 times. It is written when the compositor clears the dropped
+# locked client's surfaces, which is the condition the takeover needs.
+wait_locker_exits() {
+	local want=$1 n _
+	for _ in $(seq 100); do
+		n=$(grep -c "session lock client exited without unlocking; session stays locked" "$LOG" 2>/dev/null || true)
+		[ "${n:-0}" -ge "$want" ] && return 0
+		kill -0 "$COMPOSITOR_PID" 2>/dev/null || return 1
+		sleep 0.1
+	done
+	return 1
+}
 
 # A locker that locks and draws, and stays.
 "$LOCK_CLIENT" hold >"$WORK/hold.log" 2>&1 &
@@ -157,7 +183,14 @@ wait "$HOLD_PID" 2>/dev/null
 HOLD_PID=
 # Long enough for the compositor to see the connection drop; its surfaces are
 # what the decision reads, and they die with the client rather than on a timer.
-sleep 1
+# The log line saying the session stays locked is the proof it saw the drop,
+# so wait for that line instead of sleeping a fixed second.
+locker_exits=$(grep -c "session lock client exited without unlocking; session stays locked" "$LOG" 2>/dev/null || true)
+wait_locker_exits "$(( ${locker_exits:-0} + 1 ))" || {
+	echo "FAIL the compositor never noticed the first locker die"
+	sed -n '1,60p' "$LOG"
+	status=1
+}
 
 if "$LOCK_CLIENT" unlock >"$WORK/takeover.log" 2>&1; then
 	echo "ok   a locker may take over once the first one is gone"
@@ -200,15 +233,41 @@ fi
 
 # The event is watched for from before the query, so an announcement cannot
 # slip past between the query and the first read.
-"$VIEWPORT" msg --socket "$SOCKET" --timeout 0 -t subscribe session.lock \
-	>"$WORK/f1-sub.jsonl" 2>&1 &
+"$VIEWPORT" msg --socket "$SOCKET" --timeout 0 -t subscribe \
+	session.lock shell.command >"$WORK/f1-sub.jsonl" 2>&1 &
 SUB_PID=$!
-sleep 0.5
+# `msg subscribe` has no ready message: the only proof it is attached is an
+# event reaching its output. A benign shell.command is broadcast to every
+# subscriber and is allowed while locked (unlike shell.focus), so send it
+# until the subscriber prints it; only then is the query below meaningful.
+attached=
+for _ in $(seq 100); do
+	"$VIEWPORT" msg --socket "$SOCKET" --raw \
+		'{"type":"shell.command","command":"attach-probe","args":[]}' \
+		>/dev/null 2>&1
+	if grep -q '"type":"shell.command"' "$WORK/f1-sub.jsonl" 2>/dev/null; then
+		attached=yes
+		break
+	fi
+	kill -0 "$SUB_PID" 2>/dev/null || break
+	sleep 0.1
+done
+if [ -z "$attached" ]; then
+	echo "FAIL the session.lock subscriber never attached"
+	cat "$WORK/f1-sub.jsonl"
+	status=1
+fi
 
 "$VIEWPORT" msg --socket "$SOCKET" -t session.query >/dev/null 2>&1
-sleep 0.5
+# The query's reply is synchronous; poll the subscriber's output bounded for
+# a session.lock it must not have broadcast, instead of sleeping 0.5.
+for _ in $(seq 10); do
+	grep -q '"type":"session.lock"' "$WORK/f1-sub.jsonl" 2>/dev/null && break
+	sleep 0.05
+done
 kill "$SUB_PID" 2>/dev/null
 wait "$SUB_PID" 2>/dev/null
+SUB_PID=
 
 if grep -q '"type":"session.lock"' "$WORK/f1-sub.jsonl"; then
 	echo "FAIL an external lock was announced as the shell's own"

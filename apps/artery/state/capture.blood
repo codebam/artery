@@ -3,8 +3,9 @@ namespace artery.state.capture
 
 pub const CAPTURE_QUEUE_TIMEOUT_MS: u64 = 10_000
 pub const MAX_SCREENSHOT_ENCODERS: u64 = 4
+pub const MAX_PENDING_CAPTURES: u64 = 32
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name, std.FromName)
 pub enum HitTargetKind {
     LockSurface
     LayerOverlay
@@ -52,17 +53,26 @@ pub fn surface_under(
     layers: [artery.state.render_frame.LayerSurfaceItem],
     overlays: [artery.state.render_frame.ShellOverlayRect],
     views: [artery.state.views.View],
-    stack_order: [u32]
+    stack_order: [u32],
+    output_name: str = ""
 ) -> HitResult {
     if locked {
-        return HitResult { kind: .LockSurface, id: lock_surface_id ?? 0, local_x: px, local_y: py }
+        if lock_surface_id is .Some(sid) {
+            return HitResult { kind: .LockSurface, id: sid, local_x: px, local_y: py }
+        }
+        // Fail closed while locked with no mapped lock surface: never fall through to other targets or id 0.
+        return HitResult { kind: .None, local_x: px, local_y: py }
     }
 
     // Overlay (3) then Top (2) layers.
     for target_level in [3u8, 2u8] {
         for i in 0..layers.len() {
             let l = layers[layers.len() - 1 - i]
-            if l.mapped && l.level == target_level && point_in_rect(px, py, l.rect) {
+            if l.mapped
+                && l.level == target_level
+                && (output_name.is_empty() || l.output_name == output_name)
+                && point_in_rect(px, py, l.rect)
+            {
                 return HitResult {
                     kind: if target_level == 3 { .LayerOverlay } else { .LayerTop },
                     id: l.surface_id,
@@ -73,9 +83,12 @@ pub fn surface_under(
         }
     }
 
-    // Shell overlay rects intercept pointer events when present.
+    // Shell overlay rects intercept pointer events when present, except passthrough rects.
     for i in 0..overlays.len() {
         let ov = overlays[i]
+        if ov.passthrough {
+            continue
+        }
         if point_in_rect(px, py, ov.rect) {
             return HitResult {
                 kind: .ShellOverlay,
@@ -86,32 +99,41 @@ pub fn surface_under(
         }
     }
 
-    // Views top-to-bottom in stacking order.
+    // Views top-to-bottom in stacking order. Single-pass id -> index lookup keeps hit-testing O(stack + views).
+    let view_index: Map<u32, u64> = Map.new()
+    for v_idx in 0..views.len() {
+        let vid = views[v_idx].id
+        if !view_index.contains(vid) {
+            view_index.insert(vid, v_idx)
+        }
+    }
     for i in 0..stack_order.len() {
         let vid = stack_order[stack_order.len() - 1 - i]
-        for j in 0..views.len() {
-            let v = views[j]
-            if v.id != vid || !v.mapped || !v.placed || !v.visible || v.minimized {
-                continue
-            }
-            let (ux, uy) = unscale_about(px, py, v.box_rect.x.to_f64(), v.box_rect.y.to_f64(), v.scale)
-            let hit_rect = match v.clip {
-                .Some(c) => {
-                    if artery.state.views.clip_covers(c, v.box_rect) {
-                        v.box_rect
-                    } else {
-                        v.box_rect.intersection(c) ?? artery.state.views.Rect {}
-                    }
+        let j = match view_index.lookup(vid) {
+            .Some(k) => k,
+            .None => continue,
+        }
+        let v = views[j]
+        if !v.mapped || !v.placed || !v.visible || v.minimized {
+            continue
+        }
+        let (ux, uy) = unscale_about(px, py, v.box_rect.x.to_f64(), v.box_rect.y.to_f64(), v.scale)
+        let hit_rect = match v.clip {
+            .Some(c) => {
+                if artery.state.views.clip_covers(c, v.box_rect) {
+                    v.box_rect
+                } else {
+                    v.box_rect.intersection(c) ?? artery.state.views.Rect {}
                 }
-                .None => v.box_rect,
             }
-            if point_in_rect(ux, uy, hit_rect) {
-                return HitResult {
-                    kind: .View,
-                    id: v.id.to_u64(),
-                    local_x: ux - v.box_rect.x.to_f64(),
-                    local_y: uy - v.box_rect.y.to_f64(),
-                }
+            .None => v.box_rect,
+        }
+        if point_in_rect(ux, uy, hit_rect) {
+            return HitResult {
+                kind: .View,
+                id: v.id.to_u64(),
+                local_x: ux - v.box_rect.x.to_f64(),
+                local_y: uy - v.box_rect.y.to_f64(),
             }
         }
     }
@@ -120,7 +142,11 @@ pub fn surface_under(
     for target_level in [1u8, 0u8] {
         for i in 0..layers.len() {
             let l = layers[layers.len() - 1 - i]
-            if l.mapped && l.level == target_level && point_in_rect(px, py, l.rect) {
+            if l.mapped
+                && l.level == target_level
+                && (output_name.is_empty() || l.output_name == output_name)
+                && point_in_rect(px, py, l.rect)
+            {
                 return HitResult {
                     kind: if target_level == 1 { .LayerBottom } else { .LayerBackground },
                     id: l.surface_id,
@@ -134,7 +160,7 @@ pub fn surface_under(
     HitResult { kind: .ShellBackdrop, id: 0, local_x: px, local_y: py }
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name, std.FromName)
 pub enum CaptureKind {
     Screencopy
     ImageCopyCapture
@@ -174,6 +200,12 @@ pub fn CaptureQueue.new() -> CaptureQueue {
 
 pub fn CaptureQueue.enqueue(mut r#self: CaptureQueue, kind: CaptureKind, output_name: str, r#region: artery.state.views.Rect, now_ms: u64, locked: bool) -> Option<u64> {
     if locked {
+        return .None
+    }
+    if r#self.live_encoders >= MAX_SCREENSHOT_ENCODERS {
+        return .None
+    }
+    if r#self.pending.len() >= MAX_PENDING_CAPTURES {
         return .None
     }
     let id = r#self.next_id

@@ -1,0 +1,275 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+///
+/// Security regression tests for `artery_mcp` socket resolution and validation.
+/// Covers rejection of symlink sockets, world-readable (0644) sockets, wrong-UID
+/// sockets, mismatched peer executables, and WAYLAND_DISPLAY traversal (`/` or `..`).
+namespace artery.tests;
+
+/// Minimal `std.sys.Env` layer returning controlled `XDG_RUNTIME_DIR` / `WAYLAND_DISPLAY`
+/// values and no explicit socket overrides, so resolution exercises the XDG/Wayland path.
+priv layer McpMockEnv(runtime: str, display: str): std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        if name == "XDG_RUNTIME_DIR" {
+            return .Some(runtime.clone())
+        }
+        if name == "WAYLAND_DISPLAY" {
+            return .Some(display.clone())
+        }
+        .None
+    }
+
+    fn var_bytes(_name: str) -> std.Option<std.bytes.Bytes> {
+        .None
+    }
+
+    fn vars_bytes() -> std.Vec<std.sys.EnvEntryBytes> {
+        let entries: Vec<std.sys.EnvEntryBytes> = []
+        entries
+    }
+
+    fn arg(_i: u64) -> std.Option<str> {
+        .None
+    }
+
+    fn arg0_bytes() -> std.Option<std.bytes.Bytes> {
+        .None
+    }
+
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> {
+        .None
+    }
+
+    fn hostname() -> str {
+        "artery-sec-mcp-test"
+    }
+}
+
+priv fn sec_mcp_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, artery.sys.ArterySys } {
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let path = "/tmp/artery-sec-mcp-$tag-$pid-$now"
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => () }
+    // `artery_sys_unix_listen` refuses to bind inside a parent directory that is
+    // not a private 0700 dir owned by our euid, so create it accordingly.
+    assert artery.sys.ensure_private_dir_0700(path.clone())
+    path
+}
+
+priv fn sec_mcp_remove_dir(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => () }
+}
+
+test "sec_mcp_rejects_wayland_display_traversal" {
+    // Pure predicate rejects traversal and control bytes, accepts plain names.
+    assert !artery.mcp.valid_wayland_display("../evil")
+    assert !artery.mcp.valid_wayland_display("foo/bar")
+    assert !artery.mcp.valid_wayland_display("/tmp/wayland-1")
+    assert !artery.mcp.valid_wayland_display("..")
+    assert !artery.mcp.valid_wayland_display("a/../b")
+    assert !artery.mcp.valid_wayland_display("bad\0name")
+    assert !artery.mcp.valid_wayland_display("")
+    assert artery.mcp.valid_wayland_display("wayland-1")
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        artery.sys.ArterySys,
+    } {
+        let base = sec_mcp_temp_dir("wayland")
+        defer sec_mcp_remove_dir(base.clone())
+
+        let bad_displays: [str; 5] = ["../evil", "foo/bar", "/tmp/wayland-1", "..", "a/../b"]
+        for i in 0..bad_displays.len() {
+            let disp = bad_displays[i]
+            provide { McpMockEnv(base.clone(), disp.clone()) } {
+                match artery.mcp.resolve_socket_path(.None) {
+                    .Err(msg) => assert msg.contains("WAYLAND_DISPLAY"),
+                    .Ok(path) => {
+                        let _ = path
+                        assert false
+                    }
+                }
+            }
+        }
+
+        // A plain display name still resolves to the viewport socket path.
+        provide { McpMockEnv(base.clone(), "wayland-7") } {
+            let expected = std.path.join(base, "viewport-wayland-7.sock")
+            assert artery.mcp.resolve_socket_path(.None) == .Ok(expected)
+        }
+    }
+}
+
+test "sec_mcp_rejects_symlink_sockets" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Unix.Live,
+        artery.sys.ArterySys,
+    } {
+        let base = sec_mcp_temp_dir("symlink")
+        defer sec_mcp_remove_dir(base.clone())
+
+        let real = std.path.join(base, "real.sock")
+        let fd = std.sys.Unix.listen_with_mode(real.clone(), 8, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+
+        // Sanity: the real 0600 socket is accepted by both validation and resolution.
+        assert artery.mcp.validate_socket(real.clone()) is .Ok(_)
+        provide { McpMockEnv(base.clone(), "wayland-real") } {
+            assert artery.mcp.resolve_socket_path(.Some(real.clone())) == .Ok(real.clone())
+        }
+
+        // Symlink to a valid socket must be rejected via non-following lstat.
+        let link = std.path.join(base, "link.sock")
+        std.sys.Fs.symlink(real.clone(), link.clone())?
+        assert artery.mcp.validate_socket(link.clone()) is .Err(_)
+        provide { McpMockEnv(base.clone(), "wayland-unused") } {
+            match artery.mcp.resolve_socket_path(.Some(link.clone())) {
+                .Err(msg) => assert msg.contains("symlink"),
+                .Ok(path) => {
+                    let _ = path
+                    assert false
+                }
+            }
+        }
+
+        // A symlink `viewport-*.sock` candidate in XDG_RUNTIME_DIR is rejected too.
+        let vp_link = std.path.join(base, "viewport-wayland-symlink.sock")
+        std.sys.Fs.symlink(real.clone(), vp_link.clone())?
+        provide { McpMockEnv(base.clone(), "wayland-symlink") } {
+            match artery.mcp.resolve_socket_path(.None) {
+                .Err(msg) => assert msg.contains("symlink"),
+                .Ok(path) => {
+                    let _ = path
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "sec_mcp_rejects_world_readable_socket" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Unix.Live,
+        artery.sys.ArterySys,
+    } {
+        let base = sec_mcp_temp_dir("mode")
+        defer sec_mcp_remove_dir(base.clone())
+
+        // Create a real AF_UNIX socket with world-readable 0644 mode.
+        let readable = std.path.join(base, "world-readable.sock")
+        let fd644 = std.sys.Unix.listen_with_mode(readable.clone(), 8, 0o644u32)?
+        defer std.sys.Fs.close_quiet(move fd644)
+
+        let st = std.sys.Fs.lstat(readable.clone())?
+        assert (st.mode.to_u32() & 0o777u32) == 0o644u32
+        assert artery.mcp.validate_socket(readable.clone()) is .Err(_)
+        provide { McpMockEnv(base.clone(), "wayland-unused") } {
+            match artery.mcp.resolve_socket_path(.Some(readable.clone())) {
+                .Err(msg) => assert msg.contains("0600"),
+                .Ok(path) => {
+                    let _ = path
+                    assert false
+                }
+            }
+        }
+
+        // XDG candidate with 0644 is rejected by fallback resolution as well.
+        let vp_readable = std.path.join(base, "viewport-wayland-readable.sock")
+        let fd644b = std.sys.Unix.listen_with_mode(vp_readable.clone(), 8, 0o644u32)?
+        defer std.sys.Fs.close_quiet(move fd644b)
+        provide { McpMockEnv(base.clone(), "wayland-readable") } {
+            match artery.mcp.resolve_socket_path(.None) {
+                .Err(msg) => assert msg.contains("0600"),
+                .Ok(path) => {
+                    let _ = path
+                    assert false
+                }
+            }
+        }
+
+        // Positive control: an exact 0600 socket resolves successfully.
+        let good = std.path.join(base, "viewport-wayland-good.sock")
+        let fd600 = std.sys.Unix.listen_with_mode(good.clone(), 8, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd600)
+        assert artery.mcp.validate_socket(good.clone()) is .Ok(_)
+        provide { McpMockEnv(base.clone(), "wayland-good") } {
+            assert artery.mcp.resolve_socket_path(.None) == .Ok(good.clone())
+        }
+    }
+}
+
+test "sec_mcp_rejects_wrong_uid_socket" {
+    // Pure owner/mode predicate: owner UID must match the caller's effective UID,
+    // mode must be exact 0600 on an AF_UNIX socket entry.
+    assert artery.mcp.socket_owner_and_mode_ok(1000u32, 0o140600u32, 1000u32)
+    assert !artery.mcp.socket_owner_and_mode_ok(1001u32, 0o140600u32, 1000u32)
+    assert !artery.mcp.socket_owner_and_mode_ok(0u32, 0o140600u32, 1000u32)
+    assert !artery.mcp.socket_owner_and_mode_ok(1000u32, 0o140644u32, 1000u32)
+    assert !artery.mcp.socket_owner_and_mode_ok(1000u32, 0o140700u32, 1000u32)
+    assert !artery.mcp.socket_owner_and_mode_ok(1000u32, 0o100600u32, 1000u32)
+
+    let euid_opt = std.os.current_euid()
+    if euid_opt is .Some(euid) {
+        assert artery.mcp.socket_owner_and_mode_ok(euid, 0o140600u32, euid)
+        let other = if euid == 4294967295u32 { 0u32 } else { euid + 1u32 }
+        assert !artery.mcp.socket_owner_and_mode_ok(other, 0o140600u32, euid)
+    }
+}
+
+test "sec_mcp_rejects_mismatched_peer_executable" {
+    // Pure peer-exe comparison rejects any non-matching or empty peer path.
+    assert artery.mcp.peer_executable_matches("/usr/bin/artery", "/usr/bin/artery")
+    assert !artery.mcp.peer_executable_matches("/bin/cat", "/usr/bin/artery")
+    assert !artery.mcp.peer_executable_matches("", "/usr/bin/artery")
+    assert artery.mcp.authenticate_peer_exe("/bin/cat", "/usr/bin/artery") is .Err(_)
+    assert artery.mcp.authenticate_peer_exe("/usr/bin/artery", "/usr/bin/artery") is .Ok(_)
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        artery.sys.ArterySys,
+    } {
+        let base = sec_mcp_temp_dir("peer")
+        defer sec_mcp_remove_dir(base.clone())
+
+        let sock = std.path.join(base, "peer.sock")
+        // Bind directly at the final pathname with artery_sys_unix_listen (0600),
+        // matching how the compositor publishes its control socket, so /proc/net/unix
+        // records the same address the peer-authentication helpers query.
+        let fd = provide { std.mem.Arena } {
+            let cp = std.ffi.CStr.from_str(sock.clone()) catch {
+                std.Malformed { .. } => return
+            }
+            artery.sys.ArterySys.unix_listen(cp, 8, 1)
+        }
+        if fd < 0 {
+            assert false
+        }
+        defer { let _ = artery.sys.ArterySys.fd_close(fd) }
+
+        let self_exe = std.sys.Fs.read_link("/proc/self/exe")?
+        assert artery.mcp.verify_socket_peer(sock.clone(), self_exe.clone()) is .Ok(_)
+        assert artery.mcp.verify_socket_peer_uid(sock.clone()) is .Ok(_)
+        assert artery.mcp.authenticate_socket_peer(sock.clone()) is .Ok(_)
+
+        // The listening process is this test binary, so a different expected
+        // executable must be rejected before any protocol exchange.
+        match artery.mcp.verify_socket_peer(sock.clone(), "/bin/cat") {
+            .Err(msg) => assert msg.contains("does not match expected"),
+            .Ok(_) => assert false
+        }
+
+        // Valid socket metadata still resolves via explicit path.
+        provide { McpMockEnv(base.clone(), "wayland-peer") } {
+            assert artery.mcp.resolve_socket_path(.Some(sock.clone())) == .Ok(sock.clone())
+        }
+    }
+}

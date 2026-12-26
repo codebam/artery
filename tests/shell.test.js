@@ -2,8 +2,8 @@
  *
  * Shell logic tests, without a browser.
  *
- * The shell is the layout engine: the tiling tree, tabs, the scrolling strip
- * and which windows end up on screen all live in shell.js, and none of it is
+ * The shell is the layout engine: the scrolling column strip, floating
+ * windows and which windows end up on screen all live here, and none of it is
  * reachable from the compositor's own tests. Running it under a headless
  * compositor does not help either — the web view renders, but nothing drives
  * the layout, so a broken tree looks exactly like a working one.
@@ -11,8 +11,8 @@
  * So the DOM is stubbed just far enough to run the real shell unmodified. This
  * is not a rendering engine: getBoundingClientRect returns fixed numbers and
  * the pixel results mean nothing. What it does check is structure — that four
- * windows make four columns, that consume and expel are inverses, that a
- * tabbed container shows exactly one window and it is the focused one.
+ * windows make four columns, that consume and expel are inverses, and that
+ * floating windows keep their rects.
  *
  * The last section runs shell.css against the elements the shell just built,
  * through the cascade in css.js. Structure and style are checked in the same
@@ -20,12 +20,8 @@
  * geometry.js rather than from a test's idea of it, or the assertion is that
  * the test agrees with itself. See css.js for what that can and cannot show.
  *
- *   node tests/shell.test.js data/shell tiling
  *   node tests/shell.test.js data/shell scrolling
- *   node tests/shell.test.js data/shell solar
- *   node tests/shell.test.js data/shell matrix
- *   node tests/shell.test.js data/shell canvas
- *   node tests/shell.test.js data/shell tiling session
+ *   node tests/shell.test.js data/shell scrolling session
  *
  * Exits non-zero on failure. CI runs all ten combinations in the `shell`
  * job; run one by hand with the lines above when a case fails.
@@ -50,8 +46,9 @@ function isInDocument(el) {
 }
 
 class El {
-  constructor(tag) {
+  constructor(tag, namespaceURI = 'http://www.w3.org/1999/xhtml') {
     this.tagName = tag;
+    this.namespaceURI = namespaceURI;
     this.children = [];
     this.parentElement = null;
     const props = {};
@@ -87,7 +84,10 @@ class El {
        stub that accepted it hid the lock box's call-before-append bug. */
     this._connected = false;
   }
-  setAttribute(name, value) { this.attrs[name] = String(value); }
+  setAttribute(name, value) {
+    this.attrs[name] = String(value);
+    if (name === 'class') this.className = value;
+  }
   getAttribute(name) { return this.attrs[name] ?? null; }
   removeAttribute(name) { delete this.attrs[name]; }
   focus() {
@@ -110,6 +110,24 @@ class El {
   }
   get className() { return [...this._classes].join(' '); }
   set className(v) { this._classes = new Set(String(v).split(/\s+/).filter(Boolean)); }
+  /* Whether this element matches a simple selector (a tag, `.class` or `*`),
+     or any of a comma-separated list. Enough for the wallpaper sampler's
+     strip list and its canvas search. */
+  matches(sel) {
+    return String(sel).split(',').some((part) => {
+      const want = part.trim();
+      if (!want) return false;
+      if (want === '*') return true;
+      if (want.startsWith('.')) return this._classes.has(want.slice(1));
+      return this.tagName === want;
+    });
+  }
+  closest(sel) {
+    for (let el = this; el; el = el.parentElement) {
+      if (el.matches?.(sel)) return el;
+    }
+    return null;
+  }
   get classList() {
     const self = this;
     return {
@@ -127,8 +145,8 @@ class El {
       this.children.push(n);
     }
   }
-  /* The neighbouring node in the parent, which the settings panel asks for
-     when it slides a refusal line in under the row it belongs to. `null` at
+  /* The neighbouring node in the parent, for the shell surfaces that place a
+     sibling node after another one. `null` at
      the end of a parent and for a node that is not attached, as in a real
      document. */
   get nextSibling() {
@@ -176,10 +194,9 @@ class El {
   }
   /* First match in document order: a real `querySelector` walks the tree
      depth-first, and a stub that walked it breadth-first would answer
-     differently — the shallower of two matches wins here, which is exactly
-     how a button buried in the settings body used to be skipped in favour of
-     one in a bar appended after it. Order is part of what the shell relies
-     on, so it is part of what this stub has to reproduce. */
+     differently — the shallower of two matches wins here. Order is part of
+     what the shell relies on, so it is part of what this stub has to
+     reproduce. */
   querySelector(sel) {
     const want = sel.replace(/^\./, '');
     const hit = (el) => el._classes.has(want) || el.tagName === want;
@@ -193,6 +210,17 @@ class El {
     };
     return walk(this);
   }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (el) => {
+      for (const c of el.children) {
+        if (c.matches(sel)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
   getBoundingClientRect() {
     /* Overridable per element, so a test can place a window off the edge of
      * its output and check what gets clipped. */
@@ -200,7 +228,18 @@ class El {
       { left: 0, top: 0, width: 1920, height: 1050 };
     return { ...r, x: r.left, y: r.top };
   }
-  cloneNode() { return buildDesktop(); }
+  cloneNode(deep = false) {
+    const copy = new El(this.tagName, this.namespaceURI);
+    copy._classes = new Set(this._classes);
+    copy.hidden = this.hidden;
+    copy.textContent = this.textContent;
+    copy.attrs = { ...this.attrs };
+    copy.dataset = { ...this.dataset };
+    if (deep) {
+      for (const child of this.children) copy.append(child.cloneNode(true));
+    }
+    return copy;
+  }
 }
 
 function buildDesktop() {
@@ -210,15 +249,7 @@ function buildDesktop() {
   for (const c of ['windows', 'empty', 'notifications', 'status-osd']) {
     const el = new El('div');
     el.className = `${c} module`;
-    /* The empty desktop's tutorial holds the keymap, which the shell fills in
-       from what the compositor sent. Nested as index.html nests it: the shell
-       finds it with querySelector under `.empty`, so a flat desktop here would
-       leave that code running against nothing. */
-    if (c === 'empty') {
-      const keys = new El('pre');
-      keys.className = 'keys';
-      el.append(keys);
-    } else if (c === 'status-osd') {
+    if (c === 'status-osd') {
       el.hidden = true;
       for (const childClass of ['status-osd-icon', 'status-osd-meter',
         'status-osd-value']) {
@@ -248,44 +279,26 @@ function buildDesktop() {
     child.className = `${c} module`;
     barLeft.append(child);
   }
-  const extBarLeft = new El('div');
-  extBarLeft.className = 'ext-slot ext-slot-bar-left';
-  extBarLeft.dataset.extSlot = 'bar-left';
-  barLeft.append(extBarLeft);
   bar.append(barLeft);
 
   const barCenter = new El('div');
   barCenter.className = 'bar-center';
-  const extBarCenter = new El('div');
-  extBarCenter.className = 'ext-slot ext-slot-bar-center';
-  extBarCenter.dataset.extSlot = 'bar-center';
-  barCenter.append(extBarCenter);
   bar.append(barCenter);
 
   const barEnd = new El('div');
   barEnd.className = 'bar-end';
   const barRight = new El('div');
   barRight.className = 'bar-right';
-  for (const c of ['mode', 'tray', 'dnd', 'clock', 'cpu', 'memory', 'load',
+  for (const c of ['mode', 'tray', 'clock', 'cpu', 'memory', 'load',
     'disk', 'net']) {
-    /* The shipped dnd toggle is a `<button>` in index.html — the one bar
-       module that is — and `wireDndToggle` keys its keyboard handling off
-       that, so the stub has to build the same tag or the test would wire a
-       keydown handler onto a div the real page never shows. */
-    const child = new El(c === 'dnd' ? 'button' : 'div');
+    const child = new El('div');
     child.className = `${c} module`;
     barRight.append(child);
   }
-  const extBarRight = new El('div');
-  extBarRight.className = 'ext-slot ext-slot-bar-right';
-  extBarRight.dataset.extSlot = 'bar-right';
-  barEnd.append(barRight, extBarRight);
+  barEnd.append(barRight);
   bar.append(barEnd);
 
-  const extDesktop = new El('div');
-  extDesktop.className = 'ext-slot ext-slot-desktop';
-  extDesktop.dataset.extSlot = 'desktop';
-  main.append(bar, extDesktop);
+  main.append(bar);
   root.append(main);
   return root;
 }
@@ -316,8 +329,6 @@ let holdFocusEcho = false;
 const outputsEl = new El('div');
 /* Held rather than made inline, so a test can look at what the chooser drew. */
 const screencastEl = new El('div');
-/* And the not-responding dialog, on the same terms. */
-const anrEl = new El('div');
 /* And the same for the notification strip, which additionally has to be one
    element rather than a fresh one per lookup: what a dismissal leaves behind
    is only visible if the container is the one the shell appended to. */
@@ -334,31 +345,10 @@ const launcherEl = new El('div');
    behind is only visible if the element the shell drew into is the one the
    test reads back. */
 const notificationCentreEl = new El('div');
-const powerEl = new El('div');
-/* And the two radio pickers, which are one element each for the same reason:
-   what a click on a row left behind is only visible if the element the shell
-   drew into is the one the test reads back. */
-const networkEl = new El('div');
-const bluetoothEl = new El('div');
-/* And the settings panel, on the same terms: what a switch was drawn in — and
-   what a click on it sent — is only visible if the element the shell drew into
-   is the one the test reads back. */
-const settingsEl = new El('div');
-/* And the on-screen keyboard, on the same terms: what a tap leaves behind is
-   only visible if the element the shell drew into is the one read back. */
-const oskEl = new El('div');
-/* And the calendar under the clock, for the same reason again: which month it
-   is showing and which day is marked are only visible if the element the shell
-   drew into is the one the test reads back. */
-const calendarEl = new El('div');
 /* And the lock screen, on the same terms: whether it is up, what it says and
    what it sends are only visible if the element the shell drew into is the one
    the test reads back. */
 const lockEl = new El('div');
-const extensionsOverlayEl = new El('div');
-extensionsOverlayEl.id = 'extensions-overlay';
-extensionsOverlayEl.className = 'ext-slot ext-slot-overlay';
-extensionsOverlayEl.hidden = true;
 const headEl = new El('head');
 /* And the moving wallpaper's video element, on the same terms: which URL it
    was given, whether it is hidden and whether it is playing are only visible
@@ -400,10 +390,9 @@ Object.defineProperty(documentElement, 'offsetWidth', {
    above these; marking each top-level element connected is enough to make
    `El.focus()` refuse a node that has not been appended to one of them. */
 for (const root of [
-  documentElement, headEl, outputsEl, screencastEl, anrEl, notificationsEl,
-  trayMenuEl, clipboardEl, launcherEl, notificationCentreEl, powerEl,
-  networkEl, bluetoothEl, settingsEl, oskEl, calendarEl, lockEl,
-  extensionsOverlayEl, wallpaperMediaEl,
+  documentElement, headEl, outputsEl, screencastEl, notificationsEl,
+  trayMenuEl, clipboardEl, launcherEl, notificationCentreEl,
+  lockEl, wallpaperMediaEl,
 ]) {
   root._connected = true;
 }
@@ -419,24 +408,17 @@ global.document = {
     outputs: outputsEl,
     notifications: notificationsEl,
     screencast: screencastEl,
-    anr: anrEl,
     'tray-menu': trayMenuEl,
     clipboard: clipboardEl,
     launcher: launcherEl,
     'notification-centre': notificationCentreEl,
-    'power-picker': powerEl,
-    'network-picker': networkEl,
-    'bluetooth-picker': bluetoothEl,
-    settings: settingsEl,
-    osk: oskEl,
-    calendar: calendarEl,
     lock: lockEl,
-    'extensions-overlay': extensionsOverlayEl,
     'wallpaper-media': wallpaperMediaEl,
     'desktop-template': desktopTemplate,
     'window-template': windowTemplate,
   }[id]),
   createElement: (tag) => new El(tag),
+  createElementNS: (ns, tag) => new El(tag, ns),
   /* Listeners on the document itself, which the shell uses for the things
      that hold for the whole desktop rather than for one element — the
      right-click menu it turns off. Recorded so a test can fire one. */
@@ -496,10 +478,6 @@ const reducedMotionQuery = {
       this.listeners = this.listeners.filter((f) => f !== fn);
     }
   },
-  addListener(fn) { this.listeners.push(fn); },
-  removeListener(fn) {
-    this.listeners = this.listeners.filter((f) => f !== fn);
-  },
 };
 global.matchMedia = (query) => ({
   ...reducedMotionQuery,
@@ -510,8 +488,6 @@ global.matchMedia = (query) => ({
   addEventListener: (type, fn) => reducedMotionQuery.addEventListener(type, fn),
   removeEventListener: (type, fn) =>
     reducedMotionQuery.removeEventListener(type, fn),
-  addListener: (fn) => reducedMotionQuery.addListener(fn),
-  removeListener: (fn) => reducedMotionQuery.removeListener(fn),
 });
 /* Flip the system setting and tell the shell its query changed, the way
    an engine does. */
@@ -522,131 +498,19 @@ function setReducedMotion(matches) {
   }
 }
 
-/* The tween engine, stubbed.
- *
- * The real one is data/shell/vendor/gsap.min.js and it is not loaded here: it
- * wants a window with a layout, and this file has an object with a Proxy for a
- * style. What the shell asks of it, though, is small and worth exercising
- * rather than stubbing to nothing — a fade whose samples never arrive is a
- * window that opens invisible, and that is exactly the kind of thing these
- * tests are for. So this runs the tween: numeric properties are interpolated
- * on the fake clock above, every callback fires, and the end state is applied.
- *
- * It is not GSAP. Eases are ignored, strings are assigned rather than parsed,
- * and staggers land together. Nothing here checks what an animation looks
- * like; what it checks is what the animation *sends* and what it leaves
- * behind. */
-const TWEEN_KEYS = new Set(['duration', 'ease', 'stagger', 'onUpdate',
-  'onComplete', 'onStart', 'clearProps', 'overwrite', 'immediateRender']);
-
-function applyTweenValues(target, values) {
-  for (const [key, value] of Object.entries(values)) {
-    if (TWEEN_KEYS.has(key)) continue;
-    if (target.style) target.style[key] = value;
-    else target[key] = value;
-  }
-}
-
-function runTween(targets, from, to) {
-  const list = Array.isArray(targets) ? targets : [targets];
-  const frames = Math.max(1, Math.round(((to.duration ?? 0.2) * 1000) / 16));
-
-  for (const target of list) {
-    if (from) applyTweenValues(target, from);
-    /* Only plain objects are interpolated. An element's styles are strings and
-       units as far as this file is concerned, so they jump to their end value;
-       a number on a bare object is the surface-opacity tween, and its
-       intermediate values are the whole point of it. */
-    const numeric = !target.style
-      ? Object.keys(to).filter((k) => !TWEEN_KEYS.has(k)
-        && typeof to[k] === 'number' && typeof target[k] === 'number')
-      : [];
-    const start = Object.fromEntries(numeric.map((k) => [k, target[k]]));
-
-    for (let frame = 1; frame <= frames; frame++) {
-      const t = frame / frames;
-      for (const key of numeric) target[key] = start[key] + (to[key] - start[key]) * t;
-      to.onUpdate?.();
-    }
-    applyTweenValues(target, to);
-    /* What GSAP's own `clearProps` does at the end: take the inline values off
-       again and leave the element to the stylesheet. Modelled because the
-       shell uses it to grow a notification into whatever size its text made it
-       — a stub that left the tween's own numbers behind would leave every
-       arrival pinned to the box it was measured against. */
-    if (to.clearProps && target.style) {
-      for (const key of String(to.clearProps).split(',')) {
-        target.style.removeProperty(key.trim());
-      }
-    }
-  }
-  to.onComplete?.();
-}
-
-/* `gsap.from` animates *from* the values it is given to whatever the element
- * already has, which is not the same as running the same values twice: a
- * notification growing in is growing to a height nothing has written down. So
- * the destination is read off the target before the start values are applied
- * over it. */
-function runFromTween(targets, vars) {
-  const list = Array.isArray(targets) ? targets : [targets];
-  for (const target of list) {
-    const destination = { duration: vars.duration, ease: vars.ease,
-      onUpdate: vars.onUpdate, onComplete: vars.onComplete,
-      clearProps: vars.clearProps };
-    for (const key of Object.keys(vars)) {
-      if (TWEEN_KEYS.has(key)) continue;
-      destination[key] = target.style ? target.style[key] : target[key];
-    }
-    runTween(target, vars, destination);
-  }
-}
-
-global.gsap = {
-  /* Accepted and ignored: what it sets — when the engine's frame callback goes
-     back to sleep, whether it promotes a layer — is about a browser, and there
-     is not one here. */
-  config: () => {},
-  defaults: () => {},
-  to: (targets, vars) => runTween(targets, null, vars),
-  from: (targets, vars) => runFromTween(targets, vars),
-  fromTo: (targets, from, to) => runTween(targets, from, to),
-  set: (targets, vars) => runTween(targets, null, { ...vars, duration: 0 }),
-  /* A timeline runs each tween as it is added and there is no clock to hold
-     the next one back, so it has finished as soon as it has anything on it.
-     onComplete therefore fires once, after the first tween: later ones still
-     run, on whatever the callback left behind. That is close enough for the
-     one thing that depends on it — a notification's exit ending in the element
-     being removed — and it is why nothing here should be given work to do
-     after an animation that this file cannot actually sequence. */
-  timeline: (config = {}) => {
-    let finished = false;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      config.onComplete?.();
-    };
-    const self = {
-      to: (targets, vars) => { runTween(targets, null, vars); finish(); return self; },
-      from: (targets, vars) => { runFromTween(targets, vars); finish(); return self; },
-      fromTo: (targets, from, to) => { runTween(targets, from, to); finish(); return self; },
-    };
-    return self;
-  },
-};
+/* The headless DOM deliberately has no Element.animate: motion.js must treat
+ * that as a no-op fallback (an entrance simply appears, an exit removes its
+ * element at once). Tests that need a hung animation install a temporary
+ * animate stub of their own. */
 
 /* Top-level const/let inside an eval stay in that eval's own scope, so the
  * shell's state is unreachable from out here unless it hands it over. */
-/* overviewStateForTest is a function rather than the maps themselves so the
- * test does not depend on where that state is kept. */
-const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffsets, overviewThumbs, workspaceCatalog,'
+const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffsets, workspaceCatalog,'
   + ' workspaceOfForTest: workspaceOf,'
   + ' edgeGapPxForTest: edgeGapPx,'
-  + ' overviewStateForTest: (id) => views.get(id)?.overview ?? {},'
   /* What the last relayout put on screen — the tree a drag's relayouts
      actually rebuild, which some layouts cap well below the windows open. */
   + ' get renderedIdsForTest() { return renderedIds; },'
-  + ' get overviewActiveForTest() { return overviewActive; },'
   + ' get focusedIdForTest() { return focusedId; },'
   + ' floatingForTest: (id) => views.get(id)?.floating ?? null,'
   /* The motion config: whether the reduced-motion switch is thrown, and the
@@ -657,9 +521,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' leafDurationMsForTest: leafDurationMs, layerSecondsForTest: layerSeconds,'
   + ' motionLeafForTest: motionLeaf,'
   + ' fadeInForTest: fadeIn,'
-  + ' groupElementForTest: (node) => groupEls.get(node) ?? null,'
-  + ' finishWindowDragForTest: finishWindowDrag,'
-  + ' mergeGroupsForTest: mergeGroups,'
   + ' syncWindowTitleForTest: typeof syncWindowTitle !== "undefined" ? syncWindowTitle : undefined,'
   + ' layoutContextForTest: layoutContext,'
   + ' workspaceLayoutOptsForTest: workspaceLayoutOpts,'
@@ -671,63 +532,21 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' ruleRegexForTest: compiledRuleRegex, ruleRegexCacheForTest: ruleRegexCache,'
   + ' MAX_RULE_REGEX_CACHEForTest: MAX_RULE_REGEX_CACHE,'
   + ' maximizedForTest: maximized,'
-  + ' dynamicOrderForTest: dynamicOrder,'
-  /* The comparison the arrangements themselves use to decide whether a tree
-     already looks like the one they would build: structure and window ids,
-     with the weights a divider drag set left out. Exported because it is the
-     shape a dynamic mode is a function of, and the tests below pin exactly
-     that. */
-  + ' shapeOfForTest: shapeOf,'
-  + ' visibleLeavesForTest: visibleLeaves, containsNodeForTest: containsNode,'
   + ' collapseForTest: collapse, newSplitForTest: newSplit,'
-  + ' masterStackForTest: masterStack, bspPickForTest: bspPick,'
-  + ' idsOfForTest: idsOf,'
-  + ' TILING_MODES, LAYOUT_MODES, layoutRegistry, registerLayout,'
-  + ' get tilingMode() { return tilingModeOf(); },'
+  + ' idsOfForTest: idsOf, leafIdsForTest: (root) => root ? [...walk(root)].map(([leaf]) => leaf.id) : [],'
+  + ' LAYOUT_MODES, layoutRegistry, registerLayout,'
   + ' get layoutMode() { return layoutModeOf(); },'
-  /* The solar layout's kernel, which is a pure function of (ids, sun, area)
-     and is the one piece of layout arithmetic in the shell that can be checked
-     without a browser. Exported through a getter for SOLAR so that a test
-     moving the sun's mass sees the same object the shell does. */
-  + ' solarForTest: { placements: solarPlacements, sunOf: solarSunOf,'
-  + '   recalculate: recalculateSolarLayout, get SOLAR() { return SOLAR; },'
-  + '   get field() { return solarField; } },'
-  /* The matrix layout's kernel, which is a pure function of (windows, screen)
-     — the same case as solar's, and checkable here for the same reason. The
-     focus history is handed over as the live array rather than a copy, so a
-     test can watch what a view.focused did to it. */
-  + ' matrixForTest: { calculate: calculateLayout, capacity: matrixCapacity,'
-  + '   order: matrixOrderOf, recalculate: recalculateMatrixLayout,'
-  + '   stack: focusStack, get MATRIX() { return MATRIX; } },'
-  /* The canvas layout's kernel, which is a pure function of (items, viewport,
-     area) — the same case again. The places and the viewports are handed over
-     as the live maps rather than as copies, so a test can watch what a pan or
-     a newly opened window did to them. */
-  + ' canvasForTest: { project: canvasProject, fit: canvasFitViewport,'
-  + '   sanitize: sanitizeCanvasState,'
-  + '   follow: canvasFollow, zoomed: canvasZoomed, bounds: canvasBounds,'
-  + '   clamp: canvasClampZoom, places: canvasPlaces,'
-  + '   maxCoord: MAX_CANVAS_COORD,'
-  + '   viewport: canvasViewportOf, area: canvasAreaOf,'
-  + '   recalculate: recalculateCanvasLayout,'
-  /* The reload path: what goes into the session file and what comes back out
-     of it. A reload is a new page with both maps empty, so this is the whole
-     of what stands between it and a desktop swept into a pile. */
-  + '   serialise: serialiseCanvas, restore: restoreCanvas,'
-  + '   drop: dropCanvasSlots, get slots() { return canvasSlots; },'
-  + '   fill: canvasFillFocused, followMargin: canvasFollowMargin,'
-  + '   get CANVAS() { return CANVAS; } },'
   /* The session file as it would be written. The save itself is debounced by
      a real timer, so nothing synchronous can observe the message — and what
      is worth checking is what goes *into* the file rather than when. */
+  + ' forEachSessionEntryForTest: forEachSessionEntry,'
   + ' sessionForTest: { serialise: serialiseSession, restore: restoreSession,'
   + '   revive: reviveNode, limits: { depth: MAX_SESSION_DEPTH, nodes: MAX_SESSION_NODES } },'
-  + ' resizeForTest: { safeWeight: safeSessionWeight, shift: shiftWeightBetween, min: MIN_WEIGHT },'
-  + ' workspacePolicyForTest: { layout: layoutModeOf, tiling: tilingModeOf,'
+  + ' resizeForTest: { safeWeight: safeSessionWeight, min: SESSION_MIN_WEIGHT },'
+  + ' workspacePolicyForTest: { layout: layoutModeOf,'
   + '   edge: edgeGapPx, homes: workspaceHomes, runtime: workspaceRuntime },'
   /* The tray menu's element, and the document's own listeners, so a test can
      see what was drawn and fire the click that missed it. */
-  + ' get anrEl() { return anrEl; },'
   + ' get trayMenuEl() { return trayMenuEl; },'
   + ' get clipboardEl() { return clipboardEl; },'
   + ' get launcherEl() { return launcherEl; },'
@@ -736,36 +555,12 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      answer a test can state exactly: everything else it draws is text
      handed to it. */
   + ' notificationAgeForTest: notificationAge,'
-  + ' get notificationDndForTest() { return notificationDndManual; },'
   + ' batteryTimeRemainingForTest: typeof batteryTimeRemaining !== "undefined" ? batteryTimeRemaining : undefined,'
-  + ' get dndAnnouncerForTest() { return dndAnnouncerEl; },'
-  + ' get powerEl() { return powerEl; },'
-  /* The power picker's two pure helpers: the duration the battery line is
-     drawn from and the sentence each profile gets. The mapping and the
-     rounding are answers a test can state exactly, which a rendered row is
-     not — the row is checked by what it carries, these by what they say. */
-  + ' powerForTest: { duration: formatBatteryDuration,'
-  + '   describe: powerProfileDescription, text: batteryTimeText },'
-  + ' get networkEl() { return networkEl; },'
-  + ' get bluetoothEl() { return bluetoothEl; },'
-  + ' get settingsEl() { return settingsEl; },'
-  + ' get oskEl() { return oskEl; },'
-  /* The calendar's element, and the two pure functions under the clock: what
-     the module says for a given moment, and which day the locale starts its
-     week on. Both are answers a test can state exactly, which nothing else the
-     bar draws is — the rest of it is a number the compositor sampled. */
-  + ' get calendarEl() { return calendarEl; },'
+  /* The clock's text for a given moment and config, which is a pure function
+     of the two and the one part of the bar a test can state exactly. */
   + ' statusOsdForTest: () => ({ timer: statusOsdTimer, output: statusOsdOutput }),'
   + ' clockTextForTest: clockText,'
   + ' applyClockForTest: applyClock,'
-  + ' calendarFirstDayForTest: calendarFirstDay,'
-  /* The two exception lists behind the week start, so a test can pin them
-     against the engine's own `getWeekInfo()` — the path a full engine takes
-     and this table is never consulted for. Two paths that never meet at run
-     time are exactly the pair that drifts. */
-  + ' calendarWeekdaySetsForTest: { sunday: CALENDAR_SUNDAY_FIRST,'
-  + '   saturday: CALENDAR_SATURDAY_FIRST },'
-  + ' calendarGridForTest: calendarGrid,'
   + ' scrollOffsetsForTest: scrollOffsets,'
   + ' get lockEl() { return lockEl; },'
   + ' applySessionLock: typeof applySessionLock !== "undefined" ? applySessionLock : undefined,'
@@ -775,16 +570,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      rather than a picture to draw, which is the one decision the page makes
      about the setting and is a pure function. */
   + ' wallpaperVideoForTest: wallpaperVideoUrl,'
-  /* The keyboard's own idea of Shift and which page it is on, which nothing
-     drawn on the page says directly — a test reading capitalisation off a
-     rendered key would be testing toUpperCase rather than the shell. */
-  + ' get oskShiftStateForTest() { return oskShiftState; },'
-  + ' get oskPageForTest() { return oskPage; },'
-  /* So a test can put the double-tap-lock timer somewhere it is not about to
-     collide with the fake clock's actual value, without reaching for the
-     fake clock itself — bumping that would also move every tween in every
-     other section of this file that runs after this one. */
-  + ' set oskShiftTappedAtForTest(v) { oskShiftTappedAt = v; },'
   /* What smart gaps decide, which is a question about the tree and the layout
      mode rather than about any pixel: whether this workspace holds a lone
      window that fills the tiling area. */
@@ -802,8 +587,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' edgeSnapRectForTest: edgeSnapRect,'
   + ' sanitizeWireRectForTest: sanitizeWireRect,'
   + ' sanitizeInboundForTest: sanitizeInbound,'
-  + ' get networkStateForTest() { return networkState; },'
-  + ' get bluetoothStateForTest() { return bluetoothState; },'
   + ' sanitizePartialWireRectForTest: sanitizePartialWireRect,'
   + ' setOverlayForTest: setOverlay, overlaysForTest: overlays,'
   + ' intersectClipRectForTest: typeof intersectClipRect !== "undefined" ? intersectClipRect : undefined,'
@@ -824,25 +607,8 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      that widget reachable without a network: the fetch is stubbed nowhere and
      the line it composes is what the bar shows. */
   + ' weatherLineForTest: weatherLine,'
-  /* The keymap the compositor sent, which is the only thing the tutorial on
-     an empty desktop is drawn from. */
-  + ' keybindsForTest: () => keybinds,'
-  /* The grid's row count, which decides the whole shape and is a pure function
-     of (count, w, h). The arrangement it feeds is checked through the tree the
-     mode builds, like the other dynamic ones; this is here because the aspects
-     worth checking are the ones no stubbed getBoundingClientRect can produce —
-     a 32:9 and a monitor on its end. */
-  + ' gridForTest: { rows: gridRows, counts: gridCounts, build: grid },'
-  + ' adaptiveForTest: typeof cachedArrangement !== "undefined" ? cachedArrangement : undefined,'
-  /* Custom bar widgets registered by a user script, and the registry and
-     manifest that hold them. Guarded because the feature is being built in
-     parallel with these tests: before it lands the names do not exist in the
-     shell, and a bare reference here would throw while evaluating the whole
-     shell source, taking every other check in the file with it. Once the
-     shell has landed them these are the same bindings it uses. */
-  + ' registerWidget: typeof registerWidget !== "undefined" ? registerWidget : undefined,'
-  + ' widgetRegistry: typeof widgetRegistry !== "undefined" ? widgetRegistry : undefined,'
-  + ' widgetSources: typeof widgetSources !== "undefined" ? widgetSources : undefined,'
+  /* Wallpaper extensions registered by a user script, and the registry and
+     manifest that hold them. */
   + ' registerWallpaper: typeof registerWallpaper !== "undefined" ? registerWallpaper : undefined,'
   + ' wallpaperRegistry: typeof wallpaperRegistry !== "undefined" ? wallpaperRegistry : undefined,'
   + ' applyWallpaperExtension: typeof applyWallpaperExtension !== "undefined" ? applyWallpaperExtension : undefined,'
@@ -862,22 +628,15 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' panelSparklinePoints: typeof panelSparklinePoints !== "undefined" ? panelSparklinePoints : undefined,'
   + ' resetPanelSparkline: typeof resetPanelSparkline !== "undefined" ? resetPanelSparkline : undefined,'
   + ' PANEL_SPARKLINE_MAX: typeof PANEL_SPARKLINE_MAX !== "undefined" ? PANEL_SPARKLINE_MAX : undefined,'
-  + ' registerNotification: typeof registerNotification !== "undefined" ? registerNotification : undefined,'
-  + ' notificationRegistry: typeof notificationRegistry !== "undefined" ? notificationRegistry : undefined,'
-  + ' applyNotificationExtension: typeof applyNotificationExtension !== "undefined" ? applyNotificationExtension : undefined,'
-  + ' activeNotificationDescriptor: typeof activeNotificationDescriptor !== "undefined" ? activeNotificationDescriptor : undefined,'
   + ' showNotification: typeof showNotification !== "undefined" ? showNotification : undefined,'
   + ' notificationsMap: typeof notifications !== "undefined" ? notifications : undefined,'
   + ' applyGameMode: typeof applyGameMode !== "undefined" ? applyGameMode : undefined,'
   + ' get gameModeForTest() { return typeof gameMode !== "undefined" ? gameMode : undefined; },'
-  + ' viewportExtensions: typeof viewportExtensionsApi !== "undefined" ? viewportExtensionsApi : undefined,'
-  + ' applyShellExtensions: typeof applyShellExtensions !== "undefined" ? applyShellExtensions : undefined,'
   /* The extension-script URL gate and whether it was honoured, so a test can
      pin the allowed/blocked decisions (remote https blocked, file loopback
      allowed) that the CSP meta tag backs up but cannot itself enforce for a
      script the page creates. */
   + ' extensionScriptUrlAllowedForTest: typeof extensionScriptUrlAllowed !== "undefined" ? extensionScriptUrlAllowed : undefined,'
-  + ' shellExtensionScriptRejectedForTest: (id) => { try { return shellExtensionStatus.get(id)?.error ?? null; } catch (_) { return null; } },'
   /* The initial-config gate and the queue behind it, so a test can put the
      page back in the state a fresh load starts in — before the first config —
      and watch what opens the gate again. That gate is what a throwing
@@ -951,7 +710,9 @@ function check(label, cond) {
   if (!cond) process.exitCode = 1;
 }
 
-const mode = process.argv[3] ?? 'tiling';
+/* Scrolling is the sole built-in layout mode. package.json still passes
+ * retired suite names on argv; map every one of them onto scrolling. */
+const mode = 'scrolling';
 /* A third mode drives the restart path instead of the layout ones: restore a
  * saved layout into an empty session, then bring the applications back and
  * check they land where they were rather than in the order they started. */
@@ -986,7 +747,7 @@ if (sessionTest) {
     },
     outputs: { 'DP-1': { workspace: 5 } },
     workspace_homes: { 3: 'DP-1' },
-    workspace_state: { 5: { layout: 'matrix', tiling_mode: 'grid' } },
+    workspace_state: { 5: { layout: 'scrolling' } },
   });
 
   emit({ type: 'session.restore', state: saved });
@@ -999,8 +760,7 @@ if (sessionTest) {
   check('a named empty workspace is restored from the session catalog',
     globalThis.__shell.workspaceCatalog.get(42) === 'restored project');
   check('the saved workspace layout policy is restored',
-    globalThis.__shell.workspacePolicyForTest.layout(5) === 'matrix'
-      && globalThis.__shell.workspacePolicyForTest.tiling(5) === 'grid');
+    globalThis.__shell.workspacePolicyForTest.layout(5) === 'scrolling');
 
   /* A monitor drops and reconnects — every DPMS wake on a DisplayPort
      connector, and the docs say so — so the same output name comes back with
@@ -1149,9 +909,10 @@ if (sessionTest) {
         return { x: 0, y: 0, zoom: 1 };
       },
     });
-    const sanitized = globalThis.__shell.canvasForTest.sanitize({ viewports: huge });
+    let visited = 0;
+    globalThis.__shell.forEachSessionEntryForTest(huge, () => { visited++; });
     check('session map caps are applied without materialising every entry',
-      Object.keys(sanitized.viewports).length === limit && valueReads === limit);
+      visited === limit && valueReads === limit);
   }
 
   {
@@ -1163,7 +924,7 @@ if (sessionTest) {
       emit({ type: 'session.restore', state: JSON.stringify({
         version: 1, layout: mode,
         workspace_catalog: [{ id: 406, name: '' }],
-        workspaces: { 406: { mode: 'tiling', tree: { type: 'leaf', id: -9, weight: 0 } } },
+        workspaces: { 406: { mode: 'scrolling', tree: { type: 'leaf', id: -9, weight: 0 } } },
         floating: { 99999: { x: null, y: -10, width: 0, height: -5, workspace: 406 } },
         outputs: { 'MISSING-OUT': { workspace: 406 } },
       }) });
@@ -1207,11 +968,9 @@ if (sessionTest) {
     };
 
     /* A colliding restore over live windows is refused whole — tree,
-     * catalog, homes, output assignment, floating slots and the DND flag
-     * alike (the flag is applied only after both refusals; see below) — so
+     * catalog, homes, output assignment and floating slots alike — so
      * the layout assertions below are what "refused" means. */
     globalThis.__shell.views.clear();
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
     open(1201, 'foot');
     open(1202, 'firefox');
     const liveWs = ws(1201);
@@ -1274,61 +1033,59 @@ if (sessionTest) {
           && new RegExp(`\\b${openCount} windows?\\b`).test(line)));
     }
 
-    /* DND is applied only after both refusals: a refused restore must not
-     * toggle it as a side effect. (Before item 1 of this bundle it flipped
-     * first, so the colliding restore above — `notification_dnd: true` —
-     * turned DND on in the running session even though nothing landed.) */
-    globalThis.__shell.views.clear();
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-    open(1204, 'foot');
-    emit({ type: 'session.restore', state: JSON.stringify({
-      version: 1, notification_dnd: true, workspaces: {}, outputs: {}, floating: [] }) });
-    check('a restore refused over open windows does not flip DND',
-      globalThis.__shell.notificationDndForTest === false);
-    emit({ type: 'session.restore', state: '{"version":2,"notification_dnd":true,"workspaces":{}}' });
-    check('a wrong-version restore does not flip DND either',
-      globalThis.__shell.notificationDndForTest === false);
-    /* The other side: with no windows open the same flag still lands. */
-    globalThis.__shell.views.clear();
-    emit({ type: 'session.restore', state: JSON.stringify({
-      version: 1, notification_dnd: true, workspaces: {}, outputs: {}, floating: [] }) });
-    check('an accepted restore still applies its DND flag',
-      globalThis.__shell.notificationDndForTest === true);
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-
-    /* The version header is shared with the compositor's checker (item 4): a
-     * duplicate top-level `version` key, or a non-integer version token, is
-     * refused here exactly as `check_layout` refuses to write it — even
-     * though `JSON.parse` alone would read them as version 1. The duplicate
-     * `workspaces` case below is this restore's own rule: the checker does
-     * not read that key, but the trees come from it. */
+    /* Version and shape validation runs on the `JSON.parse` result directly:
+     * standard last-wins for duplicate keys and numeric 1 for 1.0/1e0, while
+     * non-objects, wrong versions and non-object `workspaces` are refused. */
     {
       const plant = (state) => {
         globalThis.__shell.views.clear();
+        globalThis.__shell.workspaces.delete(470);
+        globalThis.__shell.workspaceCatalog.delete(470);
         emit({ type: 'session.restore', state });
+        return treeLeaves(470) !== null;
       };
-      plant('{"version":2,"version":1,"workspaces":{"471":{"type":"leaf","app":"foot"}}}');
-      check('a duplicate "version" key is refused, initial 2 and all',
-        treeLeaves(471) === null);
-      plant('{"version":1,"version":1,"workspaces":{"472":{"type":"leaf","app":"foot"}}}');
-      check('a duplicate "version" key is refused even when both say 1',
-        treeLeaves(472) === null);
+      const mark = '{"470":{"type":"leaf","app":"foot"}}';
+      const accepted = (version) => `{"version":${version},"workspaces":${mark}}`;
+      const withFields = (fields) => JSON.stringify(fields);
+
+      check('a duplicate "version" key takes the last value (2 then 1 restores)',
+        plant(`{"version":2,"version":1,"workspaces":${mark}}`) === true);
+      check('a duplicate "version" key takes the last value (1 then 2 refuses)',
+        plant(`{"version":1,"version":2,"workspaces":${mark}}`) === false);
       plant('{"version":1,"workspaces":{},"workspaces":{"473":{"type":"leaf","app":"foot"}}}');
-      check('a duplicate "workspaces" key is refused',
-        treeLeaves(473) === null);
-      plant('{"version":1.0,"workspaces":{"474":{"type":"leaf","app":"foot"}}}');
-      check('a non-integer version token (1.0) is refused',
-        treeLeaves(474) === null);
-      plant('{"version":1e0,"workspaces":{"475":{"type":"leaf","app":"foot"}}}');
-      check('an exponent version token (1e0) is refused',
-        treeLeaves(475) === null);
-      /* And the ordinary document still restores. */
-      plant('{"version":1,"workspaces":{"476":{"type":"leaf","app":"foot"}}}');
-      check('a plain version-1 document still restores',
+      check('a duplicate "workspaces" key takes the last object',
+        treeLeaves(473) !== null);
+      globalThis.__shell.workspaces.delete(473);
+
+      check('1.0 and 1e0 parse to integer version 1 and restore',
+        plant(accepted('1.0')) === true
+          && plant(accepted('1e0')) === true);
+
+      check('non-object documents are refused',
+        plant('null') === false
+          && plant('[]') === false
+          && plant('42') === false
+          && plant('"hi"') === false);
+      check('missing or non-integer versions are refused',
+        plant(withFields({ workspaces: {} })) === false
+          && plant(withFields({ version: '1', workspaces: {} })) === false
+          && plant(withFields({ version: 1.5, workspaces: {} })) === false
+          && plant(withFields({ version: 0, workspaces: {} })) === false);
+      check('missing, array or primitive workspaces is refused',
+        plant(withFields({ version: 1 })) === false
+          && plant(withFields({ version: 1, workspaces: [] })) === false
+          && plant(withFields({ version: 1, workspaces: null })) === false
+          && plant(withFields({ version: 1, workspaces: 'x' })) === false);
+      check('malformed JSON is refused without throwing',
+        plant('{"version":1,"workspaces":') === false);
+
+      /* Restore one real workspace tree cleanly, then drop it so the next
+       * block's foot slots are the only ones available. */
+      globalThis.__shell.views.clear();
+      emit({ type: 'session.restore',
+        state: '{"version":1,"workspaces":{"476":{"type":"leaf","app":"foot"}}}' });
+      check('a plain version-1 workspace tree restores',
         treeLeaves(476) !== null && treeLeaves(476)[0].app === 'foot');
-      /* The 476 slot is a pending foot slot now; the duplicate-slot block
-       * below opens feet that must land in 463's slots, not this one's.
-       * Remove the tree so the next block starts clean. */
       globalThis.__shell.workspaces.delete(476);
     }
 
@@ -1524,7 +1281,7 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     globalThis.__shell.registerLayout('test-extension', { render() {}, clear() {} });
   } catch (_) { duplicateRejected = true; }
   try {
-    globalThis.__shell.registerLayout('tiling', { render() {}, clear() {} });
+    globalThis.__shell.registerLayout('scrolling', { render() {}, clear() {} });
   } catch (_) { builtinRejected = true; }
   check('duplicate extension registration is rejected', duplicateRejected);
   check('built-in layout replacement is rejected', builtinRejected);
@@ -1915,10 +1672,16 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     texts().length === 1 && texts()[0] === 'SELECT * FROM notes');
   before = sent.length;
   key(dialog(), 'Delete');
-  check('Delete forgets the entry the highlight is on, in the narrowed list',
-    sent.slice(before).some((m) => m.type === 'clipboard.forget' && m.id === 4));
+  check('Delete while editing a non-empty filter edits the filter rather than forgetting',
+    !sent.slice(before).some((m) => m.type === 'clipboard.forget'));
   check('and pastes nothing', !sent.slice(before)
     .some((m) => m.type === 'clipboard.paste'));
+  before = sent.length;
+  (dialog()?.listeners.keydown ?? []).forEach((fn) => fn({
+    key: 'Delete', target: rows()[0], preventDefault() {}, stopPropagation() {},
+  }));
+  check('Delete explicitly targeting a row still forgets the highlighted entry',
+    sent.slice(before).some((m) => m.type === 'clipboard.forget' && m.id === 4));
 
   /* Backspace in a text field is a character of what is being typed. The
      shared binding cannot tell the two apart — it treats Delete and Backspace
@@ -2386,7 +2149,82 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     age(0) === '');
 }
 
-/* The clock's format, and the calendar under it.
+/* The three competing overlay pickers exclude each other. Clipboard, launcher
+ * and notification centre dock to the same output and take the same keyboard:
+ * opening one takes the other two down — hidden, emptied, with their overlay
+ * rectangles cleared — rather than stranding the older one behind the newer,
+ * where neither its chord nor Escape could reach it. */
+{
+  const clipboard = () => globalThis.__shell.clipboardEl;
+  const launcher = () => globalThis.__shell.launcherEl;
+  const centre = () => globalThis.__shell.notificationCentreEl;
+  const command = (name) => emit({ type: 'shell.command', command: name, args: [] });
+  const overlayNames = () => [...globalThis.__shell.overlaysForTest.keys()];
+  const closeAll = () => {
+    if (!clipboard().hidden) command('clipboard');
+    if (!launcher().hidden) command('launcher');
+    if (!centre().hidden) command('notifications');
+  };
+
+  closeAll();
+  check('the competing pickers all start closed',
+    clipboard().hidden && launcher().hidden && centre().hidden);
+
+  /* Launcher over an open clipboard. */
+  command('clipboard');
+  check('the clipboard picker opens on its own', clipboard().hidden === false);
+  command('launcher');
+  check('opening the launcher takes the clipboard picker down',
+    launcher().hidden === false && clipboard().hidden === true
+    && clipboard().children.length === 0);
+  check('and clears its overlay rectangle rather than stranding it',
+    !overlayNames().includes('clipboard') && overlayNames().includes('launcher'));
+
+  /* Notification centre over an open launcher. */
+  command('notifications');
+  check('opening the notification centre takes the launcher down',
+    centre().hidden === false && launcher().hidden === true
+    && launcher().children.length === 0);
+  check('and its rectangle gives way to the centre',
+    !overlayNames().includes('launcher')
+    && overlayNames().includes('notifications-centre'));
+
+  /* Clipboard over an open notification centre. */
+  command('clipboard');
+  check('opening the clipboard picker takes the notification centre down',
+    clipboard().hidden === false && centre().hidden === true
+    && centre().children.length === 0);
+  check('and the centre rectangle is gone with it',
+    !overlayNames().includes('notifications-centre')
+    && overlayNames().includes('clipboard'));
+
+  /* The reverse pairs, so no direction is left to a chance load order. */
+  command('launcher');
+  check('the launcher also closes the clipboard picker in the other order',
+    launcher().hidden === false && clipboard().hidden === true);
+  command('notifications');
+  check('the centre closes the launcher and the clipboard in either order',
+    centre().hidden === false && launcher().hidden === true
+    && clipboard().hidden === true);
+  command('clipboard');
+  check('and the clipboard closes the centre again',
+    clipboard().hidden === false && centre().hidden === true
+    && launcher().hidden === true);
+  command('launcher');
+  check('the launcher closes the clipboard and the centre together',
+    launcher().hidden === false && clipboard().hidden === true
+    && centre().hidden === true);
+  check('with only the newest picker rectangle reported',
+    overlayNames().includes('launcher')
+    && !overlayNames().includes('clipboard')
+    && !overlayNames().includes('notifications-centre'));
+
+  closeAll();
+  check('and closing the last leaves all three down with no rectangles',
+    clipboard().hidden && launcher().hidden && centre().hidden);
+}
+
+/* The clock's format.
  *
  * The formatting is the one part of the bar that is a pure function of a
  * moment and a config: everything else the bar draws is a number the
@@ -2447,200 +2285,34 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     && /PM/i.test(clockOf({ locale: 'en-US' }, when)));
 
   /* A tag Intl cannot parse throws a RangeError, and this runs from a timer
-     once a second: unguarded, one bad character in a config file is a clock
+     once a minute: unguarded, one bad character in a config file is a clock
      that stops and takes every output after the first with it. */
   const nonsense = clockOf({ locale: 'not a tag!' }, when);
   check('a language tag the engine cannot parse still draws a clock',
     nonsense.startsWith('󰥔 ') && nonsense.includes('22'));
 
-  /* The format string. A template is the whole module — no glyph is added,
-     because adding one would leave no way to ask for a clock without it. */
-  check('a format string is expanded, and expanded exactly',
-    clockOf({ locale: 'de-DE', format: '%Y-%m-%d %H:%M:%S' }, when)
-      === '2026-08-22 14:05:09');
-  check('and it is the whole module: no glyph nobody asked for',
-    !clockOf({ format: '%H:%M' }, when).includes('󰥔'));
-  check('%I and %p are the twelve-hour pair',
-    /^02:05 PM$/.test(clockOf({ locale: 'en-US', format: '%I:%M %p' }, when)));
-  check('%e and %k pad with spaces where %d and %H pad with zeroes',
-    clockOf({ format: '%e|%d' }, new Date(2026, 7, 3, 4, 5)) === ' 3|03'
-    && clockOf({ format: '%k|%H' }, new Date(2026, 7, 3, 4, 5)) === ' 4|04');
-  check('%F, %T and %j are the compounds they are everywhere else',
-    clockOf({ format: '%F %T %j' }, when) === '2026-08-22 14:05:09 234');
-  if (hasGerman) {
-    check('the named conversions come from the locale, not from a table here',
-      clockOf({ locale: 'de-DE', format: '%A %B' }, when) === 'Samstag August');
-  }
-  check('a percent is a percent and an unknown conversion is left to be seen',
-    clockOf({ format: '100%% %Q' }, when) === '100% %Q');
-
-  /* Which day the week starts on is the locale's, not this file's: en-US and
-     en-GB are the same language and disagree about it, so nothing short of
-     asking about the region can be right. */
-  shell.applyClockForTest({ locale: 'en-US' });
-  check('a US week starts on Sunday', shell.calendarFirstDayForTest() === 0);
-  shell.applyClockForTest({ locale: 'en-GB' });
-  check('and a British one on Monday, in the same language',
-    shell.calendarFirstDayForTest() === 1);
-  shell.applyClockForTest({ locale: 'de-DE' });
-  check('as does a German one', shell.calendarFirstDayForTest() === 1);
-  shell.applyClockForTest({ locale: 'ar-EG' });
-  check('and a week can start on a Saturday, which two answers cannot say',
-    shell.calendarFirstDayForTest() === 6);
-
-  /* The table behind all of that, for the engine with no `Intl.Locale` to ask:
-     three answers, not two, and the language subtag is not a region — "en"
-     uppercased is a two-letter string, and reading it as one is how en-US came
-     back as Monday. */
-  check('the fallback table knows the three answers apart',
-    calendarFirstDayOfRegion('US') === 0
-    && calendarFirstDayOfRegion('EG') === 6
-    && calendarFirstDayOfRegion('FR') === 1
-    && calendarFirstDayOfRegion('EN') === 1);
-
-  /* --- the grid ------------------------------------------------------- */
-
-  /* On a locale whose digits and month names this file can compare with, since
-     what the checks below are about is the grid rather than the names in it —
-     the names are the section above. */
-  shell.applyClockForTest({ locale: 'en-GB' });
-
-  const calendar = () => shell.calendarEl;
-  const panel = () => calendar().children[0];
-  const cells = () => panel()?.children[1]?.children ?? [];
-  const dayCells = () => [...cells()].filter((el) => el._classes.has('calendar-day'));
-  const weekdayCells = () =>
-    [...cells()].filter((el) => el._classes.has('calendar-weekday'));
-  const title = () => panel()?.children[0]?.children[1]?.textContent;
-  const arrow = (i) => panel().children[0].children[i];
-  const todayButton = () => panel().children[2].children[0];
-  const clickEl = (el) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  const fire = (type) => (documentListeners[type] ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  const overlayRects = (from) => sent.slice(from)
-    .filter((m) => m.type === 'shell.overlay').at(-1)?.rects ?? null;
-
-  const host = shell.outputs.get(shell.activeOutput);
-  const clockEl = host.modules.clock;
-  /* Where a clock really sits: the right-hand end of the bar. The stub answers
-     every measurement with the whole screen otherwise, which would make the
-     clamp below untestable — a panel hanging off a 1920-wide clock is a panel
-     hanging off nothing in particular. */
-  clockEl.__rect = { left: 1700, top: 4, width: 120, height: 24 };
-
-  let before = sent.length;
-  clickEl(clockEl);
-  check('clicking the clock opens the calendar', calendar().hidden === false);
-  check('and the keyboard lands on its first control, the previous-month arrow',
-    arrow(0)._focused === true);
-  check('under the clock that was clicked, not over the middle of the desk',
-    calendar().style.top === '32px' && calendar().style.left === '1641px');
-  check('and the compositor is told where it is, or it is behind the windows',
-    (overlayRects(before) ?? []).length > 0);
-
-  check('a week of headings and six weeks of days, always the same six',
-    weekdayCells().length === 7 && dayCells().length === 42);
-  check('the week starts on the day the locale starts it on',
-    weekdayCells()[0].textContent === calendarWeekdayName(calendarFirstDay()));
-  const today = new Date();
-  const marked = dayCells().filter((el) => el._classes.has('today'));
-  check('exactly one day is marked as today',
-    marked.length === 1 && marked[0].textContent === String(today.getDate()));
-  check('and it is a day of this month rather than a neighbour\'s',
-    !marked[0]._classes.has('adjacent'));
-  check('the days either side of the month are drawn, dimmed',
-    dayCells().some((el) => el._classes.has('adjacent')));
-
-  const thisMonth = title();
-  clickEl(arrow(2));
-  check('the next arrow steps the month', title() !== thisMonth);
-  check('and nothing is marked on a month that does not hold today',
-    dayCells().filter((el) => el._classes.has('today')).length === 0);
-  /* Pin a month-end date (30 Nov 2026, a Monday) that appears as a leading
-     adjacent day in December 2026's six-week grid, so the spillover case is
-     exercised every day of the year rather than only at month boundaries. */
-  const decGrid = shell.calendarGridForTest({ year: 2026, month: 11 }, new Date(2026, 10, 30));
-  const decDays = decGrid.children.filter((el) => el._classes.has('calendar-day'));
-  check('a month-end day shown in the next month\'s leading week is adjacent, never today',
-    decDays.some((el) => el._classes.has('adjacent') && el.textContent === '30')
-    && decDays.filter((el) => el._classes.has('today')).length === 0);
-  check('with the panel still where it was: paging must not move it',
-    calendar().style.top === '32px' && calendar().style.left === '1641px');
-
-  clickEl(arrow(0));
-  check('and the previous arrow steps back to it', title() === thisMonth);
-
-  /* Twelve steps forward is a year, which is the arithmetic that goes wrong
-     when a month is stepped by adding one to a number rather than by asking
-     Date for the answer. */
-  for (let i = 0; i < 12; i++) clickEl(arrow(2));
-  check('a year forward is the same month again, in a different year',
-    title() !== thisMonth
-    && title().replace(/\d+/, '') === thisMonth.replace(/\d+/, ''));
-  clickEl(todayButton());
-  check('and today\'s date, which is also the way back, is the way back',
-    title() === thisMonth
-    && dayCells().filter((el) => el._classes.has('today')).length === 1);
-
-  before = sent.length;
-  clickEl(clockEl);
-  check('clicking the clock again takes it down', calendar().hidden === true);
-  check('and the rectangle over the windows goes with it',
-    (overlayRects(before) ?? []).length === 0);
-
-  clickEl(clockEl);
-  fire('click');
-  check('a click that missed the calendar takes it down too',
-    calendar().hidden === true);
-
-  clickEl(clockEl);
-  clickEl(panel());
-  check('but a click on the calendar itself does not: it is mostly text',
-    calendar().hidden === false);
-  fire('click');
-
-  /* Reopening starts on today rather than where it was left, which is the
-     difference between a glance and something that has to be read. */
-  clickEl(clockEl);
-  clickEl(arrow(2));
-  clickEl(clockEl);
-  clickEl(clockEl);
-  check('and it always reopens on this month, not on the one paged to',
-    title() === thisMonth);
-  fire('click');
-
-  /* The keyboard's way in, for a desk with no pointer on the bar — the pair
-     the network and power pickers each have. */
-  emit({ type: 'shell.command', command: 'calendar', args: [] });
-  check('the shell verb opens it as well', calendar().hidden === false);
-  emit({ type: 'shell.command', command: 'calendar', args: [] });
-  check('and closes it again', calendar().hidden === true);
-
-  /* And the bar going away takes it with it. Under `bar: auto` that happens a
-     second after it was opened — the bar is only up while Mod4 is held — and a
-     dropdown pointing at a bar nobody can see is a rectangle the compositor
-     goes on drawing over the windows. Driven here with the per-output toggle,
-     which is the same relayout by a different route. */
-  clickEl(clockEl);
-  emit({ type: 'shell.command', command: 'bar.toggle', args: [] });
-  check('hiding the bar takes the calendar hanging off it down',
-    calendar().hidden === true);
-  emit({ type: 'shell.command', command: 'bar.toggle', args: [] });
-  check('and the bar comes back without it', calendar().hidden === true);
+  /* The old strftime template is gone: a format field no longer replaces the
+     Intl shape, and no percent escapes leak into the clock. */
+  const withLegacyFormat = clockOf({
+    locale: 'de-DE', hour12: false, format: '%Y-%m-%d %H:%M:%S',
+  }, when);
+  check('a legacy format template no longer replaces the Intl clock',
+    withLegacyFormat === clockOf({ locale: 'de-DE', hour12: false }, when)
+    && !withLegacyFormat.includes('%'));
 
   /* The config path, rather than the exported function: the block has to
      survive the compositor's own message, and `clock` absent has to be the
      shipped behaviour rather than an error. */
   emit({ type: 'config', layout: mode,
-    clock: { locale: 'de-DE', hour12: false, format: '%d.%m.%Y %H:%M' } });
+    clock: { locale: 'de-DE', hour12: false } });
   check('the config message carries the clock block to the page',
-    shell.clockTextForTest(when) === '22.08.2026 14:05');
+    shell.clockTextForTest(when).includes('14:05')
+    && !/[AP]M/.test(shell.clockTextForTest(when)));
   emit({ type: 'config', layout: mode });
   check('and a config without one goes back to the shipped shape',
     shell.clockTextForTest(when).startsWith('󰥔 '));
 
-  delete clockEl.__rect;
+  shell.applyClockForTest(null);
 }
 
 /* --- W3E-04: duplicate Config reply does no rebuild/work ----------------
@@ -2648,15 +2320,12 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
  * An output.layout sends view.query, whose Config reply usually repeats the
  * previous Config verbatim. That echo used to run the whole apply pipeline:
  * write every theme/motion/gap/border root property again, clear the clock
- * formatter cache and rebuild an open calendar, re-run extension pipelines and
- * re-filter the keymap. Here the reply is fed the same object shape twice after
- * an identical output.layout and the observable work is counted.
+ * formatter cache, re-run extension pipelines and re-filter the keymap. Here
+ * the reply is fed the same object shape twice after an identical
+ * output.layout and the observable work is counted.
  * --------------------------------------------------------------------- */
 {
   const shell = globalThis.__shell;
-  const calendar = () => shell.calendarEl;
-  const host = shell.outputs.get(shell.activeOutput);
-  const clockEl = host?.modules?.clock;
   const baseInfo = {
     name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
     usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
@@ -2672,11 +2341,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     binds: [{ chord: 'Mod4+Return', action: 'shell.launcher' }],
   };
   emit(cfg);
-  const clickEl = (el) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  clickEl(clockEl);
-  const panelNode = calendar().children[0];
-  const openBefore = calendar().hidden === false && panelNode !== undefined;
 
   /* The same output.layout the compositor sends when a layer surface changes:
      it sets up the identical view.query reply that follows. */
@@ -2712,16 +2376,13 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
 
   check('a duplicate Config still replaces shellConfig',
     shell.shellConfigForTest === dupCfg);
-  check('a duplicate Config does not rebuild an open calendar',
-    openBefore && calendar().hidden === false && calendar().children[0] === panelNode);
   check('a duplicate Config writes no root style properties',
     styleWrites === 0, `writes=${styleWrites}`);
   check('a duplicate Config does not clear the clock formatter cache or redraw clocks',
     formatterBuilds === 0, `formatters=${formatterBuilds}`);
 
-  /* Put the desktop back: close the calendar and restore the shipped config
-     and root properties so the sections after this one start clean. */
-  clickEl(clockEl);
+  /* Put the desktop back: restore the shipped config and root properties so
+     the sections after this one start clean. */
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
   for (const property of [
     '--bg', '--fg', '--gap', '--gap-outer', '--window-radius', '--window-border',
@@ -2732,208 +2393,13 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   }
 }
 
-/* The grid, month by month and locale by locale.
- *
- * What is above is structural — one heading row and six rows of seven — and
- * its one assertion about the headings compares the shell's grid with the
- * shell's own `calendarWeekdayName(firstDay)`, which is the shell agreeing
- * with itself. Everything below computes both answers independently: which
- * weekday a date falls on comes from `Date.getDay()`, and what the locale
- * calls that weekday comes from the engine's own `Intl` data. A grid whose
- * columns started on one day while its headings named another fails here
- * whatever the code believed, and so does one that drew the same month under
- * two locales that start their week on different days.
- *
- * The months are the ones that go wrong: December 2026 and January 2027 are
- * the two sides of a year boundary, so one trails a week into the new year and
- * the other leads out of the old one; February 2028 is the leap one and
- * February 2025 the short one; November 2026 opens on a Sunday, which is a
- * whole leading week for a Monday-first desk and none at all for a
- * Sunday-first one, and June 2026 opens on a Monday, the mirror image; and
- * December 2026 is drawn under all three week starts, because CLDR has three
- * answers and a calendar that can only say two is wrong for a Saturday-first
- * desk every week of the year.
- */
-{
-  const shell = globalThis.__shell;
-  /* 7 January 2024 was a Sunday, so this is `day` counted from Sunday. */
-  const weekdayName = (locale, day) =>
-    new Intl.DateTimeFormat(locale, { weekday: 'short' })
-      .format(new Date(2024, 0, 7 + day));
-
-  /* The grid as the shell draws it, next to the arithmetic that says what each
-     cell ought to hold. Nothing below reads a number back out of the shell:
-     `lead` is how far the first of the month is from the week's first day, and
-     the dates are that distance walked back from the first and then forward. */
-  const gridOf = (locale, view) => {
-    shell.applyClockForTest({ locale });
-    const grid = shell.calendarGridForTest(view, new Date(2026, 11, 12));
-    const headings = grid.children
-      .filter((el) => el._classes.has('calendar-weekday'));
-    const days = grid.children.filter((el) => el._classes.has('calendar-day'));
-    const first = shell.calendarFirstDayForTest();
-    const lead = (new Date(view.year, view.month, 1).getDay() - first + 7) % 7;
-    const inMonth = new Date(view.year, view.month + 1, 0).getDate();
-    const dateAt = (i) => new Date(view.year, view.month, 1 - lead + i);
-    return {
-      headings, days, first, lead, inMonth, dateAt,
-      numbers: days.map((el) => el.textContent),
-      plain: days.filter((el) => !el._classes.has('adjacent')),
-    };
-  };
-
-  /* `lead` and `trail` are the first and last rows as they will be drawn, so
-     the literal a reader checks by hand is the literal in the file. */
-  const cases = [
-    { locale: 'en-US', view: { year: 2026, month: 11 }, first: 0,
-      lead: '29 30 1 2 3 4 5', trail: '3 4 5 6 7 8 9' },
-    { locale: 'en-GB', view: { year: 2026, month: 11 }, first: 1,
-      lead: '30 1 2 3 4 5 6', trail: '4 5 6 7 8 9 10' },
-    { locale: 'en-US', view: { year: 2027, month: 0 }, first: 0,
-      lead: '27 28 29 30 31 1 2', trail: '31 1 2 3 4 5 6' },
-    { locale: 'en-GB', view: { year: 2027, month: 0 }, first: 1,
-      lead: '28 29 30 31 1 2 3', trail: '1 2 3 4 5 6 7' },
-    /* The third answer: a week that starts on Saturday, which a
-       Sunday-or-Monday flag could not express. */
-    { locale: 'ar-EG', view: { year: 2026, month: 11 }, first: 6,
-      lead: '28 29 30 1 2 3 4', trail: '2 3 4 5 6 7 8' },
-    { locale: 'ar-EG', view: { year: 2027, month: 0 }, first: 6,
-      lead: '26 27 28 29 30 31 1', trail: '30 31 1 2 3 4 5' },
-    /* A month opening on the week's own first day has no leading week; the
-       same month under the other week start has six leading days, and the one
-       before it a whole seven. */
-    { locale: 'en-GB', view: { year: 2026, month: 5 }, first: 1,
-      lead: '1 2 3 4 5 6 7', trail: '6 7 8 9 10 11 12' },
-    { locale: 'en-US', view: { year: 2026, month: 5 }, first: 0,
-      lead: '31 1 2 3 4 5 6', trail: '5 6 7 8 9 10 11' },
-    { locale: 'en-GB', view: { year: 2026, month: 10 }, first: 1,
-      lead: '26 27 28 29 30 31 1', trail: '30 1 2 3 4 5 6' },
-    /* February, long and short. */
-    { locale: 'en-GB', view: { year: 2028, month: 1 }, first: 1,
-      lead: '31 1 2 3 4 5 6', trail: '6 7 8 9 10 11 12' },
-    { locale: 'en-US', view: { year: 2025, month: 1 }, first: 0,
-      lead: '26 27 28 29 30 31 1', trail: '2 3 4 5 6 7 8' },
-  ];
-
-  for (const c of cases) {
-    const tag = `${c.locale} ${c.view.year}`
-      + `-${String(c.view.month + 1).padStart(2, '0')}`;
-    const g = gridOf(c.locale, c.view);
-
-    check(`${tag}: the week starts where the locale starts it`,
-      g.first === c.first);
-    check(`${tag}: seven headings over six weeks of seven`,
-      g.headings.length === 7 && g.days.length === 42);
-    check(`${tag}: the leading week is ${c.lead}`,
-      g.numbers.slice(0, 7).join(' ') === c.lead);
-    check(`${tag}: the trailing week is ${c.trail}`,
-      g.numbers.slice(35).join(' ') === c.trail);
-    /* The one assertion that matters: the heading over a column is the name of
-       the weekday of the dates in it, month after month. */
-    check(`${tag}: every heading names the weekday of the column under it`,
-      g.days.every((el, i) => g.headings[i % 7].textContent
-        === weekdayName(c.locale, g.dateAt(i).getDay())));
-    check(`${tag}: every cell is the day it should be`,
-      g.days.every((el, i) => el.textContent === String(g.dateAt(i).getDate())));
-    check(`${tag}: exactly the month's own days are unmarked, after ${g.lead}`,
-      g.plain.length === g.inMonth
-      && g.days.filter((el) => el._classes.has('adjacent')).length
-        === 42 - g.inMonth
-      && !g.days[g.lead]._classes.has('adjacent')
-      && (g.lead === 0 || g.days[g.lead - 1]._classes.has('adjacent')));
-    check(`${tag}: and the grid runs from the week's first day to its last`,
-      g.dateAt(0).getDay() === c.first
-      && g.dateAt(41).getDay() === (c.first + 6) % 7);
-  }
-
-  /* The leap February is the month a grid built off "twenty-eight days" loses
-     a day from, and the short one is where a grid built off "twenty-nine"
-     invents one. */
-  const leap = gridOf('en-GB', { year: 2028, month: 1 });
-  check('February 2028 is drawn with its twenty-ninth day',
-    leap.plain.length === 29 && leap.numbers.includes('29'));
-  const short = gridOf('en-US', { year: 2025, month: 1 });
-  check('and February 2025 with twenty-eight, none of them a 29th',
-    short.plain.length === 28 && !short.plain.some((el) => el.textContent === '29'));
-
-  /* The table behind the week start, for an engine with no `Intl.Locale`.
-   *
-   * Nothing at run time compares it with the engine's own data, because on a
-   * full engine the table is never reached — which is exactly how the two
-   * paths drift into disagreeing and leave the same locale on two builds of
-   * the shell drawing two different weeks. Pinned here region by region
-   * against `getWeekInfo()`, which is CLDR's answer, so a failure means CLDR
-   * has moved and the table has to follow it. */
-  const weekStartOf = (region) => {
-    try {
-      const locale = new Intl.Locale(`und-${region}`);
-      const info = typeof locale.getWeekInfo === 'function'
-        ? locale.getWeekInfo() : locale.weekInfo;
-      return info && Number.isFinite(info.firstDay) ? info.firstDay % 7 : null;
-    } catch (e) {
-      return null;
-    }
-  };
-  const sets = shell.calendarWeekdaySetsForTest;
-  const offenders = (set, want) => [...set].filter((region) => {
-    const start = weekStartOf(region);
-    return start !== null && start !== want;
-  });
-  if (weekStartOf('US') === 0) {
-    const sundayWrong = offenders(sets.sunday, 0);
-    const saturdayWrong = offenders(sets.saturday, 6);
-    check('every region the fallback calls Sunday-first starts on Sunday'
-      + (sundayWrong.length ? ` (${sundayWrong.join(', ')})` : ''),
-      sundayWrong.length === 0);
-    check('and every Saturday-first one starts on Saturday'
-      + (saturdayWrong.length ? ` (${saturdayWrong.join(', ')})` : ''),
-      saturdayWrong.length === 0);
-  }
-  check('a Chinese week starts on Monday, which is what the engine says too',
-    calendarFirstDayOfRegion('CN') === 1);
-  check('and so does an Emirati one: neither starts on Sunday or Saturday',
-    calendarFirstDayOfRegion('AE') === 1);
-
-  /* And the whole path, not just the table: with `Intl.Locale` gone the week
-     start has to come out of the tag itself, and the headings still have to
-     sit over the columns they name. */
-  const realLocale = Intl.Locale;
-  try {
-    Intl.Locale = undefined;
-    shell.applyClockForTest({ locale: 'en-US' });
-    check('with no Intl.Locale at all a US tag still starts the week on Sunday',
-      shell.calendarFirstDayForTest() === 0);
-    shell.applyClockForTest({ locale: 'en-GB' });
-    check('and a British tag on Monday', shell.calendarFirstDayForTest() === 1);
-    shell.applyClockForTest({ locale: 'zh-CN' });
-    check('and a Chinese tag on Monday, as the engine\'s data would have said',
-      shell.calendarFirstDayForTest() === 1);
-    const fallbackGrid = shell.calendarGridForTest({ year: 2026, month: 11 },
-      new Date(2026, 11, 12));
-    const fallbackHeadings = fallbackGrid.children
-      .filter((el) => el._classes.has('calendar-weekday'));
-    const fallbackDays = fallbackGrid.children
-      .filter((el) => el._classes.has('calendar-day'));
-    check('and the headings still name the columns under them',
-      fallbackDays[0].textContent === '30'
-      && fallbackHeadings[0].textContent === weekdayName('zh-CN', 1));
-  } finally {
-    Intl.Locale = realLocale;
-  }
-
-  /* Every check above chose a locale; leave the harness in the shipped shape,
-     which is what the config message at the end of the section before this one
-     had already done. */
-  shell.applyClockForTest(null);
-}
-
 /* Placement on a two-monitor desk. The shell is one page spanning the whole
  * layout — two 2560x1440 monitors are one 5120x1440 canvas to it — so a
  * picker centred at 50%/50% of the page lands on the seam between two
  * monitors rather than in the middle of either. `#clipboard` is instead
- * docked over the active output's own rect from renderClipboard, the same
- * way `#osk` is docked from renderOsk, and this is the one thing the harness
- * can actually observe about that without a real layout engine: the inline
+ * docked over the active output's own rect from renderClipboard, and this is
+ * the one thing the harness can actually observe about that without a real
+ * layout engine: the inline
  * style renderClipboard set from `output.rect`. */
 {
   const picker = () => globalThis.__shell.clipboardEl;
@@ -2962,738 +2428,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   ] });
 }
 
-/* The two radio pickers. NetworkManager and BlueZ are on the system bus, which
- * the page cannot reach; the compositor reads them and sends a snapshot, and
- * everything here is what the shell does with one. What is worth checking is
- * that a row sends the verb the compositor accepts and nothing else — a picker
- * that names an access point by object path, or asks to connect to a network
- * it should be asking for a passphrase for, is a picker that does nothing at
- * all on a real desktop. */
-{
-  const picker = () => globalThis.__shell.networkEl;
-  /* The docking box `picker()` names to the compositor is only ever the
-     output-sized frame the dialog is centred in — see renderNetworkPicker's
-     own comment for why. Everything actually drawn is one level in, inside
-     the `.radio-dialog` that box holds. */
-  const dialog = () => picker().children[0];
-  const rows = () => (dialog()?.children[1]?.children ?? [])
-    .map((item) => item.children[0]);
-  const click = (el, event = {}) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
-  const key = (el, k) => (el.listeners.keydown ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, key: k }));
-  const fire = (type) => (documentListeners[type] ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-
-  const snapshot = (extra = {}) => ({
-    type: 'network.update',
-    available: true,
-    wireless: true,
-    enabled: true,
-    state: 'connected',
-    ssid: 'kitchen',
-    access_points: [
-      { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-      { ssid: 'office', strength: 70, security: 'wpa2', known: true, active: false },
-      { ssid: 'neighbour', strength: 61, security: 'wpa2', known: false, active: false },
-      { ssid: 'cafe', strength: 40, security: '', known: false, active: false },
-      { ssid: 'campus', strength: 30, security: 'enterprise', known: false, active: false },
-      { ssid: 'library', strength: 24, security: 'owe', known: false, active: false },
-    ],
-    ...extra,
-  });
-
-  /* Where every open actually starts. `networkState` is null until the
-     worker's first D-Bus read comes back, and the picker is on screen before
-     that — so this is the first frame somebody sees, and it has to say it is
-     looking rather than accuse a NetworkManager that has not been asked. */
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('a picker opened before the first snapshot says it is looking',
-    dialog().children[1].children[0].textContent === 'Looking…');
-  emit({ type: 'shell.command', command: 'network', args: [] });
-
-  emit(snapshot());
-  check('a snapshot is kept but nothing is drawn until the picker is asked for',
-    picker().children.length === 0);
-
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('the binding opens the picker', picker().hidden === false);
-  /* Absent `enabled` is the open: a scan is the radio transmitting, so the
-     compositor does not start one until something says it is being looked
-     at. */
-  check('and says it is open, which is what starts the scan',
-    sent.slice(before).some((m) => m.type === 'network.scan' &&
-      m.enabled === undefined));
-  check('every access point the compositor listed is a row',
-    rows().length === 6);
-  check('the one in use says so',
-    rows()[0]._classes.has('active') &&
-    rows()[0].children[2].textContent === 'connected');
-  check('a network with a saved connection is marked as one',
-    rows()[1].children[2].textContent === 'saved');
-  check('an open one says that rather than nothing',
-    rows()[3].children[2].textContent === 'open');
-  /* The one word that changes what the row does: a passphrase is the wrong
-     question for an enterprise network, and the picker has to know before it
-     offers a box. */
-  check('and an enterprise one is named as what it is',
-    rows()[4].children[2].textContent === 'enterprise');
-  /* Enhanced Open is encrypted, and has no credential: a lock on the row —
-     before the compositor classified it, this was drawn as open — and a click
-     that joins it with no passphrase box, because there is nothing to type
-     into one. */
-  check('an Enhanced Open network is drawn as secured rather than open',
-    rows()[5].children[2].textContent === '' &&
-    rows()[5].children.some((c) => c._classes.has('radio-lock')));
-
-  before = sent.length;
-  click(rows()[0]);
-  check('clicking the network in use leaves it',
-    sent.slice(before).some((m) => m.type === 'network.disconnect'));
-
-  before = sent.length;
-  click(rows()[1]);
-  check('a saved network is joined with no passphrase asked for',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'office' && m.passphrase === undefined));
-
-  before = sent.length;
-  click(rows()[3]);
-  check('and so is an open one',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'cafe' && m.passphrase === undefined));
-
-  before = sent.length;
-  click(rows()[4]);
-  check('an enterprise network is not offered a passphrase box it cannot use',
-    !sent.slice(before).some((m) => m.type === 'network.connect') &&
-    dialog().children[2]?._classes.has('radio-error') === true);
-
-  before = sent.length;
-  click(rows()[5]);
-  check('and Enhanced Open joins from the click, with no box to type in',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'library' && m.passphrase === undefined) &&
-    dialog().children[1].children.length === 6);
-
-  /* The passphrase box, which is the one part of this shell that receives real
-     typed text. The out-of-process shell is a Wayland client, so keys reach it
-     the way they reach any client — once something moves the keyboard, which
-     is what `shell.focus` is for. */
-  emit({ type: 'view.focused', id: 3 });
-  emit(snapshot());
-  before = sent.length;
-  click(rows()[2]);
-  check('an unknown secured network asks for a passphrase rather than joining',
-    !sent.slice(before).some((m) => m.type === 'network.connect'));
-
-  const box = () => dialog().children[1].children[2].children[1];
-  check('the box is under the row it belongs to',
-    box()?._classes.has('radio-passphrase') === true);
-  const input = () => box().children[0];
-  check('and it is a password field, not a plain one',
-    input().type === 'password');
-
-  before = sent.length;
-  key(input(), 'Enter');
-  check('an empty passphrase sends nothing at all',
-    !sent.slice(before).some((m) => m.type === 'network.connect'));
-  /* And it says why, rather than returning silently: a submit that does
-     nothing visible is indistinguishable from a frozen picker, which is
-     the one reading the settings fields never leave available — each of
-     theirs states its refusal under the row it belongs to. */
-  check('and the refusal is explained in the box instead',
-    box().querySelector('.radio-passphrase-error')?.textContent ===
-      'Enter a passphrase to join.' &&
-    input().getAttribute('aria-invalid') === 'true');
-  /* Typing again takes the refusal away, the way a settings field's
-     clears once the value is one that will be sent. The harness sets
-     `value` directly rather than firing an `input` event for it, so the
-     event is fired here the way a browser would after a keystroke. */
-  input().value = 'x';
-  (input().listeners.input ?? []).forEach((fn) => fn({}));
-  check('and typing takes the explanation away',
-    box().querySelector('.radio-passphrase-error') === null &&
-    input().getAttribute('aria-invalid') === null);
-  input().value = '';
-
-  /* A snapshot arrives several times a second while the radio scans, and a
-     redraw rebuilds the picker from nothing — which would throw away a
-     half-typed passphrase on a message nobody sent. */
-  input().value = 'part';
-  emit(snapshot({ scanning: true }));
-  check('a snapshot arriving mid-passphrase does not rebuild the box under it',
-    input().value === 'part');
-
-  input().value = 'hunter2';
-  before = sent.length;
-  key(input(), 'Enter');
-  check('Enter joins the network with what was typed',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'neighbour' && m.passphrase === 'hunter2'));
-  /* Joining takes seconds and fails often — a mistyped passphrase is the usual
-     reason — and a picker that closed on submit would take the answer with
-     it. */
-  check('and the picker stays up to show what came of it',
-    picker().hidden === false);
-  /* The keyboard stays with it. It used to go back to the window here, which
-     was right when the box was the only part of this picker a keyboard could
-     reach; now the rows can be steered, and handing the keyboard away while
-     the list is still on screen would put it back out of reach. */
-  check('and keeps the keyboard, because the list is still there to steer',
-    !sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 3));
-
-  click(rows()[2]);
-  before = sent.length;
-  key(input(), 'Escape');
-  check('Escape abandons the box without joining anything',
-    !sent.slice(before).some((m) => m.type === 'network.connect') &&
-    dialog().children[1].children[2].children.length === 1);
-  check('and leaves the picker up rather than taking it down with the box',
-    picker().hidden === false);
-
-  before = sent.length;
-  click(dialog().children[0].children[1]);
-  /* Absent `enabled` rather than the opposite of what was drawn: the snapshot
-     the picker drew from may already be stale, and a computed opposite would
-     turn the radio back on a moment after somebody turned it off. */
-  check('the header switch toggles the radio without saying which way',
-    sent.slice(before).some((m) => m.type === 'network.radio' &&
-      m.enabled === undefined));
-
-  emit(snapshot({ error: 'Secrets were required, but not provided' }));
-  check('and what NetworkManager said about a refusal is drawn on the picker',
-    dialog().children.at(-1).textContent.includes('Secrets were required'));
-
-  before = sent.length;
-  fire('click');
-  check('a click that missed takes the picker down', picker().hidden === true);
-  check('and stops the scan, which is a radio nobody is looking at',
-    sent.slice(before).some((m) => m.type === 'network.scan' &&
-      m.enabled === false));
-
-  emit({ type: 'network.update', available: false });
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('no NetworkManager is said rather than drawn as an empty list',
-    dialog().children[1].children[0].textContent.includes('NetworkManager'));
-  emit({ type: 'network.update', available: true, wireless: true, enabled: false });
-  check('and a radio that is switched off says that instead',
-    dialog().children[1].children[0].textContent.includes('switched off'));
-  emit({ type: 'shell.command', command: 'network', args: [] });
-}
-
-/* An SSID is drawn sanitized: control, bidi-override and zero-width
- * characters are stripped where a name is shown — the row, the spoken
- * name, the passphrase prompt — so a neighbouring broadcaster cannot draw
- * a trusted name reordered or invisible-spoofed. The name a join is asked
- * for keeps its exact characters: that is what the compositor matches
- * against the radio's. */
-{
-  const picker = () => globalThis.__shell.networkEl;
-  const dialog = () => picker().children[0];
-  const rows = () => (dialog()?.children[1]?.children ?? [])
-    .map((item) => item.children[0]);
-  const click = (el, event = {}) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
-
-  /* U+202E (right-to-left override) reorders what follows it; U+200B is
-   * an invisible zero-width space. Drawn, the first would show the
-   * trusted name backwards-ish and the second would compare visually
-   * equal to it — both stripped before either is shown. */
-  const spoof = 'kit\u202Echen\u200B';
-  emit({
-    type: 'network.update',
-    available: true,
-    wireless: true,
-    enabled: true,
-    state: 'connected',
-    ssid: spoof,
-    access_points: [
-      { ssid: spoof, strength: 90, security: 'wpa2', known: false, active: false },
-    ],
-  });
-  emit({ type: 'shell.command', command: 'network', args: [] });
-
-  /* Row shape: [icon, label, detail] — the label child is index 1. */
-  check('a row draws the SSID without its spoofing characters',
-    rows()[0].children[1].textContent === 'kitchen');
-  /* The spoken name is the sanitized one too: a screen reader reordering
-   * bidi text says the spoofed name just as a drawing does. */
-  check('and the row is named without them',
-    rows()[0].getAttribute('aria-label') === 'kitchen, secured, signal 3 of 4');
-
-  /* The passphrase box opens for the spoofed name, and its prompt — where
-   * the name is trusted most, being the name a secret is about to be typed
-   * for — shows the sanitized form, while the join it submits carries the
-   * exact SSID the compositor sent. */
-  let before = sent.length;
-  click(rows()[0]);
-  check('clicking the spoofed secured network asks for a passphrase',
-    !sent.slice(before).some((m) => m.type === 'network.connect'));
-  const box = () => dialog().children[1].children[0].children[1];
-  const input = () => box().children[0];
-  check('and the prompt names the sanitized SSID',
-    input().placeholder === 'Passphrase for kitchen');
-
-  input().value = 'correct horse';
-  (input().listeners.keydown ?? []).forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {}, key: 'Enter' }));
-  check('but the join is asked for under the exact SSID',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === spoof && m.passphrase === 'correct horse'));
-
-  emit({ type: 'shell.command', command: 'network', args: [] });
-}
-
-/* Placement on a two-monitor desk — see the clipboard's own placement test
- * above for why 50%/50% is the wrong centre and what the harness can check
- * about the fix instead. This is the bug as it was actually reported: the
- * Wi-Fi picker opened from the bar's `net` module landing between two
- * monitors rather than on the one that was clicked. */
-{
-  const picker = () => globalThis.__shell.networkEl;
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 2560, height: 1440,
-      usable_x: 0, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-    { name: 'DP-2', x: 2560, y: 0, width: 2560, height: 1440,
-      usable_x: 2560, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-  emit({ type: 'shell.command', command: 'output.focus', args: ['DP-2'] });
-
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('the docking box sits over the active output, not the middle of the page',
-    picker().style.left === '2560px' && picker().style.top === '0px' &&
-    picker().style.width === '2560px' && picker().style.height === '1440px');
-  emit({ type: 'shell.command', command: 'network', args: [] });
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
-
-/* The Bluetooth picker, which is the same overlay with different verbs. */
-{
-  const picker = () => globalThis.__shell.bluetoothEl;
-  /* The docking box `picker()` names to the compositor is only ever the
-     output-sized frame the dialog is centred in — see renderBluetoothPicker's
-     own comment for why. Everything actually drawn is one level in, inside
-     the `.radio-dialog` that box holds. */
-  const dialog = () => picker().children[0];
-  const rows = () => dialog()?.children[1]?.children ?? [];
-  const click = (el, event = {}) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
-  const fire = (type) => (documentListeners[type] ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('a Bluetooth picker opened before the first snapshot says it is looking',
-    dialog().children[1].children[0].textContent === 'Looking…');
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-
-  emit({ type: 'bluetooth.update', available: true, powered: true,
-    discovering: true, adapter: 'thinkpad', devices: [
-      { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', icon: 'input-mouse',
-        paired: true, trusted: true, connected: true },
-      { address: 'AA:BB:CC:DD:EE:02', name: 'headset', icon: 'audio-headset',
-        paired: true, trusted: true, connected: false },
-      { address: 'AA:BB:CC:DD:EE:03', name: 'speaker', icon: '',
-        paired: false, trusted: false, connected: false, rssi: -74 },
-    ] });
-  check('a snapshot is kept but nothing is drawn until the picker is asked for',
-    picker().children.length === 0);
-
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('the binding opens the picker', picker().hidden === false);
-  check('and starts the discovery, which is the radio transmitting',
-    sent.slice(before).some((m) => m.type === 'bluetooth.scan' &&
-      m.enabled === undefined));
-  check('every device is a row', rows().length === 3);
-  check('a device the adapter can hear says how loudly',
-    rows()[2].children[2].textContent === '-74 dBm');
-
-  before = sent.length;
-  click(rows()[2]);
-  /* One verb for a row somebody tapped. The compositor pairs, trusts and
-     connects in that order — doing it here would be three messages and an
-     order the shell has no reason to know. */
-  check('tapping a device that is not connected connects it, by address',
-    sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-      m.address === 'AA:BB:CC:DD:EE:03' && m.action === 'connect'));
-
-  before = sent.length;
-  click(rows()[0]);
-  check('and tapping the one that is disconnects it',
-    sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-      m.address === 'AA:BB:CC:DD:EE:01' && m.action === 'disconnect'));
-
-  before = sent.length;
-  click(rows()[1], { target: rows()[1].children[3] });
-  check('the cross on a paired device forgets it rather than connecting',
-    sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-      m.address === 'AA:BB:CC:DD:EE:02' && m.action === 'forget') &&
-    !sent.slice(before).some((m) => m.action === 'connect'));
-
-  before = sent.length;
-  click(dialog().children[0].children[1]);
-  check('the header switch toggles the adapter without saying which way',
-    sent.slice(before).some((m) => m.type === 'bluetooth.power' &&
-      m.enabled === undefined));
-
-  before = sent.length;
-  fire('click');
-  check('a click that missed takes the picker down', picker().hidden === true);
-  check('and stops the discovery with it',
-    sent.slice(before).some((m) => m.type === 'bluetooth.scan' &&
-      m.enabled === false));
-
-  emit({ type: 'bluetooth.update', available: false });
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('no adapter is said rather than drawn as an empty list',
-    dialog().children[1].children[0].textContent.includes('No Bluetooth'));
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-}
-
-/* Placement on a two-monitor desk — see the clipboard's own placement test
- * above for why 50%/50% is the wrong centre and what the harness can check
- * about the fix instead. */
-{
-  const picker = () => globalThis.__shell.bluetoothEl;
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 2560, height: 1440,
-      usable_x: 0, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-    { name: 'DP-2', x: 2560, y: 0, width: 2560, height: 1440,
-      usable_x: 2560, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-  emit({ type: 'shell.command', command: 'output.focus', args: ['DP-2'] });
-
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('the docking box sits over the active output, not the middle of the page',
-    picker().style.left === '2560px' && picker().style.top === '0px' &&
-    picker().style.width === '2560px' && picker().style.height === '1440px');
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
-
-/* The on-screen keyboard. Unlike every picker above, what it sends is not a
- * fact read off a snapshot but an instruction — press this key — so what is
- * worth checking is that a tap on a drawn key is the keysym `osk.key` says it
- * is, that Shift and Caps Lock change what gets sent rather than only what is
- * drawn, and that the two independent reasons it can be on screen — the
- * compositor's `osk.wanted` and a person's own Mod4+Shift+k — behave the way
- * their own comments in osk.js say they do. */
-{
-  const el = () => globalThis.__shell.oskEl;
-  const panel = () => el().children[0];
-  const row = (i) => panel().children[i];
-  const press = (button) => (button.listeners.pointerdown ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, pointerId: 1 }));
-  const release = (button) => (button.listeners.pointerup ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, pointerId: 1 }));
-  const tap = (button) => { press(button); release(button); };
-  const clickIt = (button) => (button.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  const keysOf = (m) => m.filter((x) => x.type === 'osk.key');
-
-  check('the keyboard is not drawn until something asks for it',
-    el().children.length === 0);
-
-  let before = sent.length;
-  emit({ type: 'osk.wanted', wanted: true });
-  check('a text-input becoming enabled brings it up on its own',
-    el().hidden === false);
-  check('and what it floats above the windows takes the press but not the keyboard',
-    (sent.slice(before).filter((m) => m.type === 'shell.overlay').at(-1)
-      ?.rects ?? []).some((r) => r.keep_focus === true));
-  check('on the letters page, to start', globalThis.__shell.oskPageForTest === 'letters');
-  check('the top row is the ten letters of a QWERTY keyboard',
-    row(0).children.length === 10 && row(0).children[0].textContent === 'q');
-  check('the middle row is nine letters, no Shift or Backspace on it',
-    row(1).children.length === 9);
-  check('the bottom letter row carries Shift and Backspace either side of seven letters',
-    row(2).children.length === 9 &&
-    row(2).children[1].textContent === 'z');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('tapping "q" presses and releases its own keysym, nothing else',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === 'q'.codePointAt(0) && sent[before].pressed === true &&
-    sent[before + 1].keysym === 'q'.codePointAt(0) && sent[before + 1].pressed === false);
-
-  /* Shift: one tap arms a single capital letter, sent as the base keysym
-     wrapped in a real Shift_L rather than as the capital's own keysym — see
-     the file banner in osk.js for why sending 'A' directly would not work. */
-  clickIt(row(2).children[0]);
-  check('one tap on Shift arms the next letter', globalThis.__shell.oskShiftStateForTest === 'upper');
-  check('and the keyboard redraws showing capitals',
-    row(0).children[0].textContent === 'Q');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  const oneShot = keysOf(sent.slice(before));
-  check('a capital is a real Shift_L held around the base letter, not the capital\'s own keysym',
-    oneShot.length === 4 &&
-    oneShot[0].keysym === 0xffe1 && oneShot[0].pressed === true &&
-    oneShot[1].keysym === 'q'.codePointAt(0) && oneShot[1].pressed === true &&
-    oneShot[2].keysym === 'q'.codePointAt(0) && oneShot[2].pressed === false &&
-    oneShot[3].keysym === 0xffe1 && oneShot[3].pressed === false);
-  check('and the one-shot is consumed: the next letter is lower case again',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-
-  /* Caps Lock: a double tap on Shift, entered the same way a phone keyboard
-     enters it since there is no separate key here to dedicate to it. The
-     lock timer is reset well outside the double-tap window first, or this
-     block's own first click would read as a double tap of the single tap
-     above rather than as the first of a pair of its own. */
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  clickIt(row(2).children[0]);
-  check('a double tap on Shift locks it',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  const capped = keysOf(sent.slice(before));
-  check('a locked capital sends the base keysym with no Shift wrapped around it — '
-    + 'the real Caps Lock modifier is already doing the casing',
-    capped.length === 2 && capped[0].keysym === 'q'.codePointAt(0));
-  check('and Caps Lock does not consume itself the way the one-shot does',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-
-  clickIt(row(2).children[0]);
-  check('a third tap on Shift, not a double tap, leaves Caps Lock',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-
-  /* Symbols: the same base-plus-real-Shift trick, over a different pair of
-     rows, so a shifted symbol's own keysym is never sent either. */
-  const pageToggle = () => row(3).children[0];
-  check('the bottom row opens with the page toggle', pageToggle().textContent === '?123');
-  clickIt(pageToggle());
-  check('the page toggle switches to symbols', globalThis.__shell.oskPageForTest === 'symbols');
-  check('the number row is drawn plain', row(0).children[0].textContent === '1');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('an unshifted digit is sent as itself, no Shift involved',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === '1'.codePointAt(0));
-
-  /* Reset again: without it this tap would land inside the double-tap window
-     of the click that left Caps Lock above and lock it right back on rather
-     than arming a one-shot Shift. */
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  check('Shift is drawn on the symbols page too', row(0).children[0].textContent === '!');
-  before = sent.length;
-  tap(row(0).children[0]);
-  const shiftedSymbol = keysOf(sent.slice(before));
-  check('a shifted symbol is the digit\'s own base keysym under a real Shift, not "!"\'s own',
-    shiftedSymbol[0].keysym === 0xffe1 &&
-    shiftedSymbol[1].keysym === '1'.codePointAt(0));
-  clickIt(pageToggle());
-  check('the toggle reads ABC on the symbols page and switches back',
-    globalThis.__shell.oskPageForTest === 'letters');
-
-  /* Backspace, Space, Enter and the arrows: each its own fixed keysym, none
-     of them touched by Shift. */
-  before = sent.length;
-  tap(row(2).children.at(-1));
-  check('Backspace sends the BackSpace keysym',
-    keysOf(sent.slice(before))[0].keysym === 0xff08);
-
-  const bottomRow = row(3);
-  before = sent.length;
-  tap(bottomRow.children[2]);
-  check('the wide middle key of the bottom row is Space',
-    keysOf(sent.slice(before))[0].keysym === 0x0020);
-  before = sent.length;
-  tap(bottomRow.children.at(-1));
-  check('and the last key of it is Enter',
-    keysOf(sent.slice(before))[0].keysym === 0xff0d);
-
-  const navRow = row(4);
-  before = sent.length;
-  tap(navRow.children[1]);
-  check('the arrow row sends Left, Up, Down, Right in that order',
-    keysOf(sent.slice(before))[0].keysym === 0xff51);
-
-  /* A key held down when the keyboard is hidden out from under it — an
-     `osk.wanted: false` arriving mid-press — must still send its release, or
-     the client the last tap landed on would be left with that key logically
-     down forever. */
-  before = sent.length;
-  press(row(0).children[0]);
-  emit({ type: 'osk.wanted', wanted: false });
-  check('hiding the keyboard mid-press releases whatever was held',
-    keysOf(sent.slice(before)).some((m) => m.pressed === false));
-  check('and the keyboard actually went away', el().hidden === true);
-
-  /* The two independent reasons the keyboard can be up. */
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('Mod4+Shift+k opens it by hand', el().hidden === false);
-  emit({ type: 'osk.wanted', wanted: false });
-  check('a manual open outlives the field it was for losing focus, wanted or not',
-    el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('the same binding closes a manually-opened keyboard', el().hidden === true);
-
-  emit({ type: 'osk.wanted', wanted: true });
-  check('wanted still opens it once nothing is pinning it open', el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('the hide button (the same toggle) dismisses it even though the field is still enabled',
-    el().hidden === true);
-  /* `osk.wanted` is only ever sent on the edge — see its own doc comment in
-     event.rs — so the compositor never repeats a `true` the shell has not
-     seen turn `false` first; a dismissal only has to survive until the next
-     *change*, which is what this checks. */
-  emit({ type: 'osk.wanted', wanted: false });
-  emit({ type: 'osk.wanted', wanted: true });
-  check('a fresh want — the field losing focus and gaining it again — gets to ask again',
-    el().hidden === false);
-
-  /* Closing the keyboard puts the layer back to 'lower' — and Caps Lock is
-     the one state where "back to lower" has something to send. The one-shot
-     Shift is local to this page (the Shift_L it wraps a tap in comes back up
-     inside the tap), so hiding under it owes the seat nothing; Caps Lock
-     latched the seat's own lock modifier on the way in, and that latch
-     outlives the panel, so hiding under it has to send the toggle back out
-     or the seat goes on typing capitals with no keyboard on screen. */
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  check('one-shot armed before the close',
-    globalThis.__shell.oskShiftStateForTest === 'upper');
-
-  before = sent.length;
-  emit({ type: 'osk.wanted', wanted: false });
-  check('hiding under a one-shot Shift drops it back to lower',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-  check('... and owes the seat no keysym for it — none was ever held',
-    keysOf(sent.slice(before)).length === 0);
-  emit({ type: 'osk.wanted', wanted: true });
-  check('reopened, the letters are lower case again',
-    row(0).children[0].textContent === 'q');
-
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  clickIt(row(2).children[0]);
-  check('caps locked again for the close test',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-  check('and the Shift key shows the locked glyph, letters drawn capital',
-    row(2).children[0].textContent === '⇪' && row(0).children[0].textContent === 'Q');
-
-  /* Caps Lock is a letters-only modifier, the way it is on hardware: the
-     symbols page under it shows and sends its digits plain. */
-  clickIt(pageToggle());
-  check('under Caps Lock a digit is still drawn plain',
-    row(0).children[0].textContent === '1');
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('and sent plain — no Shift wrapped around it',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === '1'.codePointAt(0));
-  check('and Caps Lock survives the trip to the symbols page',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-  clickIt(pageToggle());
-
-  before = sent.length;
-  emit({ type: 'osk.wanted', wanted: false });
-  const capsOff = keysOf(sent.slice(before));
-  check('hiding under Caps Lock drops the layer to lower',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-  check('and sends the Caps_Lock toggle back out, so no modifier stays latched in the seat',
-    capsOff.length === 2 &&
-    capsOff[0].keysym === 0xffe5 && capsOff[0].pressed === true &&
-    capsOff[1].keysym === 0xffe5 && capsOff[1].pressed === false);
-  emit({ type: 'osk.wanted', wanted: true });
-  check('reopened after a caps close, letters are lower case and Shift is plain again',
-    row(0).children[0].textContent === 'q' && row(2).children[0].textContent === '⇧');
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('and a tap after reopening types lower case, nothing latched on either side',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === 'q'.codePointAt(0) && sent[before].pressed === true);
-
-  /* The close also clears the double-tap stamp: a stamp from before the
-     panel went away must not make the first Shift tap after reopening read
-     as the second half of a double tap — and lock Caps Lock unasked. The
-     stamp is parked in the future so any click counts as a double tap
-     unless the close cleared it. */
-  globalThis.__shell.oskShiftTappedAtForTest = 1e9;
-  emit({ type: 'osk.wanted', wanted: false });
-  emit({ type: 'osk.wanted', wanted: true });
-  clickIt(row(2).children[0]);
-  check('the first Shift tap after reopening is a one-shot, not an accidental Caps Lock',
-    globalThis.__shell.oskShiftStateForTest === 'upper');
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  check('and a deliberate second tap turns that one-shot back off',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  emit({ type: 'osk.wanted', wanted: false });
-}
-
-/* The `osk` config key: 'auto' (the default), 'manual' and 'off'. Whether
- * `osk.wanted` is ever sent true is the compositor's own decision — see
- * sync_osk_wanted's tests in input.rs, which this file cannot reach — so what
- * is left to check here is the one thing only the shell can enforce: 'off'
- * refuses the chord, and drops a keyboard that was already pinned open the
- * moment the setting reaches it, rather than leaving it up until something
- * else changes. 'manual' is not tested beyond "the chord still works", since
- * as far as this file can see it behaves exactly like 'auto'. */
-{
-  const el = () => globalThis.__shell.oskEl;
-  const config = (osk) => emit({ type: 'config', layout: mode, rules: HARNESS_RULES, osk });
-
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('the chord opens the keyboard under the default auto mode', el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('and closes it again', el().hidden === true);
-
-  config('manual');
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('manual leaves the chord working — only the automatic raise is its own to '
-    + 'suppress, and that half already happened compositor-side', el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('and it still closes', el().hidden === true);
-
-  config('off');
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('off refuses the chord: nothing is sent for it and the keyboard stays down',
-    sent.length === before && el().hidden === true);
-
-  /* A keyboard pinned open by hand under a more permissive setting must not
-     survive a reload that turns it off — see applyOskMode's own comment in
-     osk.js for why 'off' is the one transition that reaches across a pin. */
-  config('auto');
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('back under auto, the chord opens it again', el().hidden === false);
-  before = sent.length;
-  config('off');
-  check('and turning the setting off closes an already-pinned keyboard immediately',
-    el().hidden === true);
-  check('by releasing it in the shell alone — nothing is sent for a reload closing it',
-    !sent.slice(before).some((m) => m.type === 'osk.key'));
-
-  /* Restored for whatever runs after this block. */
-  config('auto');
-}
 
 /* Notifications are the compositor's on D-Bus and the shell's on screen, and
  * each one is drawn over the output of the app that sent it. 'test' matches no
@@ -3701,74 +2435,15 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
 {
   const strip = () => globalThis.__shell.outputs.get('DP-1').notificationsEl;
 
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: [] });
-  emit({ type: 'notification.add', id: 5, app_name: 'test',
-    summary: 'quiet', body: '', urgency: 1, timeout: 0, actions: [] });
-  check('manual DND suppresses notification popups', strip().children.length === 0);
-  check('the manual DND command exposes its current state to the shell',
-    globalThis.__shell.notificationDndForTest === true);
-  const dndSession = globalThis.__shell.sessionForTest.serialise();
-  check('manual DND is written into the shell session',
-    dndSession.notification_dnd === true);
   emit({ type: 'notification.history', entries: [{ id: 5, app_name: 'test',
     summary: 'quiet', body: '', urgency: 1, timeout: 0, actions: [], at: 1 }] });
   emit({ type: 'shell.command', command: 'notifications', args: [] });
   const centreRows = globalThis.__shell.notificationCentreEl.children[0]
     ?.children[0]?.children ?? [];
-  check('a manually suppressed notification remains in history',
+  check('a notification in history is shown in the centre',
     centreRows.some((el) => el._classes.has('notification-centre-row')
       && el.children[1]?.textContent === 'quiet'));
   emit({ type: 'shell.command', command: 'notifications', args: [] });
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-  check('turning manual DND off does not replay an old popup', strip().children.length === 0);
-
-  /* A restore is refused outright over windows already open — the layout
-     part of it, anyway. The DND adoption goes through the same door: it is
-     part of the layout being restored, so a refused restore must not flip
-     it either way, and must not answer the compositor with a setter of its
-     own. Both directions are pinned below: refused while off leaves it off,
-     refused while on leaves it on.
-
-     The accepted half needs an empty `views` to get past the refusal, and
-     the session-mode cases' own shape — clear the map, restore, put the
-     windows back — is the one that keeps the live trees: a restore into an
-     empty session rebuilds the workspaces from the file, and this test
-     restores a file with no windows in it, so the real windows' records are
-     put back over the rebuilt (empty) trees and the trees swapped back in
-     after. */
-  const openViews = [...globalThis.__shell.views.entries()];
-  const openTrees = [...globalThis.__shell.workspaces.entries()];
-  const focusedBefore = globalThis.__shell.focusedIdForTest;
-
-  /* Off (the chord above turned it off), so a refused restore must leave it
-     off — the toggle the user set is not replaced by a file that never
-     landed, on the reload any more than in a running session. */
-  const beforeRefused = sent.length;
-  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
-  check('a restore refused over open windows does not flip DND on a reload',
-    globalThis.__shell.notificationDndForTest === false
-    && !sent.slice(beforeRefused).some((m) => m.type === 'config.notifications'));
-
-  /* On, through the one door an accepted restore opens: an empty session. */
-  globalThis.__shell.views.clear();
-  const beforeRestore = sent.length;
-  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
-  check('manual DND survives a shell reload',
-    globalThis.__shell.notificationDndForTest === true);
-  check('and adopting it at restore sends no setter back',
-    !sent.slice(beforeRestore).some((m) => m.type === 'config.notifications'));
-  for (const [id, view] of openViews) globalThis.__shell.views.set(id, view);
-  for (const [n, tree] of openTrees) globalThis.__shell.workspaces.set(n, tree);
-  if (focusedBefore != null) emit({ type: 'view.focused', id: focusedBefore });
-
-  /* And the other direction, now that it is on: a restore refused over open
-     windows cannot turn it back off either. */
-  const beforeRefusedOn = sent.length;
-  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
-  check('a restore refused over open windows does not flip DND either',
-    globalThis.__shell.notificationDndForTest === true
-    && !sent.slice(beforeRefusedOn).some((m) => m.type === 'config.notifications'));
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
 
   emit({ type: 'notification.add', id: 4, app_name: 'test',
     summary: 'already visible', body: '', urgency: 1, timeout: 0, actions: [] });
@@ -3810,9 +2485,9 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
 
   /* The entrance is checked at the source as well as at the element, because
      what an arrival leaves behind cannot show what it looked like on the way
-     in: `clearProps` takes the inline values off at the end, so a tween that
-     faded the whole way and one that never touched opacity end identically.
-     What can be stated is that neither tween names either property. */
+     in: a tween that faded the whole way and one that never touched opacity
+     end identically. What can be stated is that neither tween names either
+     property, and that both animate the measured box through el.animate. */
   {
     const motion = fs.readFileSync(`${shellDir}/motion.js`, 'utf8');
     const tweens = motion
@@ -3821,6 +2496,9 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     check('neither notification tween asks for opacity or a transform',
       !/\bopacity\s*:/.test(tweens) && !/\bscale\s*:/.test(tweens)
       && !/\b(x|y)\s*:\s*-?\d/.test(tweens));
+    check('both notification tweens collapse the box through el.animate',
+      /motionAnimate\(/.test(tweens)
+      && /notificationCollapsed\(\)/.test(tweens));
   }
 
   const before = sent.length;
@@ -3833,9 +2511,13 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   check('nor scaled on its way out', leaving.style.scale === ''
     && leaving.style.transform === '');
   /* What it does instead: the box itself goes to nothing, so the rectangle
-     the compositor is given and the picture inside it shrink together. */
-  check('what collapses is the box', leaving.style.height === 0
-    && leaving.style.paddingTop === 0 && leaving.style.borderTopWidth === 0);
+     the compositor is given and the picture inside it shrink together. With no
+     el.animate in this headless DOM the exit falls back to completing at once
+     without writing any of those inline values behind it. */
+  check('the fallback exit leaves no inline box values behind',
+    leaving.style.height === ''
+    && leaving.style.paddingTop === ''
+    && leaving.style.borderTopWidth === '');
 
   /* One that has been dismissed animates out, and the removal is what the
      animation is handed rather than something that has already happened — so
@@ -3853,168 +2535,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     summary: 'critical', body: '', urgency: 2, timeout: -1, actions: [] });
   check('a critical notification is kept', true);
   emit({ type: 'notification.close', id: 8 });
-}
-
-/* The bar's do-not-disturb switch, and the config key behind it.
- *
- * The chord existed before this; what these cases hold is the part that was
- * missing: a control on the bar that shows the state without being asked, a
- * `config` answer that survives a restart, and a change that is said in words
- * rather than only drawn. The suppression itself is checked above — what is
- * checked here is that both ways into it arrive at the same state, and that
- * neither the history nor the centre is any of a popup's business. */
-{
-  const out = () => globalThis.__shell.outputs.get('DP-1');
-  const toggle = () => out().modules.dnd;
-  const strip = () => out().notificationsEl;
-  const centreRows = () => globalThis.__shell.notificationCentreEl.children[0]
-    ?.children[0]?.children ?? [];
-
-  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
-    disk_free: 0, net_rx: 0, net_tx: 0 });
-
-  check('the bar carries a do-not-disturb toggle', !!toggle());
-  check('and draws it as off, named and unpressed',
-    toggle().attrs['aria-pressed'] === 'false'
-    && toggle().attrs['aria-label'] === 'Do not disturb, off');
-
-  const before = sent.length;
-  toggle().click();
-  check('clicking the bar toggle turns manual DND on',
-    globalThis.__shell.notificationDndForTest === true);
-  check('the drawn toggle says it is on',
-    toggle().attrs['aria-pressed'] === 'true'
-    && toggle().attrs['aria-label'] === 'Do not disturb, on'
-    && toggle()._classes.has('active'));
-
-  emit({ type: 'notification.add', id: 91, app_name: 'test',
-    summary: 'bar quiet', body: '', urgency: 1, timeout: 0, actions: [] });
-  check('a popup raised while the bar toggle is on is suppressed',
-    strip().children.length === 0);
-
-  check('the bar toggle writes the runtime config key that config.save persists',
-    sent.slice(before).some((m) => m.type === 'config.notifications'
-      && m.dnd === true));
-  check('and says the state out loud for a reader that is not on the button',
-    globalThis.__shell.dndAnnouncerForTest?.textContent === 'Do not disturb on');
-
-  emit({ type: 'notification.history', entries: [{ id: 91, app_name: 'test',
-    summary: 'bar quiet', body: '', urgency: 1, timeout: 0, actions: [], at: 1 }] });
-  emit({ type: 'shell.command', command: 'notifications', args: [] });
-  check('a suppressed notification is still kept in the centre',
-    centreRows().some((el) => el._classes.has('notification-centre-row')
-      && el.children[1]?.textContent === 'bar quiet'));
-  check('and the centre itself is intact', !globalThis.__shell.notificationCentreEl.hidden);
-  emit({ type: 'shell.command', command: 'notifications', args: [] });
-
-  /* The compositor's answer: a reload or the next start hands the same key
-     back. Adopting it is the state moving, not the shell deciding — so it must
-     not be echoed at the compositor as a setter, which on a reload would be a
-     message arriving from each page it just sent one to. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    notifications: { dnd: true } });
-  check('a config carrying the key turns the toggle on',
-    globalThis.__shell.notificationDndForTest === true
-    && toggle().attrs['aria-pressed'] === 'true');
-
-  const adopting = sent.length;
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    notifications: { dnd: false } });
-  check('a later config turns it off again',
-    globalThis.__shell.notificationDndForTest === false
-    && toggle().attrs['aria-pressed'] === 'false');
-  check('and adopting the compositor\'s own answer sends no setter back',
-    !sent.slice(adopting).some((m) => m.type === 'config.notifications'));
-
-  /* Absent is a compositor that does not know the key — an older one, or a
-     config file that never set it — and it must leave the session's answer
-     alone rather than silently turning the switch off. The session's answer
-     here is put there by the restore just below: taking it from a restore
-     rather than from the chord is the stricter setup, because a restore is
-     exactly what must not clobber a choice it was not asked about. A restore
-     over open windows is refused whole (above), so the map is cleared first
-     and the live records are put back over the rebuilt, windowless trees. */
-  const openViews2 = [...globalThis.__shell.views.entries()];
-  const openTrees2 = [...globalThis.__shell.workspaces.entries()];
-  const focusedBefore2 = globalThis.__shell.focusedIdForTest;
-  globalThis.__shell.views.clear();
-  globalThis.__shell.sessionForTest.restore(JSON.stringify({ version: 1,
-    notification_dnd: true, workspaces: {} }));
-  for (const [id, view] of openViews2) globalThis.__shell.views.set(id, view);
-  for (const [n, tree] of openTrees2) globalThis.__shell.workspaces.set(n, tree);
-  if (focusedBefore2 != null) emit({ type: 'view.focused', id: focusedBefore2 });
-  check('the accepted restore is what put the standing answer there',
-    globalThis.__shell.notificationDndForTest === true);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  check('a config without the key leaves the session\'s choice standing',
-    globalThis.__shell.notificationDndForTest === true);
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-  check('and the chord still turns it off', globalThis.__shell.notificationDndForTest === false);
-  check('the toggle is drawn off again', toggle().attrs['aria-pressed'] === 'false');
-
-  /* The `bar_items` override builds the toggle as a span and `updateDndToggle`
-     gives it `role="button"` and `tabindex="0"`, so a reader announces a button
-     and the keyboard can land on it — but a span has no native activation, so
-     without a key handler Enter and Space would do nothing while the shipped
-     `<button>` toggles. The span must answer the keys the way the button does. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['dnd', 'clock'] });
-  const spanToggle = () => out().modules.dnd;
-  check('a bar_items override draws the toggle as a span named a button',
-    spanToggle() !== undefined
-    && spanToggle().tagName === 'span'
-    && spanToggle().attrs.role === 'button'
-    && spanToggle().attrs.tabindex === '0');
-  const keyOn = (el, key, extra = {}) => {
-    let prevented = false;
-    (el.listeners.keydown ?? []).forEach((fn) =>
-      fn({ key, preventDefault: () => { prevented = true; },
-        stopPropagation() {}, ...extra }));
-    return prevented;
-  };
-  keyOn(spanToggle(), 'Enter');
-  check('Enter on the override span toggles DND on',
-    globalThis.__shell.notificationDndForTest === true);
-  keyOn(spanToggle(), ' ');
-  check('and Space on it toggles DND back off',
-    globalThis.__shell.notificationDndForTest === false);
-  keyOn(spanToggle(), 'x');
-  check('an unrelated key on the override span does nothing',
-    globalThis.__shell.notificationDndForTest === false);
-  keyOn(spanToggle(), 'Enter', { repeat: true });
-  check('and a held Enter (auto-repeat) does not toggle again',
-    globalThis.__shell.notificationDndForTest === false);
-
-  /* An element wired as the toggle can be standing for another module by
-     the next click: the override keeps its elements by position, so moving
-     `dnd` off this one and putting `net` (or `clock`) on it reuses the same
-     node — and `wireDndToggle`'s bound-once guard means the toggle handler
-     is still on it. Without the module gate, every click on the reused
-     element would toggle DND beside opening the network picker. */
-  const reused = spanToggle();
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['net', 'clock'] });
-  check('the reused element now stands for the network module',
-    out().modules.net === reused && reused._module === 'net');
-  const beforeReuse = sent.length;
-  reused.click();
-  check('clicking the reused element does not toggle DND',
-    globalThis.__shell.notificationDndForTest === false);
-  check('and it still opens the picker it now stands for',
-    globalThis.__shell.networkEl.hidden === false
-    && sent.slice(beforeReuse).some((m) => m.type === 'network.scan'));
-  keyOn(reused, 'Enter');
-  check('and Enter on the reused element does not toggle DND either',
-    globalThis.__shell.notificationDndForTest === false);
-  emit({ type: 'shell.command', command: 'network', args: [] });
-
-  /* Back to the shipped markup: its toggle is a real `<button>`, whose
-     activation the engine supplies, so it must not also carry a keydown
-     toggle — the keydown would toggle on the press and the engine's click
-     on the release, landing back where it started. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  check('the shipped toggle carries no keydown toggle of its own',
-    (toggle().listeners.keydown ?? []).length === 0);
 }
 
 /* The disk module draws the root filesystem's free space from `disk_free`. A
@@ -4243,34 +2763,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   for (const id of [210, 211]) emit({ type: 'notification.close', id });
   emit({ type: 'notification.history', entries: [] });
 
-  /* The extension hooks still run for every message, including the ones that
-     only raise a count: the filter decides membership, and the render hook
-     decorates the card it is handed. */
-  const reg = sh.registerNotification;
-  const select = sh.applyNotificationExtension;
-  if (typeof reg === 'function' && typeof select === 'function') {
-    const seen = [];
-    reg('notifgroup-test', {
-      filter: (n) => n.body !== 'filtered',
-      render: ({ notification, el }) => {
-        seen.push(notification.body);
-        el.classList.add('notif-group-probe');
-      },
-    });
-    select('notifgroup-test');
-    notify(220, 'probe', 'Grouped', 'g1');
-    notify(221, 'probe', 'Grouped', 'g2');
-    check('the render hook is handed every message in a group',
-      seen.includes('g1') && seen.includes('g2'));
-    check('and its decoration survives the repeat joining the card',
-      cards()[0]?._classes.has('notif-group-probe'));
-    notify(222, 'probe', 'Grouped', 'filtered');
-    check('a filtered repeat does not raise the count',
-      countOf(cards()[0])?.textContent === '2' && !seen.includes('filtered'));
-    select(null);
-    emit({ type: 'notification.close', id: 220 });
-    emit({ type: 'notification.close', id: 221 });
-  }
 }
 
 /* A notification lands on the output where its source window is. A chat client
@@ -4703,10 +3195,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   emit({ type: 'shell.command', command: 'workspace.switch',
     args: [String(freeWorkspace)] });
   check('pinned window survives numbered workspace switches', !pinned.el.hidden);
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  check('overview hides pinned and scratchpad windows',
-    pinned.el.hidden && scratch.el.hidden && pinned.overview === null);
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
   ruleOutput.workspace = ruleOutputWorkspace;
   ruleOutput.previous = ruleOutputPrevious;
   emit({ type: 'config', layout: mode, rules: richRules });
@@ -4899,879 +3387,7 @@ check('a new window fades in from zero',
 check('and ends fully opaque',
   fades[fades.length - 1].opacity === 1);
 
-if (mode === 'tiling') {
-  emit({ type: 'shell.command', command: 'layout.tabbed', args: [] });
-  const shownNow = new Set();
-  for (const [id, v] of globalThis.__shell.views) if (!v.el.hidden) shownNow.add(id);
-  check('tabbed shows exactly one window', shownNow.size === 1);
-  check('the visible one is the focused one', shownNow.has(4));
-
-  emit({ type: 'shell.command', command: 'layout.stacked', args: [] });
-  emit({ type: 'shell.command', command: 'layout.toggle', args: [] });
-  check('survives tabbed -> stacked -> split', process.exitCode !== 1);
-
-  emit({ type: 'view.focused', id: 2 });
-  emit({ type: 'shell.command', command: 'layout.tabbed', args: [] });
-  const after = sent.filter((m) => m.type === 'view.layout' && m.id === 2);
-  check('focused window stays laid out while tabbed', after.length > 0);
-
-  /* Dynamic arrangements. Structure only: the stub returns one fixed rect for
-   * every element, so a measured width would say nothing. What is checked is
-   * the shape of the tree the mode built, and that every window survived it —
-   * an arrangement that loses a window is the failure that matters. */
-  emit({ type: 'shell.command', command: 'layout.toggle', args: [] });
-  const root = () => globalThis.__shell.workspaces.get(1);
-  const ids = () => globalThis.__shell.dynamicOrderForTest(root());
-  const opened = ids().length;
-
-  emit({ type: 'shell.command', command: 'layout.mode', args: ['master-stack'] });
-  check('master-stack puts one window beside the rest',
-    root().children.length === 2
-    && root().children[0].type === 'leaf'
-    && root().children[1].type === 'split');
-  check('the stack runs down the side',
-    root().dir === 'horizontal' && root().children[1].dir === 'vertical');
-  check('and no window was lost', ids().length === opened);
-
-  emit({ type: 'shell.command', command: 'layout.mode', args: ['spiral'] });
-  {
-    /* Each window takes half of what is left, turning ninety degrees each
-       time — so directions must alternate all the way down the nest. */
-    let node = root();
-    let alternated = true;
-    let depth = 0;
-    while (node && node.type === 'split' && node.children.length === 2) {
-      const inner = node.children[1];
-      if (inner && inner.type === 'split') {
-        if (inner.dir === node.dir) alternated = false;
-        depth++;
-      }
-      node = inner;
-    }
-    check('spiral alternates direction at every level', alternated && depth > 0);
-    check('spiral keeps every window', ids().length === opened);
-  }
-
-  emit({ type: 'shell.command', command: 'layout.mode', args: ['bsp'] });
-  check('bsp cuts a wide screen across first', root().dir === 'horizontal');
-  check('bsp keeps every window', ids().length === opened);
-
-  {
-    /* And the other way up, which is the whole of what separates bsp from the
-       spiral: it answers the region in front of it rather than following a
-       fixed turn.
-     *
-     * This is the test the layout did not have, and its absence is why the
-     * bug it now covers survived. workspaceAspect() read `output.width` and
-     * `output.height`, which no output record has: syncOutputs stores them
-     * under `output.rect`. Both comparisons were `undefined > 0`, so every cut
-     * bsp ever made came from the 16:9 guess meant as the fallback for a
-     * workspace that is not on screen. On a 16:9 monitor that is invisible —
-     * bspPick compares w against h and nothing else, so the guess and the
-     * truth agree at every level — and the existing check above passes either
-     * way. Turning the screen on its end is what tells them apart. */
-    const area = globalThis.__shell.outputs
-      .get(globalThis.__shell.activeOutput).windowsEl;
-    const landscape = area.__rect;
-    area.__rect = { left: 0, top: 0, width: 1080, height: 1920 };
-    emit({ type: 'shell.command', command: 'layout.mode', args: ['manual'] });
-    emit({ type: 'shell.command', command: 'layout.mode', args: ['bsp'] });
-    check('and cuts a tall screen down it instead',
-      root().dir === 'vertical');
-    check('the aspect it reads is the tiling area, not the whole output',
-      /windowsAreaOf/.test(src));
-    area.__rect = landscape;
-    emit({ type: 'shell.command', command: 'layout.mode', args: ['manual'] });
-    emit({ type: 'shell.command', command: 'layout.mode', args: ['bsp'] });
-    check('and follows the screen back when it is turned upright',
-      root().dir === 'horizontal');
-  }
-
-  {
-    /* The grid. Every window the same size, in rows — so what is checked is
-       that the rows are the ones a person would draw, that they hold every
-       window, and that the count follows the screen rather than being fixed.
-       The row count is a pure function of (count, w, h) and is checked
-       directly: the shapes worth knowing about are on a 32:9 and on a monitor
-       stood on its end, and the stub has one rect for everything. */
-    const { rows, counts, build } = globalThis.__shell.gridForTest;
-    const [WIDE, TALL] = [[16, 9], [9, 16]];
-
-    check('four windows on 16:9 are two rows of two',
-      rows(4, ...WIDE) === 2 && counts(4, 2).join() === '2,2');
-    check('nine are three rows of three',
-      rows(9, ...WIDE) === 3 && counts(9, 3).join() === '3,3,3');
-    check('six are two rows of three',
-      rows(6, ...WIDE) === 2 && counts(6, 2).join() === '3,3');
-    check('two sit side by side rather than one above the other',
-      rows(2, ...WIDE) === 1);
-    check('one window is one row', rows(1, ...WIDE) === 1);
-
-    check('an ultrawide gets fewer rows than 16:9 for the same windows',
-      rows(4, 32, 9) < rows(4, ...WIDE));
-    check('and a screen on its end gets more',
-      rows(4, ...TALL) > rows(4, ...WIDE));
-
-    /* An odd count cannot fill a lattice, and the choice is between a wider
-       cell in the last row and a hole in the grid. A hole is screen nobody can
-       use, so the remainder goes to the earlier rows and every row stays
-       full. */
-    check('a remainder is spread over the earlier rows, not piled in the last',
-      counts(5, 2).join() === '3,2' && counts(7, 3).join() === '3,2,2');
-    /* One label for the sweep rather than twenty: what is being checked is
-       that no count has a shape that loses a window or asks for an empty
-       row, and the interesting part is which n fails, if any. */
-    let ragged = 0;
-    for (let n = 1; n <= 32; n++) {
-      const shape = counts(n, rows(n, ...WIDE));
-      if (shape.reduce((a, b) => a + b, 0) !== n || shape.some((c) => c < 1)) {
-        ragged = n;
-        break;
-      }
-    }
-    check('every count from one to thirty-two fills every row it asks for',
-      ragged === 0);
-
-    /* A row of one is that window, not a container around it: both render the
-       same, and the extra level is one focus_parent walks and the session
-       writes down for no reason. */
-    const three = build([1, 2, 3], ...WIDE);
-    check('a row holding one window is that window',
-      three.children.length === 2
-      && three.children[0].type === 'split'
-      && three.children[1].type === 'leaf');
-    check('rows stack down the screen and windows run across them',
-      three.dir === 'vertical' && three.children[0].dir === 'horizontal');
-    check('a single row is the root itself rather than a row inside it',
-      build([1, 2], ...WIDE).dir === 'horizontal'
-      && build([1, 2], ...WIDE).children.every((c) => c.type === 'leaf'));
-    check('no windows is no children', build([], ...WIDE).children.length === 0);
-
-    /* And through the shell, on the tree the mode actually builds. */
-    emit({ type: 'shell.command', command: 'layout.mode', args: ['grid'] });
-    check('grid keeps every window', ids().length === opened);
-    check('grid is reachable by name from layout.mode',
-      globalThis.__shell.tilingMode === 'grid');
-    check('and by cycling, like every other arrangement',
-      globalThis.__shell.TILING_MODES.includes('grid'));
-    check('every cell is the same weight, so none is favoured',
-      root().children.every((c) => c.weight === 1
-        && (c.type === 'leaf' || c.children.every((g) => g.weight === 1))));
-    emit({ type: 'shell.command', command: 'layout.mode', args: ['bsp'] });
-  }
-
-  {
-    /* Rebuilding is what resets resize weights, so an arrangement that is
-       already the shape it should be must be left alone — otherwise every
-       relayout during a divider drag throws away the weight the drag is
-       setting. The old cache did this by remembering the window list; the
-       shape comparison that replaced it has to keep the property. */
-    const [first] = root().children;
-    first.weight = 2.5;
-    /* Anything that runs a relayout. Focusing a window that already has focus
-       still rebuilds the tree, which is the path being checked. */
-    emit({ type: 'view.focused', id: ids()[0] });
-    check('an arrangement that has not changed keeps its resize weights',
-      root().children[0].weight === 2.5);
-
-    /* But a change in the window set still rebuilds, weights and all — which
-       is what every dynamic tiler does and what makes the mode dynamic. */
-    emit({ type: 'view.added', id: 91, title: 'weighty', app_id: 'weighty',
-      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-      width: 800, height: 600 });
-    check('and a window opening does rebuild it',
-      root().children[0].weight === 1);
-    emit({ type: 'view.removed', id: 91 });
-  }
-
-  {
-    /* The arrangement cache: a relayout that changed nothing — a focus
-       bounce here, every gesture frame in the field — must not rebuild the
-       tree. Rebuilding is the O(N²) nest, the shape strings and the live
-       aspect measure; the cache serves the last build keyed on window
-       order, mode and aspect, and the shape comparison in arrangeWorkspace
-       still decides adoption, so a weight set by a divider drag survives
-       and an external mutation is still re-adopted from cache. */
-    const share = globalThis.__shell;
-    const cached = share.adaptiveForTest;
-    const home = root();
-    check('the arrangement cache is wired up', typeof cached === 'function');
-
-    const area = share.outputs
-      .get(share.activeOutput).windowsEl;
-    let measures = 0;
-    const origRect = area.getBoundingClientRect.bind(area);
-    area.getBoundingClientRect = () => { measures++; return origRect(); };
-
-    const orderNow = share.dynamicOrderForTest(home);
-    const before = cached(1, orderNow, home).wanted;
-    /* Prime the aspect memo through the relayout the priming call just ran:
-       the second call below is the gesture frame being modelled, and it must
-       be the one that spends no measure. Counting only its own reads keeps
-       the check honest about the frame it names. */
-    emit({ type: 'view.focused', id: orderNow[0] });
-    measures = 0;
-    const again = cached(1, orderNow, home).wanted;
-    /* The second call still reads the area's live size to key on — the memo
-       is keyed on the numbers, so it cannot know they are unchanged without
-       reading them — but it must not rebuild: the same object comes back. */
-    const servedFromCache = before === again && measures <= 1;
-
-    const reordered = [...orderNow].reverse();
-    const rebuilt = cached(1, reordered, home).wanted;
-    const orderMatters = rebuilt !== before;
-
-    /* Back through the original order: the one-entry cache rebuilt for the
-       reversal, so this is a fresh build of the same shape, not a hit. */
-    const restored = cached(1, orderNow, home).wanted;
-    const orderRestored = restored !== rebuilt
-      && share.shapeOfForTest(
-        { type: 'split', dir: restored.dir, children: restored.children })
-        === share.shapeOfForTest(
-          { type: 'split', dir: before.dir, children: before.children });
-
-    area.getBoundingClientRect = origRect;
-    check('an unchanged relayout serves the cached arrangement without rebuilding',
-      servedFromCache && orderMatters && orderRestored);
-  }
-
-  /* Back to manual, and the tree is left alone again. */
-  emit({ type: 'shell.command', command: 'layout.mode', args: ['manual'] });
-  const manualShape = JSON.stringify(root());
-  emit({ type: 'shell.command', command: 'layout.toggle', args: [] });
-  emit({ type: 'shell.command', command: 'layout.toggle', args: [] });
-  check('manual is not rearranged behind your back',
-    JSON.stringify(root()) === manualShape);
-
-  /* No argument cycles, so one key can walk the modes. */
-  emit({ type: 'shell.command', command: 'layout.mode', args: [] });
-  check('layout.mode with no argument moves on',
-    globalThis.__shell.tilingMode !== 'manual');
-  emit({ type: 'shell.command', command: 'layout.mode', args: ['manual'] });
-
-  /* An unknown name must not leave the shell in a mode that does not exist. */
-  emit({ type: 'shell.command', command: 'layout.mode', args: ['fibonacci'] });
-  check('an unknown mode name is not adopted',
-    globalThis.__shell.TILING_MODES.includes(globalThis.__shell.tilingMode));
-  emit({ type: 'shell.command', command: 'layout.mode', args: ['manual'] });
-
-  /* A window opening in a dynamic mode rearranges rather than landing beside
-     the focused one — that is the whole difference from manual. */
-  emit({ type: 'shell.command', command: 'layout.mode', args: ['master-stack'] });
-  emit({ type: 'view.added', id: 90, title: 'extra', app_id: 'test',
-    output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-    width: 800, height: 600 });
-  check('a new window joins the arrangement',
-    globalThis.__shell.dynamicOrderForTest(root()).includes(90));
-  check('and master-stack still has exactly two branches',
-    root().children.length === 2);
-
-  emit({ type: 'view.removed', id: 90 });
-  check('closing it rearranges back', ids().length === opened);
-  emit({ type: 'shell.command', command: 'layout.mode', args: ['manual'] });
-
-  {
-    /* The generated trees, pinned.
-     *
-     * A dynamic arrangement is one rule — this workspace's windows, in tree
-     * order, in; a tree out — and the four modes differ only in what the rule
-     * is. Everything else in the shell reads the result as an ordinary tree,
-     * so the shape is the contract: a change to it that nobody asked for
-     * changes every layout above as well, silently. The stub hands every
-     * element the same rect, so the shape is also the only thing here that
-     * can be stated exactly.
-     *
-     * A workspace of its own, so the fixture is exactly the windows named
-     * below and nothing earlier in this file can move it. The four are opened
-     * in order and then removed again, and the desk is put back on workspace
-     * 1 before the block ends. */
-    emit({ type: 'shell.command', command: 'workspace.switch', args: ['8'] });
-    const home = () => globalThis.__shell.workspaces.get(8);
-    const shape = () => globalThis.__shell.shapeOfForTest(home());
-    const order = () => globalThis.__shell.dynamicOrderForTest(home()).join(',');
-    const arrange = (name) => emit({ type: 'shell.command', command: 'layout.mode',
-      args: [name] });
-    const open = (id) => emit({ type: 'view.added', id, title: `w${id}`,
-      app_id: 'dynamic', output: 'DP-1', min_width: 0, min_height: 0,
-      floating: false, width: 800, height: 600 });
-    const focusOn = (id) => emit({ type: 'view.focused', id });
-    const move = (direction) =>
-      emit({ type: 'shell.command', command: 'window.move', args: [direction] });
-
-    for (const id of [210, 211, 212, 213]) { open(id); focusOn(id); }
-    check('the fixture is the four windows it opened, in that order',
-      order() === '210,211,212,213');
-
-    /* What each mode makes of them. */
-    arrange('master-stack');
-    check('master-stack gives the first window one side and stacks the rest',
-      shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
-    arrange('spiral');
-    check('spiral halves what is left, turning ninety degrees each time',
-      shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
-    arrange('bsp');
-    check('bsp makes the same nest, cutting the region in front of it',
-      shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
-    arrange('grid');
-    check('grid lays four out as two rows of two',
-      shape() === '(vertical/split:(horizontal/split:210 211) (horizontal/split:212 213))');
-
-    {
-      /* Moving a window through a generated arrangement.
-       *
-       * A dynamic mode rebuilds the tree from window order on the way into
-       * every relayout, so a move that splices the tree it was handed is
-       * undone by that rebuild: the leaf is re-parented into the same order
-       * slot, and every press after the first is a no-op. What a move has to
-       * change is the order itself, one place per press, because the order is
-       * the whole input the arrangement is built from.
-       *
-       * The last window of the stack is the case the docs promise: master is
-       * order[0], so three presses of Mod4+Shift+h promote it and one press of
-       * Mod4+Shift+l gives the pane back. */
-      arrange('master-stack');
-      focusOn(213);
-      move('left');
-      check('a move inside an arrangement steps the window one place through the order',
-        order() === '210,211,213,212');
-      move('left');
-      move('left');
-      check('and three presses carry the last of the stack to the master pane',
-        order() === '213,210,211,212'
-        && shape() === '(horizontal/split:213 (vertical/split:210 211 212))');
-      move('right');
-      check('one press back demotes the master again',
-        order() === '210,213,211,212'
-        && shape() === '(horizontal/split:210 (vertical/split:213 211 212))');
-      move('right');
-      move('right');
-      check('and walking it to the end restores the pinned tree',
-        order() === '210,211,212,213'
-        && shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
-    }
-
-    {
-      /* A window that sits first inside its own frame, which is where a
-         structural move has nowhere to go: in the spiral 211 is the first
-         child of the nest, so splicing the tree can only re-insert it at the
-         same index. Its order position is what has to change. */
-      arrange('spiral');
-      focusOn(211);
-      move('left');
-      check('the first window of a spiral frame is not stuck',
-        order() === '211,210,212,213'
-        && shape() === '(horizontal/split:211 (vertical/split:210 (horizontal/split:212 213)))');
-      move('right');
-      check('and moving it back rebuilds the arrangement it came from',
-        order() === '210,211,212,213'
-        && shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
-
-      /* And the walk through the nest, which is the same one place per press
-         as the other modes: the arrangement changes shape under each press,
-         and the window still lands on the next order position. */
-      focusOn(213);
-      for (let step = 0; step < 3; step++) move('left');
-      check('three presses carry the last window through the spiral to the front',
-        order() === '213,210,211,212'
-        && shape() === '(horizontal/split:213 (vertical/split:210 (horizontal/split:211 212)))');
-      for (let step = 0; step < 3; step++) move('right');
-      check('and walking it back restores the spiral',
-        order() === '210,211,212,213'
-        && shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
-    }
-
-    {
-      /* bsp and grid take the same walk through the same order — one place
-         per press, wherever the window happens to sit in the nest or the
-         row. */
-      arrange('bsp');
-      focusOn(212);
-      move('left');
-      check('a move walks the bsp nest one place',
-        order() === '210,212,211,213');
-      move('left');
-      check('and repeated moves keep walking it to the front',
-        order() === '212,210,211,213'
-        && shape() === '(horizontal/split:212 (vertical/split:210 (horizontal/split:211 213)))');
-      move('right');
-      move('right');
-      check('and the nest is back as it was pinned',
-        order() === '210,211,212,213'
-        && shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
-
-      arrange('grid');
-      focusOn(213);
-      move('left');
-      check('a move in the grid walks it one place through reading order',
-        order() === '210,211,213,212'
-        && shape() === '(vertical/split:(horizontal/split:210 211) (horizontal/split:213 212))');
-      move('left');
-      check('across a row boundary too',
-        order() === '210,213,211,212'
-        && shape() === '(vertical/split:(horizontal/split:210 213) (horizontal/split:211 212))');
-      move('right');
-      move('right');
-      check('and walking it back restores the pinned grid',
-        order() === '210,211,212,213'
-        && shape() === '(vertical/split:(horizontal/split:210 211) (horizontal/split:212 213))');
-
-      /* The other grid shape the desk can be in: a screen wide enough to hold
-         all four in one row. Same order, same walk — the move does not care
-         what the arrangement does with the order. */
-      const area = globalThis.__shell.outputs
-        .get(globalThis.__shell.activeOutput).windowsEl;
-      const measured = area.__rect;
-      area.__rect = { left: 0, top: 0, width: 3440, height: 1080 };
-      arrange('manual');
-      arrange('grid');
-      check('four windows on a 32:9 screen are one row',
-        shape() === '(horizontal/split:210 211 212 213)');
-      focusOn(213);
-      for (let step = 0; step < 3; step++) move('left');
-      check('and the same three presses carry it to the front of that row',
-        order() === '213,210,211,212'
-        && shape() === '(horizontal/split:213 210 211 212)');
-      for (let step = 0; step < 3; step++) move('right');
-      area.__rect = measured;
-    }
-
-    {
-      /* The front of the order is the edge of the arrangement, so a move past
-         it changes nothing here — and with one output there is nowhere to
-         carry the window, which is the same answer a manual tree gives at its
-         own edge. */
-      arrange('master-stack');
-      focusOn(210);
-      move('left');
-      check('a move past the front of the arrangement leaves it alone',
-        order() === '210,211,212,213'
-        && shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
-    }
-
-    {
-      /* Moving a whole container inside a generated arrangement.
-       *
-       * focus_parent selects a frame the arrangement built — the stack in
-       * master-stack, a row in the grid — and window.move then moves that
-       * frame, not the focused leaf. Splicing the generated tree cannot say
-       * that to the next relayout: arrangeAll rebuilds the tree from window
-       * order, so the splice is re-parented back into its order slot (the
-       * press does nothing) or, where the splice also changed the order,
-       * re-read as a plain reorder of the neighbouring frames. The
-       * container trades places with the sibling next to it in the order
-       * instead, whole subtrees at a time — the stack crosses the master,
-       * the lower row crosses the one above it — which is the container
-       * version of the one-place leaf move above.
-       *
-       * The rebuild replaces every generated frame, the selected one
-       * included, so a container move spends the selection: the leaf walks
-       * that restore the pinned order below would fall through to carrying
-       * the focused window off the workspace if it still pointed at a frame
-       * that no longer exists. */
-      arrange('master-stack');
-      focusOn(213);
-      emit({ type: 'shell.command', command: 'window.focus_parent' });
-      move('up');
-      check('moving the selected stack up trades it with the master in the order',
-        order() === '211,212,213,210'
-        && shape() === '(horizontal/split:211 (vertical/split:212 213 210))');
-      focusOn(210);
-      for (let step = 0; step < 3; step++) move('left');
-      check('and walking the master back restores the pinned stack',
-        order() === '210,211,212,213');
-
-      arrange('grid');
-      focusOn(212);
-      emit({ type: 'shell.command', command: 'window.focus_parent' });
-      move('up');
-      check('moving a selected grid row up trades it with the row above',
-        order() === '212,213,210,211'
-        && shape() === '(vertical/split:(horizontal/split:212 213) (horizontal/split:210 211))');
-      focusOn(210);
-      move('left');
-      move('left');
-      focusOn(211);
-      move('left');
-      move('left');
-      check('and walking both rows back restores the pinned grid',
-        order() === '210,211,212,213');
-    }
-
-    {
-      /* A window opening joins the arrangement beside the focused one — where
-         insertLeaf put it — and the arrangement is rebuilt around the order
-         that produced. Closing it has to put the arrangement back exactly:
-         this is the pair of events a dynamic mode exists for, and a rebuild
-         that leaves a stray split behind is the failure worth catching. */
-      arrange('master-stack');
-      focusOn(213);
-      open(214);
-      check('a window opened beside the last of the stack joins the stack',
-        shape() === '(horizontal/split:210 (vertical/split:211 212 213 214))');
-      emit({ type: 'view.removed', id: 214 });
-      check('and closing it takes it back out again',
-        shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
-      focusOn(211);
-      open(215);
-      check('a window opened mid-stack lands in the middle of it',
-        shape() === '(horizontal/split:210 (vertical/split:211 215 212 213))');
-      emit({ type: 'view.removed', id: 215 });
-      check('and closing that one restores the stack around the gap',
-        shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
-      check('with every window still the one it was', order() === '210,211,212,213');
-    }
-
-    {
-      /* The spiral again. Five windows flip the root: the cut alternates on
-         the count, and a window joining makes it odd. That is the one part of
-         this shape that is not just the four-window tree with a leaf on the
-         end, which is why it is pinned separately. */
-      arrange('spiral');
-      focusOn(213);
-      open(214);
-      check('a fifth window turns the spiral root back across',
-        shape() === '(vertical/split:210 (horizontal/split:211 (vertical/split:212 (horizontal/split:213 214))))');
-      emit({ type: 'view.removed', id: 214 });
-      check('and closing it turns it back the way it was',
-        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
-      focusOn(211);
-      open(215);
-      check('a window opened in the middle of the spiral is nested there',
-        shape() === '(vertical/split:210 (horizontal/split:211 (vertical/split:215 (horizontal/split:212 213))))');
-      emit({ type: 'view.removed', id: 215 });
-      check('and closing it restores the nest around the gap',
-        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
-      check('with every window still the one it was', order() === '210,211,212,213');
-    }
-
-    {
-      /* bsp is the same nest with the other choice of cut. On this 16:9 area
-         both answer the same at every level, so the four-window trees above
-         are identical — the difference the modes are named for only shows on
-         a screen that is not 16:9, which is the case already covered above.
-         What is pinned here is that an arrival still goes to the end of the
-         nest and a departure still leaves every other window where it was. */
-      arrange('bsp');
-      focusOn(213);
-      open(214);
-      check('a window joining bsp extends the nest rather than the root',
-        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 (vertical/split:213 214))))');
-      emit({ type: 'view.removed', id: 214 });
-      check('and closing it restores the nest',
-        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
-      focusOn(211);
-      open(215);
-      check('a window opened mid-nest is nested beside the one in focus',
-        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:215 (vertical/split:212 213))))');
-      emit({ type: 'view.removed', id: 215 });
-      check('and closing it restores the nest around the gap',
-        shape() === '(horizontal/split:210 (vertical/split:211 (horizontal/split:212 213)))');
-      check('with every window still the one it was', order() === '210,211,212,213');
-    }
-
-    {
-      /* The grid, where an arrival changes the row counts rather than
-         extending anything: five on this screen are two rows of three and
-         two, and the remainder goes to the earlier row. */
-      arrange('grid');
-      focusOn(213);
-      open(214);
-      check('a fifth window makes the grid three and two',
-        shape() === '(vertical/split:(horizontal/split:210 211 212) (horizontal/split:213 214))');
-      emit({ type: 'view.removed', id: 214 });
-      check('and closing it goes back to two rows of two',
-        shape() === '(vertical/split:(horizontal/split:210 211) (horizontal/split:212 213))');
-      focusOn(211);
-      open(215);
-      check('a window opened mid-grid fills the row it was opened in',
-        shape() === '(vertical/split:(horizontal/split:210 211 215) (horizontal/split:212 213))');
-      emit({ type: 'view.removed', id: 215 });
-      check('and closing it leaves no hole behind',
-        shape() === '(vertical/split:(horizontal/split:210 211) (horizontal/split:212 213))');
-      check('with every window still the one it was', order() === '210,211,212,213');
-    }
-
-    {
-      /* Who is master, and what focus has to do with it.
-       *
-       * The master is the first window in tree order — the one that has been
-       * there longest, unless something moved. Focus is not part of that
-       * rule: clicking a window in the stack does not hand it the big pane,
-       * which would rearrange the desktop under every click. What focus
-       * decides is where the *next* window lands, because insertLeaf puts it
-       * beside the focused one and the arrangement is built from the order
-       * that produces. */
-      arrange('master-stack');
-      focusOn(211);
-      open(216);
-      check('a window opened from the stack lands beside it, not in the master pane',
-        shape() === '(horizontal/split:210 (vertical/split:211 216 212 213))');
-      check('and the master is still the window that was there longest',
-        globalThis.__shell.dynamicOrderForTest(home())[0] === 210);
-      emit({ type: 'view.removed', id: 216 });
-      focusOn(210);
-      open(216);
-      check('opening one from the master puts it first in the stack',
-        shape() === '(horizontal/split:210 (vertical/split:216 211 212 213))');
-      emit({ type: 'view.removed', id: 216 });
-      check('and the arrangement closes back up over it',
-        shape() === '(horizontal/split:210 (vertical/split:211 212 213))');
-    }
-
-    {
-      /* Promoting the focused window to master.
-       *
-       * There is no promote command: master is order[0], so moving a window
-       * to the front of the order leads the next arrangement. The move is
-       * made from inside the arrangement itself — a move in a dynamic mode
-       * permutes the order the arrangement is built from — and repeated
-       * presses walk the window through the stack until it holds the pane. */
-      arrange('master-stack');
-      focusOn(213);
-      for (let step = 0; step < 3; step++) move('left');
-      check('moving the focused window left carries it to the front of the order',
-        order() === '213,210,211,212');
-      check('and the arrangement hands it the master pane',
-        shape() === '(horizontal/split:213 (vertical/split:210 211 212))');
-
-      /* And the master leaving, which is the other way the pane changes
-         hands: the next window in order takes it, with no gap left where the
-         master was. */
-      focusOn(213);
-      emit({ type: 'view.removed', id: 213 });
-      check('closing the master gives the pane to the next window in order',
-        shape() === '(horizontal/split:210 (vertical/split:211 212))');
-      focusOn(212);
-      open(217);
-      check('and the arrangement closes back up over the loss',
-        shape() === '(horizontal/split:210 (vertical/split:211 212 217))');
-    }
-
-    {
-      /* Switching arrangement rearranges the same windows.
-       *
-       * Every mode reads its order off the tree the previous one built, so a
-       * switch that loses a window loses it for good — the compositor is
-       * still drawing it, and nothing will ever put it back in the tree. The
-       * order has to survive too, or the window that was master becomes a
-       * different window by nobody's choice. */
-      const beforeSwitch = order();
-      const elements = beforeSwitch.split(',')
-        .map((id) => globalThis.__shell.views.get(Number(id))?.el);
-      const rounds = [];
-      for (const name of ['spiral', 'bsp', 'grid', 'master-stack']) {
-        arrange(name);
-        rounds.push(order());
-      }
-      check('every arrangement is built from the same windows, in the same order',
-        rounds.every((round) => round === beforeSwitch)
-        && beforeSwitch === '210,211,212,217');
-      check('and no window left the desk along the way',
-        order().split(',').every((id) => globalThis.__shell.views.has(Number(id))));
-      check('each window is still drawn in the element it was drawn in',
-        beforeSwitch.split(',').every((id, at) =>
-          globalThis.__shell.views.get(Number(id))?.el === elements[at]));
-      check('with the last one back where it was pinned',
-        shape() === '(horizontal/split:210 (vertical/split:211 212 217))');
-    }
-
-    {
-      /* A tabbed or stacked root whose children already match the wanted
-       * arrangement is not an applied arrangement: `shapeOf` used to compare
-       * only dir/children, so `arrangeWorkspace` skipped the adopt that
-       * clears `layout` to 'split', leaving the root tabbed in a dynamic mode
-       * forever. Mutating the live root's `layout` here is the same direct
-       * tree edit the later blocks in this file use (they assign
-       * `home.children`/`home.dir`). The setup needs the root's current
-       * shape to equal the arrangement `arrange('master-stack')` wants, so
-       * that without the fix the adopt is skipped; assert that precondition
-       * against the pre-fix shape (dir/children only) rather than assuming
-       * it. At this point the desk is master-stack
-       * (horizontal/split:210 (vertical/split:211 212 217)). */
-      const rootBefore = home();
-      const dirChildrenOnly = (node) => node.type === 'leaf'
-        ? String(node.id)
-        : `(${node.dir}:${node.children.map(dirChildrenOnly).join(' ')})`;
-      const preFixShape = dirChildrenOnly(rootBefore);
-      check('the tabbed-root fixture starts with the wrong layout on the right tree',
-        rootBefore.layout === 'split'
-        && preFixShape === '(horizontal:210 (vertical:211 212 217))');
-      rootBefore.layout = 'tabbed';
-      check('shapeOf now distinguishes a tabbed root from the applied arrangement',
-        shape() === '(horizontal/tabbed:210 (vertical/split:211 212 217))');
-      /* `layout.mode master-stack` here would be a no-op — it is already the
-       * mode, and the handler only relayouts on a change — so go via spiral
-       * and back, which runs `arrangeWorkspace` on the way into each. */
-      arrange('spiral');
-      arrange('master-stack');
-      check('arranging a tabbed root with matching children clears it to split',
-        home().layout === 'split'
-        && shape() === '(horizontal/split:210 (vertical/split:211 212 217))');
-      check('and keeps every window, in the same order',
-        order() === '210,211,212,217');
-    }
-
-    /* Back to the desk these cases borrowed. */
-    for (const id of [210, 211, 212, 217]) emit({ type: 'view.removed', id });
-    arrange('manual');
-    emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
-    emit({ type: 'view.focused', id: 4 });
-    check('the desk is back on its own workspace, four windows and all',
-      ids().join(',') === '1,2,3,4');
-  }
-
-  {
-    /* Dragging the gap between two windows, with something between them in
-       the tree that is not on screen.
-     *
-       An unclaimed session slot is a leaf with no window, so it renders
-       nothing — and the divider used to be told which gap it was by counting
-       the elements that did render. Against `children` that number names a
-       different pair: with a slot first, the gap between the two windows
-       carried index 0, and dragging it resized the slot. */
-    const home = root();
-    const shape = JSON.stringify(home);
-    const [firstWindow, secondWindow] = ids();
-    home.children = [
-      { type: 'leaf', id: -500, app: 'ghost', weight: 1 },
-      { type: 'leaf', id: firstWindow, weight: 1 },
-      { type: 'leaf', id: secondWindow, weight: 1 },
-    ];
-    home.dir = 'horizontal';
-    emit({ type: 'view.focused', id: firstWindow });
-
-    const area = globalThis.__shell.outputs
-      .get(globalThis.__shell.activeOutput).windowsEl;
-    const divider = area.querySelector('.divider');
-    check('a gap between the two windows is drawn', divider !== null);
-    if (divider) {
-      const [ghost, left, right] = home.children;
-      for (const fn of divider.listeners.mousedown ?? []) {
-        fn({
-          preventDefault() {}, stopPropagation() {},
-          currentTarget: divider, clientX: 100, clientY: 100,
-        });
-      }
-      for (const fn of windowListeners.mousemove ?? []) {
-        fn({ clientX: 160, clientY: 100 });
-      }
-      for (const fn of windowListeners.mouseup ?? []) fn({});
-
-      check('dragging it resizes the two windows it sits between',
-        left.weight !== 1 && right.weight !== 1);
-      check('and leaves the slot nobody can see alone', ghost.weight === 1);
-    }
-
-    Object.assign(home, JSON.parse(shape));
-    emit({ type: 'view.focused', id: firstWindow });
-  }
-
-  {
-    /* Mod4 + right drag, from an edge other than the one the layout used to
-       assume. The compositor names the corner the press landed nearest; which
-       sibling gives up the space follows from it, so that in every case the
-       edge under the hand is the one that moves.
-     *
-       Before this, every drag pulled the bottom right corner: taking hold of
-       a window on its left and pulling left made it *smaller*, because the
-       only edge that ever moved was the far one. */
-    const home = root();
-    const shape = JSON.stringify(home);
-    const [firstWindow, secondWindow] = ids();
-    home.children = [
-      { type: 'leaf', id: firstWindow, weight: 1 },
-      { type: 'leaf', id: secondWindow, weight: 1 },
-    ];
-    home.dir = 'horizontal';
-    emit({ type: 'view.focused', id: firstWindow });
-
-    const weights = () => home.children.map((child) => child.weight);
-
-    /* The right-hand window, dragged by its left edge: it grows, and the one
-       it takes the space from is the neighbour that edge faces. */
-    emit({ type: 'shell.command', command: 'layout.resize.delta',
-      args: [String(secondWindow), '-100', '0', 'top-left'] });
-    let [left, right] = weights();
-    check('dragging a left edge left grows that window', right > 1);
-    check('and the neighbour it faces gives up the space', left < 1);
-
-    Object.assign(home, JSON.parse(shape));
-    home.children = [
-      { type: 'leaf', id: firstWindow, weight: 1 },
-      { type: 'leaf', id: secondWindow, weight: 1 },
-    ];
-    home.dir = 'horizontal';
-
-    /* The same window by its right edge, which is where a resize used to
-       start whatever the hand was on: the other direction grows it. */
-    emit({ type: 'shell.command', command: 'layout.resize.delta',
-      args: [String(secondWindow), '100', '0', 'bottom-right'] });
-    [left, right] = weights();
-    check('and dragging its right edge right grows it too', right > 1);
-
-    Object.assign(home, JSON.parse(shape));
-    home.children = [
-      { type: 'leaf', id: firstWindow, weight: 1 },
-      { type: 'leaf', id: secondWindow, weight: 1 },
-    ];
-    home.dir = 'horizontal';
-
-    /* The leftmost window has nothing to its left to trade with, so its left
-       edge trades with the other side instead — which still grows it, and is
-       the only thing that keeps a drag on an outermost edge from doing
-       nothing at all. */
-    emit({ type: 'shell.command', command: 'layout.resize.delta',
-      args: [String(firstWindow), '-100', '0', 'top-left'] });
-    [left, right] = weights();
-    check('the outermost edge has no neighbour and takes from the other side',
-      left > 1 && right < 1);
-
-    Object.assign(home, JSON.parse(shape));
-    emit({ type: 'view.focused', id: firstWindow });
-  }
-
-  /* A close on a background workspace collapses that workspace's own tree. The
-     root guard asks the layout mode so it does not inline a scrolling
-     workspace's only column — but it asked with no workspace, which answers for
-     the one being rendered, so a close behind a tiling workspace flattened the
-     column into the root and the stack became side-by-side columns. */
-  {
-    const sh = globalThis.__shell;
-    const away = 12;
-    sh.workspacePolicyForTest.runtime.set(away, { layout: 'scrolling' });
-
-    const back = sh.outputs.get(sh.activeOutput).workspace;
-    emit({ type: 'shell.command', command: 'workspace.switch', args: [String(away)] });
-    for (const id of [310, 311]) {
-      emit({ type: 'view.added', id, title: `s${id}`, app_id: 'stack',
-        output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-        width: 800, height: 600 });
-    }
-    /* One column holding both windows: the shape a scrolling root must keep. */
-    sh.workspaces.set(away, {
-      type: 'split', dir: 'horizontal', weight: 1, layout: 'split', active: 0,
-      children: [{
-        type: 'split', dir: 'vertical', weight: 1, layout: 'split', active: 0,
-        children: [
-          { type: 'leaf', id: 310, weight: 1 },
-          { type: 'leaf', id: 311, weight: 1 },
-        ],
-      }],
-    });
-
-    emit({ type: 'shell.command', command: 'workspace.switch', args: [String(back)] });
-    emit({ type: 'view.removed', id: 310 });
-
-    const root = sh.workspaces.get(away);
-    check('a close on a background scrolling workspace keeps its column',
-      root?.children?.length === 1 && root.children[0].type === 'split');
-    check('and the surviving window is still inside that column',
-      root?.children?.[0]?.children?.some((c) => c.id === 311) === true);
-
-    emit({ type: 'view.removed', id: 311 });
-    sh.workspacePolicyForTest.runtime.delete(away);
-  }
-} else if (mode === 'scrolling') {
+{
   const before = sent.length;
   emit({ type: 'shell.command', command: 'layout.focus', args: ['left'] });
   check('focus left asks for another window',
@@ -5827,1979 +3443,8 @@ if (mode === 'tiling') {
     check('and shift+tab wraps the other way, off the front of the strip',
       back !== undefined && back.id !== 1);
   }
-} else if (mode === 'matrix') {
-  /* The matrix.
-   *
-   * The other layout that computes rectangles, and the other one this harness
-   * can check properly: calculateLayout() is a pure function of (windows,
-   * screen) with no DOM in it at all, so it can be handed a synthetic screen
-   * and asked what it produced. Where those rectangles land on a real panel is
-   * tests/layout.test.js, which needs one. */
-  const matrix = globalThis.__shell.matrixForTest;
-  const SCREEN = { x: 0, y: 0, width: 1920, height: 1050 };
-  const { gap, primaryRatio, minSlotHeight } = matrix.MATRIX;
-  const lay = (n, screen = SCREEN) =>
-    matrix.calculate(Array.from({ length: n }, (_, i) => i + 1), screen);
-
-  {
-    const one = lay(1);
-    check('one window is the whole screen', one.length === 1
-      && one[0].width === SCREEN.width && one[0].height === SCREEN.height);
-    /* Sixty per cent with a hole beside it is not a layout anybody asked for:
-       the split only means something once there is something to put in it. */
-    check('and it is the primary', one[0].tier === 'primary');
-  }
-
-  {
-    const two = lay(2);
-    const [primary, second] = two;
-    check('the focused window takes the share of the width it is meant to',
-      Math.abs(primary.width - (SCREEN.width - gap) * primaryRatio) <= 1);
-    check('at full height, on the left',
-      primary.x === 0 && primary.y === 0 && primary.height === SCREEN.height);
-    check('and the column is what is left of the width, less the gap',
-      second.x === primary.width + gap
-      && second.x + second.width === SCREEN.width);
-    /* Two windows: there is nothing to give the other half of the column to,
-       so the second one has all of it rather than half and a hole. */
-    check('a lone second window has the whole column',
-      second.height === SCREEN.height);
-  }
-
-  {
-    /* The halving itself. Each slot takes half of what the one before it left,
-       and the last one placed takes the remainder — so the column is full to
-       the bottom whatever the count. */
-    const four = lay(4);
-    const slots = four.filter((g) => g.tier === 'slot');
-    check('every window past the first is a slot in the column',
-      slots.length === 3 && four.length === 4);
-    check('and each slot is about half of the one above it',
-      Math.abs(slots[1].height - slots[0].height / 2) <= gap
-      && Math.abs(slots[2].height - slots[1].height) <= gap);
-    check('the slots do not overlap',
-      slots.every((s, i) => i === 0
-        || s.y === slots[i - 1].y + slots[i - 1].height + gap));
-    check('and the column reaches the bottom of the screen',
-      slots.at(-1).y + slots.at(-1).height === SCREEN.height);
-  }
-
-  {
-    /* Logarithmic depth. The bound is a minimum height, not a count, so how
-       many windows the column shows is a function of how tall it is — and it
-       is the *same* function the placement uses, which is why capacity() is
-       asked rather than a number being written down here. */
-    const capacity = matrix.capacity(SCREEN.height, gap, minSlotHeight);
-    check('a column divides into a handful of slots, not a hundred',
-      capacity >= 3 && capacity <= 6);
-    check('and a shorter screen divides into fewer',
-      matrix.capacity(SCREEN.height / 4, gap, minSlotHeight) < capacity);
-    check('never into none, however short',
-      matrix.capacity(10, gap, minSlotHeight) === 1);
-
-    const many = lay(40);
-    check('every window handed in comes back with a rectangle',
-      many.length === 40);
-
-    const drawn = many.filter((g) => !g.hidden);
-    check('but only as many are drawn as the column has room for',
-      drawn.length === capacity + 1);
-    check('and nothing drawn is under the minimum',
-      drawn.filter((g) => g.tier !== 'primary')
-        .every((g) => g.height >= minSlotHeight));
-
-    /* Past the bound they are stacked in the deepest slot: one on top and the
-       rest in the buffer behind it, all at the same rectangle so that
-       whichever comes forward needs no second arithmetic. */
-    const stacked = many.filter((g) => g.tier === 'stacked');
-    check('the overflow is stacked in the last slot',
-      stacked.length === 40 - capacity
-      && stacked.every((g) => g.slot === capacity - 1));
-    check('exactly one of the stack is visible',
-      stacked.filter((g) => !g.hidden).length === 1
-      && stacked[0].hidden === false);
-    check('and they all share one rectangle',
-      stacked.every((g) => g.x === stacked[0].x && g.y === stacked[0].y
-        && g.width === stacked[0].width && g.height === stacked[0].height));
-  }
-
-  {
-    /* The gap is the theme's, not this file's. A layout that hard-coded eight
-       pixels would drift the moment a config theme set --gap to anything else,
-       and the drift is invisible until you look at two windows side by side. */
-    const wide = matrix.calculate([1, 2, 3], SCREEN, { gap: 40 });
-    check('the gap between the primary and the column is the one asked for',
-      wide[1].x === wide[0].width + 40);
-    check('and so is the gap between two slots',
-      wide[2].y === wide[1].y + wide[1].height + 40);
-    check('a wider gap leaves the primary narrower rather than overflowing',
-      wide[0].width < lay(3)[0].width
-      && wide[1].x + wide[1].width === SCREEN.width);
-
-    /* And the outer one, which is the padding on `.windows`: an absolutely
-       positioned field is laid out against the padding box rather than inside
-       it, so nothing takes that off unless this does. Measured through the live
-       path, since it is matrixAreaOf that has to do the subtracting. */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    const live = matrix.recalculate(workspace);
-    const inset = matrix.MATRIX.gap;
-    check('the layout is inset from the edge of the tiling area', live.length > 0
-      && live[0].x === inset && live[0].y === inset);
-    check('on all four sides, not merely the two it starts at',
-      live.every((g) => g.x + g.width <= 1920 - inset
-        && g.y + g.height <= 1050 - inset));
-    check('and the column still reaches the inset bottom',
-      live.filter((g) => g.tier !== 'primary').at(-1).y
-      + live.filter((g) => g.tier !== 'primary').at(-1).height === 1050 - inset);
-  }
-
-  {
-    /* A gap wider than the screen. The compositor accepts a gap up to
-       1<<20, so `gapPx` can hand the kernel a number no output can hold;
-       building `columnX` and the halving from it unclamped placed the
-       column clean off the screen (gap 200 on 100px put it at x=201) and
-       left every secondary window drawn nowhere. The effective gap is
-       clamped against the area before anything is placed, so the column
-       stays inside and a too-wide gap degrades to a narrow one. */
-    const tiny = { x: 0, y: 0, width: 100, height: 100 };
-    const squeezed = matrix.calculate([1, 2], tiny, { gap: 200 });
-    check('a gap wider than the screen still places the column on it',
-      squeezed.length === 2
-      && squeezed.every((g) => g.x >= 0 && g.x + g.width <= tiny.width
-        && g.y >= 0 && g.y + g.height <= tiny.height));
-    check('and the column reaches the far edge rather than past it',
-      squeezed[1].x + squeezed[1].width === tiny.width);
-
-    const huge = matrix.calculate([1, 2, 3], SCREEN, { gap: 1 << 20 });
-    check('the largest gap the compositor accepts fits a real screen',
-      huge.length === 3
-      && huge.every((g) => g.x >= 0 && g.x + g.width <= SCREEN.width
-        && g.y >= 0 && g.y + g.height <= SCREEN.height
-        && g.width >= 1 && g.height >= 1));
-
-    /* The edge gap is the other half: `inner + outer` past the output made
-       matrixAreaOf answer null, which planMatrix reads as an empty plan and
-       blanks the workspace. The live path now yields a one-pixel area
-       instead, inset by as much of the edge as the output can hold. */
-    emit({ type: 'config', layout: 'matrix', gaps: { inner: 4000, outer: 4000, smart: false } });
-    const blanked = matrix.recalculate(globalThis.__shell.workspaceOfForTest(1));
-    check('an edge gap wider than the output does not blank the workspace',
-      blanked.length > 0
-      && blanked.every((g) => g.x >= 0 && g.y >= 0
-        && g.x + g.width <= 1920 && g.y + g.height <= 1050));
-    emit({ type: 'config', layout: 'matrix', gaps: { inner: 8, outer: 0, smart: false } });
-  }
-
-  {
-    /* Deterministic, which is the whole claim: the same two arguments give the
-       same rectangles, and nothing about when it was called reaches them. */
-    check('the layout is a function of its arguments and nothing else',
-      JSON.stringify(lay(7)) === JSON.stringify(lay(7)));
-    check('and it survives a screen with nothing to divide',
-      matrix.calculate([], SCREEN).length === 0
-      && matrix.calculate([1], { x: 0, y: 0, width: 0, height: 0 }).length === 0);
-
-    /* On screen by construction rather than by clamping. */
-    check('no window is placed off the screen it was given',
-      lay(12).every((g) => g.x >= 0 && g.y >= 0
-        && g.x + g.width <= SCREEN.width
-        && g.y + g.height <= SCREEN.height));
-  }
-
-  {
-    /* The state transition. Focus is the entire input to the order, so a
-       view.focused has to move the window it names to the front of the history
-       and leave everything else in the order it already had. */
-    emit({ type: 'view.focused', id: 3 });
-    check('focusing a window puts it at the head of the history',
-      matrix.stack[0] === 3);
-    const behind = matrix.stack.slice(1).filter((id) => id <= 4 && id !== 1);
-    emit({ type: 'view.focused', id: 1 });
-    check('and the one it displaced is next',
-      matrix.stack[0] === 1 && matrix.stack[1] === 3);
-    check('with the rest in the order they already had',
-      matrix.stack.slice(2).filter((id) => id <= 4).join() === behind.join());
-
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    const order = matrix.order(workspace);
-    check('which is the order the layout is built in',
-      order[0] === 1 && order[1] === 3);
-    const live = matrix.recalculate(workspace, SCREEN);
-    check('so the window in focus is the one holding the primary slot',
-      live[0].id === 1 && live[0].tier === 'primary');
-  }
-
-  {
-    /* Leaving the layout has to undo it, for the same reason solar does: a
-       window still carrying a slot's left/top would be placed in the middle of
-       a tiling column, and one still hidden under a stack would stay invisible
-       for the rest of the session. */
-    const view = globalThis.__shell.views.get(2);
-    check('the matrix positions a window absolutely',
-      view.el.classList.contains('tile') && view.el.style.left !== '');
-    emit({ type: 'config', layout: 'tiling' });
-    check('and leaving it clears that off again',
-      view.el.style.left === '' && view.el.style.top === ''
-      && !view.el.classList.contains('tile') && view.el.hidden === false);
-    emit({ type: 'config', layout: 'matrix' });
-  }
-
-  {
-    /* The halving, at the three depths that matter.
-     *
-     * Two windows (nothing to divide — the column is one slot and it takes the
-     * whole height), four (the column's whole depth on this screen) and eight
-     * (past it, so the series stops and the overflow stacks in the last slot
-     * rather than shrinking under the minimum). Whichever it is, the column is
-     * the same geometric series: each slot takes half of what the one above it
-     * left, the last rectangle placed takes the remainder instead of a half,
-     * and the column therefore ends flush with the bottom edge with no dead
-     * space under it. */
-    for (const n of [2, 4, 8]) {
-      const laid = lay(n);
-      const slots = laid.filter((g) => g.tier === 'slot');
-      const stacked = laid.filter((g) => g.tier === 'stacked');
-      const drawn = laid.filter((g) => g.tier !== 'primary' && !g.hidden);
-
-      check(`${n} windows all come back with a rectangle`,
-        laid.length === n && new Set(laid.map((g) => g.id)).size === n);
-      check(`and exactly one of them is the primary`,
-        laid.filter((g) => g.tier === 'primary').length === 1);
-      /* Every slot that is not the last rectangle placed has to be half of the
-         one above it, to the pixel — a rounding rule of its own would drift the
-         column away from the bottom edge by a pixel per window. Anchored twice:
-         the first slot against the column's own height, so a split that halves
-         the wrong quantity is caught at the top, and every later one against
-         its predecessor, so a per-slot error is caught where it is introduced. */
-      check(`the ${n}-window column halves slot by slot`,
-        (slots.length < 2
-          || Math.abs(slots[0].height - (SCREEN.height - gap) / 2) <= 1)
-        && slots.every((s, i) => i === 0
-          || (i === slots.length - 1 && stacked.length === 0)
-          || Math.abs(s.height - (slots[i - 1].height - gap) / 2) <= 1));
-      check(`and no slot is ever given less than the minimum`,
-        slots.every((s) => s.height >= minSlotHeight));
-      check(`the ${n}-window column has no gap and no overlap`,
-        drawn.every((g, i) => i === 0
-          || g.y === drawn[i - 1].y + drawn[i - 1].height + gap));
-      check(`and it reaches the bottom edge exactly`,
-        drawn.at(-1).y + drawn.at(-1).height === SCREEN.height);
-    }
-  }
-
-  {
-    /* Captured while the first workspace is still showing, with its first
-       window in focus: arriving back on it later focuses exactly that window,
-       so the round trip moves nothing and the comparison is of the arrangement
-       alone. */
-    const treeFirst1 = globalThis.__shell.idsOfForTest(1)[0];
-    emit({ type: 'view.focused', id: treeFirst1 });
-    const ws1Order = matrix.order(1);
-    const ws1Layout = matrix.recalculate(1, SCREEN);
-
-    /* The order the halves follow is the focus history, not the tree.
-     *
-     * Eight windows on a workspace of their own, opened in tree order and then
-     * focused out of order, so the two disagree: the primary is the window
-     * focused last rather than the first the tree hands back, and the column
-     * under it is the rest of the history in the order it was focused. That is
-     * the whole claim this layout makes, and it is the one thing a tree of rows
-     * and columns cannot express. */
-    emit({ type: 'shell.command', command: 'workspace.switch', args: [2] });
-    check('a workspace of its own to fill', globalThis.__shell.outputs.get('DP-1').workspace === 2);
-
-    const many = [601, 602, 603, 604, 605, 606, 607, 608];
-    for (const id of many) {
-      emit({ type: 'view.added', id, title: `m${id}`, app_id: 'matrix-many',
-        output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-        width: 800, height: 600 });
-    }
-    emit({ type: 'view.focused', id: 604 });
-
-    const eight = matrix.recalculate(2, SCREEN);
-    check('the primary is the window focused last, not the first in the tree',
-      eight[0].id === 604 && eight[0].tier === 'primary');
-    check('the column is the rest of the history, most recent first',
-      eight.slice(1, 4).map((g) => g.id).join() === '608,607,606');
-    check('and the overflow is stacked in the last slot, still in history order',
-      eight.filter((g) => g.tier === 'stacked').map((g) => g.id).join()
-        === '605,603,602,601');
-    check('so the history, not the tree, decides where the halving falls',
-      Math.abs(eight[1].height - (SCREEN.height - gap) / 2) <= 1
-        && Math.abs(eight[2].height - (eight[1].height - gap) / 2) <= 1);
-
-    /* Closing a window that is not the focused one, and is not even adjacent
-       to it. The slot it held has to close up — the windows below move up, the
-       series continues — rather than being left as a hole in the column. */
-    const primaryBefore = eight[0];
-    const topBefore = eight[1];
-    emit({ type: 'view.removed', id: 607 });
-
-    const seven = matrix.recalculate(2, SCREEN);
-    check('the closed window leaves the history and the order',
-      !matrix.stack.includes(607) && !matrix.order(2).includes(607));
-    check('the focused window closes over it with the rectangle it had',
-      seven[0].id === 604 && seven[0].x === primaryBefore.x
-        && seven[0].y === primaryBefore.y && seven[0].width === primaryBefore.width
-        && seven[0].height === primaryBefore.height);
-    check('the slot above the gap keeps the rectangle it had',
-      seven[1].id === 608 && seven[1].y === topBefore.y
-        && seven[1].height === topBefore.height);
-    check('and the windows below move up into the slot it left',
-      seven[2].id === 606
-        && seven[2].y === seven[1].y + seven[1].height + gap);
-    check('the column is still flush with the bottom, nothing left over',
-      seven.filter((g) => g.tier !== 'primary' && !g.hidden).at(-1).y
-        + seven.filter((g) => g.tier !== 'primary' && !g.hidden).at(-1).height
-        === SCREEN.height);
-    check('and every remaining window still has one rectangle',
-      seven.length === 7 && new Set(seven.map((g) => g.id)).size === 7);
-
-    /* Focus is a splice, not an append. A window already in the history at any
-       depth moves to the front and the list keeps its length; a duplicate entry
-       would hand one window two slots and leave the column a window short. */
-    const depth = matrix.stack.length;
-    emit({ type: 'view.focused', id: 604 });
-    check('focusing the window already in focus changes nothing',
-      matrix.stack[0] === 604 && matrix.stack.length === depth
-        && matrix.stack.filter((id) => id === 604).length === 1);
-    emit({ type: 'view.focused', id: 605 });
-    check('and focusing one from the middle moves it rather than copying it',
-      matrix.stack[0] === 605 && matrix.stack.length === depth
-        && matrix.stack.filter((id) => id === 605).length === 1);
-    check('the history never names the same window twice',
-      new Set(matrix.stack).size === matrix.stack.length);
-    const ord = matrix.order(2);
-    check('nor does the order the layout is built from',
-      ord[0] === 605 && ord.length === 7 && new Set(ord).size === 7);
-
-    /* A switch is not a reset. The history is one list for the whole session,
-       so leaving a workspace and coming back has to put its windows back in the
-       same rectangles: nothing on the workspace carries the arrangement, the
-       order it is laid out in is what remembered it. Each workspace's first
-       window is focused above, so arriving focuses one that is already at the
-       head — the round trip moves nothing and what is compared is the
-       arrangement alone. A switch that rebuilt the column from tree order
-       instead of from the history fails every one of these. */
-    emit({ type: 'view.focused', id: globalThis.__shell.idsOfForTest(2)[0] });
-    const ws2Order = matrix.order(2);
-    const ws2Layout = matrix.recalculate(2, SCREEN);
-
-    emit({ type: 'shell.command', command: 'workspace.switch', args: [1] });
-    check('switching shows the workspace that was asked for',
-      globalThis.__shell.outputs.get('DP-1').workspace === 1);
-    check('and arriving focuses the workspace\'s first window in tree order',
-      globalThis.__shell.focusedIdForTest === treeFirst1);
-    check('the first workspace comes back with its history as it was',
-      matrix.order(1).join() === ws1Order.join());
-    check('so its arrangement is the one it had before the switch, exactly',
-      JSON.stringify(matrix.recalculate(1, SCREEN)) === JSON.stringify(ws1Layout));
-
-    emit({ type: 'shell.command', command: 'workspace.switch', args: [2] });
-    check('and the workspace left behind keeps its own arrangement',
-      globalThis.__shell.outputs.get('DP-1').workspace === 2
-        && matrix.order(2).join() === ws2Order.join());
-    check('restored to the same rectangles it had before the switch',
-      JSON.stringify(matrix.recalculate(2, SCREEN)) === JSON.stringify(ws2Layout));
-
-    /* Leave the session as it was found: the eight windows gone, the first
-       workspace showing, and a history with no ids of removed windows in it. */
-    for (const id of many) emit({ type: 'view.removed', id });
-    emit({ type: 'shell.command', command: 'workspace.switch', args: [1] });
-    check('and the emptied workspace leaves nothing of itself behind',
-      matrix.order(2).length === 0
-        && matrix.stack.every((id) => globalThis.__shell.views.has(id))
-        && globalThis.__shell.outputs.get('DP-1').workspace === 1);
-  }
-
-  const laidOut = new Set(sent.filter((m) => m.type === 'view.layout')
-    .map((m) => m.id).filter((id) => id <= 4));
-  check('every window still reachable', laidOut.size === 4);
-} else if (mode === 'canvas') {
-  /* The canvas.
-   *
-   * Two things worth checking and one that cannot be. The projection is a pure
-   * function of (items, viewport, area) and is checked directly. So is what
-   * panning, zooming and following do to a viewport. What cannot be checked
-   * here is that a click lands on the window it appears to — that is the
-   * compositor's hit test, it has no scale in it, and the zoom cap at 1.0 is
-   * this layout's answer to that until it does. See the header of canvas.js.
-   */
-  const canvas = globalThis.__shell.canvasForTest;
-  /* The one output this harness has. Named once: the live checks below move
-     its workspace about, and a name repeated eight times is a name that gets
-     changed in seven places. */
-  const S_NAME = 'DP-1';
-  const AREA = { x: 8, y: 8, width: 1904, height: 1034 };
-  const near = (a, b, slack = 0.5) => Math.abs(a - b) <= slack;
-  const at = (x, y, zoom = 1) => ({ x, y, zoom });
-  const item = (id, x, y, width = 400, height = 300) =>
-    ({ id, rect: { x, y, width, height } });
-
-  {
-    /* The projection, at 1:1. A window at the world origin is drawn at the top
-       left of the area — not of the output, which is the whole point of the
-       area carrying an inset. */
-    const [one] = canvas.project([item(1, 0, 0)], at(0, 0), AREA);
-    check('a window at the origin is drawn at the top left of the area',
-      one.x === AREA.x && one.y === AREA.y);
-    check('and at 1:1 it is drawn at its own size',
-      one.width === 400 && one.height === 300 && one.scale === 1);
-
-    /* Panning right is looking further right, so the windows move left. The
-       map convention, not the scrollbar one. */
-    const [panned] = canvas.project([item(1, 0, 0)], at(200, 0), AREA);
-    check('panning right moves the windows left',
-      panned.x === AREA.x - 200 && panned.y === AREA.y);
-  }
-
-  {
-    /* The invariant the whole layout exists for: zooming out changes what is
-       *drawn*, never what the client is. A window half-size on screen is still
-       reported at its own width, with the factor beside it — geometry.js sends
-       both and the compositor scales the buffer, so nothing is reconfigured by
-       a pan or a zoom. */
-    const [small] = canvas.project([item(1, 0, 0)], at(0, 0, 0.5), AREA);
-    check('zooming out does not resize the client',
-      small.width === 400 && small.height === 300);
-    check('it only says what to draw it at', small.scale === 0.5);
-    check('and the drawing is half as far across the screen',
-      small.x === AREA.x && canvas.project([item(1, 400, 0)],
-        at(0, 0, 0.5), AREA)[0].x === AREA.x + 200);
-  }
-
-  {
-    /* Off the edge of the view is not drawn at all, which is what keeps a
-       plane holding fifty windows costing what four do. Overlapping the edge
-       is a different answer: that one is drawn and cropped. */
-    const far = canvas.project([item(1, 100000, 0)], at(0, 0), AREA)[0];
-    check('a window past the edge of the view is off screen', far.offscreen);
-    const straddling = canvas.project(
-      [item(1, AREA.width - 100, 0)], at(0, 0), AREA)[0];
-    check('one hanging over it is still drawn', !straddling.offscreen);
-    const behind = canvas.project([item(1, -399, 0)], at(0, 0), AREA)[0];
-    check('and one pixel of a window is enough', !behind.offscreen);
-  }
-
-  {
-    /* Fitting. The cap is the interesting half: a plane that would fit at 3x
-       is shown at 1.0, because 1.0 is the only scale the compositor can route
-       a click through. */
-    const spread = [item(1, 0, 0), item(2, 4000, 2000)];
-    const fitted = canvas.fit(spread, AREA);
-    check('fitting a wide plane zooms out', fitted.zoom < 1);
-    check('but never past the floor',
-      fitted.zoom >= canvas.CANVAS.minZoom);
-
-    const tight = canvas.fit([item(1, 0, 0)], AREA);
-    check('and fitting something that already fits does not zoom in',
-      tight.zoom === 1);
-
-    /* Centred, so the fit lands on the middle of the plane rather than on its
-       top left corner — which is what a clamped zoom would otherwise do. */
-    const placed = canvas.project(spread, fitted, AREA);
-    const centre = {
-      x: (placed[0].x + placed[1].x + placed[1].width * fitted.zoom) / 2,
-      y: (placed[0].y + placed[1].y + placed[1].height * fitted.zoom) / 2,
-    };
-    check('with the plane centred in the area',
-      near(centre.x, AREA.x + AREA.width / 2, 2)
-      && near(centre.y, AREA.y + AREA.height / 2, 2));
-  }
-
-  {
-    /* Following focus moves as little as it can: a window already on screen
-       does not move the view at all, which is what stops every focus change
-       from sliding the whole plane about. */
-    const viewport = at(0, 0);
-    const still = canvas.follow({ x: 200, y: 200, width: 400, height: 300 },
-      viewport, AREA);
-    check('following a window already in view moves nothing',
-      still.x === viewport.x && still.y === viewport.y);
-
-    const away = { x: 3000, y: 0, width: 400, height: 300 };
-    const moved = canvas.follow(away, viewport, AREA);
-    check('following one off to the right pans right',
-      moved.x > viewport.x);
-    /* Flush with the area, which is where the gaps already are: the area is
-       the output inset by the edge gap, and the projection puts that inset in
-       front of every place. A margin on top of it would be a second gap. */
-    check('by just enough to fit it, and no gap on top of the area',
-      canvas.followMargin(AREA) === 0
-      && near(moved.x, away.x + away.width - AREA.width));
-    check('and following never changes the zoom',
-      moved.zoom === viewport.zoom);
-
-    /* An area that lost the gap — what smart gaps do to a plane holding one
-       window — gets it back here, so following leaves the configured gap
-       whatever the area is doing. */
-    const bare = { x: 0, y: 0, width: 1920, height: 1050 };
-    const off = canvas.follow(away, viewport, bare);
-    check('an area with no gap of its own is followed with one',
-      canvas.followMargin(bare) > 0
-      && near(off.x,
-        away.x + away.width + canvas.followMargin(bare) - bare.width));
-
-    /* An oversized window shows its start rather than its end: both branches
-       fire and the top-left one wins. */
-    const huge = canvas.follow({ x: 0, y: 0, width: 9000, height: 9000 },
-      at(500, 500), AREA);
-    check('an oversized window is followed to its top left',
-      near(huge.x, 0) && near(huge.y, 0));
-  }
-
-  {
-    /* Zoom is multiplicative about the middle of the screen, so out and back
-       in is where it started. Additive steps do not compose and anchoring at
-       the viewport origin walks the plane sideways on every press. */
-    const start = at(400, 400, 0.8);
-    const out = canvas.zoomed(start, 1 / canvas.CANVAS.zoomStep, AREA);
-    const back = canvas.zoomed(out, canvas.CANVAS.zoomStep, AREA);
-    check('zooming out and back in returns to the same view',
-      near(back.x, start.x) && near(back.y, start.y)
-      && near(back.zoom, start.zoom, 1e-9));
-
-    let zoom = at(0, 0, 1);
-    for (let i = 0; i < 6; i++) zoom = canvas.zoomed(zoom, 2, AREA);
-    check('and zooming in stops at 1:1', zoom.zoom === 1);
-    check('which is the cap the compositor can hit-test',
-      canvas.clamp(4) === 1 && canvas.CANVAS.maxZoom === 1);
-  }
-
-  {
-    const capture = [...sent].reverse().find((m) => m.type === 'gesture.capture');
-    check('the canvas captures live two-finger pinches',
-      capture?.gestures?.length === 1
-        && capture.gestures[0].kind === 'pinch'
-        && capture.gestures[0].fingers === 2);
-
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    emit({ type: 'shell.command', command: 'canvas.home', args: [] });
-    const start = { ...canvas.viewport(workspace) };
-    const centre = {
-      x: start.x + AREA.width / 2 / start.zoom,
-      y: start.y + AREA.height / 2 / start.zoom,
-    };
-    emit({ type: 'gesture.begin', kind: 'pinch', fingers: 2 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.8, rotation: 0 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.5, rotation: 0 });
-    const pinched = canvas.viewport(workspace);
-    check('a live pinch applies cumulative scale against its starting view',
-      pinched.zoom === 0.5);
-    check('and keeps the screen centre on the same world point',
-      near(pinched.x + AREA.width / 2 / pinched.zoom, centre.x)
-        && near(pinched.y + AREA.height / 2 / pinched.zoom, centre.y));
-    emit({ type: 'gesture.end', kind: 'pinch', cancelled: false });
-
-    emit({ type: 'shell.command', command: 'canvas.home', args: [] });
-    const restored = { ...canvas.viewport(workspace) };
-    emit({ type: 'gesture.begin', kind: 'pinch', fingers: 2 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.25, rotation: 0 });
-    emit({ type: 'gesture.end', kind: 'pinch', cancelled: true });
-    const cancelled = canvas.viewport(workspace);
-    check('a cancelled live pinch restores its whole starting viewport',
-      near(cancelled.x, restored.x) && near(cancelled.y, restored.y)
-        && cancelled.zoom === restored.zoom);
-
-    emit({ type: 'gesture.begin', kind: 'pinch', fingers: 2 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.4, rotation: 0 });
-    emit({ type: 'gesture.begin', kind: 'pinch', fingers: 2 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.8, rotation: 0 });
-    check('an interrupted begin cancels the old live pinch before replacing it',
-      canvas.viewport(workspace).zoom === restored.zoom * 0.8);
-    emit({ type: 'gesture.end', kind: 'pinch', cancelled: true });
-
-    const output = globalThis.__shell.outputs.get(globalThis.__shell.activeOutput);
-    let relayouts = 0;
-    const realReplace = output.windowsEl.replaceChildren.bind(output.windowsEl);
-    output.windowsEl.replaceChildren = (...nodes) => {
-      relayouts++;
-      return realReplace(...nodes);
-    };
-    const realTimeout = global.setTimeout;
-    const realClearTimeout = global.clearTimeout;
-    let idle = null;
-    global.setTimeout = (fn, ms) => {
-      if (ms === 120) idle = fn;
-      return 1;
-    };
-    global.clearTimeout = () => {};
-    emit({ type: 'gesture.begin', kind: 'pinch', fingers: 2 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.5, rotation: 0 });
-    idle();
-    relayouts = 0;
-    emit({ type: 'gesture.end', kind: 'pinch', cancelled: true });
-    check('a delayed live cancellation redraws the restored viewport', relayouts === 1);
-    global.setTimeout = realTimeout;
-    global.clearTimeout = realClearTimeout;
-    delete output.windowsEl.replaceChildren;
-  }
-
-  {
-    /* And now against the live shell, which has four windows open on one
-       workspace. Every one of them is placed: the plane is where windows are,
-       and a window with no place would be a window that is nowhere. */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    const live = canvas.recalculate(workspace, AREA);
-    check('every window on the workspace is on the plane',
-      new Set(live.map((p) => p.id)).size >= 4);
-
-    /* Nothing overlaps exactly: opening several windows without moving any
-       cascades them, or three terminals are one terminal with two behind. */
-    const spots = live.map((p) => `${p.x},${p.y}`);
-    check('and no two of them are in exactly the same place',
-      new Set(spots).size === spots.length);
-
-    const before = { ...canvas.viewport(workspace) };
-    emit({ type: 'shell.command', command: 'canvas.pan', args: ['right'] });
-    check('panning moves the view',
-      canvas.viewport(workspace).x > before.x);
-
-    emit({ type: 'shell.command', command: 'canvas.zoom', args: ['out'] });
-    check('zooming out takes it below 1:1',
-      canvas.viewport(workspace).zoom < 1);
-
-    emit({ type: 'shell.command', command: 'canvas.fit', args: [] });
-    check('fitting keeps it there or further out',
-      canvas.viewport(workspace).zoom <= 1);
-
-    emit({ type: 'shell.command', command: 'canvas.home', args: [] });
-    check('and home comes back to 1:1',
-      canvas.viewport(workspace).zoom === 1);
-
-    /* Tab reaches a window that has been panned off the plane.
-     *
-     * A window outside the view is left out of the render and reported to the
-     * compositor as not on screen, which is what stops its surface being
-     * painted into a hole that is not there — and the compositor's own cycle
-     * walks what is on screen. So Mod4+Tab could reach the windows around the
-     * view and nothing beyond them, and getting to the one you had parked
-     * meant panning to it first: the manoeuvre this layout exists to avoid. */
-    const far = canvas.places.get(4);
-    canvas.places.set(4, { ...far, x: far.x + 100000 });
-    /* A focus event ends in a relayout, which is what re-renders the plane. */
-    emit({ type: 'view.focused', id: 1 });
-
-    const parked = globalThis.__shell.views.get(4);
-    check('the parked window is off the plane and not drawn',
-      parked.el.hidden === true);
-
-    const reached = new Set();
-    for (let i = 0; i < 8; i++) {
-      const mark = sent.length;
-      emit({ type: 'shell.command', command: 'layout.focus', args: ['next'] });
-      const focus = sent.slice(mark).find((m) => m.type === 'view.focus');
-      if (!focus) break;
-      reached.add(focus.id);
-      /* The compositor answers a view.focus with view.focused, and the shell
-         only steps on from where focus actually is. */
-      emit({ type: 'view.focused', id: focus.id });
-    }
-    check('tab reaches the window nobody can see', reached.has(4));
-    check('and every other window on the plane as well',
-      [1, 2, 3, 4].every((id) => reached.has(id)));
-
-    /* Focusing it panned the view onto it, which is what makes "reached"
-       worth anything: a focused window nobody can see is the same bug wearing
-       a different hat. */
-    emit({ type: 'view.focused', id: 4 });
-    check('and following it brought it back on screen',
-      globalThis.__shell.views.get(4).el.hidden === false);
-
-    /* And a floating window, which on a plane is a window like any other: the
-       canvas gives it a place and pans with it. It is out of the tree, so a
-       cycle built from the tree alone walks straight past it — the plane's own
-       order is the one that has everything on it. */
-    emit({ type: 'view.focused', id: 3 });
-    emit({ type: 'shell.command', command: 'layout.float.toggle', args: [] });
-    emit({ type: 'view.focused', id: 1 });
-
-    const afloat = new Set();
-    for (let i = 0; i < 8; i++) {
-      const mark = sent.length;
-      emit({ type: 'shell.command', command: 'layout.focus', args: ['next'] });
-      const focus = sent.slice(mark).find((m) => m.type === 'view.focus');
-      if (!focus) break;
-      afloat.add(focus.id);
-      emit({ type: 'view.focused', id: focus.id });
-    }
-    check('tab reaches a floating window on the plane', afloat.has(3));
-
-    emit({ type: 'view.focused', id: 3 });
-    emit({ type: 'shell.command', command: 'layout.float.toggle', args: [] });
-
-    /* Back the other way, which is the same cycle read backwards. */
-    emit({ type: 'view.focused', id: 1 });
-    const mark = sent.length;
-    emit({ type: 'shell.command', command: 'layout.focus', args: ['prev'] });
-    const back = sent.slice(mark).find((m) => m.type === 'view.focus');
-    check('shift+tab steps the other way', back !== undefined && back.id !== 1);
-
-    canvas.places.set(4, far);
-    emit({ type: 'view.focused', id: 1 });
-
-    /* Moving a window edits the plane rather than the tree — the tree is what
-       every other layout reads, and the canvas leaves it exactly as it found
-       it. */
-    const tree = JSON.stringify(globalThis.__shell.workspaces.get(workspace));
-    const place = { ...canvas.places.get(4) };
-    emit({ type: 'view.focused', id: 4 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
-    check('moving a window moves it across the plane',
-      canvas.places.get(4).x === place.x + canvas.CANVAS.moveStep);
-    check('and leaves the tree alone',
-      JSON.stringify(globalThis.__shell.workspaces.get(workspace)) === tree);
-  }
-
-  {
-    /* The plane is bounded, because a coordinate has to survive the trip to
-       the compositor as an i32. A pan into the edge stops at the edge; a pan
-       whose arithmetic overflows stops there too, rather than snapping the
-       view back to the plane's origin — one oversized delta would otherwise
-       lose everything on the plane.
-     *
-     * Driven through `canvas.pan.delta` because that is the wire path a drag
-     * takes: the compositor sends screen pixels and the layout divides by the
-     * zoom. At 0.25 that multiplies the delta by four, which is what turns a
-     * finite number on the wire into Infinity here. */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    const MAX = canvas.maxCoord;
-    const view = () => canvas.viewport(workspace);
-    const setView = (x, y, zoom) => Object.assign(view(), { x, y, zoom });
-
-    setView(1000, 1000, 1);
-    emit({ type: 'shell.command', command: 'canvas.pan.delta',
-      args: ['-1e308', '0'] });
-    check('a pan past the edge of the plane stops at the edge',
-      view().x === MAX);
-    check('and leaves the other axis where it was', view().y === 1000);
-
-    emit({ type: 'shell.command', command: 'canvas.pan.delta',
-      args: ['-240', '0'] });
-    check('and one more step at the edge moves nothing', view().x === MAX);
-
-    /* The case a plain finite-number clamp gets wrong: clampCanvasCoord
-       answers zero to a non-finite number, which for arithmetic is the
-       *opposite* edge of the plane. */
-    setView(1000, 0, canvas.CANVAS.minZoom);
-    emit({ type: 'shell.command', command: 'canvas.pan.delta',
-      args: ['-1e308', '0'] });
-    check('an overflowing pan saturates instead of returning to the origin',
-      view().x === MAX);
-
-    setView(0, 500, canvas.CANVAS.minZoom);
-    emit({ type: 'shell.command', command: 'canvas.pan.delta',
-      args: ['0', '-1e308'] });
-    check('the same on the vertical axis',
-      view().y === MAX && view().x === 0);
-
-    setView(0, 0, canvas.CANVAS.minZoom);
-    emit({ type: 'shell.command', command: 'canvas.pan.delta',
-      args: ['1e308', '0'] });
-    check('and the far side of the plane saturates at its own bound',
-      view().x === -MAX);
-
-    setView(500, 500, 1);
-    emit({ type: 'shell.command', command: 'canvas.pan.delta',
-      args: ['abc', '0'] });
-    check('a pan of something that is not a number moves nothing',
-      view().x === 500 && view().y === 500);
-
-    /* A dragged window is a coordinate on the same plane and holds at the
-       same bound. */
-    const dragged = canvas.places.get(3);
-    const wasAt = { x: dragged.x, y: dragged.y };
-    setView(0, 0, canvas.CANVAS.minZoom);
-    emit({ type: 'shell.command',
-      command: 'layout.move.delta', args: ['3', '-1e308', '0'] });
-    check('and a window dragged past it stops at the bound too',
-      dragged.x === -MAX);
-    dragged.x = wasAt.x;
-    dragged.y = wasAt.y;
-
-    emit({ type: 'shell.command', command: 'layout.drag.end', args: [] });
-    setView(0, 0, 1);
-  }
-
-  {
-    /* Zoom lives inside [minZoom, maxZoom]. The floor is where a window stops
-       being something you could act on and the ceiling is where the compositor
-       would be enlarging a buffer the client painted smaller — so both ends
-       are hard, and neither drifts when pressed again. */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    const MIN = canvas.CANVAS.minZoom;
-    const MAX = canvas.CANVAS.maxZoom;
-    const view = () => canvas.viewport(workspace);
-    const setView = (x, y, zoom) => Object.assign(view(), { x, y, zoom });
-
-    setView(500, 400, 1);
-    for (let i = 0; i < 12; i++) {
-      emit({ type: 'shell.command', command: 'canvas.zoom', args: ['out'] });
-    }
-    check('zooming out stops at the floor', view().zoom === MIN);
-
-    const atFloor = { x: view().x, y: view().y };
-    for (let i = 0; i < 4; i++) {
-      emit({ type: 'shell.command', command: 'canvas.zoom', args: ['out'] });
-    }
-    check('and pressing out again at the floor moves nothing',
-      view().x === atFloor.x && view().y === atFloor.y
-      && view().zoom === MIN);
-
-    for (let i = 0; i < 12; i++) {
-      emit({ type: 'shell.command', command: 'canvas.zoom', args: ['in'] });
-    }
-    check('zooming in stops at 1:1', view().zoom === MAX);
-
-    /* An exact factor is clamped the same way, and one asked for below the
-       floor lands on the floor rather than stepping *in* — which is where
-       reading a non-positive number as "not an exact zoom" sent it. */
-    setView(500, 400, 0.5);
-    emit({ type: 'shell.command', command: 'canvas.zoom', args: ['0'] });
-    check('a zoom asked below the floor goes out, not in', view().zoom === MIN);
-
-    setView(500, 400, 0.5);
-    emit({ type: 'shell.command', command: 'canvas.zoom', args: ['-2'] });
-    check('and so does a negative one', view().zoom === MIN);
-
-    setView(500, 400, 0.5);
-    emit({ type: 'shell.command', command: 'canvas.zoom', args: ['99'] });
-    check('and one asked past the ceiling stops at 1:1', view().zoom === MAX);
-
-    check('the clamp itself holds both ends',
-      canvas.clamp(0.0001) === MIN && canvas.clamp(4) === MAX
-      && canvas.clamp(NaN) === 1);
-
-    /* A restored viewport is clamped too: a session file written by an older
-       build can carry a zoom that is not one. */
-    canvas.restore({ places: [],
-      viewports: { [workspace]: { x: 0, y: 0, zoom: 8 } } });
-    check('a restored zoom above the ceiling comes back at 1:1',
-      canvas.viewport(workspace).zoom === MAX);
-    canvas.restore({ places: [],
-      viewports: { [workspace]: { x: 0, y: 0, zoom: 0.01 } } });
-    check('and one below the floor comes back on it',
-      canvas.viewport(workspace).zoom === MIN);
-
-    setView(0, 0, 1);
-  }
-
-  {
-    /* Focusing a window that is off the plane pans the view onto it, and no
-       further: the plane moves only as far as the window needs, on each axis
-       independently, and the zoom the user chose is not touched. */
-    const off = canvas.follow({ x: 4000, y: 3000, width: 400, height: 300 },
-      at(0, 0), AREA);
-    const [onto] = canvas.project([item(1, 4000, 3000)], off, AREA);
-    check('a window off the bottom right is followed into view',
-      !onto.offscreen
-      && onto.x >= AREA.x && onto.y >= AREA.y
-      && onto.x + onto.width <= AREA.x + AREA.width
-      && onto.y + onto.height <= AREA.y + AREA.height);
-    check('flush against the edges it came in from, not centred',
-      near(onto.x + onto.width, AREA.x + AREA.width)
-      && near(onto.y + onto.height, AREA.y + AREA.height));
-    check('and the zoom it was being looked at with is kept',
-      off.zoom === 1);
-
-    /* Minimal: a window one pixel over the right edge moves the view one
-       pixel, which is what stops every focus change sliding the plane. */
-    const nudge = canvas.follow(
-      { x: AREA.width - 399, y: 0, width: 400, height: 300 }, at(0, 0), AREA);
-    check('and a window one pixel over the edge moves the view one pixel',
-      nudge.x === 1);
-
-    /* The same through the live shell, where the follow is driven by the
-       focus event rather than called. */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    const place = canvas.places.get(2);
-    const wasAt = { x: place.x, y: place.y };
-    const before = { ...canvas.viewport(workspace) };
-    place.x = before.x + 100000;
-    place.y = before.y + 100000;
-
-    emit({ type: 'view.focused', id: 2 });
-    const after = canvas.viewport(workspace);
-    const area = canvas.area(globalThis.__shell.outputs.get(S_NAME));
-    const [shown] = canvas.project([{ id: 2, rect: place }], after, area);
-    check('focusing a window nobody can see pans the plane onto it',
-      after.x > before.x && after.y > before.y);
-    check('and it is drawn, flush with the edges it came in from',
-      !shown.offscreen
-      && near(shown.x + shown.width, area.x + area.width)
-      && near(shown.y + shown.height, area.y + area.height));
-    check('and following focus leaves the zoom alone',
-      after.zoom === before.zoom);
-
-    place.x = wasAt.x;
-    place.y = wasAt.y;
-    emit({ type: 'view.focused', id: 1 });
-  }
-
-  {
-    /* Two planes, two views. Each workspace's origin is its own and nothing
-       relates one to another, which has to hold for the viewport as well as
-       for the places: panning, zooming or fitting one plane must leave every
-       other plane exactly where its user left it, and the session file has to
-       keep them apart. */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    const other = workspace === 9 ? 8 : 9;
-    /* Read through the accessor rather than holding the object: a zoom
-       replaces the viewport in the map rather than mutating it, as a write to
-       the plane should not be reachable by a stale reference. */
-    const here = () => canvas.viewport(workspace);
-    const there = () => canvas.viewport(other);
-
-    Object.assign(here(), { x: 0, y: 0, zoom: 1 });
-    Object.assign(there(), { x: 2500, y: 1200, zoom: 0.5 });
-
-    emit({ type: 'shell.command', command: 'canvas.pan.delta',
-      args: ['-480', '-240'] });
-    check('panning one plane does not move another',
-      there().x === 2500 && there().y === 1200 && there().zoom === 0.5);
-    check('and the plane that was panned did move', here().x !== 0);
-
-    emit({ type: 'shell.command', command: 'canvas.zoom', args: ['out'] });
-    check('nor does zooming one plane zoom another', there().zoom === 0.5);
-    check('while the one being looked at did zoom', here().zoom < 1);
-
-    emit({ type: 'shell.command', command: 'canvas.fit', args: [] });
-    check('nor does fitting one plane fit another',
-      there().x === 2500 && there().y === 1200 && there().zoom === 0.5);
-
-    /* And the session keeps the two apart in both directions: each plane's
-       view is written under its own key, and restoring one does not put the
-       other back to the origin. */
-    Object.assign(here(), { x: 0, y: 0, zoom: 1 });
-    Object.assign(there(), { x: 700, y: 900, zoom: 0.5 });
-    const saved = canvas.serialise();
-    check('the session writes each plane\'s view under its own key',
-      saved.viewports[workspace]?.x === 0
-      && saved.viewports[workspace]?.zoom === 1
-      && saved.viewports[other]?.x === 700
-      && saved.viewports[other]?.zoom === 0.5);
-
-    canvas.restore({ places: [],
-      viewports: { [other]: { x: 40, y: 60, zoom: 0.5 } } });
-    check('restoring one plane puts it back where the session had it',
-      canvas.viewport(other).x === 40 && canvas.viewport(other).y === 60);
-    check('and leaves the plane the session said nothing about alone',
-      canvas.viewport(workspace).x === 0
-      && canvas.viewport(workspace).y === 0
-      && canvas.viewport(workspace).zoom === 1);
-
-    emit({ type: 'shell.command', command: 'layout.drag.end', args: [] });
-    Object.assign(canvas.viewport(workspace), { x: 0, y: 0, zoom: 1 });
-    Object.assign(canvas.viewport(other), { x: 0, y: 0, zoom: 1 });
-  }
-
-  {
-    /* Two planes do not crowd each other.
-     *
-     * A workspace nothing has drawn yet starts empty, and the first window on
-     * it belongs in the middle of it — not cascaded past windows on another
-     * workspace it will never share a screen with. That is what an empty
-     * second monitor looks like, and comparing against every place in the map
-     * rather than the ones on this plane got it visibly wrong. */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    const other = workspace === 9 ? 8 : 9;
-    const outs = globalThis.__shell.outputs;
-    const host = outs.get(S_NAME);
-    const wasWorkspace = host.workspace;
-
-    host.workspace = other;
-    emit({ type: 'view.added', id: 30, title: 'alone', app_id: 'alone',
-      output: S_NAME, min_width: 0, min_height: 0, floating: false,
-      width: 800, height: 600 });
-
-    const area = canvas.area(host);
-    const view = canvas.viewport(other);
-    const alone = canvas.places.get(30);
-    check('the first window on an empty plane is in the middle of it',
-      alone !== undefined
-      && Math.abs((alone.x + alone.width / 2)
-        - (view.x + area.width / 2)) <= 1
-      && Math.abs((alone.y + alone.height / 2)
-        - (view.y + area.height / 2)) <= 1);
-
-    /* And a second one steps off it — by enough to see, not merely by not
-       being identical. */
-    emit({ type: 'view.added', id: 31, title: 'beside', app_id: 'beside',
-      output: S_NAME, min_width: 0, min_height: 0, floating: false,
-      width: 800, height: 600 });
-    const beside = canvas.places.get(31);
-    check('and the next one is offset far enough to see',
-      Math.abs(beside.x - alone.x) >= canvas.CANVAS.cascade
-      && Math.abs(beside.y - alone.y) >= canvas.CANVAS.cascade);
-
-    emit({ type: 'view.removed', id: 31 });
-
-    /* Filling leaves the gaps even under smart gaps, which is the case that
-       made this measure the output instead of trusting the area: edgeGapPx
-       drops the inner gap for a workspace holding one window, and a plane
-       holding one window would otherwise fill to the bare edge of the
-       monitor. Smart gaps are about a tiled workspace with nothing to divide
-       and have nothing to say about a plane. */
-    /* Carrying the harness's rules, because a config message replaces them
-       and the window rules are what a dozen checks below this one stand on. */
-    emit({ type: 'config', layout: 'canvas', rules: HARNESS_RULES,
-      gaps: { inner: 8, outer: 0, smart: true } });
-    emit({ type: 'view.focused', id: 30 });
-    const bare = canvas.area(host);
-    /* The area lost the inner gap, and the follow margin is where it comes
-       back: zero when the area already carries the gap, the whole of it when
-       smart gaps have taken it off. */
-    const margin = canvas.followMargin(bare);
-    check('the test set smart gaps up: the area itself lost the inner gap',
-      bare.x === 0 && margin > 0);
-
-    const zoom = canvas.viewport(other).zoom;
-    emit({ type: 'shell.command', command: 'canvas.fill', args: [] });
-    const lone = canvas.places.get(30);
-    const screen = host.windowsEl.getBoundingClientRect();
-    const gap = bare.x + margin;
-    check('filling a lone window still stops where the gaps begin',
-      near(lone.width, (screen.width - gap * 2) / zoom)
-      && near(lone.height, (screen.height - gap * 2) / zoom));
-
-    emit({ type: 'config', layout: 'canvas', rules: HARNESS_RULES,
-      gaps: { inner: 8, outer: 0, smart: false } });
-    emit({ type: 'view.removed', id: 30 });
-    host.workspace = wasWorkspace;
-    emit({ type: 'view.focused', id: 4 });
-  }
-
-  {
-    /* The pointer gestures, which is how a canvas is actually used.
-     *
-     * All three arrive as deltas in *screen* pixels from the compositor — it
-     * knows where the pointer went and nothing about the plane — so all three
-     * have to divide by the zoom. Checked at 0.5 for exactly that reason: at
-     * 1.0 a missing division is invisible, which is how it would have shipped.
-     */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    emit({ type: 'view.focused', id: 3 });
-    emit({ type: 'shell.command', command: 'canvas.zoom', args: ['0.5'] });
-    const zoom = canvas.viewport(workspace).zoom;
-    check('the view is zoomed out for these', zoom === 0.5);
-
-    const before = { ...canvas.places.get(3) };
-    emit({ type: 'shell.command',
-      command: 'layout.move.delta', args: ['3', '100', '60'] });
-    const dragged = canvas.places.get(3);
-    check('Mod4 + left drag moves the window across the plane',
-      dragged.x === before.x + 100 / zoom
-      && dragged.y === before.y + 60 / zoom);
-    check('and it is not floated to do it',
-      globalThis.__shell.floatingForTest(3) === null);
-
-    emit({ type: 'shell.command',
-      command: 'layout.resize.delta', args: ['3', '80', '40'] });
-    const resized = canvas.places.get(3);
-    check('Mod4 + right drag resizes it, in world units',
-      resized.width === before.width + 80 / zoom
-      && resized.height === before.height + 40 / zoom);
-
-    /* The corner the hand took hold of, which the compositor works out from
-       which quarter of the window the press landed in and sends along with
-       the delta. Dragging the top left corner up and left grows the window
-       and leaves the bottom right one where it was — the whole point of
-       resizing from an edge other than the one the layout used to assume. */
-    {
-      const start = { ...canvas.places.get(3) };
-      emit({ type: 'shell.command', command: 'layout.resize.delta',
-        args: ['3', '-60', '-20', 'top-left'] });
-      const pulled = canvas.places.get(3);
-      check('a drag on the top left corner grows the window',
-        pulled.width === start.width + 60 / zoom
-        && pulled.height === start.height + 20 / zoom);
-      check('and the bottom right corner stays where it was',
-        pulled.x + pulled.width === start.x + start.width
-        && pulled.y + pulled.height === start.y + start.height);
-    }
-
-    /* A corner that runs into the minimum stops moving with the pointer: a
-       window that has stopped shrinking must not keep sliding across the
-       plane from an edge that can no longer move. */
-    {
-      const start = { ...canvas.places.get(3) };
-      emit({ type: 'shell.command', command: 'layout.resize.delta',
-        args: ['3', '99999', '99999', 'top-left'] });
-      const floored = canvas.places.get(3);
-      check('a top left drag stops at the minimum',
-        floored.width === canvas.CANVAS.minSize
-        && floored.height === canvas.CANVAS.minSize);
-      check('and stops sliding there too',
-        floored.x + floored.width === start.x + start.width
-        && floored.y + floored.height === start.y + start.height);
-    }
-
-    /* A resize cannot go to nothing: a rectangle too small to take hold of is
-       one that cannot be grown again. */
-    emit({ type: 'shell.command',
-      command: 'layout.resize.delta', args: ['3', '-99999', '-99999'] });
-    const tiny = canvas.places.get(3);
-    check('and never below the minimum',
-      tiny.width === canvas.CANVAS.minSize
-      && tiny.height === canvas.CANVAS.minSize);
-
-    /* Mod4+r fills the screen without going fullscreen. Checked at 0.5 like
-       everything else in this block: the size is in world units, so at half
-       zoom a screen-filling window is twice the screen wide on the plane, and
-       a missing division would be invisible at 1.0. */
-    const filling = { ...canvas.viewport(workspace) };
-    const host = globalThis.__shell.outputs.get(S_NAME);
-    const screen = host.windowsEl.getBoundingClientRect();
-    const area = canvas.area(host);
-    /* Where the gaps begin, which is the area's own edge here: without smart
-       gaps in play the area already carries the whole of it, so the follow
-       margin on top is zero. */
-    const gap = area.x + canvas.followMargin(area);
-    check('and the follow margin adds nothing to an area that has the gap',
-      canvas.followMargin(area) === 0 && gap > 0);
-    emit({ type: 'shell.command', command: 'canvas.fill', args: [] });
-    const filled = canvas.places.get(3);
-    check('canvas.fill sizes the focused window to the screen, less the gaps',
-      near(filled.width, (screen.width - gap * 2) / filling.zoom)
-      && near(filled.height, (screen.height - gap * 2) / filling.zoom));
-    /* Drawn where the gap ends: the projection puts area.x in front of the
-       place, so the place carries the difference between the two. */
-    check('and starts where the gaps do',
-      near(filled.x * filling.zoom + area.x - filling.x * filling.zoom, gap)
-      && near(filled.y * filling.zoom + area.y - filling.y * filling.zoom, gap));
-    check('and moves the view not at all: it is a resize, not a pan',
-      near(canvas.viewport(workspace).x, filling.x)
-      && near(canvas.viewport(workspace).y, filling.y)
-      && canvas.viewport(workspace).zoom === filling.zoom);
-    check('and the window is not fullscreen',
-      globalThis.__shell.fullscreenOnForTest(workspace) !== 3);
-
-    /* Dragging the desktop moves the view the other way: the plane follows the
-       hand, rather than sliding out from under it. */
-    const view = { ...canvas.viewport(workspace) };
-    emit({ type: 'shell.command',
-      command: 'canvas.pan.delta', args: ['120', '40'] });
-    const panned = canvas.viewport(workspace);
-    check('dragging the desktop pans the plane with the hand',
-      panned.x === view.x - 120 / zoom && panned.y === view.y - 40 / zoom);
-
-    /* And every window on the plane moves with it rather than easing after it.
-       A pan moves all of them, so none carries the dragged window's own class
-       — the container says it for the lot, and only while the hand is down. */
-    const out = globalThis.__shell.outputs.get(globalThis.__shell.activeOutput);
-    check('a pan drag draws the plane without its animations',
-      out.windowsEl.classList.contains('gesture'));
-    emit({ type: 'shell.command', command: 'layout.drag.end', args: [] });
-    check('and the release puts the animations back',
-      !out.windowsEl.classList.contains('gesture'));
-
-    emit({ type: 'shell.command', command: 'canvas.home', args: [] });
-    emit({ type: 'view.focused', id: 4 });
-  }
-
-  {
-    /* A client's minimum size scales with the picture.
-     *
-     * addView puts the minimum on the element so flexbox enforces it, which is
-     * right in a layout made of flexboxes and wrong in one that draws a window
-     * smaller than it is: `min-width` is in drawn pixels and beats `width`, so
-     * an unscaled minimum stops the element shrinking partway through a zoom
-     * out. reportGeometry then divides the measured size by the scale and asks
-     * the compositor to make the *client* bigger — so zooming out grows every
-     * client instead of shrinking its picture, and a click lands where the
-     * window is laid out rather than where it is drawn. Chrome shows it first,
-     * having the largest minimum of anything most people run. */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    emit({ type: 'view.added', id: 35, title: 'chrome', app_id: 'chrome',
-      output: S_NAME, min_width: 500, min_height: 400, floating: false,
-      width: 900, height: 700 });
-    const view = globalThis.__shell.views.get(35);
-    check('the client named a minimum size',
-      view.minWidth === 500 && view.minHeight === 400);
-
-    emit({ type: 'view.focused', id: 35 });
-    emit({ type: 'shell.command', command: 'canvas.zoom', args: ['0.5'] });
-    const zoom = canvas.viewport(workspace).zoom;
-    check('and the drawn minimum comes down with the zoom',
-      zoom === 0.5
-      && view.el.style.minWidth === `${Math.round(500 * zoom)}px`
-      && view.el.style.minHeight === `${Math.round(400 * zoom)}px`);
-
-    /* The place is the size the client is *asked* to be, so it is the one
-       thing that must never go under the client's own minimum — a window drawn
-       at a size it refused has a picture and an idea of itself that disagree. */
-    emit({ type: 'shell.command',
-      command: 'layout.resize.delta', args: ['35', '-9999', '-9999'] });
-    const place = canvas.places.get(35);
-    check('and the place never goes below what the client accepts',
-      place.width === 500 && place.height === 400);
-
-    /* Leaving the layout hands the unscaled minimum back, or a window that had
-       been zoomed out arrives in a tiling column able to shrink to a quarter of
-       what the client accepts. */
-    /* Through `layout.model` rather than a `config` message: a config without
-       a `rules` key clears the window rules, and the block below needs the one
-       that floats its dialog. */
-    emit({ type: 'shell.command', command: 'layout.model', args: ['tiling'] });
-    check('and leaving the canvas restores the client\'s own minimum',
-      view.el.style.minWidth === '500px'
-      && view.el.style.minHeight === '400px');
-    emit({ type: 'shell.command', command: 'layout.model', args: ['canvas'] });
-
-    emit({ type: 'view.removed', id: 35 });
-    emit({ type: 'shell.command', command: 'canvas.home', args: [] });
-    emit({ type: 'view.focused', id: 4 });
-  }
-
-  {
-    /* A floating window is on the plane like everything else.
-     *
-     * Solar and the matrix leave floating windows out, because a dialog floats
-     * precisely so that it will not be tiled. A plane is not a division of
-     * space and nothing on it is tiled, so there is nothing for that argument
-     * to say here — and leaving them out is not neutral: relayoutAll writes a
-     * floating window's rect straight onto the element in screen coordinates,
-     * so one left off the plane sits still while everything around it pans.
-     * Which windows the compositor floats is not visible to the person at the
-     * screen, so it arrives as "this one window ignores me". */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    /* The view as it stands *before* the window arrives, because that is the
-       one its place is worked out against — focus follows the new window a
-       moment later, and reading the viewport afterwards would be comparing the
-       rect against a plane that has since moved under it. */
-    const opened = { ...canvas.viewport(workspace) };
-    emit({ type: 'view.added', id: 34, title: 'dialogy', app_id: 'dialogy',
-      output: S_NAME, min_width: 0, min_height: 0, floating: false,
-      width: 300, height: 200 });
-    check('the harness floated it, as its rule says',
-      globalThis.__shell.floatingForTest(34) !== null);
-    const place = canvas.places.get(34);
-    check('and a floating window is given a place on the plane',
-      place !== undefined);
-
-    /* At the rect it was told to open at, rather than wherever a new window
-       would go: a rule that says where an application opens still decides. */
-    const rule = globalThis.__shell.floatingForTest(34);
-    const area = canvas.area(globalThis.__shell.outputs.get(S_NAME));
-    check('at the rect it was opened with, not in the middle of the screen',
-      Math.abs(place.x - (opened.x + rule.x - area.x)) <= 1
-      && Math.abs(place.y - (opened.y + rule.y - area.y)) <= 1
-      && place.width === rule.width && place.height === rule.height);
-
-    const before = globalThis.__shell.views.get(34).el.style.left;
-    emit({ type: 'shell.command', command: 'canvas.pan', args: ['right'] });
-    const after = globalThis.__shell.views.get(34).el.style.left;
-    check('and it pans with the plane rather than staying on the screen',
-      before !== '' && after !== '' && before !== after);
-
-    emit({ type: 'view.removed', id: 34 });
-    emit({ type: 'shell.command', command: 'canvas.home', args: [] });
-    emit({ type: 'view.focused', id: 4 });
-  }
-
-  {
-    /* A dialog opens on the window it belongs to.
-     *
-     * The rectangle a dialog arrives with is chosen to centre it on the
-     * *screen*, which is right wherever the window it belongs to is also on
-     * the screen. On a plane with no edges the parent can be anywhere, and the
-     * dialog would open in the middle of the view attached to nothing while
-     * the window that raised it sat off to one side. The compositor knows
-     * whose dialog it is — it reads the same parent link to decide the window
-     * floats at all — and now says so. */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    const host = canvas.places.get(2);
-    /* Put the parent somewhere the view is definitely not centred on, and put
-       it back afterwards — the blocks below read this window's place and a
-       test that moves the furniture should move it back. */
-    const wasAt = { x: host.x, y: host.y };
-    host.x = 6000;
-    host.y = 4000;
-
-    emit({ type: 'view.added', id: 36, title: 'save as', app_id: 'dialogy',
-      output: S_NAME, min_width: 0, min_height: 0, floating: false,
-      parent: 2, width: 300, height: 200 });
-    const dialog = canvas.places.get(36);
-    check('a dialog is placed on its parent, not in the middle of the view',
-      dialog !== undefined
-      && Math.abs((dialog.x + dialog.width / 2)
-        - (host.x + host.width / 2)) <= 1
-      && Math.abs((dialog.y + dialog.height / 2)
-        - (host.y + host.height / 2)) <= 1);
-    check('and keeps the size it was opened at',
-      dialog.width === 300 && dialog.height === 200);
-
-    /* A dialog whose parent the compositor could not name is not a dialog as
-       far as this is concerned, and falls back to the rect it came with.
-       Against the view as it stands *before* it arrives, which is the one its
-       place is worked out from — focus follows it a moment later. */
-    const opened = { ...canvas.viewport(workspace) };
-    emit({ type: 'view.added', id: 37, title: 'orphan', app_id: 'dialogy',
-      output: S_NAME, min_width: 0, min_height: 0, floating: false,
-      width: 300, height: 200 });
-    const orphan = canvas.places.get(37);
-    const rule = globalThis.__shell.floatingForTest(37);
-    const area = canvas.area(globalThis.__shell.outputs.get(S_NAME));
-    check('and one with no parent still opens where it was told to',
-      orphan !== undefined
-      && Math.abs(orphan.x - (opened.x + rule.x - area.x)) <= 1
-      && Math.abs(orphan.y - (opened.y + rule.y - area.y)) <= 1);
-
-    /* A parent whose client refused to be as small as it was asked to be.
-     *
-     * The compositor raises a configure to the client's minimum rather than
-     * sending a request it knows will be refused, and said nothing about it —
-     * so the shell held a rectangle for a window that is a different size, and
-     * a dialog centred on that rectangle came out half the difference off.
-     * Which is exactly how this was found. */
-    const asked = { width: host.width, height: host.height };
-    emit({ type: 'view.configured', id: 2,
-      width: asked.width + 400, height: asked.height + 200 });
-    const corrected = canvas.places.get(2);
-    check('the place takes the size the client was actually given',
-      corrected.width === asked.width + 400
-      && corrected.height === asked.height + 200);
-    check('and the client\'s minimum with it, on the axis that was raised',
-      globalThis.__shell.views.get(2).minWidth === corrected.width
-      && globalThis.__shell.views.get(2).minHeight === corrected.height);
-
-    emit({ type: 'view.added', id: 39, title: 'save', app_id: 'dialogy',
-      output: S_NAME, min_width: 0, min_height: 0, floating: false,
-      parent: 2, width: 300, height: 200 });
-    const onCorrected = canvas.places.get(39);
-    check('so a dialog centres on the window that is really there',
-      Math.abs((onCorrected.x + onCorrected.width / 2)
-        - (corrected.x + corrected.width / 2)) <= 1
-      && Math.abs((onCorrected.y + onCorrected.height / 2)
-        - (corrected.y + corrected.height / 2)) <= 1);
-    emit({ type: 'view.removed', id: 39 });
-
-    /* And a dialog told whose it is *after* it has opened, which is what a
-       portal file chooser is: another process's window, parented over
-       xdg-foreign once an export and an import have gone round, long after it
-       mapped. Until that message it is a window belonging to nothing, and the
-       canvas has already put it in the middle of the view. */
-    emit({ type: 'view.added', id: 38, title: 'open file', app_id: 'portal',
-      output: S_NAME, min_width: 0, min_height: 0, floating: false,
-      width: 300, height: 200 });
-    const stray = { ...canvas.places.get(38) };
-    check('a dialog with no parent yet is placed somewhere of its own',
-      Math.abs((stray.x + stray.width / 2)
-        - (host.x + host.width / 2)) > 1);
-
-    emit({ type: 'view.parent', id: 38, parent: 2 });
-    const settled = canvas.places.get(38);
-    check('and moves onto its parent once it is named',
-      Math.abs((settled.x + settled.width / 2)
-        - (host.x + host.width / 2)) <= 1
-      && Math.abs((settled.y + settled.height / 2)
-        - (host.y + host.height / 2)) <= 1);
-
-    /* But not a window someone has already dragged: a late message from a
-       client does not get to undo a placement a person made. */
-    emit({ type: 'shell.command',
-      command: 'layout.move.delta', args: ['38', '300', '150'] });
-    const dragged = { ...canvas.places.get(38) };
-    emit({ type: 'view.parent', id: 38, parent: 2 });
-    check('a dialog the user has moved stays where they put it',
-      canvas.places.get(38).x === dragged.x
-      && canvas.places.get(38).y === dragged.y);
-
-    emit({ type: 'view.removed', id: 36 });
-    emit({ type: 'view.removed', id: 37 });
-    emit({ type: 'view.removed', id: 38 });
-    host.x = wasAt.x;
-    host.y = wasAt.y;
-    emit({ type: 'view.focused', id: 4 });
-  }
-
-  {
-    /* A window sent to another workspace lands where it looked like it was.
-     *
-     * Each plane's coordinates are its own — nothing relates workspace 1's
-     * origin to workspace 7's — so carrying the numbers across names a
-     * different place. Both ways that fails are worse than they sound: the
-     * window arrives off the screen and sending it away looks like losing it,
-     * and then focus follows it into view and drags the whole destination
-     * plane across to find it, so the windows already there are the ones that
-     * vanish. Sending one window away moved everything.
-     *
-     * What crosses is the position on the *screen*: the offset it had from the
-     * corner of its old view, it has from the corner of the new one. */
-    const from = globalThis.__shell.workspaceOfForTest(1);
-    const to = 7;
-    const canvasView = canvas.viewport(to);
-    canvasView.x = 4000;
-    canvasView.y = 1500;
-
-    /* Focus first, then read the view: focusing a window pans the plane to
-       bring it in, so a snapshot taken before would be of a view the move no
-       longer happens from. */
-    emit({ type: 'view.focused', id: 2 });
-    const source = { ...canvas.viewport(from) };
-    const before = { ...canvas.places.get(2) };
-    const offset = {
-      x: (before.x - source.x) * source.zoom,
-      y: (before.y - source.y) * source.zoom,
-    };
-
-    emit({ type: 'shell.command', command: 'workspace.move',
-      args: [String(to)] });
-    check('the window went to the other workspace',
-      globalThis.__shell.workspaceOfForTest(2) === to);
-
-    const after = canvas.places.get(2);
-    const target = canvas.viewport(to);
-    check('and its place is rewritten for the plane it arrived on',
-      after.x !== before.x);
-    check('keeping the offset it had from the corner of the view',
-      Math.abs((after.x - target.x) * target.zoom - offset.x) <= 1
-      && Math.abs((after.y - target.y) * target.zoom - offset.y) <= 1);
-
-    /* Which is the whole point: it is already in sight, so nothing has to pan
-       to find it and the windows already on that plane stay where they are. */
-    const settled = { ...canvas.viewport(to) };
-    emit({ type: 'view.focused', id: 2 });
-    check('so following it moves the destination plane not at all',
-      canvas.viewport(to).x === settled.x
-      && canvas.viewport(to).y === settled.y);
-
-    emit({ type: 'shell.command', command: 'workspace.move',
-      args: [String(from)] });
-    emit({ type: 'view.focused', id: 4 });
-  }
-
-  {
-    /* Surviving a reload.
-     *
-     * A reload is a new page: both maps come back empty and every window is
-     * replayed. The plane *is* the layout here, so losing it loses more than a
-     * reload costs any other model — hence a place in the session file, keyed
-     * by application as the floating rects are, claimed as the windows return.
-     */
-    const saved = globalThis.__shell.sessionForTest.serialise();
-    check('the session file carries the plane',
-      Array.isArray(saved.canvas?.places) && saved.canvas.places.length >= 4);
-    check('with an application on each place, which is what claims it',
-      saved.canvas.places.every((p) => typeof p.app === 'string' && p.app
-        && Number.isFinite(p.x) && Number.isFinite(p.y)
-        && p.width > 0 && p.height > 0));
-    check('and where each plane was being looked at from',
-      saved.canvas.viewports !== undefined
-      && Object.keys(saved.canvas.viewports).length > 0);
-
-    /* And back the other way: a replayed window takes the place its
-       application left rather than being seeded in the middle. */
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    canvas.restore({ places: [{ app: 'returning', workspace,
-      x: 4321, y: 1234, width: 640, height: 480 }], viewports: {} });
-    check('a saved place waits to be claimed', canvas.slots.length === 1);
-
-    emit({ type: 'view.added', id: 32, title: 'returning',
-      app_id: 'returning', output: S_NAME, min_width: 0, min_height: 0,
-      floating: false, width: 800, height: 600, replay: true });
-    const back = canvas.places.get(32);
-    check('and a window coming back lands on it',
-      back?.x === 4321 && back?.y === 1234
-      && back?.width === 640 && back?.height === 480);
-    check('which takes the place out of the list', canvas.slots.length === 0);
-
-    /* A place nothing came back for is dropped rather than handed to whatever
-       opens next. */
-    canvas.restore({ places: [{ app: 'never', workspace,
-      x: 10, y: 10, width: 100, height: 100 }], viewports: {} });
-    canvas.drop();
-    emit({ type: 'view.added', id: 33, title: 'later', app_id: 'later',
-      output: S_NAME, min_width: 0, min_height: 0, floating: false,
-      width: 800, height: 600 });
-    const later = canvas.places.get(33);
-    check('an unclaimed place is not given to a later window',
-      later !== undefined && !(later.x === 10 && later.y === 10));
-
-    /* The viewport comes back too, so a reload does not scroll the plane back
-       to where it started. */
-    canvas.restore({ places: [], viewports: { [workspace]: {
-      x: 250, y: 125, zoom: 0.5 } } });
-    const view = canvas.viewport(workspace);
-    check('and the view is where it was left',
-      view.x === 250 && view.y === 125 && view.zoom === 0.5);
-
-    emit({ type: 'view.removed', id: 32 });
-    emit({ type: 'view.removed', id: 33 });
-    emit({ type: 'shell.command', command: 'canvas.home', args: [] });
-  }
-
-  {
-    /* Leaving the layout has to undo it, for the same reason solar and the
-       matrix do: a window still carrying a place would be positioned in the
-       middle of a tiling column. The places themselves survive on purpose —
-       coming back should find the plane as it was left. */
-    const view = globalThis.__shell.views.get(2);
-    check('the canvas positions a window absolutely',
-      view.el.classList.contains('plane') && view.el.style.left !== '');
-    const kept = { ...canvas.places.get(2) };
-    emit({ type: 'config', layout: 'tiling' });
-    check('and leaving it clears that off again',
-      view.el.style.left === '' && view.el.style.top === ''
-      && !view.el.classList.contains('plane') && view.el.hidden === false);
-    check('but the plane remembers where everything was',
-      canvas.places.get(2).x === kept.x && canvas.places.get(2).y === kept.y);
-    emit({ type: 'config', layout: 'canvas' });
-    check('and going back puts it back there',
-      canvas.places.get(2).x === kept.x);
-  }
-
-  const laidOut = new Set(sent.filter((m) => m.type === 'view.layout')
-    .map((m) => m.id).filter((id) => id <= 4));
-  check('every window still reachable', laidOut.size === 4);
-} else {
-  /* Solar.
-   *
-   * The only layout here whose rectangles are arithmetic rather than flexbox,
-   * which is exactly the part a stubbed DOM can check and the part it usually
-   * cannot: getBoundingClientRect returns a fixed number, so what
-   * reportGeometry sends under this harness is fiction — but
-   * recalculateSolarLayout() is a pure function of (ids, sun, area) and can be
-   * handed a synthetic output and asked what it produced. Where the rectangles
-   * land on a real screen is tests/layout.test.js, which needs one. */
-  const solar = globalThis.__shell.solarForTest;
-  const AREA = { x: 0, y: 0, width: 1920, height: 1050 };
-  const place = (ids, sun) =>
-    solar.placements({ ids, sun, area: AREA }).here;
-  const by = (list, id) => list.find((p) => p.id === id);
-
-  {
-    const one = place([1], 1);
-    check('one window is the whole system', one.length === 1);
-    const sun = one[0];
-    check('and it is the sun', sun.tier === 'sun');
-
-    /* Sixty per cent of the area, at the area's aspect ratio: the square root
-       on each axis is what makes the product come out at the fraction asked
-       for rather than at its square. Two pixels of slack for the rounding on
-       each side. */
-    const share = (sun.width * sun.height) / (AREA.width * AREA.height);
-    check('the sun takes the share of the screen it is meant to',
-      Math.abs(share - solar.SOLAR.sunArea) < 0.005);
-    check('at the output-s aspect ratio', Math.abs(
-      (sun.width / sun.height) - (AREA.width / AREA.height)) < 0.01);
-    check('centred', Math.abs((sun.x + sun.width / 2) - AREA.width / 2) <= 1
-      && Math.abs((sun.y + sun.height / 2) - AREA.height / 2) <= 1);
-    check('drawn at full size and fully opaque',
-      sun.scale === 1 && sun.opacity === 1);
-    /* The compositor gives the shell two z-bands and this is how the model
-       reaches the top one — without it the window being typed into is behind
-       its own orbits. */
-    check('and lifted above its orbits', sun.lift === true);
-  }
-
-  {
-    /* On screen by construction rather than by clamping: the projection is
-       onto the boundary of a rectangle inset by the window's own size, so
-       there is no angle at which anything can leave the output. This is the
-       property that makes the clamping code that would otherwise be needed
-       unnecessary, so it is worth checking at every count. */
-    let escaped = null;
-    for (let n = 1; n <= 30 && escaped === null; n++) {
-      const ids = Array.from({ length: n }, (_, i) => i + 1);
-      for (const p of place(ids, 1)) {
-        const w = p.width * p.scale;
-        const h = p.height * p.scale;
-        if (p.x < AREA.x || p.y < AREA.y
-          || p.x + w > AREA.x + AREA.width + 1
-          || p.y + h > AREA.y + AREA.height + 1) escaped = `${n}: ${p.id}`;
-      }
-    }
-    check('no window ever leaves the output, at any count', escaped === null);
-  }
-
-  {
-    const ids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-    const all = place(ids, 1);
-    check('every window is placed', all.length === ids.length);
-    check('exactly one sun',
-      all.filter((p) => p.tier === 'sun').length === 1);
-
-    const inner = all.filter((p) => p.tier === 'inner');
-    const outer = all.filter((p) => p.tier === 'outer');
-    check('the inner orbit fills before the outer one',
-      inner.length === solar.SOLAR.innerSlots.length);
-    check('and the rest go cold', outer.length === ids.length - 1 - inner.length);
-
-    check('a cold window is drawn small',
-      outer.every((p) => p.scale === solar.SOLAR.outerScale));
-    /* Drawn small, not made small. A focus change reshuffles every orbit, so
-       giving a cold client a genuinely smaller rectangle would reconfigure
-       half the workspace several times a second. */
-    check('but is not itself resized',
-      outer.every((p) => p.width === inner[0].width));
-    check('the tiers are dimmed apart',
-      inner.every((p) => p.opacity === solar.SOLAR.opacity.inner)
-      && outer.every((p) => p.opacity === solar.SOLAR.opacity.outer));
-    check('and nothing but the sun is lifted',
-      all.filter((p) => p.lift).length === 1);
-  }
-
-  {
-    /* Fixed slots, not redistribution. Opening a third window must leave the
-       first two exactly where they were: a layout in which everything shifts
-       whenever anything opens is one you cannot build any habit around. */
-    const three = place([1, 2, 3], 1);
-    const four = place([1, 2, 3, 4], 1);
-    check('opening a window does not move the ones already there',
-      [1, 2, 3].every((id) => {
-        const a = by(three, id);
-        const b = by(four, id);
-        return a.x === b.x && a.y === b.y;
-      }));
-
-    /* Focusing a satellite swaps it with the sun and leaves everything else
-       alone, which is the other half of the same property. */
-    const focusedTwo = place([1, 2, 3, 4], 2);
-    check('and focusing a satellite swaps only it and the sun',
-      by(focusedTwo, 2).tier === 'sun'
-      && by(focusedTwo, 1).x === by(four, 2).x
-      && by(focusedTwo, 3).x === by(four, 3).x);
-  }
-
-  {
-    /* An empty area is the case a monitor being reconfigured goes through, and
-       a NaN written into a style there loses the window for good. */
-    check('a degenerate output places nothing rather than placing nonsense',
-      solar.placements({ ids: [1, 2], sun: 1,
-        area: { x: 0, y: 0, width: 0, height: 0 } }).here.length === 0);
-    check('and every coordinate is a real number',
-      place([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 1)
-        .every((p) => [p.x, p.y, p.width, p.height].every(Number.isFinite)));
-  }
-
-  /* --- orbit placement across window counts -------------------------------
-   *
-   * The cases above pin the sun alone and a full inner orbit spilling cold.
-   * These pin the counts in between as structure rather than as pixels:
-   * which tier each window is in, which slot it sits in, and that the
-   * arithmetic's one promise — nothing ever leaves the output — holds where
-   * the sizes are small enough for rounding to matter. */
-
-  const inside = (p, a) => p.x >= a.x && p.y >= a.y
-    && p.x + p.width * p.scale <= a.x + a.width + 0.6
-    && p.y + p.height * p.scale <= a.y + a.height + 0.6;
-  const tierOf = (list, id) => by(list, id)?.tier;
-  const centre = { cx: AREA.x + AREA.width / 2, cy: AREA.y + AREA.height / 2 };
-  /* The drawn centre a placement reports, which is what ray-cast focus
-   * scores against — the centre of what is on screen, not of the client's
-   * rectangle on a scaled tier. */
-  const rel = (p) => ({ dx: p.cx - centre.cx, dy: p.cy - centre.cy });
-
-  {
-    /* Two windows: a sun and a single satellite at the first inner slot,
-     * 45 degrees — down and to the right, the bottom-right corner. No
-     * redistribution to balance the pair: the slot table is the table. */
-    const two = place([1, 2], 1);
-    check('two windows are a sun and one satellite', two.length === 2
-      && tierOf(two, 1) === 'sun' && tierOf(two, 2) === 'inner');
-    const sat = by(two, 2);
-    const d = rel(sat);
-    check('and the satellite sits at the first slot, down-right',
-      d.dx > 0 && d.dy > 0);
-    check('at a corner, so both offsets reach their inset edge',
-      Math.abs(rel(sat).dx) > 0.9 * (AREA.width - sat.width) / 2 * solar.SOLAR.innerClearance
-      && Math.abs(rel(sat).dy) > 0.9 * (AREA.height - sat.height) / 2 * solar.SOLAR.innerClearance);
-    check('drawn at full size', sat.scale === 1 && sat.lift === false);
-    check('and the sun stays centred with its satellite out',
-      Math.abs(by(two, 1).cx - centre.cx) <= 1
-      && Math.abs(by(two, 1).cy - centre.cy) <= 1);
-  }
-
-  {
-    /* Three windows: the first two satellites take the first two slots —
-     * bottom-right (45) then top-right (315) — directly above one another on
-     * the right-hand side. */
-    const three = place([1, 2, 3], 1);
-    check('three windows are a sun and two satellites',
-      three.length === 3
-      && three.filter((p) => p.tier === 'inner').length === 2);
-    const [a, b] = [by(three, 2), by(three, 3)];
-    check('the satellites stack on the right, first below the sun',
-      rel(a).dx > 0 && rel(a).dy > 0 && rel(b).dx > 0 && rel(b).dy < 0
-      && a.cx === b.cx);
-    check('and above it at the same distance out',
-      Math.abs(Math.abs(rel(a).dy) - Math.abs(rel(b).dy)) <= 2);
-  }
-
-  {
-    /* Seven windows: six satellites fill the four corners first, then the
-     * right and left edges — the top slot (270) is still empty, because the
-     * bar is there. Every satellite is a distinct slot, and none repeats the
-     * sun's rectangle. */
-    const seven = place([1, 2, 3, 4, 5, 6, 7], 1);
-    const sats = seven.filter((p) => p.tier === 'inner');
-    check('seven windows are a sun and six inner satellites',
-      seven.length === 7 && sats.length === 6);
-    check('in six distinct slots', new Set(sats.map((p) => `${p.x},${p.y}`)).size === 6);
-    const signs = sats.map((p) => `${Math.sign(rel(p).dx)},${Math.sign(rel(p).dy)}`);
-    check('the four corners come first',
-      signs.slice(0, 4).join(' ') === '1,1 1,-1 -1,1 -1,-1');
-    check('then the right and left edges, level with the sun',
-      rel(by(seven, 6)).dy === 0 || Math.abs(rel(by(seven, 6)).dy) <= 1);
-    check('neither edge satellite is above the centre',
-      rel(by(seven, 6)).dx > 0 && rel(by(seven, 7)).dx < 0
-      && Math.abs(rel(by(seven, 7)).dy) <= 1);
-    /* All six share one size: the satellite size is ρ of the sun and does
-     * not depend on the slot. */
-    check('and every satellite is the same size',
-      new Set(sats.map((p) => `${p.width}x${p.height}`)).size === 1);
-    check('at ρ of the sun, within rounding',
-      Math.abs(sats[0].width - solar.SOLAR.innerRatio * by(seven, 1).width) <= 1
-      && Math.abs(sats[0].height - solar.SOLAR.innerRatio * by(seven, 1).height) <= 1);
-  }
-
-  {
-    /* Focus change re-centering, through the pure kernel and through the
-     * shell. Focusing a satellite promotes it to the sun's rectangle; the
-     * old sun re-enters the order at the head, so it takes the first
-     * satellite slot, and the windows after the swap point do not move. */
-    const before = place([1, 2, 3, 4, 5, 6, 7], 1);
-    const after = place([1, 2, 3, 4, 5, 6, 7], 3);
-    check('focusing a satellite makes it the sun',
-      tierOf(after, 3) === 'sun' && by(after, 3).x === by(before, 1).x
-      && by(after, 3).y === by(before, 1).y
-      && by(after, 3).width === by(before, 1).width);
-    /* Removing the new sun from the order and the old sun's slot is the
-     * first slot, so the old sun takes it — and the windows that were
-     * between them in tree order (2, before 3) step one slot earlier,
-     * while the windows after the swap point do not move at all. */
-    check('and the old sun takes the first satellite slot',
-      tierOf(after, 1) === 'inner' && by(after, 1).x === by(before, 2).x
-      && by(after, 1).y === by(before, 2).y);
-    check('while the windows after the swap point stay exactly where they were',
-      [4, 5, 6, 7].every((id) => by(after, id).x === by(before, id).x
-        && by(after, id).y === by(before, id).y));
-    check('and there is still exactly one sun, still lifted',
-      after.filter((p) => p.tier === 'sun').length === 1
-      && after.filter((p) => p.lift).length === 1);
-
-    /* The shell agrees: a view.focused for a satellite re-centres the
-     * desktop on it, and focusing back re-centres on the first window.
-     * sunOf is the shell's own answer rather than the kernel's, so this
-     * checks the wiring and not just the arithmetic. */
-    emit({ type: 'view.focused', id: 2 });
-    check('focusing a satellite through the shell makes it the sun',
-      globalThis.__shell.solarForTest.sunOf(1) === 2);
-    const sunView = globalThis.__shell.views.get(2);
-    check('and it is drawn as the sun',
-      sunView?.solar?.tier === 'sun' && sunView?.solar?.lift === true);
-    emit({ type: 'view.focused', id: 1 });
-    check('and focusing the first window re-centres on it again',
-      globalThis.__shell.solarForTest.sunOf(1) === 1);
-  }
-
-  {
-    /* Window close reflow. Closing a satellite frees its slot and the
-     * satellites after it step one slot earlier in the table — the windows
-     * before it do not move, and the sun does not move. Closing the sun
-     * re-centres the system on the next window rather than leaving a hole
-     * at the centre with no sun at all. */
-    const seven = place([1, 2, 3, 4, 5, 6, 7], 1);
-    const six = place([1, 2, 4, 5, 6, 7], 1);
-    check('closing a satellite leaves the sun and earlier satellites put',
-      by(six, 1).x === by(seven, 1).x && by(six, 1).y === by(seven, 1).y
-      && by(six, 2).x === by(seven, 2).x && by(six, 2).y === by(seven, 2).y);
-    check('and the satellites after it step into the freed slot',
-      by(six, 4).x === by(seven, 3).x && by(six, 4).y === by(seven, 3).y
-      && by(six, 5).x === by(seven, 4).x && by(six, 5).y === by(seven, 4).y);
-    check('with no window placed twice and none lost',
-      six.length === 6 && new Set(six.map((p) => p.id)).size === 6
-      && new Set(six.map((p) => `${p.x},${p.y}`)).size === 6);
-
-    const withoutSun = place([2, 3, 4], 2);
-    check('closing the sun re-centres on the next window',
-      tierOf(withoutSun, 2) === 'sun'
-      && by(withoutSun, 2).x === by(seven, 1).x
-      && by(withoutSun, 2).y === by(seven, 1).y);
-
-    /* Through the shell: closing the sun reflows the rest, the closed
-     * window is forgotten, and the desktop still has a centre. A fresh
-     * window (910) is used rather than one of the harness's own four: it is
-     * focused so it is the sun when it closes — the case with no remembered
-     * centre to fall back on — and closing it leaves the harness tree, and
-     * therefore every later section, exactly as it found them. */
-    emit({ type: 'view.added', id: 910, title: 'close-me', app_id: 'closer2',
-      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-      width: 800, height: 600 });
-    emit({ type: 'view.focused', id: 910 });
-    const touched = sent.length;
-    emit({ type: 'view.removed', id: 910 });
-    check('closing the sun through the shell drops it from the system',
-      !globalThis.__shell.views.has(910));
-    check('and the workspace still has a centre',
-      [1, 2, 3, 4].includes(globalThis.__shell.solarForTest.sunOf(1)));
-    check('and the survivors are laid out again',
-      /* Under the stubbed DOM every element measures the same fixed rect, so
-       * reportGeometry only re-sends the window whose rect actually changed
-       * — the new sun. The satellites' reflow onto their new slots is the
-       * kernel case above; here the shell-level facts are that the
-       * survivors still carry solar tiers and the new sun was laid out. */
-      sent.slice(touched).some((m) => m.type === 'view.layout'
-        && globalThis.__shell.solarForTest.sunOf(1) === m.id)
-      && [1, 2, 3, 4].every((id) => globalThis.__shell.views.get(id)?.solar?.tier != null));
-    emit({ type: 'view.focused', id: 1 });
-    check('and focus is back on the first window afterwards',
-      globalThis.__shell.solarForTest.sunOf(1) === 1);
-  }
-
-  {
-    /* A very small work area. The projection promises containment by
-     * construction at every size, and the sizes that break a promise made
-     * of rounding are the small ones: a 1px-wide area rounds a satellite's
-     * size to zero, and a window placed for a zero-size rectangle but then
-     * clamped to 1px starts entirely off the output. The sun is clamped
-     * the same way and must stay inside too. */
-    const tinyAreas = [
-      { x: 0, y: 0, width: 1, height: 1 },
-      { x: 0, y: 0, width: 1, height: 1050 },
-      { x: 0, y: 0, width: 1920, height: 1 },
-      { x: 0, y: 0, width: 2, height: 2 },
-      { x: 0, y: 0, width: 3, height: 3 },
-      { x: 0, y: 0, width: 320, height: 200 },
-      { x: 100, y: 50, width: 20, height: 15 },
-    ];
-    for (const area of tinyAreas) {
-      const ids = [1, 2, 3, 4, 5, 6, 7];
-      const placed = solar.placements({ ids, sun: 1, area }).here;
-      check(`no window leaves a ${area.width}x${area.height} area`,
-        placed.length === ids.length && placed.every((p) => inside(p, area)));
-      check(`and every rect on a ${area.width}x${area.height} area is positive`,
-        placed.every((p) => p.width >= 1 && p.height >= 1
-          && Number.isInteger(p.x) && Number.isInteger(p.y)));
-    }
-    /* The sun itself on a 1px area: clamped to 1x1, at the area's corner,
-     * not pushed a pixel past it by the centring arithmetic. */
-    const onePxSun = solar.placements({ ids: [1], sun: 1,
-      area: { x: 0, y: 0, width: 1, height: 1 } }).here[0];
-    check('the sun on a 1px area is 1x1 inside it',
-      onePxSun.width === 1 && onePxSun.height === 1
-      && onePxSun.x === 0 && onePxSun.y === 0);
-  }
-
-  /* --- driven through the shell, rather than called --- */
-
-  const root = () => globalThis.__shell.workspaces.get(1);
-  const shape = () => JSON.stringify(root());
-
-  {
-    const before = shape();
-    emit({ type: 'shell.command', command: 'solar.spin', args: ['1'] });
-    check('spinning leaves the tree alone', shape() === before);
-
-    const rects = () => new Map(sent.filter((m) => m.type === 'view.layout')
-      .map((m) => [m.id, `${m.x},${m.y}`]));
-    const wasFocused = globalThis.__shell.solarForTest.sunOf(1);
-    emit({ type: 'shell.command', command: 'solar.spin', args: ['1'] });
-    check('and does not move focus off the sun',
-      globalThis.__shell.solarForTest.sunOf(1) === wasFocused);
-    check('but does move the satellites', rects().size > 0);
-  }
-
-  {
-    const mass = solar.SOLAR.sunArea;
-    emit({ type: 'shell.command', command: 'solar.mass', args: ['1'] });
-    check('the sun can be grown', solar.SOLAR.sunArea > mass);
-    emit({ type: 'shell.command', command: 'solar.mass', args: ['-1'] });
-    check('and shrunk back', Math.abs(solar.SOLAR.sunArea - mass) < 1e-9);
-
-    /* Bounded at both ends: a sun at the whole output leaves no ring, and one
-       at nothing leaves no centre. */
-    for (let i = 0; i < 40; i++) {
-      emit({ type: 'shell.command', command: 'solar.mass', args: ['1'] });
-    }
-    check('and cannot be grown past its limit',
-      solar.SOLAR.sunArea === solar.SOLAR.sunAreaMax);
-    for (let i = 0; i < 40; i++) {
-      emit({ type: 'shell.command', command: 'solar.mass', args: ['-1'] });
-    }
-    check('nor shrunk past it', solar.SOLAR.sunArea === solar.SOLAR.sunAreaMin);
-    while (solar.SOLAR.sunArea < mass) {
-      emit({ type: 'shell.command', command: 'solar.mass', args: ['1'] });
-    }
-  }
-
-  {
-    /* Ray-cast focus. Under this harness every measured rect is the same fixed
-       number, so which window it picks is not a meaningful question — that it
-       asks for one at all, and that it never asks for the window it was cast
-       from, is. One ray per assertion: emit() replays the focus the shell asks
-       for, so the sun has already moved by the time a second one is cast. */
-    for (const direction of ['left', 'right', 'up', 'down']) {
-      emit({ type: 'view.focused', id: 1 });
-      const before = sent.length;
-      emit({ type: 'shell.command', command: 'solar.ray', args: [direction] });
-      const asked = sent.slice(before).filter((m) => m.type === 'view.focus');
-      check(`a ray cast ${direction} asks for a window`, asked.length > 0);
-      check(`and ${direction} never lands on the sun it left`,
-        asked.every((m) => m.id !== 1));
-    }
-  }
-
-  {
-    /* Every tier's opacity reaches the compositor, because no stylesheet can:
-       the frame is the shell's and the contents are a surface it never
-       touches. Enough windows to overflow the inner orbit, because until it
-       overflows there is no cold tier to dim. */
-    const cold = [];
-    for (let id = 120; id < 120 + solar.SOLAR.innerSlots.length + 3; id++) {
-      cold.push(id);
-      emit({ type: 'view.added', id, title: `cold${id}`, app_id: 'cold',
-        output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-        width: 800, height: 600 });
-    }
-    const dimmed = sent.filter((m) => m.type === 'view.opacity'
-      && m.opacity === solar.SOLAR.opacity.outer);
-    check('cold windows are dimmed over IPC', dimmed.length > 0);
-    check('and drawn small, which is the whole reason they are not resized',
-      sent.filter((m) => m.type === 'view.layout'
-        && m.scale === solar.SOLAR.outerScale).length > 0);
-    for (const id of cold) emit({ type: 'view.removed', id });
-  }
-
-  {
-    /* Leaving the layout has to undo it. A window still carrying an orbit's
-       left/top would be positioned in the middle of a tiling column, and one
-       still at 0.4 would stay dim for the rest of the session. */
-    const view = globalThis.__shell.views.get(2);
-    emit({ type: 'config', layout: 'tiling' });
-    check('leaving solar clears the orbit off a window',
-      view.el.style.left === '' && view.el.style.top === ''
-      && !view.el.classList.contains('orbit'));
-    check('and puts its opacity back',
-      sent.filter((m) => m.type === 'view.opacity' && m.id === 2)
-        .at(-1)?.opacity === 1);
-    emit({ type: 'config', layout: 'solar' });
-    check('and coming back rebuilds it', globalThis.__shell.views.get(2)
-      .el.classList.contains('orbit'));
-  }
-
-  {
-    /* layout.model is the runtime switch, and an unknown name must not leave
-       the shell in a layout that does not exist. */
-    emit({ type: 'shell.command', command: 'layout.model', args: ['nonesuch'] });
-    check('an unknown layout name is not adopted',
-      globalThis.__shell.LAYOUT_MODES.includes(globalThis.__shell.layoutMode));
-    emit({ type: 'shell.command', command: 'layout.model', args: ['solar'] });
-    check('and it can be asked for by name',
-      globalThis.__shell.layoutMode === 'solar');
-  }
-
-  const laidOut = new Set(sent.filter((m) => m.type === 'view.layout')
-    .map((m) => m.id).filter((id) => id <= 4));
-  check('every window still reachable', laidOut.size === 4);
 }
+
 
 if (mode === 'scrolling') {
   /* Off the end of the strip must carry focus to the next monitor. Before this
@@ -8315,55 +3960,10 @@ if (mode === 'scrolling') {
 }
 
 if (mode === 'scrolling') {
-  /* A three-finger swipe scrolls the strip under the fingers, then settles on
-   * whichever column it was left on — without that last step the next relayout
-   * would scroll straight back to wherever focus happened to be. */
-  const outs = globalThis.__shell.outputs;
-  const ws = outs.get(globalThis.__shell.activeOutput).workspace;
-  const offsets = globalThis.__shell.scrollOffsets;
-
-  const capture = [...sent].reverse().find((m) => m.type === 'gesture.capture');
-  check('the scrolling layout captures live three-finger swipes',
-    capture?.gestures?.length === 1
-      && capture.gestures[0].kind === 'swipe'
-      && capture.gestures[0].fingers === 3);
-
-  emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
-  const liveStart = offsets.get(ws) ?? 0;
-  emit({ type: 'gesture.begin', kind: 'swipe', fingers: 3 });
-  emit({ type: 'gesture.update', kind: 'swipe', dx: -125.5, dy: 0 });
-  check('a live swipe tracks fractional screen pixels one for one',
-    Math.abs((offsets.get(ws) ?? 0) - (liveStart + 125.5)) < 1e-9);
-  emit({ type: 'gesture.update', kind: 'swipe', dx: -200, dy: 0 });
-  check('live swipe updates are cumulative rather than compounded',
-    Math.abs((offsets.get(ws) ?? 0) - (liveStart + 200)) < 1e-9);
-  emit({ type: 'gesture.end', kind: 'swipe', cancelled: true });
-  check('a cancelled live swipe restores its starting offset',
-    (offsets.get(ws) ?? 0) === liveStart);
-
-  const liveFocus = sent.length;
-  emit({ type: 'gesture.begin', kind: 'swipe', fingers: 3 });
-  emit({ type: 'gesture.update', kind: 'swipe', dx: -600, dy: 0 });
-  emit({ type: 'gesture.end', kind: 'swipe', cancelled: false });
-  check('a completed live swipe settles onto a column',
-    sent.slice(liveFocus).some((m) => m.type === 'view.focus'));
-
-  emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
-  const before = offsets.get(ws) ?? 0;
-
-  emit({ type: 'shell.command', command: 'gesture.scroll', args: ['600'] });
-  check('a swipe moves the strip', (offsets.get(ws) ?? 0) > before);
-
-  const focusBefore = sent.length;
-  emit({ type: 'shell.command', command: 'gesture.settle', args: [] });
-  check('and settles onto a column',
-    sent.slice(focusBefore).some((m) => m.type === 'view.focus'));
-
-  /* Scrolling left of the first column is not a thing. */
-  emit({ type: 'shell.command', command: 'gesture.scroll', args: ['-99999'] });
-  check('the strip does not scroll past its start',
-    (offsets.get(ws) ?? 0) === 0);
-  emit({ type: 'shell.command', command: 'gesture.settle', args: [] });
+  /* Trackpad gestures are unwired in the compositor, so the shell no longer
+     claims live three-finger swipes. */
+  check('the scrolling layout does not capture live touchpad swipes',
+    !sent.some((m) => m.type === 'gesture.capture'));
 }
 
 /* Pressing the switch for the workspace you are already on goes back to the
@@ -8395,7 +3995,7 @@ if (mode === 'scrolling') {
     /* `home` is where the windows are and `away` is empty, so the arrival is
        on the way back — leaving is the direction with nothing to fade. */
     const root = globalThis.__shell.workspaces.get(home);
-    const onHome = new Set(root ? globalThis.__shell.dynamicOrderForTest(root) : []);
+    const onHome = new Set(globalThis.__shell.leafIdsForTest(root));
 
     emit({ type: 'shell.command', command: 'workspace.switch', args: [String(away)] });
     const mark = sent.length;
@@ -8445,144 +4045,6 @@ if (mode === 'scrolling') {
   check('prev steps back where you came from', output.workspace === base);
 
   emit({ type: 'shell.command', command: 'workspace.switch', args: [String(base)] });
-}
-
-/* The overview draws every window shrunk rather than resizing it: a thumbnail
- * is smaller than many windows' minimum size, so resizing would be refused as
- * often as it was honoured. The compositor is told the real size plus a scale. */
-{
-  /* Park a window on a workspace no output is displaying. Showing every
-     workspace at once is the point of the overview, so it must still be drawn
-     — visibility normally follows whether a monitor is showing the workspace,
-     and that rule has to be suspended here. */
-  const views = globalThis.__shell.views;
-  const parked = [...views.keys()][0];
-  emit({ type: 'view.focused', id: parked });
-  emit({ type: 'shell.command', command: 'workspace.move', args: ['7'] });
-
-  const onScreen = [...globalThis.__shell.outputs.values()]
-    .some((o) => o.workspace === 7);
-  check('the test parked a window off screen', !onScreen);
-  check('and it is hidden while parked', views.get(parked).el.hidden);
-
-  const before = sent.length;
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-
-  check('the overview draws a window from an off-screen workspace',
-    !views.get(parked).el.hidden);
-
-  const announced = sent.slice(before)
-    .find((m) => m.type === 'shell.overview');
-  check('the compositor is told to route input to the shell',
-    announced?.active === true);
-
-  /* A thumbnail is a picture of a monitor, so it is shaped like one. The grid
-     tracks are not: three workspaces across an ultrawide gives tracks nothing
-     like the output, and a thumbnail stretched to its track is a monitor drawn
-     in the wrong shape. */
-  {
-    const thumbs = [...globalThis.__shell.overviewThumbs.values()];
-    check('the overview has thumbnails to check', thumbs.length > 0);
-    const area = { width: 1920, height: 1050 };  // what the stub reports
-    const wrong = thumbs.filter((cell) => {
-      const width = parseFloat(cell.style.width);
-      const height = parseFloat(cell.style.height);
-      if (!Number.isFinite(width) || !Number.isFinite(height) || height === 0) {
-        return true;
-      }
-      return Math.abs(width / height - area.width / area.height) > 0.01;
-    });
-    check('every thumbnail has the output\'s aspect ratio', wrong.length === 0);
-  }
-
-  const scaled = sent.slice(before)
-    .filter((m) => m.type === 'view.layout' && m.scale !== undefined);
-  check('windows are laid out with a scale', scaled.length > 0);
-  check('the scale shrinks them',
-    scaled.every((m) => m.scale > 0 && m.scale < 1));
-  check('and their reported size is the real one, not the shrunken one',
-    scaled.every((m) => m.width > 0 && m.height > 0));
-
-  /* Dragging a window from one thumbnail to another moves it to that
-     workspace, and leaves the overview open so more can be arranged. */
-  {
-    const views = globalThis.__shell.views;
-    const dragged = [...views.keys()].find((vid) => !views.get(vid).el.hidden);
-    if (dragged !== undefined) {
-      const el = views.get(dragged).el;
-      const listeners = el.listeners.mousedown ?? [];
-      const before = globalThis.__shell.workspaceOfForTest(dragged);
-
-      /* Press on the window, release over a different thumbnail. */
-      const thumbs = globalThis.__shell.overviewThumbs;
-      const [[otherWs, otherCell]] = [...thumbs]
-        .filter(([n]) => n !== before);
-      otherCell.__rect = { left: 5000, top: 900, width: 100, height: 100 };
-
-      for (const fn of listeners) {
-        fn({ preventDefault() {}, stopPropagation() {} });
-      }
-      for (const fn of windowListeners.mouseup ?? []) {
-        fn({ clientX: 5050, clientY: 950 });
-      }
-
-      check('dragging a window between thumbnails moves it',
-        globalThis.__shell.workspaceOfForTest(dragged) === otherWs);
-      check('and the overview stays open for more',
-        sent.filter((m) => m.type === 'shell.overview').pop()?.active === true);
-    }
-  }
-
-  /* A window closing while the overview is up.
-   *
-   * The overview keeps per-window state — the scale each window is drawn at
-   * and the thumbnail bounding it — alongside the window record rather than
-   * inside it. Nothing enforces that the two agree, so this closes a window
-   * from under the overview and then makes the shell use that state again:
-   * every remaining window must still report a shrunken size and a clip, and
-   * the closed one must be gone from every structure rather than lingering in
-   * one of them. */
-  {
-    const views = globalThis.__shell.views;
-    const visible = [...views.keys()].filter((vid) => !views.get(vid).el.hidden);
-    const doomed = visible[visible.length - 1];
-    if (doomed !== undefined) {
-      const at = sent.length;
-      emit({ type: 'view.removed', id: doomed });
-
-      check('closing a window in the overview drops it from the view list',
-        !views.has(doomed));
-      check('and stops it being laid out',
-        !sent.slice(at).some((m) => m.type === 'view.layout' &&
-          m.id === doomed));
-
-      /* Structure, not pixels. The survivors are not re-measured here — the
-         stub's getBoundingClientRect never changes, so reportGeometry finds
-         nothing moved and sends nothing — which is a property of this harness
-         and not of the shell. What is worth asserting is that they are still
-         overview windows and that nothing of the closed one is left. */
-      check('and leaves no overview state behind for it',
-        globalThis.__shell.overviewStateForTest(doomed).scale === undefined &&
-        globalThis.__shell.overviewStateForTest(doomed).cell === undefined);
-      check('the windows left behind are still drawn in the overview',
-        visible.filter((vid) => vid !== doomed)
-          .every((vid) => !views.get(vid).el.hidden));
-      check('and keep the scale the overview gave them',
-        visible.filter((vid) => vid !== doomed).every((vid) => {
-          const scale = globalThis.__shell.overviewStateForTest(vid).scale;
-          return scale > 0 && scale < 1;
-        }));
-    }
-  }
-
-  const exitAt = sent.length;
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  check('leaving the overview hands input back',
-    sent.slice(exitAt).find((m) => m.type === 'shell.overview')
-      ?.active === false);
-  check('and drops the scale',
-    !sent.slice(exitAt).some((m) => m.type === 'view.layout' &&
-      m.scale !== undefined));
 }
 
 /* Fullscreen is per workspace. Two monitors each showing something fullscreen
@@ -8998,12 +4460,6 @@ if (mode === 'scrolling') {
       fsLast?.clip?.width === fullRect.width && fsLast?.clip?.height === fullRect.height);
     check('fullscreen window lifts above floating windows without lifting a border frame',
       fsLast?.floating === true && fsLast?.frame === undefined);
-    if (mode === 'matrix') {
-      check('fullscreen window in matrix drops slot tier classes',
-        !view.el.classList.contains('primary') &&
-        !view.el.classList.contains('slot') &&
-        !view.el.classList.contains('stacked'));
-    }
 
     emit({ type: 'shell.command', command: 'window.fullscreen.set',
       args: [String(target), '0'] });
@@ -9131,7 +4587,7 @@ if (mode === 'scrolling') {
      query alone cannot undo is what applyMotion wrote inline, so the
      pace a config landed has to come off again when the setting arrives
      and go back on when it lifts, with no config message in between. */
-  if (mode === 'tiling') {
+  {
     emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
       motion: {
         duration: 90,
@@ -9408,13 +4864,14 @@ if (mode === 'scrolling') {
      remain fallback values for every workspace without a rule. */
   const policy = globalThis.__shell.workspacePolicyForTest;
   const policyWorkspace = [...globalThis.__shell.outputs.values()][0].workspace;
+  const ruleLayout = 'scrolling';
   emit({ type: 'config', layout: mode, gaps: { inner: 8, outer: 0, smart: false },
-    workspaces: [{ workspace: policyWorkspace, output: 'DP-1', layout: 'matrix',
-      tiling_mode: 'grid', gaps: { inner: 13, outer: 2, smart: true } }] });
+    workspaces: [{ workspace: policyWorkspace, output: 'DP-1', layout: ruleLayout,
+      gaps: { inner: 13, outer: 2, smart: true } }] });
+  globalThis.__shell.registerLayout('policy-ext', { render() { return null; }, clear() {} });
+  const runtimeLayout = 'policy-ext';
   check('a workspace rule selects its own layout',
-    policy.layout(policyWorkspace) === 'matrix');
-  check('a workspace rule selects its own tiling mode',
-    policy.tiling(policyWorkspace) === 'grid');
+    policy.layout(policyWorkspace) === ruleLayout);
   check('workspace gap fields override global gaps',
     policy.edge(policyWorkspace) === 15);
   check('a workspace output becomes its remembered home',
@@ -9422,10 +4879,10 @@ if (mode === 'scrolling') {
   setActiveOutput([...globalThis.__shell.outputs.entries()]
     .find(([, output]) => output.workspace === policyWorkspace)?.[0]);
   emit({ type: 'view.focused', id: 0 });
-  handleShellCommand('layout.model', ['canvas']);
+  handleShellCommand('layout.model', [runtimeLayout]);
   const policySession = globalThis.__shell.sessionForTest.serialise();
   check('runtime workspace layout state is saved in session.json',
-    policySession.workspace_state[policyWorkspace].layout === 'canvas');
+    policySession.workspace_state[policyWorkspace].layout === runtimeLayout);
   check('workspace homes are saved in session.json',
     policySession.workspace_homes[policyWorkspace] === 'DP-1');
   emit({ type: 'view.focused', id: 4 });
@@ -9596,53 +5053,6 @@ if (mode === 'scrolling') {
     global.clearTimeout = realClearTimeout;
   }
 
-  /* AI usage arrives independently of the two-second machine status sample.
-     Credentials never enter this page; only normalized windows and balances
-     do. */
-  emit({ type: 'config', layout: mode, bar_widgets: [
-    { type: 'ai', provider: 'claude' },
-    { type: 'ai', provider: 'openai' },
-    { type: 'ai', provider: 'openrouter' },
-  ] });
-  emit({ type: 'ai.usage', usage: [
-    { provider: 'claude', primary: 42.5, secondary: 18,
-      primary_seconds: 18000, secondary_seconds: 604800,
-      primary_reset: '2026-08-26T12:00:00Z' },
-    { provider: 'openai', primary: 30, primary_seconds: 604800 },
-    { provider: 'openrouter', remaining: 12.75 },
-  ] });
-  check('Claude usage shows both subscription windows',
-    wout.widgetsEls[0].textContent === 'Claude 5h 43% 7d 18%');
-  check('OpenAI uses the window duration reported by the account',
-    wout.widgetsEls[1].textContent === 'OpenAI 7d 30%');
-  check('OpenRouter shows credits left',
-    wout.widgetsEls[2].textContent === 'OpenRouter $12.75');
-  check('AI reset times stay in the tooltip rather than crowding the bar',
-    wout.widgetsEls[0].title.includes('5h resets'));
-  let aiBefore = sent.length;
-  wout.widgetsEls[1].listeners.click.forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-  check('clicking authenticated OpenAI does not replace its login',
-    !sent.slice(aiBefore).some((m) => m.type === 'ai.login'));
-  emit({ type: 'ai.usage', usage: [] });
-  check('unavailable passive providers collapse while OpenAI offers login',
-    wout.widgetsEls[0].textContent === '' &&
-    wout.widgetsEls[1].textContent === 'OpenAI sign in' &&
-    wout.widgetsEls[2].textContent === '');
-  aiBefore = sent.length;
-  wout.widgetsEls[1].listeners.click.forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-  check('clicking signed-out OpenAI starts OAuth',
-    sent.slice(aiBefore).some((m) => m.type === 'ai.login' && m.provider === 'openai'));
-  emit({ type: 'ai.auth', provider: 'openai', state: 'pending',
-    url: 'https://auth.openai.com/codex/device', code: 'ABCD-EFGH' });
-  check('device OAuth leaves its one-time code visible on the bar',
-    wout.widgetsEls[1].textContent === 'OpenAI ABCD-EFGH');
-  check('and opens the verification page only after a requested login',
-    sent.some((m) => m.type === 'shell.exec' &&
-      m.command.includes('https://auth.openai.com/codex/device')));
-  emit({ type: 'config', layout: mode });
-
   /* A mic widget mirrors the volume widget but aims at the default audio
      source. It reads the mic half of the sample, and muting must switch its
      glyph without hiding it — a muted node keeps its percentage. */
@@ -9766,7 +5176,7 @@ if (mode === 'scrolling') {
   }
 
   /* Battery widget. The compositor reads UPower; the page draws the
-     percentage and opens the profile picker. */
+     percentage. */
   {
     emit({ type: 'config', layout: mode, bar_widgets: [{ type: 'battery' }] });
     const el = wout.widgetsEls[0];
@@ -9785,174 +5195,11 @@ if (mode === 'scrolling') {
     check('a charging battery keeps showing the percentage',
       el.textContent.includes('40%'));
 
-    let before = sent.length;
-    (el.listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('clicking it opens the profile picker',
-      globalThis.__shell.powerEl.hidden === false);
-    check('and names the overlay so it draws over the windows',
-      sent.slice(before).some((m) => m.type === 'shell.overlay'));
-
-    /* `powerEl` is only the docking box; the dialog centred inside it —
-       `.power-dialog`, the same split renderPowerPicker's own comment
-       explains for the reason — is where the rows actually live. */
-    const rows = globalThis.__shell.powerEl.children[0]?.children[0]?.children ?? [];
-    check('every profile the compositor listed is a row',
-      rows.length === 3 && rows[1].children[0].textContent === 'balanced');
-
-    before = sent.length;
-    (rows[0].listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('choosing a row asks the compositor to switch profile',
-      sent.slice(before).some((m) => m.type === 'power.profile' &&
-        m.profile === 'power-saver'));
-    check('and takes the picker down',
-      globalThis.__shell.powerEl.hidden === true);
-
-    /* Placement on a two-monitor desk — see the clipboard picker's own
-       placement test for why 50%/50% is the wrong centre and what the
-       harness can check about the fix instead. `powerEl` is the docking box
-       renderPowerPicker sizes and positions from the active output's rect. */
-    emit({ type: 'output.layout', outputs: [
-      { name: 'DP-1', x: 0, y: 0, width: 2560, height: 1440,
-        usable_x: 0, usable_y: 30, usable_width: 2560, usable_height: 1410,
-        scale: 1, transform: 'normal', modes: [], enabled: true },
-      { name: 'DP-2', x: 2560, y: 0, width: 2560, height: 1440,
-        usable_x: 2560, usable_y: 30, usable_width: 2560, usable_height: 1410,
-        scale: 1, transform: 'normal', modes: [], enabled: true },
-    ] });
-    emit({ type: 'shell.command', command: 'output.focus', args: ['DP-2'] });
-    (el.listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('the docking box sits over the active output, not the middle of the page',
-      globalThis.__shell.powerEl.style.left === '2560px' &&
-      globalThis.__shell.powerEl.style.top === '0px' &&
-      globalThis.__shell.powerEl.style.width === '2560px' &&
-      globalThis.__shell.powerEl.style.height === '1440px');
-    (el.listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    emit({ type: 'output.layout', outputs: [
-      { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-        usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-        scale: 1, transform: 'normal', modes: [], enabled: true },
-    ] });
-
     emit({ type: 'power.update', batteries: [], on_battery: false,
       lid_closed: false });
     check('and no battery takes the widget off the bar',
       el.textContent === '');
     emit({ type: 'config', layout: mode });
-  }
-
-  /* Time remaining and profile descriptions. The battery line is a fact
-     about the battery, drawn once above the verbs; the descriptions are
-     facts about the choice, drawn on the row. Both are absent when there is
-     nothing truthful to say — an unknown duration, a battery UPower declined
-     to estimate, a profile name this page has no sentence for. */
-  {
-    const power = globalThis.__shell.powerForTest;
-    /* The em dash the battery line is built around, named as a code point
-       rather than copied from power.js: a literal here cannot drift from the
-       source only by accident, and one written out as hex digits states what
-       the character is without relying on this file and that one sharing an
-       encoding. */
-    const dash = String.fromCodePoint(0x2014);
-
-    /* The duration formatter, stated exactly: seconds never reach the page,
-       a sub-minute remainder rounds up rather than down to nothing, and an
-       unknown estimate is empty rather than a guess. */
-    check('a duration under an hour is minutes',
-      power.duration(45 * 60) === '45m');
-    check('and an hour and a quarter is hours and minutes',
-      power.duration(2 * 3600 + 15 * 60) === '2h 15m');
-    check('and whole hours drop the minutes',
-      power.duration(2 * 3600) === '2h');
-    check('and a remainder under a minute rounds up, not down to nothing',
-      power.duration(30) === '1m');
-    check('and no estimate formats as nothing',
-      power.duration(undefined) === '' && power.duration(0) === '' &&
-        power.duration(-60) === '' && power.duration(NaN) === '');
-
-    check('a discharging battery quotes its time to empty',
-      power.text({ percentage: 87, state: 'discharging', time_to_empty: 8100 }) ===
-        `87% ${dash} about 2h 15m left`);
-    check('a charging battery quotes its time to full',
-      power.text({ percentage: 40, state: 'charging', time_to_full: 2700 }) ===
-        `40% ${dash} about 45m to full`);
-    /* A discharging battery with no estimate draws no line at all — the
-       percentage is already on the bar, and a bare `87%` in the picker would
-       say nothing but take a row to say it. A charging one still says so: the
-       bar shows a bolt or its own glyph for that, but the words are the
-       picker's whole job here. */
-    check('a battery with no estimate to quote draws no line',
-      power.text({ percentage: 87, state: 'discharging' }) === '' &&
-        power.text({ percentage: 40, state: 'charging' }) ===
-          `40% ${dash} charging`);
-    check('a battery with no time to empty does not quote its time to full',
-      power.text({ percentage: 87, state: 'discharging', time_to_full: 2700 }) ===
-        '');
-    check('and no battery, or no percentage, draws no line at all',
-      power.text(null) === '' && power.text({ state: 'discharging' }) === '');
-
-    /* The descriptions, stated exactly. A name the daemon defines today gets
-       its sentence; a name it does not — a vendor profile, a typo — gets
-       nothing rather than a wrong explanation. */
-    check('each known profile is explained in one line',
-      power.describe('power-saver') === 'Saves battery, at some speed' &&
-        power.describe('balanced') === 'A balance of speed and battery' &&
-        power.describe('performance') === 'Full speed, uses more battery');
-    check('and an unknown profile gets no explanation',
-      power.describe('vendor-boost') === '');
-
-    /* The same facts, as drawn. The profile rows carry name and description
-       as separate children (the way network.js splits a row), so the name is
-       still the row's first child and the description its second; a name
-       with no sentence draws no second child at all. The battery line is one
-       `.power-time` over the separator, present only when there is an
-       estimate to quote. */
-    emit({ type: 'power.update',
-      batteries: [{ percentage: 87, state: 'discharging', time_to_empty: 8100 }],
-      on_battery: true, lid_closed: false, profile: 'balanced',
-      profiles: ['power-saver', 'balanced', 'performance', 'vendor-boost'] });
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const dialog = globalThis.__shell.powerEl.children[0];
-    const list = dialog.children.find((c) => c._classes.has('power-list'));
-    const rows = list.children;
-    check('a profile row carries its one-line description',
-      rows[0].children.length === 2 &&
-        rows[0].children[0].textContent === 'power-saver' &&
-        rows[0].children[1].textContent === 'Saves battery, at some speed');
-    check('and the keyboard reader hears the name and its meaning',
-      rows[1].attrs['aria-label'] ===
-        'balanced, A balance of speed and battery' &&
-        rows[1].attrs['aria-checked'] === 'true');
-    check('t_cb0d37f1: the profiles are a radiogroup of radios, not a listbox '
-      + 'of options carrying a checked state they cannot validly hold',
-      list.getAttribute('role') === 'radiogroup' &&
-        rows.every((r) => r.getAttribute('role') === 'radio') &&
-        rows.every((r) => r.getAttribute('aria-selected') === null));
-    check('t_cb0d37f1: exactly the in-force profile is checked, '
-      + 'and a profile with no sentence still carries its row',
-      rows[1].getAttribute('aria-checked') === 'true' &&
-        rows[0].getAttribute('aria-checked') === 'false' &&
-        rows[3].getAttribute('aria-checked') === 'false');
-    check('an unknown profile draws no description',
-      rows[3].children.length === 1 &&
-        rows[3].children[0].textContent === 'vendor-boost' &&
-        rows[3].attrs['aria-label'] === 'vendor-boost');
-    const time = dialog.children.find((c) => c._classes.has('power-time'));
-    check('and the picker carries the time remaining over the verbs',
-      !!time && time.textContent ===
-        `87% ${dash} about 2h 15m left`);
-
-    /* And the other half of "hide it when unknown": a battery with no
-       estimate draws no line at all, rather than an empty row. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    emit({ type: 'power.update',
-      batteries: [{ percentage: 87, state: 'discharging' }],
-      on_battery: true, lid_closed: false, profile: 'balanced',
-      profiles: ['balanced'] });
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const bare = globalThis.__shell.powerEl.children[0];
-    check('a battery with no estimate draws no time line',
-      !bare.children.some((c) => c._classes.has('power-time')));
-    emit({ type: 'shell.command', command: 'power', args: [] });
   }
 
   /* Low battery warnings. One toast per threshold per discharge — a toast
@@ -10047,18 +5294,6 @@ if (mode === 'scrolling') {
     check('a low battery that is charging warns about nothing',
       cards().length === 0);
 
-    /* Under Do Not Disturb the warning is kept off screen, and lifting DND
-       does not replay it: the threshold was spent when it fired. */
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['on'] });
-    power(90, 'charging');
-    power(10, 'discharging', 1800);
-    check('Do Not Disturb keeps the low battery toast off screen',
-      cards().length === 0);
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-    power(9, 'discharging', 1740);
-    check('and lifting DND does not replay the spent warning',
-      cards().length === 0);
-
     /* No battery at all forgets every threshold even while a threshold is
        spent: spend the low one, take the battery away, bring it back
        already low, and it warns again. The toast is left standing through
@@ -10103,95 +5338,6 @@ if (mode === 'scrolling') {
     emit({ type: 'config', layout: mode });
   }
 
-  /* The power rows. The four that sit below any profiles — suspend, power
-     off, reboot, quit — and the two of them this compositor is the session
-     for. Drawn with no profiles on offer, because that is the desk that has
-     nothing to choose but a verb: a lid set to off and no battery daemon is
-     still a machine. */
-  {
-    emit({ type: 'config', layout: mode, bar_widgets: [{ type: 'battery' }] });
-    emit({ type: 'power.update', batteries: [], on_battery: false,
-      lid_closed: false, profiles: [] });
-
-    /* From a shell command, the verb the battery module click sends — so a
-       desk that has no touch screen can bring the picker up the same way. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    check('a "power" shell command opens the picker',
-      globalThis.__shell.powerEl.hidden === false);
-
-    /* The profile rows (when any) live inside the `.power-list` the dialog
-       holds; the action rows are the dialog's own `.power-row` children,
-       drawn after the divider. */
-    const dialog = globalThis.__shell.powerEl.children[0];
-    const actions = dialog.children.filter((el) => el._classes.has('power-row'));
-    check('below the profiles it always draws the five power rows',
-      actions.length === 5 &&
-        actions.map((r) => r.textContent).join(' ') ===
-          'Lock Suspend Power Off Reboot Quit');
-    check('the ones that end the machine wear their colour, and only those',
-      actions.filter((r) => r._classes.has('danger'))
-        .map((r) => r.textContent).join(' ') ===
-        'Power Off Reboot Quit' &&
-        !actions[0]._classes.has('danger') &&
-        !actions[1]._classes.has('danger'));
-    /* Verbs are commands, not choices between options: they sit outside the
-       profile listbox and must not carry the list-shaped role the keyboard
-       helper puts on every row it touches. A reader told "Suspend, option
-       4 of 8" has been told a thing the markup contradicts. */
-    check('t_cb0d37f1: the action rows are plain buttons, not options '
-      + 'outside any listbox',
-      actions.every((r) => r.getAttribute('role') === null) &&
-        actions.every((r) => r.getAttribute('aria-selected') === null) &&
-        actions.every((r) => r.getAttribute('aria-checked') === null));
-    check('t_cb0d37f1: the action rows are still keyboard stops',
-      actions.every((r) => r._classes.has('kbd-row')));
-
-    /* Lock is not a logind verb. What locking means is the compositor's
-       answer — a locker named in the config file, or the shell's own lock
-       screen — and this row says nothing about which. */
-    let before = sent.length;
-    (actions[0].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('lock asks the compositor to lock, not logind to do something',
-      sent.slice(before).some((m) => m.type === 'session.lock') &&
-        !sent.slice(before).some((m) => m.type === 'power.action'));
-    check('and it takes the picker down',
-      globalThis.__shell.powerEl.hidden === true);
-
-    emit({ type: 'shell.command', command: 'power', args: [] });
-
-    before = sent.length;
-    (actions[1].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('suspend hands its verb to the compositor',
-      sent.slice(before).some((m) => m.type === 'power.action' &&
-        m.action === 'suspend'));
-    check('and it takes the picker down too',
-      globalThis.__shell.powerEl.hidden === true);
-
-    before = sent.length;
-    (actions[2].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('power off is the same row, second word',
-      sent.slice(before).some((m) => m.type === 'power.action' &&
-        m.action === 'poweroff'));
-
-    before = sent.length;
-    (actions[3].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('reboot goes out the same way',
-      sent.slice(before).some((m) => m.type === 'power.action' &&
-        m.action === 'reboot'));
-
-    before = sent.length;
-    (actions[4].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('quit is a message of its own, not a fifth power verb',
-      sent.slice(before).some((m) => m.type === 'quit') &&
-        !sent.slice(before).some((m) => m.type === 'power.action'));
-    emit({ type: 'config', layout: mode });
-  }
-
 /* The lock screen.
  *
  * The one surface here whose failure mode is not "the desktop looks wrong".
@@ -10230,8 +5376,6 @@ if (mode === 'scrolling') {
     field()._focused === true);
   check('and the password box is the document active element',
     document.activeElement === field());
-  check('and a keyboard to type into it with, for a desk that has none',
-    !!pane()?.querySelector('lock-keyboard'));
 
   /* None of the above is visible to somebody who cannot see the screen, so
      the state is also spoken. The region has to be a polite status, not an
@@ -10433,16 +5577,6 @@ if (mode === 'scrolling') {
   check('a refusal redraw keeps the caret in the rebuilt password box',
     document.activeElement === field());
 
-  const keyboard = () => pane()?.querySelector('lock-keyboard');
-  keyboard().focus();
-  click(keyboard());
-  check('raising the on-screen keyboard leaves the caret in the password box',
-    sh.oskEl.hidden === false && document.activeElement === field());
-  keyboard().focus();
-  click(keyboard());
-  check('and lowering it does too',
-    sh.oskEl.hidden === true && document.activeElement === field());
-
   emit({ type: 'output.layout', outputs: [
     { name: 'DP-1', x: 0, y: 0, width: 1600, height: 900,
       usable_x: 0, usable_y: 30, usable_width: 1600, usable_height: 870,
@@ -10618,54 +5752,9 @@ if (mode === 'scrolling') {
     volume: -1, muted: false });
   check('an override widget renders from the status sample',
     wout.barItemsEls[1].textContent.includes('/games'));
-
-  /* The keys on an empty desktop, drawn from what the compositor says is
-     really bound.
-     From the compositor and not from a table here, because the keymap is not
-     knowable from this side: a few chords exist only in one layout and a
-     config file may add or shadow any of them, so a list written in the shell
-     would be describing a keyboard nobody has — and would be wrong in exactly
-     the case someone is most likely to be reading it. */
-  {
-    const bindList = [
-      { chord: 'Mod4+Return', action: 'exec foot', description: 'open a terminal' },
-      { chord: 'Mod4+Shift+q', action: 'close' },
-      { chord: 'Mod4+bracketleft', action: 'shell canvas.pan left' },
-      { chord: 'h', action: 'shell layout.resize left', mode: 'resize' },
-    ];
-    emit({ type: 'config', layout: mode, binds: bindList });
-    check('the shell keeps the keymap it was sent',
-      globalThis.__shell.keybindsForTest().length === 4);
-
-    const keys = globalThis.__shell.outputs.get('DP-1')
-      .emptyEl.querySelector('.keys');
-    const rows = keys.children;
-    check('and draws one row per chord in the ordinary keymap',
-      rows.length === 3);
-    check('with the chord and what it does, both as a config file spells them',
-      rows[0].children[0].textContent === 'Mod4+Return'
-      && rows[0].children[1].textContent === 'open a terminal');
-    check('a binding with no description still shows its action',
-      rows[1].children[1].textContent === 'close');
-    check('a binding mode is left out: its keys are not live right now',
-      [...rows].every((row) =>
-        row.children[0].textContent !== 'h'));
-
-    /* Every Config after a layer-shell change carries the same keymap; an
-       unchanged list must not rebuild (and rebind) every tutorial row. */
-    const firstRow = rows[0];
-    emit({ type: 'config', layout: mode, binds: bindList });
-    check('an unchanged keymap reuses the tutorial rows',
-      keys.children.length === 3 && keys.children[0] === firstRow);
-
-    /* A compositor that sends no keymap leaves the two lines the markup ships
-       with, rather than emptying the box: a shell that cannot say what the
-       keys are should still say the two that start a terminal and a menu. */
-    const before = keys.children.length;
-    emit({ type: 'config', layout: mode });
-    check('and a config with no keymap changes nothing',
-      keys.children.length === before);
-  }
+  check('and the net module still renders RX/TX telemetry',
+    wout.barItemsEls[0].textContent.includes('10B/s')
+    && wout.barItemsEls[0].textContent.includes('20B/s'));
 
   /* The engine's own right-click menu, turned off.
      The shell is drawn by a browser and a browser offers back, reload, view
@@ -10739,29 +5828,20 @@ if (mode === 'scrolling') {
     fn({ preventDefault() {}, deltaY: 100 }));
   check('a module (non-widget) element runs no program on click or scroll',
     execAfter().length === beforeClock);
-  /* The clock is the module that does answer a click, in the override path as
-     well as in the shipped markup: it opens the calendar under itself. Nothing
-     is spawned to do it — the date is arithmetic this page can do — which is
-     what the check above still says. */
-  check('but the clock module opens the calendar under it',
-    globalThis.__shell.calendarEl.hidden === false);
   documentListeners.click.forEach((fn) => fn({ preventDefault() {} }));
 
   emit({ type: 'config', layout: mode });
 
-  /* The empty desktop's two parts, switched from the config file. */
+  /* The empty desktop's mark, switched from the config file. */
   const root = document.documentElement.classList;
-  emit({ type: 'config', layout: mode, logo: false, tutorial: false });
+  emit({ type: 'config', layout: mode, logo: false });
   check('logo: false hides the mark', root.contains('no-logo'));
-  check('tutorial: false hides the note', root.contains('no-tutorial'));
 
-  emit({ type: 'config', layout: mode, logo: true, tutorial: true });
-  check('turning them back on shows them again',
-    !root.contains('no-logo') && !root.contains('no-tutorial'));
+  emit({ type: 'config', layout: mode, logo: true });
+  check('turning it back on shows it again', !root.contains('no-logo'));
 
   emit({ type: 'config', layout: mode });
-  check('a config that says nothing leaves them on',
-    !root.contains('no-logo') && !root.contains('no-tutorial'));
+  check('a config that says nothing leaves it on', !root.contains('no-logo'));
 
   /* A terminal drawn behind the page.
    *
@@ -10787,11 +5867,8 @@ if (mode === 'scrolling') {
 
 /* Moving a window to another workspace, for both kinds of window.
  *
- * There were two implementations of this — the Mod4+Shift+N binding and the
- * overview drag — and only the second one knew that floating windows exist.
- * The binding looked the window up in the tiling tree, did not find it, and
- * returned, so a floating window could be dragged between thumbnails but not
- * sent anywhere with the keyboard.
+ * The Mod4+Shift+N binding used to look the window up in the layout tree alone,
+ * which missed floating windows and returned without doing anything.
  *
  * Fullscreen is recorded per workspace rather than per window, so it is the
  * other thing a move has to carry: left behind, the workspace the window came
@@ -10833,7 +5910,7 @@ if (mode === 'scrolling') {
      there are placed by hand and overlap by design, so the focused one is
      lifted over whatever it covers and its border falls inside that window's
      hole rather than in a gap. */
-  if (mode !== 'solar' && mode !== 'canvas') {
+  {
     open(93, 'tiled-one');
     const tiled = sent.filter((m) => m.type === 'view.layout' && m.id === 93).at(-1);
     check('a tiled window reports none',
@@ -10851,7 +5928,7 @@ if (mode === 'scrolling') {
      and a drag edits that: floating one there would write a rect the layout
      does not read, which is a window that does not move however far it is
      dragged. The canvas section above checks the drag it does do. */
-  if (mode !== 'canvas') {
+  {
     open(94, 'tiled-drag');
     check('the test opened a tiled window',
       globalThis.__shell.floatingForTest(94) === null);
@@ -10865,17 +5942,17 @@ if (mode === 'scrolling') {
       dragged !== null && dragged.x !== 0 && dragged.y !== 0);
     emit({ type: 'view.removed', id: 94 });
 
-    /* Resize mode looks the focused window up in the tree, and a floating
-       window is not in it — so every press was ignored. On the canvas there is
-       no resize mode at all: nothing shares space with anything, so there is
-       no neighbour to take it from and the gesture is a drag instead. */
+    /* A floating window resizes by pixel delta on the named edge, and the
+       opposite delta gives the pixels back. */
     emit({ type: 'view.focused', id: 90 });
     const before = globalThis.__shell.floatingForTest(90).width;
-    emit({ type: 'shell.command', command: 'layout.resize', args: ['right'] });
+    emit({ type: 'shell.command', command: 'layout.resize.delta',
+      args: ['90', '40', '0', 'right'] });
     const after = globalThis.__shell.floatingForTest(90).width;
-    check('resize mode grows a floating window', after > before);
-    emit({ type: 'shell.command', command: 'layout.resize', args: ['left'] });
-    check('and shrinks it again',
+    check('a resize delta grows a floating window', after > before);
+    emit({ type: 'shell.command', command: 'layout.resize.delta',
+      args: ['90', '-40', '0', 'right'] });
+    check('and the opposite delta shrinks it again',
       globalThis.__shell.floatingForTest(90).width === before);
   }
 
@@ -10908,7 +5985,7 @@ if (mode === 'scrolling') {
      the window across it and the view follows, so there is no fall-through to
      moveViewToOutput() and nothing to carry. A window gets to the other
      monitor there the way it does in any layout — by changing workspace. */
-  if (mode !== 'canvas') {
+  {
     /* The same window carried to the next monitor, which is the other way a
        window changes workspace: at the edge of its own tree the move falls
        through to moveViewToOutput(), and that path used to move the leaf and
@@ -10950,167 +6027,6 @@ if (mode === 'scrolling') {
 
   emit({ type: 'view.removed', id: 90 });
   emit({ type: 'view.removed', id: 91 });
-}
-
-/* --- custom bar widgets ------------------------------------------------
- *
- * A user script named in `widget_extensions` registers a widget through
- * `registerWidget`, and a `bar_widgets` or `bar_items` entry of
- * `{ type: 'custom', name }` places it on the bar. What is checkable from
- * here is the lifecycle the contract states — mount once on first placement,
- * update straight after and again on every status sample, destroy before
- * removal — and that registration refuses the several ways a user script can
- * be wrong, so a bad script cannot take the bar down with it. The feature is
- * being built in parallel; if the shell has not landed it yet every check
- * below fails without throwing, so the rest of the suite still runs.
- * --------------------------------------------------------------------- */
-
-{
-  const sh = globalThis.__shell;
-  const out = sh.outputs.get('DP-1');
-  const reg = sh.registerWidget;
-  const registry = sh.widgetRegistry;
-  const hasApi = typeof reg === 'function' && registry instanceof Map;
-
-  /* Kept in this block's closure, because they have to survive the emit()
-     calls below: the shell holds the descriptor across configs, so every
-     lifecycle call lands in the same counters. */
-  const seen = { mounts: 0, updates: 0, destroys: 0, ctx: null };
-  const descriptor = {
-    mount(el, ctx) { seen.mounts++; seen.ctx = ctx; },
-    update() { seen.updates++; },
-    destroy() { seen.destroys++; },
-  };
-  const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-
-  let registered = false;
-  if (hasApi) {
-    /* Guarded so a throwing registerWidget fails this check rather than the
-       whole run; the rest of the block then fails on its own terms. */
-    try { reg('probe', descriptor); } catch (_) { /* reported below */ }
-    /* Kept, and it is the descriptor that was handed over — mount is the
-       function reference the test will watch. */
-    registered = registry.has('probe')
-      && registry.get('probe')?.mount === descriptor.mount;
-  }
-  check('a valid widget descriptor registers and is kept', registered);
-
-  check('an invalid widget name is rejected',
-    hasApi && throws(() => reg('bad name', descriptor)));
-  check('a descriptor with no mount is rejected',
-    hasApi && throws(() => reg('nomount', { update() {} })));
-  check('a built-in widget name is rejected',
-    hasApi && throws(() => reg('disk', descriptor)));
-  check('a duplicate widget name is rejected',
-    hasApi && throws(() => reg('probe', descriptor)));
-
-  /* Placed from `bar_widgets`: the shell builds the element, mounts the
-     widget once, and updates it straight away. */
-  const placeProbe = () => emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'probe', options: { tag: 'a' } }] });
-  placeProbe();
-  const probeEl = (out.widgetsEls ?? [])[0];
-  check('a custom widget is built on the bar',
-    hasApi && out.widgetsEls?.length === 1 && probeEl !== undefined);
-  check('its element names the widget it stands for',
-    hasApi && probeEl?.dataset.widget === 'custom:probe');
-  check('it is mounted once', hasApi && seen.mounts === 1);
-  check('and updated straight after mounting', hasApi && seen.updates >= 1);
-  check('the context carries the widget name and its options',
-    hasApi && seen.ctx?.name === 'probe' && seen.ctx?.options?.tag === 'a');
-
-  /* The Config reply to every output.layout carries the same two bar lists;
-     an unchanged list must not run renderBars() (twice) again. The one
-     relayout of the Config still updates the mounted widget once. */
-  const updatesBeforeRepeat = seen.updates;
-  const mountsBeforeRepeat = seen.mounts;
-  placeProbe();
-  check('an unchanged bar_widgets list does not re-render the bar',
-    hasApi && seen.updates - updatesBeforeRepeat <= 1
-      && seen.mounts === mountsBeforeRepeat);
-
-  /* Every status sample updates it again, without remounting. */
-  const updatesAfterPlace = seen.updates;
-  const mountsAfterPlace = seen.mounts;
-  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
-    net_rx: 0, net_tx: 0, disk_free: 0, disk_total: 0,
-    mounts: [], volume: -1, mic_volume: -1, muted: false });
-  check('a status sample updates the custom widget, does not remount it',
-    hasApi && seen.updates > updatesAfterPlace
-      && seen.mounts === mountsAfterPlace);
-
-  /* The context's send and exec reach the compositor as ordinary messages. */
-  const beforeMessages = sent.length;
-  seen.ctx?.exec('echo hi');
-  seen.ctx?.send({ type: 'shell.exec', command: 'echo bye' });
-  const sentSince = sent.slice(beforeMessages);
-  check('ctx.exec sends a shell.exec message',
-    hasApi && sentSince.some((m) => m.type === 'shell.exec'
-      && m.command === 'echo hi'));
-  check('ctx.send sends the message it is handed',
-    hasApi && sentSince.some((m) => m.type === 'shell.exec'
-      && m.command === 'echo bye'));
-
-  /* A config that drops the widget removes it, and removal destroys it. */
-  const destroysBefore = seen.destroys;
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, bar_widgets: [] });
-  check('removing the custom widget destroys it',
-    hasApi && seen.destroys > destroysBefore);
-  check('and leaves no widget element behind',
-    hasApi && (out.widgetsEls ?? []).length === 0);
-
-  /* The same widget, placed from a `bar_items` override beside a bare module. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['clock', { type: 'custom', name: 'probe' }] });
-  const itemEls = out.barItemsEls ?? [];
-  check('a custom widget places through bar_items too',
-    hasApi && itemEls.length === 2
-      && itemEls[1]?.dataset.widget === 'custom:probe');
-  check('and is mounted there as well', hasApi && seen.mounts > mountsAfterPlace);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-
-  /* A `custom` entry with no registration behind it builds nothing, says so on
-     the error stream, and does not take the bar down with it. */
-  const realError = console.error;
-  let logged = false;
-  let threw = false;
-  console.error = () => { logged = true; };
-  try {
-    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-      bar_widgets: [{ type: 'custom', name: 'nope' }] });
-  } catch (_) { threw = true; }
-  console.error = realError;
-  check('an unregistered custom widget does not throw', hasApi && !threw);
-  check('it renders nothing',
-    hasApi && ((out.widgetsEls ?? [])[0]?.textContent ?? '') === '');
-  check('and logs the failure', hasApi && logged);
-
-  /* A monitor that goes away takes the widgets mounted on its bar with it:
-     destroy runs for each, as it already does for the wallpaper extension,
-     the film and the calendar in the same removal loop. A widget's own
-     timers and listeners are the widget's to stop, and unplug is the one
-     removal path that never re-visits the element to run them. */
-  const outs = (names) => emit({ type: 'output.layout', outputs: names.map(
-    (name, at) => ({ name, x: at * 1920, y: 0, width: 1920, height: 1080,
-      usable_x: at * 1920, usable_y: 30, usable_width: 1920,
-      usable_height: 1050, scale: 1, transform: 'normal', modes: [],
-      enabled: true })) });
-  outs(['DP-1', 'DP-3']);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'probe' }] });
-  const mountsBeforeUnplug = seen.mounts;
-  const destroysBeforeUnplug = seen.destroys;
-  outs(['DP-1']);
-  check('unplugging a monitor destroys the widget mounted on its bar',
-    hasApi && seen.destroys === destroysBeforeUnplug + 1
-      && seen.mounts === mountsBeforeUnplug);
-  check('and the monitor that stayed keeps its widget mounted',
-    hasApi && (sh.outputs.get('DP-1')?.widgetsEls ?? [])[0]?._custom?.descriptor
-      === sh.widgetRegistry.get('probe'));
-
-  /* Back to the default bar and the one monitor everything after this
-     expects. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
 /* --- custom wallpaper extensions ---------------------------------------
@@ -11482,6 +6398,71 @@ if (mode === 'scrolling') {
   }
 }
 
+/* --- wallpaper sampling strips furniture before inlining styles --------
+ *
+ * sampleWallpaper rasterises a clone of the desktop with the windows and bar
+ * stripped out. Inlining computed styles is the expensive part — a property
+ * read per node — so it must run over what survives the strip, not over
+ * windows and bar modules that are removed straight afterwards. The clone is
+ * matched to the live tree by document order, so the strip and the live crawl
+ * have to agree on which subtrees are gone. ------------------------------ */
+{
+  const sample = globalThis.sampleWallpaper;
+  const hasSample = typeof sample === 'function';
+  const root = new El('main');
+  root.clientWidth = 64;
+  root.clientHeight = 32;
+  const windows = new El('div');
+  windows.className = 'windows';
+  const win = new El('div');
+  win.className = 'window';
+  windows.append(win);
+  const bg = new El('div');
+  bg.className = 'wallpaper';
+  const bgChild = new El('div');
+  bgChild.className = 'gradient';
+  bg.append(bgChild);
+  const bar = new El('div');
+  bar.className = 'bar';
+  const barChild = new El('span');
+  barChild.className = 'module';
+  bar.append(barChild);
+  root.append(windows, bg, bar);
+
+  const styled = [];
+  const computed = {
+    [Symbol.iterator]: function* () { yield 'color'; },
+    getPropertyValue: (p) => (p === 'color' ? 'rgb(1, 2, 3)' : ''),
+  };
+  const realGetComputedStyle = global.getComputedStyle;
+  const realRasterizeClone = globalThis.rasterizeClone;
+  let captured = null;
+  global.getComputedStyle = (el) => { styled.push(el); return computed; };
+  globalThis.rasterizeClone = (clone) => {
+    captured = clone;
+    return Promise.resolve({ apl: 0, drive50: 0, over25: 0, max: 0 });
+  };
+  if (hasSample) sample(root).catch(() => {});
+
+  check('sampling queries computed styles only for the wallpaper subtree',
+    hasSample && styled.length === 3
+    && styled.includes(root) && styled.includes(bg) && styled.includes(bgChild));
+  check('stripped furniture is not style-inlined',
+    hasSample && !styled.includes(windows) && !styled.includes(win)
+    && !styled.includes(bar) && !styled.includes(barChild));
+  check('the rasterised clone has the furniture removed',
+    hasSample && captured !== null
+    && captured.querySelector('.windows') === null
+    && captured.querySelector('.bar') === null);
+  check('what survives the strip still gets its computed styles',
+    hasSample && captured?.querySelector('.gradient')
+      ?.style.getPropertyValue('color') === 'rgb(1, 2, 3)');
+
+  if (realGetComputedStyle === undefined) delete global.getComputedStyle;
+  else global.getComputedStyle = realGetComputedStyle;
+  globalThis.rasterizeClone = realRasterizeClone;
+}
+
 /* --- the panel-drive bar widget ----------------------------------------
  *
  * Opt-in via bar_items ("panel"): it samples each output's wallpaper on a slow
@@ -11579,6 +6560,9 @@ if (mode === 'scrolling') {
     hasSpark && el.textContent.includes('31.0%')
     && sparkOf()?.tagName === 'svg'
     && lineOf()?.tagName === 'polyline');
+  check('the sparkline SVG and polyline are created in the SVG namespace',
+    hasSpark && sparkOf()?.namespaceURI === 'http://www.w3.org/2000/svg'
+    && lineOf()?.namespaceURI === 'http://www.w3.org/2000/svg');
   const pts = hasSpark ? (lineOf()?.getAttribute('points') ?? '') : '';
   const pairs = pts === '' ? []
     : pts.split(' ').map((p) => p.split(',').map(Number));
@@ -11696,12 +6680,82 @@ if (mode === 'scrolling') {
   globalThis.sampleWallpaper = realSample;
 }
 
-/* --- wallpaper extension options in the settings panel -----------------
+/* --- a hidden bar stops the panel widget timer ---------------------------
  *
- * An extension may declare an options schema; the panel draws it as real
- * controls and writes the values back through config.wallpaper_options. The
- * schema is validated at registration, the controls are read from the config
- * value, and changing one sends the merged options object.
+ * barOnScreen() already gates the clock and weather timers: a bar that is
+ * toggled off, auto-hidden, or covered by a fullscreen window has nothing to
+ * update. The panel module stays in the DOM through all of that, so a widget
+ * that only checked for the module kept sampling and redrawing its wallpaper
+ * every five seconds. Treating an off-screen bar as not a target pauses the
+ * interval until the bar is revealed again. ------------------------------- */
+{
+  const sh = globalThis.__shell;
+  const out = sh.outputs.get('DP-1');
+  const hasApi = Boolean(out) && typeof sh.syncPanelWidget === 'function';
+  const realSample = globalThis.sampleWallpaper;
+  const realSetInterval = global.setInterval;
+  const realClearInterval = global.clearInterval;
+  let started = 0;
+  let cleared = 0;
+  globalThis.sampleWallpaper = () => Promise.resolve({ apl: 0.01, max: 0.4, drive50: 0, over25: 0 });
+  global.setInterval = () => { started++; return 800 + started; };
+  global.clearInterval = () => { cleared++; };
+  const hadHidden = Boolean(out?.el.classList.contains('bar-hidden'));
+  const hadFullscreen = Boolean(out?.el.classList.contains('has-fullscreen'));
+  let visibleArmed = false;
+  let hiddenPaused = false;
+  let hiddenTargetGone = false;
+  let revealRearmed = false;
+  let revealTargetBack = false;
+  let fullscreenPaused = false;
+  let fullscreenTargetGone = false;
+  if (hasApi) {
+    out.el.classList.remove('bar-hidden');
+    out.el.classList.remove('has-fullscreen');
+    out.modules.panel = document.createElement('span');
+    sh.syncPanelWidget();
+    visibleArmed = sh.panelWidgetTimerForTest !== null && started === 1;
+    out.el.classList.add('bar-hidden');
+    const clearedBefore = cleared;
+    sh.syncPanelWidget();
+    hiddenPaused = sh.panelWidgetTimerForTest === null && cleared === clearedBefore + 1;
+    hiddenTargetGone = !sh.panelWidgetOutputs().some((o) => o.name === 'DP-1');
+    out.el.classList.remove('bar-hidden');
+    const startsBefore = started;
+    sh.syncPanelWidget();
+    revealRearmed = sh.panelWidgetTimerForTest !== null && started === startsBefore + 1;
+    revealTargetBack = sh.panelWidgetOutputs().some((o) => o.name === 'DP-1');
+    out.el.classList.add('has-fullscreen');
+    const clearedFull = cleared;
+    sh.syncPanelWidget();
+    fullscreenPaused = sh.panelWidgetTimerForTest === null && cleared === clearedFull + 1;
+    fullscreenTargetGone = !sh.panelWidgetOutputs().some((o) => o.name === 'DP-1');
+    out.el.classList.remove('has-fullscreen');
+    sh.syncPanelWidget();
+    delete out.modules.panel;
+    sh.syncPanelWidget();
+  }
+  check('the panel widget arms on a visible bar', hasApi && visibleArmed);
+  check('a hidden bar pauses the panel widget timer', hasApi && hiddenPaused);
+  check('and is not a panel widget target while hidden', hasApi && hiddenTargetGone);
+  check('revealing the bar re-arms the panel widget timer',
+    hasApi && revealRearmed && revealTargetBack);
+  check('a fullscreen bar pauses the panel widget timer', hasApi && fullscreenPaused);
+  check('and is not a panel widget target under fullscreen',
+    hasApi && fullscreenTargetGone);
+  if (out) {
+    out.el.classList.toggle('bar-hidden', hadHidden);
+    out.el.classList.toggle('has-fullscreen', hadFullscreen);
+  }
+  global.setInterval = realSetInterval;
+  global.clearInterval = realClearInterval;
+  globalThis.sampleWallpaper = realSample;
+}
+
+/* --- wallpaper extension option schema ---------------------------------
+ *
+ * An extension may declare an options schema; registration validates the
+ * schema shape so a bad script cannot break consumers later.
  * --------------------------------------------------------------------- */
 {
   const sh = globalThis.__shell;
@@ -11709,20 +6763,6 @@ if (mode === 'scrolling') {
   const registry = sh.wallpaperRegistry;
   const hasApi = typeof reg === 'function' && registry instanceof Map;
   const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const dialog = () => sh.settingsEl.children[0];
-  const controls = (label) => all(dialog(), 'settings-row')
-    .find((row) => row.children[0]?.textContent === label)
-    ?.children[1]?.children ?? [];
 
   let registered = false;
   if (hasApi) {
@@ -11774,334 +6814,9 @@ if (mode === 'scrolling') {
   check('a choice option whose default is not a choice is rejected',
     hasApi && throws(() => reg('baddefault3', { apply() {},
       options: [{ key: 'x', type: 'choice', choices: ['a'], default: 'b' }] })));
-  check('an option of a type the panel does not draw is rejected',
+  check('an option of an unsupported type is rejected',
     hasApi && throws(() => reg('badtype', { apply() {},
       options: [{ key: 'x', type: 'slider' }] })));
-
-  /* The panel draws the option from the config value, not the default. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    wallpaper_extension: 'optprobe', wallpaper_options: { duration: 30 } });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('the extension option is drawn from the config value',
-    hasApi && controls('duration')[0]?.value === '30');
-
-  /* Changing the control writes the merged options object back. */
-  const input = controls('duration')[0];
-  const before = sent.length;
-  if (hasApi && input) {
-    input.value = '45';
-    (input.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing the option writes config.wallpaper_options',
-    hasApi && sent.slice(before).some((m) => m.type === 'config.wallpaper_options'
-      && m.options?.duration === 45));
-
-  /* Above the declared max the panel refuses rather than silently
-     clamping: the value stays in the box with the reason beside it and
-     nothing is sent — the same refuse-don't-clamp the panel's own whole-
-     number fields use (settingsWholeNumberIssue). */
-  const refusalLine = () => {
-    const row = all(dialog(), 'settings-row')
-      .find((candidate) => candidate.children[0]?.textContent === 'duration');
-    const line = row?.nextSibling;
-    return line?._classes.has('settings-invalid') ? line : undefined;
-  };
-  const saveButton = () => dialog().querySelector('.settings-save');
-  let outBefore = sent.length;
-  input.value = '241';
-  (input.listeners.change ?? []).forEach((fn) => fn({}));
-  /* Refused while typing, like settingsNumber: the reason is shown and
-     Save held off, before anything is committed at all. */
-  input.dispatch('input');
-  check('an out-of-range option value is refused as it is typed',
-    hasApi && refusalLine()?.textContent === 'Cannot be more than 240.');
-  check('and Save is held off while the option is refused',
-    hasApi && saveButton()?.disabled === true);
-  check('and nothing is sent while it is refused',
-    hasApi && !sent.slice(outBefore).some((m) => m.type === 'config.wallpaper_options'));
-  /* The commit itself refuses too: no clamped 240, nothing at all. */
-  (input.listeners.change ?? []).forEach((fn) => fn({}));
-  check('committing an out-of-range option sends nothing, not the clamped bound',
-    hasApi && !sent.slice(outBefore).some((m) => m.type === 'config.wallpaper_options'));
-  (input.listeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} }));
-  check('Escape puts the applied option value back and clears the refusal',
-    hasApi && input.value === '30' && refusalLine() === undefined
-      && saveButton()?.disabled === false);
-
-  /* No extension selected means no extension section. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, wallpaper_extension: '' });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('no extension selected draws no option rows',
-    hasApi && controls('duration').length === 0);
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-}
-
-/* --- widget extension options in the settings panel --------------------
- *
- * The widget half of the wallpaper options pattern: a custom widget may
- * declare an options schema, the panel draws it as real controls per bar
- * instance, and changing one writes the whole bar list back through
- * config.bar_widgets (or config.bar_items when an override is present). The
- * schema is validated at registration; a repeated name is drawn per instance.
- * --------------------------------------------------------------------- */
-{
-  const sh = globalThis.__shell;
-  const reg = sh.registerWidget;
-  const registry = sh.widgetRegistry;
-  const hasApi = typeof reg === 'function' && registry instanceof Map;
-  const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const dialog = () => sh.settingsEl.children[0];
-  const controls = (label) => all(dialog(), 'settings-row')
-    .find((row) => row.children[0]?.textContent === label)
-    ?.children[1]?.children ?? [];
-  const headings = () => all(dialog(), 'settings-heading').map((h) => h.textContent);
-
-  let registered = false;
-  if (hasApi) {
-    try {
-      reg('optwidget', {
-        options: [
-          { key: 'zone', label: 'Zone', type: 'text', default: 'UTC' },
-          { key: 'hours', label: 'Hours', type: 'number', default: 24, min: 1, max: 48 },
-        ],
-        mount() {}, update() {},
-      });
-      registered = registry.has('optwidget');
-    } catch (_) { /* reported below */ }
-  }
-  check('a widget with an options schema registers', registered);
-  check('a malformed widget options schema is rejected',
-    hasApi && throws(() => reg('badwidget', { options: 'nope', mount() {} })));
-  check('a widget option entry without a key is rejected',
-    hasApi && throws(() => reg('badwidget2', { options: [{ type: 'number' }], mount() {} })));
-
-  /* Placed through bar_widgets: the panel reads the instance's options. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'optwidget',
-      options: { zone: 'Asia/Tokyo', hours: 12 } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('the widget option is drawn from the config value',
-    hasApi && controls('Zone')[0]?.value === 'Asia/Tokyo'
-      && controls('Hours')[0]?.value === '12');
-
-  /* Changing a control writes the whole bar list back, the one key changed. */
-  const input = controls('Hours')[0];
-  const before = sent.length;
-  if (hasApi && input) {
-    input.value = '36';
-    (input.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing a widget option writes config.bar_widgets',
-    hasApi && sent.slice(before).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.hours === 36
-      && m.widgets?.[0]?.options?.zone === 'Asia/Tokyo'));
-
-  /* A bar_items override wins over bar_widgets, exactly as the bar draws it. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['clock', { type: 'custom', name: 'optwidget', options: { zone: 'UTC' } }],
-    bar_widgets: [{ type: 'custom', name: 'optwidget', options: { zone: 'Asia/Tokyo' } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a bar_items override is the list the panel reads',
-    hasApi && controls('Zone')[0]?.value === 'UTC');
-  const oinput = controls('Zone')[0];
-  const obefore = sent.length;
-  if (hasApi && oinput) {
-    oinput.value = 'Europe/London';
-    (oinput.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing under an override writes config.bar_items',
-    hasApi && sent.slice(obefore).some((m) => m.type === 'config.bar_items'
-      && m.items?.[1]?.options?.zone === 'Europe/London'
-      && m.items?.[0] === 'clock'));
-
-  /* A repeated name is two instances, drawn and labelled separately. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [
-      { type: 'custom', name: 'optwidget', options: { zone: 'UTC' } },
-      { type: 'custom', name: 'optwidget', options: { zone: 'Asia/Tokyo' } },
-    ] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a repeated widget name is labelled by occurrence',
-    hasApi && headings().includes('optwidget (1)')
-      && headings().includes('optwidget (2)'));
-  const first = controls('Zone')[0];
-  const fbefore = sent.length;
-  if (hasApi && first) {
-    first.value = 'Europe/Paris';
-    (first.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing the first instance leaves the second alone',
-    hasApi && sent.slice(fbefore).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.zone === 'Europe/Paris'
-      && m.widgets?.[1]?.options?.zone === 'Asia/Tokyo'));
-
-  /* An unchanged text option is not an edit, exactly as the number branch
-     treats it: blurring a box nobody touched must send nothing — the setter
-     it would fire rebuilds the whole panel and takes the caret with it. And
-     an unchanged Enter must not latch either: in a real browser the `change`
-     and `blur` behind it still fire, and if the latch were already set the
-     edit after it would be swallowed until Escape. A fresh panel, because
-     the instance above has spent its one commit. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'optwidget',
-      options: { zone: 'Asia/Tokyo', hours: 12 } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  const zone = controls('Zone')[0];
-  let zbefore = sent.length;
-  if (hasApi && zone) {
-    (zone.listeners.blur ?? []).forEach((fn) => fn({}));
-  }
-  check('blurring an untouched text option sends nothing',
-    hasApi && zone && !sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'));
-  zbefore = sent.length;
-  if (hasApi && zone) {
-    zone.value = 'Europe/Madrid';
-    (zone.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('and the text edit after an unchanged blur still goes out',
-    hasApi && zone && sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.zone === 'Europe/Madrid'));
-
-  /* The Enter half of the same pair: an untouched Enter sends nothing, and
-     the value typed next still reaches the compositor. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'optwidget',
-      options: { zone: 'Asia/Tokyo', hours: 12 } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  const enterZone = controls('Zone')[0];
-  zbefore = sent.length;
-  if (hasApi && enterZone) {
-    (enterZone.listeners.keydown ?? []).forEach((fn) =>
-      fn({ key: 'Enter', repeat: false, preventDefault() {}, stopPropagation() {} }));
-  }
-  check('Enter on an untouched text option sends nothing',
-    hasApi && enterZone && !sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'));
-  zbefore = sent.length;
-  if (hasApi && enterZone) {
-    enterZone.value = 'Europe/Madrid';
-    (enterZone.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('and the edit after an unchanged Enter still goes out',
-    hasApi && enterZone && sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.zone === 'Europe/Madrid'));
-
-  /* A widget with no schema, and no custom widget at all, draw no section. */
-  if (hasApi) {
-    try { reg('plainwidget', { mount() {} }); } catch (_) { /* reported below */ }
-  }
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'plainwidget' }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a widget without a schema draws no option rows',
-    hasApi && controls('Zone').length === 0);
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, bar_widgets: [] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('no custom widget draws no widget extensions section',
-    hasApi && !headings().includes('Widget extensions'));
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-}
-
-/* --- notification extensions -------------------------------------------
- *
- * The fourth extension family member: a script registers a descriptor that may
- * filter a notification's popup off screen and/or render (decorate) the popup
- * the shell built. Registration is validated; the filter and render run per
- * notification; a throw is contained so a bad extension cannot silence the
- * desktop or take a popup down.
- * --------------------------------------------------------------------- */
-{
-  const sh = globalThis.__shell;
-  const reg = sh.registerNotification;
-  const registry = sh.notificationRegistry;
-  const select = sh.applyNotificationExtension;
-  const active = sh.activeNotificationDescriptor;
-  const hasApi = typeof reg === 'function' && registry instanceof Map
-    && typeof select === 'function' && typeof active === 'function';
-  const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-  const strip = () => sh.outputs.get('DP-1').notificationsEl;
-  const clearPopups = () => {
-    if (sh.notificationsMap) sh.notificationsMap.clear();
-    strip().replaceChildren();
-  };
-
-  const seen = { filtered: [], rendered: [] };
-  let registered = false;
-  if (hasApi) {
-    try {
-      reg('notifprobe', {
-        filter(n) { seen.filtered.push(n.summary); return n.summary !== 'hide'; },
-        render({ notification, el }) { seen.rendered.push(notification.summary); el.classList.add('notif-probe'); },
-      });
-      registered = registry.has('notifprobe');
-    } catch (_) { /* reported below */ }
-  }
-  check('a notification descriptor with filter and render registers', registered);
-  check('a descriptor with neither filter nor render is rejected',
-    hasApi && throws(() => reg('badnotif', {})));
-  check('an invalid notification name is rejected',
-    hasApi && throws(() => reg('bad name', { render() {} })));
-  check('a duplicate notification name is rejected',
-    hasApi && throws(() => reg('notifprobe', { render() {} })));
-
-  clearPopups();
-  if (hasApi) select('notifprobe');
-  check('selecting names the active descriptor', hasApi && active()?.name === 'notifprobe');
-
-  emit({ type: 'notification.add', id: 900, app_name: 'test', summary: 'show',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  check('a notification passing the filter is drawn', hasApi && strip().children.length === 1);
-  check('render decorated the popup', hasApi && strip().children[0]?._classes.has('notif-probe'));
-  check('filter saw the notification', hasApi && seen.filtered.includes('show'));
-  check('render saw the notification', hasApi && seen.rendered.includes('show'));
-
-  emit({ type: 'notification.add', id: 901, app_name: 'test', summary: 'hide',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  check('a filtered notification is not drawn', hasApi && strip().children.length === 1);
-  check('filter still saw the hidden one', hasApi && seen.filtered.includes('hide'));
-
-  if (hasApi) select(null);
-  check('deselecting clears the active descriptor', hasApi && active() === null);
-  emit({ type: 'notification.add', id: 902, app_name: 'test', summary: 'hide',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  check('with no extension the popup shows again', hasApi && strip().children.length === 2);
-
-  /* A throwing render leaves the default popup intact. */
-  if (hasApi) {
-    reg('notifboom', { render() { throw new Error('boom'); } });
-    select('notifboom');
-  }
-  clearPopups();
-  const realError = console.error;
-  let logged = false;
-  console.error = () => { logged = true; };
-  emit({ type: 'notification.add', id: 903, app_name: 'test', summary: 'boom',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  console.error = realError;
-  check('a throwing render does not take the popup down', hasApi && strip().children.length === 1);
-  check('and logs the failure', hasApi && logged);
-
-  clearPopups();
-  if (hasApi) select(null);
 }
 
 /* --- game mode ---------------------------------------------------------
@@ -12266,960 +6981,6 @@ if (mode === 'scrolling') {
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
-/* --- the settings panel ------------------------------------------------
- *
- * The panel is drawn entirely out of the last `config` event and the last
- * `output.layout`, and every control it draws sends a message. So what there
- * is to check is exactly those two halves: that a value the compositor stated
- * is the value on the switch, and that pressing the switch sends the message
- * the compositor would act on.
- *
- * The display half is worth more than the rest put together, because it is the
- * one that can leave somebody looking at a screen they cannot read: a change
- * has to raise the confirm bar, and the bar's two buttons have to send the two
- * messages that end the compositor's countdown.
- * --------------------------------------------------------------------- */
-
-{
-  /* Everything under `root` with this class, which is what a test needs and
-     the stub's querySelector — one element, first match — does not give. */
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const click = (el) => (el.listeners.click ?? []).forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-  const dialog = () => globalThis.__shell.settingsEl.children[0];
-  /* The row whose label reads this, as the controls in it. */
-  const controls = (label) => all(dialog(), 'settings-row')
-    .find((row) => row.children[0]?.textContent === label)
-    ?.children[1]?.children ?? [];
-
-  /* A desktop with an opinion about every one of these, so the panel is being
-     read rather than guessed at: an absent field would leave the shell's own
-     default on the switch and the assertion would pass against nothing. */
-  emit({ type: 'config',
-    layout: mode,
-    rules: HARNESS_RULES,
-    gaps: { inner: 12, outer: 3, smart: true },
-    border: { radius: 9, width: 4, smart: false },
-    wallpaper: 'file:///pic/w.png',
-    wallpaper_mode: 'tile',
-    dark_mode: false });
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', make: '', model: 'Screen', serial: '',
-      physical_width_mm: 344, physical_height_mm: 194,
-      x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', enabled: true,
-      modes: [
-        { width: 1920, height: 1080, refresh: 60000,
-          preferred: true, current: true },
-        { width: 1920, height: 1080, refresh: 143998,
-          preferred: false, current: false },
-      ] },
-    { name: 'HDMI-A-1', make: '', model: 'Second', serial: '',
-      physical_width_mm: 600, physical_height_mm: 340,
-      x: 1920, y: 0, width: 1280, height: 720,
-      usable_x: 1920, usable_y: 0, usable_width: 1280, usable_height: 720,
-      scale: 1, transform: 'normal', enabled: true,
-      modes: [{ width: 1280, height: 720, refresh: 60000,
-        preferred: true, current: true }] },
-  ] });
-
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a "settings" shell command opens the panel',
-    globalThis.__shell.settingsEl.hidden === false);
-  check('and the keyboard lands in the panel, ready to Tab through it',
-    dialog()._focused === true);
-  check('and takes the keyboard, because its fields are real text boxes',
-    sent.slice(before).some((m) => m.type === 'shell.focus'));
-  check('and asks what the monitors are now rather than trusting an old layout',
-    sent.slice(before).some((m) => m.type === 'output.query'));
-
-  /* Read, not guessed: every one of these is a number the compositor stated
-     and none of them is the shell's own default. */
-  check('the gaps are drawn from what the compositor last said',
-    controls('Between windows')[0]?.value === '12' &&
-      controls('Around the edge')[0]?.value === '3');
-  check('and so is the border',
-    controls('Corner radius')[0]?.value === '9' &&
-      controls('Thickness')[0]?.value === '4');
-  check('a boolean is drawn as what it is, not as what it would become',
-    controls('Drop for a lone window')[0]?.textContent === 'On' &&
-      controls('Square a lone window')[0]?.textContent === 'Off');
-  check('the wallpaper is the URL the compositor resolved',
-    controls('Picture')[0]?.value === 'file:///pic/w.png');
-  check('and the fitting it is really using is the one marked',
-    all(dialog(), 'settings-option')
-      .filter((o) => o._classes.has('active'))
-      .some((o) => o.textContent === 'tile'));
-
-  /* The picture is a typed path, so it commits the way the number boxes do:
-     on `change` and on `blur`, not on Enter alone. Clicking Save takes the
-     caret out of the box before the click lands, so a field that only
-     listened for Enter sent `config.save` for the wallpaper the compositor
-     already had — and the typed path went away behind "Saved to …" as the
-     panel redrew from the config that came back. */
-  before = sent.length;
-  const picture = controls('Picture')[0];
-  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('blurring a picture nobody touched sends nothing',
-    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
-
-  before = sent.length;
-  picture.value = '~/Pictures/holiday.png';
-  (picture.listeners.change ?? []).forEach((fn) => fn({}));
-  check('a typed wallpaper commits when the box loses the caret',
-    sent.slice(before).filter((m) => m.type === 'config.wallpaper')
-      .some((m) => m.path === '~/Pictures/holiday.png'));
-
-  /* `change` and `blur` are the same edit — the browser fires both — so the
-     pair has to be one message rather than two panel rebuilds. */
-  before = sent.length;
-  (picture.listeners.change ?? []).forEach((fn) => fn({}));
-  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('change and blur are one commit rather than two',
-    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
-
-  /* And the second edit in the same box still goes out: the compositor never
-     saw that value just because the first one was taken. */
-  before = sent.length;
-  picture.value = '#1a1b26';
-  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('a further edit to the same box commits too',
-    sent.slice(before).some((m) => m.type === 'config.wallpaper' &&
-      m.path === '#1a1b26'));
-  check('dark mode is off, because the compositor said so',
-    controls('Dark applications')[0]?.textContent === 'Off');
-
-  before = sent.length;
-  click(controls('Dark applications')[0]);
-  check('the switch sends the state it wants rather than a toggle',
-    sent.slice(before).some((m) => m.type === 'config.dark_mode' &&
-      m.enabled === true));
-
-  /* Committed on change rather than on every keystroke: typing 20 over 12
-     passes through 2, and a two-pixel gap applied for as long as it takes to
-     type the second digit is a desktop that jumps while being configured. */
-  before = sent.length;
-  const inner = controls('Between windows')[0];
-  inner.value = '20';
-  (inner.listeners.change ?? []).forEach((fn) => fn({}));
-  check('a committed number goes out as the setter it belongs to',
-    sent.slice(before).some((m) => m.type === 'config.gaps' && m.inner === 20));
-
-  /* A value the panel will not send says so instead of going quietly back to
-     the old number. Nothing leaves the page while the line is showing, the
-     box keeps what was typed so the mistake stays visible, and Save is off —
-     a save that wrote a gap the desktop never applied is a settings file that
-     disagrees with the screen. */
-  before = sent.length;
-  const negative = controls('Corner radius')[0];
-  negative.value = '-4';
-  (negative.listeners.change ?? []).forEach((fn) => fn({}));
-  const refusal = dialog().querySelector('.settings-invalid');
-  check('a negative one is refused in the box rather than by the compositor',
-    !sent.slice(before).some((m) => m.type === 'config.border'));
-  check('the refused value stays in the box so the mistake is visible',
-    negative.value === '-4');
-  const radiusRow = all(dialog(), 'settings-row')
-    .find((r) => r.children[0]?.textContent === 'Corner radius');
-  check('and the reason is drawn under the row it belongs to',
-    refusal?.textContent === 'Cannot be negative.' &&
-      radiusRow?.nextSibling === refusal);
-  check('the box is marked invalid for anything reading the page',
-    negative.getAttribute('aria-invalid') === 'true');
-  check('and Save cannot write a value the panel refused',
-    dialog().querySelector('.settings-save').disabled === true);
-
-  /* Escape is the way out: it puts the last applied value back and takes the
-     refusal with it, so the panel is saveable again. */
-  (negative.listeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} }));
-  check('Escape restores the last applied value',
-    negative.value === '9');
-  check('and the refusal goes with it',
-    dialog().querySelector('.settings-invalid') === null &&
-      negative.getAttribute('aria-invalid') === null);
-  check('so Save is offered again',
-    dialog().querySelector('.settings-save').disabled === false);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-option').find((o) => o.textContent === 'fit'));
-  check('a fitting is sent without naming the picture again',
-    sent.slice(before).some((m) => m.type === 'config.wallpaper' &&
-      m.mode === 'fit' && m.path === undefined));
-
-  /* The displays. A mode list the compositor sent, drawn as a list of modes
-     rather than a list of pixel sizes: 60 Hz and 143.998 Hz at the same size
-     are two different modes and a panel that shows one row for them is a
-     panel that cannot select the other. */
-  const select = all(dialog(), 'settings-select')[0];
-  check('every mode the display offers is on the list',
-    select?.children.length === 2 &&
-      select.children[0].textContent === '1920×1080 @ 60.0 Hz (preferred)' &&
-      select.children[1].textContent === '1920×1080 @ 144.0 Hz');
-  check('and the one it is in is the one selected',
-    select.value === '1920x1080@60000');
-
-  before = sent.length;
-  click(controls('Variable refresh')[0]?.children.find((button) =>
-    button.textContent === 'Game or video'));
-  check('variable refresh is configured per physical output',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.vrr === 'game-or-video'));
-
-  before = sent.length;
-  click(controls('Mirror')[0]?.children.find((button) =>
-    button.textContent === 'Mirror HDMI-A-1'));
-  check('mirroring names its physical source instead of overlapping coordinates',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.mirror === 'HDMI-A-1'));
-
-  check('physical size and current mode expose the quarter-step recommendation',
-    controls('Recommended scale')[0]?.textContent === 'Use 1.5×');
-  before = sent.length;
-  click(controls('Recommended scale')[0]);
-  check('the recommendation uses the existing provisional configure path',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.scale === 1.5) &&
-      all(dialog(), 'settings-confirm').length === 1);
-
-  /* Where the caret lands while the bar is up, asked in document order
-     because that is how a real `querySelector` answers. The body — with the
-     "Use N×" button that recommended the change in the first place — is
-     appended above the bar, so looking the bar's buttons up by the shared
-     `.settings-button` class returns that button instead: Enter would then
-     apply the same provisional change again rather than answer the question
-     on screen, and the panel would sit there asking forever. The bar has a
-     class of its own for exactly this reason. */
-  check('the caret lands on Keep, not on a "Use N×" button higher up the panel',
-    dialog().querySelector('.settings-confirm-button')?.textContent === 'Keep' &&
-      dialog().querySelector('.settings-confirm-button')?._focused === true);
-  check('and the button it must not land on is the one document order meets first',
-    dialog().querySelector('.settings-button')?.textContent === 'Use 1.5×');
-
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Keep'));
-
-  before = sent.length;
-  click(controls('Arrange')[0]?.children.find((b) =>
-    b.textContent === 'Vertical'));
-  const arranged = sent.slice(before).filter((m) => m.type === 'output.configure');
-  check('vertical arrangement preserves output order and sends x and y',
-    arranged.length === 2 && arranged[0].name === 'DP-1' &&
-      arranged[0].x === 0 && arranged[0].y === 0 &&
-      arranged[1].name === 'HDMI-A-1' &&
-      arranged[1].x === 0 && arranged[1].y === 1080);
-  check('arrangement does not fake mirroring with overlapping coordinates',
-    arranged[0].x !== arranged[1].x || arranged[0].y !== arranged[1].y);
-
-  before = sent.length;
-  click(controls('Arrange')[0]?.children.find((b) =>
-    b.textContent === 'Horizontal'));
-  const horizontal = sent.slice(before)
-    .filter((m) => m.type === 'output.configure');
-  check('horizontal arrangement advances by each logical width',
-    horizontal.length === 2 && horizontal[0].x === 0 &&
-      horizontal[0].y === 0 && horizontal[1].x === 1920 &&
-      horizontal[1].y === 0);
-
-  check('bad EDID yields no recommendation', recommendedOutputScale({
-    physical_width_mm: 0, physical_height_mm: 1,
-    modes: [{ width: 3840, height: 2160, current: true }],
-  }) === null);
-  check('recommended scale clamps to the supported range',
-    recommendedOutputScale({
-      physical_width_mm: 100, physical_height_mm: 100,
-      modes: [{ width: 3840, height: 3840, current: true }],
-    }) === 2);
-
-  before = sent.length;
-  select.value = '1920x1080@143998';
-  (select.listeners.change ?? []).forEach((fn) => fn({ stopPropagation() {} }));
-  check('choosing one sends the three numbers, not an index into the list',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.mode?.width === 1920 &&
-      m.mode?.refresh === 143998));
-  check('and the panel asks whether the screen came back',
-    all(dialog(), 'settings-confirm').length === 1);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Keep'));
-  check('Keep is what ends the compositor\'s countdown',
-    sent.slice(before).some((m) => m.type === 'output.confirm'));
-  check('and the question goes away with it',
-    all(dialog(), 'settings-confirm').length === 0);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-  check('a rotation is the same provisional change',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.transform === '90') &&
-      all(dialog(), 'settings-confirm').length === 1);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Revert'));
-  check('and Revert takes it back without waiting out the deadline',
-    sent.slice(before).some((m) => m.type === 'output.revert'));
-
-  /* The click that is not a change. Every `output.configure` is a display
-     change to the compositor: it applies it and arms the 12 s revert, even
-     when the value it was handed is the one already on the screen. So
-     clicking the option that is already marked current used to raise the
-     Keep bar and hold Save off for 13 s, asking about a change that never
-     happened. A choice that is already the value is not an edit. */
-  before = sent.length;
-  const activeRotation = controls('Rotation')[0].children
-    .find((o) => o._classes.has('active'));
-  check('the rotation the desktop is using is the one marked current',
-    activeRotation?.textContent === 'Normal');
-  click(activeRotation);
-  check('clicking it sends no configure, because nothing would change',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-  check('and raises no Keep bar, because there is nothing to keep',
-    all(dialog(), 'settings-confirm').length === 0);
-  check('and leaves Save enabled, because the panel is not waiting on anything',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  before = sent.length;
-  const activeScale = controls('Scale')[0].children
-    .find((o) => o._classes.has('active'));
-  check('the scale the desktop is using is the one marked current',
-    activeScale?.textContent === '1×');
-  click(activeScale);
-  check('clicking it sends no configure either',
-    !sent.slice(before).some((m) => m.type === 'output.configure') &&
-      all(dialog(), 'settings-confirm').length === 0);
-
-  /* The expiry half, end to end in the stubbed DOM. `settingsPending`
-     arms a 13 s mirror of the compositor's 12 s deadline: when it lapses
-     with no answer, the Keep bar and the disabled Save must retire
-     together — a bar that outlives the decision it waited for would let
-     somebody confirm a change the compositor has already undone. And
-     after Keep, the cleared timer must not fire late and take the (now
-     settled) panel back to asking. */
-  {
-    const realTimeout = global.setTimeout;
-    const realClearTimeout = global.clearTimeout;
-    const timers = new Map();
-    let nextTimer = 0;
-    global.setTimeout = (fn, ms) => {
-      const id = ++nextTimer;
-      timers.set(id, { fn, ms });
-      return id;
-    };
-    global.clearTimeout = (id) => timers.delete(id);
-
-    before = sent.length;
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a provisional change reaching the shell raises the Keep bar',
-      sent.slice(before).some((m) => m.type === 'output.configure' &&
-        m.name === 'DP-1' && m.transform === '90') &&
-      all(dialog(), 'settings-confirm').length === 1);
-    check('the panel mirrors the deadline a touch past the compositor\'s 12 s',
-      [...timers.values()].some((t) => t.ms === 13000));
-    check('and Save stays disabled while the question is outstanding',
-      dialog().querySelector('.settings-save')?.disabled === true);
-
-    /* Let the mirror expire with no answer: doing nothing is Revert. */
-    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
-    timers.clear();
-    check('expiry retires the Keep bar on its own',
-      all(dialog(), 'settings-confirm').length === 0);
-    check('and re-enables Save, because the change is settled either way',
-      dialog().querySelector('.settings-save')?.disabled === false);
-    check('and expiry itself sends nothing — the compositor already undid it',
-      !sent.slice(before).some((m) => m.type === 'output.revert') &&
-      !sent.slice(before).some((m) => m.type === 'output.confirm'));
-
-    /* Keep again, then fire whatever the fake clock still holds: the
-       cleared mirror must not resurrect the question. */
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a fresh provisional change asks again',
-      all(dialog(), 'settings-confirm').length === 1);
-    before = sent.length;
-    click(all(dialog(), 'settings-confirm-button')
-      .find((b) => b.textContent === 'Keep'));
-    check('Keep sends output.confirm (cancels the compositor revert)',
-      sent.slice(before).some((m) => m.type === 'output.confirm'));
-    [...timers.values()].forEach((t) => t.fn());
-    timers.clear();
-    check('a late timer firing after Keep does not bring the question back',
-      all(dialog(), 'settings-confirm').length === 0);
-
-    /* Close/reopen inside the window: the unanswered state must survive.
-       closeSettings used to clear the timer and flag, so reopening
-       re-enabled Save with no Keep bar and config.save silently skipped
-       the unconfirmed head while the footer claimed Saved. */
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a provisional change before close raises the Keep bar',
-      all(dialog(), 'settings-confirm').length === 1);
-    check('and Save is disabled while it is outstanding',
-      dialog().querySelector('.settings-save')?.disabled === true);
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    check('closing the panel hides it',
-      globalThis.__shell.settingsEl.hidden === true);
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    check('reopening inside the window restores the Keep bar',
-      all(dialog(), 'settings-confirm').length === 1);
-    check('and Save stays disabled until the question is answered',
-      dialog().querySelector('.settings-save')?.disabled === true);
-    check('and the Save title still names the display question',
-      dialog().querySelector('.settings-save')?.title ===
-        'Answer the display question before saving');
-    /* The mirror kept running while closed: firing it after reopen must
-       retire the bar and re-enable Save (timer survived the close). */
-    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
-    timers.clear();
-    check('the surviving mirror retires the bar on expiry after reopen',
-      all(dialog(), 'settings-confirm').length === 0);
-    check('and re-enables Save once settled',
-      dialog().querySelector('.settings-save')?.disabled === false);
-    /* A change made, closed over, and reopened after its mirror has
-       expired (while closed) must not resurrect a stale bar or a dead Save. */
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a fresh provisional change asks again before the second close',
-      all(dialog(), 'settings-confirm').length === 1);
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
-    timers.clear();
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    check('reopening after the mirror expired while closed shows no stale bar',
-      all(dialog(), 'settings-confirm').length === 0);
-    check('and Save is enabled, because the change is settled',
-      dialog().querySelector('.settings-save')?.disabled === false);
-
-    global.setTimeout = realTimeout;
-    global.clearTimeout = realClearTimeout;
-  }
-
-  /* Saving. The panel says where, because the overlay file is a thing
-     somebody may want to go and look at — or delete, which is how the config
-     file is put back in charge. */
-  before = sent.length;
-  click(dialog().querySelector('.settings-save'));
-  check('Save asks the compositor to write the settings down',
-    sent.slice(before).some((m) => m.type === 'config.save'));
-  emit({ type: 'config.saved', path: '/home/me/.config/viewport/settings.json' });
-  check('and says where they went',
-    dialog().querySelector('.settings-hint').textContent ===
-      'Saved to /home/me/.config/viewport/settings.json');
-
-  /* A save the compositor refused. It answers with an `error` whose context is
-     `config.save`, and drawing that as the standing "not saved yet" hint is
-     how somebody walks away believing their settings are on disk and finds
-     them reverted at the next start. */
-  click(dialog().querySelector('.settings-save'));
-  emit({ type: 'error', context: 'config.save',
-    message: 'settings.json: Read-only file system' });
-  const failed = dialog().querySelector('.settings-hint');
-  check('a refused save is drawn in the compositor\'s own words',
-    failed?.textContent.includes('Read-only file system'));
-  check('and is not the standing not-saved-yet hint',
-    !failed?.textContent.includes('Save keeps them across a restart'));
-  check('and is marked as a failure rather than as a hint',
-    failed?.classList.contains('settings-hint-error'));
-
-  /* The next attempt clears it before any answer has arrived, so pressing
-     Save twice looks like two attempts rather than one lingering error. */
-  click(dialog().querySelector('.settings-save'));
-  check('trying again takes the failure off the line',
-    !dialog().querySelector('.settings-hint').textContent
-      .includes('Read-only file system'));
-  emit({ type: 'config.saved', path: '/home/me/.config/viewport/settings.json' });
-  check('and a save that works replaces it with where they went',
-    dialog().querySelector('.settings-hint').textContent ===
-      'Saved to /home/me/.config/viewport/settings.json');
-
-  /* A runtime setter the compositor refused. `output.configure` and
-     `config.wallpaper` answer with an `error` bearing their own context;
-     drawn only in the console, a refused rotation looked applied until the
-     panel's 13 s mirror retired the Keep bar, and a refused Arrange left half
-     the desk moved with no word. The footer carries it the same way a refused
-     save already does, saying what kind of thing did not happen. */
-  click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-  emit({ type: 'error', context: 'output.configure',
-    message: 'DP-1: no such mode' });
-  const refusedChange = dialog().querySelector('.settings-hint');
-  check('a refused display change is drawn in the panel footer',
-    refusedChange?.textContent.includes('no such mode'));
-  check('and says it was not applied rather than not saved',
-    refusedChange?.textContent.startsWith('Not applied:'));
-  /* The configure was refused, so the compositor armed no revert and
-     nothing is waiting to be confirmed: the Keep bar the click raised
-     must retire with the refusal, or it would outlive the panel's close
-     (closeSettings preserves an outstanding question) and block Save in
-     the next block, whose premise is a panel opening with nothing refused. */
-  check('and the Keep bar retires with the refusal, since nothing was armed',
-    all(dialog(), 'settings-confirm').length === 0);
-  check('and Save is offered again, because there is nothing to confirm',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  emit({ type: 'error', context: 'config.wallpaper',
-    message: 'the wallpaper could not be set' });
-  check('a refused wallpaper is drawn there too',
-    dialog().querySelector('.settings-hint')?.textContent
-      .includes('the wallpaper could not be set'));
-
-  /* And a config message from anywhere — an editor saving the config file,
-     another client on the socket — redraws the switches under the hand. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 40, outer: 3, smart: true }, dark_mode: true });
-  check('a change from outside the panel reaches the panel',
-    controls('Between windows')[0]?.value === '40' &&
-      controls('Dark applications')[0]?.textContent === 'On');
-
-  /* Escape closes it, from wherever the caret ended up. The only global key
-     handler in the shell, and the panel is the only surface it is for. */
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-  check('Escape closes the panel',
-    globalThis.__shell.settingsEl.hidden === true);
-
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-  check('and pressing it again with nothing open does nothing at all',
-    globalThis.__shell.settingsEl.hidden === true);
-
-  /* A switched-off display's geometry rows stay drawn but shut.
-     *
-     * Naming a mode, a scale or a rotation for a dark head maps it back into
-     * the compositor's space and arms the revert (`apply/output.rs`), so a
-     * live row here would turn a standby monitor on under somebody who asked
-     * for it dark. The Enabled switch above is the way back on, and it alone
-     * stays live; everything geometry-named refuses at the handler too,
-     * because the stub's `click` dispatches straight to the listener and a
-     * real keyboard activation is no better behaved than that promise. */
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', make: '', model: 'Screen', serial: '',
-      physical_width_mm: 344, physical_height_mm: 194,
-      x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 0, usable_width: 1920, usable_height: 1080,
-      scale: 1, transform: 'normal', enabled: false,
-      modes: [
-        { width: 1920, height: 1080, refresh: 60000,
-          preferred: true, current: true },
-        { width: 1920, height: 1080, refresh: 143998,
-          preferred: false, current: false },
-      ] },
-    { name: 'HDMI-A-1', make: '', model: 'Second', serial: '',
-      physical_width_mm: 600, physical_height_mm: 340,
-      x: 1920, y: 0, width: 1280, height: 720,
-      usable_x: 1920, usable_y: 0, usable_width: 1280, usable_height: 720,
-      scale: 1, transform: 'normal', enabled: true,
-      modes: [{ width: 1280, height: 720, refresh: 60000,
-        preferred: true, current: true }] },
-  ] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a switched-off display still opens the panel',
-    globalThis.__shell.settingsEl.hidden === false);
-
-  const offSelect = all(dialog(), 'settings-select')[0];
-  check('and its mode row is drawn disabled',
-    offSelect?.disabled === true);
-  check('and says why',
-    offSelect?.title === 'Turn this display on to change this setting');
-  check('and still shows the value the head carries',
-    offSelect?.value === '1920x1080@60000');
-
-  const offScale = controls('Scale')[0]?.children ?? [];
-  check('and its scale row is drawn disabled',
-    offScale.length > 0 && offScale.every((b) => b.disabled === true));
-  check('with the carried scale still marked current',
-    offScale.some((b) => b._classes.has('active') && b.textContent === '1×'));
-
-  const offRotation = controls('Rotation')[0]?.children ?? [];
-  check('and its rotation row is drawn disabled',
-    offRotation.length > 0 && offRotation.every((b) => b.disabled === true));
-
-  const offRecommended = controls('Recommended scale')[0];
-  check('and the recommended-scale button is drawn disabled',
-    offRecommended?.disabled === true);
-
-  before = sent.length;
-  click(offScale.find((b) => b.textContent === '2×'));
-  check('clicking a scale on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-  check('and raises no Keep bar',
-    all(dialog(), 'settings-confirm').length === 0);
-
-  before = sent.length;
-  click(offRotation.find((b) => b.textContent === '90°'));
-  check('clicking a rotation on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-
-  before = sent.length;
-  click(offRecommended);
-  check('the recommended scale on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-
-  before = sent.length;
-  offSelect.value = '1920x1080@143998';
-  (offSelect.listeners.change ?? []).forEach((fn) => fn({ stopPropagation() {} }));
-  check('changing the mode on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-  check('and leaves Save enabled, because nothing is outstanding',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  /* The way back on is the switch, which stays live: it is the one control
-     on a dark display that may name the head. */
-  const enabledSwitch = controls('Enabled')[0];
-  check('and the Enabled switch itself stays live',
-    enabledSwitch?.disabled !== true && enabledSwitch?.textContent === 'Off');
-  before = sent.length;
-  click(enabledSwitch);
-  check('and turning it on sends the power configure for that head',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.enabled === true));
-
-  /* That click is a real provisional change, so it arms the Keep question
-     (`settingsPending`) like any other: answer it, or the outstanding bar
-     and the blocked Save would follow the panel into the next block and
-     read as that block's own refusals. Keep is the answer that settles it
-     without needing the compositor to echo a layout. */
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Keep'));
-  check('and answering it leaves Save offered again',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  /* Escape closes it again, so the teardown and the sections after this one
-     see the panel shut. */
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-
-  /* Put the desktop back the way the sections after this one expect it.
-     This block replaced the window rules and the monitor's mode list, and a
-     config message replaces the rules wholesale.
-
-     The four custom properties are removed by hand rather than sent as a
-     config message, because there is no message that removes one: a config
-     that omits `gaps` leaves whatever the last one set — deliberately, so a
-     reload cannot silently reset a value — and the stylesheet section further
-     down checks what `shell.css` itself declares, which is only visible with
-     nothing overriding it. */
-  for (const property of ['--gap', '--gap-outer', '--window-radius',
-    '--window-border']) {
-    document.documentElement.style.removeProperty(property);
-  }
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { smart: false }, border: { smart: false } });
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
-
-/* --- settings fields: a refused value is shown, not silently replaced ----
- *
- * The panel sends a value only once it has been committed, but it has to say
- * something about a value it will not send *before* that — a box that took
- * `-4` and only put the old number back when the caret left it looked as
- * though it had accepted one. These check the three halves of that promise:
- * the reason is drawn while it is being typed, Save is off while it stands,
- * and Escape is the way back to the value the compositor last applied.
- *
- * Checked through the drawn panel rather than through the validators, because
- * what this feature is for is what somebody looking at the dialog sees, and
- * the DOM here is stubbed just far enough to answer that.
- * --------------------------------------------------------------------- */
-
-{
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const dialog = () => globalThis.__shell.settingsEl.children[0];
-  const row = (label) => all(dialog(), 'settings-row')
-    .find((candidate) => candidate.children[0]?.textContent === label);
-  const field = (label) => row(label)?.children[1]?.children[0];
-  /* The refusal line, which exists only while there is something to refuse
-     and is drawn directly under the row it belongs to. */
-  const notice = (label) => {
-    const line = row(label)?.nextSibling;
-    return line?._classes.has('settings-invalid') ? line : undefined;
-  };
-  const save = () => dialog().querySelector('.settings-save');
-  const type = (input, value) => { input.value = value; input.dispatch('input'); };
-  const key = (input, name) => (input.listeners.keydown ?? []).forEach((fn) =>
-    fn({ key: name, preventDefault() {}, stopPropagation() {} }));
-  const click = (el) => (el.listeners.click ?? []).forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 8, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('the settings panel opens with nothing refused',
-    save().disabled === false && dialog().querySelector('.settings-invalid') === null);
-
-  /* Typed, not committed. This is the half that did not exist: the old commit
-     put the previous number back and said nothing, so the value somebody
-     typed simply vanished. */
-  let before = sent.length;
-  const inner = field('Between windows');
-  /* Past the ceiling the compositor itself enforces (`0..=1 << 20` in
-     `crates/viewport/src/apply/config.rs`), because below it the desktop is
-     already running the value and the box has to send it back — see the
-     compositor-echoed case at the end of this block. */
-  type(inner, '1048577');
-  check('an out-of-range gap says which bound it missed',
-    notice('Between windows')?.textContent === 'Cannot be more than 1048576.');
-  check('nothing is sent while it is out of range',
-    !sent.slice(before).some((m) => m.type === 'config.gaps'));
-  check('and Save will not write a setting the desktop is not running',
-    save().disabled === true);
-  check('the button says which kind of thing it wants',
-    save().title === 'Fix the settings the panel has refused before saving');
-
-  /* Typing over it is how it is fixed, and that has to take the line away
-     without the panel being rebuilt under the caret. */
-  type(inner, '24');
-  check('a value back in range takes the message away',
-    notice('Between windows') === undefined);
-  check('and Save is offered again', save().disabled === false);
-
-  /* A fraction of a pixel is refused rather than read as its whole part:
-     12.5 used to become 12 and go out, which is the same quiet substitution
-     by another route. */
-  before = sent.length;
-  type(inner, '12.5');
-  check('a fractional number is refused rather than truncated',
-    notice('Between windows')?.textContent ===
-      'Enter a whole number of pixels.');
-  (inner.listeners.change ?? []).forEach((fn) => fn({}));
-  check('and it does not commit its whole part',
-    !sent.slice(before).some((m) => m.type === 'config.gaps'));
-
-  /* Two fields at once: the gate stays shut until the last of them is fixed,
-     so one escape does not carry a second mistake into a settings file. */
-  type(inner, '');
-  type(field('Thickness'), '-1');
-  check('an empty box is refused rather than read as zero',
-    notice('Between windows')?.textContent ===
-      'Enter a whole number of pixels.');
-  check('and a second field is refused on its own terms',
-    notice('Thickness')?.textContent === 'Cannot be negative.');
-  check('Save stays off while any of them is refused',
-    save().disabled === true);
-  type(inner, '8');
-  check('fixing one of two leaves Save off', save().disabled === true);
-  type(field('Thickness'), '2');
-  check('and fixing the second opens it', save().disabled === false);
-
-  /* The guard is on the action as well as the drawing: a click that somehow
-     reaches the handler must not write the refused fields. */
-  type(inner, '-4');
-  before = sent.length;
-  click(save());
-  check('Save cannot be pressed into writing a refused value',
-    !sent.slice(before).some((m) => m.type === 'config.save'));
-  key(inner, 'Escape');
-  check('and Escape is still the way back to what is applied',
-    inner.value === '8' && save().disabled === false &&
-      notice('Between windows') === undefined);
-
-  /* The wallpaper is the other free-text field. Its shapes are the
-     compositor's own: a path, a URL, or a CSS value. A colour by name is the
-     one everybody gets wrong and the compositor refuses it, so it is refused
-     here rather than sent and turned down over the socket. */
-  const picture = field('Picture');
-  before = sent.length;
-  type(picture, 'black');
-  check('a colour by name is refused as it is typed',
-    notice('Picture')?.textContent ===
-      'A colour has to be written as #rrggbb or rgb(…), not by name.');
-  check('and Save waits for a wallpaper that means something',
-    save().disabled === true);
-  check('the reason is drawn under the picture row, not beside the box',
-    row('Picture').nextSibling === notice('Picture'));
-  key(picture, 'Enter');
-  check('Enter does not send a refused wallpaper',
-    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
-
-  /* Every shape the compositor accepts, each taken straight back out of the
-     refusal — the empty string included, because it is how a picture is taken
-     away. The last five are `looks_like_css` shapes a narrower check once
-     refused — nested parens, a vendor prefix, an underscore, a digit-led
-     name — which disabled Save panel-wide over a wallpaper the desktop was
-     already running. */
-  for (const value of ['#1a1b26', 'transparent', 'rgb(1,2,3)',
-    'linear-gradient(#1a1b26, #24283b)', 'url(/pic/wall.png)',
-    'file:///pic/w.png', '~/Pictures/w.png', '/pic/w.png',
-    'holiday (1).png', '',
-    'linear-gradient(rgb(26,27,38),rgb(36,40,59))',
-    '-webkit-linear-gradient(red,blue)', '_custom(x)', 'linear_gradient(x)',
-    '2d-gradient(x)']) {
-    type(picture, value);
-    check(`"${value}" is a wallpaper the compositor can be given`,
-      notice('Picture') === undefined && save().disabled === false);
-  }
-
-  type(picture, '~/Pictures/next.png');
-  before = sent.length;
-  key(picture, 'Enter');
-  check('a wallpaper that means something goes out on Enter',
-    sent.slice(before).find((m) => m.type === 'config.wallpaper')?.path
-      === '~/Pictures/next.png');
-
-  type(picture, 'black');
-  key(picture, 'Escape');
-  check('Escape puts the applied wallpaper back and takes the line with it',
-    picture.value === 'file:///pic/w.png' &&
-      notice('Picture') === undefined && save().disabled === false);
-
-  /* The latch that keeps `change` from repeating what `Enter` already sent is
-     set by a commit that sent something. A commit over the value the
-     compositor already has sends nothing, so it must not latch either: a box
-     that did kept the next edit as well, and went on dropping edits in
-     silence until Escape or a redraw replaced it. */
-  const unchanged = field('Around the edge');
-  before = sent.length;
-  unchanged.value = '2';
-  (unchanged.listeners.change ?? []).forEach((fn) => fn({}));
-  check('committing the value the compositor already has sends nothing',
-    !sent.slice(before).some((m) => m.type === 'config.gaps'));
-  before = sent.length;
-  unchanged.value = '5';
-  (unchanged.listeners.change ?? []).forEach((fn) => fn({}));
-  check('and the edit after it still goes out',
-    sent.slice(before).some((m) => m.type === 'config.gaps' && m.outer === 5));
-
-  /* The latch still does its own job: one edit, one commit. `change` and
-     `blur` both fire on the way out of a box that already sent on Enter. */
-  before = sent.length;
-  const once = field('Between windows');
-  once.value = '11';
-  key(once, 'Enter');
-  (once.listeners.change ?? []).forEach((fn) => fn({}));
-  (once.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('Enter followed by the change and blur it causes sends once',
-    sent.slice(before).filter((m) => m.type === 'config.gaps').length === 1);
-
-  /* A redraw is built from what the compositor said, and every one of those
-     values was accepted — so it cannot leave a dead Save behind, and it does
-     not have to remember an argument about a box it has just replaced. */
-  type(field('Between windows'), '1048577');
-  check('a refused gap is showing before the redraw',
-    save().disabled === true);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 8, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  check('a redraw from the compositor drops the refusal with the box',
-    dialog().querySelector('.settings-invalid') === null &&
-      save().disabled === false);
-
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-  check('and the panel still closes on Escape from anywhere else',
-    globalThis.__shell.settingsEl.hidden === true);
-
-  /* A value the compositor accepted on the way in is never one the panel
-     refuses on the way out. `config.gaps` is held to `0..=1 << 20` in the
-     compositor (`apply/config.rs`) and `config.border` to the same range, so a
-     gap of 4000 set from the config file or the CLI renders fine; a box that
-     refused it would turn Save off for every setting on the panel the moment
-     that box was committed, over a desktop that is working. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 4000, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  const echoed = field('Between windows');
-  check('a gap above 1000 that the compositor applied is drawn as it is',
-    echoed.value === '4000' &&
-      document.documentElement.style.getPropertyValue('--gap') === '4000px');
-  check('and the box declares the same ceiling the compositor enforces',
-    echoed.max === '1048576');
-  before = sent.length;
-  (echoed.listeners.change ?? []).forEach((fn) => fn({}));
-  check('committing a gap the compositor already applied is no refusal',
-    notice('Between windows') === undefined && save().disabled === false);
-  /* The edge of the range, exactly: the last pixel the compositor takes goes
-     out, the first one past it is refused here. A fresh box, because the one
-     above has spent its one commit — a real second edit follows a config echo,
-     which redraws the panel with a new box. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 4000, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  const edge = field('Between windows');
-  before = sent.length;
-  type(edge, '1048576');
-  check('the last value the compositor accepts is accepted here',
-    notice('Between windows') === undefined && save().disabled === false);
-  (edge.listeners.change ?? []).forEach((fn) => fn({}));
-  check('and it reaches the compositor',
-    sent.slice(before).some((m) =>
-      m.type === 'config.gaps' && m.inner === 1048576));
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-
-  /* Put the desktop back the way the sections after this one expect it, the
-     same way the panel block above does: the gaps this block set are removed
-     by hand because no config message can remove one. */
-  for (const property of ['--gap', '--gap-outer', '--window-radius',
-    '--window-border']) {
-    document.documentElement.style.removeProperty(property);
-  }
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { smart: false }, border: { smart: false } });
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
-
-  {
-    /* W1E-12: an output.layout that leaves physical outputs and modes alone
-       still fires for every layer-shell surface. With settings open, only a
-       real display change may rebuild the dialog; the identical view.query
-       Config reply must not undo that guard either. */
-    const sh = globalThis.__shell;
-    const baseInfo = { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true };
-    emit({ type: 'output.layout', outputs: [baseInfo] });
-    const wasOpen = !sh.settingsEl.hidden;
-    if (!wasOpen) emit({ type: 'shell.command', command: 'settings', args: [] });
-    const beforePanel = sh.settingsEl.children[0];
-    const cfg = { type: 'config', layout: mode, rules: HARNESS_RULES };
-    emit(cfg);
-    const settledPanel = sh.settingsEl.children[0];
-    emit({ type: 'output.layout', outputs: [{ ...baseInfo }] });
-    check('an unchanged output.layout leaves an open settings panel in place',
-      settledPanel !== undefined && sh.settingsEl.children[0] === settledPanel);
-    emit(cfg);
-    check('the identical Config reply to view.query leaves it in place too',
-      sh.settingsEl.children[0] === settledPanel);
-    emit({ type: 'output.layout', outputs: [{ ...baseInfo,
-      modes: [{ width: 1920, height: 1080, refresh: 60000, current: true }] }] });
-    check('a changed physical output/modes list redraws the settings panel',
-      beforePanel !== undefined && sh.settingsEl.children[0] !== settledPanel);
-    if (!wasOpen) emit({ type: 'shell.command', command: 'settings', args: [] });
-    emit({ type: 'output.layout', outputs: [baseInfo] });
-    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  }
 
 /* --- the screen-share chooser ------------------------------------------
  *
@@ -13614,166 +7375,38 @@ if (mode === 'scrolling') {
       sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
   }
 
-  /* --- the power menu --- */
+  /* A pending arrangement change is flushed when the page goes away. */
   {
-    const dialog = () => globalThis.__shell.powerEl.children[0];
-    const rows = () => stops(dialog());
-
-    emit({ type: 'power.update', profiles: ['power-saver', 'balanced',
-      'performance'], profile: 'balanced', percentage: 80 });
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    check('opening the power menu asks for the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    /* Three profiles and five verbs, in the order they are drawn: a keyboard
-       that could reach the profiles and not Suspend would be a power menu a
-       keyboard could not use for the thing it is mostly used for. Lock is the
-       fifth, and the one this matters most for — the desk that cannot use a
-       pointer is the desk that cannot use an external locker either. */
-    check('every profile and every verb is a stop', rows().length === 8);
-    check('and it opens on the first', here(rows()) === 0);
-
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    /* `balanced` is the profile in force in this snapshot, and Enter on it
-       is now a no-op close rather than a re-send (t_cb0d37f1) — so this
-       check names the behaviour it can still prove through the keyboard:
-       the row is reached, activated, and the menu goes. The live send on a
-       non-current row is proved by the pointer check above (`power-saver`
-       is not in force) and by Settings' equivalent skip. */
-    check('Enter on the in-force profile row reaches its handler and the menu goes',
-      !sent.slice(before).some((m) => m.type === 'power.profile' &&
-        m.profile === 'balanced') &&
-      globalThis.__shell.powerEl.hidden === true);
-
-    /* The profile already in force is not a change, whichever finger asks:
-       a re-send would tell the daemon to set what it already has set, and
-       the keyboard reaches the same handler the pointer does, so the skip
-       is in the row's click and both inputs inherit it. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    check('t_cb0d37f1: Enter on the in-force profile sends no power.profile',
-      !sent.slice(before).some((m) => m.type === 'power.profile'));
-    check('t_cb0d37f1: and the menu goes anyway',
-      globalThis.__shell.powerEl.hidden === true);
-
-    /* The pointer travels the same row handler, so it inherits the skip. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    before = sent.length;
-    (rows()[1].listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('t_cb0d37f1: clicking the in-force profile sends no power.profile',
-      !sent.slice(before).some((m) => m.type === 'power.profile'));
-    check('t_cb0d37f1: and the menu goes anyway',
-      globalThis.__shell.powerEl.hidden === true);
-
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    key(dialog(), 'End');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    /* The last row is Quit, which goes out as its own message rather than as
-       a fourth power verb — see power.js. Reaching it from the keyboard is
-       the point: it is the row furthest from where the highlight starts. */
-    check('End reaches the last row and Enter takes it',
-      sent.slice(before).some((m) => m.type === 'quit'));
-
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape takes the power menu down without doing anything',
-      globalThis.__shell.powerEl.hidden === true &&
-      !sent.slice(before).some((m) => m.type === 'power.action'));
-
-    /* Opening the power menu takes the two radio pickers down with it, the
-       way each of them takes the other down: all three dock to the same
-       output, and the newest taking the keyboard would strand the older
-       listed and scanning, reachable by neither the arrows nor Escape.
-       What is checked is the whole close, not only the hidden flag — the
-       scan stops are what make a stranded picker harmless rather than
-       merely invisible, and the hand-back must not arrive after the power
-       menu's own request for the keyboard. */
-    emit({ type: 'shell.focus', accepted: true });
-    emit({ type: 'view.focused', id: 90 });
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('the network picker is up, for the strand below to strand',
-      globalThis.__shell.networkEl.hidden === false);
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const opened = sent.slice(before);
-    const focusAt = opened.findIndex((m) => m.type === 'shell.focus');
-    check('opening the power menu takes the network picker down',
-      globalThis.__shell.networkEl.hidden === true &&
-      opened.some((m) => m.type === 'network.scan' && m.enabled === false) &&
-      focusAt >= 0 &&
-      opened.findIndex((m) => m.type === 'network.scan' && m.enabled === false) < focusAt);
-    check('and the power menu is the one left up',
-      globalThis.__shell.powerEl.hidden === false);
-    emit({ type: 'shell.command', command: 'power', args: [] });
-
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    check('and the Bluetooth picker is up, for the same strand',
-      globalThis.__shell.bluetoothEl.hidden === false);
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const openedBt = sent.slice(before);
-    const btFocusAt = openedBt.findIndex((m) => m.type === 'shell.focus');
-    check('opening the power menu takes the Bluetooth picker down',
-      globalThis.__shell.bluetoothEl.hidden === true &&
-      openedBt.some((m) => m.type === 'bluetooth.scan' && m.enabled === false) &&
-      btFocusAt >= 0 &&
-      openedBt.findIndex((m) => m.type === 'bluetooth.scan' && m.enabled === false) < btFocusAt);
-    check('and the power menu is still the one left up',
-      globalThis.__shell.powerEl.hidden === false);
-    emit({ type: 'shell.command', command: 'power', args: [] });
-
-    /* Quitting with an arrangement change still inside the one-second save
-       debounce. Nothing flushes it at quit, so the last second of arrangement
-       is lost: a window closed in it comes back as an unclaimed slot, one
-       opened comes back unplaced. */
-    emit({ type: 'view.added', id: 7901, title: 'quitprobe',
-      app_id: 'quitprobe', output: 'DP-1', min_width: 0, min_height: 0,
-      floating: true, width: 300, height: 200 });
-    emit({ type: 'view.focused', id: 7901 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
-    const quitRect = globalThis.__shell.floatingForTest(7901);
-
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    key(dialog(), 'End');
-    key(dialog(), 'Enter');
-    const afterQuit = sent.slice(before);
-    const savedAt = afterQuit.findIndex((m) => m.type === 'session.save');
-    const quitAt = afterQuit.findIndex((m) => m.type === 'quit');
-    let savedSlots = [];
-    try {
-      savedSlots = JSON.parse(afterQuit[savedAt]?.state ?? '{}').floating ?? [];
-    } catch (_) { savedSlots = []; }
-    const savedSlot = savedSlots.find((slot) => slot.app === 'quitprobe');
-    check('quitting sends the pending arrangement before it goes',
-      savedAt >= 0 && quitAt >= 0 && savedAt < quitAt);
-    check('with the rect the window was just moved to',
-      savedSlot?.x === quitRect?.x && savedSlot?.y === quitRect?.y);
-    check('and only that one change is written',
-      afterQuit.filter((m) => m.type === 'session.save').length === 1);
-
-    /* A page going away is the same loss, so it takes the same path. */
-    emit({ type: 'view.added', id: 7902, title: 'pagehideprobe',
+    emit({ type: 'view.added', id: 7901, title: 'pagehideprobe',
       app_id: 'pagehideprobe', output: 'DP-1', min_width: 0,
       min_height: 0, floating: true, width: 300, height: 200 });
-    before = sent.length;
+    emit({ type: 'view.focused', id: 7901 });
+    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
+    const movedRect = globalThis.__shell.floatingForTest(7901);
+
+    let before = sent.length;
     for (const fn of windowListeners.pagehide ?? []) fn({ type: 'pagehide' });
-    check('and the page going away flushes it too',
-      sent.slice(before).some((m) => m.type === 'session.save'));
+    const after = sent.slice(before);
+    const savedAt = after.findIndex((m) => m.type === 'session.save');
+    let savedSlots = [];
+    try {
+      savedSlots = JSON.parse(after[savedAt]?.state ?? '{}').floating ?? [];
+    } catch (_) { savedSlots = []; }
+    const savedSlot = savedSlots.find((slot) => slot.app === 'pagehideprobe');
+    check('the page going away flushes a pending arrangement change',
+      savedAt >= 0);
+    check('with the rect the window was just moved to',
+      savedSlot?.x === movedRect?.x && savedSlot?.y === movedRect?.y);
+    check('and only that one change is written',
+      after.filter((m) => m.type === 'session.save').length === 1);
 
     /* The layout is JSON inside a JSON field, so every quote in it is escaped
-       again on the way out: a layout the compositor's own 1 MiB state-file cap
-       would accept can still be nearly twice that on the wire, and the control
-       socket answers a line past MAX_PENDING by dropping the whole shell
-       connection rather than the one message. A save that cannot be framed
-       must therefore be refused in the shell, where the previous layout
-       survives, instead of sent and paid for with the desktop.
+     * again on the way out: a layout the compositor's own 1 MiB state-file cap
+     * would accept can still be nearly twice that on the wire, and the control
+     * socket answers a line past MAX_PENDING by dropping the whole shell
+     * connection rather than the one message. A save that cannot be framed
+     * must therefore be refused in the shell, where the previous layout
+     * survives, instead of sent and paid for with the desktop.
      *
      * The probe is sized from what the state actually charges for a quote
      * rather than from a guess, because that price is not the same on every
@@ -13820,9 +7453,7 @@ if (mode === 'scrolling') {
     check('and the shell says it is too large instead of losing the connection',
       warned.some((line) => /too large/.test(line)));
     emit({ type: 'view.removed', id: 7903 });
-
     emit({ type: 'view.removed', id: 7901 });
-    emit({ type: 'view.removed', id: 7902 });
   }
 
   /* --- the notification centre --- */
@@ -14051,267 +7682,6 @@ if (mode === 'scrolling') {
     emit({ type: 'view.focused', id: 90 });
   }
 
-  /* --- the wireless picker --- */
-  {
-    const dialog = () => globalThis.__shell.networkEl.children[0];
-    const rows = () => stops(dialog());
-
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, state: 'connected', ssid: 'kitchen', access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-        { ssid: 'office', strength: 70, security: 'wpa2', known: true, active: false },
-      ] });
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    /* The list used to be readable and not steerable: only the passphrase box
-       asked for the keyboard, and the box is under a row somebody had to
-       click to get. */
-    check('opening the wireless picker asks for the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    /* The radio switch and two networks. The switch is a stop because it is
-       the only control on a picker whose radio is off — a keyboard that could
-       not reach it could not turn the radio back on. */
-    check('the switch is a stop as well as the networks', rows().length === 3);
-    check('and it opens on the switch', here(rows()) === 0);
-
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    check('Enter on a saved network joins it',
-      sent.slice(before).some((m) => m.type === 'network.connect' &&
-        m.ssid === 'office'));
-
-    /* Named for a reader rather than left to the row's own text: the strength
-       is four bars in a private-use codepoint and the lock is another one. */
-    check('a network row is named in words',
-      rows()[1].getAttribute('aria-label') ===
-        'kitchen, connected, secured, signal 3 of 4');
-
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape closes the picker and gives the keyboard back',
-      globalThis.__shell.networkEl.hidden === true &&
-      sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
-  }
-
-  /* --- the wireless picker: Tab, the switch, and the box's own keys --- */
-  {
-    const dialog = () => globalThis.__shell.networkEl.children[0];
-    const rows = () => stops(dialog());
-    /* Tab is the same movement as an arrow here (see keys.js's keyNavKey): the
-       two pickers are modal, so a Tab that walked out of the dialog would
-       leave a highlight on a list nobody could steer and no way back in but
-       Escape. */
-    const tab = (el, shiftKey = false) => (el.listeners.keydown ?? [])
-      .forEach((fn) => fn({ key: 'Tab', shiftKey,
-        preventDefault() {}, stopPropagation() {} }));
-    /* A key with the two handlers it may call recorded, so that "this key is
-       text and not a chord" is a thing the harness can see: the field stops a
-       press from travelling on, and must not swallow the character itself. */
-    const typed = (el, k) => {
-      const seen = { prevented: 0, stopped: 0 };
-      (el.listeners.keydown ?? []).forEach((fn) => fn({ key: k,
-        preventDefault() { seen.prevented++; },
-        stopPropagation() { seen.stopped++; } }));
-      return seen;
-    };
-
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-        { ssid: 'office', strength: 70, security: 'wpa2', known: true, active: false },
-      ] });
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('the picker opens on the switch', here(rows()) === 0);
-
-    tab(dialog());
-    check('Tab moves the highlight down the list, the way Down does',
-      here(rows()) === 1);
-    tab(dialog(), true);
-    check('and Shift-Tab moves it back up', here(rows()) === 0);
-    tab(dialog(), true);
-    check('wrapping past the switch to the last row', here(rows()) === 2);
-    tab(dialog());
-    check('and round again to the radio switch', here(rows()) === 0);
-
-    let before = sent.length;
-    key(dialog(), ' ');
-    /* Absent `enabled` rather than the opposite of what was drawn: the switch
-       that the ring is on may already be a snapshot out of date. */
-    check('Space on the switch toggles the radio without saying which way',
-      sent.slice(before).some((m) => m.type === 'network.radio' &&
-        m.enabled === undefined));
-
-    tab(dialog());
-    tab(dialog());
-    check('the ring is on the second network', here(rows()) === 2);
-    before = sent.length;
-    key(dialog(), ' ');
-    check('and Space on a network row does what Enter does',
-      sent.slice(before).some((m) => m.type === 'network.connect' &&
-        m.ssid === 'office'));
-
-    /* The box, which is the one place in either picker where a key is text. */
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-        { ssid: 'neighbour', strength: 60, security: 'wpa2', known: false },
-      ] });
-    key(dialog(), 'Home');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'Enter');
-    const input = () => dialog().querySelector('.radio-input');
-    const join = () => dialog().querySelector('.radio-join');
-    check('the box takes the caret when it appears', input()?._focused === true);
-
-    const ringBefore = here(rows());
-    const typedIn = typed(input(), 'a');
-    check('a typed character is a character, not a chord',
-      typedIn.prevented === 0 && typedIn.stopped === 1);
-    key(input(), 'ArrowDown');
-    check('and neither moves the highlight out from under the box',
-      here(rows()) === ringBefore);
-
-    tab(input());
-    check('Tab from the field goes to Join rather than out of the picker',
-      join()?._focused === true);
-    tab(join());
-    check('and Tab there comes back to the field', input()?._focused === true);
-    check('with the highlight still on the row the box belongs to',
-      here(rows()) === ringBefore);
-
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape with the box up still closes the whole picker',
-      globalThis.__shell.networkEl.hidden === true &&
-      !sent.slice(before).some((m) => m.type === 'network.connect'));
-  }
-
-  /* --- the Bluetooth picker --- */
-  {
-    const dialog = () => globalThis.__shell.bluetoothEl.children[0];
-    const rows = () => stops(dialog());
-    const tab = (el, shiftKey = false) => (el.listeners.keydown ?? [])
-      .forEach((fn) => fn({ key: 'Tab', shiftKey,
-        preventDefault() {}, stopPropagation() {} }));
-
-    emit({ type: 'bluetooth.update', available: true, powered: true,
-      discovering: true, adapter: 'thinkpad', devices: [
-        { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', icon: 'input-mouse',
-          paired: true, trusted: true, connected: true },
-        { address: 'AA:BB:CC:DD:EE:02', name: 'headset', icon: 'audio-headset',
-          paired: true, trusted: true, connected: false },
-        { address: 'AA:BB:CC:DD:EE:03', name: 'speaker', icon: '',
-          paired: false, trusted: false, connected: false, rssi: -74 },
-      ] });
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    check('opening the Bluetooth picker asks for the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    check('its switch and every device are stops', rows().length === 4);
-    check('and it opens on the switch', here(rows()) === 0);
-
-    tab(dialog());
-    check('Tab reaches the first device', here(rows()) === 1);
-    tab(dialog(), true);
-    check('and Shift-Tab comes back to the switch', here(rows()) === 0);
-
-    before = sent.length;
-    key(dialog(), ' ');
-    check('Space on the switch toggles the adapter without saying which way',
-      sent.slice(before).some((m) => m.type === 'bluetooth.power' &&
-        m.enabled === undefined));
-
-    key(dialog(), 'Home');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    check('the ring is on the device that is only heard', here(rows()) === 3);
-    before = sent.length;
-    key(dialog(), ' ');
-    check('Space on a device connects it', sent.slice(before).some((m) =>
-      m.type === 'bluetooth.device' && m.address === 'AA:BB:CC:DD:EE:03' &&
-      m.action === 'connect'));
-
-    /* The cross on a paired device is the only way out of a pairing that went
-       wrong, and it used to be a control only a pointer could reach. */
-    key(dialog(), 'Home');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Delete');
-    check('Delete forgets the paired device the keyboard is on',
-      sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-        m.address === 'AA:BB:CC:DD:EE:02' && m.action === 'forget'));
-    check('and does not connect it in the same breath',
-      !sent.slice(before).some((m) => m.action === 'connect'));
-
-    before = sent.length;
-    key(dialog(), 'Home');
-    key(dialog(), 'Delete');
-    check('while Delete on the switch forgets nothing',
-      !sent.slice(before).some((m) => m.type === 'bluetooth.device'));
-
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape closes the Bluetooth picker and gives the keyboard back',
-      globalThis.__shell.bluetoothEl.hidden === true &&
-      sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
-  }
-
-  /* --- opening one radio picker closes the other ----------------------
-   * The two are one surface twice, and they dock to the same output: two of
-   * them up is one dialog drawn over another, with both radios transmitting
-   * for a list the older of the two no longer lets anybody read — the newer
-   * one took the keyboard, so the arrows do not steer the older and Escape
-   * never reaches it. The settings panel and the launcher close what they
-   * are drawn over; these two closing each other is the same rule applied
-   * between the pair that has no other way in.
-   * ------------------------------------------------------------------- */
-  {
-    const netEl = () => globalThis.__shell.networkEl;
-    const btEl = () => globalThis.__shell.bluetoothEl;
-
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-      ] });
-    emit({ type: 'bluetooth.update', available: true, powered: true,
-      discovering: true, adapter: 'thinkpad', devices: [] });
-
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('the wireless picker is up before the other is asked for',
-      netEl().hidden === false && netEl().children.length === 1);
-
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    check('opening the Bluetooth picker takes the wireless one down',
-      netEl().hidden === true && netEl().children.length === 0);
-    check('and stops the scan it had running',
-      sent.slice(before).some((m) => m.type === 'network.scan' &&
-        m.enabled === false));
-    check('while the Bluetooth picker is the one on screen',
-      btEl().hidden === false && stops(btEl().children[0]).length > 0);
-    check('and the one the keyboard is on',
-      stops(btEl().children[0])[0]._focused === true);
-
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('opening the wireless picker takes the Bluetooth one down',
-      btEl().hidden === true && btEl().children.length === 0);
-    check('and stops the discovery it had running',
-      sent.slice(before).some((m) => m.type === 'bluetooth.scan' &&
-        m.enabled === false));
-    check('and keeps the keyboard on itself',
-      stops(netEl().children[0] ?? null)[0]?._focused === true);
-
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('and the toggle still closes the surface it opened',
-      netEl().hidden === true);
-  }
-
   /* --- the two surfaces whose keyboard is a text field --- */
   {
     /* The launcher is a list *and* a field, and the caret belongs in the
@@ -14375,36 +7745,6 @@ if (mode === 'scrolling') {
     check('the screen-share chooser neither takes the keyboard nor returns it',
       !sent.slice(before).some((m) => m.type === 'shell.focus' ||
         m.type === 'view.focus'));
-  }
-
-  /* The not-responding dialog is the one screencast-styled surface the shell
-     steers itself: its rows were click-only divs, so a keyboard user could
-     neither reach them nor answer. It takes the keyboard on the safe row
-     (Wait), arrows to Force Quit, and Escape answers Wait — the answer doing
-     nothing gives. */
-  {
-    emit({ type: 'view.added', id: 91, title: 'Other', app_id: 'other',
-      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-      width: 800, height: 600 });
-    emit({ type: 'view.focused', id: 91 });
-    let before = sent.length;
-    emit({ type: 'view.anr', id: 92, app_id: 'stuck', title: 'Stuck' });
-    check('the ANR dialog takes the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    const dialog = globalThis.__shell.anrEl.children[0];
-    const rows = stops(dialog);
-    check('and opens on Wait, the safe answer', here(rows) === 0
-      && rows[0].getAttribute('aria-label') === 'Wait');
-    key(dialog, 'ArrowDown');
-    check('and the arrows reach Force Quit', here(rows) === 1);
-    before = sent.length;
-    key(dialog, 'Escape');
-    check('Escape answers Wait and gives the keyboard back',
-      globalThis.__shell.anrEl.hidden === true
-      && sent.slice(before).some((m) => m.type === 'view.anr_resolve'
-        && m.action === 'wait')
-      && sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 91));
-    emit({ type: 'view.removed', id: 91 });
   }
 
   fire('click');
@@ -14577,115 +7917,6 @@ if (mode === 'scrolling') {
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
-/* --- groups -------------------------------------------------------------
- *
- * `group:auto_group` decides whether a window opened from inside a tabbed or
- * stacked container joins it. Unset keeps the historical axis rule; true
- * joins; false splits beside. `group.lock` refuses even with auto_group on —
- * Hyprland's `deny_from_group` for the whole container. The scrolling strip
- * has no tabs, so there is nothing to join there. */
-if (mode !== 'scrolling') {
-  const views = globalThis.__shell.views;
-  const outs = globalThis.__shell.outputs;
-  const workspaceOf = globalThis.__shell.workspaceOfForTest;
-  const busy = new Set([...views.keys()].map((id) => workspaceOf(id)));
-  const shown = new Set([...outs.values()].map((o) => o.workspace));
-  const free = [1, 2, 3, 4, 5, 6, 7, 8, 9]
-    .filter((n) => !busy.has(n) && !shown.has(n));
-  check('groups found a workspace of its own', free.length >= 1);
-  const home = free[0];
-
-  const open = (id, app) => emit({ type: 'view.added', id, title: app,
-    app_id: app, output: 'DP-1', min_width: 0, min_height: 0,
-    floating: false, width: 800, height: 600 });
-  const findGroup = (node) => {
-    if (!node || node.type === 'leaf') return null;
-    if (node.layout === 'tabbed' || node.layout === 'stacked') return node;
-    for (const child of node.children) {
-      const found = findGroup(child);
-      if (found) return found;
-    }
-    return null;
-  };
-
-  emit({ type: 'shell.command', command: 'workspace.switch',
-    args: [String(home)] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { auto_group: true } });
-  open(100, 'a');
-  emit({ type: 'view.focused', id: 100 });
-  emit({ type: 'shell.command', command: 'layout.tabbed', args: [] });
-  open(101, 'b');
-  check('auto_group on joins the focused group',
-    findGroup(globalThis.__shell.workspaces.get(home))?.children.length === 2);
-
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { auto_group: false } });
-  emit({ type: 'view.focused', id: 100 });
-  open(102, 'c');
-  check('auto_group off splits beside the group',
-    findGroup(globalThis.__shell.workspaces.get(home))?.children.length === 2);
-
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { auto_group: true } });
-  emit({ type: 'view.focused', id: 100 });
-  emit({ type: 'shell.command', command: 'group.lock', args: [] });
-  open(103, 'd');
-  check('a locked group refuses even with auto_group on',
-    findGroup(globalThis.__shell.workspaces.get(home))?.children.length === 2);
-
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, group: {} });
-}
-
-/* --- group rule matcher -------------------------------------------------
- *
- * Hyprland's `group` matcher: grouped windows only — windows inside a
- * tabbed or stacked container. Re-evaluated on view.props, when the tree
- * knows where the window sits; at open time nothing is placed yet, so it
- * matches nothing there. */
-if (mode !== 'scrolling') {
-  const views = globalThis.__shell.views;
-  const outs = globalThis.__shell.outputs;
-  const workspaceOf = globalThis.__shell.workspaceOfForTest;
-  const busy = new Set([...views.keys()].map((id) => workspaceOf(id)));
-  const shown = new Set([...outs.values()].map((o) => o.workspace));
-  const free = [1, 2, 3, 4, 5, 6, 7, 8, 9]
-    .filter((n) => !busy.has(n) && !shown.has(n));
-  const home = free[0];
-
-  const open = (id, app) => emit({ type: 'view.added', id, title: app,
-    app_id: app, output: 'DP-1', min_width: 0, min_height: 0,
-    floating: false, width: 800, height: 600 });
-  emit({ type: 'shell.command', command: 'workspace.switch',
-    args: [String(home)] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { auto_group: true } });
-  open(104, 'tab-one');
-  emit({ type: 'view.focused', id: 104 });
-  emit({ type: 'shell.command', command: 'layout.tabbed', args: [] });
-  open(105, 'tab-two');
-
-  /* The config handler reapplies to every window itself, so the denial
-     arrives with it — mark before it goes out. */
-  let mark = sent.length;
-  emit({ type: 'config', layout: mode, rules: [
-    { match: { group: true }, capture: false },
-  ] });
-  check('a grouped window matches the group matcher',
-    sent.slice(mark).some((m) => m.type === 'view.capture'
-      && m.id === 105 && m.capture === false));
-
-  mark = sent.length;
-  emit({ type: 'config', layout: mode, rules: [
-    { match: { group: false }, capture: false },
-  ] });
-  check('a grouped window does not match group:false',
-    !sent.slice(mark).some((m) => m.type === 'view.capture'
-      && m.id === 105 && m.capture === false));
-
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, group: {} });
-  for (const id of [104, 105]) emit({ type: 'view.removed', id });
-}
 
 /* --- named specials -----------------------------------------------------
  *
@@ -14823,23 +8054,10 @@ if (mode !== 'scrolling') {
     check('the bar is 30px tall', sheet.value(bar, 'height') === '30px');
   }
 
-  /* Every `display: grid` has a fallback, which is a portability assertion
-     rather than a matter of taste.
-   *
-   * The shell is drawn by whichever engine the backend names, and one of them
-   * has no grid: Servo drops the declaration outright — "Unsupported property
-   * declaration: 'display: grid'" — and the box falls back to `block`. That
-   * turned the overview into a single column of thumbnails running off the
-   * bottom of the screen and the empty state into a mark in the top-left
-   * corner.
-   *
-   * The overview keeps its grid and gains an `@supports not (display: grid)`
-   * fallback, because measuring said the flex version costs the engines that
-   * *do* have grid about twice the compositor CPU. The empty state is flex
-   * outright: it is laid out once and has no per-frame cost to protect.
-   *
-   * So the sweep is not "no grid anywhere" — it is that every rule declaring
-   * one is answered by a fallback somewhere in the file. */
+  /* The shell is drawn by whichever engine the backend names, and one of them
+   * has no grid: Servo drops `display: grid` outright, and the box falls back
+   * to `block`. The empty state therefore lays out with flexbox outright
+   * rather than relying on a grid fallback. */
   {
     const text = fs.readFileSync(`${shellDir}/shell.css`, 'utf8')
       /* Comments stripped, or this finds the paragraphs explaining the
@@ -14850,34 +8068,8 @@ if (mode !== 'scrolling') {
     empty.className = 'empty';
     check('the empty state lays out with flexbox',
       sheet.value(empty, 'display') === 'flex');
-
-    /* The keymap on a full config is fifty chords or more, which is taller
-       than the box it is drawn in. That box has been bounded since it was
-       written, and until now nothing could scroll it:
-
-       `.empty` is inert so a click on an empty desktop reaches the desktop,
-       and `pointer-events` is inherited -- so the wheel went through the list
-       to the page behind it. And a `columns: 2` box with a bounded height does
-       not scroll at all: it lays out a third column to the right, which with
-       `overflow-y` computing the other axis to `auto` put the rest of the
-       chords behind a horizontal scrollbar instead.
-
-       A wrapping flex row overflows downwards, which is what a bounded box
-       wants. Flex and not grid for the reason the sweep below exists: Servo
-       has no grid, and this is drawn by Servo. */
-    const keys = new El('pre');
-    keys.className = 'keys';
-    empty.append(keys);
-    check('the keymap wraps into rows rather than into columns',
-      sheet.value(keys, 'display') === 'flex'
-      && sheet.value(keys, 'flex-wrap') === 'wrap'
-      && sheet.value(keys, 'columns') === '');
-    check('and a keymap taller than its box scrolls',
-      sheet.value(keys, 'overflow-y') === 'auto'
-      && sheet.value(keys, 'max-height') !== '');
-    check('and takes the wheel, which the empty state around it does not',
-      sheet.value(keys, 'pointer-events') === 'auto'
-      && sheet.value(empty, 'pointer-events') === 'none');
+    check('the empty state is inert so clicks reach the desktop',
+      sheet.value(empty, 'pointer-events') === 'none');
 
     /* The focus ring.
      *
@@ -14894,8 +8086,7 @@ if (mode !== 'scrolling') {
      * background of its own, and `.launcher-row` did until the rule that did
      * it was folded into this one. */
     for (const [what, cls] of [['a clipboard row', 'clipboard-row'],
-      ['a launcher row', 'launcher-row'], ['a power row', 'power-row'],
-      ['a tray menu row', 'tray-menu-row'], ['a network row', 'radio-row']]) {
+      ['a launcher row', 'launcher-row'], ['a tray menu row', 'tray-menu-row']]) {
       const row = new El('button');
       row.className = cls;
       const plain = sheet.value(row, 'outline-style');
@@ -14988,39 +8179,15 @@ if (mode !== 'scrolling') {
     }
 
     /* `:focus-visible` is the browser's own ring for anything reached by Tab
-       rather than by the arrow keys — the settings panel's switches, the
-       calendar's arrows, the lock screen's buttons, the on-screen
-       keyboard's keys and the ANR dialog's rows. It is asserted with the
-       element in focus, which is the only state it applies in: without the
-       focus the rule matches nothing and the ring could be deleted without
-       any check noticing. */
+       rather than by the arrow keys — the lock screen's Unlock button. It is
+       asserted with the element in focus, which is the only state it applies
+       in: without the focus the rule matches nothing and the ring could be
+       deleted without any check noticing. */
     for (const [what, build] of [
-      ['a settings switch', () => {
-        const dlg = new El('div'); dlg.className = 'settings-dialog';
-        const b = new El('button'); b.className = 'settings-toggle';
-        dlg.append(b); documentElement.append(dlg); return b;
-      }],
-      ['a calendar arrow', () => {
-        const cal = new El('div'); cal.id = 'calendar';
-        const b = new El('button'); b.className = 'calendar-step';
-        cal.append(b); documentElement.append(cal); return b;
-      }],
-      ['an on-screen keyboard key', () => {
-        const box = new El('div'); box.id = 'osk';
-        const b = new El('button'); b.className = 'osk-key';
-        box.append(b); documentElement.append(box); return b;
-      }],
       ['the lock screen Unlock button', () => {
         const lock = new El('div'); lock.id = 'lock';
         const b = new El('button'); b.className = 'lock-unlock';
         lock.append(b); documentElement.append(lock); return b;
-      }],
-      ['an ANR row', () => {
-        const box = new El('div'); box.id = 'anr';
-        const dlg = new El('div'); dlg.className = 'screencast-dialog';
-        const r = new El('div'); r.className = 'screencast-source';
-        dlg.append(r); box.append(dlg); documentElement.append(box);
-        return r;
       }],
     ]) {
       const el = build();
@@ -15034,22 +8201,8 @@ if (mode !== 'scrolling') {
     }
 
     const grids = text.split('\n')
-      /* The `@supports` condition names the property it is testing for and is
-         not a declaration of it. */
-      .filter((line) => !/@supports/.test(line))
       .filter((line) => /display\s*:\s*(inline-)?grid/.test(line));
-    check('the overview is the only rule left asking for a grid',
-      grids.length === 1);
-    check('and an engine without one is given flexbox instead',
-      /@supports\s+not\s*\(\s*display\s*:\s*grid\s*\)\s*\{[^}]*\.overview\s*\{[^}]*display\s*:\s*flex/
-        .test(text));
-
-    /* The script's half of the same fallback: the flex row needs to be told
-       how wide one row is, or it wraps wherever the output runs out. */
-    const js = fs.readFileSync(`${shellDir}/scrolling.js`, 'utf8');
-    check('and the script asks the engine which of the two it is drawing',
-      js.includes("CSS.supports('display', 'grid')")
-      && js.includes('maxWidth'));
+    check('no rule asks for display: grid', grids.length === 0);
 
     /* Translucent lock screen: `.desktop .windows` stays in layout (never
        `display: none`, which collapses its measured rect to 0x0 on DPMS wake
@@ -15352,13 +8505,8 @@ if (mode !== 'scrolling') {
   check('and focused and unfocused are different colours',
     focusColour !== '' && restColour !== '' && focusColour !== restColour);
 
-  /* Two windows differing in one class, so this is the class doing it.
-     Solar and the matrix both draw the window beside the focused one in a
-     colour of their own — a tier, or a slot in the focus history, is not
-     merely "not focused" — so the second half of the pair is asked for there
-     rather than the resting grey. */
-  const besideColour = (mode === 'solar' || mode === 'matrix')
-    ? sheet.custom(documentElement, '--border-hover') : restColour;
+  /* Two windows differing in one class, so this is the class doing it. */
+  const besideColour = restColour;
   check('the focused window wears the focus colour',
     sides(framed.el, 'color') === focusColour);
   check('and the one beside it does not',
@@ -15389,7 +8537,7 @@ if (mode !== 'scrolling') {
      both. The canvas has none for both reasons at once: its windows overlap
      and its rectangles are arithmetic. */
   const divider = output.windowsEl.querySelector('.divider');
-  if (mode !== 'solar' && mode !== 'matrix' && mode !== 'canvas') {
+  {
     check('the shell drew a real element in the gap', divider !== null);
     check('as wide as the gap, and it never grows',
       sheet.value(divider, 'flex-basis') === gap &&
@@ -15541,41 +8689,6 @@ if (mode !== 'scrolling') {
     sides(floaty.el, 'width') === '2px');
   emit({ type: 'view.removed', id: 82 });
 
-  if (mode === 'tiling') {
-    /* Tabs are the only place the shell draws a title at all — without one
-       there is nothing to tell two collapsed windows apart — so this is the
-       whole of its titlebar styling. */
-    emit({ type: 'shell.command', command: 'layout.tabbed', args: [] });
-    const strip = output.windowsEl.querySelector('.tabs');
-    const tabs = (strip?.children ?? [])
-      .filter((el) => el.classList.contains('tab'));
-    check('a tabbed container draws a title strip', tabs.length >= 2);
-
-    const active = tabs.filter((el) => el.classList.contains('active'));
-    check('with exactly one title marked as the one on show',
-      active.length === 1);
-    check('the tab on show is lit',
-      sides(active[0], 'color') === focusColour);
-    check('and the ones behind it are not',
-      tabs.filter((el) => !el.classList.contains('active'))
-        .every((el) => sides(el, 'color') === restColour));
-    check('each title is one --tab tall',
-      sheet.value(tabs[0], 'height') ===
-        sheet.custom(documentElement, '--tab'));
-    /* The strip scrolls rather than squashing: tabs keep a floor and
-       ellipsise, the strip takes the overflow. */
-    check('the tab strip scrolls horizontally when it overflows',
-      sheet.value(strip, 'overflow-x') === 'auto'
-      && sheet.value(strip, 'min-width') === '0');
-    check('a tab ellipsises instead of pushing its neighbours',
-      sheet.value(tabs[0], 'text-overflow') === 'ellipsis'
-      && sheet.value(tabs[0], 'white-space') === 'nowrap'
-      && sheet.value(tabs[0], 'overflow') === 'hidden');
-    check('and keeps a readable floor, so the ellipsis has text to eat',
-      sheet.value(tabs[0], 'min-inline-size') === '6rem');
-
-    emit({ type: 'shell.command', command: 'layout.toggle', args: [] });
-  }
 
   /* Hidden on another workspace: the element stays in the DOM so the client
      stays alive, so something has to stop it being drawn. */
@@ -15587,24 +8700,9 @@ if (mode !== 'scrolling') {
     sheet.value(other.el, 'display') === 'none');
   emit({ type: 'view.focused', id: 80 });
 
-  /* In the overview a window is a miniature of itself, and the rule that says
-     so reaches it through the thumbnail it was rendered into — a descendant
-     selector, so this is a check that the tree the shell built has the shape
-     the stylesheet expects. */
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  record();
-  check('a window in a thumbnail is drawn with a thinner frame',
-    sides(framed.el, 'width') === '1px');
-  check('and without the shadow it would otherwise cast',
-    sheet.value(framed.el, 'box-shadow') === 'none');
-  /* Kept for the sweep below, which needs somewhere a window can be dragged
-     between workspaces. The overview closing detaches this from the desktop
-     but not from the thumbnail above it, which is the part that matters. */
-  const insideThumb = framed.el.parentElement;
-
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  check('and it is the full frame again once the overview is gone',
-    sides(framed.el, 'width') === '2px');
+  /* A detached host keeps ancestor rules such as `.windows.gesture` from
+     masking a state's own declarations. */
+  const windowParent = document.createElement('div');
 
   /* Both directions of the same drift.
    *
@@ -15625,14 +8723,9 @@ if (mode !== 'scrolling') {
     seen.size > 0 && [...seen].every((c) => states.has(c)));
 
   /* And that each of those rules still reaches a window, rather than existing
-     and being overridden into having no effect at all.
-
-     The probe goes inside a thumbnail because one of the states — being
-     carried to another workspace — is only ever drawn there, and a bare
-     .window would report that rule as dead when it is merely somewhere
-     else. */
+     and being overridden into having no effect at all. */
   const probe = document.createElement('section');
-  insideThumb.append(probe);
+  windowParent.append(probe);
   probe.className = 'window';
   const plain = snapshot(probe);
   check('each state changes how the window is drawn', [...states].every((c) => {
@@ -15673,31 +8766,6 @@ if (mode !== 'scrolling') {
     }));
 
   probe.remove();
-
-  /* The calendar hangs off the bar, so it has to be drawn over it — a dropdown
-     under the thing it drops from is a dropdown nobody can read. The other
-     half is the one the marked day depends on: `today` has to change how the
-     cell is drawn, or the one state in the grid is invisible and the whole
-     panel is a table of numbers. */
-  {
-    const dropdown = new El('div');
-    dropdown.id = 'calendar';
-    const layer = new El('div');
-    layer.className = 'bar';
-    check('the calendar is drawn over the bar it hangs from',
-      Number(sheet.value(dropdown, 'z-index'))
-        > Number(sheet.value(layer, 'z-index')));
-
-    const day = new El('span');
-    day.className = 'calendar-day';
-    const plain = snapshot(day);
-    day.className = 'calendar-day today';
-    check('and today is drawn differently from every other day',
-      snapshot(day) !== plain);
-    day.className = 'calendar-day adjacent';
-    check('as is a day belonging to the month next door',
-      snapshot(day) !== plain);
-  }
 
   /* Forced colours.
    *
@@ -15765,12 +8833,6 @@ if (mode !== 'scrolling') {
     check('the row being shared is Highlight-filled',
       sheet.value(screencast, 'background-color', fc) === 'Highlight'
       && sheet.value(screencast, 'border-top-color', fc) === 'Highlight');
-    for (const cls of ['power-row active', 'radio-row active']) {
-      const row = syn(cls, 'button');
-      check(`a ${cls} row is Highlight-filled under forced colours`,
-        sheet.value(row, 'background-color', fc) === 'Highlight'
-        && sheet.value(row, 'color', fc) === 'HighlightText');
-    }
     const spots = syn('workspaces');
     const spot = syn('active', 'button');
     spots.append(spot);
@@ -15797,22 +8859,6 @@ if (mode !== 'scrolling') {
         === 'CanvasText'
       && sheet.value(dividerEl, 'background-color', { hover: true })
         === '#ffffff14');
-
-    /* States drawn on a single colour: the tab on show leaned on a
-       gradient wash, today is a Highlight fill whose text defaults to the
-       surface colour, and an on switch is the stock accent everywhere. */
-    const tab = syn('tab active', 'button');
-    check('the tab on show does not lean on its gradient wash',
-      sheet.value(tab, 'background-image', fc) === 'none'
-      && sheet.value(tab, 'border-top-color', fc) === 'Highlight');
-    const today = syn('calendar-day today', 'span');
-    check('and today is HighlightText on Highlight',
-      sheet.value(today, 'background-color', fc) === 'Highlight'
-      && sheet.value(today, 'color', fc) === 'HighlightText');
-    const toggle = syn('settings-toggle on', 'button');
-    check('an on switch is drawn in Highlight rather than the stock accent',
-      sheet.value(toggle, 'border-top-color', fc) === 'Highlight'
-      && sheet.value(toggle, 'border-top-color') === '#7aa2f7');
 
     /* The bar, the dialogs and the desktop: no gradient against the
        palette, no shadow standing in for an edge, and no picture. */
@@ -15885,7 +8931,7 @@ if (mode !== 'scrolling') {
    *
    * Not on the canvas, where a floating window is on the plane like every
    * other one and canvasResizeBy answers first. */
-  if (mode !== 'canvas') {
+  {
     emit({ type: 'view.added', id: 95, title: 'dialog', app_id: 'corner-dialog',
       output: 'DP-1', min_width: 0, min_height: 0, floating: true,
       width: 400, height: 300 });
@@ -15952,7 +8998,7 @@ if (mode !== 'scrolling') {
 
   /* Hyprland's keep_aspect_ratio: a floating window keeps its width-to-height
    * ratio when resized by hand, whichever axis the hand moves. */
-  if (mode !== 'canvas') {
+  {
     emit({ type: 'config', layout: mode, rules: [
       { app_id: 'aspect-me', floating: true, keep_aspect_ratio: true,
         width: 400, height: 300 },
@@ -15981,109 +9027,6 @@ if (mode !== 'scrolling') {
 
     emit({ type: 'view.removed', id: 96 });
     emit({ type: 'view.focused', id: 4 });
-  }
-
-  /* The not-responding dialog: view.anr shows it, a click answers, and
-   * view.anr_resolved (or the window going) takes it down. */
-  {
-    const before = sent.length;
-    emit({ type: 'view.anr', id: 97, app_id: 'stuck', title: 'Stuck Window' });
-    check('view.anr shows the not-responding dialog', anrEl.hidden === false);
-    check('and names the window',
-      anrEl.querySelector('.screencast-help').textContent.includes('Stuck Window'));
-    check('and reports an overlay rectangle',
-      sent.slice(before).some((m) => m.type === 'shell.overlay'));
-
-    const rows = anrEl.querySelector('.screencast-list').children;
-    const mark = sent.length;
-    rows[1].click();
-    check('Force Quit sends view.anr_resolve quit',
-      sent.slice(mark).some((m) => m.type === 'view.anr_resolve'
-        && m.id === 97 && m.action === 'quit'));
-    check('and the dialog goes', anrEl.hidden === true);
-
-    emit({ type: 'view.anr', id: 98, app_id: 'slow', title: 'Slow' });
-    check('a second window shows the dialog again', anrEl.hidden === false);
-    emit({ type: 'view.anr_resolved', id: 98 });
-    check('view.anr_resolved hides it', anrEl.hidden === true);
-
-    emit({ type: 'view.anr', id: 99, app_id: 'gone', title: 'Gone' });
-    emit({ type: 'view.removed', id: 99 });
-    check('a window going takes its dialog with it', anrEl.hidden === true);
-  }
-
-  /* Two windows going quiet at once: the second view.anr used to replace
-   * the first dialog (and anrId) outright, so the first window was never
-   * shown at all — its resolve was ignored as stale and it was silently
-   * auto-waited when its grace ran out. The second must wait its turn:
-   * answering the first brings the queued one up, still naming its own
-   * window, and a resolve for a queued window (its grace, or its pong
-   * beating the dialog to it) drops it without disturbing the open one. */
-  {
-    const helpNames = (name) =>
-      anrEl.querySelector('.screencast-help')?.textContent.includes(name);
-    const waitRow = () => anrEl.querySelector('.screencast-list').children[0];
-
-    emit({ type: 'view.anr', id: 111, app_id: 'first', title: 'First Stuck' });
-    emit({ type: 'view.anr', id: 112, app_id: 'second', title: 'Second Stuck' });
-    check('a second ANR does not replace the open dialog',
-      anrEl.hidden === false && helpNames('First Stuck')
-      && !helpNames('Second Stuck'));
-
-    const answeredFirst = sent.length;
-    waitRow().click();
-    check('Wait answers the first window, not the second',
-      sent.slice(answeredFirst).some((m) => m.type === 'view.anr_resolve'
-        && m.id === 111 && m.action === 'wait'));
-    check('and the queued ANR comes up next, naming its own window',
-      anrEl.hidden === false && helpNames('Second Stuck'));
-
-    emit({ type: 'view.anr_resolved', id: 112 });
-    check('resolving the queued dialog then hides it', anrEl.hidden === true);
-
-    /* The compositor answering a queued window itself — grace expiry while
-       it waited its turn, or a pong that lands first — must drop it from
-       the queue, not advance past or hide the dialog that is up. */
-    emit({ type: 'view.anr', id: 113, app_id: 'first', title: 'First Again' });
-    emit({ type: 'view.anr', id: 114, app_id: 'second', title: 'Second Again' });
-    emit({ type: 'view.anr_resolved', id: 114 });
-    check('a queued ANR resolved underneath leaves the open one up',
-      anrEl.hidden === false && helpNames('First Again'));
-    waitRow().click();
-    check('and answering the open one does not resurrect the dropped one',
-      anrEl.hidden === true);
-
-    /* Likewise a queued window that goes away: dropped from the queue, so
-       answering the open dialog does not bring up a question about a
-       window that no longer exists. */
-    emit({ type: 'view.anr', id: 115, app_id: 'first', title: 'First Thrice' });
-    emit({ type: 'view.anr', id: 116, app_id: 'second', title: 'Second Thrice' });
-    emit({ type: 'view.removed', id: 116 });
-    check('a queued window going leaves the open dialog up',
-      anrEl.hidden === false && helpNames('First Thrice'));
-    waitRow().click();
-    check('and does not bring its dialog up afterwards', anrEl.hidden === true);
-  }
-
-  /* A dialog can now come down with no user action at all: the compositor
-   * answers an unanswered one as "wait" once its grace is up
-   * (crates/viewport/src/anr.rs, ANR_GRACE). It holds the keyboard while it is
-   * up, so an eased dialog that forgot to hand it back would swallow every key
-   * meant for the window underneath — the opposite of what easing it is for. */
-  {
-    emit({ type: 'view.added', id: 101, title: 'Behind', app_id: 'behind',
-      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-      width: 800, height: 600 });
-    emit({ type: 'view.focused', id: 101 });
-    emit({ type: 'view.anr', id: 100, app_id: 'stuck', title: 'Stuck' });
-    check('the dialog holds the keyboard it took', anrEl.hidden === false);
-    const easedFrom = sent.length;
-    emit({ type: 'view.anr_resolved', id: 100 });
-    check('a dialog the compositor eased takes itself down',
-      anrEl.hidden === true);
-    check('and hands the keyboard back to the window it took it from',
-      sent.slice(easedFrom).some((m) => m.type === 'view.focus' && m.id === 101));
-    emit({ type: 'view.removed', id: 101 });
   }
 
   /* One relayout per frame while a hand is down, and the two ways that ends.
@@ -16195,65 +9138,15 @@ if (mode !== 'scrolling') {
   }
 }
 
-/* J5: a session weight below the layout floor must not make a divider drag
- * write a negative flex-grow. */
+/* J5: a session weight below the layout floor is lifted to the floor. */
 {
-  const { safeWeight, shift, min } = globalThis.__shell.resizeForTest;
+  const { safeWeight, min } = globalThis.__shell.resizeForTest;
   check('a restored weight below the floor comes back at the floor',
     safeWeight(0.01) >= min);
-  const a = { weight: 0.01 };
-  const b = { weight: 0.01 };
-  shift(a, b, 0.5);
-  check('a divider drag between tiny weights keeps both non-negative',
-    a.weight > 0 && b.weight > 0
-    && a.weight + b.weight > 0);
+  check('a non-finite or negative weight comes back at the default weight',
+    safeWeight(Number.NaN) === 1 && safeWeight(-2) === 1);
 }
 
-/* J6: a huge saved canvas place must not become an infinite viewport. */
-{
-  const sanitize = globalThis.__shell.canvasForTest.sanitize;
-  const clean = sanitize({
-    places: [{
-      app: 'ghost', workspace: 1,
-      x: 1e308, y: 1e308, width: 1e308, height: 1e308,
-    }],
-    viewports: {},
-  });
-  check('a huge saved canvas place is refused', clean.places.length === 0);
-
-  const viewport = globalThis.__shell.canvasForTest.fit(
-    [{ id: 1, rect: { x: 1e308, y: 1e308, width: 1e308, height: 1e308 } }],
-    { width: 1920, height: 1080 });
-  check('fit over a huge place stays finite',
-    Number.isFinite(viewport.x) && Number.isFinite(viewport.y)
-    && Number.isFinite(viewport.zoom));
-}
-
-if (mode === 'tiling') {
-  /* J2: closing the only sibling of a tabbed group must not dissolve it. */
-  const sh = globalThis.__shell;
-  const ws = sh.workspaceOfForTest(1);
-  sh.workspaces.set(ws, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'leaf', id: 1, weight: 1 },
-      {
-        type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [
-          { type: 'leaf', id: 2, weight: 1 },
-          { type: 'leaf', id: 3, weight: 1 },
-        ],
-      },
-    ],
-  });
-  emit({ type: 'view.focused', id: 1 });
-  emit({ type: 'view.removed', id: 1 });
-  const group = sh.workspaces.get(ws)?.children?.[0];
-  check('a lone tabbed group stays a tabbed group',
-    sh.workspaces.get(ws)?.children?.length === 1
-    && group?.layout === 'tabbed'
-    && group?.children?.length === 2);
-}
 
 if (mode === 'scrolling') {
   const sh = globalThis.__shell;
@@ -16286,8 +9179,8 @@ if (mode === 'scrolling') {
   }
 
 if (mode === 'scrolling') {
-  /* Consume/expel round-trips, resize clamps, whole-column moves and the
-   * overview coming back down. The block at 3513 only counts columns after
+  /* Consume/expel round-trips, resize clamps and whole-column moves.
+   * The block at 3513 only counts columns after
    * one consume and one expel; a count cannot see a window appended in the
    * wrong order, an expelled window handed its neighbour's width, focus left
    * on the window that stayed behind, or a column clamp drifting off
@@ -16472,32 +9365,6 @@ if (mode === 'scrolling') {
   check('moving up inside a column swaps the windows but keeps the column',
     root44().children.length === 2 && colIds(0) === '4603,4602');
 
-  /* --- the overview opens over the strip and gives it back untouched --- */
-  plant44([leaf(A, 1 / 2), leaf(B, 1 / 2), leaf(C, 2 / 3)]);
-  focus44(C);
-  const beforeOpen44 = JSON.stringify(root44());
-  const offsetBefore44 = sh.scrollOffsetsForTest.get(44);
-  cmd44('layout.overview');
-  check('the overview is up over the scrolling workspace',
-    sh.overviewActiveForTest === true);
-  check('and draws this workspace\'s strip in its thumbnail',
-    sh.overviewThumbs.get(44)?.querySelector('.strip') !== null
-    && sh.overviewThumbs.get(44)?.querySelector('.strip') !== undefined);
-  check('while its windows carry the overview scale',
-    [A, B, C].every((id) => {
-      const s = sh.overviewStateForTest(id).scale;
-      return s > 0 && s < 1;
-    }));
-  cmd44('layout.overview');
-  check('leaving the overview clears every window\'s overview state',
-    [A, B, C].every((id) => sh.overviewStateForTest(id).scale === undefined));
-  check('and forgets the thumbnails', sh.overviewThumbs.size === 0);
-  check('and hands the strip back where it was',
-    sh.scrollOffsetsForTest.get(44) === offsetBefore44
-    && JSON.stringify(root44()) === beforeOpen44);
-  check('with focus where it was',
-    sh.focusedIdForTest === C && focusedCls(C));
-
   for (const id of [A, B, C]) emit({ type: 'view.removed', id });
   emit({ type: 'shell.command', command: 'workspace.switch', args: [String(homeWs)] });
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
@@ -16527,23 +9394,15 @@ if (mode === 'scrolling') {
     !globalThis.__shell.idsOfForTest(ws).includes(-2));
 }
 
-/* J1: the overview must survive the last output going away. */
+/* J1: losing the last output must not throw, and plugging it back recovers. */
 {
-  const sh = globalThis.__shell;
-  if (!sh.overviewActiveForTest) {
-    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  }
-  check('the overview is up before the last output goes',
-    sh.overviewActiveForTest === true);
   let threw = null;
   try {
     emit({ type: 'output.layout', outputs: [] });
   } catch (error) {
     threw = error;
   }
-  check('losing the last output in the overview does not throw', !threw);
-  check('and the overview is cleared with it',
-    sh.overviewActiveForTest === false);
+  check('losing the last output does not throw', !threw);
 
   /* Put the monitor back so the teardown below has a desktop to remove
    * windows from. */
@@ -16561,18 +9420,22 @@ if (mode === 'scrolling') {
   const sh = globalThis.__shell;
   const strip = sh.outputs.get('DP-1').notificationsEl;
   emit({ type: 'shell.command', command: 'workspace.switch', args: ['390'] });
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
   emit({ type: 'screencast.active', active: false });
   /* A live popup from an earlier check would be rehomed rather than counted
      against this one; clear the strip through the real path first. */
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['on'] });
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+  emit({ type: 'screencast.active', active: true });
+  emit({ type: 'screencast.active', active: false });
   check('the popup strip is empty before the flood', strip.children.length === 0);
 
-  const realTo = global.gsap.to;
+  const realAnimate = El.prototype.animate;
   const realSetTimeout = global.setTimeout;
   let fallbacks = 0;
-  global.gsap.to = () => {}; // the exit tween never finishes
+  /* A hung animation: its `finished` promise never settles, so a normal exit
+     never removes the element and the 2s fallback timer is the only path out. */
+  El.prototype.animate = () => ({
+    playState: 'finished',
+    finished: new Promise(() => {}),
+  });
   global.setTimeout = (fn, ms) => {
     if (ms === 2000) fallbacks++;
     return realSetTimeout(fn, ms);
@@ -16583,7 +9446,8 @@ if (mode === 'scrolling') {
         summary: `flood ${i}`, body: '', urgency: 1, timeout: 0, actions: [] });
     }
   } finally {
-    global.gsap.to = realTo;
+    if (realAnimate) El.prototype.animate = realAnimate;
+    else delete El.prototype.animate;
     global.setTimeout = realSetTimeout;
   }
   check('a popup flood keeps the DOM at the cap', strip.children.length <= 8);
@@ -16594,29 +9458,14 @@ if (mode === 'scrolling') {
   }
 }
 
-/* U7: one throwing extension cannot wedge the desktop.
+/* U7: a bad config cannot wedge the desktop.
  *
- * The single 'viewport' listener runs third-party widget code inline on the
- * config path, and the initial-config gate sits at the end of that path: a
- * throw in a widget's mount used to abort the config message before the gate
- * opened, so every later view message queued in pendingViewReplay for ever —
- * the desktop came up with no windows and stayed that way, because the next
- * config threw at the same place. These are the layers that stop that: the
- * extension calls are contained, the dispatch is contained, and the gate opens
- * in a finally however the config's own pass went. */
+ * The initial-config gate sits at the end of the config pass: a throw part-way
+ * through must not abort the message before the gate opens, or every later
+ * view message queues in pendingViewReplay for ever. These checks pin the
+ * containment layers that keep the gate opening in a finally. */
 {
   const sh = globalThis.__shell;
-  let quietUpdates = 0;
-  sh.registerWidget('boom', {
-    mount() { throw new Error('boom mount'); },
-    update() { throw new Error('boom update'); },
-    destroy() { throw new Error('boom destroy'); },
-  });
-  sh.registerWidget('quiet', {
-    mount() {},
-    update() { quietUpdates += 1; },
-    destroy() { quietUpdates += 100; },
-  });
 
   /* Back to the state a fresh page starts in: no config has been applied, so
      view messages wait for the one that is coming. */
@@ -16627,37 +9476,13 @@ if (mode === 'scrolling') {
   check('a view arriving before the first config waits for it',
     !sh.views.has(901) && sh.pendingViewReplayForTest.length === 1);
 
-  emit({ type: 'config', layout: mode, bar_widgets: [
-    { type: 'custom', name: 'boom', options: {} },
-    { type: 'custom', name: 'quiet', options: {} },
-  ] });
-  check('a throwing widget mount cannot keep the config gate shut',
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  check('a clean config opens the initial-config gate',
     sh.initialConfigReadyForTest === true);
   check('and the held window is replayed onto the desktop',
     sh.views.has(901) && sh.pendingViewReplayForTest.length === 0);
-  check('the widget after the throwing one still mounted',
-    quietUpdates >= 1);
 
-  /* The per-tick update: one throw must not take the rest of the list down
-     with it, since the list is drawn on every status sample. */
-  const before = quietUpdates;
-  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
-    net_rx: 0, net_tx: 0, disk_free: 0, disk_total: 0,
-    mounts: [], volume: 0.45, muted: false });
-  check('a throwing update does not stop the widgets after it',
-    quietUpdates > before);
-
-  /* Re-syncing the bar tears the dropped widget down; a throwing destroy is
-     contained the same way, and the sync must complete. */
-  let threw = null;
-  try {
-    emit({ type: 'config', layout: mode, bar_widgets: [
-      { type: 'custom', name: 'quiet', options: {} },
-    ] });
-  } catch (error) {
-    threw = error;
-  }
-  check('a throwing destroy cannot break a re-synced bar', !threw);
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 
   /* A malformed message is data, not a script: no `type` to dispatch on is a
      message to drop, not a TypeError to raise into the page. */
@@ -16673,7 +9498,7 @@ if (mode === 'scrolling') {
   check('a message with no string type is dropped, not thrown', !threw);
 
   /* And the gate itself: a throw out of the config's own pass — here made by
-     failing the rule re-apply, which is one of the places extension code runs
+     failing the rule re-apply, which is one of the places config code runs
      — must still leave the desktop with its windows. */
   const realReapply = globalThis.reapplyWindowRules;
   globalThis.reapplyWindowRules = () => { throw new Error('pass exploded'); };
@@ -17045,960 +9870,29 @@ if (mode === 'scrolling') {
   }
 }
 
-if (mode === 'tiling') {
-  /* J7: Hyprland's group drag paths — a window dropped on a group joins it, a
-   * group dropped on another merges the two, and a window moved to a workspace
-   * holding one group joins it when the rule asks. */
-  const sh = globalThis.__shell;
-  const openWindow = (id) => emit({ type: 'view.added', id, title: `grp ${id}`,
-    app_id: 'grp', tag: null, output: 'DP-1', min_width: 0, min_height: 0,
-    floating: false, width: 400, height: 300 });
-  const leafParent = (node, id) => {
-    if (!node || node.type === 'leaf') return null;
-    for (const child of node.children) {
-      if (child.type === 'leaf' && child.id === id) return node;
-      const found = leafParent(child, id);
-      if (found) return found;
-    }
-    return null;
-  };
 
-  /* A window dragged over a group becomes one of its tabs. The workspace is
-     the one the windows land on, and the tree it had is put back at the end. */
-  for (const id of [970, 971, 972]) openWindow(id);
-  const ws = sh.workspaceOfForTest(970);
-  const savedTree = sh.workspaces.get(ws);
-  const groupTree = (extra) => ({
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 970, weight: 1 },
-          { type: 'leaf', id: 971, weight: 1 }] },
-      extra ?? { type: 'leaf', id: 972, weight: 1 },
-    ],
-  });
-  sh.workspaces.set(ws, groupTree());
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { drag_into_group: true } });
-  emit({ type: 'view.focused', id: 972 });
-  emit({ type: 'shell.command', command: 'layout.move.delta',
-    args: [972, 0, 0] });
-  check('a dragged window floats under the hand',
-    sh.floatingForTest(972) !== null);
-  emit({ type: 'shell.command', command: 'layout.drag.end', args: [] });
-  check('a window dropped on a group becomes one of its tabs',
-    leafParent(sh.workspaces.get(ws), 972)?.layout === 'tabbed'
-    && sh.floatingForTest(972) === null);
 
-  /* With the rule off, the same drop leaves the window floating. */
-  sh.workspaces.set(ws, groupTree());
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { drag_into_group: false } });
-  emit({ type: 'view.focused', id: 972 });
-  emit({ type: 'shell.command', command: 'layout.move.delta',
-    args: [972, 0, 0] });
-  emit({ type: 'shell.command', command: 'layout.drag.end', args: [] });
-  check('drag_into_group off leaves the window floating',
-    sh.floatingForTest(972) !== null);
-  emit({ type: 'view.removed', id: 970 });
-  emit({ type: 'view.removed', id: 971 });
-  emit({ type: 'view.removed', id: 972 });
-
-  /* A group dragged by its tab strip onto another merges into it. */
-  for (const id of [973, 974, 975, 976]) openWindow(id);
-  sh.workspaces.set(ws, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 973, weight: 1 },
-          { type: 'leaf', id: 974, weight: 1 }] },
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 975, weight: 1 },
-          { type: 'leaf', id: 976, weight: 1 }] },
-    ],
-  });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { drag_into_group: false, merge_groups_on_drag: true } });
-  emit({ type: 'view.focused', id: 973 });
-  const twoGroups = sh.workspaces.get(ws);
-  const sourceGroup = twoGroups?.children?.[0];
-  const sourceTabs = sh.groupElementForTest(sourceGroup)?.children?.[0];
-  check('a group is rendered with its own tab strip', sourceTabs != null);
-  for (const fn of sourceTabs.listeners.mousedown ?? []) {
-    fn({ clientX: 100, clientY: 100 });
-  }
-  window.dispatchEvent({ type: 'mousemove', clientX: 130, clientY: 130 });
-  window.dispatchEvent({ type: 'mouseup' });
-  const mergedRoot = sh.workspaces.get(ws);
-  const merged = mergedRoot?.children?.length === 1 ? mergedRoot.children[0] : null;
-  check('a group dropped on another merges into one',
-    merged?.layout === 'tabbed'
-      && merged.children.map((child) => child.id).join(',')
-        === '975,976,973,974');
-
-  /* With merging off, the same drag leaves the two groups apart. */
-  sh.workspaces.set(ws, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 973, weight: 1 },
-          { type: 'leaf', id: 974, weight: 1 }] },
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 975, weight: 1 },
-          { type: 'leaf', id: 976, weight: 1 }] },
-    ],
-  });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { merge_groups_on_drag: false } });
-  emit({ type: 'view.focused', id: 973 });
-  const apart = sh.workspaces.get(ws);
-  const apartTabs = sh.groupElementForTest(apart?.children?.[0])?.children?.[0];
-  for (const fn of apartTabs.listeners.mousedown ?? []) {
-    fn({ clientX: 100, clientY: 100 });
-  }
-  window.dispatchEvent({ type: 'mousemove', clientX: 130, clientY: 130 });
-  window.dispatchEvent({ type: 'mouseup' });
-  check('merge_groups_on_drag off leaves the groups apart',
-    sh.workspaces.get(ws)?.children?.length === 2);
-  for (const id of [973, 974, 975, 976]) emit({ type: 'view.removed', id });
-
-  /* A window moved to a workspace whose only visible window is a group joins
-   * that group, when the rule asks for it. */
-  for (const id of [977, 978, 979]) openWindow(id);
-  const awayWorkspace = 8;
-  sh.workspaces.set(awayWorkspace, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 977, weight: 1 },
-          { type: 'leaf', id: 978, weight: 1 }] },
-    ],
-  });
-  sh.workspaces.set(ws, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [{ type: 'leaf', id: 979, weight: 1 }],
-  });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { group_on_movetoworkspace: true } });
-  emit({ type: 'view.focused', id: 979 });
-  emit({ type: 'shell.command', command: 'workspace.move', args: [awayWorkspace] });
-  check('a window moved onto a group workspace joins the group',
-    leafParent(sh.workspaces.get(awayWorkspace), 979)?.layout === 'tabbed');
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { group_on_movetoworkspace: false } });
-  sh.workspaces.set(ws, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [{ type: 'leaf', id: 979, weight: 1 }],
-  });
-  sh.workspaces.set(awayWorkspace, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [
-      { type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-        children: [{ type: 'leaf', id: 977, weight: 1 },
-          { type: 'leaf', id: 978, weight: 1 }] },
-    ],
-  });
-  emit({ type: 'view.focused', id: 979 });
-  emit({ type: 'shell.command', command: 'workspace.move', args: [awayWorkspace] });
-  check('group_on_movetoworkspace off leaves it its own window',
-    leafParent(sh.workspaces.get(awayWorkspace), 979)?.layout !== 'tabbed');
-  for (const id of [977, 978, 979]) emit({ type: 'view.removed', id });
-  if (savedTree !== undefined) sh.workspaces.set(ws, savedTree);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    group: { drag_into_group: true, merge_groups_on_drag: true,
-      group_on_movetoworkspace: false } });
-}
-
-/* --- title ellipsis, tooltips, and the overflowing tab strip ----------
- *
- * The tab strip is the only place the shell draws a title, so it is
- * where a long title has to ellipsise without pushing its neighbours
- * (or, in a narrow split, off the screen), where the full text has to
- * stay reachable as a tooltip/ accessible name, and where many tabs
- * have to scroll with the active one kept in view. Structure only:
- * the stub has no layout, so what is checked is the attributes the
- * render writes, the scroll call it makes, and — through the CSS
- * sweep's own resolver — the declarations that make the strip scroll
- * and the tab ellipsise. */
-if (mode === 'tiling') {
-  const sh = globalThis.__shell;
-  const LONG_TITLE = 'A very long document title that will not fit in a narrow tab';
-  const openTitled = (id, title, app_id) => emit({ type: 'view.added', id,
-    title, app_id, tag: null, output: 'DP-1', min_width: 0, min_height: 0,
-    floating: false, width: 400, height: 300 });
-  const leafParent = (node, id) => {
-    if (!node || node.type === 'leaf') return null;
-    for (const child of node.children) {
-      if (child.type === 'leaf' && child.id === id) return node;
-      const found = leafParent(child, id);
-      if (found) return found;
-    }
-    return null;
-  };
-
-  for (const [id, t] of [[980, LONG_TITLE], [981, 'short'], [982, 'third tab here']]) {
-    openTitled(id, t, `app-${id}`);
-  }
-  const tWs = sh.workspaceOfForTest(980);
-  const tSaved = sh.workspaces.get(tWs);
-  sh.workspaces.set(tWs, {
+/* --- column-stack collapse on the workspace root ---- */
+{
+  const nestedColumns = {
     type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
     children: [{
-      type: 'split', dir: 'vertical', layout: 'tabbed', active: 0, weight: 1,
-      children: [
-        { type: 'leaf', id: 980, weight: 1 },
-        { type: 'leaf', id: 981, weight: 1 },
-        { type: 'leaf', id: 982, weight: 1 },
-      ],
+      type: 'split', dir: 'vertical', layout: 'split', active: 0, weight: 1,
+      children: [{ type: 'leaf', id: 9910, weight: 1 }],
     }],
-  });
-  emit({ type: 'view.focused', id: 981 });
-  const tabGroup = sh.workspaces.get(tWs)?.children?.[0];
-  const stripEl = sh.groupElementForTest(tabGroup);
-  const tabsEl = stripEl?.children?.[0];
-  const tabEls = (tabsEl?.children ?? []).filter((el) => el.classList?.contains('tab'));
-
-  check('an overflowing tab strip is built from every tab',
-    tabEls.length === 3);
-  check('each tab carries the full title as its tooltip',
-    tabEls[0]?.title === LONG_TITLE && tabEls[1]?.title === 'short'
-    && tabEls[2]?.title === 'third tab here');
-  check('and as its accessible name',
-    tabEls[0]?.getAttribute?.('aria-label') === LONG_TITLE
-    && tabEls[1]?.getAttribute?.('aria-label') === 'short');
-  check('the visible text is still the title (CSS ellipsises it)',
-    tabEls[0]?.textContent === LONG_TITLE);
-  check('the active tab (the focused window) is marked current',
-    tabEls[1]?.classList?.contains('active')
-    && tabEls[1]?.getAttribute?.('aria-current') === 'true'
-    && tabEls[0]?.getAttribute?.('aria-current') === null);
-  check('rendering scrolls the active tab into view',
-    tabEls[1]?._scrollIntoView?.[0]?.inline === 'nearest'
-    && tabEls[1]?._scrollIntoView?.[0]?.block === 'nearest');
-  check('and does not scroll the inactive tabs',
-    tabEls[0]?._scrollIntoView === undefined
-    && tabEls[2]?._scrollIntoView === undefined);
-
-  /* A title change (view.props) must reach the tooltip on the window
-     itself, through the same sync the tab render above uses. */
-  emit({ type: 'view.props', id: 980, title: 'Renamed — still far too long for one tab',
-    app_id: 'app-980' });
-  const renamed = sh.views.get(980);
-  check('a renamed window carries the new title as its tooltip',
-    renamed?.el?.title === 'Renamed — still far too long for one tab'
-    && renamed?.el?.getAttribute?.('aria-label')
-      === 'Renamed — still far too long for one tab');
-  check('syncWindowTitle falls back to app_id when the title is empty',
-    (() => {
-      const v = sh.views.get(981);
-      const prev = v.title;
-      v.title = '';
-      sh.syncWindowTitleForTest(v);
-      const ok = v.el.title === v.app_id
-        && v.el.getAttribute?.('aria-label') === v.app_id;
-      v.title = prev;
-      sh.syncWindowTitleForTest(v);
-      return ok && v.el.title === prev;
-    })());
-
-  /* Stacked: same strip, one title per row — the tooltip must ride
-     there too, and the strip must stay a vertical scroller. */
-  sh.workspaces.set(tWs, {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [{
-      type: 'split', dir: 'vertical', layout: 'stacked', active: 0, weight: 1,
-      children: [
-        { type: 'leaf', id: 980, weight: 1 },
-        { type: 'leaf', id: 981, weight: 1 },
-      ],
-    }],
-  });
-  emit({ type: 'view.focused', id: 980 });
-  const stackedGroup = sh.workspaces.get(tWs)?.children?.[0];
-  const stackedTabs = (sh.groupElementForTest(stackedGroup)?.children?.[0]?.children ?? [])
-    .filter((el) => el.classList?.contains('tab'));
-  check('a stacked title also carries its full text as a tooltip',
-    stackedTabs[0]?.title === 'Renamed — still far too long for one tab'
-    && stackedTabs[0]?.getAttribute?.('aria-label')
-      === 'Renamed — still far too long for one tab');
-
-  for (const id of [980, 981, 982]) emit({ type: 'view.removed', id });
-  if (tSaved !== undefined) sh.workspaces.set(tWs, tSaved);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  void leafParent;
+  };
+  globalThis.__shell.collapseForTest(nestedColumns, true);
+  check('collapse preserves lone column stack on scrolling workspace root',
+    nestedColumns.dir === 'horizontal'
+      && nestedColumns.children.length === 1
+      && nestedColumns.children[0].type === 'split'
+      && nestedColumns.children[0].weight === 1);
 }
 
-/* --- pure layout-tree characterization (tiling, collapse, dynamic) ---- */
+
+/* --- extension script URL gate and CSP ---------------------------------- */
 {
   const sh = globalThis.__shell;
-  const groupNode = {
-    type: 'split', dir: 'horizontal', layout: 'tabbed', active: 1, weight: 1,
-    children: [
-      { type: 'leaf', id: 9901, weight: 1 },
-      { type: 'leaf', id: 9902, weight: 1 },
-    ],
-  };
-  check('visibleLeaves returns only the active child of a tabbed group',
-    sh.visibleLeavesForTest(groupNode).map((n) => n.id).join(',') === '9902');
-  check('containsNode finds nested leaf and rejects absent leaf',
-    sh.containsNodeForTest(groupNode, groupNode.children[1])
-      && !sh.containsNodeForTest(groupNode, { type: 'leaf', id: 9903 }));
-
-  const nestedTiling = {
-    type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1,
-    children: [{
-      type: 'split', dir: 'vertical', layout: 'split', active: 0, weight: 0.3,
-      children: [
-        { type: 'leaf', id: 9910, weight: 0.4 },
-        { type: 'split', dir: 'horizontal', layout: 'split', active: 0, weight: 1, children: [] },
-      ],
-    }],
-  };
-  sh.collapseForTest(nestedTiling, true, 1);
-  if (mode === 'tiling') {
-    check('collapse flattens single-child tiling split and resets lone child weight',
-      nestedTiling.dir === 'vertical'
-        && nestedTiling.children.length === 1
-        && nestedTiling.children[0].id === 9910
-        && nestedTiling.children[0].weight === 1);
-  } else if (mode === 'scrolling') {
-    check('collapse preserves lone column split on scrolling workspace root',
-      nestedTiling.dir === 'horizontal'
-        && nestedTiling.children.length === 1
-        && nestedTiling.children[0].type === 'split'
-        && nestedTiling.children[0].weight === 1);
-  }
-
-  const mRoot1 = sh.newSplitForTest('vertical');
-  const m1 = sh.masterStackForTest([10], mRoot1);
-  check('masterStack with 1 window puts 1 leaf under horizontal root',
-    mRoot1.dir === 'horizontal' && m1.length === 1 && m1[0].id === 10);
-  const mRoot3 = sh.newSplitForTest('vertical');
-  const m3 = sh.masterStackForTest([10, 11, 12], mRoot3);
-  check('masterStack with 3 windows pairs master with vertical stack',
-    mRoot3.dir === 'horizontal'
-      && m3.length === 2
-      && m3[0].id === 10
-      && m3[1].dir === 'vertical'
-      && m3[1].children.map((c) => c.id).join(',') === '11,12');
-
-  const g5 = sh.gridForTest.build([1, 2, 3, 4, 5], 1920, 1080);
-  const gRowCounts = g5.children.map((r) => (r.type === 'leaf' ? 1 : r.children.length));
-  const gIds = g5.children.flatMap((r) => (r.type === 'leaf' ? [r.id] : r.children.map((c) => c.id)));
-  check('grid lays out 5 windows on 16:9 as rows of 3 and 2',
-    g5.dir === 'vertical'
-      && gRowCounts.join(',') === '3,2'
-      && gIds.join(',') === '1,2,3,4,5');
-  check('bspPick splits horizontally when width >= height and vertically otherwise',
-    sh.bspPickForTest(1920, 1080) === 'horizontal'
-      && sh.bspPickForTest(1080, 1920) === 'vertical');
-}
-
-/* --- tiling split/move/close edge cases -------------------------------- *
- *
- * The cases above exercise consume/expel in the scrolling strip and a close
- * beside a flat neighbour. What they do not reach is the manual tiling tree
- * itself: a repeated split in one axis, a move across a neighbour, a column
- * holding more than a pair, a close inside a nest, and fullscreen/minimized
- * over a nested tree. Each sub-case runs on its own workspace so no tree is
- * shared with a later section, and each restores the plain rules and the
- * first workspace it leaves behind. */
-if (mode === 'tiling') {
-  const sh = globalThis.__shell;
-  const homeWs = sh.outputs.get(sh.activeOutput).workspace;
-  const openTile = (id) => emit({ type: 'view.added', id,
-    title: `edge ${id}`, app_id: 'edge', tag: null, output: 'DP-1',
-    min_width: 0, min_height: 0, floating: false, minimized: false,
-    width: 800, height: 600 });
-  const go = (ws) => emit({ type: 'shell.command',
-    command: 'workspace.switch', args: [String(ws)] });
-  const leafIds = (node) => node == null ? []
-    : node.type === 'leaf' ? [node.id]
-    : (node.children ?? []).flatMap(leafIds);
-  const orderOf = (ws, ...ids) => leafIds(sh.workspaces.get(ws))
-    .filter((id) => ids.includes(id));
-  const parentOf = (node, id) => {
-    if (!node || node.type === 'leaf') return null;
-    for (const child of node.children ?? []) {
-      if (child.type === 'leaf' && child.id === id) return node;
-      const found = parentOf(child, id);
-      if (found) return found;
-    }
-    return null;
-  };
-  const shapeOf = (node) => node == null ? null
-    : node.type === 'leaf' ? node.id
-    : { dir: node.dir, layout: node.layout ?? 'split',
-        children: (node.children ?? []).map(shapeOf) };
-
-  /* Splitting twice in the same axis grows one flat container, not a nest:
-     the second split sees a parent already running that way and simply
-     inserts beside the focused window. */
-  {
-    const ws = 8101;
-    go(ws);
-    for (const id of [81011, 81012]) openTile(id);
-    emit({ type: 'view.focused', id: 81012 });
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['horizontal'] });
-    openTile(81013);
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['horizontal'] });
-    openTile(81014);
-    const root = sh.workspaces.get(ws);
-    check('splitting twice horizontally keeps one flat row of four',
-      root?.dir === 'horizontal'
-      && root.children.length === 4
-      && root.children.every((c) => c.type === 'leaf')
-      && orderOf(ws, 81011, 81012, 81013, 81014).join(',') === '81011,81012,81013,81014');
-    check('each split landed right of the focused window',
-      root?.children?.[3]?.id === 81014);
-    for (const id of [81011, 81012, 81013, 81014]) emit({ type: 'view.removed', id });
-  }
-
-  /* The other axis is the contrasting case: a vertical split of a window
-     already in a horizontal row wraps it in its own vertical container
-     rather than flattening the row. */
-  {
-    const ws = 8102;
-    go(ws);
-    for (const id of [81021, 81022]) openTile(id);
-    emit({ type: 'view.focused', id: 81022 });
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['vertical'] });
-    openTile(81023);
-    const root = sh.workspaces.get(ws);
-    const wrap = root?.children?.[1];
-    check('a vertical split nests under the focused column',
-      root?.dir === 'horizontal' && root.children.length === 2
-      && wrap?.type === 'split' && wrap.dir === 'vertical'
-      && wrap.children.map((c) => c.id).join(',') === '81022,81023');
-  }
-
-  /* Moving a window to the opposite side of its neighbour. Along the
-     parent's axis a move swaps, so two moves right carry the leftmost
-     window to the far end; the same window then cannot move further, and
-     the failed move leaves the tree untouched rather than handing it to
-     the next monitor. */
-  {
-    const ws = 8102;
-    go(ws);
-    emit({ type: 'view.focused', id: 81021 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
-    check('moving right enters the neighbouring container',
-      orderOf(ws, 81021, 81022, 81023).join(',') === '81021,81022,81023'
-      && shapeOf(sh.workspaces.get(ws))?.dir === 'vertical');
-    emit({ type: 'view.focused', id: 81021 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
-    check('a move at the far end of the nest leaves it on the opposite side',
-      orderOf(ws, 81021, 81022, 81023).join(',') === '81021,81022,81023'
-      && parentOf(sh.workspaces.get(ws), 81021) === sh.workspaces.get(ws));
-    const beforeEdge = JSON.stringify(shapeOf(sh.workspaces.get(ws)));
-    const outMark = sent.length;
-    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
-    check('a move past the far side changes nothing on this workspace',
-      JSON.stringify(shapeOf(sh.workspaces.get(ws))) === beforeEdge);
-    check('instead of carrying the window to another monitor',
-      sh.workspaceOfForTest(81021) === ws
-      && !sent.slice(outMark).some((m) => m.type === 'view.focus'
-        && m.id !== 81021));
-    emit({ type: 'view.focused', id: 81021 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['left'] });
-    check('moving left promotes it back out of the nest',
-      orderOf(ws, 81021, 81022, 81023).join(',') === '81021,81022,81023');
-    for (const id of [81021, 81022, 81023]) emit({ type: 'view.removed', id });
-  }
-
-  /* Moving across the parent's axis promotes the window into the
-     grandparent, beside the whole container it left — here out of its
-     vertical nest and to the right of the nest, at the root's own level. */
-  {
-    const ws = 8103;
-    go(ws);
-    for (const id of [81031, 81032]) openTile(id);
-    emit({ type: 'view.focused', id: 81032 });
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['vertical'] });
-    openTile(81033);
-    emit({ type: 'view.focused', id: 81032 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['up'] });
-    const root = sh.workspaces.get(ws);
-    check('moving across the axis promotes the window out of its nest',
-      shapeOf(root)?.dir === 'vertical'
-      && root.children[0]?.id === 81032
-      && parentOf(root, 81032) === root
-      && orderOf(ws, 81031, 81033).join(',') === '81031,81033');
-    check('and no window was lost in the promotion',
-      orderOf(ws, 81031, 81032, 81033).join(',') === '81032,81031,81033');
-    for (const id of [81031, 81032, 81033]) emit({ type: 'view.removed', id });
-  }
-
-  /* Consume and expel over a column with three windows. Consume pulls the
-     first window of the next column in below the focused one; expelling
-     pushes the focused window back out as its own column. Run twice each
-     way so a 3+ column is the thing actually being taken apart and put
-     back, and so the inverse pair ends where it started. */
-  {
-    const ws = 8104;
-    go(ws);
-    for (const id of [81041, 81042, 81043, 81044, 81045]) openTile(id);
-    emit({ type: 'view.focused', id: 81041 });
-    emit({ type: 'shell.command', command: 'layout.consume', args: [] });
-    emit({ type: 'shell.command', command: 'layout.consume', args: [] });
-    let root = sh.workspaces.get(ws);
-    let column = root?.children?.[0];
-    check('consume twice stacks the next two windows under the focused one',
-      column?.type === 'split' && column.dir === 'vertical'
-      && column.children.map((c) => c.id).join(',') === '81041,81042,81043');
-    check('and the strip is two columns shorter for it',
-      root?.children?.length === 3
-      && orderOf(ws, 81041, 81042, 81043, 81044, 81045).join(',')
-        === '81041,81042,81043,81044,81045');
-
-    emit({ type: 'shell.command', command: 'layout.expel', args: [] });
-    root = sh.workspaces.get(ws);
-    column = root?.children?.[0];
-    check('expelling the focused window gives it a column of its own',
-      root?.children?.length === 4
-      && root.children[1]?.id === 81041
-      && column?.children?.map((c) => c.id).join(',') === '81042,81043');
-
-    emit({ type: 'view.focused', id: 81042 });
-    emit({ type: 'shell.command', command: 'layout.expel', args: [] });
-    root = sh.workspaces.get(ws);
-    check('expelling again leaves a plain column rather than a one-window stack',
-      root?.children?.length === 5
-      && root.children[1]?.id === 81042
-      && ![...root.children].some((c) => c.type === 'split'
-        && c.children.length === 1));
-    check('and every window is still on the workspace',
-      orderOf(ws, 81041, 81042, 81043, 81044, 81045).length === 5);
-    for (const id of [81041, 81042, 81043, 81044, 81045]) {
-      emit({ type: 'view.removed', id });
-    }
-  }
-
-  /* Closing the focused window inside a nested split. The successor is the
-     sibling it shared the inner container with — before it in that
-     container, then after it — not the first window on the workspace, and
-     the singly-occupied nest is inlined away once its last-but-one window
-     goes. */
-  {
-    const ws = 8105;
-    go(ws);
-    for (const id of [81051, 81052, 81055]) openTile(id);
-    emit({ type: 'view.focused', id: 81052 });
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['vertical'] });
-    openTile(81053);
-    openTile(81054);
-    emit({ type: 'view.focused', id: 81053 });
-
-    let mark = sent.length;
-    emit({ type: 'view.removed', id: 81053 });
-    let focus = sent.slice(mark).find((m) => m.type === 'view.focus');
-    check('closing the middle of a nest focuses its previous sibling',
-      focus?.id === 81052);
-    let root = sh.workspaces.get(ws);
-    check('and the nest keeps its other two windows',
-      orderOf(ws, 81051, 81052, 81054, 81055).join(',') === '81051,81052,81054,81055'
-      && [81051, 81052, 81054].every((id) => sh.workspaceOfForTest(id) === ws));
-
-    emit({ type: 'view.focused', id: 81052 });
-    mark = sent.length;
-    emit({ type: 'view.removed', id: 81052 });
-    focus = sent.slice(mark).find((m) => m.type === 'view.focus');
-    check('closing the first of the inlined row focuses its neighbour in the tree',
-      focus?.id === 81051);
-    root = sh.workspaces.get(ws);
-    check('and closing it inlines the row one window further',
-      shapeOf(root)?.dir === 'vertical'
-      && orderOf(ws, 81051, 81054, 81055).join(',') === '81051,81054,81055');
-    for (const id of [81051, 81054, 81055]) emit({ type: 'view.removed', id });
-  }
-
-  /* Fullscreen and minimized over the same nested tree. Fullscreen covers
-     the output without the leaf leaving its container; minimizing hides the
-     leaf but keeps its slot, so the nest still holds it and a sibling is
-     what the eye falls on. */
-  {
-    const ws = 8106;
-    go(ws);
-    for (const id of [81061, 81062, 81063]) openTile(id);
-    emit({ type: 'view.focused', id: 81062 });
-    emit({ type: 'shell.command', command: 'layout.split',
-      args: ['vertical'] });
-    openTile(81064);
-    emit({ type: 'view.focused', id: 81062 });
-
-    const treeBefore = JSON.stringify(shapeOf(sh.workspaces.get(ws)));
-    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
-    const nestedView = sh.views.get(81062);
-    check('fullscreen marks the nested window and its output',
-      sh.fullscreenOnForTest(ws) === 81062
-      && nestedView?.el.classList.contains('fullscreen'));
-    check('without the leaf leaving its container',
-      JSON.stringify(shapeOf(sh.workspaces.get(ws))) === treeBefore
-      && sh.workspaceOfForTest(81062) === ws);
-    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
-    check('leaving fullscreen restores the tiled rendering',
-      sh.fullscreenOnForTest(ws) === null
-      && !nestedView.el.classList.contains('fullscreen'));
-
-    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
-    emit({ type: 'shell.command', command: 'window.minimized.set',
-      args: ['81062', '1'] });
-    check('a fullscreen window minimized is hidden but still recorded',
-      sh.fullscreenOnForTest(ws) === 81062
-      && nestedView.el.hidden === true
-      && nestedView.el.classList.contains('minimized'));
-    check('and its slot survives the minimize',
-      parentOf(sh.workspaces.get(ws), 81062) != null
-      && orderOf(ws, 81061, 81062, 81063, 81064).includes(81062));
-    emit({ type: 'shell.command', command: 'window.minimized.set',
-      args: ['81062', '0'] });
-    check('unminimizing brings the fullscreen rendering back',
-      nestedView.el.hidden === false
-      && nestedView.el.classList.contains('fullscreen')
-      && !nestedView.el.classList.contains('minimized'));
-    emit({ type: 'shell.command', command: 'window.fullscreen', args: [] });
-    check('and leaving fullscreen afterwards tiles it again',
-      !nestedView.el.classList.contains('fullscreen')
-      && nestedView.el.hidden === false);
-
-    emit({ type: 'shell.command', command: 'window.minimized.set',
-      args: ['81064', '1'] });
-    const sibling = sh.views.get(81064);
-    check('a minimized leaf inside a nest is omitted, not unplaced',
-      sibling.el.hidden === true
-      && sh.workspaceOfForTest(81064) === ws
-      && orderOf(ws, 81061, 81062, 81063, 81064).join(',')
-        === '81061,81062,81064,81063');
-    emit({ type: 'shell.command', command: 'window.minimized.set',
-      args: ['81064', '0'] });
-    check('and restoring it puts it back on screen in its slot',
-      sibling.el.hidden === false
-      && sh.workspaceOfForTest(81064) === ws
-      && orderOf(ws, 81061, 81062, 81063, 81064).join(',')
-        === '81061,81062,81064,81063');
-    for (const id of [81061, 81062, 81063, 81064]) {
-      emit({ type: 'view.removed', id });
-    }
-  }
-
-  go(homeWs);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-}
-
-/* --- user shell extensions + live hot-reload -------------------------- */
-{
-  const sh = globalThis.__shell;
-  const api = window.viewportExtensions;
-  const hasApi = typeof api === 'object' && typeof api.register === 'function';
-  check('window.viewportExtensions API is installed and frozen',
-    hasApi && Object.isFrozen(api));
-
-  /* Helper to simulate browser loading of the latest injected script tag for
-     an extension id, running `registerFn` while `document.currentScript` points
-     at that script tag, then firing `onload`. */
-  const finishScriptLoad = (id, registerFn) => {
-    const script = [...headEl.children].reverse().find(
-      (el) => el.tagName === 'script' && el.dataset.shellExtId === id,
-    );
-    if (!script) return false;
-    document.currentScript = script;
-    try {
-      registerFn();
-    } finally {
-      document.currentScript = null;
-    }
-    script.onload?.();
-    return true;
-  };
-
-  let pillMounts = 0;
-  let pillUnmounts = 0;
-  let pillCleanups = 0;
-  let lastSeenState = null;
-  let pillMountedText = '';
-  let sideMounts = 0;
-  let sideUnmounts = 0;
-  let overlayMounts = 0;
-
-  const pillV1 = {
-    id: 'workspace-pill',
-    name: 'Workspace Pill',
-    slot: 'bar-center',
-    script: 'file:///ext/workspace-pill/index.js?v=rev1',
-    style: 'file:///ext/workspace-pill/style.css?v=rev1',
-    revision: 'rev1',
-    options: { prefix: 'WS' },
-  };
-  const sideExt = {
-    id: 'side-badge',
-    name: 'Side Badge',
-    slot: 'bar-right',
-    script: 'file:///ext/side-badge/index.js?v=s1',
-    revision: 's1',
-  };
-  const overlayExt = {
-    id: 'hud-card',
-    name: 'HUD Card',
-    slot: 'overlay',
-    script: 'file:///ext/hud-card/index.js?v=o1',
-    revision: 'o1',
-  };
-
-  emit({ type: 'extensions.list', extensions: [pillV1, sideExt, overlayExt] });
-
-  const pillLinkV1 = headEl.children.find(
-    (el) => el.tagName === 'link' && el.dataset.shellExtId === 'workspace-pill',
-  );
-  check('extensions.list injects cache-busted stylesheet link into document.head',
-    pillLinkV1?.href === pillV1.style && pillLinkV1?.rel === 'stylesheet');
-
-  const loadedPillV1 = finishScriptLoad('workspace-pill', () => {
-    api.register('workspace-pill', {
-      mount(container, ctx) {
-        pillMounts++;
-        const span = document.createElement('span');
-        span.textContent = `v1:${ctx.options.prefix}`;
-        container.append(span);
-        pillMountedText = span.textContent;
-        const unsub = ctx.subscribe((state) => {
-          lastSeenState = state;
-        });
-        ctx.onCleanup(() => { pillCleanups++; });
-        return () => unsub();
-      },
-      unmount() {
-        pillUnmounts++;
-      },
-    });
-  });
-  const loadedSide = finishScriptLoad('side-badge', () => {
-    api.register('side-badge', {
-      mount(container) {
-        sideMounts++;
-        const el = document.createElement('span');
-        el.textContent = 'side';
-        container.append(el);
-      },
-      unmount() {
-        sideUnmounts++;
-      },
-    });
-  });
-  const loadedOverlay = finishScriptLoad('hud-card', () => {
-    api.register('hud-card', {
-      mount(container, ctx) {
-        overlayMounts++;
-        container.__rect = { left: 100, top: 100, width: 200, height: 80 };
-        ctx.setOverlayOptions({ passthrough: true, blur: true });
-      },
-    });
-  });
-
-  const out = sh.outputs.get('DP-1');
-  const centerSlot = out?.el?.querySelector('.ext-slot-bar-center');
-  const rightSlot = out?.el?.querySelector('.ext-slot-bar-right');
-  check('extensions mount into their declared slots (bar-center, bar-right, overlay)',
-    loadedPillV1 && loadedSide && loadedOverlay
-      && pillMounts === 1 && sideMounts === 1 && overlayMounts === 1
-      && centerSlot?.children.length === 1
-      && rightSlot?.children.length === 1
-      && pillMountedText === 'v1:WS'
-      && !extensionsOverlayEl.hidden
-      && extensionsOverlayEl.children.length === 1);
-
-  check('extension state snapshot is frozen and reflects live desktop state',
-    lastSeenState !== null
-      && Object.isFrozen(lastSeenState)
-      && Object.isFrozen(lastSeenState.windows)
-      && Object.isFrozen(lastSeenState.workspaces)
-      && Object.isFrozen(lastSeenState.status)
-      && lastSeenState.activeOutput === 'DP-1');
-
-  /* Reactive state updates reach subscribers on status, mpris, and power events. */
-  emit({
-    type: 'status.update', cpu: 42, memory: 60, load: 1.2,
-    net_rx: 10, net_tx: 20, disk_free: 100, disk_total: 200,
-    volume: 0.75, muted: false, mic_volume: 0.5, mic_muted: true, brightness: 0.9,
-  });
-  emit({
-    type: 'mpris.update',
-    player: {
-      id: 'p1', title: 'Track A', artist: 'Artist B', album: '',
-      status: 'playing', art: '', can_go_next: true, can_go_previous: true,
-      can_pause: true, can_play: true,
-    },
-  });
-  check('ctx.subscribe receives live status and mpris updates',
-    lastSeenState.status.cpu === 42
-      && lastSeenState.status.volume === 0.75
-      && lastSeenState.mpris?.title === 'Track A');
-
-  /* Overlay extension publishes a shell.overlay rect and hides while locked. */
-  const lastOverlayMsg = [...sent].reverse().find((m) => m.type === 'shell.overlay');
-  check('overlay extension registers a shell.overlay rectangle with its options',
-    lastOverlayMsg?.rects?.some(
-      (r) => r.x === 100 && r.y === 100 && r.width === 200 && r.passthrough === true && r.blur === true,
-    ));
-
-  sh.applySessionLock(77, true);
-  check('overlay extensions hide while the session is locked',
-    extensionsOverlayEl.hidden === true);
-  sh.applySessionUnlock();
-  check('overlay extensions restore when the session unlocks',
-    extensionsOverlayEl.hidden === false);
-
-  /* Surgical live hot-reload: edit workspace-pill to rev2 while keeping
-     side-badge unchanged -> workspace-pill unmounts, swaps head assets, and
-     remounts v2; side-badge is untouched! */
-  const pillV2 = {
-    ...pillV1,
-    script: 'file:///ext/workspace-pill/index.js?v=rev2',
-    style: 'file:///ext/workspace-pill/style.css?v=rev2',
-    revision: 'rev2',
-    options: { prefix: 'HOT' },
-  };
-  emit({
-    type: 'extensions.changed',
-    extensions: [pillV2, sideExt, overlayExt],
-    changed: ['workspace-pill'],
-    removed: [],
-  });
-  const loadedPillV2 = finishScriptLoad('workspace-pill', () => {
-    api.register('workspace-pill', {
-      mount(container, ctx) {
-        pillMounts++;
-        const span = document.createElement('span');
-        span.textContent = `v2:${ctx.options.prefix}`;
-        container.append(span);
-        pillMountedText = span.textContent;
-      },
-      unmount() {
-        pillUnmounts++;
-      },
-    });
-  });
-
-  const pillLinksNow = headEl.children.filter(
-    (el) => el.tagName === 'link' && el.dataset.shellExtId === 'workspace-pill',
-  );
-  const pillScriptsNow = headEl.children.filter(
-    (el) => el.tagName === 'script' && el.dataset.shellExtId === 'workspace-pill',
-  );
-  check('hot-reload unmounts v1, runs cleanup, swaps head assets, and mounts v2',
-    loadedPillV2
-      && pillUnmounts === 1
-      && pillCleanups === 1
-      && pillMounts === 2
-      && pillMountedText === 'v2:HOT'
-      && pillLinksNow.length === 1 && pillLinksNow[0].href === pillV2.style
-      && pillScriptsNow.length === 1 && pillScriptsNow[0].src === pillV2.script
-      && centerSlot.children.length === 1);
-  check('hot-reload leaves untouched extensions mounted without flickering',
-    sideMounts === 1 && sideUnmounts === 0);
-
-  /* Error isolation: a broken extension throwing in mount/subscribe/unmount
-     never crashes the shell or breaks healthy extensions. */
-  const brokenExt = {
-    id: 'broken-ext',
-    name: 'Broken Ext',
-    slot: 'desktop',
-    script: 'file:///ext/broken-ext/index.js?v=b1',
-    revision: 'b1',
-  };
-  const savedConsoleError = console.error;
-  let extErrorsLogged = 0;
-  console.error = () => { extErrorsLogged++; };
-  let shellCrashed = false;
-  try {
-    emit({
-      type: 'extensions.changed',
-      extensions: [pillV2, sideExt, overlayExt, brokenExt],
-      changed: ['broken-ext'],
-      removed: [],
-    });
-    finishScriptLoad('broken-ext', () => {
-      api.register('broken-ext', {
-        mount(_container, ctx) {
-          ctx.subscribe(() => { throw new Error('boom in subscriber'); });
-          throw new Error('boom in mount');
-        },
-      });
-    });
-  } catch (_) {
-    shellCrashed = true;
-  }
-  console.error = savedConsoleError;
-
-  const brokenMeta = api.list().find((entry) => entry.id === 'broken-ext');
-  const desktopSlot = out?.el?.querySelector('.ext-slot-desktop');
-  check('a throwing extension is isolated, records error status, and leaves no partial DOM',
-    !shellCrashed
-      && extErrorsLogged >= 2
-      && brokenMeta?.status === 'error'
-      && brokenMeta?.error === 'boom in mount'
-      && desktopSlot?.children.length === 0
-      && centerSlot?.children.length === 1);
-
-  /* window.viewportExtensions.reload() sends extensions.reload IPC request. */
-  const beforeReloadSend = sent.length;
-  api.reload('workspace-pill');
-  check('viewportExtensions.reload sends extensions.reload request',
-    sent.slice(beforeReloadSend).some(
-      (m) => m.type === 'extensions.reload' && m.id === 'workspace-pill',
-    ));
-
-  /* Multi-monitor hotplug mounts and cleanly unmounts per-output extensions. */
-  const mountsBeforeSecondOut = pillMounts;
-  const unmountsBeforeUnplug = pillUnmounts;
-  emit({
-    type: 'output.layout',
-    outputs: ['DP-1', 'DP-2'].map((name, idx) => ({
-      name, x: idx * 1920, y: 0, width: 1920, height: 1080,
-      usable_x: idx * 1920, usable_y: 30, usable_width: 1920,
-      usable_height: 1050, scale: 1, transform: 'normal', modes: [], enabled: true,
-    })),
-  });
-  check('adding a monitor mounts active per-output extensions onto it',
-    pillMounts === mountsBeforeSecondOut + 1);
-  emit({
-    type: 'output.layout',
-    outputs: [{
-      name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920,
-      usable_height: 1050, scale: 1, transform: 'normal', modes: [], enabled: true,
-    }],
-  });
-  check('unplugging a monitor cleanly unmounts its extension instances',
-    pillUnmounts === unmountsBeforeUnplug + 1);
-
-  /* Removing all extensions cleans up DOM, overlays, and head assets. */
-  emit({
-    type: 'extensions.changed',
-    extensions: [],
-    changed: [],
-    removed: ['workspace-pill', 'side-badge', 'hud-card', 'broken-ext'],
-  });
-  check('removing extensions cleans up slots, overlay, and head tags',
-    api.list().length === 0
-      && centerSlot.children.length === 0
-      && rightSlot.children.length === 0
-      && extensionsOverlayEl.hidden === true
-      && headEl.children.filter((el) => el.dataset?.shellExtId).length === 0);
-
-  /* --- CSP and extension-script URL gate -------------------------------
-   * The index.html CSP meta tag is the browser-enforced half; this section
-   * pins the page-level half and the markup it governs. A remote script URL
-   * must never reach a <script> element (commands.js already gatekeeps the
-   * layout/widget/wallpaper/notification families; extensions.js now applies
-   * the same gate, after rejecting it must not append anything to <head>
-   * either), and the page must ship no inline handler or unsafe-eval.
-   * The existing file:// extension above was allowed through this same code,
-   * so the gate is pinned from both sides. */
   const urlAllowed = sh.extensionScriptUrlAllowedForTest;
   check('extension script URL gate allows local file and loopback http',
     typeof urlAllowed === 'function'
@@ -18013,41 +9907,6 @@ if (mode === 'tiling') {
       && urlAllowed('https://user:pass@127.0.0.1/x.js') === false
       && urlAllowed('javascript:alert(1)') === false
       && urlAllowed('data:text/javascript,alert(1)') === false);
-
-  {
-    const headBeforeRemote = headEl.children.length;
-    emit({
-      type: 'extensions.list',
-      extensions: [
-        pillV1,
-        {
-          id: 'remote-ext',
-          name: 'Remote Ext',
-          slot: 'bar-center',
-          script: 'https://evil.example/remote.js',
-          style: 'https://evil.example/remote.css',
-          revision: 'r1',
-        },
-      ],
-    });
-    const remoteHead = headEl.children.filter(
-      (el) => el.dataset?.shellExtId === 'remote-ext');
-    const injectedRemoteScript = remoteHead.some((el) => el.tagName === 'script');
-    const injectedRemoteStyle = remoteHead.some((el) => el.tagName === 'link');
-    /* Rejected extensions must not be applied (no manifest, no defs) and
-       must not reach <head>. A rejected script leaves no manifest behind
-       (so `list()` does not name it), but the rejection is recorded as an
-       error status a caller can observe. */
-    const remoteListed = api.list().some((entry) => entry.id === 'remote-ext');
-    const remoteError = sh.shellExtensionScriptRejectedForTest?.('remote-ext');
-    check('a remote extension script/style URL is rejected before any head injection',
-      !injectedRemoteScript && !injectedRemoteStyle && !remoteListed
-        && typeof remoteError === 'string' && remoteError.length > 0
-        && headEl.children.length >= headBeforeRemote);
-    /* Clean up anything the rejection left behind (it must leave nothing,
-       but a regression should not bleed into later sections). */
-    emit({ type: 'extensions.list', extensions: [] });
-  }
 
   {
     /* The CSP declared in index.html: present, restrictive where it matters,
@@ -18101,10 +9960,8 @@ if (mode === 'tiling') {
 }
 
 if (mode === 'scrolling') {
-  /* Three half-width columns on a scrolling workspace place the divider gap
-     between column 0 and column 1 dead-centre at scroll=0; settling a swipe at
-     scroll=0 must land on a visible column rather than falling off the loop to
-     the last column in the strip. */
+  /* Put a few columns on workspace 7 for the overview thumbnail and scroll
+     offset checks that follow. */
   emit({ type: 'shell.command', command: 'workspace.switch', args: ['7'] });
   for (const id of [901, 902, 903]) {
     emit({
@@ -18114,43 +9971,14 @@ if (mode === 'scrolling') {
     });
   }
   emit({ type: 'view.focused', id: 901 });
-  globalThis.__shell.scrollOffsetsForTest.set(7, 0);
-  const beforeSwipe = sent.length;
-  emit({ type: 'gesture.begin', kind: 'swipe', fingers: 3 });
-  emit({ type: 'gesture.update', kind: 'swipe', fingers: 3, dx: 0, dy: 0 });
-  emit({ type: 'gesture.end', kind: 'swipe', fingers: 3, cancelled: false });
-  const settledFocus = sent.slice(beforeSwipe).find((m) => m.type === 'view.focus');
-  check('settling a swipe on the central divider gap does not jump to the last column',
-    settledFocus?.id === 901 || settledFocus?.id === 902);
 
   /* Changing layout.model on another workspace must not wipe workspace 7's
      saved scroll offset. */
   globalThis.__shell.scrollOffsetsForTest.set(7, 320);
   emit({ type: 'shell.command', command: 'workspace.switch', args: ['9'] });
-  emit({ type: 'shell.command', command: 'layout.model', args: ['tiling'] });
-  check('normalising one workspace layout preserves other workspaces\' scroll offsets',
+  emit({ type: 'shell.command', command: 'layout.model', args: ['scrolling'] });
+  check('selecting a layout preserves other workspaces\' scroll offsets',
     globalThis.__shell.scrollOffsetsForTest.get(7) === 320);
-
-  /* Per-workspace inner gap rules apply to off-active scrolling thumbnails in
-     the overview rather than inheriting the active workspace's gap. */
-  emit({
-    type: 'config',
-    layout: mode,
-    rules: HARNESS_RULES,
-    gaps: { inner: 4, outer: 0 },
-    workspaces: [{ workspace: 7, gaps: { inner: 40 } }],
-  });
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-  const outEl = globalThis.__shell.outputs.get('DP-1')?.windowsEl;
-  const areaWidth = outEl?.getBoundingClientRect().width ?? 1920;
-  const thumb7 = outEl?.children[0]?.children.find(
-    (c) => c.children[0]?.textContent === '7',
-  );
-  const strip7 = thumb7?.querySelector('.strip') || thumb7?.children[1]?.children[0];
-  const col7Width = parseInt(strip7?.children[0]?.style?.width ?? '0', 10);
-  check('overview strip thumbnail uses its own workspace inner gap rule',
-    col7Width === Math.round((areaWidth + 40) * 0.5 - 40));
-  emit({ type: 'shell.command', command: 'layout.overview', args: [] });
 
   for (const id of [901, 902, 903]) emit({ type: 'view.removed', id });
   emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
@@ -18281,10 +10109,10 @@ emit({ type: 'view.removed', id: 4 });
     check('output.layout with no outputs list leaves the desktop alone',
       sh.outputs.size === outputsBefore && sh.outputs.has('DP-1'));
 
-    /* A usage report is a list of per-provider samples; a string is not one. */
-    const usage = quiet(() => emit({ type: 'ai.usage', usage: 'not-a-list' }));
+    /* Notification history entries are a list; a string is not one. */
+    const history = quiet(() => emit({ type: 'notification.history', entries: 'not-a-list' }));
     check('a known type with a wrong-typed member is dropped, not thrown',
-      usage.errors.length === 0);
+      history.errors.length === 0);
 
     /* A window id is an identity, so an object is not one: it must not become
        the focus, where every later layout would look it up and find nothing. */
@@ -18462,6 +10290,45 @@ emit({ type: 'view.removed', id: 4 });
     globalThis.__shell.layoutMode === 'runtime-deck' && runtimeRenders > 0);
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 
+  /* wallpaper_extensions scripts still load through the manifest loader and
+     mount once the script registers and fires onload. */
+  {
+    const sh = globalThis.__shell;
+    let wallpaperApplies = 0;
+    emit({
+      type: 'config',
+      layout: mode,
+      rules: HARNESS_RULES,
+      wallpaper_oled_guard: 'off',
+      wallpaper_extension: 'live-bg',
+      wallpaper_extensions: [{ name: 'live-bg', url: 'file:///live-bg.js' }],
+    });
+    const wpScript = headEl.children.find(
+      (el) => el.tagName === 'script' && el.dataset?.wallpaperName === 'live-bg',
+    );
+    check('wallpaper_extensions appends its script tag to document.head',
+      wpScript?.src === 'file:///live-bg.js');
+    sh.registerWallpaper('live-bg', {
+      apply() { wallpaperApplies += 1; },
+      clear() {},
+    });
+    wpScript?.onload?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    check('wallpaper_extensions script mounts and applies after onload',
+      wpScript !== undefined
+        && sh.activeWallpaperExtensions.get('DP-1') === 'live-bg'
+        && wallpaperApplies === 1);
+    emit({
+      type: 'config',
+      layout: mode,
+      rules: HARNESS_RULES,
+      wallpaper_extension: '',
+      wallpaper_extensions: [],
+    });
+  }
+
   {
     const realDate = globalThis.Date;
     const fixedInstant = new realDate(2026, 7, 21, 15, 5, 0); // Friday Aug 21 2026, 15:05
@@ -18495,7 +10362,7 @@ emit({ type: 'view.removed', id: 4 });
 
   {
     /* Unit 1 hardening: destroyed views mid-motion, hidden/detached/NaN/zero
-     * geometry & overlays, degenerate overview area, degenerate floating/rule
+     * geometry & overlays, degenerate strip area, degenerate floating/rule
      * dimensions, and invalid output layouts. */
     const sh = globalThis.__shell;
 
@@ -18590,19 +10457,18 @@ emit({ type: 'view.removed', id: 4 });
     v1952.viewport.getBoundingClientRect = origRect;
     sh.reportGeometryForTest(1952);
 
-    /* 1c. renderOverview with 0x0 windowsEl never emits non-positive scale or NaN. */
+    /* 1c. A 0x0 windowsEl rect never produces non-finite view.layout geometry. */
     const dp1 = sh.outputs.get('DP-1');
     const origWindowsRect = dp1.windowsEl.getBoundingClientRect;
     at = sent.length;
     dp1.windowsEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
-    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-    const badOverviewLayouts = sent.slice(at).filter((m) => m.type === 'view.layout'
-      && (!Number.isFinite(m.x) || !Number.isFinite(m.y) || !(m.width > 0) || !(m.height > 0)
-        || (m.scale !== undefined && !(m.scale > 0))));
-    check('overview over 0x0 area emits no degenerate scale or view.layout',
-      badOverviewLayouts.length === 0);
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+    const badStripLayouts = sent.slice(at).filter((m) => m.type === 'view.layout'
+      && (!Number.isFinite(m.x) || !Number.isFinite(m.y) || !(m.width > 0) || !(m.height > 0)));
+    check('0x0 windowsEl area emits no degenerate view.layout',
+      badStripLayouts.length === 0);
     dp1.windowsEl.getBoundingClientRect = origWindowsRect;
-    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
     emit({ type: 'view.removed', id: 1952 });
 
     /* 1d. Degenerate naturalWidth / rule floating sizes clamp to positive finite rects. */
@@ -18716,48 +10582,6 @@ emit({ type: 'view.removed', id: 4 });
      * mixed per-workspace layout dispatch, and non-finite input guards. */
     const sh = globalThis.__shell;
 
-    /* 2a. syncExtensionOverlays unhides #extensions-overlay BEFORE measuring
-     * overlay rects so freshly mounted overlay extensions emit non-empty
-     * shell.overlay rects on the first sync. */
-    emit({ type: 'session.unlock' });
-    const realOrigRect = extensionsOverlayEl.getBoundingClientRect;
-    extensionsOverlayEl.hidden = true;
-    emit({
-      type: 'extensions.list',
-      extensions: [{
-        id: 'u2-overlay',
-        slot: 'overlay',
-        script: 'file:///ext/u2-overlay/index.js?v=1',
-        revision: '1',
-      }],
-    });
-    const extScript = [...headEl.children].reverse().find(
-      (el) => el.tagName === 'script' && el.dataset?.shellExtId === 'u2-overlay',
-    );
-    document.currentScript = extScript;
-    try {
-      sh.viewportExtensions.register('u2-overlay', {
-        mount(container) {
-          container.getBoundingClientRect = () => (
-            extensionsOverlayEl.hidden
-              ? { left: 0, top: 0, width: 0, height: 0 }
-              : { left: 50, top: 60, width: 180, height: 90 }
-          );
-        },
-      });
-    } finally {
-      document.currentScript = null;
-    }
-    const atOverlay = sent.length;
-    extScript?.onload?.();
-    const overlayMsgs = sent.slice(atOverlay).filter((m) => m.type === 'shell.overlay');
-    const lastOverlay = overlayMsgs[overlayMsgs.length - 1];
-    check('syncExtensionOverlays unhides overlayRoot before setOverlay measures bounds',
-      !extensionsOverlayEl.hidden && Boolean(lastOverlay)
-      && lastOverlay.rects.some((r) => r.x === 50 && r.y === 60 && r.width === 180 && r.height === 90));
-    emit({ type: 'extensions.list', extensions: [] });
-    extensionsOverlayEl.getBoundingClientRect = realOrigRect;
-
     /* 2b. reapplyWindowRule deduplicates boolean/decorate rule emissions across
      * title churn, yet updates compositor when matching rule flips. */
     emit({
@@ -18827,39 +10651,13 @@ emit({ type: 'view.removed', id: 4 });
     });
     emit({ type: 'view.configured', id: 1963, width: 520, height: 200 });
     const fl1963 = sh.floatingForTest(1963);
-    const place1963 = sh.canvasForTest.places.get(1963);
     const v1963 = sh.views.get(1963);
-    const configuredRect = mode === 'canvas' ? place1963 : fl1963;
-    check('view.configured raises floating/canvas width and minWidth without changing height',
-      configuredRect?.width === 520 && configuredRect?.height === 200 && v1963?.minWidth === 520);
+    check('view.configured raises floating width and minWidth without changing height',
+      fl1963?.width === 520 && fl1963?.height === 200 && v1963?.minWidth === 520);
     emit({ type: 'view.removed', id: 1963 });
-
-    /* 2e. Mixed per-workspace layout modes resolve against target workspace
-     * even when active output shows another workspace. */
-    emit({
-      type: 'config',
-      layout: 'tiling',
-      workspaces: [{ workspace: 1, layout: 'tiling' }, { workspace: 42, layout: 'canvas' }],
-      rules: [...HARNESS_RULES, { app_id: 'ws42', workspace: 42 }],
-    });
-    emit({ type: 'shell.command', command: 'workspace.switch', args: ['42'] });
-    emit({
-      type: 'view.added', id: 1964, title: 'ws42', app_id: 'ws42',
-      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
-      floating: false, minimized: false, width: 500, height: 350,
-    });
-    emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
-    emit({ type: 'view.configured', id: 1964, width: 640, height: 350 });
-    check('canvasConfigured updates workspace-42 view while output displays tiling workspace 1',
-      sh.canvasForTest.places.get(1964)?.width === 640);
-    emit({ type: 'view.removed', id: 1964 });
-    emit({ type: 'config', layout: mode, rules: HARNESS_RULES, workspaces: [] });
 
     /* 2f. Non-finite resize/drag/scroll deltas leave weights, rects, and
      * scrollOffsets finite and clean. */
-    const nA = { weight: 1 };
-    const nB = { weight: 1 };
-    const weightRes = sh.resizeForTest.shift(nA, nB, Number.NaN);
     emit({
       type: 'view.added', id: 1965, title: 'nan-delta', app_id: 'nan-delta',
       tag: null, output: 'DP-1', min_width: 0, min_height: 0,
@@ -18868,12 +10666,10 @@ emit({ type: 'view.removed', id: 4 });
     const beforeFl = { ...sh.floatingForTest(1965) };
     emit({ type: 'shell.command', command: 'layout.move.delta', args: ['1965', 'NaN', '10'] });
     emit({ type: 'shell.command', command: 'layout.resize.delta', args: ['1965', 'Infinity', '10', 'right'] });
-    emit({ type: 'shell.command', command: 'gesture.scroll', args: ['NaN'] });
     const afterFl = sh.floatingForTest(1965);
     const allFiniteScrolls = [...sh.scrollOffsetsForTest.values()].every((v) => Number.isFinite(v));
-    check('non-finite weight, move, resize, and scroll deltas are rejected cleanly',
-      weightRes === false && nA.weight === 1 && nB.weight === 1
-      && afterFl.x === beforeFl.x && afterFl.width === beforeFl.width
+    check('non-finite move, resize, and scroll deltas are rejected cleanly',
+      afterFl.x === beforeFl.x && afterFl.width === beforeFl.width
       && allFiniteScrolls);
     emit({ type: 'view.removed', id: 1965 });
 
@@ -18905,39 +10701,11 @@ emit({ type: 'view.removed', id: 4 });
       !sh.maximizedForTest.has(maxWs) && !sh.maximizedForTest.has(998));
     emit({ type: 'view.removed', id: 1966 });
 
-    /* 2h. view.configured updates both canvasPlaces and view.floating when a
-     * floating view lives on a canvas workspace, and preserves higher minWidth. */
-    emit({
-      type: 'config',
-      layout: 'tiling',
-      workspaces: [{ workspace: 1, layout: 'tiling' }, { workspace: 43, layout: 'canvas' }],
-      rules: [...HARNESS_RULES, { app_id: 'ws43float', workspace: 43, floating: true, min_width: 650 }],
-    });
-    emit({ type: 'shell.command', command: 'workspace.switch', args: ['43'] });
-    emit({
-      type: 'view.added', id: 1967, title: 'ws43float', app_id: 'ws43float',
-      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
-      floating: true, minimized: false, width: 400, height: 300,
-    });
-    const fl1967Before = sh.floatingForTest(1967);
-    const canvas1967Before = sh.canvasForTest.places.get(1967);
-    const smallW = Math.min(fl1967Before.width, canvas1967Before.width) + 20;
-    const largerW = Math.max(fl1967Before.width, canvas1967Before.width) + 120;
-    emit({ type: 'view.configured', id: 1967, width: smallW, height: 300 });
-    check('canvasConfigured preserves higher rule minWidth when width < minWidth',
-      sh.views.get(1967)?.minWidth >= 650);
-    emit({ type: 'view.configured', id: 1967, width: largerW, height: 300 });
-    check('view.configured updates both canvasPlaces and view.floating without short-circuiting',
-      sh.canvasForTest.places.get(1967)?.width === largerW
-      && sh.floatingForTest(1967)?.width === largerW);
-    emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
-    emit({ type: 'view.removed', id: 1967 });
-    emit({ type: 'config', layout: mode, rules: HARNESS_RULES, workspaces: [] });
   }
 
   {
     /* Unit 3 hardening: subpixel edge-snapping, -0 normalization, NaN/Infinity/i32
-     * coordinate guards across layouts/overlays/canvas/tray/calendar, and floating
+     * coordinate guards across layouts/overlays/canvas/tray, and floating
      * keepAspectRatio bounds. */
     const sh = globalThis.__shell;
 
@@ -18972,33 +10740,11 @@ emit({ type: 'view.removed', id: 4 });
     check('overlayRect clamps near i32::MAX without overflowing i32 or emitting -0',
       rSpan && rSpan.x === 2147483600 && rSpan.x + rSpan.width <= 2147483647 && !Object.is(rSpan.y, -0));
 
-    /* 3c. Matrix & solar kernels reject NaN/negative bounds and normalize -0 / fractional screens. */
-    const mRes = sh.matrixForTest.calculate(
-      [1, 2, 3],
-      { x: -0, y: 0.4, width: 1000.4, height: 600.4 },
-      { gap: Number.NaN, minSlotHeight: -5 },
-    );
-    check('matrix calculate guards NaN/negative options, normalizes -0, and aligns column edge',
-      mRes.length === 3 && !Object.is(mRes[0].x, -0)
-      && mRes[1].x + mRes[1].width === 1000
-      && Number.isInteger(mRes[2].height) && mRes[2].height >= 1);
-
-    const sInvalid = sh.solarForTest.placements({
-      ids: [1, 2], sun: 1, area: { x: 0, y: 0, width: Number.NaN, height: 500 },
-    });
-    const sFrac = sh.solarForTest.placements({
-      ids: [1, 2], sun: 1, area: { x: -0, y: 0.4, width: 1000.4, height: 600.4 },
-    });
-    check('solar placements reject NaN areas and produce finite positive integer rects',
-      sInvalid.here.length === 0 && sFrac.here.length === 2
-      && sFrac.here.every((p) => Number.isInteger(p.x) && Number.isInteger(p.y)
-        && p.width >= 1 && p.height >= 1 && !Object.is(p.x, -0)));
-
     /* 3d. Floating keep_aspect_ratio preserves both minWidth and minHeight and integer dims,
      * and zero outputs cleanly close open tray menus / reject non-finite tray coords. */
     emit({
       type: 'config',
-      layout: 'tiling',
+      layout: 'scrolling',
       rules: [...HARNESS_RULES, { app_id: 'aspect-box', floating: true, keep_aspect_ratio: true, min_width: 200, min_height: 150 }],
     });
     emit({
@@ -19050,22 +10796,20 @@ emit({ type: 'view.removed', id: 4 });
       && opMsgs.length === 2 && !Object.is(opMsgs[0].opacity, -0) && opMsgs[1].opacity === 1
       && !wireSent.some((m) => m.type === 'view.opacity_rule'));
 
-    /* 3f. Floating window in overview must not emit lifted frame or floating=true. */
+    /* 3f. Floating window reports floating=true to the compositor. */
     emit({
-      type: 'view.added', id: 1971, title: 'ov-float', app_id: 'ov-float',
+      type: 'view.added', id: 1971, title: 'fl-float', app_id: 'fl-float',
       tag: null, output: 'DP-1', min_width: 0, min_height: 0,
       floating: true, minimized: false, width: 400, height: 300,
     });
-    const atOv = sent.length;
-    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
-    const ovLayout = [...sent.slice(atOv)].reverse()
+    sh.reportGeometryForTest(1971);
+    const flLayout = [...sent].reverse()
       .find((m) => m.type === 'view.layout' && m.id === 1971);
-    check('overview suppresses lifted frame and floating=true for scaled floating views',
-      Boolean(ovLayout) && ovLayout.frame === undefined && ovLayout.floating !== true);
-    emit({ type: 'shell.command', command: 'layout.overview', args: [] });
+    check('floating view reports floating=true',
+      Boolean(flLayout) && flLayout.floating === true);
     emit({ type: 'view.removed', id: 1971 });
 
-    /* 3g. Unplugging second monitor closes trayMenuEl opened on it; 0 outputs closes calendar cleanly. */
+    /* 3g. Unplugging second monitor closes trayMenuEl opened on it; zero outputs is clean. */
     emit({
       type: 'output.layout',
       outputs: [
@@ -19094,11 +10838,8 @@ emit({ type: 'view.removed', id: 4 });
     check('unplugging the monitor trayMenuEl opened on closes trayMenuEl cleanly',
       trayOnDp2 && sh.trayMenuEl.hidden === true);
 
-    emit({ type: 'shell.command', command: 'calendar', args: [] });
-    const calOpened = sh.calendarEl.hidden === false;
     emit({ type: 'output.layout', outputs: [] });
-    check('zero outputs closes open calendar via closeCalendar cleanly',
-      calOpened && sh.calendarEl.hidden === true && sh.calendarEl.children.length === 0);
+    check('zero outputs leaves no stale outputs behind', sh.outputs.size === 0);
     emit({
       type: 'output.layout',
       outputs: [{
@@ -19114,8 +10855,8 @@ emit({ type: 'view.removed', id: 4 });
    *
    * Every keyboard surface in the shell now answers through the one set of
    * helpers in keys.js, so these checks cover the surfaces that have a
-   * handler (launcher, clipboard, and the document-level handler for the
-   * settings panel) rather than one picker's copy of the arithmetic. The
+   * handler (launcher, clipboard, and the document-level Escape handler)
+   * rather than one picker's copy of the arithmetic. The
    * DOM is stubbed: a "press" is a listener call with the event fields a
    * browser sets, including `ctrlKey`/`shiftKey`/`repeat` where the check
    * is about them. */
@@ -19210,32 +10951,33 @@ emit({ type: 'view.removed', id: 4 });
       && launcherPicker().hidden === true);
 
     /* Escape closes only the topmost open surface. Two surfaces up at
-       once — the clipboard picker opened over the notification centre,
-       the way a tray menu would sit over either — and one press takes
-       the last one opened down and leaves the one underneath standing. */
+       once — the clipboard picker opened over the notification centre used
+       to be the pair, but those three competing pickers now exclude each
+       other; the tray menu still sits over any of them. One press takes the
+       last one opened down and leaves the one underneath standing. */
     emit({ type: 'clipboard.history', entries: [{ id: 418, text: 'chord copy' }] });
     emit({ type: 'shell.command', command: 'notifications', args: [] });
-    emit({ type: 'shell.command', command: 'clipboard', args: [] });
+    emit({ type: 'tray.menu', id: ':1.9/StatusNotifierItem', x: 100, y: 30,
+      items: [{ id: 41, label: 'Open', kind: 'standard', enabled: true }] });
     const centreOpen = sh.notificationCentreEl.hidden === false;
-    const clipOpen = sh.clipboardEl.hidden === false;
+    const trayOpen = sh.trayMenuEl.hidden === false;
     check('t_418dcc4e: two surfaces can be open at once for the Escape check',
-      centreOpen && clipOpen);
+      centreOpen && trayOpen);
 
-    /* The clipboard's own handler is under the notification centre's in
-       the propagation order the stub models (both dialogs are bound, and
-       the stub fires every listener), so the stack is what decides: a
-       press delivered to the centre must not dismiss it while the
-       clipboard is on top of it. */
+    /* The centre's own dialog is under the tray menu's in the propagation
+       order the stub models (both dialogs are bound, and the stub fires
+       every listener), so the stack is what decides: a press delivered to
+       the centre must not dismiss it while the tray menu is on top of it. */
     const centreDialog = sh.notificationCentreEl.children[0];
     pressOn(centreDialog, { key: 'Escape' });
     check('t_418dcc4e: Escape delivered under the topmost surface dismisses nothing beneath it',
-      sh.notificationCentreEl.hidden === false && sh.clipboardEl.hidden === false);
+      sh.notificationCentreEl.hidden === false && sh.trayMenuEl.hidden === false);
 
     /* Through the document handler — the press that lands on no dialog —
        exactly the topmost surface goes. */
     docKeydown({ key: 'Escape' });
     check('t_418dcc4e: Escape closes only the topmost open surface',
-      sh.clipboardEl.hidden === true && sh.notificationCentreEl.hidden === false);
+      sh.trayMenuEl.hidden === true && sh.notificationCentreEl.hidden === false);
 
     /* A held Escape is the same press repeating: it must not then take
        the surface underneath down with it. */
@@ -19245,21 +10987,10 @@ emit({ type: 'view.removed', id: 4 });
     docKeydown({ key: 'Escape' });
     check('t_418dcc4e: the next real Escape closes the surface now on top',
       sh.notificationCentreEl.hidden === true);
-
-    /* And the settings panel, which binds no key-nav of its own: with no
-       key-nav surface up, the document handler is its Escape, and a
-       repeat of that press closes nothing twice. */
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    const settingsWasOpen = sh.settingsEl.hidden === false;
-    docKeydown({ key: 'Escape', repeat: true });
-    check('t_418dcc4e: an auto-repeat Escape leaves the settings panel standing',
-      settingsWasOpen && sh.settingsEl.hidden === false);
-    docKeydown({ key: 'Escape' });
-    check('t_418dcc4e: Escape closes the settings panel when nothing is over it',
-      settingsWasOpen && sh.settingsEl.hidden === true);
     docKeydown({ key: 'Escape' });
     check('t_418dcc4e: Escape with nothing open closes nothing',
-      sh.settingsEl.hidden === true && sh.launcherEl.hidden === true);
+      sh.clipboardEl.hidden === true && sh.notificationCentreEl.hidden === true
+        && sh.launcherEl.hidden === true);
 
     /* Arrow navigation on a one-item list wraps onto the same row and
        keeps the keyboard inside the surface: the row stays the
@@ -19346,138 +11077,10 @@ emit({ type: 'view.removed', id: 4 });
       trayMenu().hidden === true);
 
     /* Cleanup so the teardown below starts from closed surfaces. */
-    for (const close of ['launcher', 'clipboard', 'notifications', 'settings']) {
+    for (const close of ['launcher', 'clipboard', 'notifications']) {
       emit({ type: 'shell.command', command: close, args: [] });
     }
     emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  }
-
-  /* --- vpdebug gate & formatting (t_62b1c469) ---------------------------
-   * The debug overlay must be impossible to enable by accident: tracing is
-   * on only for exactly `?vpdebug=1`, a traced line never contains a bare
-   * undefined/NaN/Infinity (the words a placement bug would hide behind),
-   * and clearing the gate mid-run silences both vpdbg() and the heartbeat.
-   * The URL parse is exercised in fresh vm contexts because the gate is
-   * decided once at load from location.search; the live toggles and the
-   * heartbeat run against the shell already loaded above. */
-
-  {
-    const sh = globalThis.__shell;
-    const realInfo = console.info;
-    const dbgLines = [];
-    console.info = (...args) => dbgLines.push(args.join(' '));
-    const savedVPDBG = globalThis.VPDBG;
-    const realLocation = globalThis.location;
-    /* A quoted "NaN" is a formatted value; a bare one is the leak. The tag
-     * is data a caller chose, not a value the formatter produced, so it is
-     * stripped before the check (fmt-undefined carries the word itself). */
-    const bareBadToken = (line) =>
-      /(^|[^"A-Za-z])(undefined|NaN|Infinity)([^"A-Za-z]|$)/.test(
-        line.replace(/^\[vpdbg\] \S+ /, ''));
-
-    /* The gate parse, per URL, in an isolated context. */
-    const vm = require('vm');
-    const vpdebugSrc = fs.readFileSync(`${shellDir}/vpdebug.js`, 'utf8');
-    const loadGate = (search) => {
-      const ctx = { console: { info: () => {} },
-        performance: { now: () => 0 },
-        setTimeout: () => 0, setInterval: () => 0,
-        URLSearchParams };
-      ctx.globalThis = ctx;
-      ctx.window = ctx;
-      if (search !== undefined) ctx.location = { search };
-      vm.createContext(ctx);
-      vm.runInContext(vpdebugSrc, ctx);
-      return ctx;
-    };
-    const gateOff = ['', '?vpdebug=0', '?vpdebug', '?vpdebug=true',
-      '?vpdebug=2', '?x=1'].every((s) => loadGate(s).VPDBG !== true);
-    const gateOn = loadGate('?vpdebug=1').VPDBG === true
-      && loadGate('?a=2&vpdebug=1').VPDBG === true
-      && loadGate(undefined).VPDBG !== true;
-    check('vpdebug gate is on only for exactly ?vpdebug=1 and off for ?vpdebug=0, bare, other values, and no URL',
-      gateOff && gateOn);
-
-    /* The live gate as this harness loaded it: no location, so silent --
-     * and a truthy string gate value is not "on" either. */
-    globalThis.vpdbg('offtag', { a: 1 });
-    const silentAsLoaded = globalThis.VPDBG !== true && dbgLines.length === 0;
-    globalThis.VPDBG = 'off';
-    globalThis.vpdbg('offtag', { a: 1 });
-    check('vpdbg is a no-op in a normal run and for a non-true gate value',
-      silentAsLoaded && dbgLines.length === 0);
-
-    /* Formatting: finite numbers exact, null kept, missing and non-finite
-     * values present but never as a bare undefined/NaN/Infinity token. */
-    globalThis.VPDBG = true;
-    globalThis.vpdbg('fmt-undefined', undefined);
-    globalThis.vpdbg('fmt-nan', Number.NaN);
-    globalThis.vpdbg('fmt-mix', { a: undefined, b: Number.NaN, c: Infinity,
-      d: () => 1, f: null, g: 2.5 });
-    const fmtLines = dbgLines.slice();
-    dbgLines.length = 0;
-    const mixLine = fmtLines[2] ?? '';
-    check('vpdbg formats numbers and missing/non-finite values with no bare undefined/NaN/Infinity token',
-      fmtLines.length === 3
-      && fmtLines.every((l) => !bareBadToken(l))
-      && mixLine.includes('"g":2.5') && mixLine.includes('"f":null')
-      && mixLine.includes('"a":') && mixLine.includes('"b":')
-      && mixLine.includes('"c":') && mixLine.includes('"d":'));
-
-    const rectEl = { isConnected: true,
-      getBoundingClientRect: () => ({ left: 1.4, top: 2.6, width: 3.5, height: 4.4 }) };
-    const nanRectEl = { isConnected: true,
-      getBoundingClientRect: () => ({ left: Number.NaN, top: 0, width: 10, height: 10 }) };
-    check('vpdbgRect rounds a measured rect and is null for detached, missing, or NaN-measured elements',
-      JSON.stringify(globalThis.vpdbgRect(rectEl)) === '[1,3,4,4]'
-      && globalThis.vpdbgRect(nanRectEl) === null
-      && globalThis.vpdbgRect({ isConnected: false,
-        getBoundingClientRect: rectEl.getBoundingClientRect }) === null
-      && globalThis.vpdbgRect(null) === null);
-
-    /* The heartbeat against a view whose last-sent box and entrance
-     * measured to NaN, as a mid-teardown window can: still one clean line,
-     * with the finite numbers kept. Views are swapped out and back so no
-     * other check in this file notices. */
-    const savedViews = [...sh.views.entries()];
-    sh.views.clear();
-    sh.views.set(424242, {
-      el: { hidden: false }, viewport: rectEl, floating: null,
-      box: { x: Number.NaN, y: 10, width: 100, height: 50 },
-      clip: undefined,
-      entrance: { x: Number.NaN, y: 5, scale: Number.NaN },
-      entranceTween: false,
-    });
-    globalThis.vpdbgBeat?.();
-    const beatLines = dbgLines.slice();
-    dbgLines.length = 0;
-    sh.views.delete(424242);
-    for (const [id, v] of savedViews) sh.views.set(id, v);
-    check('heartbeat snapshot formats a NaN-measured view as one clean beat line with numbers kept',
-      typeof globalThis.vpdbgBeat === 'function'
-      && beatLines.length === 1
-      && beatLines[0].startsWith('[vpdbg] beat ')
-      && beatLines[0].includes('"t":')
-      && beatLines[0].includes('"id":424242')
-      && beatLines[0].includes('"width":100')
-      && !bareBadToken(beatLines[0]));
-
-    /* Toggling the gate off mid-run stops further output -- vpdbg and the
-     * heartbeat alike -- and back on resumes it. */
-    const beforeOff = dbgLines.length;
-    globalThis.VPDBG = false;
-    globalThis.vpdbg('offtag', { a: 1 });
-    globalThis.vpdbgBeat?.();
-    const offCount = dbgLines.length;
-    globalThis.VPDBG = true;
-    globalThis.vpdbg('ontag', { a: 1 });
-    check('toggling the gate off mid-run stops vpdbg and heartbeat output and back on resumes it',
-      offCount === beforeOff && dbgLines.length === offCount + 1);
-
-    globalThis.VPDBG = savedVPDBG;
-    if (realLocation === undefined) delete globalThis.location;
-    else globalThis.location = realLocation;
-    console.info = realInfo;
   }
 
   /* ------------------------------------------------------------------------
@@ -19612,6 +11215,9 @@ emit({ type: 'view.removed', id: 4 });
        bar is given a wide output for this half: the point here is the pill's
        lifecycle, and a strip that is already clipping would hide the very
        nodes the check is about. Clipping is part 3's question. */
+    out.previous = null;
+    out.workspace = 1;
+    sh.activeOutputForTest = 'DP-1';
     relayout(3840, 2160);
     const pillKeys = () => keysOf(out.workspacesEl).filter((key) => key !== 'overflow');
     /* The workspaces the strip speaks for: the pills it draws plus the ones a
@@ -19667,10 +11273,8 @@ emit({ type: 'view.removed', id: 4 });
       made.every((n) => buttonFor(out.workspacesEl, n) === undefined)
       && pillKeys().length === pillsBefore);
 
-    /* 3. The same strip where it cannot hold them all. Same rule as the
-       taskbar's: a window of pills and one carrier for the rest, and the pill
-       of the workspace on screen is never one of the ones left out. */
-    relayout();
+    /* 3. The same strip at a narrower width where it cannot hold them all. */
+    relayout(1280, 1080);
     const pillCarriers = carriersOf(out.workspacesEl);
     const pillCarrier = pillCarriers[0];
     check('a strip with more workspaces than room marks exactly one carrier',
@@ -19704,245 +11308,6 @@ emit({ type: 'view.removed', id: 4 });
       && currentPills().length === 1);
   }
 
-  /* Resize boundaries (t_fe7a491c): the MIN_WEIGHT clamp from both sides,
-   * the tree-generation guard on a divider drag, weight conservation across
-   * nested containers, keyboard resize stepping and clamping, and degenerate
-   * (zero/NaN/negative) weights never reaching a rect as NaN or negative.
-   * Pure shift cases run on bare nodes through resizeForTest; the drag and
-   * keyboard cases drive the real divider and the layout.resize command on a
-   * hand-shaped tiling tree, like the divider test above. Tiling only: the
-   * other modes have no shared-weight resize to pin. */
-  if (mode === 'tiling') {
-    const sh = globalThis.__shell;
-    const { shift, min } = sh.resizeForTest;
-    const approx = (x, y) => Math.abs(x - y) < 1e-9;
-    /* Both weights finite, at or above the floor, and summing to the total
-       they started with — the three things a flex-grow rect is made of. */
-    const sanePair = (a, b, total) => Number.isFinite(a) && Number.isFinite(b)
-      && a >= min - 1e-9 && b >= min - 1e-9 && approx(a + b, total);
-
-    {
-      let a = { weight: 1 };
-      let b = { weight: 1 };
-      check('resize: a huge grow clamps the giver at MIN_WEIGHT',
-        shift(a, b, 10) === true && approx(a.weight, 2 - min)
-        && approx(b.weight, min) && approx(a.weight + b.weight, 2));
-      check('resize: growing again at the clamp is a no-op that reports false',
-        shift(a, b, 10) === false && approx(a.weight, 2 - min)
-        && approx(b.weight, min));
-
-      a = { weight: 1 }; b = { weight: 1 };
-      check('resize: a huge shrink clamps the taker at MIN_WEIGHT',
-        shift(a, b, -10) === true && approx(a.weight, min)
-        && approx(b.weight, 2 - min));
-      check('resize: shrinking again at the clamp is a no-op that reports false',
-        shift(a, b, -10) === false && approx(a.weight, min)
-        && approx(b.weight, 2 - min));
-
-      /* A zero fraction asks for no movement: it must not even "repair" a
-       * below-floor weight into a layout change nobody requested. */
-      a = { weight: 0.01 }; b = { weight: 1.99 };
-      check('resize: a zero fraction changes nothing and reports false',
-        shift(a, b, 0) === false && a.weight === 0.01 && b.weight === 1.99);
-
-      /* Tiny totals: the floor is half the total there, so the ordinary
-       * clamp range would invert; both sides stay non-negative and the
-       * sum is kept. */
-      a = { weight: 0.01 }; b = { weight: 0.01 };
-      check('resize: a tiny total cannot be shifted past either side',
-        shift(a, b, 100) === false && a.weight > 0 && b.weight > 0
-        && approx(a.weight + b.weight, 0.02));
-    }
-
-    {
-      /* Zero, NaN, infinite and negative weights are not layout state: the
-       * session restore already refuses them (safeSessionWeight), so a shift
-       * that met one treats it as the default weight instead of spreading
-       * NaN or a negative flex-grow to its sibling. */
-      let a = { weight: 0 };
-      let b = { weight: 0 };
-      check('resize: two zero weights heal to the default total, not NaN',
-        shift(a, b, 0.5) === true && sanePair(a.weight, b.weight, 2));
-
-      a = { weight: 0 }; b = { weight: 1 };
-      check('resize: a zero weight beside a real one stays finite and positive',
-        shift(a, b, -0.5) === true && sanePair(a.weight, b.weight, 2));
-
-      a = { weight: Number.NaN }; b = { weight: 1 };
-      check('resize: a NaN weight heals instead of poisoning its sibling',
-        shift(a, b, 0.1) === true && sanePair(a.weight, b.weight, 2)
-        && approx(a.weight, 1.2));
-
-      a = { weight: Infinity }; b = { weight: 1 };
-      check('resize: an infinite weight heals instead of stranding its sibling',
-        shift(a, b, 0.1) === true && sanePair(a.weight, b.weight, 2));
-
-      a = { weight: -1 }; b = { weight: 1 };
-      check('resize: a negative weight heals instead of writing a negative rect',
-        shift(a, b, 0.1) === true && sanePair(a.weight, b.weight, 2)
-        && a.weight > 0 && b.weight > 0);
-
-      a = {}; b = {};
-      check('resize: missing weights still mean the default weight',
-        shift(a, b, 0.1) === true && approx(a.weight, 1.2)
-        && approx(b.weight, 0.8));
-    }
-
-    {
-      /* Conservation is per container: shifting inside a nested split keeps
-       * that split's total and leaves outer siblings alone, and shifting the
-       * nested split itself against a sibling keeps both totals. */
-      const innerA = { weight: 1 };
-      const innerB = { weight: 3 };
-      const inner = { weight: 2, children: [innerA, innerB] };
-      const sib = { weight: 2 };
-      const last = { weight: 1 };
-
-      shift(innerA, innerB, 10);
-      check('resize: clamping inside a nested container conserves its total',
-        approx(innerA.weight, 4 - min) && approx(innerB.weight, min)
-        && approx(innerA.weight + innerB.weight, 4));
-      check('resize: and leaves every outer sibling untouched',
-        inner.weight === 2 && sib.weight === 2 && last.weight === 1);
-
-      shift(inner, sib, -10);
-      check('resize: shifting a nested container against its sibling conserves both totals',
-        approx(inner.weight, min) && approx(sib.weight, 4 - min)
-        && approx(innerB.weight, min) && approx(innerA.weight + innerB.weight, 4)
-        && last.weight === 1);
-    }
-
-    {
-      const open = (id) => emit({ type: 'view.added', id, title: `r${id}`,
-        app_id: 'resize-boundary', output: 'DP-1', min_width: 0, min_height: 0,
-        floating: false, width: 800, height: 600 });
-      emit({ type: 'shell.command', command: 'workspace.switch', args: ['1'] });
-      emit({ type: 'shell.command', command: 'layout.mode', args: ['manual'] });
-      open(7741); open(7742); open(7743);
-      const wsId = sh.workspaceOfForTest(7741);
-      let root = sh.workspaces.get(wsId);
-      const leaf = (id, weight) => ({ type: 'leaf', id, weight });
-      root.dir = 'horizontal'; root.layout = 'split';
-      root.children = [leaf(7741, 1), leaf(7742, 1), leaf(7743, 1)];
-      emit({ type: 'view.focused', id: 7741 });
-
-      const area = () => sh.outputs.get(sh.activeOutput).windowsEl;
-      const fireWindow = (type, event) => {
-        for (const fn of windowListeners[type] ?? []) fn(event);
-      };
-      const dragDivider = (fromX, toX) => {
-        const divider = area().querySelector('.divider');
-        if (!divider) return false;
-        for (const fn of divider.listeners.mousedown ?? []) {
-          fn({ preventDefault() {}, stopPropagation() {},
-            currentTarget: divider, clientX: fromX, clientY: 100 });
-        }
-        fireWindow('mousemove', { clientX: toX, clientY: 100 });
-        return true;
-      };
-      const endDrag = () => fireWindow('mouseup', {});
-
-      check('resize: a divider is drawn for the hand-shaped tree',
-        area().querySelector('.divider') !== null);
-      /* A live drag first: without it the guard assertions below would pass
-       * on a divider that never worked at all. */
-      dragDivider(100, 160);
-      check('resize: a live divider drag moves weight between its two windows',
-        root.children[0].weight > 1 && root.children[1].weight < 1
-        && approx(root.children[0].weight + root.children[1].weight, 2)
-        && root.children[2].weight === 1);
-
-      /* Closing a window mid-drag changes the tree's shape, which bumps the
-       * generation the drag captured: the next move must stop the drag
-       * instead of shifting weight between nodes that have moved. */
-      emit({ type: 'view.removed', id: 7743 });
-      root = sh.workspaces.get(wsId);
-      const [afterCloseA, afterCloseB] = root.children.map((c) => c.weight);
-      fireWindow('mousemove', { clientX: 600, clientY: 100 });
-      check('resize: a stale drag stops when the tree changes shape mid-drag',
-        root.children.length === 2
-        && root.children[0].weight === afterCloseA
-        && root.children[1].weight === afterCloseB);
-      fireWindow('mousemove', { clientX: 900, clientY: 100 });
-      check('resize: and stays stopped on later moves',
-        root.children[0].weight === afterCloseA
-        && root.children[1].weight === afterCloseB);
-      endDrag();
-
-      /* The guard is per-drag, not per-divider: a fresh drag on the rebuilt
-       * tree works again. */
-      dragDivider(100, 300);
-      check('resize: a new drag after the shape change works again',
-        root.children[0].weight !== afterCloseA
-        && approx(root.children[0].weight + root.children[1].weight, 2));
-      endDrag();
-
-      /* Keyboard resize: one press is one step of the pair's total, repeated
-       * presses clamp at MIN_WEIGHT on whichever side gives, and a step past
-       * the clamp reports nothing to relayout. */
-      root.children = [leaf(7741, 1), leaf(7742, 1)];
-      root.dir = 'horizontal'; root.layout = 'split';
-      const pair = () => root.children.map((c) => c.weight);
-      const resizeKey = (dir) => emit({ type: 'shell.command',
-        command: 'layout.resize', args: [dir] });
-      const press = (dir, times) => { for (let i = 0; i < times; i++) resizeKey(dir); };
-
-      emit({ type: 'view.focused', id: 7741 });
-      resizeKey('right');
-      check('resize: one keyboard step grows the focused window by a step',
-        approx(pair()[0], 1.1) && approx(pair()[1], 0.9));
-      resizeKey('left');
-      check('resize: the opposite step gives the weight back',
-        approx(pair()[0], 1) && approx(pair()[1], 1));
-
-      press('right', 30);
-      check('resize: repeated steps clamp at MIN_WEIGHT for the sibling',
-        approx(pair()[0], 2 - min) && approx(pair()[1], min));
-      const clampedPair = pair();
-      resizeKey('right');
-      check('resize: a step past the clamp changes nothing',
-        pair()[0] === clampedPair[0] && pair()[1] === clampedPair[1]);
-
-      press('left', 40);
-      check('resize: repeated steps the other way clamp at MIN_WEIGHT',
-        approx(pair()[0], min) && approx(pair()[1], 2 - min));
-
-      /* The last child has no neighbour after it, so it trades with the one
-       * before: right grows it, left shrinks it, clamped the same way. */
-      root.children = [leaf(7741, 1), leaf(7742, 1)];
-      emit({ type: 'view.focused', id: 7742 });
-      resizeKey('right');
-      check('resize: the last window grows against the one before it',
-        approx(pair()[0], 0.9) && approx(pair()[1], 1.1));
-      press('left', 30);
-      check('resize: and clamps at MIN_WEIGHT from the last seat',
-        approx(pair()[0], 2 - min) && approx(pair()[1], min));
-
-      /* Vertical runs on the vertical ancestor the same way. */
-      root.children = [leaf(7741, 1), leaf(7742, 1)];
-      root.dir = 'vertical';
-      emit({ type: 'view.focused', id: 7741 });
-      resizeKey('down');
-      check('resize: down grows against a vertical split',
-        approx(pair()[0], 1.1) && approx(pair()[1], 0.9));
-      resizeKey('up');
-      check('resize: up gives it back',
-        approx(pair()[0], 1) && approx(pair()[1], 1));
-      root.dir = 'horizontal';
-
-      /* A lone window has no pair to trade with: resize is a no-op, not a
-       * throw or a weight written nowhere. */
-      root.children = [leaf(7741, 1)];
-      resizeKey('right');
-      check('resize: a lone window has no neighbour and does not move',
-        pair()[0] === 1);
-      root.children = [leaf(7741, 1), leaf(7742, 1)];
-
-      emit({ type: 'view.removed', id: 7741 });
-      emit({ type: 'view.removed', id: 7742 });
-      emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-    }
-  }
 /* --- wallpaper: per-output sync, source selection, codec fallback,
  *     and empty re-application (t_f4b4ab54) -------------------------------
  *
@@ -20174,6 +11539,86 @@ emit({ type: 'view.removed', id: 4 });
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
+  /* Scrolling-only layout policy and column drag listener hygiene. */
+  {
+    const sh = globalThis.__shell;
+    emit({ type: 'config', layout: 'tiling', rules: HARNESS_RULES,
+      workspaces: [{ workspace: 47, layout: 'tiling' }] });
+    check('config asking for tiling defaults to the scrolling layout',
+      sh.layoutMode === 'scrolling');
+    check('a workspace rule naming tiling resolves to scrolling',
+      sh.workspacePolicyForTest.layout(47) === 'scrolling');
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES, workspaces: [] });
+
+    emit({ type: 'shell.command', command: 'workspace.switch', args: ['47'] });
+    for (const id of [4701, 4702, 4703]) {
+      emit({ type: 'view.added', id, title: `cd${id}`, app_id: 'col-drag-test',
+        output: 'DP-1', min_width: 0, min_height: 0, floating: false,
+        width: 800, height: 600 });
+    }
+    emit({ type: 'view.focused', id: 4701 });
+    const out = sh.outputs.get('DP-1');
+    const colWidth = (idx) => sh.workspaces.get(47).children[idx].width;
+    const dividerOf = () => {
+      const strip = out.windowsEl.querySelector('.strip');
+      return [...strip.children].find((el) => el.classList.contains('divider'));
+    };
+
+    /* Mouseup end: listeners removed and dragging class dropped on rebuild. */
+    const baseMove = (windowListeners.mousemove ?? []).length;
+    const baseUp = (windowListeners.mouseup ?? []).length;
+    const baseBlur = (windowListeners.blur ?? []).length;
+    let div = dividerOf();
+    check('scrolling strip draws column dividers', div !== undefined);
+    const w0 = colWidth(0);
+    for (const fn of div.listeners.mousedown ?? []) {
+      fn({ preventDefault() {}, stopPropagation() {}, currentTarget: div,
+        clientX: 200, clientY: 100 });
+    }
+    check('a column drag registers move, up, and blur listeners together',
+      (windowListeners.mousemove ?? []).length === baseMove + 1
+      && (windowListeners.mouseup ?? []).length === baseUp + 1
+      && (windowListeners.blur ?? []).length === baseBlur + 1);
+    for (const fn of windowListeners.mousemove ?? []) fn({ clientX: 260, clientY: 100 });
+    check('dragging a column divider widens only the column on its left',
+      colWidth(0) > w0);
+    /* The relayout above built a fresh strip; a further move must keep working
+       without touching the detached strip from mousedown. */
+    const wAfterFirst = colWidth(0);
+    for (const fn of windowListeners.mousemove ?? []) fn({ clientX: 300, clientY: 100 });
+    check('a drag continues across strip rebuilds',
+      colWidth(0) > wAfterFirst);
+    for (const fn of [...(windowListeners.mouseup ?? [])]) fn({});
+    check('mouseup removes every column-drag listener',
+      (windowListeners.mousemove ?? []).length === baseMove
+      && (windowListeners.mouseup ?? []).length === baseUp
+      && (windowListeners.blur ?? []).length === baseBlur);
+    check('no rebuilt strip is left in the dragging state',
+      !out.windowsEl.querySelector('.strip').classList.contains('dragging'));
+
+    /* Blur end: losing window focus mid-drag releases every listener. */
+    div = dividerOf();
+    const wBlurStart = colWidth(0);
+    for (const fn of div.listeners.mousedown ?? []) {
+      fn({ preventDefault() {}, stopPropagation() {}, currentTarget: div,
+        clientX: 400, clientY: 100 });
+    }
+    for (const fn of windowListeners.mousemove ?? []) fn({ clientX: 460, clientY: 100 });
+    const wAtBlur = colWidth(0);
+    for (const fn of [...(windowListeners.blur ?? [])]) fn({});
+    check('window blur ends the drag and removes all of its listeners',
+      wAtBlur > wBlurStart
+      && (windowListeners.mousemove ?? []).length === baseMove
+      && (windowListeners.mouseup ?? []).length === baseUp
+      && (windowListeners.blur ?? []).length === baseBlur);
+    for (const fn of windowListeners.mousemove ?? []) fn({ clientX: 900, clientY: 100 });
+    check('mouse movement after blur no longer changes the column width',
+      colWidth(0) === wAtBlur);
+
+    for (const id of [4701, 4702, 4703]) emit({ type: 'view.removed', id });
+    emit({ type: 'config', layout: mode, rules: HARNESS_RULES, workspaces: [] });
+  }
+
   check('teardown clean', process.exitCode !== 1);
   /* Exit rather than fall off the end. The shell installs a one-second interval
    * to redraw its bar, which keeps the event loop alive for ever — so without
@@ -20183,7 +11628,7 @@ emit({ type: 'view.removed', id: 4 });
 })();
 
 /* === t_6ba3ab16: state clamping, idempotent events, output prune/recreate, no-bridge fallback === */
-if (mode === 'tiling') {
+{
   const sh = globalThis.__shell;
 
   /* 1. snapI32 at the i32 edges, past them, and on non-finite input. */
@@ -20407,121 +11852,16 @@ if (mode === 'tiling') {
       !threw && warns >= 1);
   }
 
-  /* 7. Radio snapshots are sanitised like every other list: a non-array
-     *    `access_points`/`devices` refuses the message (the picker keeps the
-     *    last good snapshot instead of throwing mid-render), each row's fields
-     *    are clamped/typed so a bad strength paints a real bar rather than
-     *    'undefined', and a row with no name/address to act on is dropped. */
+  /* 7. `player` on an mpris.update is one player object (or absent), never an
+     *    array of players — `typeof [] === 'object'` would let a list slip
+     *    through a bare type check. */
   {
     const sanitize = sh.sanitizeInboundForTest;
-    const baseNet = { type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [] };
-    check('network.update with a non-array access_points is refused',
-      sanitize({ ...baseNet, access_points: 42 }) === null
-      && sanitize({ ...baseNet, access_points: 'junk' }) === null);
-    check('network.update rows are kept only with a string ssid, strength clamped 0-100',
-      (() => {
-        const clean = sanitize({ ...baseNet, access_points: [
-          { ssid: 'good', strength: 88, security: 'wpa2', known: true, active: true },
-          null, 'str', { strength: 50 }, { ssid: 'over', strength: 500 },
-          { ssid: 'under', strength: -50 }, { ssid: 'bad', strength: 'hi' },
-          { ssid: 'nan', strength: NaN },
-        ] });
-        return clean && clean.access_points.length === 5
-          && clean.access_points.map((p) => p.ssid).join(',') === 'good,over,under,bad,nan'
-          && clean.access_points[0].strength === 88
-          && clean.access_points[1].strength === 100
-          && clean.access_points[2].strength === 0
-          && clean.access_points[3].strength === 0
-          && clean.access_points[4].strength === 0;
-      })());
-    check('network row text fields are typed, not painted verbatim',
-      (() => {
-        const clean = sanitize({ ...baseNet, access_points: [
-          { ssid: 'x', strength: 10, security: 42, known: 'yes', active: 1 },
-        ] });
-        const row = clean?.access_points?.[0];
-        return row && row.security === '' && row.known === false
-          && row.active === false;
-      })());
-    /* The live path: a refused snapshot leaves the last good one in place, and
-       a clamped one renders rows whose bars/labels are real text. */
-    emit({ ...baseNet, access_points: [
-      { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-    ] });
-    const quietNet = (fn) => {
-      const errors = []; const warnings = [];
-      const realError = console.error; const realWarn = console.warn;
-      console.error = (...a) => errors.push(a.join(' '));
-      console.warn = (...a) => warnings.push(a.join(' '));
-      try { fn(); } finally { console.error = realError; console.warn = realWarn; }
-      return { errors, warnings };
-    };
-    const refused = quietNet(() => emit({ ...baseNet, access_points: 42 }));
-    check('a refused network.update keeps the last snapshot and never throws in the handler',
-      sh.networkStateForTest?.access_points?.[0]?.ssid === 'kitchen'
-      && refused.errors.length === 0
-      && refused.warnings.some((l) => l.includes('network.update')));
-    emit({ ...baseNet, access_points: [{ ssid: 'wobbly', strength: 'hi' }] });
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    const netDialog = globalThis.__shell.networkEl.children[0];
-    const wobblyLabel = netDialog?.children[1]?.children[0]?.children[0]?.children[1]?.textContent;
-    check('a network row with a bad strength still draws its name and a bar',
-      wobblyLabel === 'wobbly');
-    emit({ type: 'shell.command', command: 'network', args: [] });
-
-    const baseBt = { type: 'bluetooth.update', available: true, powered: true,
-      devices: [] };
-    check('bluetooth.update with a non-array devices is refused',
-      sanitize({ ...baseBt, devices: 42 }) === null
-      && sanitize({ ...baseBt, devices: 'junk' }) === null);
-    check('bluetooth rows are kept only with a string address, rssi clamped to i16',
-      (() => {
-        const clean = sanitize({ ...baseBt, devices: [
-          { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', icon: 'input-mouse',
-            paired: true, trusted: true, connected: true, rssi: -74 },
-          null, 'str', { name: 'no-address' },
-          { address: 'AA:BB:CC:DD:EE:02', rssi: 99999 },
-          { address: 'AA:BB:CC:DD:EE:03', rssi: NaN },
-          { address: 'AA:BB:CC:DD:EE:04', rssi: 'loud' },
-        ] });
-        return clean && clean.devices.length === 4
-          && clean.devices.map((d) => d.address).join(',').includes('EE:01')
-          && clean.devices[0].rssi === -74
-          && clean.devices[1].rssi === 32767
-          && !('rssi' in clean.devices[2]) && !('rssi' in clean.devices[3]);
-      })());
-    check('bluetooth row text/flag fields are typed, not painted verbatim',
-      (() => {
-        const clean = sanitize({ ...baseBt, devices: [
-          { address: 'AA:BB:CC:DD:EE:09', name: 42, icon: {}, paired: 'yes',
-            trusted: 1, connected: 1 },
-        ] });
-        const row = clean?.devices?.[0];
-        return row && row.name === '' && row.icon === ''
-          && row.paired === false && row.trusted === false && row.connected === false;
-      })());
-    emit({ ...baseBt, devices: [
-      { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', paired: true, connected: true },
-    ] });
-    const refusedBt = quietNet(() => emit({ ...baseBt, devices: 42 }));
-    check('a refused bluetooth.update keeps the last snapshot and never throws in the handler',
-      sh.bluetoothStateForTest?.devices?.[0]?.address === 'AA:BB:CC:DD:EE:01'
-      && refusedBt.errors.length === 0
-      && refusedBt.warnings.some((l) => l.includes('bluetooth.update')));
-    emit({ ...baseBt, devices: [
-      { address: 'AA:BB:CC:DD:EE:07', name: '', rssi: 99999 },
-      { address: 'AA:BB:CC:DD:EE:08', name: 'quiet', rssi: NaN },
-    ] });
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    const btDialog = globalThis.__shell.bluetoothEl.children[0];
-    const btRows = btDialog?.children[1]?.children ?? [];
-    check('bluetooth rows draw address fallback and a clamped/absent rssi, never NaN dBm',
-      btRows.length === 2
-      && btRows[0].children[1].textContent === 'AA:BB:CC:DD:EE:07'
-      && btRows[0].children[2].textContent === '32767 dBm'
-      && btRows[1].children[2].textContent === '');
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
+    check('mpris.update rejects an array player but accepts an object or none',
+      sanitize({ type: 'mpris.update', player: [] }) === null
+      && sanitize({ type: 'mpris.update', player: [{}] }) === null
+      && sanitize({ type: 'mpris.update', player: null }) !== null
+      && sanitize({ type: 'mpris.update', player: { id: 'mpv' } })?.player?.id === 'mpv');
   }
 
   /* 8. A notification is validated at ingestion. `urgency` past critical

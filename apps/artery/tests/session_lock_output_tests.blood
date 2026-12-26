@@ -1,0 +1,240 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Regression tests for multi-output ext_session_lock placement (GPU + CPU framebuffer)
+/// and lock-keybinding security cleanup (screencopy/data-control/portals).
+namespace artery.tests
+
+priv fn mk_lock_test_runtime(
+    fb_w: u32,
+    fb_h: u32,
+) -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-lock-placement",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: fb_w,
+        fb_height: fb_h,
+    }
+}
+
+priv fn destroy_lock_test_runtime(
+    move rt: artery.runtime.ArteryRuntime,
+) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn add_lock_test_output(
+    mut rt: artery.runtime.ArteryRuntime,
+    id: u64,
+    name: str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    let o = vein.desktop.Output.new(id, name, "Artery", "Test", "1", 500i32, 300i32, w, h, 60000i32)
+    o.x = x
+    o.y = y
+    o.usable_rect = vein.desktop.Rect.new(x, y, w, h)
+    rt.space.add_output(move o)
+}
+
+priv fn add_lock_test_surface(
+    mut rt: artery.runtime.ArteryRuntime,
+    surf_id: u64,
+    output_id: u64,
+    w: u32,
+    h: u32,
+) {
+    rt.handlers.session_lock.surfaces.push(vein.handlers.LockSurfaceState {
+        obj_id: surf_id + 100000u64,
+        lock_obj_id: 9001u64,
+        client_id: 1u64,
+        surface_id: surf_id,
+        output_id,
+        last_serial: 1u32,
+        acked: true,
+        has_buffer: true,
+        width: w,
+        height: h,
+        acked_width: w,
+        acked_height: h,
+        stale: false,
+    })
+}
+
+priv fn fb_pixel_bgr(rt: artery.runtime.ArteryRuntime, x: i32, y: i32) -> (u8, u8, u8) {
+    let off = (y.to_u64() * rt.fb_width.to_u64() + x.to_u64()) * 4u64
+    (rt.framebuffer[off], rt.framebuffer[off + 1u64], rt.framebuffer[off + 2u64])
+}
+
+test "drm lock frame matches lock surface against drm slot output_id after hotplug" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys,
+        std.sys.SystemEnv, std.sys.SystemFs
+    } {
+        let rt = mk_lock_test_runtime(1824u32, 768u32)?
+        let state = new_test_state()
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 1u32, crtc_id: 1u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 800u32, height: 600u32, refresh_mhz: 60000i32,
+            name: "DP-1", output_id: 41u64,
+        })
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 2u32, crtc_id: 2u32, mode_idx: 0u32,
+            x: 800u32, y: 0u32, width: 1024u32, height: 768u32, refresh_mhz: 60000i32,
+            name: "DP-2", output_id: 97u64,
+        })
+        rt.handlers.session_lock.locked = true
+        rt.handlers.session_lock.builtin_locked = false
+        assert rt.handlers.session_lock.is_external_locked()
+
+        // Only monitor 2 (slot 1, hotplug-assigned output_id=97 != oi+1=2) has a lock surface yet.
+        add_lock_test_surface(mut rt, 501u64, 97u64, 1024u32, 768u32)
+        rt.single_pixel_surfaces.insert(501u64, (255u8, 0u8, 0u8, 255u8))
+
+        let f0 = rt.build_drm_output_frame(state, 0u64, 0i32, 0i32, 800i32, 600i32, false, true, false)
+        assert f0.output_id == 41u64
+        assert f0.elements.is_empty()
+
+        let f1 = rt.build_drm_output_frame(state, 1u64, 800i32, 0i32, 1024i32, 768i32, false, true, false)
+        assert f1.output_id == 97u64
+        assert f1.elements.len() == 1u64
+
+        // Monitor 1's own lock surface draws on slot 0 without leaking onto slot 1.
+        add_lock_test_surface(mut rt, 502u64, 41u64, 800u32, 600u32)
+        rt.single_pixel_surfaces.insert(502u64, (0u8, 255u8, 0u8, 255u8))
+        let f0b = rt.build_drm_output_frame(state, 0u64, 0i32, 0i32, 800i32, 600i32, false, true, false)
+        let f1b = rt.build_drm_output_frame(state, 1u64, 800i32, 0i32, 1024i32, 768i32, false, true, false)
+        assert f0b.elements.len() == 1u64
+        assert f1b.elements.len() == 1u64
+
+        destroy_lock_test_runtime(move rt)
+    }
+}
+
+test "composite_framebuffer places lock surfaces per output and renders single-pixel and SHM" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys,
+        std.sys.SystemEnv, std.sys.SystemFs
+    } {
+        let rt = mk_lock_test_runtime(1824u32, 768u32)?
+        let state = new_test_state()
+        add_lock_test_output(mut rt, 10u64, "DP-1", 0i32, 0i32, 800i32, 600i32)
+        add_lock_test_output(mut rt, 20u64, "DP-2", 800i32, 0i32, 1024i32, 768i32)
+        rt.handlers.session_lock.locked = true
+        rt.handlers.session_lock.builtin_locked = false
+        assert rt.handlers.session_lock.is_external_locked()
+
+        // Single-pixel lock buffer on output 20 only: must paint at (800,0), never (0,0).
+        add_lock_test_surface(mut rt, 601u64, 20u64, 1024u32, 768u32)
+        rt.single_pixel_surfaces.insert(601u64, (240u8, 20u8, 10u8, 255u8))
+        rt.composite_framebuffer(state, false)
+        let (b2, g2, r2) = fb_pixel_bgr(rt, 900i32, 100i32)
+        assert r2 > 230u8 && g2 < 30u8 && b2 < 20u8
+        let (b1, g1, r1) = fb_pixel_bgr(rt, 10i32, 10i32)
+        assert b1 == 0u8 && g1 == 0u8 && r1 == 0u8
+
+        // SHM lock buffer (200x200) for output 20: must land at its output origin (800,0), not (0,0).
+        rt.handlers.session_lock.surfaces = []
+        rt.single_pixel_surfaces.clear()
+        add_lock_test_surface(mut rt, 602u64, 20u64, 200u32, 200u32)
+        let shPixels: u64 = 200u64 * 200u64 * 4u64
+        let spix = std.Vec.filled(shPixels, 0u8)
+        let pi: u64 = 0
+        while pi + 3 < shPixels {
+            spix[pi] = 255u8
+            spix[pi + 3u64] = 255u8
+            pi += 4
+        }
+        rt.surface_pixels.push(artery.runtime.ShmSurfacePixels {
+            surface_id: 602u64, width: 200u32, height: 200u32, stride: 800u32, format: 1u32,
+            pixels: move spix,
+        })
+        rt.composite_framebuffer(state, false)
+        let (sb2, sg2, sr2) = fb_pixel_bgr(rt, 810i32, 10i32)
+        assert sb2 > 240u8 && sr2 < 15u8
+        let (sb1, sg1, sr1) = fb_pixel_bgr(rt, 10i32, 10i32)
+        assert sb1 == 0u8 && sg1 == 0u8 && sr1 == 0u8
+
+        // Unknown output id on multi-output layout stays fail-closed black rather than blitting at (0,0).
+        rt.surface_pixels.clear()
+        rt.handlers.session_lock.surfaces = []
+        add_lock_test_surface(mut rt, 603u64, 999u64, 200u32, 200u32)
+        rt.single_pixel_surfaces.insert(603u64, (0u8, 255u8, 0u8, 255u8))
+        rt.composite_framebuffer(state, false)
+        let (ub, ug, ur) = fb_pixel_bgr(rt, 10i32, 10i32)
+        assert ub == 0u8 && ug == 0u8 && ur == 0u8
+
+        destroy_lock_test_runtime(move rt)
+    }
+}
+
+test "Lock and LockBlank keybindings reap lock state and unlock restores data-control" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys,
+        std.sys.SystemEnv, std.sys.SystemFs
+    } {
+        let rt = mk_lock_test_runtime(1920u32, 1080u32)?
+        let state = new_test_state()
+        state.input.bindings.push(artery.input.binding.Binding {
+            modifiers: 0u32, keysym: "l", action: .Lock,
+        })
+        state.input.bindings.push(artery.input.binding.Binding {
+            modifiers: 0u32, keysym: "k", action: .LockBlank,
+        })
+
+        // Seed active data-control device and unlocked portal flags.
+        rt.handlers.selection.wlr_control_devices.push(7777u64)
+        assert !rt.dbus_state.rd_portal.locked
+        assert !rt.dbus_state.input_capture.locked
+        assert !rt.last_portals_locked
+
+        rt.dbus_state.pending_injected_inputs.push(.KeyboardKeycode { keycode: 38u32, pressed: true })
+        rt.dispatch_injected_portal_inputs(mut state, 5000u64)
+
+        assert state.lock_power.locked
+        assert rt.handlers.selection.session_locked
+        assert rt.handlers.selection.wlr_control_devices.is_empty()
+        assert rt.dbus_state.rd_portal.locked
+        assert rt.dbus_state.input_capture.locked
+        assert rt.last_portals_locked
+
+        // Built-in unlock clears selection lock on next Wayland housekeeping pass.
+        state.lock_power.unlock()
+        rt.handlers.session_lock.unlock_from_builtin()
+        assert !state.lock_power.locked
+        rt.dispatch_wayland_events(mut state, 6_000_000_000u64)
+        assert !rt.handlers.selection.session_locked
+
+        // LockBlank performs the same security cleanup and blanks outputs.
+        rt.handlers.selection.wlr_control_devices.push(8888u64)
+        rt.dbus_state.rd_portal.locked = false
+        rt.dbus_state.input_capture.locked = false
+        rt.last_portals_locked = false
+
+        rt.dbus_state.pending_injected_inputs.push(.KeyboardKeycode { keycode: 37u32, pressed: true })
+        rt.dispatch_injected_portal_inputs(mut state, 7000u64)
+
+        assert state.lock_power.locked
+        assert state.lock_power.outputs_blanked
+        assert rt.handlers.selection.session_locked
+        assert rt.handlers.selection.wlr_control_devices.is_empty()
+        assert rt.dbus_state.rd_portal.locked
+        assert rt.dbus_state.input_capture.locked
+        assert rt.last_portals_locked
+
+        destroy_lock_test_runtime(move rt)
+    }
+}
