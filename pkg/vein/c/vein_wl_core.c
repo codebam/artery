@@ -496,15 +496,17 @@ static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res
             for (uint32_t i = 0; i < MAX_COLOR_CREATORS; i++) {
                 if (!d->color_creators[i].in_use) { free_idx = (int)i; break; }
             }
-            if (free_idx >= 0) {
-                VeinColorCreatorSlot *cr = &d->color_creators[free_idx];
-                memset(cr, 0, sizeof(*cr));
-                cr->in_use = 1u;
-                cr->obj_id = ev->new_obj_id;
-                cr->min_lum_0001 = 2000u;
-                cr->max_lum = 1000u;
-                cr->ref_white = 203u;
+            if (free_idx < 0) {
+                wl_client_post_no_memory(wl_resource_get_client(res));
+                return 1;
             }
+            VeinColorCreatorSlot *cr = &d->color_creators[free_idx];
+            memset(cr, 0, sizeof(*cr));
+            cr->in_use = 1u;
+            cr->obj_id = ev->new_obj_id;
+            cr->min_lum_0001 = 2000u;
+            cr->max_lum = 1000u;
+            cr->ref_white = 203u;
             return 0;
         }
         if ((opcode == 6u || opcode == 8u) && ev->new_obj_id != 0u) { // create_windows_scrgb / bt2100
@@ -560,6 +562,14 @@ static int color_sync_dispatch(DispSlot *d, ObjSlot *os, struct wl_resource *res
         }
         VeinColorCreatorSlot *cr = color_find_creator(d, ev->obj_id);
         if (!cr) return 0;
+        if ((opcode == 1u || opcode == 3u) && ev->arg_count < 1u) {
+            wl_client_post_implementation_error(wl_resource_get_client(res), "missing required argument");
+            return 1;
+        }
+        if (opcode == 5u && ev->arg_count < 3u) {
+            wl_client_post_implementation_error(wl_resource_get_client(res), "missing required argument");
+            return 1;
+        }
         if (opcode == 1u) { // set_tf_named(tf)
             if (cr->has_tf) {
                 wl_resource_post_error(res, 1u, "tf already set");
@@ -1089,13 +1099,16 @@ static bool vein_global_filter(const struct wl_client *client, const struct wl_g
     }
     const GlobalSlot *gs = (const GlobalSlot *)p;
     if (!gs->in_use) return false;
-    uint32_t caps = VEIN_CLIENT_CAP_DEFAULT;
+    uint32_t caps = 0u;
+    bool registered = false;
     for (uint32_t i = 0; i < MAX_CLIENTS; i++) {
         if (g_clients[i].in_use && g_clients[i].wl == client) {
             caps = g_clients[i].cap_mask;
+            registered = true;
             break;
         }
     }
+    if (!registered) return false;
     if ((caps & gs->required_caps) != gs->required_caps) return false;
     if ((caps & gs->forbidden_caps) != 0u) return false;
     return true;
@@ -1222,6 +1235,11 @@ static void on_global_bind(struct wl_client *client, void *data, uint32_t versio
                 client, vein_wl_ifaces[VEIN_IFACE_ext_foreign_toplevel_handle_v1].iface, 1, 0);
             if (!h) continue;
             uint64_t h_oid = alloc_obj_slot(gs->disp_idx, cid, VEIN_IFACE_ext_foreign_toplevel_handle_v1, h);
+            if (h_oid == 0u) {
+                wl_resource_destroy(h);
+                wl_client_post_no_memory(client);
+                break;
+            }
             ObjSlot *hos = get_obj(h_oid);
             if (hos) hos->window_id = disp->snaps[si].win_id;
             wl_resource_post_event(res, 0u, h); // toplevel
@@ -1273,6 +1291,11 @@ uint64_t vein_wl_display_create(void) {
             g_disps[i].dmabuf_num_formats = 0;
             g_disps[i].dmabuf_linear_count = 0;
             g_disps[i].color_next_id = 3u;
+            g_disps[i].out_w = 0;
+            g_disps[i].out_h = 0;
+            g_disps[i].out_refresh_mhz = 0;
+            memset(g_disps[i].outputs, 0, sizeof(g_disps[i].outputs));
+            memset(g_disps[i].snaps, 0, sizeof(g_disps[i].snaps));
             memset(g_disps[i].color_creators, 0, sizeof(g_disps[i].color_creators));
             memset(g_disps[i].color_descs, 0, sizeof(g_disps[i].color_descs));
             g_disps[i].client_created_listener.notify = on_client_created;
@@ -1324,11 +1347,18 @@ void vein_wl_display_destroy(uint64_t disp_id) {
     d->dmabuf_num_formats = 0;
     d->dmabuf_linear_count = 0;
     memset(d->outputs, 0, sizeof(d->outputs));
+    memset(d->snaps, 0, sizeof(d->snaps));
+    memset(d->color_creators, 0, sizeof(d->color_creators));
+    memset(d->color_descs, 0, sizeof(d->color_descs));
+    d->out_w = 0;
+    d->out_h = 0;
+    d->out_refresh_mhz = 0;
     d->wl = NULL;
     d->loop = NULL;
     d->destroying = 0;
     d->in_use = 0;
     d->gen++;
+    if (d->gen == 0) d->gen = 1;
 }
 
 int32_t vein_wl_display_add_socket(uint64_t disp_id, const char *name) {
@@ -1362,7 +1392,10 @@ uint64_t vein_wl_client_create_fd(uint64_t disp_id, int32_t fd, uint32_t cap_mas
     struct wl_client *wl = wl_client_create(d->wl, fd);
     if (!wl) return 0;
     ClientSlot *cs = find_or_register_client(disp_idx, wl);
-    if (!cs) return 0;
+    if (!cs) {
+        wl_client_destroy(wl);
+        return 0;
+    }
     cs->cap_mask = cap_mask;
     return make_handle(cs->gen, (uint32_t)(cs - g_clients));
 }
