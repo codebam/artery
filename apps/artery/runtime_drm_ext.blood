@@ -115,19 +115,21 @@ pub fn poll_drm_hotplug(
             let out_y: i32 = 0i32
             let out_scale: f64 = 1.0
             let out_tr: u32 = 0u32
+            let eff_w: u32 = width
+            let eff_h: u32 = height
+            let eff_r: u32 = refresh_mhz
             if state.outputs.find_index(oname) is .Some(existing_idx) {
                 let kept = state.outputs.list[existing_idx].clone()
-                if width > 0u32 && height > 0u32 {
-                    kept.width = width
-                    kept.height = height
-                    kept.refresh_mhz = refresh_mhz
-                }
+                // Preserve user-configured mode (width/height/refresh_mhz) on surviving outputs.
                 kept.hdr_capable = c.has_hdr_metadata
                 kept.vrr_capable = c.vrr_capable
                 out_x = kept.x
                 out_y = kept.y
                 out_scale = kept.scale
                 out_tr = transform_str_to_u32(kept.transform)
+                eff_w = kept.width
+                eff_h = kept.height
+                eff_r = kept.refresh_mhz
                 next_list.push(move kept)
             } else {
                 added += 1u64
@@ -145,8 +147,26 @@ pub fn poll_drm_hotplug(
                     hdr_capable: c.has_hdr_metadata,
                     vrr_capable: c.vrr_capable,
                 }
-                next_x += width.to_i32()
+                // Advance by logical width (accounting for scale and transform), not physical width.
+                let sc = if out_scale > 0.0 && !out_scale.is_nan() { out_scale } else { 1.0 }
+                let swaps = out_tr == 1u32 || out_tr == 3u32 || out_tr == 5u32 || out_tr == 7u32
+                let raw_lw = if swaps { height } else { width }
+                let logical_w = (raw_lw.to_f64() / sc).round().to_i32()
+                next_x += std.num.max(1i32, logical_w)
                 next_list.push(move info)
+            }
+            let phys_w_mm = if c.physical_w_mm > 0u32 { c.physical_w_mm.to_i32() } else { 597i32 }
+            let phys_h_mm = if c.physical_h_mm > 0u32 { c.physical_h_mm.to_i32() } else { 336i32 }
+            let r_mhz = if eff_r > 0u32 { eff_r.to_i32() } else { 60000i32 }
+            // Preserve the full enumerated mode list rather than collapsing to a single mode.
+            let space_modes: Vec<vein.desktop.Mode> = []
+            for mi in 0..modes.len() {
+                let m = modes[mi]
+                let mr = if m.refresh_mhz > 0u32 { m.refresh_mhz.to_i32() } else { 60000i32 }
+                space_modes.push(vein.desktop.Mode.new(m.width.to_i32(), m.height.to_i32(), mr, m.preferred))
+            }
+            if space_modes.is_empty() {
+                space_modes.push(vein.desktop.Mode.new(eff_w.to_i32(), eff_h.to_i32(), r_mhz, true))
             }
             // Keep rt.space.outputs synchronized with hotplugged/updated monitors.
             let found_sp = for soi in 0..rt.space.outputs.len() {
@@ -155,12 +175,21 @@ pub fn poll_drm_hotplug(
                     so.x = out_x
                     so.y = out_y
                     so.transform = out_tr
+                    so.physical_w_mm = phys_w_mm
+                    so.physical_h_mm = phys_h_mm
                     let int_sc = std.num.max(1i32, out_scale.round().to_i32())
                     so.scale = int_sc
                     so.fractional_scale_120 = std.num.max(120u32, (out_scale * 120.0).round().to_u32())
-                    let r_mhz = if refresh_mhz > 0u32 { refresh_mhz.to_i32() } else { 60000i32 }
-                    so.modes = [vein.desktop.Mode.new(width.to_i32(), height.to_i32(), r_mhz, true)]
+                    so.modes = space_modes.clone()
                     so.current_mode = 0u64
+                    for mi in 0..so.modes.len() {
+                        let sm = so.modes[mi]
+                        if sm.width == eff_w.to_i32() && sm.height == eff_h.to_i32() && sm.refresh_mhz == r_mhz {
+                            so.current_mode = mi
+                            break
+                        }
+                    }
+                    so.usable_rect = so.logical_rect()
                     vein.VeinSys.wl_set_output_scale(rt.display.handle, so.id, int_sc)
                     if c.crtc_id != 0u32 {
                         let gsz = d.get_gamma_size(c.crtc_id)
@@ -177,13 +206,22 @@ pub fn poll_drm_hotplug(
             }
             if !found_sp {
                 max_oid += 1u64
-                let r_mhz = if refresh_mhz > 0u32 { refresh_mhz.to_i32() } else { 60000i32 }
                 let so = vein.desktop.Output.new(
                     max_oid, oname, "Artery", oname, "",
-                    597i32, 336i32, width.to_i32(), height.to_i32(), r_mhz
+                    phys_w_mm, phys_h_mm, eff_w.to_i32(), eff_h.to_i32(), r_mhz
                 )
                 so.x = out_x
                 so.y = out_y
+                so.transform = out_tr
+                so.modes = move space_modes
+                so.current_mode = 0u64
+                for mi in 0..so.modes.len() {
+                    let sm = so.modes[mi]
+                    if sm.width == eff_w.to_i32() && sm.height == eff_h.to_i32() && sm.refresh_mhz == r_mhz {
+                        so.current_mode = mi
+                        break
+                    }
+                }
                 let int_sc = std.num.max(1i32, out_scale.round().to_i32())
                 so.scale = int_sc
                 so.fractional_scale_120 = std.num.max(120u32, (out_scale * 120.0).round().to_u32())
@@ -199,12 +237,38 @@ pub fn poll_drm_hotplug(
                     let cs_desc = std.ffi.CStr.from_str("Artery $oname") catch { std.Malformed { .. } => c"Artery" }
                     vein.VeinSys.wl_add_output_global(
                         rt.display.handle, max_oid, out_x, out_y,
-                        width.to_i32(), height.to_i32(), r_mhz,
-                        597i32, 336i32, cs_name, cs_desc
+                        eff_w.to_i32(), eff_h.to_i32(), r_mhz,
+                        phys_w_mm, phys_h_mm, cs_name, cs_desc
                     )
                 }
                 vein.VeinSys.wl_set_output_scale(rt.display.handle, max_oid, int_sc)
                 next_space_outputs.push(move so)
+            }
+        }
+        // Guarantee at least one active and one primary output when any outputs remain,
+        // even if the previously primary/active output was unplugged.
+        if !next_list.is_empty() {
+            let has_primary = false
+            let has_active = false
+            let first_primary_idx: u64 = 0u64
+            let first_active_idx: u64 = 0u64
+            for i in 0..next_list.len() {
+                if next_list[i].primary {
+                    if !has_primary { first_primary_idx = i }
+                    has_primary = true
+                }
+                if next_list[i].active {
+                    if !has_active { first_active_idx = i }
+                    has_active = true
+                }
+            }
+            if !has_primary {
+                let pi = if has_active { first_active_idx } else { 0u64 }
+                next_list[pi].primary = true
+            }
+            if !has_active {
+                let ai = if has_primary { first_primary_idx } else { 0u64 }
+                next_list[ai].active = true
             }
         }
         // Withdraw any non_desktop lease connectors that were unplugged.
