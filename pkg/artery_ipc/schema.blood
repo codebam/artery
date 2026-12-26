@@ -21,25 +21,80 @@ pub struct VariantSchema {
 
 /// Runtime helper: wraps a `std.json.Value`-free `bad` error for an unknown tag.
 pub fn ipc_bad_unknown(tag: str) -> std.json.Bad {
-    std.json.Bad { at: 0, field: .Some("type"), expected: "known IPC type", found: .Other }
+    let shown: str = truncated_for_echo(tag, MAX_TYPE_NAME_BYTES)
+    std.json.Bad { at: 0, field: .Some("type"), expected: "known IPC type, got '${shown}'", found: .Other }
+}
+
+priv fn bounded_json_string_body(bytes: [u8], start: u64, max: u64) -> Option<str> {
+    let .Some(span) = std.json.scan_string_span(bytes, start, .Replace) else { return .None }
+    let body_start: u64 = start + 1
+    if span.end <= body_start { return .Some("") }
+    let body_end: u64 = span.end - 1
+    if body_start > body_end { return .Some("") }
+    if !span.has_escape {
+        let take: u64 = std.num.min<u64>(body_end - body_start, max)
+        let cut: u64 = body_start + take
+        if cut < body_end {
+            while cut > body_start && (bytes[cut] & 0xC0u8) == 0x80u8 {
+                cut -= 1
+            }
+        }
+        let s: str = try { std.text.from_utf8_slice(bytes[body_start..cut])? } catch { Malformed { .. } => return .None }
+        return .Some(s)
+    }
+    let capacity: u64 = std.num.min<u64>(body_end - body_start, max) + 4
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(capacity)
+    let i: u64 = body_start
+    while i < body_end && out.len() < max {
+        if bytes[i] == '\\' {
+            let .Some(dec) = std.json.decode_escape_at(bytes, i, .Replace) else { return .None }
+            let _ = out.push_scalar(dec.cp)
+            i = dec.next
+        } else {
+            let lead: u8 = bytes[i]
+            let width: u64 = if lead < 0x80u8 { 1 } else if lead < 0xE0u8 { 2 } else if lead < 0xF0u8 { 3 } else { 4 }
+            if out.len() + width > max && !out.is_empty() { break }
+            let end_i: u64 = std.num.min<u64>(i + width, body_end)
+            out.push_bytes(bytes[i..end_i])
+            i = end_i
+        }
+    }
+    let got: str = try { out.to_str()? } catch { Malformed { .. } => return .None }
+    .Some(got)
 }
 
 /// Runtime helper: formats a `std.json.Bad` with string payload context for `ParseError.BadBody`.
 pub fn format_bad_body(b: std.json.Bad, bytes: [u8]) -> str {
     if b.found == .Str {
         let pos: u64 = b.at
-        let got: str = try { std.json.get_str(bytes, mut pos)? } catch { std.json.Bad { .. } => return b.format_in(bytes) }
-        return "invalid type: string \"${got}\", expected ${b.expected}"
+        let raw_len: u64 = 0
+        if std.json.scan_string_span(bytes, pos, .Replace) is .Some(span) {
+            if span.end >= pos + 2 { raw_len = span.end - pos - 2 }
+        }
+        if raw_len > MAX_ERROR_MESSAGE_BYTES {
+            match bounded_json_string_body(bytes, pos, MAX_ERROR_MESSAGE_BYTES) {
+                .Some(got) => return truncated_for_echo("invalid type: string \"${got}\", expected ${b.expected}", MAX_ERROR_MESSAGE_BYTES),
+                .None => return truncated_for_echo(b.format_in(bytes), MAX_ERROR_MESSAGE_BYTES),
+            }
+        }
+        let got: str = try { std.json.get_str(bytes, mut pos)? } catch { std.json.Bad { .. } => return truncated_for_echo(b.format_in(bytes), MAX_ERROR_MESSAGE_BYTES) }
+        return truncated_for_echo("invalid type: string \"${got}\", expected ${b.expected}", MAX_ERROR_MESSAGE_BYTES)
     }
-    b.format_in(bytes)
+    truncated_for_echo(b.format_in(bytes), MAX_ERROR_MESSAGE_BYTES)
 }
 
 /// Runtime helper: splices `"type":"<tag>"` into an encoded JSON object string.
 pub fn ipc_splice_tagged(tag: str, inner: str) -> str {
-    if inner.len() <= 2 {
-        return "{\"type\":\"${tag}\"}"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tag.len() + inner.len() + 16)
+    b.push_str("{\"type\":")
+    std.json.push_str(mut b, tag)
+    if inner.len() <= 2 || inner.byte(0) != '{' {
+        b.push_byte('}')
+    } else {
+        b.push_byte(',')
+        b.push_str(inner[1..inner.len()].clone())
     }
-    "{\"type\":\"${tag}\",${inner[1..inner.len()]}"
+    b.to_str() ?? ""
 }
 
 /// Runtime helper: writes `"name":s` only when `s` is non-empty.
