@@ -11,7 +11,7 @@ Its entire desktop shell — wallpaper (including live HTML/JS/WebGL extensions)
 - **Zero-Rust Blood + Vein architecture**: Compositor policy, Wayland protocol state, IPC, layout, portals, and shell bridges are written in Blood (`pkg/` and `apps/`), backed by thin C ABI shims for `libwayland-server`, DRM/GBM, Vulkan 1.3, GLES3/EGL, `libinput`, `libseat`, `xkbcommon`, `libxcb`, D-Bus, and PipeWire.
 - **Primary Vulkan 1.3 DRM/KMS scanout**: Zero-copy linear GBM BO scanout (`VK_EXT_external_memory_dma_buf` + `VK_EXT_image_drm_format_modifier`), native `B8G8R8A8_UNORM` rendering, hardware cursor planes (`drmModeSetCursor2`), VRR, HDR10/BT.2020 metadata, 3D LUT / gamma control, and seamless fallback (`Vulkan 1.3 -> EGL/GBM/GLES3 -> dumb-buffer`).
 - **Full Wayland + XWayland desktop**:
-  - Core & modern protocols: `wl_compositor` v6, `wl_subcompositor`, `wl_shm`, `wl_seat` v10, `xdg_wm_base` v7, `zwlr_layer_shell_v1` v5, `zwp_linux_dmabuf_v1` v5 (with feedback tranches), `wp_linux_drm_syncobj_v1`, `wp_fractional_scale_v1`, `wp_viewporter`, `wp_single_pixel_buffer_v1`, `wp_presentation`, `wp_color_manager_v1`, `ext_session_lock_v1`, `zwlr_screencopy_v1`, `ext_image_copy_capture_v1`, `zwlr_output_management_v1`, `zwlr_output_power_v1`, `zwlr_gamma_control_v1`, `wp_drm_lease_v1`.
+  - Core & modern protocols: `wl_compositor` v6, `wl_subcompositor`, `wl_shm`, `wl_seat` v10, `xdg_wm_base` v7, `zwlr_layer_shell_v1` v5, `zwp_linux_dmabuf_v1` v6 (with feedback tranches), `wp_linux_drm_syncobj_v1`, `wp_fractional_scale_v1`, `wp_viewporter`, `wp_single_pixel_buffer_v1`, `wp_presentation`, `wp_color_manager_v1`, `ext_session_lock_v1`, `zwlr_screencopy_v1`, `ext_image_copy_capture_v1`, `zwlr_output_management_v1`, `zwlr_output_power_v1`, `zwlr_gamma_control_v1`, `wp_drm_lease_v1`.
   - Gaming & input: `zwp_pointer_constraints_v1` (lock & confinement), `zwp_relative_pointer_v1`, `wp_pointer_warp_v1`, `zwp_pointer_gestures_v1`, touch, tablet v2, drag-and-drop, IME (`text-input-v3` / `input-method-v2`), and full `XWayland` + `X11Wm` (multi-monitor `xdg-output`, popups/override-redirect menus, fullscreen, and bidirectional clipboard/selection bridging).
 - **Built-in XDG Desktop Portal & PipeWire ScreenCast**:
   - `org.freedesktop.impl.portal.ScreenCast` with interactive monitor & window chooser, cross-process PipeWire `SPA_DATA_MemFd` frames, private-window redaction, and persistent `VK_MEMORY_PROPERTY_HOST_CACHED_BIT` zero-swizzle single-target readback for lag-free screen sharing.
@@ -70,7 +70,7 @@ Import the NixOS module and enable `programs.artery`:
   programs.artery = {
     enable = true;
 
-    # Optional: manage ~/.config/viewport/config.json yourself (e.g. via Home Manager)
+    # Optional: manage ~/.config/artery/config.json yourself (e.g. via Home Manager; falls back to ~/.config/viewport/config.json)
     userConfig = true;
 
     # Optional: pick shell backend ("chromium" | "webkitgtk" | "cef" | "wpe" | "servoshell")
