@@ -20,7 +20,7 @@
 # and where the count must be zero for the same reason.
 #
 #   tests/xwayland-capture-overlay.test.sh build/viewport
-set -u
+set -uo pipefail
 
 viewport=${1:-build/viewport}
 
@@ -69,18 +69,23 @@ if ! command -v Xwayland >/dev/null 2>&1; then
 fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 client_pid=
+cleanup_done=
 
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	for pid in $client_pid $viewport_pid; do
 		[ -n "$pid" ] && kill "$pid" 2>/dev/null
 	done
 	wait 2>/dev/null
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 client=$workdir/warp-hint-client
 # shellcheck disable=SC2046 # pkg-config output is a word list on purpose
@@ -105,24 +110,57 @@ log=$workdir/viewport.log
 VIEWPORT_POINTER_DEBUG=1 "$viewport" --headless --width 1920 --height 1080 >"$log" 2>&1 &
 viewport_pid=$!
 
-display=
-sock=
-for _ in $(seq 1 100); do
+# Convert a seconds timeout (integer or fractional) to 0.05s poll ticks.
+poll_ticks() {
+	awk -v s="$1" 'BEGIN { n = int(s * 20 + 0.5); if (n < 1) n = 1; print n }'
+}
+
+# Wait up to $2 seconds (0.05s poll) for $log to contain $1 after line $3
+# (default 0). Fails early if the compositor exits.
+wait_for_log() {
+	local pattern=$1 timeout=${2:-10} since=${3:-0}
+	local tries i
+	tries=$(poll_ticks "$timeout")
+	for ((i = 0; i < tries; i++)); do
+		if grep -qF -- "$pattern" \
+			<(tail -n +"$((since + 1))" "$log" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'); then
+			return 0
+		fi
+		kill -0 "$viewport_pid" 2>/dev/null || return 1
+		sleep 0.05
+	done
+	return 1
+}
+
+if ! wait_for_log 'Xwayland ready on :' 20; then
 	if ! kill -0 "$viewport_pid" 2>/dev/null; then
 		echo "the compositor exited before Xwayland was up" >&2
-		cat "$log" >&2
-		exit 1
+	else
+		echo "Xwayland never came up" >&2
 	fi
-	display=$(sed -n 's/.*Xwayland ready on \(:[0-9]*\).*/\1/p' "$log" | head -1)
-	sock=$(find "$XDG_RUNTIME_DIR" -name '*.sock' 2>/dev/null | head -1)
-	if [ -n "$display" ] && [ -n "$sock" ]; then
-		break
+	cat "$log" >&2
+	exit 1
+fi
+if ! wait_for_log 'control socket at ' 20; then
+	if ! kill -0 "$viewport_pid" 2>/dev/null; then
+		echo "the compositor exited before its control socket was up" >&2
+	else
+		echo "the control socket never came up" >&2
 	fi
-	sleep 0.2
-done
+	cat "$log" >&2
+	exit 1
+fi
+
+display=$(sed -n 's/.*Xwayland ready on \(:[0-9]*\).*/\1/p' "$log" | head -1)
+sock=$(sed -n 's/.*control socket at \(.*\)$/\1/p' "$log" | head -1)
 
 if [ -z "$display" ]; then
 	echo "Xwayland never came up" >&2
+	cat "$log" >&2
+	exit 1
+fi
+if [ -z "$sock" ]; then
+	echo "the compositor never published a control socket" >&2
 	cat "$log" >&2
 	exit 1
 fi
@@ -132,13 +170,78 @@ msg() {
 }
 
 # Only lines after `$mark`, a phase's own cut of the log.
+# The log is caught in process substitution so a matching `grep -q` exiting
+# early cannot leave tail/sed at SIGPIPE under pipefail and turn a hit into
+# a failure; the function's status is grep's.
 log_since() {
-	tail -n +"$((mark + 1))" "$log" | sed 's/\x1b\[[0-9;]*m//g' | grep "$@"
+	grep "$@" < <(tail -n +"$((mark + 1))" "$log" | sed 's/\x1b\[[0-9;]*m//g')
 }
 
 fifo=$workdir/client.fifo
 mkfifo "$fifo"
 client_out=$workdir/client.log
+
+# Lines in $client_out matching ERE $1 (0 when none or missing).
+output_count() {
+	local count
+	count=$(grep -cE -- "$1" "$client_out" 2>/dev/null || true)
+	printf '%s' "${count:-0}"
+}
+
+# Wait up to $3 seconds (0.05s poll) for $client_out to hold at least $2
+# lines matching ERE $1. Fails early if the client exits.
+wait_for_output() {
+	local pattern=$1 want=${2:-1} timeout=${3:-5}
+	local tries i
+	tries=$(poll_ticks "$timeout")
+	for ((i = 0; i < tries; i++)); do
+		if [ "$(output_count "$pattern")" -ge "$want" ]; then
+			return 0
+		fi
+		kill -0 "$client_pid" 2>/dev/null || return 1
+		sleep 0.05
+	done
+	return 1
+}
+
+# Send one command to the client and wait for its next line matching $2.
+client_say() {
+	local command=$1 expect=$2 timeout=${3:-5}
+	local want=$(( $(output_count "$expect") + 1 ))
+	echo "$command" >&3
+	wait_for_output "$expect" "$want" "$timeout"
+}
+
+# Ask the client where its pointer is until a fresh answer reads ($1, $2),
+# polling at 0.05s up to $3 seconds. The query round-trip also drains the
+# client's X event queue, so it is the barrier for earlier compositor calls.
+wait_for_pointer() {
+	local x=$1 y=$2 timeout=${3:-5}
+	local tries i want got
+	tries=$(poll_ticks "$timeout")
+	for ((i = 0; i < tries; i++)); do
+		want=$(( $(output_count '^query: ') + 1 ))
+		echo "query" >&3
+		if ! wait_for_output '^query: ' "$want" 1; then
+			return 1
+		fi
+		got=$(sed -n 's/^query: \([0-9-]*\) \([0-9-]*\)$/\1 \2/p' "$client_out" | tail -1)
+		if [ "$got" = "$x $y" ]; then
+			return 0
+		fi
+		sleep 0.05
+	done
+	return 1
+}
+
+# Give a compositor change a bounded window to leak a motion to the client.
+# Quiet is the expected result, so the timeout is the window; a leaked event
+# that surfaces in the client's output ends the wait as soon as it is there.
+await_quiet() {
+	local timeout=$1 baseline
+	baseline=$(output_count '^event: motion')
+	wait_for_output '^event: motion' $((baseline + 1)) "$timeout"
+}
 
 # The client, and this script's end of its FIFO, both gone. A phase that gives
 # up early used to return with fd 3 still open and the client still running:
@@ -157,15 +260,30 @@ stop_client() {
 	client_pid=
 }
 
-# One command to the client, one `ok` back.
+# One command to the client, waited for by the response line it produces.
 say() {
-	echo "$1" >&3
-	sleep 0.2
+	case $1 in
+	motioncount)
+		client_say motioncount '^motioncount: ' 5
+		;;
+	query)
+		client_say query '^query: ' 5
+		;;
+	*)
+		echo "$1" >&3
+		;;
+	esac
 }
 
 # The motions that landed on the game's recenter target since the last ask.
 motions_at_target() {
+	local baseline
+	baseline=$(output_count '^event: motion')
 	say motioncount
+	# A leaked motion is reported by the client's next event drain; wait
+	# briefly so the observation window is bounded but not instant. Quiet
+	# is the expected answer, so the timeout is the window.
+	wait_for_output '^event: motion' $((baseline + 1)) 0.2 || true
 	sed -n 's/^motioncount: \([0-9]*\)$/\1/p' "$client_out" | tail -1
 }
 
@@ -211,12 +329,9 @@ run_phase() {
 
 	# The client says where its window landed; the cursor has to be over it
 	# before a constraint asked for is a constraint activated.
-	local wx wy
-	for _ in $(seq 1 50); do
-		read -r wx wy < <(sed -n 's/^window: \([0-9-]*\) \([0-9-]*\) .*/\1 \2/p' "$client_out")
-		[ -n "${wx:-}" ] && break
-		sleep 0.1
-	done
+	local wx= wy=
+	wait_for_output '^window: ' 1 5 || true
+	read -r wx wy < <(sed -n 's/^window: \([0-9-]*\) \([0-9-]*\) .*/\1 \2/p' "$client_out") || true
 	if [ -z "${wx:-}" ]; then
 		echo "FAIL($phase): the client never mapped its window" >&2
 		cat "$client_out" >&2
@@ -244,14 +359,16 @@ run_phase() {
 	# be over the window or the constraint the grab asks for is not one
 	# the compositor activates.
 	msg -t view.layout --id "$vid" --x "$wx" --y "$wy" --width 800 --height 600
-	sleep 0.3
+	# The barrier guarantees the compositor has applied the layout; a client
+	# query then drains its X queue so the configure lands before use.
+	client_say query '^query: ' 5 || true
 	# A pointer constraint activates only for the window holding the keyboard,
 	# and this compositor is driven without a shell, so nothing else gives the
 	# window focus: ask for it explicitly, the way xwayland-grab does.
 	msg -t view.focus --id "$vid"
-	sleep 0.1
+	client_say query '^query: ' 5 || true
 	msg -t input.pointer --x $((wx + 400)) --y $((wy + 300))
-	sleep 0.3
+	wait_for_pointer 400 300 5 || true
 
 	# Capture, then the game's first recenter. The recenter is not decoration
 	# here: Xwayland materializes its pointer lock when the warp hits the
@@ -261,19 +378,16 @@ run_phase() {
 	# association losing a race with the grab.
 	echo "capture" >&3
 	echo "warp 400 300" >&3
-	local locked= attempt=0
-	for _ in $(seq 1 12); do
-		sleep 0.5
-		if log_since -q "a client asked for a"; then
+	local locked=
+	if wait_for_log 'a client asked for a' 2 "$mark"; then
+		locked=1
+	else
+		echo "capture" >&3
+		echo "warp 400 300" >&3
+		if wait_for_log 'a client asked for a' 4 "$mark"; then
 			locked=1
-			break
 		fi
-		attempt=$((attempt + 1))
-		if [ "$attempt" = 4 ]; then
-			echo "capture" >&3
-			echo "warp 400 300" >&3
-		fi
-	done
+	fi
 	if [ -z "$locked" ]; then
 		echo "FAIL($phase): the grab never became a pointer lock" >&2
 		sed 's/\x1b\[[0-9;]*m//g' "$log" | tail -30 >&2
@@ -283,8 +397,10 @@ run_phase() {
 
 	# The game's own recenter is the last thing that may arrive. Spend it, so
 	# what is counted below is only what the compositor invents.
-	echo "warp 400 300" >&3
-	sleep 0.3
+	local warp_events
+	warp_events=$(output_count '^event: motion')
+	client_say "warp 400 300" '^ok ' 5 || true
+	wait_for_output '^event: motion' $((warp_events + 1)) 0.3 || true
 	motions_at_target >/dev/null
 
 	local fail=0
@@ -294,7 +410,7 @@ run_phase() {
 	# lock over it stays the lock it was.
 	msg -t shell.overlay --rects \
 		'[{"x":0,"y":0,"width":1920,"height":40,"passthrough":true,"blur":false,"keep_focus":false}]'
-	sleep 0.2
+	await_quiet 0.2 || true
 	local revealed
 	revealed=$(motions_settled)
 	if [ "${revealed:-0}" != "0" ]; then
@@ -311,7 +427,7 @@ run_phase() {
 	msg -t shell.overlay --rects \
 		'[{"x":0,"y":0,"width":1920,"height":40,"passthrough":true,"blur":false,"keep_focus":false},
 		  {"x":300,"y":200,"width":900,"height":700,"passthrough":false,"blur":false,"keep_focus":false}]'
-	sleep 0.2
+	await_quiet 0.2 || true
 	local menu
 	menu=$(motions_settled)
 	if [ "${menu:-0}" != "0" ]; then
@@ -323,9 +439,9 @@ run_phase() {
 	# And the click that opens it, and the one that closes it: a press is the
 	# other thing that re-hit-tests the pointer before forwarding it.
 	msg -t input.button --button 272 --pressed true
-	sleep 0.2
+	await_quiet 0.2 || true
 	msg -t input.button --button 272 --pressed false
-	sleep 0.2
+	await_quiet 0.2 || true
 	local pressed
 	pressed=$(motions_settled)
 	if [ "${pressed:-0}" != "0" ]; then
@@ -339,9 +455,9 @@ run_phase() {
 	# enter for a free pointer, and still silence for a locked one.
 	msg -t shell.overlay --rects \
 		"[{\"x\":0,\"y\":0,\"width\":1920,\"height\":40,\"passthrough\":${passthrough},\"blur\":false,\"keep_focus\":false}]"
-	sleep 0.2
+	await_quiet 0.2 || true
 	msg -t shell.overlay --rects '[]'
-	sleep 0.2
+	await_quiet 0.2 || true
 	local closed
 	closed=$(motions_settled)
 	if [ "${closed:-0}" != "0" ]; then
