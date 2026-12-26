@@ -65,7 +65,7 @@ spec.loader.exec_module(module)
 
 assert module.PACING_MARKER == "shell-pacing:", module.PACING_MARKER
 
-# A line exactly as `ViewportState::report_shell_rate` writes it, journald prefix
+# A line exactly as `ArteryRuntime.report_shell_rate` writes it, journald prefix
 # and all: 60 frames in a second, one gap of 301.2 ms in the middle of them.
 FIXTURE = (
     "2026-11-24T22:00:00.000000Z  INFO viewport: shell: 59.9 frames/s (60 in 1.00s) "
