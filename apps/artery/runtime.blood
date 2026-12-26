@@ -236,6 +236,8 @@ pub struct ArteryRuntime {
     /// LAlt, RAlt, LLogo, RLogo in bits 0..7). Used so releasing one side of a
     /// modifier pair does not clear the modifier while the other side is held.
     pub evdev_mod_keys: u32 = 0
+    pub consumed_keycodes: Set<u32> = Set.new()
+    pub dnd_drag_button: u32 = 272u32
     pub shell_overlay_open: bool = false
     pub libinput: Option<vein.backend.LibInputContext> = .None
     pub xkb: Option<vein.backend.XkbState> = .None
@@ -556,6 +558,15 @@ pub fn ArteryRuntime.attach_nested(mut rt: ArteryRuntime, move nb: vein.backend.
     rt.nested = .Some(move nb)
 }
 
+/// Result of Overlay/Top layer-shell pointer hit-testing.
+@derive(Copy)
+priv struct LayerHitResult {
+    surface_id: u64
+    lx: f64
+    ly: f64
+    kbd_none: bool
+}
+
 priv fn evdev_to_keysym(code: u32) -> str {
     match code {
         1u32 => "Escape"
@@ -827,6 +838,81 @@ pub fn keysym_to_evdev(ks: i32) -> u32 {
         0xffebu32 => 125u32
         0xffecu32 => 126u32
         _ => 0u32
+    }
+}
+
+/// Convert an xkb keysym to the key name used by `artery.input.binding`.
+priv fn xkb_keysym_to_name(ks: u32) -> str {
+    if ks >= 0x20u32 && ks <= 0x7eu32 {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(ks.to_u8())
+        return b.to_str() ?? ""
+    }
+    match ks {
+        0xff1bu32 => "Escape"
+        0xff08u32 => "BackSpace"
+        0xff09u32 => "Tab"
+        0xff0du32 | 0xff8du32 => "Return"
+        0xffffu32 => "Delete"
+        0xff50u32 => "Home"
+        0xff52u32 => "Up"
+        0xff51u32 => "Left"
+        0xff53u32 => "Right"
+        0xff54u32 => "Down"
+        0xff57u32 => "End"
+        0xff55u32 => "Prior"
+        0xff56u32 => "Next"
+        0xffbeu32 => "F1"
+        0xffbfu32 => "F2"
+        0xffc0u32 => "F3"
+        0xffc1u32 => "F4"
+        0xffc2u32 => "F5"
+        0xffc3u32 => "F6"
+        0xffc4u32 => "F7"
+        0xffc5u32 => "F8"
+        0xffc6u32 => "F9"
+        0xffc7u32 => "F10"
+        0xffc8u32 => "F11"
+        0xffc9u32 => "F12"
+        0x1008ff11u32 => "XF86AudioLowerVolume"
+        0x1008ff12u32 => "XF86AudioMute"
+        0x1008ff13u32 => "XF86AudioRaiseVolume"
+        0x1008ffb2u32 => "XF86AudioMicMute"
+        0x1008ff03u32 => "XF86MonBrightnessDown"
+        0x1008ff02u32 => "XF86MonBrightnessUp"
+        _ => ""
+    }
+}
+
+/// Resolve the binding key name, preferring the layout-resolved xkb keysym when available.
+priv fn binding_keysym_str(evdev_key: u32, xkb_keysym: u32) -> str {
+    if xkb_keysym != 0u32 {
+        let name = xkb_keysym_to_name(xkb_keysym)
+        if !name.is_empty() {
+            return name
+        }
+    }
+    evdev_to_keysym(evdev_key)
+}
+
+/// Update pressed-consumed keycode tracking and report whether this key event is suppressed.
+priv fn update_consumed_key(mut consumed_keys: Set<u32>, key: u32, is_pressed: bool, consumed: bool) -> bool {
+    if is_pressed {
+        if consumed {
+            let _ = consumed_keys.insert(key)
+        }
+        return consumed
+    }
+    if consumed_keys.remove(key) {
+        return true
+    }
+    consumed
+}
+
+/// Post wl_pointer.frame only for wl_pointer protocol versions >= 5.
+priv fn post_pointer_frame(p: u64) needs { vein.VeinSys } {
+    if vein.VeinSys.wl_obj_version(p) >= 5u32 {
+        vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
     }
 }
 
@@ -1159,7 +1245,7 @@ pub fn ArteryRuntime.dispatch_injected_portal_inputs(
                         for pi in 0..rt.wl_pointers.len() {
                             let p = rt.wl_pointers[pi]
                             if rt.ptr_clients.get_cloned(p) == .Some(lcid) {
-                                vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                                post_pointer_frame(p)
                             }
                         }
                         rt.display.flush()
@@ -1569,7 +1655,7 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
                                         [vein.wl.RawArg.uint(ser_e), vein.wl.RawArg.obj(hit_surf), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)],
                                         []
                                     )
-                                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                                    post_pointer_frame(p)
                                     rt.note_pointer_enter_serial(p, new_pcid, ser_e)
                                 }
                             }
@@ -1590,7 +1676,7 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
                                     ],
                                     []
                                 )
-                                vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                                post_pointer_frame(p)
                             }
                         }
                     }
@@ -1666,7 +1752,7 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
                                 ],
                                 []
                             )
-                            vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                            post_pointer_frame(p)
                         }
                     }
                     rt.display.flush()
@@ -1698,7 +1784,7 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
                                     []
                                 )
                                 if ver >= 5u32 {
-                                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                                    post_pointer_frame(p)
                                 }
                             }
                         }
@@ -1742,6 +1828,74 @@ pub fn ArteryRuntime.present_nested(mut rt: ArteryRuntime, state: artery.state.A
     }
 }
 
+/// Dismiss grabbed xdg_popups. When `keep_client_id` is nonzero, popups belonging to that client are kept.
+/// Synchronizes both `handlers.xdg.popups` and `space.popups` grabbed flags; returns true if any dismissed.
+priv fn ArteryRuntime.dismiss_grabbed_popups(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    keep_client_id: u64,
+) -> bool needs { vein.VeinSys } {
+    let dismissed = false
+    for pi in 0..rt.handlers.xdg.popups.len() {
+        if !rt.handlers.xdg.popups[pi].grabbed { continue }
+        if keep_client_id != 0u64 && rt.handlers.xdg.popups[pi].client_id == keep_client_id { continue }
+        let pop_obj = rt.handlers.xdg.popups[pi].obj_id
+        vein.wl.post_event(pop_obj, vein.proto.EV_XDG_POPUP_POPUP_DONE, [], [])
+        rt.handlers.xdg.popups[pi].grabbed = false
+        for si in 0..rt.space.popups.popups.len() {
+            if rt.space.popups.popups[si].id == pop_obj {
+                rt.space.popups.popups[si].grabbed = false
+            }
+        }
+        dismissed = true
+    }
+    if keep_client_id == 0u64 {
+        for si in 0..rt.space.popups.popups.len() {
+            if rt.space.popups.popups[si].grabbed {
+                rt.space.popups.popups[si].grabbed = false
+                dismissed = true
+            }
+        }
+    }
+    if dismissed {
+        state.needs_render = true
+    }
+    dismissed
+}
+
+/// Hit-test mapped Overlay layer surfaces first, then Top layer surfaces (Overlay always beats Top).
+priv fn ArteryRuntime.hit_overlay_or_top_layer(rt: ArteryRuntime, px: f64, py: f64) -> Option<LayerHitResult> {
+    for pass in 0u32..2u32 {
+        let want_overlay = pass == 0u32
+        for lmi in 0..rt.space.layer_maps.len() {
+            for li in 0..rt.space.layer_maps[lmi].layers.len() {
+                let ls = rt.space.layer_maps[lmi].layers[li]
+                if want_overlay {
+                    if ls.level != .Overlay { continue }
+                } else {
+                    if ls.level != .Top { continue }
+                }
+                if !ls.mapped { continue }
+                let has_buf = rt.lc.surface_has_committed_buf.get_cloned(ls.surface_id) ?? false
+                if !has_buf { continue }
+                let rx = ls.configured_rect.x.to_f64()
+                let ry = ls.configured_rect.y.to_f64()
+                let rw = ls.configured_rect.width.to_f64()
+                let rh = ls.configured_rect.height.to_f64()
+                if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                    return .Some(LayerHitResult {
+                        surface_id: ls.surface_id,
+                        lx: px - rx,
+                        ly: py - ry,
+                        kbd_none: ls.keyboard_interactivity == .None,
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
 priv fn ArteryRuntime.dispatch_key_press_ex(
     mut rt: ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -1771,11 +1925,7 @@ priv fn ArteryRuntime.dispatch_key_press_ex(
     let shortcuts_inhibited = rt.handlers.input_ext.is_shortcuts_inhibited(rt.focused_wl_surface)
     let xw_kbd_grab = rt.has_active_xw_keyboard_grab_checked(rt.focused_wl_surface, locked_any)
     if is_pressed && !shortcuts_inhibited && !xw_kbd_grab {
-        let ks = if vkb_custom_keymap {
-            evdev_to_keysym(keysym_to_evdev(xkb_keysym.to_i32()))
-        } else {
-            evdev_to_keysym(evdev_key)
-        }
+        let ks = binding_keysym_str(evdev_key, xkb_keysym)
         if !ks.is_empty() {
             if artery.input.binding.match_key(
                 state.input.bindings.view_of(),
@@ -1908,21 +2058,24 @@ priv fn ArteryRuntime.dispatch_key_press_ex(
         evdev_key == 1u32
     }
     if is_pressed && is_escape && !state.lock_power.locked && !rt.handlers.session_lock.locked {
+        let dismissed_ui = false
         if rt.shell_overlay_open {
             rt.shell_overlay_open = false
             state.needs_render = true
+            dismissed_ui = true
         }
         if rt.handlers.selection.dnd_active {
             rt.handlers.selection.dnd_cancel()
+            rt.dnd_drag_button = 272u32
             state.needs_render = true
+            dismissed_ui = true
         }
-        // Dismiss any grabbed xdg_popup on Escape.
-        for pi in 0..rt.handlers.xdg.popups.len() {
-            if rt.handlers.xdg.popups[pi].grabbed {
-                vein.wl.post_event(rt.handlers.xdg.popups[pi].obj_id, vein.proto.EV_XDG_POPUP_POPUP_DONE, [], [])
-                rt.handlers.xdg.popups[pi].grabbed = false
-                state.needs_render = true
-            }
+        // Dismiss any grabbed xdg_popup on Escape, syncing both popup lists.
+        if rt.dismiss_grabbed_popups(mut state, 0u64) {
+            dismissed_ui = true
+        }
+        if dismissed_ui {
+            rt.display.flush()
         }
     }
     if !consumed && !locked_any && from_physical && !shortcuts_inhibited && !xw_kbd_grab {
@@ -1934,6 +2087,7 @@ priv fn ArteryRuntime.dispatch_key_press_ex(
             }
         }
     }
+    consumed = update_consumed_key(mut rt.consumed_keycodes, evdev_key, is_pressed, consumed)
     if !consumed {
         let ser = rt.next_wl_serial
         rt.next_wl_serial += 1u32
@@ -2076,28 +2230,14 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
         }
         hit_layer = true
     }
-    // Check Overlay/Top layer-shell surfaces first (e.g. slurp for screenshot-select),
+    // Check Overlay then Top layer-shell surfaces first (Overlay always beats Top),
     // only after they have a committed buffer (unmapped pre-configure surfaces must not steal input).
     if !builtin_locked && !ext_locked {
-        for lmi in 0..rt.space.layer_maps.len() {
-            for li in 0..rt.space.layer_maps[lmi].layers.len() {
-                let ls = rt.space.layer_maps[lmi].layers[li]
-                let has_buf = rt.lc.surface_has_committed_buf.get_cloned(ls.surface_id) ?? false
-                if ls.mapped && has_buf && (ls.level == .Overlay || ls.level == .Top) {
-                    let rx = ls.configured_rect.x.to_f64()
-                    let ry = ls.configured_rect.y.to_f64()
-                    let rw = ls.configured_rect.width.to_f64()
-                    let rh = ls.configured_rect.height.to_f64()
-                    if state.input.pointer_x >= rx && state.input.pointer_x < rx + rw && state.input.pointer_y >= ry && state.input.pointer_y < ry + rh {
-                        hit_surf = ls.surface_id
-                        lx = state.input.pointer_x - rx
-                        ly = state.input.pointer_y - ry
-                        hit_layer = true
-                        break
-                    }
-                }
-            }
-            if hit_layer { break }
+        if rt.hit_overlay_or_top_layer(state.input.pointer_x, state.input.pointer_y) is .Some(lh) {
+            hit_surf = lh.surface_id
+            lx = lh.lx
+            ly = lh.ly
+            hit_layer = true
         }
     }
     // Interactive shell overlays (launcher, notifications, settings, etc.) sit above normal views.
@@ -2222,7 +2362,7 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
                 if rt.entered_pointers.get_cloned(p) == .Some(old_surf) {
                     let old_pcid = rt.ptr_clients.get_cloned(p) ?? 0u64
                     vein.wl.post_event(p, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.obj(old_surf)], [])
-                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    post_pointer_frame(p)
                     let _ = rt.entered_pointers.remove(p)
                     rt.clear_pointer_enter_serial(p, old_pcid)
                 }
@@ -2244,7 +2384,7 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
                         [vein.wl.RawArg.uint(ser_e), vein.wl.RawArg.obj(hit_surf), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)],
                         []
                     )
-                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    post_pointer_frame(p)
                     rt.entered_pointers.insert(p, hit_surf)
                     rt.note_pointer_enter_serial(p, pcid, ser_e)
                 } else {
@@ -2254,7 +2394,7 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
                         [vein.wl.RawArg.uint(time_ms), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)],
                         []
                     )
-                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    post_pointer_frame(p)
                 }
             }
         }
@@ -2356,9 +2496,15 @@ priv fn ArteryRuntime.dispatch_pointer_button(
             return
         }
     }
-    if btn_state == 0u32 && rt.handlers.selection.dnd_active {
-        rt.handlers.selection.dnd_drop()
-        rt.display.flush()
+    if btn_state == 1u32 && !rt.handlers.selection.dnd_active {
+        rt.dnd_drag_button = button
+    }
+    if btn_state == 0u32 && rt.handlers.selection.dnd_active && !rt.handlers.selection.dnd_is_touch {
+        if button == rt.dnd_drag_button {
+            rt.handlers.selection.dnd_drop()
+            rt.dnd_drag_button = 272u32
+            rt.display.flush()
+        }
     }
     if btn_state == 1u32 {
         let px = state.input.pointer_x
@@ -2371,19 +2517,27 @@ priv fn ArteryRuntime.dispatch_pointer_button(
             button,
             state.lock_power.locked
         ) is .Some(act) {
+            let btn_consumed = false
             match act {
-                .Exec(cmd) => { let _ = artery.sys.spawn_sh(cmd) }
+                .Exec(cmd) => {
+                    let _ = artery.sys.spawn_sh(cmd)
+                    btn_consumed = true
+                }
                 .Close => {
                     if state.focused_view_id > 0u32 {
                         state.pending_close_view_ids.push(state.focused_view_id)
                     }
+                    btn_consumed = true
                 }
                 .Shell(raw_cmd) => {
                     state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"${escape_json(raw_cmd)}\",\"args\":[]}", false)
+                    btn_consumed = true
                 }
                 _ => {}
             }
-            return
+            if btn_consumed {
+                return
+            }
         }
         // Mod4 + Left-Click (272) -> interactive move (or canvas pan on empty desktop);
         // Mod4 + Right-Click (273) -> interactive resize from nearest corner.
@@ -2469,6 +2623,7 @@ priv fn ArteryRuntime.dispatch_pointer_button(
         let clicked_lx: f64 = px
         let clicked_ly: f64 = py
         let hit_layer = false
+        let clicked_layer_no_kbd = false
         let ext_locked = rt.handlers.session_lock.is_external_locked()
         let builtin_locked = rt.is_builtin_locked(state)
         if ext_locked {
@@ -2501,7 +2656,7 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                             [vein.wl.RawArg.uint(ser_e), vein.wl.RawArg.obj(lsurf), vein.wl.RawArg.fixed_raw(0i32), vein.wl.RawArg.fixed_raw(0i32)],
                             []
                         )
-                        vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                        post_pointer_frame(p)
                         rt.entered_pointers.insert(p, lsurf)
                         rt.note_pointer_enter_serial(p, lcid, ser_e)
                     }
@@ -2518,32 +2673,19 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                         [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.uint(time_ms), vein.wl.RawArg.uint(button), vein.wl.RawArg.uint(btn_state)],
                         []
                     )
-                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    post_pointer_frame(p)
                 }
             }
             rt.display.flush()
             return
         }
         if !builtin_locked && !ext_locked {
-            for lmi in 0..rt.space.layer_maps.len() {
-                for li in 0..rt.space.layer_maps[lmi].layers.len() {
-                    let ls = rt.space.layer_maps[lmi].layers[li]
-                    let has_buf = rt.lc.surface_has_committed_buf.get_cloned(ls.surface_id) ?? false
-                    if ls.mapped && has_buf && (ls.level == .Overlay || ls.level == .Top) {
-                        let rx = ls.configured_rect.x.to_f64()
-                        let ry = ls.configured_rect.y.to_f64()
-                        let rw = ls.configured_rect.width.to_f64()
-                        let rh = ls.configured_rect.height.to_f64()
-                        if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
-                            clicked_surf = ls.surface_id
-                            clicked_lx = px - rx
-                            clicked_ly = py - ry
-                            hit_layer = true
-                            break
-                        }
-                    }
-                }
-                if hit_layer { break }
+            if rt.hit_overlay_or_top_layer(px, py) is .Some(lh) {
+                clicked_surf = lh.surface_id
+                clicked_lx = lh.lx
+                clicked_ly = lh.ly
+                hit_layer = true
+                clicked_layer_no_kbd = lh.kbd_none
             }
         }
         if !builtin_locked && !hit_layer && rt.shell_surface_id != 0u64 {
@@ -2616,21 +2758,8 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                 }
             }
         }
-        if !hit_popup && !rt.handlers.xdg.popups.is_empty() {
-            let dismissed_any = false
-            for pi in 0..rt.handlers.xdg.popups.len() {
-                if rt.handlers.xdg.popups[pi].grabbed {
-                    vein.wl.post_event(rt.handlers.xdg.popups[pi].obj_id, vein.proto.EV_XDG_POPUP_POPUP_DONE, [], [])
-                    rt.handlers.xdg.popups[pi].grabbed = false
-                    dismissed_any = true
-                }
-            }
-            if dismissed_any {
-                for pop in mut rt.space.popups.popups {
-                    pop.grabbed = false
-                }
-                rt.display.flush()
-            }
+        if !hit_popup && rt.dismiss_grabbed_popups(mut state, 0u64) {
+            rt.display.flush()
         }
         if !builtin_locked && !hit_layer {
             let si = state.stack_order.len()
@@ -2690,7 +2819,7 @@ priv fn ArteryRuntime.dispatch_pointer_button(
         if clicked_surf != 0u64 {
             // Never steal wl_keyboard focus from a parent toplevel onto its xdg_popup / OR menu:
             // GTK3/Firefox treats wl_keyboard.leave on the toplevel as window deactivation and aborts dropdowns.
-            if !hit_popup {
+            if !hit_popup && !clicked_layer_no_kbd {
                 rt.focus_wl_surface(clicked_surf)
                 rt.refresh_pointer_constraints(mut state)
             }
@@ -2704,7 +2833,7 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                         if rt.entered_pointers.get_cloned(p) == .Some(old_surf) {
                             let old_pcid = rt.ptr_clients.get_cloned(p) ?? 0u64
                             vein.wl.post_event(p, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.obj(old_surf)], [])
-                            vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                            post_pointer_frame(p)
                             let _ = rt.entered_pointers.remove(p)
                             rt.clear_pointer_enter_serial(p, old_pcid)
                         }
@@ -2727,7 +2856,7 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                             [vein.wl.RawArg.uint(ser_e), vein.wl.RawArg.obj(clicked_surf), vein.wl.RawArg.fixed_raw(cfx), vein.wl.RawArg.fixed_raw(cfy)],
                             []
                         )
-                        vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                        post_pointer_frame(p)
                         rt.entered_pointers.insert(p, clicked_surf)
                         rt.note_pointer_enter_serial(p, new_pcid, ser_e)
                     }
@@ -2737,21 +2866,8 @@ priv fn ArteryRuntime.dispatch_pointer_button(
         }
         // Dismiss grabbed xdg_popups when clicking a different client's surface.
         let ccid = rt.surface_client_id(clicked_surf)
-        for pi in 0..rt.handlers.xdg.popups.len() {
-            if rt.handlers.xdg.popups[pi].grabbed {
-                let p_surf: u64 = 0u64
-                for si in 0..rt.handlers.xdg.surfaces.len() {
-                    if rt.handlers.xdg.surfaces[si].obj_id == rt.handlers.xdg.popups[pi].xdg_surface_id {
-                        p_surf = rt.handlers.xdg.surfaces[si].surface_id
-                        break
-                    }
-                }
-                if p_surf == 0u64 || rt.surface_client_id(p_surf) != ccid {
-                    vein.wl.post_event(rt.handlers.xdg.popups[pi].obj_id, vein.proto.EV_XDG_POPUP_POPUP_DONE, [], [])
-                    rt.handlers.xdg.popups[pi].grabbed = false
-                    state.needs_render = true
-                }
-            }
+        if rt.dismiss_grabbed_popups(mut state, ccid) {
+            rt.display.flush()
         }
     }
     let pcid = rt.surface_client_id(rt.pointer_wl_surface)
@@ -2770,7 +2886,7 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                 [vein.wl.RawArg.uint(ser), vein.wl.RawArg.uint(time_ms), vein.wl.RawArg.uint(button), vein.wl.RawArg.uint(btn_state)],
                 []
             )
-            vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+            post_pointer_frame(p)
         }
     }
     rt.display.flush()
@@ -2812,7 +2928,7 @@ priv fn ArteryRuntime.dispatch_pointer_axis(
     }
     for pi in 0..rt.wl_pointers.len() {
         let p = rt.wl_pointers[pi]
-        if rt.ptr_clients.get_cloned(p) == .Some(pcid) {
+        if rt.ptr_clients.get_cloned(p) == .Some(pcid) && rt.entered_pointers.get_cloned(p) == .Some(rt.pointer_wl_surface) {
             let ver = vein.VeinSys.wl_obj_version(p)
             if ver >= 5u32 {
                 vein.wl.post_event(p, vein.proto.EV_WL_POINTER_AXIS_SOURCE, [vein.wl.RawArg.uint(axis_src)], [])
@@ -2854,7 +2970,7 @@ priv fn ArteryRuntime.dispatch_pointer_axis(
                 )
             }
             if ver >= 5u32 {
-                vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                post_pointer_frame(p)
             }
         }
     }
@@ -3935,7 +4051,7 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                         for pi in 0..rt.wl_pointers.len() {
                             let p = rt.wl_pointers[pi]
                             if rt.ptr_clients.get_cloned(p) == .Some(lcid) {
-                                vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                                post_pointer_frame(p)
                             }
                         }
                         rt.display.flush()
@@ -11555,7 +11671,7 @@ priv fn ArteryRuntime.drain_virtual_input(
                     for pi in 0..rt.wl_pointers.len() {
                         let p = rt.wl_pointers[pi]
                         if rt.ptr_clients.get_cloned(p) == .Some(pcid) && vein.VeinSys.wl_obj_version(p) >= 5u32 {
-                            vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                            post_pointer_frame(p)
                         }
                     }
                 }
@@ -12768,4 +12884,40 @@ test "crtc_possible_crtcs_ok honors primary plane possible_crtcs bitmasks" {
         vein.backend.RawDrmPlaneInfo { plane_id: 21u32, possible_crtcs: 0x1u32, plane_type: 2u32, crtc_id: 0u32 },
     ]
     assert crtc_possible_crtcs_ok(overlays.view_of(), overlays.len(), 4u64)
+}
+
+test "binding_keysym_str resolves non-QWERTY xkb keysyms and falls back to evdev" {
+    // Physical QWERTY q (evdev 16) on a Dvorak layout produces 'a' via xkb.
+    assert binding_keysym_str(16u32, 0x61u32) == "a"
+    // Physical QWERTY q on Dvorak apostrophe position.
+    assert binding_keysym_str(16u32, 0x27u32) == "'"
+    // Missing xkb keysym falls back to evdev_to_keysym.
+    assert binding_keysym_str(16u32, 0u32) == "q"
+    assert binding_keysym_str(1u32, 0xff1bu32) == "Escape"
+    assert binding_keysym_str(28u32, 0xff0du32) == "Return"
+    assert binding_keysym_str(115u32, 0x1008ff13u32) == "XF86AudioRaiseVolume"
+    assert binding_keysym_str(115u32, 0u32) == "XF86AudioRaiseVolume"
+
+    let bindings: Vec<artery.input.binding.Binding> = [
+        artery.input.binding.Binding { keysym: "a", action: .Exec("true") },
+    ]
+    assert artery.input.binding.match_key(bindings.view_of(), "default", 0u32, binding_keysym_str(16u32, 0x61u32), false) is .Some(_)
+    assert artery.input.binding.match_key(bindings.view_of(), "default", 0u32, binding_keysym_str(16u32, 0u32), false) is .None
+}
+
+test "consumed keycode tracking suppresses only matching key releases" {
+    let consumed_keys: Set<u32> = Set.new()
+    assert update_consumed_key(mut consumed_keys, 16u32, true, true)
+    assert consumed_keys.contains(16u32)
+    assert !update_consumed_key(mut consumed_keys, 17u32, true, false)
+    assert !consumed_keys.contains(17u32)
+
+    // Consumed press suppresses its matching release and clears the tracking entry.
+    assert update_consumed_key(mut consumed_keys, 16u32, false, false)
+    assert !consumed_keys.contains(16u32)
+    assert !update_consumed_key(mut consumed_keys, 16u32, false, false)
+
+    // Unconsumed press leaks no state: its release is delivered normally.
+    assert !update_consumed_key(mut consumed_keys, 17u32, false, false)
+    assert !update_consumed_key(mut consumed_keys, 28u32, false, false)
 }
