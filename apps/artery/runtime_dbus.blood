@@ -731,28 +731,50 @@ priv fn state_home_dir() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-priv fn runtime_base_dir() -> str needs { std.sys.Env, artery.sys.ArterySys } {
-    let raw_dir = match std.sys.Env.var("XDG_RUNTIME_DIR") {
-        .Some(v) => if v.is_empty() { "" } else { v }
-        .None => ""
+priv fn runtime_base_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(raw_dir) = std.sys.Env.var("XDG_RUNTIME_DIR") else { return .None }
+    // Fail closed: never synthesize a predictable /tmp/artery-runtime-<euid> path or accept relative paths.
+    if raw_dir.is_empty() || !raw_dir.starts_with("/") {
+        return .None
     }
-    if !raw_dir.is_empty() {
-        if raw_dir.len() > 1u64 && raw_dir.byte(raw_dir.len() - 1u64) == '/' {
-            raw_dir[0u64..(raw_dir.len() - 1u64)].clone()
-        } else {
-            raw_dir
-        }
+    let trimmed = if raw_dir.len() > 1u64 && raw_dir.byte(raw_dir.len() - 1u64) == '/' {
+        raw_dir[0u64..(raw_dir.len() - 1u64)].clone()
     } else {
-        "/tmp/artery-runtime-${artery.sys.ArterySys.geteuid()}"
+        raw_dir
     }
+    .Some(trimmed)
 }
 
-priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
-    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-    if exists { return true }
-    let _ = try { std.sys.Fs.make_dir_all(path)?; } catch { std.sys.IoError { .. } => return false }
+priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs, artery.sys.ArterySys } {
+    if path.is_empty() {
+        return false
+    }
+    // Single atomic mkdir at 0o700 (never make_dir_all + default-umask window). On EEXIST or
+    // any other error we fall through and strictly verify the existing path with lstat below.
     let _ = try { std.sys.Fs.create_dir_mode(path, 0o700u32)?; true } catch { std.sys.IoError { .. } => false }
-    true
+
+    // lstat semantics: symlinks report FileKind.Symlink, never Dir; non-directories report their kind.
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    if st.kind != std.sys.FileKind.Dir {
+        return false
+    }
+    if st.mode == 0u16 || (st.mode & 0o077u16) != 0u16 {
+        return false
+    }
+
+    // ArterySys.validate_unix_socket runs lstat and populates out_uid/out_mode (mode & 0777)
+    // before its S_ISSOCK branch (returning 2 for directories, 1 for symlinks, >=0 on lstat success).
+    // We read its lstat uid and cross-check kind == Dir above so symlinks/non-dirs are refused.
+    let uid: [u32; 1] = [0xffffffffu32]
+    let raw_mode: [u32; 1] = [0u32]
+    let rc = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        artery.sys.ArterySys.validate_unix_socket(cp, mut uid, mut raw_mode)
+    }
+    if rc < 0i32 {
+        return false
+    }
+    uid[0] == artery.sys.ArterySys.geteuid() && (raw_mode[0] & 0o077u32) == 0u32
 }
 
 priv fn write_state_json(rel_path: str, json: str) needs { std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
@@ -761,6 +783,9 @@ priv fn write_state_json(rel_path: str, json: str) needs { std.sys.Env, std.sys.
     let slash = full.rfind("/") catch { NotFound => return }
     let parent: view str = full[0..slash]
     let parent_owned = parent.to_owned()
+    if !(try { std.sys.Fs.exists(base)? } catch { std.sys.IoError { .. } => false }) {
+        let _ = try { std.sys.Fs.make_dir_all(base)?; true } catch { std.sys.IoError { .. } => return }
+    }
     if !ensure_private_dir(parent_owned) {
         return
     }
@@ -3970,16 +3995,16 @@ pub fn handle_screencast_pick_key(
     false
 }
 
-priv fn resolve_pipewire_socket() -> str needs { std.sys.Env, artery.sys.ArterySys } {
+priv fn resolve_pipewire_socket() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("PIPEWIRE_REMOTE") is .Some(pr) && !pr.is_empty() {
         if pr.starts_with("/") {
-            return pr
+            return .Some(pr)
         }
-        let base = runtime_base_dir()
-        return "$base/$pr"
+        let .Some(base) = runtime_base_dir() else { return .None }
+        return .Some("$base/$pr")
     }
-    let base = runtime_base_dir()
-    "$base/pipewire-0"
+    let .Some(base) = runtime_base_dir() else { return .None }
+    .Some("$base/pipewire-0")
 }
 
 priv fn handle_portal_screencast(
@@ -4005,7 +4030,10 @@ priv fn handle_portal_screencast(
             reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "unknown or empty session handle")
             return
         }
-        let sock_path = resolve_pipewire_socket()
+        let .Some(sock_path) = resolve_pipewire_socket() else {
+            reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", "XDG_RUNTIME_DIR is unset or invalid")
+            return
+        }
         let cpath = try { std.ffi.CStr.from_str(sock_path)? } catch {
             std.Malformed { .. } => {
                 reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", "invalid pipewire socket path")
@@ -6360,12 +6388,13 @@ pub fn handle_service_ipc(
 // org.freedesktop.impl.portal.Screenshot (v2)
 // ---------------------------------------------------------------------------
 
-pub fn screenshot_dir() -> str needs { std.sys.Env, artery.sys.ArterySys } {
-    "${runtime_base_dir()}/artery-screenshots"
+pub fn screenshot_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(base) = runtime_base_dir() else { return .None }
+    .Some("$base/artery-screenshots")
 }
 
 pub fn reap_old_screenshots() needs { std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
-    let dir = screenshot_dir()
+    let .Some(dir) = screenshot_dir() else { return }
     let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
     if !exists { return }
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
@@ -6464,7 +6493,11 @@ priv fn handle_portal_screenshot(
         }
     }
 
-    let dir = screenshot_dir()
+    let .Some(dir) = screenshot_dir() else {
+        artery.sys.log_err("portal screenshot: XDG_RUNTIME_DIR is unset or invalid")
+        reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        return
+    }
     if !artery.sys.ensure_private_dir_0700(dir) {
         artery.sys.log_err("portal screenshot: refusing unsafe screenshot directory $dir")
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
@@ -8260,4 +8293,125 @@ test "cancel_consent_picks_for_session prunes all portal pending_consents queues
     let tx = state.ipc.clients[0].tx_buf.to_str() ?? ""
     assert tx.contains("{\"type\":\"screencast.pick.done\",\"id\":41}")
     assert !tx.contains("\"id\":42}")
+}
+
+priv fn test_rt_dir_mode(path: str) -> Option<u32> needs { std.os.Libc } {
+    let st = std.os.lstat(path) catch { std.os.Errno { .. } => return .None }
+    .Some(std.sys.stat_mode(st).to_u32())
+}
+
+priv fn test_rt_chmod_path(path: str, mode: u32) -> bool needs { std.os.Libc } {
+    let fd = std.os.Libc.open(path, 0i32, 0u32) catch { std.os.Errno { .. } => return false }
+    let ok = try { std.os.fchmod(fd, mode)?; true } catch { std.os.Errno { .. } => false }
+    let closed = try { std.os.close(std.os.from_raw(fd))?; true } catch { std.os.Errno { .. } => false }
+    ok && closed
+}
+
+priv fn test_rt_rm_quiet(path: str) needs { std.os.Libc } {
+    std.os.unlink_quiet(path)
+}
+
+priv fn test_rt_rmdir_checked(path: str) -> bool needs { std.os.Libc } {
+    try { std.os.rmdir(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+test "ensure_private_dir creates 0700 dirs and rejects symlinks and permissive modes" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        provide { std.sys.Env.Test, std.sys.SystemFs } {
+            let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let base = "$tmp_base/artery-priv-dir-test-${artery.sys.ArterySys.getpid()}-${artery.sys.ArterySys.monotonic_ns()}"
+            std.os.mkdir(base, 0o700u32) catch { std.os.Errno { .. } => assert false }
+            assert test_rt_chmod_path(base, 0o700u32)
+
+            // Fresh directory is created with 0o700 and re-verifying it is idempotent.
+            let fresh = "$base/fresh"
+            assert ensure_private_dir(fresh)
+            if test_rt_dir_mode(fresh) is .Some(m) {
+                assert (m & 0o170000u32) == 0o040000u32
+                assert (m & 0o777u32) == 0o700u32
+            } else {
+                assert false
+            }
+            assert ensure_private_dir(fresh)
+
+            // Pre-existing group/world-accessible directories are refused, not chmodded behind their back.
+            let group_dir = "$base/group"
+            std.os.mkdir(group_dir, 0o700u32) catch { std.os.Errno { .. } => assert false }
+            assert test_rt_chmod_path(group_dir, 0o750u32)
+            assert !ensure_private_dir(group_dir)
+            assert test_rt_chmod_path(group_dir, 0o777u32)
+            assert !ensure_private_dir(group_dir)
+
+            // Symlink to a private 0700 target is refused and left intact.
+            let link_path = "$base/link"
+            std.os.symlink(fresh, link_path) catch { std.os.Errno { .. } => assert false }
+            assert !ensure_private_dir(link_path)
+            if test_rt_dir_mode(link_path) is .Some(m) {
+                assert (m & 0o170000u32) == 0o120000u32
+            } else {
+                assert false
+            }
+            assert ensure_private_dir(fresh)
+
+            // Dangling symlink (would be ENOENT under stat) is also refused and not replaced.
+            let dangling = "$base/dangling"
+            std.os.symlink("$base/nonexistent-target", dangling) catch { std.os.Errno { .. } => assert false }
+            assert !ensure_private_dir(dangling)
+            if test_rt_dir_mode(dangling) is .Some(m) {
+                assert (m & 0o170000u32) == 0o120000u32
+            } else {
+                assert false
+            }
+
+            // Regular file at path is refused and left intact.
+            let file_path = "$base/plainfile"
+            std.sys.Fs.write(file_path, [109u8, 97u8, 114u8, 107u8]) catch { std.sys.IoError { .. } => assert false }
+            assert !ensure_private_dir(file_path)
+            if test_rt_dir_mode(file_path) is .Some(m) {
+                assert (m & 0o170000u32) == 0o100000u32
+            } else {
+                assert false
+            }
+
+            test_rt_rm_quiet(dangling)
+            test_rt_rm_quiet(link_path)
+            test_rt_rm_quiet(file_path)
+            assert test_rt_rmdir_checked(group_dir)
+            assert test_rt_rmdir_checked(fresh)
+            assert test_rt_rmdir_checked(base)
+        }
+    }
+}
+
+test "runtime_base_dir fails closed without XDG_RUNTIME_DIR and never falls back to /tmp" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        std.sys.Env.Test.unset("XDG_RUNTIME_DIR")
+        std.sys.Env.Test.unset("PIPEWIRE_REMOTE")
+        assert runtime_base_dir() is .None
+        assert screenshot_dir() is .None
+        assert resolve_pipewire_socket() is .None
+
+        // Empty and relative XDG_RUNTIME_DIR values are equally unsafe.
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "")
+        assert runtime_base_dir() is .None
+        assert screenshot_dir() is .None
+        assert resolve_pipewire_socket() is .None
+
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "relative-runtime")
+        assert runtime_base_dir() is .None
+        assert resolve_pipewire_socket() is .None
+
+        // Relative PIPEWIRE_REMOTE cannot be resolved without a runtime dir; absolute still works.
+        std.sys.Env.Test.set("PIPEWIRE_REMOTE", "pipewire-custom")
+        assert resolve_pipewire_socket() is .None
+        std.sys.Env.Test.set("PIPEWIRE_REMOTE", "/run/user/1000/pipewire-0")
+        assert resolve_pipewire_socket() == .Some("/run/user/1000/pipewire-0")
+
+        // Valid XDG_RUNTIME_DIR resolves and trims a trailing slash, never touching /tmp/artery-runtime-*.
+        std.sys.Env.Test.unset("PIPEWIRE_REMOTE")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000/")
+        assert runtime_base_dir() == .Some("/run/user/1000")
+        assert screenshot_dir() == .Some("/run/user/1000/artery-screenshots")
+        assert resolve_pipewire_socket() == .Some("/run/user/1000/pipewire-0")
+    }
 }
