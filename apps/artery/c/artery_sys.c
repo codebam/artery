@@ -1332,30 +1332,48 @@ void artery_sys_blit_surface_alpha(
     uint8_t alpha
 ) {
     if (!dst || !src || fw <= 0 || fh <= 0 || sw <= 0 || sh <= 0 || alpha == 0u) return;
+    if ((uint64_t)stride < (uint64_t)(uint32_t)sw * 4u) return;
     int opaque = (fmt == 1u);
     uint32_t ga = (uint32_t)alpha;
-    int32_t y0 = dst_y < 0 ? -dst_y : 0;
-    int32_t y1 = sh;
-    if (dst_y + y1 > fh) y1 = fh - dst_y;
-    int32_t x0 = dst_x < 0 ? -dst_x : 0;
-    int32_t x1 = sw;
-    if (dst_x + x1 > fw) x1 = fw - dst_x;
-    if (x0 >= x1 || y0 >= y1) return;
+    int64_t y0_64 = dst_y < 0 ? -(int64_t)dst_y : 0;
+    int64_t y1_64 = sh;
+    if ((int64_t)dst_y + y1_64 > (int64_t)fh) y1_64 = (int64_t)fh - (int64_t)dst_y;
+    int64_t x0_64 = dst_x < 0 ? -(int64_t)dst_x : 0;
+    int64_t x1_64 = sw;
+    if ((int64_t)dst_x + x1_64 > (int64_t)fw) x1_64 = (int64_t)fw - (int64_t)dst_x;
+    if (x0_64 >= x1_64 || y0_64 >= y1_64) return;
+    int32_t y0 = (int32_t)y0_64;
+    int32_t y1 = (int32_t)y1_64;
+    int32_t x0 = (int32_t)x0_64;
+    int32_t x1 = (int32_t)x1_64;
+    uint64_t count = (uint64_t)(x1 - x0);
+    uint64_t nbytes64 = count * 4u;
+    if ((uint64_t)stride < nbytes64) return;
+    int64_t dx_base = (int64_t)dst_x + (int64_t)x0;
+    if (dx_base < 0) return;
+    uint64_t dcol_bytes = (uint64_t)dx_base * 4u;
 
     for (int32_t row = y0; row < y1; row++) {
-        int32_t ry = src_y + row;
-        if (ry < 0) continue;
-        size_t srow = (size_t)ry * (size_t)stride + (size_t)(src_x + x0) * 4u;
-        size_t drow = ((size_t)(dst_y + row) * (size_t)fw + (size_t)(dst_x + x0)) * 4u;
-        size_t count = (size_t)(x1 - x0);
-        if (srow + count * 4u > src_len || drow + count * 4u > dst_len) continue;
+        int64_t ry = (int64_t)src_y + (int64_t)row;
+        if (ry < 0 || ry >= (int64_t)sh) continue;
+        int64_t sx = (int64_t)src_x + (int64_t)x0;
+        if (sx < 0) continue;
+        int64_t dy = (int64_t)dst_y + (int64_t)row;
+        if (dy < 0 || dy >= (int64_t)fh) continue;
+        uint64_t srow64 = (uint64_t)ry * (uint64_t)stride + (uint64_t)sx * 4u;
+        uint64_t drow64 = (uint64_t)dy * (uint64_t)fw * 4u + dcol_bytes;
+        if (srow64 > (uint64_t)src_len || drow64 > (uint64_t)dst_len) continue;
+        if (nbytes64 > (uint64_t)src_len - srow64 || nbytes64 > (uint64_t)dst_len - drow64) continue;
+        size_t srow = (size_t)srow64;
+        size_t drow = (size_t)drow64;
+        size_t count_sz = (size_t)count;
         if (opaque && ga == 255u) {
-            memcpy(dst + drow, src + srow, count * 4u);
+            memcpy(dst + drow, src + srow, count_sz * 4u);
         } else if (opaque) {
             const uint8_t *sp = src + srow;
             uint8_t *dp = dst + drow;
             uint32_t inv = 255u - ga;
-            for (size_t i = 0; i < count; i++) {
+            for (size_t i = 0; i < count_sz; i++) {
                 uint32_t b = (sp[i * 4u + 0u] * ga + dp[i * 4u + 0u] * inv) / 255u;
                 uint32_t g = (sp[i * 4u + 1u] * ga + dp[i * 4u + 1u] * inv) / 255u;
                 uint32_t r = (sp[i * 4u + 2u] * ga + dp[i * 4u + 2u] * inv) / 255u;
@@ -1367,7 +1385,7 @@ void artery_sys_blit_surface_alpha(
         } else if (ga == 255u) {
             const uint8_t *sp = src + srow;
             uint8_t *dp = dst + drow;
-            for (size_t i = 0; i < count; i++) {
+            for (size_t i = 0; i < count_sz; i++) {
                 uint32_t sa = sp[i * 4u + 3u];
                 if (sa == 255u) {
                     dp[i * 4u + 0u] = sp[i * 4u + 0u];
@@ -1388,7 +1406,7 @@ void artery_sys_blit_surface_alpha(
         } else {
             const uint8_t *sp = src + srow;
             uint8_t *dp = dst + drow;
-            for (size_t i = 0; i < count; i++) {
+            for (size_t i = 0; i < count_sz; i++) {
                 uint32_t sp_a = sp[i * 4u + 3u];
                 if (sp_a > 0u) {
                     uint32_t sa = (sp_a * ga) / 255u;
@@ -1583,7 +1601,7 @@ void artery_sys_fill_rect_alpha(
             size_t row_off = (size_t)dy * (size_t)fw * 4u;
             size_t end_off = row_off + (size_t)x1 * 4u;
             if (row_off >= dst_len) break;
-            if (end_off <= dst_len) {
+            if (end_off <= dst_len && ((uintptr_t)(dst + row_off) & 3u) == 0u) {
                 uint32_t *dp = (uint32_t *)(dst + row_off);
                 for (int32_t dx = x0; dx < x1; dx++) {
                     dp[dx] = px;
@@ -2012,10 +2030,16 @@ int32_t artery_sys_launch_desktop_app(const char *app_id) {
 void artery_sys_fill_bg(uint8_t *dst, size_t dst_len, uint8_t b, uint8_t g, uint8_t r) {
     if (!dst || dst_len < 4) return;
     uint32_t px = (uint32_t)b | ((uint32_t)g << 8) | ((uint32_t)r << 16) | (0xffu << 24);
-    uint32_t *p = (uint32_t *)dst;
     size_t n = dst_len / 4u;
-    for (size_t i = 0; i < n; i++) {
-        p[i] = px;
+    if (((uintptr_t)dst & 3u) == 0u) {
+        uint32_t *p = (uint32_t *)dst;
+        for (size_t i = 0; i < n; i++) {
+            p[i] = px;
+        }
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            memcpy(dst + i * 4u, &px, 4u);
+        }
     }
 }
 
