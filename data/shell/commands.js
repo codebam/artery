@@ -18,9 +18,11 @@
  * A URL interpolated into a shell line has to be quoted for the shell and not
  * for JSON: JSON.stringify leaves `$`, backticks and backslashes alone, and
  * `$(...)` is expanded inside double quotes. Single quotes are the one quoting
- * the shell cannot misread; a quote inside is closed, escaped and reopened. */
+ * the shell cannot misread; a quote inside is closed, escaped and reopened.
+ * Embedded NUL bytes are stripped first: `/bin/sh -c` truncates its command at
+ * the first NUL, which could cut off the closing quote. */
 function shQuote(word) {
-  return `'${String(word).replace(/'/g, "'\\''")}'`;
+  return `'${String(word).replace(/\u0000/g, '').replace(/'/g, "'\\''")}'`;
 }
 
 function handleShellCommand(command, args) {
@@ -561,6 +563,65 @@ function cancelLiveGesture() {
    coordinate and length taken off the wire: 1 MiB is two 8K-wide screens. */
 const MAX_INBOUND_PX = 1 << 20;
 
+/* Cap for `session.restore.state`, matching the compositor's own state-file
+   cap. A restore is parsed as JSON here, so an unbounded string is a way for
+   a peer to make the page allocate and parse arbitrarily much data. */
+const MAX_SESSION_BYTES = 1 << 20;
+
+/* Length caps for fields of a notification, matching the notification
+   service (apps/artery/services/notification.blood). */
+const MAX_INBOUND_NOTIFICATION_APP_NAME = 256;
+const MAX_INBOUND_NOTIFICATION_SUMMARY = 1024;
+const MAX_INBOUND_NOTIFICATION_BODY = 16384;
+const MAX_INBOUND_NOTIFICATION_ICON = 2048;
+const MAX_INBOUND_NOTIFICATION_TIMEOUT_MS = 0x7fffffff;
+
+/* Caps for status mounts and the tray, matching services/tray.blood. */
+const MAX_INBOUND_STATUS_MOUNTS = 256;
+const MAX_INBOUND_MOUNT_PATH = 4096;
+const MAX_INBOUND_TRAY_ITEMS = 256;
+const MAX_INBOUND_TRAY_ID = 1024;
+const MAX_INBOUND_TRAY_TITLE = 1024;
+const MAX_INBOUND_TRAY_TOOLTIP = 4096;
+const MAX_INBOUND_TRAY_ICON_BYTES = 4 * 1024 * 1024;
+const MAX_INBOUND_TRAY_MENU_DEPTH = 16;
+const MAX_INBOUND_TRAY_MENU_ITEMS = 512;
+const TRAY_ITEM_STATUSES = new Set(['active', 'passive', 'needs-attention']);
+
+/* A finite number test shared by the telemetry and tray sanitizers. */
+function inboundFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/* A wire string for a text field: wrong types read as absent rather than
+   reaching textContent / keyNavRowEl as something they did not expect, and
+   overlong values are truncated to the field's documented cap. */
+function inboundBoundedText(value, maxLength) {
+  if (typeof value !== 'string') return '';
+  return value.length > maxLength ? value.slice(0, maxLength) : value;
+}
+
+/* UTF-8 byte length with an early exit once the cap is crossed. */
+function inboundUtf8BytesWithin(str, maxBytes) {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length
+        && str.charCodeAt(i + 1) >= 0xdc00 && str.charCodeAt(i + 1) <= 0xdfff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+    if (bytes > maxBytes) return false;
+  }
+  return true;
+}
+
 /* A u32 identity, or null. Never rounded; see above. */
 function inboundId(value) {
   return typeof value === 'number' && Number.isInteger(value)
@@ -599,10 +660,14 @@ function inboundOptional(message, field, test) {
 }
 
 /* A workspace reference from an external bar: the protocol spells one as a
-   string, and a number is read the same way by `workspaceRequested`. */
+   string, and a number is read the same way by `workspaceRequested`. A
+   numeric reference must be a real workspace id (state.js `validWorkspaceId`:
+   1..0xffffffff, never 0 or a fraction), and a string is bounded so a peer
+   cannot hand the parser an arbitrarily long id. */
 function inboundWorkspaceRef(value) {
-  if (typeof value === 'string') return true;
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+  if (typeof value === 'string') return value.length > 0 && value.length <= 128;
+  return typeof value === 'number' && Number.isInteger(value)
+    && value >= 1 && value <= 0xffffffff;
 }
 
 /* One notification's `actions` as its readers may see it: a list of rows the
@@ -627,16 +692,104 @@ function inboundNotificationActions(value) {
 /* One notification as its readers may see it: `urgency` snapped into the
    three values that mean something (0 low, 1 normal, 2 critical — the only
    ones with styling, and anything at or above 2 never expires, so 255 was a
-   permanent, unstyled popup), and `actions` rebuilt row by row. A
-   notification that is not an object at all is not one the page can draw. */
+   permanent, unstyled popup), `actions` rebuilt row by row, text fields
+   bounded to the notification service's own caps, and `timeout` accepted only
+   as a finite non-negative number in the signed-i32 range. A notification
+   that is not an object at all is not one the page can draw. */
 function inboundNotification(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const urgency = inboundAmount(value.urgency, 0, 2);
-  return {
+  const out = {
     ...value,
     urgency: urgency === null ? 1 : urgency,
     actions: inboundNotificationActions(value.actions),
   };
+  if (Object.hasOwn(value, 'app_name')) {
+    out.app_name = inboundBoundedText(value.app_name,
+      MAX_INBOUND_NOTIFICATION_APP_NAME);
+  }
+  if (Object.hasOwn(value, 'summary')) {
+    out.summary = inboundBoundedText(value.summary,
+      MAX_INBOUND_NOTIFICATION_SUMMARY);
+  }
+  if (Object.hasOwn(value, 'body')) {
+    out.body = inboundBoundedText(value.body, MAX_INBOUND_NOTIFICATION_BODY);
+  }
+  if (Object.hasOwn(value, 'icon')) {
+    out.icon = inboundBoundedText(value.icon, MAX_INBOUND_NOTIFICATION_ICON);
+  }
+  if (Object.hasOwn(value, 'timeout')) {
+    if (typeof value.timeout === 'number' && Number.isFinite(value.timeout)
+        && value.timeout >= 0) {
+      out.timeout = Math.min(MAX_INBOUND_NOTIFICATION_TIMEOUT_MS,
+        Math.round(value.timeout));
+    } else {
+      delete out.timeout;
+    }
+  }
+  return out;
+}
+
+/* One tray item from `tray.update`, rebuilt to the fields the bar reads. Every
+   string is bounded and `status` is restricted to the three StatusNotifier
+   values, so an item cannot inject classes or carry an unbounded payload. */
+function inboundTrayItem(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (typeof value.id !== 'string' || value.id.length === 0
+      || value.id.length > MAX_INBOUND_TRAY_ID) return null;
+  if (typeof value.icon !== 'string'
+      || value.icon.length > MAX_INBOUND_TRAY_ICON_BYTES) return null;
+  if (typeof value.title !== 'string'
+      || value.title.length > MAX_INBOUND_TRAY_TITLE) return null;
+  if (typeof value.tooltip !== 'string'
+      || value.tooltip.length > MAX_INBOUND_TRAY_TOOLTIP) return null;
+  if (typeof value.status !== 'string' || !TRAY_ITEM_STATUSES.has(value.status)) {
+    return null;
+  }
+  return {
+    id: value.id,
+    title: value.title,
+    status: value.status,
+    icon: value.icon,
+    tooltip: value.tooltip,
+    is_menu: value.is_menu === true,
+    has_menu: value.has_menu === true,
+  };
+}
+
+/* One tray menu row and its subtree, with the same depth/node bounds the
+   compositor's dbusmenu parser enforces. Malformed rows are dropped; a
+   non-array `children` is not a subtree. */
+function inboundTrayMenuRow(value, depth, budget) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (budget.nodes >= MAX_INBOUND_TRAY_MENU_ITEMS) return null;
+  const idValid = (inboundFiniteNumber(value.id) && Number.isInteger(value.id))
+    || (typeof value.id === 'string' && value.id.length > 0
+      && value.id.length <= MAX_INBOUND_TRAY_ID);
+  if (!idValid) return null;
+  budget.nodes += 1;
+  const row = {
+    id: value.id,
+    label: inboundBoundedText(value.label, MAX_INBOUND_TRAY_TITLE),
+    kind: value.kind === 'separator' ? 'separator' : 'standard',
+    enabled: value.enabled === true,
+    toggle: value.toggle === 'checkmark' || value.toggle === 'radio'
+      ? value.toggle : null,
+    checked: value.checked === true,
+    icon: typeof value.icon === 'string'
+      ? value.icon.slice(0, MAX_INBOUND_TRAY_ICON_BYTES) : '',
+  };
+  if (Array.isArray(value.children) && value.children.length > 0
+      && depth < MAX_INBOUND_TRAY_MENU_DEPTH) {
+    const children = [];
+    for (const child of value.children) {
+      if (budget.nodes >= MAX_INBOUND_TRAY_MENU_ITEMS) break;
+      const clean = inboundTrayMenuRow(child, depth + 1, budget);
+      if (clean !== null) children.push(clean);
+    }
+    if (children.length > 0) row.children = children;
+  }
+  return row;
 }
 
 /* The message as the handlers may see it, or null when it is not one the page
@@ -785,12 +938,41 @@ function sanitizeInbound(message) {
       }
       return message;
 
-    case 'status.update':
+    case 'status.update': {
       /* The sample is drawn, not measured, and showStatusOsd already matches
          `osd` against the three kinds it knows. A wrong-typed one is a sample
-         with no OSD in it, not a reason to throw. */
-      return inboundOptional(message, 'osd', (v) => typeof v === 'string')
-        ? message : null;
+         with no OSD in it, not a reason to throw. Telemetry is kept only when
+         it is a finite number (`-1` remains the unavailable sentinel), and
+         mounts are rebuilt row by row: a non-array list refuses the whole
+         sample, malformed rows are dropped. */
+      if (!inboundOptional(message, 'osd', (v) => typeof v === 'string')) {
+        return null;
+      }
+      const out = { ...message };
+      for (const field of ['cpu', 'memory', 'load', 'disk_free', 'disk_total',
+        'net_rx', 'net_tx', 'volume', 'mic_volume', 'brightness']) {
+        if (!Object.hasOwn(out, field)) continue;
+        if (!inboundFiniteNumber(out[field])) delete out[field];
+      }
+      if (out.mounts === undefined || out.mounts === null) {
+        delete out.mounts;
+      } else if (!Array.isArray(out.mounts)) {
+        return null;
+      } else if (out.mounts.length > MAX_INBOUND_STATUS_MOUNTS) {
+        return null;
+      } else {
+        out.mounts = out.mounts
+          .filter((mount) => mount && typeof mount === 'object'
+            && !Array.isArray(mount)
+            && typeof mount.path === 'string'
+            && mount.path.length > 0
+            && mount.path.length <= MAX_INBOUND_MOUNT_PATH
+            && inboundFiniteNumber(mount.total)
+            && inboundFiniteNumber(mount.free))
+          .map((mount) => ({ ...mount }));
+      }
+      return out;
+    }
 
     case 'clipboard.history':
       return !inboundOptional(message, 'entries', Array.isArray) ? null : message;
@@ -820,10 +1002,22 @@ function sanitizeInbound(message) {
       return generation === null ? null : { ...message, generation };
     }
 
-    case 'tray.update':
-      return !inboundOptional(message, 'items', Array.isArray) ? null : message;
+    case 'tray.update': {
+      if (!inboundOptional(message, 'items', Array.isArray)) return null;
+      const rawItems = Array.isArray(message.items) ? message.items : [];
+      const items = [];
+      for (const item of rawItems.slice(0, MAX_INBOUND_TRAY_ITEMS)) {
+        const clean = inboundTrayItem(item);
+        if (clean !== null) items.push(clean);
+      }
+      return { ...message, items };
+    }
 
     case 'tray.menu': {
+      if (typeof message.id !== 'string' || message.id.length === 0
+          || message.id.length > MAX_INBOUND_TRAY_ID) {
+        return null;
+      }
       if (!inboundOptional(message, 'items', Array.isArray)) return null;
       const out = { ...message };
       for (const field of ['x', 'y']) {
@@ -832,6 +1026,15 @@ function sanitizeInbound(message) {
         if (at === null) return null;
         out[field] = at;
       }
+      const budget = { nodes: 0 };
+      const rawItems = Array.isArray(message.items) ? message.items : [];
+      const items = [];
+      for (const raw of rawItems) {
+        if (budget.nodes >= MAX_INBOUND_TRAY_MENU_ITEMS) break;
+        const row = inboundTrayMenuRow(raw, 0, budget);
+        if (row !== null) items.push(row);
+      }
+      out.items = items;
       return out;
     }
 
@@ -845,9 +1048,15 @@ function sanitizeInbound(message) {
       return message;
     }
 
-    /* The session file is text the page parses; anything else is not a file. */
-    case 'session.restore':
-      return typeof message.state === 'string' ? message : null;
+    /* The session file is text the page parses; anything else is not a file,
+       and a file past the compositor's 1 MiB cap is not one this page should
+       allocate and JSON.parse. */
+    case 'session.restore': {
+      if (typeof message.state !== 'string') return null;
+      if (message.state.length > MAX_SESSION_BYTES) return null;
+      if (!inboundUtf8BytesWithin(message.state, MAX_SESSION_BYTES)) return null;
+      return message;
+    }
 
     case 'session.lock':
     case 'session.lock.error': {
@@ -869,7 +1078,8 @@ function sanitizeInbound(message) {
       }
       if (!Array.isArray(message.args)) return null;
       const args = message.args.filter((arg) => typeof arg === 'string'
-        || typeof arg === 'number' || typeof arg === 'boolean');
+        || (typeof arg === 'number' && Number.isFinite(arg))
+        || typeof arg === 'boolean');
       return args.length === message.args.length ? { ...message, args } : null;
     }
 
@@ -894,7 +1104,8 @@ function sanitizeInbound(message) {
     }
 
     case 'mpris.update':
-      return inboundOptional(message, 'player', (v) => typeof v === 'object')
+      return inboundOptional(message, 'player',
+        (v) => typeof v === 'object' && v !== null && !Array.isArray(v))
         ? message : null;
 
     /* A radio snapshot is a list of rows the picker draws verbatim, so each
@@ -973,6 +1184,12 @@ let widgetLoadGeneration = 0;
 let wallpaperLoadGeneration = 0;
 let notificationLoadGeneration = 0;
 const pendingViewReplay = [];
+/* Front-of-first-config queue bound: a config that never arrives (or a peer
+   that sends a flood of view messages before it) must not be able to grow this
+   array without limit. Oldest entries are dropped on overflow, with a single
+   warning per queueing episode. */
+const MAX_PENDING_VIEW_REPLAY = 2048;
+let pendingViewReplayWarned = false;
 
 /* Set by `output.layout` when its own sync already ran relayoutAll() and a
  * `view.query` was sent. The immediate Config reply can skip its duplicate
@@ -1048,36 +1265,62 @@ const EXTENSION_SPECS = {
  * `VIEWPORT_ALLOW_REMOTE_SHELL=1` is honored only through the bridge's own
  * `ALLOW_REMOTE` flag (injected by the compositor; `window.ALLOW_REMOTE` /
  * `globalThis.ALLOW_REMOTE` when present), never inferred from the page's
- * own origin. */
-function extensionScriptUrlAllowed(rawUrl) {
+ * own origin. The remote flag is captured once when this file loads
+ * (`LOADED_ALLOW_REMOTE`); reading it live would let any script that can
+ * assign `window.ALLOW_REMOTE` / `globalThis.ALLOW_REMOTE` after load turn
+ * the gate off. */
+const LOADED_ALLOW_REMOTE = (() => {
+  try {
+    if (typeof ALLOW_REMOTE !== 'undefined') return ALLOW_REMOTE === true;
+    if (typeof window !== 'undefined' && window
+        && Object.hasOwn(window, 'ALLOW_REMOTE')) {
+      return window.ALLOW_REMOTE === true;
+    }
+    if (typeof globalThis !== 'undefined' && globalThis
+        && Object.hasOwn(globalThis, 'ALLOW_REMOTE')) {
+      return globalThis.ALLOW_REMOTE === true;
+    }
+  } catch (_) {
+    return false;
+  }
+  return false;
+})();
+
+/* The normalized URL when the gate allows it, or null. Returning the parsed
+ * `url.href` keeps the loader and the gate looking at the exact same URL. */
+function extensionScriptUrlNormalized(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return null;
   let url;
   try {
     const base = typeof location !== 'undefined' && location.href
       ? location.href : 'file:///';
     url = new URL(rawUrl, base);
-  } catch {
-    return false;
+  } catch (_) {
+    return null;
   }
   const protocol = url.protocol.toLowerCase();
   const host = (url.hostname || '').toLowerCase();
   const isLoopbackHost = host === '' || host === 'localhost'
     || host === '127.0.0.1' || host === '::1' || host === '[::1]';
   if (protocol === 'file:') {
-    if (!isLoopbackHost) return false;
-    if (url.username || url.password) return false;
-    return true;
+    if (!isLoopbackHost) return null;
+    if (url.username || url.password) return null;
+    return url.href;
   }
-  if (protocol !== 'http:' && protocol !== 'https:') return false;
-  if (url.username || url.password) return false;
+  if (protocol !== 'http:' && protocol !== 'https:') return null;
+  if (url.username || url.password) return null;
   if (host === 'localhost' || host === '127.0.0.1'
       || host === '::1' || host === '[::1]') {
-    return true;
+    return url.href;
   }
-  const allowRemote = typeof ALLOW_REMOTE !== 'undefined' ? ALLOW_REMOTE
-    : (typeof window !== 'undefined' ? window.ALLOW_REMOTE
-      : (typeof globalThis !== 'undefined' ? globalThis.ALLOW_REMOTE : undefined));
-  return allowRemote === true;
+  return LOADED_ALLOW_REMOTE === true ? url.href : null;
 }
+
+function extensionScriptUrlAllowed(rawUrl) {
+  return extensionScriptUrlNormalized(rawUrl) !== null;
+}
+
+const MAX_EXTENSION_SCRIPT_TIMEOUT_MS = 10000;
 
 function loadExtensionScript(spec, entry, generation) {
   const { kind, registry, sources, getGeneration } = spec;
@@ -1086,11 +1329,14 @@ function loadExtensionScript(spec, entry, generation) {
       reject(new Error(`invalid ${kind} extension manifest entry`));
       return;
     }
-    if (!extensionScriptUrlAllowed(entry.url)) {
+    /* Gate and assignment both use the parsed `url.href`, so the string the
+       browser fetches is exactly the one that was validated. */
+    const scriptUrl = extensionScriptUrlNormalized(entry.url);
+    if (scriptUrl === null) {
       reject(new Error(`${kind} extension script URL is not local: ${entry.url}`));
       return;
     }
-    if (sources.get(entry.name) === entry.url) {
+    if (sources.get(entry.name) === scriptUrl) {
       resolve();
       return;
     }
@@ -1099,11 +1345,32 @@ function loadExtensionScript(spec, entry, generation) {
       return;
     }
     const script = document.createElement('script');
-    script.src = entry.url;
+    script.src = scriptUrl;
     script.async = false;
     script.dataset[`${kind}Name`] = entry.name;
     script.dataset[`${kind}Generation`] = String(generation);
+    let settled = false;
+    let loadTimer = null;
+    const clearLoadTimer = () => {
+      if (loadTimer !== null) {
+        clearTimeout(loadTimer);
+        loadTimer = null;
+      }
+    };
+    /* A script element that never fires onload/onerror would otherwise hold
+       the manifest promise and the config gate open forever. */
+    loadTimer = setTimeout(() => {
+      loadTimer = null;
+      if (settled) return;
+      settled = true;
+      script.remove?.();
+      reject(new Error(`${kind} extension script timed out: ${scriptUrl}`));
+    }, MAX_EXTENSION_SCRIPT_TIMEOUT_MS);
+    if (loadTimer && typeof loadTimer.unref === 'function') loadTimer.unref();
     script.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearLoadTimer();
       if (generation !== getGeneration()) {
         reject(new Error(`stale load of ${entry.url}`));
         return;
@@ -1112,10 +1379,15 @@ function loadExtensionScript(spec, entry, generation) {
         reject(new Error(`${entry.url} did not register ${kind} ${entry.name}`));
         return;
       }
-      sources.set(entry.name, entry.url);
+      sources.set(entry.name, scriptUrl);
       resolve();
     };
-    script.onerror = () => reject(new Error(`could not load ${entry.url}`));
+    script.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearLoadTimer();
+      reject(new Error(`could not load ${entry.url}`));
+    };
     document.head.append(script);
   });
 }
@@ -1123,7 +1395,11 @@ function loadExtensionScript(spec, entry, generation) {
 function loadExtensionManifest(spec, entries, generation) {
   const manifest = Array.isArray(entries) ? entries : [];
   const pending = manifest.filter((entry) => {
-    if (spec.sources.get(entry?.name) === entry?.url) return false;
+    const scriptUrl = typeof entry?.url === 'string'
+      ? extensionScriptUrlNormalized(entry.url) : null;
+    if (scriptUrl !== null && spec.sources.get(entry?.name) === scriptUrl) {
+      return false;
+    }
     /* An extension already registered directly in-page without a script URL
        (custom shell markup or test harnesses) needs no fetch; one registered
        by a different script URL still runs through loadExtensionScript so the
@@ -1311,6 +1587,7 @@ function finishLayoutConfig(message, skipDuplicateConfig = false) {
           console.error(`viewport: replay: ${error?.message ?? error}`);
         }
       }
+      pendingViewReplayWarned = false;
     }
   }
 }
@@ -1900,6 +2177,13 @@ function deliverViewportMessage(message) {
   }
 
   if (!initialConfigReady && clean.type.startsWith('view.')) {
+    if (pendingViewReplay.length >= MAX_PENDING_VIEW_REPLAY) {
+      pendingViewReplay.shift();
+      if (!pendingViewReplayWarned) {
+        pendingViewReplayWarned = true;
+        console.warn(`viewport: pending view replay cap ${MAX_PENDING_VIEW_REPLAY} reached; dropping oldest messages`);
+      }
+    }
     pendingViewReplay.push(clean);
     return true;
   }
