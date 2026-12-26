@@ -11770,6 +11770,18 @@ emit({ type: 'view.removed', id: 4 });
       !threw && warns >= 1);
   }
 
+  /* 7. `player` on an mpris.update is one player object (or absent), never an
+     *    array of players — `typeof [] === 'object'` would let a list slip
+     *    through a bare type check. */
+  {
+    const sanitize = sh.sanitizeInboundForTest;
+    check('mpris.update rejects an array player but accepts an object or none',
+      sanitize({ type: 'mpris.update', player: [] }) === null
+      && sanitize({ type: 'mpris.update', player: [{}] }) === null
+      && sanitize({ type: 'mpris.update', player: null }) !== null
+      && sanitize({ type: 'mpris.update', player: { id: 'mpv' } })?.player?.id === 'mpv');
+  }
+
   /* 8. A notification is validated at ingestion. `urgency` past critical
      *    styled nothing (the stylesheet has urgency-0/1/2 only) and was read
      *    as critical-never-expires, and a non-array `actions` threw in the
