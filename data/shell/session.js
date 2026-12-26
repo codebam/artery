@@ -16,34 +16,89 @@
 /* Serialise a subtree, replacing each window with the application that was in
  * it. A leaf whose application is unknown — a slot that was never claimed — is
  * dropped rather than written back out, or an application that never returns
- * would haunt the layout across every future restart. */
-function serialiseNode(node) {
-  if (node.type === 'leaf') {
-    const view = views.get(node.id);
-    const swallowed = view?.swallowParent != null
-      ? views.get(view.swallowParent) : null;
-    const identity = swallowed ?? view;
-    const app = swallowed
-      ? (swallowed.app_id || swallowed.title || swallowed.tag)
-      : (view ? (view.app_id || view.title || view.tag) : node.app);
-    if (!app) return null;
-    return {
-      type: 'leaf', app,
-      ...(identity?.tag ? { tag: identity.tag } : (node.tag ? { tag: node.tag } : {})),
-      weight: node.weight ?? 1,
-      ...(node.width !== undefined ? { width: node.width } : {}),
-      ...(identity?.pseudotile ? { pseudotile: identity.pseudotile }
-        : (node.pseudotile ? { pseudotile: node.pseudotile } : {})),
-    };
+ * would haunt the layout across every future restart.
+ *
+ * Like reviveNode, the walk is iterative on an explicit stack: depth is
+ * derived from the node budget (MAX_SESSION_DEPTH), so a restored chain can
+ * be thousands of levels deep and recursing here would overflow the call
+ * stack. */
+function serialiseNode(root) {
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return null;
+
+  let serialisedRoot = null;
+  const rootFrame = { node: root, split: null, children: null,
+    entered: false, next: 0 };
+  const stack = [rootFrame];
+
+  const attach = (todo, serialised) => {
+    if (!serialised) return;
+    if (!todo) {
+      serialisedRoot = serialised;
+      return;
+    }
+    todo.split.children.push(serialised);
+  };
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    const { node } = frame;
+
+    if (!frame.entered) {
+      frame.entered = true;
+      if (node.type === 'leaf') {
+        const view = views.get(node.id);
+        const swallowed = view?.swallowParent != null
+          ? views.get(view.swallowParent) : null;
+        const identity = swallowed ?? view;
+        const app = swallowed
+          ? (swallowed.app_id || swallowed.title || swallowed.tag)
+          : (view ? (view.app_id || view.title || view.tag) : node.app);
+        stack.pop();
+        if (app) {
+          attach(stack[stack.length - 1] ?? null, {
+            type: 'leaf', app,
+            ...(identity?.tag ? { tag: identity.tag } : (node.tag ? { tag: node.tag } : {})),
+            weight: node.weight ?? 1,
+            ...(node.width !== undefined ? { width: node.width } : {}),
+            ...(identity?.pseudotile ? { pseudotile: identity.pseudotile }
+              : (node.pseudotile ? { pseudotile: node.pseudotile } : {})),
+          });
+        }
+        continue;
+      }
+
+      /* Anything neither leaf nor split was not written by this shell; drop
+         it rather than inventing an empty split. */
+      if (node.type !== 'split') {
+        stack.pop();
+        continue;
+      }
+
+      frame.split = {
+        type: 'split', dir: node.dir, layout: 'split',
+        weight: node.weight ?? 1, active: node.active ?? 0, children: [],
+        ...(node.width !== undefined ? { width: node.width } : {}),
+      };
+      frame.children = Array.isArray(node.children) ? node.children : [];
+      frame.next = 0;
+    }
+
+    if (frame.next < frame.children.length) {
+      const child = frame.children[frame.next++];
+      if (child && typeof child === 'object' && !Array.isArray(child)) {
+        stack.push({ node: child, split: null, children: null,
+          entered: false, next: 0 });
+      }
+      continue;
+    }
+
+    const split = frame.split;
+    stack.pop();
+    attach(stack[stack.length - 1] ?? null,
+      split.children.length > 0 ? split : null);
   }
 
-  const children = node.children.map(serialiseNode).filter(Boolean);
-  if (children.length === 0) return null;
-  return {
-    type: 'split', dir: node.dir, layout: 'split',
-    weight: node.weight ?? 1, active: node.active ?? 0, children,
-    ...(node.width !== undefined ? { width: node.width } : {}),
-  };
+  return serialisedRoot;
 }
 
 function serialiseSession() {
@@ -84,15 +139,24 @@ function serialiseSession() {
     });
   }
   for (const [name, output] of outputs) {
-    saved.outputs[name] = {
-      workspace: output.workspace,
-      ...(output.previous != null ? { previous: output.previous } : {}),
-    };
+    /* defineProperty rather than assignment: an output named "__proto__"
+       would otherwise invoke Object.prototype's setter and silently write
+       nothing (or replace the map's prototype). */
+    Object.defineProperty(saved.outputs, name, {
+      value: {
+        workspace: output.workspace,
+        ...(output.previous != null ? { previous: output.previous } : {}),
+      },
+      enumerable: true, configurable: true, writable: true,
+    });
   }
   return saved;
 }
 
 let saveTimer = null;
+/* Pending timeout that gives up on restored slots, tracked so a re-restore or
+ * an explicit drop can cancel the old handle instead of leaking it. */
+let slotTimeoutId = null;
 
 /* The control socket's line cap: `MAX_PENDING` in `crates/viewport/src/framing.rs`.
  * A client that crosses it is disconnected — the whole shell connection, not
@@ -150,7 +214,7 @@ const MAX_SESSION_ENTRIES = 4096;
  * before `slice()` drops the tail would defeat this cap and could stall or OOM
  * startup, since `session.restore` arrives before the initial Config. */
 function forEachSessionEntry(map, visit) {
-  if (!map || typeof map !== 'object') return;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return;
   let count = 0;
   for (const key in map) {
     if (!Object.hasOwn(map, key)) continue;
@@ -198,6 +262,14 @@ function safeSessionColumnWidth(value) {
   return Math.max(0.1, Math.min(value, 1));
 }
 
+/* A saved workspace ID arrives as a JSON value. Boolean is rejected rather
+ * than coerced: Number(true) is workspace 1, which is not a workspace anyone
+ * named. */
+function sessionWorkspaceId(value) {
+  if (typeof value === 'boolean') return null;
+  return Number(value);
+}
+
 /* One floating slot, with every drawn field checked. Fields that do not pass
  * are left off entirely rather than defaulted here, so setFloating's existing
  * centring and natural-size fallbacks decide what a missing one means. */
@@ -207,9 +279,10 @@ function sanitizeFloatingSlot(slot) {
     workspace: Number(slot.workspace),
   };
   if (typeof slot.tag === 'string' && slot.tag) clean.tag = slot.tag;
-  for (const key of ['x', 'y', 'width', 'height']) {
-    if (Number.isFinite(slot[key])) clean[key] = slot[key];
-  }
+  if (Number.isFinite(slot.x)) clean.x = slot.x;
+  if (Number.isFinite(slot.y)) clean.y = slot.y;
+  if (Number.isFinite(slot.width) && slot.width > 0) clean.width = slot.width;
+  if (Number.isFinite(slot.height) && slot.height > 0) clean.height = slot.height;
   if (typeof slot.output === 'string') clean.output = slot.output;
   if (typeof slot.special === 'string' && slot.special) clean.special = slot.special;
   if (typeof slot.hidden === 'boolean') clean.hidden = slot.hidden;
@@ -332,9 +405,18 @@ function reviveNode(root, budget = { nodes: 0 }) {
       const weight = safeSessionWeight(node.weight);
 
       if (node.type === 'leaf') {
+        const hasApp = typeof node.app === 'string' && node.app !== '';
+        const hasTag = typeof node.tag === 'string' && node.tag !== '';
+        /* A slot with neither an application nor a tag can never be claimed
+           by claimSlot/claimFloatSlot, so it would sit as a phantom leaf until
+           the timeout; drop it now. The visit's budget has been charged. */
+        if (!hasApp && !hasTag) {
+          stack.pop();
+          continue;
+        }
         const leaf = newLeaf(nextSlotId--);
-        if (typeof node.app === 'string') leaf.app = node.app;
-        if (typeof node.tag === 'string' && node.tag) leaf.tag = node.tag;
+        if (hasApp) leaf.app = node.app;
+        if (hasTag) leaf.tag = node.tag;
         leaf.weight = weight;
         const width = safeSessionColumnWidth(node.width);
         if (width !== null) leaf.width = width;
@@ -370,6 +452,10 @@ function reviveNode(root, budget = { nodes: 0 }) {
       if (child && typeof child === 'object' && !Array.isArray(child)) {
         stack.push({ node: child, depth: frame.depth + 1, split: null,
           todo: frame, entered: false, active: 0, next: 0 });
+      } else {
+        /* A non-object child is skipped, but still spends the budget: an
+           array of primitives must not be walked for free. */
+        budget.nodes += 1;
       }
       continue;
     }
@@ -447,13 +533,13 @@ function restoreSessionImpl(text) {
 
   for (const entry of Array.isArray(saved.workspace_catalog)
     ? saved.workspace_catalog.slice(0, MAX_WORKSPACES) : []) {
-    ensureWorkspace(Number(entry?.id), entry?.name);
+    ensureWorkspace(sessionWorkspaceId(entry?.id), entry?.name);
   }
 
   const budget = { nodes: 0 };
   forEachSessionEntry(saved.workspaces, (n, tree) => {
     if (budget.nodes >= MAX_SESSION_NODES) return false;
-    const workspace = ensureWorkspace(Number(n));
+    const workspace = ensureWorkspace(sessionWorkspaceId(n));
     if (workspace === null || !tree || typeof tree !== 'object') return;
 
     /* A workspace root is always a split — every function that touches the
@@ -484,16 +570,17 @@ function restoreSessionImpl(text) {
   floatSlots = (Array.isArray(saved.floating) ? saved.floating : [])
     .slice(0, MAX_SESSION_NODES)
     .filter((slot) => slot && typeof slot === 'object' && !Array.isArray(slot)
-      && typeof slot.app === 'string' && slot.app
-      && ensureWorkspace(Number(slot.workspace)) !== null)
+      && ((typeof slot.app === 'string' && slot.app !== '')
+        || (typeof slot.tag === 'string' && slot.tag !== ''))
+      && ensureWorkspace(sessionWorkspaceId(slot.workspace)) !== null)
     .map(sanitizeFloatingSlot);
   forEachSessionEntry(saved.workspace_homes, (n, name) => {
-    const workspace = Number(n);
+    const workspace = sessionWorkspaceId(n);
     if (ensureWorkspace(workspace) !== null
         && typeof name === 'string') workspaceHomes.set(workspace, name);
   });
   forEachSessionEntry(saved.workspace_state, (n, state) => {
-    const workspace = Number(n);
+    const workspace = sessionWorkspaceId(n);
     if (ensureWorkspace(workspace) === null || !state || typeof state !== 'object') return;
     const restored = {};
     if (LAYOUT_MODES.includes(state.layout)) restored.layout = state.layout;
@@ -503,7 +590,7 @@ function restoreSessionImpl(text) {
   forEachSessionEntry(saved.outputs, (name, state) => {
     if (!state || typeof state !== 'object') return;
     const output = outputs.get(name);
-    const workspace = ensureWorkspace(Number(state.workspace));
+    const workspace = ensureWorkspace(sessionWorkspaceId(state.workspace));
     if (workspace === null) return;
     /* Remembered even when the monitor is not attached right now — the file
        is read on a page that may have been reloaded while a DisplayPort
@@ -512,34 +599,63 @@ function restoreSessionImpl(text) {
     rememberedOutputWorkspaces.set(name, workspace);
     if (output) {
       output.workspace = workspace;
-      const previous = ensureWorkspace(Number(state.previous));
-      if (previous !== null) output.previous = previous;
+      const previous = ensureWorkspace(sessionWorkspaceId(state.previous));
+      /* Going back to where the output already is would make previous a
+         no-op destination; set it only when it names another workspace. */
+      if (previous !== null && previous !== workspace) output.previous = previous;
     }
   });
 
+  if (slotTimeoutId !== null) {
+    clearTimeout(slotTimeoutId);
+    slotTimeoutId = null;
+  }
   /* Nothing is showing yet — every leaf is a slot — but the workspace
      assignment and the shape are in place for the windows to arrive into. */
   if (slotsPending > 0 || floatSlots.length > 0) {
-    setTimeout(dropUnclaimedSlots, SLOT_TIMEOUT_MS);
+    slotTimeoutId = setTimeout(() => {
+      slotTimeoutId = null;
+      dropUnclaimedSlots();
+    }, SLOT_TIMEOUT_MS);
   }
   relayoutAll();
 }
 
 /* Give up on slots nothing came back for. */
 function dropUnclaimedSlots() {
+  if (slotTimeoutId !== null) {
+    clearTimeout(slotTimeoutId);
+    slotTimeoutId = null;
+  }
   floatSlots = [];
   if (slotsPending === 0) return;
   slotsPending = 0;
 
-  for (const [n, root] of workspaces) {
-    let removed = false;
-    for (const [leaf] of walk(root)) {
-      if (leaf.id < 0) {
-        removeLeaf(leaf.id);
-        removed = true;
+  /* Prune every negative-id leaf in one iterative pass per tree, then
+     collapse once per changed tree. The old removeLeaf-per-slot walk rebuilt
+     the whole leaf index for each slot (O(N^2) on a restore with many slots). */
+  for (const [, root] of workspaces) {
+    let pruned = false;
+    const stack = [root];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || node.type !== 'split') continue;
+      const kept = [];
+      for (const child of node.children) {
+        if (child && child.type === 'leaf') {
+          if (child.id < 0) {
+            pruned = true;
+            continue;
+          }
+          kept.push(child);
+        } else if (child && typeof child === 'object') {
+          kept.push(child);
+          stack.push(child);
+        }
       }
+      node.children = kept;
     }
-    if (removed) collapse(root, true, n);
+    if (pruned) collapse(root, true);
   }
   treeGeneration++;
   relayoutAll();
@@ -558,7 +674,7 @@ function dropUnclaimedSlots() {
  * and the saved layout is a better answer to that than the order the
  * applications happened to start in. */
 function claimSlot(id, app, tag = null) {
-  if (slotsPending === 0 || !app) return false;
+  if (slotsPending === 0 || (!app && !tag)) return false;
 
   for (const [n, root] of workspaces) {
     for (const [leaf] of walk(root)) {
@@ -581,7 +697,7 @@ function claimSlot(id, app, tag = null) {
 /* The place a floating window left behind, if it had one. Returns the rect to
  * reopen it at, or null. */
 function claimFloatSlot(id, app, tag = null) {
-  if (floatSlots.length === 0 || !app) return null;
+  if (floatSlots.length === 0 || (!app && !tag)) return null;
 
   const at = floatSlots.findIndex((slot) => slot.tag ? slot.tag === tag : slot.app === app);
   if (at < 0) return null;
@@ -625,11 +741,12 @@ function clampRestoredFloatingRect(slot) {
 
 /* Move one window to a workspace, without it having to be focused first. */
 function moveViewToWorkspace(id, n) {
+  if (!views.has(id)) return false;
   n = ensureWorkspace(Number(n));
   if (n === null) return false;
-  dissolveSwallow(id);
   const from = workspaceOf(id);
   if (from === n) return false;
+  dissolveSwallow(id);
 
   const floating = floatingOf(id);
   if (floating) {
