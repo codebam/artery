@@ -83,6 +83,41 @@ function wallpaperImageFromCssUrl(value) {
   return wallpaperCssUrl(target);
 }
 
+/* Video sources the engine has already failed to decode, remembered by URL
+ * rather than only on the element that saw the error: a replugged output gets
+ * a fresh media element and must not retry the same unplayable film. Bounded
+ * so a config cycler cannot grow it without limit. */
+const WALLPAPER_FAILED_VIDEO_MAX = 16;
+const wallpaperFailedVideoUrls = new Set();
+
+function rememberFailedWallpaperVideo(url) {
+  if (typeof url !== 'string' || url === '') return;
+  wallpaperFailedVideoUrls.delete(url);
+  wallpaperFailedVideoUrls.add(url);
+  while (wallpaperFailedVideoUrls.size > WALLPAPER_FAILED_VIDEO_MAX) {
+    const oldest = wallpaperFailedVideoUrls.values().next().value;
+    wallpaperFailedVideoUrls.delete(oldest);
+  }
+}
+
+/* Give each output its own copy of the options so one extension mutating its
+   context cannot leak into another output's apply or the stored config. */
+function cloneWallpaperOptions(options) {
+  const source = options ?? {};
+  if (source === null || typeof source !== 'object') return source;
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(source);
+    } catch (_) {
+      /* Not structured-cloneable: fall through to a shallow copy. */
+    }
+  }
+  if (Array.isArray(source)) return source.slice();
+  const copy = {};
+  for (const key of Object.keys(source)) copy[key] = source[key];
+  return copy;
+}
+
 /* What a resolved wallpaper URL names, when it names a video.
  *
  * CSS values are never films, however they are spelled: `url(/pic/loop.mp4)`
@@ -174,13 +209,42 @@ function applyWallpaperMediaTo(media, url) {
       const failed = media._wallpaperUrl;
       media._wallpaperUrl = null;
       media._wallpaperFailedUrl = failed;
+      rememberFailedWallpaperVideo(failed);
+      /* Clear the remembered source so an output that arrives after this
+         failure does not try the same unplayable film again. */
+      if (wallpaperVideoSrc === failed) wallpaperVideoSrc = null;
       if (typeof media.pause === 'function') media.pause();
       media.removeAttribute('src');
       if (typeof media.load === 'function') media.load();
       media.hidden = false;
-      document.documentElement.classList.remove('wallpaper-video');
-      if (typeof syncOutputWallpaper === 'function') {
-        for (const output of outputs.values()) syncOutputWallpaper(output);
+      /* Another output playing a different film keeps the page-level class;
+         the failed output's own desktop drops it either way. With no other
+         film in force, the root class comes off and every output re-syncs. */
+      let otherFilm = false;
+      for (const output of outputs.values()) {
+        const el = output?.wallpaperEl;
+        if (!el || el === media) continue;
+        const otherUrl = el._wallpaperUrl;
+        if (otherUrl && otherUrl !== failed) { otherFilm = true; break; }
+      }
+      if (!otherFilm && typeof document.getElementById === 'function') {
+        const page = document.getElementById('wallpaper-media');
+        if (page && page !== media && page._wallpaperUrl
+            && page._wallpaperUrl !== failed) {
+          otherFilm = true;
+        }
+      }
+      if (!otherFilm) {
+        document.documentElement.classList.remove('wallpaper-video');
+        if (typeof syncOutputWallpaper === 'function') {
+          for (const output of outputs.values()) syncOutputWallpaper(output);
+        }
+      } else {
+        for (const output of outputs.values()) {
+          if (output?.wallpaperEl === media && output.el?.classList) {
+            output.el.classList.remove('wallpaper-video');
+          }
+        }
       }
     });
   }
@@ -203,9 +267,9 @@ function applyWallpaperMediaTo(media, url) {
   /* Remember the source this call put up, so the element's own `error`
      handler above can tell a failure of this film from a stale one, and so a
      source known to be undecodable is not set and played again on every
-     config re-broadcast. */
+     config re-broadcast or fresh media element. */
   media._wallpaperUrl = url;
-  if (media._wallpaperFailedUrl === url) {
+  if (media._wallpaperFailedUrl === url || wallpaperFailedVideoUrls.has(url)) {
     /* Settled as undecodable: show the desktop colour and stop here, rather
        than leaving `src` set to play a film that cannot play. */
     media.hidden = false;
@@ -359,7 +423,7 @@ function applyOutputWallpaperExtension(output, name, options) {
       console.error(`wallpaper extension: ${wanted} is not registered`);
     } else {
       try {
-        descriptor.apply({ root, options: options ?? {} });
+        descriptor.apply({ root, options: cloneWallpaperOptions(options) });
         activeWallpaperExtensions.set(output.name, wanted);
         guardWallpaperExtension(output, wanted);
       } catch (error) {
@@ -447,6 +511,16 @@ function applyWallpaperOledGuard(value) {
   wallpaperOledGuard = value === 'off' || value === 'refuse' ? value : 'warn';
 }
 
+/* Take an extension down for the OLED guard and record the refusal on the
+ * selection so an unchanged config does not remount it. */
+function refuseWallpaperExtension(output, name) {
+  const refusedState = output.wallpaperExtension;
+  applyOutputWallpaperExtension(output, null);
+  if (refusedState && refusedState.name === name) {
+    output.wallpaperExtension = { ...refusedState, refused: true };
+  }
+}
+
 /* The decision once a sample is in: warn, or refuse and take the extension
  * down. Split from the sampling so it can be checked on its own. */
 function handleWallpaperSample(output, name, m) {
@@ -457,11 +531,7 @@ function handleWallpaperSample(output, name, m) {
   const detail = violations.join('; ');
   if (wallpaperOledGuard === 'refuse') {
     console.error(`wallpaper extension ${name} on ${output.name} exceeds the OLED drive budget (${detail}); taking it down`);
-    const refusedState = output.wallpaperExtension;
-    applyOutputWallpaperExtension(output, null);
-    if (refusedState && refusedState.name === name) {
-      output.wallpaperExtension = { ...refusedState, refused: true };
-    }
+    refuseWallpaperExtension(output, name);
   } else {
     console.error(`wallpaper extension ${name} on ${output.name} exceeds the OLED drive budget (${detail})`);
   }
@@ -471,10 +541,20 @@ function guardWallpaperExtension(output, name) {
   if (wallpaperOledGuard === 'off') return Promise.resolve();
   if (!activeWallpaperExtensions.has(output.name)) return Promise.resolve();
   if (typeof sampleWallpaper !== 'function') return Promise.resolve();
-  return sampleWallpaper(output.el)
+  return new Promise((resolve) => resolve(sampleWallpaper(output.el)))
     .then((m) => handleWallpaperSample(output, name, m))
     .catch((error) => {
-      console.error(`wallpaper extension ${name}: could not measure panel drive: ${error?.message ?? error}`);
+      const message = `wallpaper extension ${name}: could not measure panel drive: ${error?.message ?? error}`;
+      /* A rejection is not a pass: under refuse the extension cannot be
+         shown within budget, so take it down and record the refusal the same
+         way a measured violation does. */
+      if (wallpaperOledGuard === 'refuse'
+          && activeWallpaperExtensions.get(output.name) === name) {
+        console.error(`${message}; taking it down`);
+        refuseWallpaperExtension(output, name);
+      } else {
+        console.error(message);
+      }
     });
 }
 
@@ -543,7 +623,11 @@ function applyWallpaperConfig(message) {
      all mean there is no film on this desktop. The setting is kept before the
      elements are driven because a monitor that arrives later has to be given
      the same source. */
-  wallpaperVideoSrc = video;
+  /* A failed source stays failed: a config re-broadcast names the same film
+     again, and it must not be put back into the source an output replug
+     would replay. */
+  wallpaperVideoSrc = video !== null && wallpaperFailedVideoUrls.has(video)
+    ? null : video;
   const signature = JSON.stringify([value, video, image, colour,
     message.wallpaper_mode ?? null, message.background_terminal === true]);
   if (signature === wallpaperRootSignature) {

@@ -257,7 +257,7 @@ function announceLockState() {
 
 /* Try the password that is in the box. */
 function lockSubmit() {
-  if (!lockIsUp() || lockBusy) return;
+  if (!lockIsUp() || lockBusy || !lockCanAuthenticate) return;
   if (!lockPassword) return;
   lockBusy = true;
   lockError = '';
@@ -403,6 +403,7 @@ function renderLockScreen() {
      A lock screen with no clock is worth more than no lock screen. */
   const panes = outputs.size > 0 ? [...outputs.entries()] : [[null, null]];
 
+  let formMounted = false;
   for (const [name, output] of panes) {
     const pane = document.createElement('div');
     pane.className = 'lock-pane';
@@ -425,10 +426,18 @@ function renderLockScreen() {
     /* The box goes on one screen. Three password fields showing three
        different halves of the same password is worse than one that has to be
        looked at. */
-    if (name === active || name === null) {
+    if (!formMounted && (name === active || name === null)) {
       pane.append(lockForm());
+      formMounted = true;
     }
     lockEl.append(pane);
+  }
+  /* An unknown or stale active output, or a null one with outputs present,
+     matches no pane above. A lock screen with no password box has no way in
+     but another VT, so fall back to the first pane; never more than one box. */
+  if (!formMounted && lockEl.children.length > 0) {
+    lockEl.children[0].append(lockForm());
+    formMounted = true;
   }
   /* After the panes are attached, so the region is in the tree before its
      text changes, and so the password box is in the document before it is
@@ -451,13 +460,16 @@ function lockForm() {
      changes its mind about this field the moment the box says "Checking…". */
   input.setAttribute('aria-label', 'Password');
   input.placeholder = lockBusy ? 'Checking…' : 'Password';
-  input.disabled = lockBusy;
-  input.value = lockPassword;
+  input.disabled = lockBusy || !lockCanAuthenticate;
+  /* Never write the typed password back into the DOM while an attempt is in
+     flight: the field is disabled and empty until the answer lands. */
+  input.value = lockBusy ? '' : lockPassword;
   input.addEventListener('input', () => {
     lockPassword = input.value ?? '';
   });
   input.addEventListener('keydown', (e) => {
-    e.stopPropagation?.();
+    /* Let Tab bubble to the form's own trap below; anything else is ours. */
+    if (e.key !== 'Tab') e.stopPropagation?.();
     /* A held Enter repeats; submitting the password twice would ask the
        seat to unlock twice for one press. */
     if (isRepeatKeydown(e)) return;
@@ -477,7 +489,7 @@ function lockForm() {
   unlock.type = 'button';
   unlock.className = 'lock-unlock';
   unlock.textContent = 'Unlock';
-  unlock.disabled = lockBusy;
+  unlock.disabled = lockBusy || !lockCanAuthenticate;
   unlock.addEventListener('click', (e) => {
     e.stopPropagation?.();
     lockSubmit();

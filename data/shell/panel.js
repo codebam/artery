@@ -35,38 +35,81 @@ function srgbToLinear(c) {
   return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
 
-/* The four metrics from raw RGBA bytes. */
+/* The four metrics from raw RGBA bytes. An empty or malformed frame is
+ * reported as invalid rather than as NaN metrics that would slip through a
+ * numeric comparison; callers fail closed on `invalid` or any non-finite
+ * metric. */
+function invalidPanelMetrics() {
+  return { apl: NaN, drive50: NaN, over25: NaN, max: NaN, invalid: true };
+}
+
 function measureImageData(data, width, height) {
+  const w = Number(width);
+  const h = Number(height);
+  const n = w * h;
+  if (!Number.isFinite(w) || !Number.isFinite(h) || !Number.isFinite(n) || n <= 0) {
+    return invalidPanelMetrics();
+  }
+  const total = n * 4;
+  if (!data || typeof data.length !== 'number' || !Number.isFinite(data.length)
+      || data.length < total) {
+    return invalidPanelMetrics();
+  }
   let sum = 0, over50 = 0, over25 = 0, max = 0;
-  const n = width * height;
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i], g = data[i + 1], b = data[i + 2];
+  for (let i = 0; i < total; i += 4) {
+    const r = data[i], g = data[i + 1], b = data[i + 2], a = data[i + 3];
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)
+        || !Number.isFinite(a)) {
+      return invalidPanelMetrics();
+    }
     const l = 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g)
       + 0.0722 * srgbToLinear(b);
+    if (!Number.isFinite(l)) return invalidPanelMetrics();
     sum += l;
     if (l > 0.5) over50++;
     if ((r + g + b) / 3 / 255 > 0.25) over25++;
     const mx = Math.max(r, g, b) / 255;
+    if (!Number.isFinite(mx)) return invalidPanelMetrics();
     if (mx > max) max = mx;
   }
-  return { apl: sum / n, drive50: over50 / n, over25: over25 / n, max };
+  const metrics = { apl: sum / n, drive50: over50 / n, over25: over25 / n, max };
+  if (!Number.isFinite(metrics.apl) || !Number.isFinite(metrics.drive50)
+      || !Number.isFinite(metrics.over25) || !Number.isFinite(metrics.max)) {
+    return invalidPanelMetrics();
+  }
+  return metrics;
 }
 
 /* Which budget lines a measurement crosses, as human-readable reasons. Empty
- * means the frame is within budget. */
+ * means the frame is within budget. Invalid or non-finite metrics fail closed
+ * as a violation rather than silently passing every `>=` comparison. */
 function oledBudgetViolations(m) {
   const v = [];
+  const aplBudget = `${+(OLED_BUDGETS.apl * 100).toFixed(1)}%`;
+  const drive50Budget = `${+(OLED_BUDGETS.drive50 * 100).toFixed(2)}%`;
+  const maxBudget = `${+OLED_BUDGETS.max.toFixed(2)}`;
+  const over25Budget = `${+(OLED_BUDGETS.over25 * 100).toFixed(0)}%`;
+  const valid = !!m && typeof m === 'object' && m.invalid !== true
+    && Number.isFinite(m.apl) && Number.isFinite(m.drive50)
+    && Number.isFinite(m.max) && Number.isFinite(m.over25);
+  if (!valid) {
+    return [
+      `invalid panel-drive measurement (fail closed): `
+      + `mean drive >= ${aplBudget}, pixels over half drive >= ${drive50Budget}, `
+      + `peak > ${maxBudget}, wash >= ${over25Budget}`,
+    ];
+  }
   if (m.apl >= OLED_BUDGETS.apl) {
-    v.push(`mean drive ${(m.apl * 100).toFixed(1)}% >= 8%`);
+    v.push(`mean drive ${(m.apl * 100).toFixed(1)}% >= ${aplBudget}`);
   }
   if (m.drive50 >= OLED_BUDGETS.drive50) {
-    v.push(`pixels over half drive ${(m.drive50 * 100).toFixed(2)}% >= 0.8%`);
+    v.push(`pixels over half drive ${(m.drive50 * 100).toFixed(2)}% >= ${drive50Budget}`);
   }
   if (m.max > OLED_BUDGETS.max) {
-    v.push(`peak ${m.max.toFixed(2)} > 0.95`);
+    v.push(`peak ${m.max.toFixed(2)} > ${maxBudget}`);
   }
   if (m.over25 >= OLED_BUDGETS.over25) {
-    v.push(`wash ${(m.over25 * 100).toFixed(0)}% >= 62%`);
+    v.push(`wash ${(m.over25 * 100).toFixed(0)}% >= ${over25Budget}`);
   }
   return v;
 }
@@ -242,6 +285,7 @@ function resetPanelSparkline(output) {
  * PANEL_SPARKLINE_MAX of them. */
 function panelSparklinePush(output, apl) {
   if (!output || typeof output.name !== 'string') return;
+  if (!Number.isFinite(apl)) return;
   let ring = panelSparklineByOutput.get(output.name);
   if (!ring) {
     ring = [];
@@ -322,19 +366,23 @@ function panelWidgetOutputs() {
  * so it can be checked on its own. The module may have gone away while the
  * sample was in flight, so it is read back fresh. */
 function drawPanelReading(output, m) {
-  const el = output.modules && output.modules.panel;
+  const el = output?.modules && output.modules.panel;
   if (!el) return;
-  const apl = (m.apl * 100).toFixed(1);
+  const aplValue = m?.apl;
+  if (!Number.isFinite(aplValue)) return;
+  const pct = (value, digits) => (Number.isFinite(value)
+    ? (value * 100).toFixed(digits) : '—');
+  const apl = (aplValue * 100).toFixed(1);
   setModule(el, ` 󰍹 ${apl}%`);
   setModuleTitle(el,
-    `panel drive — mean ${apl}%, peak ${(m.max * 100).toFixed(0)}%, `
-    + `over half drive ${(m.drive50 * 100).toFixed(2)}%, `
-    + `wash ${(m.over25 * 100).toFixed(0)}%`);
+    `panel drive — mean ${apl}%, peak ${pct(m.max, 0)}%, `
+    + `over half drive ${pct(m.drive50, 2)}%, `
+    + `wash ${pct(m.over25, 0)}%`);
   /* The sparkline is the history the percentage has no room for: keep the
      sample, then move only the polyline. The percentage above is text, so
      setModule replaced the module's children and the SVG is rebuilt into
      the same module element — which is why this runs after it. */
-  panelSparklinePush(output, m.apl);
+  panelSparklinePush(output, aplValue);
   const svg = panelSparklineEl(el);
   const points = panelSparklinePoints(panelSparklineSamples(output));
   const line = svg.children[0];
