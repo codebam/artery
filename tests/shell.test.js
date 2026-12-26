@@ -2143,6 +2143,81 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     age(0) === '');
 }
 
+/* The three competing overlay pickers exclude each other. Clipboard, launcher
+ * and notification centre dock to the same output and take the same keyboard:
+ * opening one takes the other two down — hidden, emptied, with their overlay
+ * rectangles cleared — rather than stranding the older one behind the newer,
+ * where neither its chord nor Escape could reach it. */
+{
+  const clipboard = () => globalThis.__shell.clipboardEl;
+  const launcher = () => globalThis.__shell.launcherEl;
+  const centre = () => globalThis.__shell.notificationCentreEl;
+  const command = (name) => emit({ type: 'shell.command', command: name, args: [] });
+  const overlayNames = () => [...globalThis.__shell.overlaysForTest.keys()];
+  const closeAll = () => {
+    if (!clipboard().hidden) command('clipboard');
+    if (!launcher().hidden) command('launcher');
+    if (!centre().hidden) command('notifications');
+  };
+
+  closeAll();
+  check('the competing pickers all start closed',
+    clipboard().hidden && launcher().hidden && centre().hidden);
+
+  /* Launcher over an open clipboard. */
+  command('clipboard');
+  check('the clipboard picker opens on its own', clipboard().hidden === false);
+  command('launcher');
+  check('opening the launcher takes the clipboard picker down',
+    launcher().hidden === false && clipboard().hidden === true
+    && clipboard().children.length === 0);
+  check('and clears its overlay rectangle rather than stranding it',
+    !overlayNames().includes('clipboard') && overlayNames().includes('launcher'));
+
+  /* Notification centre over an open launcher. */
+  command('notifications');
+  check('opening the notification centre takes the launcher down',
+    centre().hidden === false && launcher().hidden === true
+    && launcher().children.length === 0);
+  check('and its rectangle gives way to the centre',
+    !overlayNames().includes('launcher')
+    && overlayNames().includes('notifications-centre'));
+
+  /* Clipboard over an open notification centre. */
+  command('clipboard');
+  check('opening the clipboard picker takes the notification centre down',
+    clipboard().hidden === false && centre().hidden === true
+    && centre().children.length === 0);
+  check('and the centre rectangle is gone with it',
+    !overlayNames().includes('notifications-centre')
+    && overlayNames().includes('clipboard'));
+
+  /* The reverse pairs, so no direction is left to a chance load order. */
+  command('launcher');
+  check('the launcher also closes the clipboard picker in the other order',
+    launcher().hidden === false && clipboard().hidden === true);
+  command('notifications');
+  check('the centre closes the launcher and the clipboard in either order',
+    centre().hidden === false && launcher().hidden === true
+    && clipboard().hidden === true);
+  command('clipboard');
+  check('and the clipboard closes the centre again',
+    clipboard().hidden === false && centre().hidden === true
+    && launcher().hidden === true);
+  command('launcher');
+  check('the launcher closes the clipboard and the centre together',
+    launcher().hidden === false && clipboard().hidden === true
+    && centre().hidden === true);
+  check('with only the newest picker rectangle reported',
+    overlayNames().includes('launcher')
+    && !overlayNames().includes('clipboard')
+    && !overlayNames().includes('notifications-centre'));
+
+  closeAll();
+  check('and closing the last leaves all three down with no rectangles',
+    clipboard().hidden && launcher().hidden && centre().hidden);
+}
+
 /* The clock's format.
  *
  * The formatting is the one part of the bar that is a pure function of a
@@ -10870,32 +10945,33 @@ emit({ type: 'view.removed', id: 4 });
       && launcherPicker().hidden === true);
 
     /* Escape closes only the topmost open surface. Two surfaces up at
-       once — the clipboard picker opened over the notification centre,
-       the way a tray menu would sit over either — and one press takes
-       the last one opened down and leaves the one underneath standing. */
+       once — the clipboard picker opened over the notification centre used
+       to be the pair, but those three competing pickers now exclude each
+       other; the tray menu still sits over any of them. One press takes the
+       last one opened down and leaves the one underneath standing. */
     emit({ type: 'clipboard.history', entries: [{ id: 418, text: 'chord copy' }] });
     emit({ type: 'shell.command', command: 'notifications', args: [] });
-    emit({ type: 'shell.command', command: 'clipboard', args: [] });
+    emit({ type: 'tray.menu', id: ':1.9/StatusNotifierItem', x: 100, y: 30,
+      items: [{ id: 41, label: 'Open', kind: 'standard', enabled: true }] });
     const centreOpen = sh.notificationCentreEl.hidden === false;
-    const clipOpen = sh.clipboardEl.hidden === false;
+    const trayOpen = sh.trayMenuEl.hidden === false;
     check('t_418dcc4e: two surfaces can be open at once for the Escape check',
-      centreOpen && clipOpen);
+      centreOpen && trayOpen);
 
-    /* The clipboard's own handler is under the notification centre's in
-       the propagation order the stub models (both dialogs are bound, and
-       the stub fires every listener), so the stack is what decides: a
-       press delivered to the centre must not dismiss it while the
-       clipboard is on top of it. */
+    /* The centre's own dialog is under the tray menu's in the propagation
+       order the stub models (both dialogs are bound, and the stub fires
+       every listener), so the stack is what decides: a press delivered to
+       the centre must not dismiss it while the tray menu is on top of it. */
     const centreDialog = sh.notificationCentreEl.children[0];
     pressOn(centreDialog, { key: 'Escape' });
     check('t_418dcc4e: Escape delivered under the topmost surface dismisses nothing beneath it',
-      sh.notificationCentreEl.hidden === false && sh.clipboardEl.hidden === false);
+      sh.notificationCentreEl.hidden === false && sh.trayMenuEl.hidden === false);
 
     /* Through the document handler — the press that lands on no dialog —
        exactly the topmost surface goes. */
     docKeydown({ key: 'Escape' });
     check('t_418dcc4e: Escape closes only the topmost open surface',
-      sh.clipboardEl.hidden === true && sh.notificationCentreEl.hidden === false);
+      sh.trayMenuEl.hidden === true && sh.notificationCentreEl.hidden === false);
 
     /* A held Escape is the same press repeating: it must not then take
        the surface underneath down with it. */

@@ -40,47 +40,43 @@ let launcherListEl = null;
  * the height of a list that is no longer there. */
 let launcherDialogEl = null;
 
+/* The picker's open/close lifecycle — closing the competing clipboard and
+ * notification centre first, taking the keyboard, handing it back on close
+ * and clearing the overlay rectangle. */
+const launcherPicker = createPicker({
+  name: 'launcher',
+  host: launcherEl,
+  isOpen: () => launcherOpen,
+  setOpen: (open) => { launcherOpen = open; },
+  onOpen: () => {
+    /* The last list is kept, not reset: the picker opens on what it last
+       showed, and the query it sends answers with the full list a moment
+       later — the filter was emptied on the close. The old rows are the ones
+       the scanner holds in memory either way, so the wait for the answer
+       costs nothing. */
+    send({ type: 'launcher.query', filter: launcherFilter || undefined });
+    renderLauncher();
+  },
+  onClose: () => {
+    /* The typed filter is dropped on the way out, so the next Mod4+d starts
+       from an empty field: a launcher left standing at a half-typed word from
+       the last invocation is a word re-typed or deleted, not a picker. The
+       list itself stays, so the rows are there the moment it opens again. */
+    launcherFilter = '';
+    launcherListEl = null;
+    launcherDialogEl = null;
+  },
+});
+
 /* Open it, or take it down. Bound to Mod4+d by default, which arrives here as
  * a shell command — the compositor routes the keys, so this is never a key
  * handler. */
 function toggleLauncher() {
-  if (launcherOpen) {
-    closeLauncher();
-    return;
-  }
-  launcherOpen = true;
-  /* The other pickers go, the way a menu does: two dialogs over the same
-     windows is two answers to one question, and the clipboard picker's rows
-     and the centre's are drawn in the same place this list is. */
-  closeClipboard();
-  closeNotificationCentre();
-  /* The last list is kept, not reset: the picker opens on what it last showed,
-     and the query it sends answers with the full list a moment later — the
-     filter was emptied on the close. The old rows are the ones the scanner
-     holds in memory either way, so the wait for the answer costs nothing. */
-  /* Take the keyboard, remembering who had it. Both halves are keys.js's
-     now, on the same terms every other surface gets them — this file had the
-     only copy of that dance and the network picker had the second. */
-  keyNavOpen('launcher');
-  send({ type: 'launcher.query', filter: launcherFilter || undefined });
-  renderLauncher();
+  launcherPicker.toggle();
 }
 
 function closeLauncher() {
-  if (!launcherOpen) return;
-  launcherOpen = false;
-  /* The typed filter is dropped on the way out, so the next Mod4+d starts
-     from an empty field: a launcher left standing at a half-typed word from
-     the last invocation is a word re-typed or deleted, not a picker. The list
-     itself stays, so the rows are there the moment it opens again. */
-  launcherFilter = '';
-  /* Gives the keyboard back to whatever had it — see keyNavClose. */
-  keyNavClose('launcher');
-  launcherListEl = null;
-  launcherDialogEl = null;
-  launcherEl.replaceChildren();
-  launcherEl.hidden = true;
-  setOverlay('launcher', null);
+  launcherPicker.close();
 }
 
 /* What the compositor last answered. The list container alone is rebuilt —
@@ -144,16 +140,10 @@ function renderLauncher() {
      it is what the flex rules put where a launcher is looked for. */
   dockToOutput(launcherEl);
 
-  const dialog = document.createElement('div');
-  dialog.className = 'launcher-dialog';
-  dialog.setAttribute('role', 'dialog');
-  dialog.setAttribute('aria-modal', 'true');
-  dialog.setAttribute('aria-label', 'Launcher');
-
-  /* A click inside the dialog must not reach the document listener that
-     closes pickers — including a click on the field itself, which is how
-     somebody puts the caret back where they left it. */
-  dialog.addEventListener('click', (e) => e.stopPropagation?.());
+  /* A dialog says so, and says what it is for. createPickerDialog gives it
+     the role, the modal flag and the click stopper — including on the field
+     itself, which is how somebody puts the caret back where they left it. */
+  const dialog = createPickerDialog('launcher-dialog', 'Launcher');
 
   const input = document.createElement('input');
   input.type = 'text';
@@ -218,14 +208,11 @@ function renderLauncherList() {
   list.replaceChildren();
 
   if (launcherApps.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'launcher-empty';
     /* Two reasons for an empty list and the shell cannot tell them apart, so
        it says the one that is true either way. */
-    empty.textContent = launcherFilter
+    list.append(createPickerEmpty('launcher-empty', launcherFilter
       ? `Nothing matches “${launcherFilter}”.`
-      : 'No applications found.';
-    list.append(empty);
+      : 'No applications found.'));
   } else {
     launcherApps.forEach((app) => {
       const row = document.createElement('button');

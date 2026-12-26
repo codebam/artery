@@ -34,36 +34,40 @@ let clipboardDialogEl = null;
 let clipboardInputEl = null;
 let clipboardListEl = null;
 
+/* The picker's open/close lifecycle — including closing the competing
+ * launcher and notification centre first, taking the keyboard on the way up,
+ * handing it back on the way down and clearing the overlay rectangle. */
+const clipboardPicker = createPicker({
+  name: 'clipboard',
+  host: clipboardEl,
+  isOpen: () => clipboardOpen,
+  setOpen: (open) => { clipboardOpen = open; },
+  onOpen: () => {
+    /* Asked for on open rather than kept up to date: the compositor sends the
+       history whenever it changes anyway, and a picker that is not on screen
+       has no use for it. */
+    send({ type: 'clipboard.query' });
+    renderClipboard();
+  },
+  onClose: () => {
+    clipboardFilter = '';
+    clipboardDialogEl = null;
+    clipboardInputEl = null;
+    clipboardListEl = null;
+  },
+});
+
 /* Open it, or take it down. Bound to Mod4+Shift+v by default, which arrives
  * here as a shell command — the compositor routes the chord, so opening is
  * never a key handler. Steering inside it is: the picker takes the keyboard
  * on the way up so that the arrow keys reach the rows rather than the window
  * underneath, and hands it back on the way down. See keys.js. */
 function toggleClipboard() {
-  if (clipboardOpen) {
-    closeClipboard();
-    return;
-  }
-  clipboardOpen = true;
-  keyNavOpen('clipboard');
-  /* Asked for on open rather than kept up to date: the compositor sends the
-     history whenever it changes anyway, and a picker that is not on screen has
-     no use for it. */
-  send({ type: 'clipboard.query' });
-  renderClipboard();
+  clipboardPicker.toggle();
 }
 
 function closeClipboard() {
-  if (!clipboardOpen) return;
-  clipboardOpen = false;
-  clipboardFilter = '';
-  keyNavClose('clipboard');
-  clipboardDialogEl = null;
-  clipboardInputEl = null;
-  clipboardListEl = null;
-  clipboardEl.replaceChildren();
-  clipboardEl.hidden = true;
-  setOverlay('clipboard', null);
+  clipboardPicker.close();
 }
 
 /* What the compositor last sent. Drawn only if the picker is open — the
@@ -114,21 +118,12 @@ function renderClipboard() {
      box, the same way renderScreencastPicker positions `#screencast`. */
   dockToOutput(clipboardEl);
 
-  const dialog = document.createElement('div');
-  dialog.className = 'clipboard-dialog';
   /* A dialog says so, and says what it is for. Nothing in the shell is a
      document landmark an assistive client can arrive at by wandering — every
      one of these surfaces appears in answer to a chord — so the label is the
-     only thing that will be read when it does. */
-  dialog.setAttribute('role', 'dialog');
-  dialog.setAttribute('aria-modal', 'true');
-  dialog.setAttribute('aria-label', 'Clipboard history');
-
-  /* A click inside the dialog must not reach the document listener that
-     closes pickers — it only ever sees the clicks that missed one, and a click
-     in the filter field is how somebody puts the caret back where they left
-     it. The rows stop their own clicks; this is the frame around them. */
-  dialog.addEventListener('click', (e) => e.stopPropagation?.());
+     only thing that will be read when it does. createPickerDialog gives it
+     the role, the modal flag and the click stopper a picker frame needs. */
+  const dialog = createPickerDialog('clipboard-dialog', 'Clipboard history');
 
   const input = document.createElement('input');
   input.type = 'text';
@@ -237,16 +232,13 @@ function renderClipboardList() {
   const shown = clipboardEntries.filter(clipboardMatches);
 
   if (shown.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'clipboard-empty';
     /* Two reasons for an empty list and the shell can tell them apart here,
        unlike at the last copy: something was typed, so say what found
        nothing — a picker that answered "nothing copied yet" to a filter would
        read as though the history had been emptied. */
-    empty.textContent = clipboardFilter
+    list.append(createPickerEmpty('clipboard-empty', clipboardFilter
       ? `Nothing matches “${clipboardFilter}”.`
-      : 'Nothing copied yet.';
-    list.append(empty);
+      : 'Nothing copied yet.'));
   }
 
   for (const entry of shown) {

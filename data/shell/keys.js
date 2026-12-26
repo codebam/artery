@@ -658,3 +658,112 @@ function dockToOutput(el, output = outputs.get(activeOutputName())) {
   });
   return true;
 }
+
+/* ------------------------------------------------------------------------
+ * Overlay picker lifecycle
+ *
+ * The clipboard history, the launcher and the notification centre are the
+ * same overlay three times: a docking box hidden until its chord opens it, a
+ * dialog built inside, the keyboard taken on the way up and handed back on
+ * the way down, Escape bound to the same closer the chord calls, and every
+ * competing picker taken down first. This is that shape once; a picker that
+ * registers here does not keep its own copy of the rules.
+ * --------------------------------------------------------------------- */
+
+/* Close functions for the competing pickers, keyed by the surface name that
+ * keys.js and setOverlay already use. Registered as each picker's file
+ * loads, so opening one can close every other without each picker naming
+ * the others and turning the load order into a dependency cycle. */
+const pickerClosers = new Map();
+
+/* Take down every registered picker except `except`. Two dialogs over the
+ * same windows are two answers to one question — and both would be drawing
+ * into the same output with the keyboard belonging to only the newest. */
+function closeOtherPickers(except) {
+  for (const [name, close] of pickerClosers) {
+    if (name !== except) close?.();
+  }
+}
+
+/* Build and wire one competing picker's open/close lifecycle.
+ *
+ *   name     surface name shared with bindKeyNav and setOverlay
+ *   host     the docking box (#clipboard, #launcher, #notification-centre)
+ *   isOpen   () => whether the picker is up
+ *   setOpen  (flag) => record that on the picker's own state variable
+ *   onOpen   ask the compositor for the list and draw the dialog
+ *   onClose  drop state that only belongs to an open picker (the filter,
+ *            cached dialog children)
+ *
+ * `open` closes every competing picker first, records the open state, asks
+ * for the keyboard (which remembers the window to restore) and renders.
+ * `close` clears the open state, hands the keyboard back through
+ * keyNavClose, drops open-only state and empties the docking box, and clears
+ * the picker's rectangle through setOverlay. `toggle` is what the shell
+ * command calls; `close` is what bindKeyNav binds to Escape and what the
+ * document click handler and output teardown call. */
+function createPicker({ name, host, isOpen, setOpen, onOpen, onClose }) {
+  const close = () => {
+    if (!isOpen()) return;
+    setOpen(false);
+    keyNavClose(name);
+    onClose?.();
+    host.replaceChildren();
+    host.hidden = true;
+    setOverlay(name, null);
+  };
+  const open = () => {
+    closeOtherPickers(name);
+    setOpen(true);
+    keyNavOpen(name);
+    onOpen?.();
+  };
+  const toggle = () => {
+    if (isOpen()) close();
+    else open();
+  };
+  pickerClosers.set(name, close);
+  return { open, close, toggle };
+}
+
+/* Build the modal dialog every picker wraps: role, modal flag, accessible
+ * name and a click stopper. The stopper keeps a click inside the dialog from
+ * reaching the document listener in commands.js that dismisses pickers on a
+ * click that missed one — including a click on a filter field, which is how
+ * somebody puts the caret back. */
+function createPickerDialog(className, label) {
+  const dialog = document.createElement('div');
+  dialog.className = className;
+  dialog.setAttribute('role', 'dialog');
+  dialog.setAttribute('aria-modal', 'true');
+  if (label !== undefined) dialog.setAttribute('aria-label', label);
+  dialog.addEventListener('click', (e) => e.stopPropagation?.());
+  return dialog;
+}
+
+/* The muted, centred line every picker draws when it has nothing to list. */
+function createPickerEmpty(className, text) {
+  const empty = document.createElement('div');
+  empty.className = className;
+  empty.textContent = text;
+  return empty;
+}
+
+/* Show one page-level dialog over the active output, or empty and hide the
+ * host when `dialog` is null. Returns whether the host was already showing
+ * before the call, so a caller whose entrance is animated can play it only
+ * on the transition rather than on every redraw. */
+function showPickerSurface(host, name, dialog) {
+  const wasUp = !host.hidden;
+  host.replaceChildren();
+  if (!dialog) {
+    host.hidden = true;
+    setOverlay(name, null);
+    return false;
+  }
+  host.hidden = false;
+  dockToOutput(host);
+  host.append(dialog);
+  setOverlay(name, dialog);
+  return wasUp;
+}
