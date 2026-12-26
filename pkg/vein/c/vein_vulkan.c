@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <gbm.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1960,9 +1961,13 @@ static int create_staging_buf(VkCtx *c, VkDeviceSize size, VkBufferUsageFlags us
 }
 
 static int ensure_upload_buf(VkCtx *c, VkDeviceSize needed) {
+    if (needed == 0) return -1;
     if (c->up_buf && c->up_mem && c->up_mapped && c->up_cap >= needed) {
         return 0;
     }
+    // Old staging memory may still be referenced by pending frame work.
+    vk_wait_all_frames(c);
+    if (c->dev) vkDeviceWaitIdle(c->dev);
     if (c->up_mapped && c->up_mem) {
         vkUnmapMemory(c->dev, c->up_mem);
         c->up_mapped = NULL;
@@ -2539,19 +2544,16 @@ int32_t vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_dat
     size_t samples = (size_t)size * (size_t)size * (size_t)size;
     if (float_count < samples * 4u) return -1;
 
-    vein_vk_clear_lut(ctx_id);
-
     size_t bytes = samples * 8u; // R16G16B16A16_SFLOAT
     VkBuffer sb = VK_NULL_HANDLE;
     VkDeviceMemory sm = VK_NULL_HANDLE;
+    VkImage new_img = VK_NULL_HANDLE;
+    VkDeviceMemory new_mem = VK_NULL_HANDLE;
+    VkImageView new_view = VK_NULL_HANDLE;
     if (create_staging_buf(c, (VkDeviceSize)bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sb, &sm) != 0) return -1;
 
     void *mapped = NULL;
-    if (vkMapMemory(c->dev, sm, 0, (VkDeviceSize)bytes, 0, &mapped) != VK_SUCCESS) {
-        vkFreeMemory(c->dev, sm, NULL);
-        vkDestroyBuffer(c->dev, sb, NULL);
-        return -1;
-    }
+    if (vkMapMemory(c->dev, sm, 0, (VkDeviceSize)bytes, 0, &mapped) != VK_SUCCESS) goto fail;
     uint16_t *dst = (uint16_t *)mapped;
     for (size_t i = 0; i < samples * 4u; i++) {
         dst[i] = f32_to_f16(rgba_data[i]);
@@ -2573,46 +2575,32 @@ int32_t vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_dat
     ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(c->dev, &ici, NULL, &c->lut_image) != VK_SUCCESS) {
-        vkFreeMemory(c->dev, sm, NULL);
-        vkDestroyBuffer(c->dev, sb, NULL);
-        return -1;
-    }
+    if (vkCreateImage(c->dev, &ici, NULL, &new_img) != VK_SUCCESS) goto fail;
 
     VkMemoryRequirements mr;
-    vkGetImageMemoryRequirements(c->dev, c->lut_image, &mr);
+    vkGetImageMemoryRequirements(c->dev, new_img, &mr);
     uint32_t mt = find_mem_type(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     VkMemoryAllocateInfo mai;
     memset(&mai, 0, sizeof(mai));
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = mr.size;
     mai.memoryTypeIndex = mt;
-    if (mt == UINT32_MAX || vkAllocateMemory(c->dev, &mai, NULL, &c->lut_mem) != VK_SUCCESS ||
-        vkBindImageMemory(c->dev, c->lut_image, c->lut_mem, 0) != VK_SUCCESS) {
-        vein_vk_clear_lut(ctx_id);
-        vkFreeMemory(c->dev, sm, NULL);
-        vkDestroyBuffer(c->dev, sb, NULL);
-        return -1;
-    }
+    if (mt == UINT32_MAX || vkAllocateMemory(c->dev, &mai, NULL, &new_mem) != VK_SUCCESS) goto fail;
+    if (vkBindImageMemory(c->dev, new_img, new_mem, 0) != VK_SUCCESS) goto fail;
 
     VkImageViewCreateInfo ivci;
     memset(&ivci, 0, sizeof(ivci));
     ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = c->lut_image;
+    ivci.image = new_img;
     ivci.viewType = VK_IMAGE_VIEW_TYPE_3D;
     ivci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
     ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     ivci.subresourceRange.levelCount = 1;
     ivci.subresourceRange.layerCount = 1;
-    if (vkCreateImageView(c->dev, &ivci, NULL, &c->lut_view) != VK_SUCCESS) {
-        vein_vk_clear_lut(ctx_id);
-        vkFreeMemory(c->dev, sm, NULL);
-        vkDestroyBuffer(c->dev, sb, NULL);
-        return -1;
-    }
+    if (vkCreateImageView(c->dev, &ivci, NULL, &new_view) != VK_SUCCESS) goto fail;
 
-    int submit_ok = 0;
-    if (run_oneshot_begin(c) == 0) {
+    if (run_oneshot_begin(c) != 0) goto fail;
+    {
         VkImageMemoryBarrier bar;
         memset(&bar, 0, sizeof(bar));
         bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -2620,7 +2608,7 @@ int32_t vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_dat
         bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        bar.image = c->lut_image;
+        bar.image = new_img;
         bar.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         bar.subresourceRange.levelCount = 1;
         bar.subresourceRange.layerCount = 1;
@@ -2634,27 +2622,45 @@ int32_t vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_dat
         reg.imageExtent.width = size;
         reg.imageExtent.height = size;
         reg.imageExtent.depth = size;
-        vkCmdCopyBufferToImage(c->cmd_buf, sb, c->lut_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        vkCmdCopyBufferToImage(c->cmd_buf, sb, new_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
 
         bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
-        if (run_oneshot_end(c) == 0) submit_ok = 1;
     }
-    if (!submit_ok) {
-        vein_vk_clear_lut(ctx_id);
-        vkFreeMemory(c->dev, sm, NULL);
-        vkDestroyBuffer(c->dev, sb, NULL);
-        return -1;
-    }
+    if (run_oneshot_end(c) != 0) goto fail;
 
     vkFreeMemory(c->dev, sm, NULL);
     vkDestroyBuffer(c->dev, sb, NULL);
+
+    VkImageView old_view = c->lut_view;
+    VkImage old_img = c->lut_image;
+    VkDeviceMemory old_mem = c->lut_mem;
+
+    c->lut_image = new_img;
+    c->lut_mem = new_mem;
+    c->lut_view = new_view;
     c->lut_size = size;
     c->has_lut = 1;
+
+    // Retire the previous LUT only after the new one is uploaded and swapped in.
+    if (old_view || old_img || old_mem) {
+        if (c->dev != VK_NULL_HANDLE) vkDeviceWaitIdle(c->dev);
+        if (old_view) vkDestroyImageView(c->dev, old_view, NULL);
+        if (old_img) vkDestroyImage(c->dev, old_img, NULL);
+        if (old_mem) vkFreeMemory(c->dev, old_mem, NULL);
+    }
     return 0;
+
+fail:
+    if (new_view) vkDestroyImageView(c->dev, new_view, NULL);
+    if (new_img) vkDestroyImage(c->dev, new_img, NULL);
+    if (new_mem) vkFreeMemory(c->dev, new_mem, NULL);
+    if (sm) vkFreeMemory(c->dev, sm, NULL);
+    if (sb) vkDestroyBuffer(c->dev, sb, NULL);
+    return -1;
 }
 
 void vein_vk_clear_lut(uint64_t ctx_id) {
@@ -3154,9 +3160,13 @@ int32_t vein_vk_end_frame_nosync(uint64_t ctx_id, uint64_t target_id, int32_t wa
 }
 
 static int ensure_readback_buf(VkCtx *c, VkDeviceSize needed) {
+    if (needed == 0) return -1;
     if (c->rb_buf && c->rb_mem && c->rb_mapped && c->rb_cap >= needed) {
         return 0;
     }
+    // Old staging memory may still be referenced by pending frame work.
+    vk_wait_all_frames(c);
+    if (c->dev) vkDeviceWaitIdle(c->dev);
     if (c->rb_mapped && c->rb_mem) {
         vkUnmapMemory(c->dev, c->rb_mem);
         c->rb_mapped = NULL;
@@ -3259,15 +3269,18 @@ static int32_t vein_vk_read_pixels_impl(
     if (ensure_readback_buf(c, (VkDeviceSize)needed) != 0) return -1;
 
     VkImageLayout orig_layout = t->current_layout;
+    VkPipelineStageFlags orig_stage;
+    VkAccessFlags orig_access;
     if (orig_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        orig_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        orig_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        orig_access = 0;
+    } else if (orig_layout == VK_IMAGE_LAYOUT_GENERAL) {
+        orig_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        orig_access = VK_ACCESS_MEMORY_READ_BIT;
+    } else {
+        orig_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        orig_access = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     }
-    VkPipelineStageFlags orig_stage = (orig_layout == VK_IMAGE_LAYOUT_GENERAL)
-        ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
-        : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    VkAccessFlags orig_access = (orig_layout == VK_IMAGE_LAYOUT_GENERAL)
-        ? VK_ACCESS_MEMORY_READ_BIT
-        : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
     if (run_oneshot_begin(c) != 0) return -1;
     VkImageMemoryBarrier bar;
