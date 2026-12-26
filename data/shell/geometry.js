@@ -225,16 +225,34 @@ function liftedFrameRect(view, area) {
  * drawn square and borderless. The stylesheet rounds the frame and the
  * compositor crops the client, so the compositor has to be told what CSS
  * decided via `square`. A workspace's `decorate: false` implies no border
- * while rounding stays its own `no_rounding` rule. Applied before the
- * unchanged-geometry early return so a rule change updates classes even when
- * the rect does not move. */
-function applyWorkspaceAppearance(id, view) {
-  const workspace = workspaceOf(id);
+ * while rounding stays its own `no_rounding` rule. */
+function workspaceAppearanceFor(workspace) {
   const wsAppearance = workspaceRule(workspace);
   const wsBare = wsAppearance.decorate === false;
-  const wsNoBorder = wsBare || wsAppearance.no_border === true;
-  const wsNoRounding = wsAppearance.no_rounding === true;
-  if (view.el) {
+  return {
+    wsNoBorder: wsBare || wsAppearance.no_border === true,
+    wsNoRounding: wsAppearance.no_rounding === true,
+  };
+}
+
+/* Apply the appearance classes outside a measure pass. DOM writes invalidate
+ * the cached layout a pass is reading, so reportAllGeometry pre-syncs them
+ * before beginMeasurePass(). */
+function syncWorkspaceAppearance(id, view) {
+  if (!view.el || measurePass) return;
+  const { wsNoBorder, wsNoRounding } = workspaceAppearanceFor(workspaceOf(id));
+  view.el.classList.toggle('ws-no-border', wsNoBorder);
+  view.el.classList.toggle('ws-no-rounding', wsNoRounding);
+}
+
+/* Applied before the unchanged-geometry early return so a rule change updates
+ * classes even when the rect does not move. During a measure pass this is
+ * read-only: reportAllGeometry has already synced the classes before beginning
+ * the pass, and nothing in the pass may write to the DOM. */
+function applyWorkspaceAppearance(id, view) {
+  const workspace = workspaceOf(id);
+  const { wsNoBorder, wsNoRounding } = workspaceAppearanceFor(workspace);
+  if (view.el && !measurePass) {
     view.el.classList.toggle('ws-no-border', wsNoBorder);
     view.el.classList.toggle('ws-no-rounding', wsNoRounding);
   }
@@ -628,6 +646,11 @@ function releaseStrips() {
  * pumpGeometry reads to decide the layout is still going. */
 function reportAllGeometry() {
   let changed = false;
+  /* Workspace appearance class toggles are DOM writes; do them before the
+     measure pass starts rather than while cached rectangles are being read. */
+  for (const [id, view] of views) {
+    if (!view.el.hidden) syncWorkspaceAppearance(id, view);
+  }
   beginMeasurePass();
   try {
     for (const [id, view] of views) {
@@ -1042,7 +1065,16 @@ function flareFocus(el) {
     void el.offsetWidth;
   }
   el.classList.add('focus-flare');
-  setTimeout(() => el.classList.remove('focus-flare'), FLARE_MS);
+  /* Refocusing before the previous flare has ended must not let the old
+     timer take the class off early; keep one pending timer per element. */
+  if (el._flareTimer != null) clearTimeout(el._flareTimer);
+  const token = (el._flareToken ?? 0) + 1;
+  el._flareToken = token;
+  el._flareTimer = setTimeout(() => {
+    if (el._flareToken !== token) return;
+    el._flareTimer = null;
+    el.classList.remove('focus-flare');
+  }, FLARE_MS);
 }
 
 function sameBox(a, b) {
@@ -1295,10 +1327,16 @@ function syncViewsState(shown) {
     const wasVisible = !view.el.hidden;
     view.el.hidden = !visible;
     if (visible && !wasVisible && fadeIn(id, 'workspaces')) faded.add(id);
-    if (!visible && view.box !== null) {
-      view.box = null;
-      send({ type: 'view.visible', id, visible: false });
-      vpdbg('visible', { id, visible: false, why: 'off-screen' });
+    if (!visible) {
+      /* Hiding makes any cached measurement stale, whether or not a
+         view.layout was last reported; retractVisibleOnce does the same on
+         the geometry path. */
+      view.measuredSize = null;
+      if (view.box !== null) {
+        view.box = null;
+        send({ type: 'view.visible', id, visible: false });
+        vpdbg('visible', { id, visible: false, why: 'off-screen' });
+      }
     }
     /* Before the class is set, so this reads the previous frame's answer: the
        flare belongs to focus moving, not to the window being re-rendered while
