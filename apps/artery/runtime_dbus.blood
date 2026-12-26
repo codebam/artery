@@ -1982,6 +1982,18 @@ priv fn handle_method_call(
     reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method")
 }
 
+priv fn portal_owner_matches(owner: str, sender: str, is_fe: bool) -> bool {
+    (!owner.is_empty() && owner == sender) || is_fe
+}
+
+priv fn screencast_pw_session_allowed(sess_path: str, in_cast: bool, in_rd: bool) -> bool {
+    !sess_path.is_empty() && (in_cast || in_rd)
+}
+
+priv fn clipboard_session_close_allowed(in_clipboard: bool, verified_owner: bool, is_fe: bool) -> bool {
+    !in_clipboard || verified_owner || is_fe
+}
+
 priv fn handle_portal_session_close(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -1993,29 +2005,48 @@ priv fn handle_portal_session_close(
     let is_fe = is_authorized_portal_frontend(mut rt, dc, msg.sender)
 
     // Verify ownership across whichever portal owns sess_path before mutating anything.
+    let verified_owner = false
     if rt.dbus_state.cast_sessions.get_view(sess_path) is .Some(cs) {
-        if !cs.owner.is_empty() && cs.owner != msg.sender && !is_fe {
+        if !portal_owner_matches(cs.owner, msg.sender, is_fe) {
             reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "caller does not own session")
             return
+        }
+        if !cs.owner.is_empty() && cs.owner == msg.sender {
+            verified_owner = true
         }
     }
     if rt.dbus_state.rd_portal.sessions.get_view(sess_path) is .Some(rs) {
-        if !rs.owner.is_empty() && rs.owner != msg.sender && !is_fe {
+        if !portal_owner_matches(rs.owner, msg.sender, is_fe) {
             reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "caller does not own session")
             return
+        }
+        if !rs.owner.is_empty() && rs.owner == msg.sender {
+            verified_owner = true
         }
     }
     if rt.dbus_state.shortcuts_portal.sessions.get_view(sess_path) is .Some(ss) {
-        if !ss.owner.is_empty() && ss.owner != msg.sender && !is_fe {
+        if !portal_owner_matches(ss.owner, msg.sender, is_fe) {
             reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "caller does not own session")
             return
+        }
+        if !ss.owner.is_empty() && ss.owner == msg.sender {
+            verified_owner = true
         }
     }
     if rt.dbus_state.input_capture.sessions.get_view(sess_path) is .Some(ics) {
-        if !ics.owner.is_empty() && ics.owner != msg.sender && !is_fe {
+        if !portal_owner_matches(ics.owner, msg.sender, is_fe) {
             reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "caller does not own session")
             return
         }
+        if !ics.owner.is_empty() && ics.owner == msg.sender {
+            verified_owner = true
+        }
+    }
+    // ClipboardSessionEntry has no owner field yet: a clipboard-only session can only be
+    // closed by the frontend unless another portal verified this caller as session owner.
+    if !clipboard_session_close_allowed(rt.dbus_state.clipboard_portal.sessions.contains_str(sess_path), verified_owner, is_fe) {
+        reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "caller does not own clipboard session")
+        return
     }
 
     // ScreenCast stream cleanup.
@@ -2073,9 +2104,9 @@ priv fn handle_portal_session_close(
     }
     close_ei_receiver_for(mut rt.dbus_state, sess_path)
 
-    // Cancel pending ScreenCast pick for this session.
+    // Cancel pending ScreenCast pick for this session (only when owned by the caller or frontend).
     if rt.dbus_state.pending_pick is .Some(pk) {
-        if pk.sess_path == sess_path {
+        if pk.sess_path == sess_path && portal_owner_matches(pk.sender, msg.sender, is_fe) {
             let pid = pk.id
             let psender = pk.sender.clone()
             let pserial = pk.serial
@@ -2085,8 +2116,8 @@ priv fn handle_portal_session_close(
         }
     }
 
-    // Cancel any pending consent dialog for this session.
-    cancel_consent_picks_for_session(mut rt, mut state, dc, sess_path, artery.services.PORTAL_RESPONSE_FAILED)
+    // Cancel any pending consent dialog for this session owned by the caller or frontend.
+    cancel_consent_picks_for_session(mut rt, mut state, dc, sess_path, msg.sender, is_fe, artery.services.PORTAL_RESPONSE_FAILED)
 
     if closed_any && rt.dbus_state.pw_streams.is_empty() {
         state.ipc.broadcast("{\"type\":\"screencast.active\",\"active\":false}", false)
@@ -2107,7 +2138,7 @@ priv fn handle_portal_request_close(
     let keep_holds: Vec<InhibitHold> = []
     for i in 0..rt.dbus_state.inhibit_holds.len() {
         let h = rt.dbus_state.inhibit_holds[i]
-        let owned = h.owner.is_empty() || h.owner == msg.sender || is_fe
+        let owned = portal_owner_matches(h.owner, msg.sender, is_fe)
         if !h.req_path.is_empty() && h.req_path == rpath && owned {
             state.input.idle.remove_inhibitor(h.cookie.to_u64())
         } else {
@@ -2116,9 +2147,9 @@ priv fn handle_portal_request_close(
     }
     rt.dbus_state.inhibit_holds = keep_holds
 
-    // 2. Cancel pending ScreenCast pick matching req_path.
+    // 2. Cancel pending ScreenCast pick matching req_path (only when owned by caller or frontend).
     if rt.dbus_state.pending_pick is .Some(pk) {
-        if pk.req_path == rpath {
+        if pk.req_path == rpath && portal_owner_matches(pk.sender, msg.sender, is_fe) {
             let pid = pk.id
             let psender = pk.sender.clone()
             let pserial = pk.serial
@@ -2132,7 +2163,7 @@ priv fn handle_portal_request_close(
     let keep_c: Vec<PendingConsentPick> = []
     let old_c = std.mem.take(mut rt.dbus_state.pending_consent_picks)
     for pk in move old_c {
-        if pk.req_path == rpath {
+        if pk.req_path == rpath && portal_owner_matches(pk.sender, msg.sender, is_fe) {
             let pid = pk.id
             match pk.kind {
                 .GlobalShortcuts => {
@@ -2163,12 +2194,14 @@ priv fn cancel_consent_picks_for_session(
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
     sess_path: str,
+    owner_sender: str,
+    is_fe: bool,
     code: u32,
 ) needs { artery_dbus.ArteryDbusSys, std.mem.Arena } {
     let keep_c: Vec<PendingConsentPick> = []
     let old_c = std.mem.take(mut rt.dbus_state.pending_consent_picks)
     for pk in move old_c {
-        if pk.sess_path == sess_path {
+        if pk.sess_path == sess_path && portal_owner_matches(pk.sender, owner_sender, is_fe) {
             let pid = pk.id
             if pk.kind is .GlobalShortcuts {
                 state.ipc.broadcast("{\"type\":\"shortcuts.pick.done\",\"id\":$pid}", false)
@@ -3649,7 +3682,13 @@ priv fn handle_portal_screencast(
     }
     let d = artery_dbus.TlvDecoder.new(msg.body.clone())
     if msg.member == "OpenPipeWireRemote" {
-        let _sess = tlv_read_str(mut d) ?? ""
+        let sess_path = tlv_read_str(mut d) ?? ""
+        let in_cast = rt.dbus_state.cast_sessions.contains_str(sess_path)
+        let in_rd = rt.dbus_state.rd_portal.sessions.contains_str(sess_path)
+        if !screencast_pw_session_allowed(sess_path, in_cast, in_rd) {
+            reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "unknown or empty session handle")
+            return
+        }
         let sock_path = resolve_pipewire_socket()
         let cpath = try { std.ffi.CStr.from_str(sock_path)? } catch {
             std.Malformed { .. } => {
@@ -7074,4 +7113,29 @@ test "screenshot private dir and exclusive 0600 file helpers refuse symlinks and
         let _ = (try std.sys.Fs.remove(dir)).ok()
         let _ = (try std.sys.Fs.remove(base)).ok()
     }
+}
+
+test "portal close ownership predicate fails closed on empty or foreign owner" {
+    assert portal_owner_matches(":1.42", ":1.42", false)
+    assert !portal_owner_matches(":1.42", ":1.99", false)
+    assert portal_owner_matches(":1.42", ":1.99", true)
+    // Empty session owner (cast/rd/shortcuts/input_capture/inhibit) fails closed.
+    assert !portal_owner_matches("", ":1.99", false)
+    assert portal_owner_matches("", ":1.99", true)
+    // Pending pick / consent pick sender uses the same check: empty pk.sender is denied.
+    assert !portal_owner_matches("", "", false)
+    assert !portal_owner_matches("", ":1.42", false)
+}
+
+test "clipboard-only close and OpenPipeWireRemote session checks fail closed" {
+    assert !clipboard_session_close_allowed(true, false, false)
+    assert clipboard_session_close_allowed(true, true, false)
+    assert clipboard_session_close_allowed(true, false, true)
+    assert clipboard_session_close_allowed(false, false, false)
+
+    assert !screencast_pw_session_allowed("", true, false)
+    assert !screencast_pw_session_allowed("", false, true)
+    assert !screencast_pw_session_allowed("/org/freedesktop/portal/desktop/session/1/2", false, false)
+    assert screencast_pw_session_allowed("/org/freedesktop/portal/desktop/session/1/2", true, false)
+    assert screencast_pw_session_allowed("/org/freedesktop/portal/desktop/session/1/2", false, true)
 }
