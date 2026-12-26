@@ -20,7 +20,7 @@
 # hardware takes three things that are easy to get wrong and produce failures
 # that name something else:
 #
-#   the dev shell   A cargo-built compositor dlopens libvulkan, libgbm and
+#   the dev shell   A Blood-built compositor dlopens libvulkan, libgbm and
 #                   libEGL rather than linking them, so it needs the dev
 #                   shell's library path at *run* time. Without it the
 #                   compositor prints its control socket, then dies at GPU
@@ -41,50 +41,57 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # dance run-drm.sh does, and for the same reason: relying on anyone remembering
 # is what produced the failure this script exists to prevent.
 #
-# Which shell is decided from the binary that will actually be measured,
-# before entering anything: .#wpe only when that binary is a cargo build
-# with the in-process WPE shell linked in (the string in start_shell).
-# A packaged build is a makeWrapper script that sets its own library
-# path and execs a sibling real binary, and a plain cargo build has no
-# WPE in it at all; both need only .#rust. Entering .#wpe for either
-# means building four hours of WebKit no cache has, to run a binary
-# that never loads it. A run measuring only sway/niri measures no
-# Viewport binary at all and also takes .#rust. VIEWPORT_NIX_SHELL
-# overrides the choice (a shell attribute name: wpe, rust, default).
-if [ -z "${VIEWPORT_DEV_SHELL:-}" ]; then
-    bench_only="" bench_viewport=""
+# Which shell is decided from the backend that will actually be run,
+# before entering anything: .#wpe only when the WPE shell backend is in
+# use (VIEWPORT_SHELL_BACKEND or --shell-backend, or a package whose name
+# says so). A packaged build is a makeWrapper script that sets its own
+# library path and execs a sibling real binary, and a plain Blood build
+# using any other shell backend needs only .#default. Entering .#wpe for
+# either means building four hours of WebKit no cache has, to run a
+# binary that never loads it. A run measuring only sway/niri measures no
+# Artery binary at all and also takes .#default. ARTERY_NIX_SHELL and
+# VIEWPORT_NIX_SHELL override the choice (a shell attribute name: wpe or
+# default).
+if [ -z "${ARTERY_DEV_SHELL:-}" ] && [ -z "${VIEWPORT_DEV_SHELL:-}" ]; then
+    bench_only="" bench_viewport="" bench_backend=${VIEWPORT_SHELL_BACKEND:-}
     prev_arg=""
     for arg in "$@"; do
         case "$prev_arg" in
             --only) bench_only=$arg ;;
             --viewport) bench_viewport=$arg ;;
+            --shell-backend) bench_backend=$arg ;;
+        esac
+        case "$arg" in
+            --shell-backend=*) bench_backend=${arg#--shell-backend=} ;;
         esac
         prev_arg=$arg
     done
-    dev_shell=${VIEWPORT_NIX_SHELL:-rust}
-    case "$bench_only" in
-        sway | niri) ;;
-        *)
-            if [ -z "$bench_viewport" ]; then
-                bench_viewport=""
-                for candidate in "$here/result/bin/viewport" \
-                    "$here/target/release/viewport" \
-                    "$here/target/debug/viewport"; do
-                    [ -x "$candidate" ] || continue
-                    if [ -z "$bench_viewport" ] || [ "$candidate" -nt "$bench_viewport" ]; then
-                        bench_viewport=$candidate
-                    fi
-                done
-            fi
-            if [ -n "$bench_viewport" ] && [ -x "$bench_viewport" ] &&
-                grep -qa "starting the shell at" "$bench_viewport"; then
-                dev_shell=${VIEWPORT_NIX_SHELL:-wpe}
-            fi
-            ;;
-    esac
+    dev_shell=${ARTERY_NIX_SHELL:-${VIEWPORT_NIX_SHELL:-}}
+    if [ -z "$dev_shell" ]; then
+        case "$bench_only" in
+            sway | niri) dev_shell=default ;;
+            *)
+                if [ -z "$bench_viewport" ]; then
+                    bench_viewport=""
+                    for candidate in "$here/result/bin/artery" \
+                        "$here/build/artery" \
+                        "$here/result/bin/viewport"; do
+                        [ -x "$candidate" ] || continue
+                        if [ -z "$bench_viewport" ] || [ "$candidate" -nt "$bench_viewport" ]; then
+                            bench_viewport=$candidate
+                        fi
+                    done
+                fi
+                case "$bench_backend:$bench_viewport" in
+                    wpe:* | *:wpe | *artery-wpe*) dev_shell=wpe ;;
+                    *) dev_shell=default ;;
+                esac
+                ;;
+        esac
+    fi
     echo "entering the dev shell ($dev_shell) for the library path..." >&2
     exec nix develop "$here#$dev_shell" --command \
-        env VIEWPORT_DEV_SHELL=1 "${BASH_SOURCE[0]}" "$@"
+        env ARTERY_DEV_SHELL=1 VIEWPORT_DEV_SHELL=1 "${BASH_SOURCE[0]}" "$@"
 fi
 
 # sudo strips the library path, and libseat means root is not needed anyway.
@@ -178,7 +185,9 @@ have() {
     local flag=$1 arg
     [ ${#args[@]} -eq 0 ] && return 1
     for arg in "${args[@]}"; do
-        [ "$arg" = "$flag" ] && return 0
+        case "$arg" in
+            "$flag" | "$flag"=*) return 0 ;;
+        esac
     done
     return 1
 }

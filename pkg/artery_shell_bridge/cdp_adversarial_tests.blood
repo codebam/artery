@@ -1,0 +1,621 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Adversarial CDP session tests: spoofed/stale replies, blank targets,
+/// unsolicited target lists, loss ordering, disconnect/detach recovery,
+/// malformed navigation, and bounded unanswered-command attribution.
+namespace artery.bridge;
+
+test "cdp adversarial: stale and forged result sessionId replies are ignored" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    assert sess.session_id() == .Some("S1")
+
+    let before_cmds = acts.commands.len()
+    let before_warns = acts.warnings.len()
+    // Stale reply reusing the already-consumed attach command id.
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    // Forged replies with unknown or missing command ids.
+    sess.handle_cdp(mut acts, "{\"id\":999,\"result\":{\"sessionId\":\"S_FORGED\"}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"sessionId\":\"S_NO_ID\"}}")
+    // Foreign top-level sessionId must be filtered before result inspection.
+    sess.handle_cdp(mut acts, "{\"id\":2,\"sessionId\":\"OTHER\",\"result\":{\"sessionId\":\"S_OTHER\"}}")
+
+    assert sess.session_id() == .Some("S1")
+    assert acts.commands.len() == before_cmds
+    assert acts.warnings.len() == before_warns
+    for cmd in acts.commands {
+        assert !cmd.contains("Target.detachFromTarget")
+    }
+}
+
+test "cdp adversarial: attach reply requires active attach command id" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.start(mut acts)
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T2\",\"type\":\"page\"}}}")
+    assert acts.commands.len() == 2
+
+    // id 1 is Target.setDiscoverTargets; reply cannot claim the pending attach.
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"EVIL_OTHER_CMD\"}}")
+    assert sess.session_id().is_none()
+    assert acts.commands.len() == 2
+    sess.handle_cdp(mut acts, "{\"id\":999,\"result\":{\"sessionId\":\"EVIL_UNKNOWN\"}}")
+    assert sess.session_id().is_none()
+    assert acts.commands.len() == 2
+
+    // Genuine attach reply for command id 2 is accepted.
+    sess.handle_cdp(mut acts, "{\"id\":2,\"result\":{\"sessionId\":\"S2\"}}")
+    assert sess.session_id() == .Some("S2")
+}
+
+test "cdp adversarial: duplicate attach replies do not detach active session" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    assert sess.session_id() == .Some("S1")
+
+    let before_cmds = acts.commands.len()
+    let before_warns = acts.warnings.len()
+    // Duplicate attach reply for the consumed id and a forged second session.
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    sess.handle_cdp(mut acts, "{\"id\":2,\"result\":{\"sessionId\":\"S_DUP\"}}")
+    sess.handle_cdp(mut acts, "{\"id\":3,\"result\":{\"sessionId\":\"S_DUP2\"}}")
+
+    assert sess.session_id() == .Some("S1")
+    assert acts.commands.len() == before_cmds
+    assert acts.warnings.len() == before_warns
+    for cmd in acts.commands {
+        assert !cmd.contains("Target.detachFromTarget")
+    }
+}
+
+test "cdp adversarial: blank targetId is rejected and list scan continues" {
+    assert page_target("{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"\",\"type\":\"page\"}}}") == .None
+    assert page_target("{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"   \",\"type\":\"page\"}}}") == .None
+    assert page_target("{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"type\":\"page\"}}}") == .None
+    assert page_target("{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}") == .Some("T1")
+
+    assert page_target("{\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"\"},{\"type\":\"page\",\"targetId\":\"  \"},{\"type\":\"page\",\"targetId\":\"T2\"}]}}") == .Some("T2")
+    assert page_target("{\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"\"}]}}") == .None
+
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"\",\"type\":\"page\"}}}")
+    assert acts.commands.len() == 0
+}
+
+test "cdp adversarial: blank detached targetId falls back to getTargets" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    assert sess.session_id() == .Some("S1")
+
+    acts.commands.clear()
+    acts.warnings.clear()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":\"S1\",\"targetId\":\"  \"}}")
+    assert sess.session_id().is_none()
+    assert acts.warnings.len() == 1
+    assert acts.warnings[0].contains("detached")
+    assert acts.commands.len() == 1
+    assert acts.commands[0].contains("Target.getTargets")
+    assert !acts.commands[0].contains("Target.attachToTarget")
+}
+
+test "cdp adversarial: unsolicited targetInfos replies cannot trigger attach" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    // No Target.getTargets is pending.
+    sess.handle_cdp(mut acts, "{\"id\":999,\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"T9\"}]}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"T9\"}]}}")
+    assert acts.commands.len() == 0
+
+    // Open an active getTargets request (command id 1).
+    sess.handle_loss(mut acts, LOSS_PAGE_ANNOUNCEMENT)
+    assert acts.commands.len() == 1
+    assert acts.commands[0].contains("Target.getTargets")
+    let gt_id = json_id(acts.commands[0]) ?? 0i64
+    assert gt_id > 0
+
+    // Wrong-id unsolicited reply cannot consume pending request or attach.
+    sess.handle_cdp(mut acts, "{\"id\":999,\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"T9\"}]}}")
+    assert acts.commands.len() == 1
+
+    // Genuine reply attaches to the listed page target.
+    sess.handle_cdp(mut acts, "{\"id\":$gt_id,\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"T1\"}]}}")
+    assert acts.commands.len() == 2
+    assert acts.commands[1].contains("Target.attachToTarget")
+    assert acts.commands[1].contains("\"targetId\":\"T1\"")
+
+    // Active getTargets reply with only blank targetIds must not attach.
+    let sess2 = CdpSession.new()
+    let acts2 = CdpActions.new()
+    sess2.handle_loss(mut acts2, LOSS_PAGE_ANNOUNCEMENT)
+    sess2.handle_cdp(mut acts2, "{\"id\":1,\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"\"},{\"type\":\"page\",\"targetId\":\" \"}]}}")
+    assert acts2.commands.len() == 1
+    assert sess2.attach_exhausted()
+}
+
+test "cdp adversarial: ready_probe error reply records refusal and dedups" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    let probe_id = json_id(acts.commands[acts.commands.len() - 1]) ?? 0i64
+    assert probe_id > 0
+
+    acts.commands.clear()
+    acts.warnings.clear()
+    sess.handle_cdp(mut acts, "{\"id\":$probe_id,\"sessionId\":\"S1\",\"error\":{\"code\":-32000,\"message\":\"context gone\"}}")
+    assert acts.commands.len() == 0
+    assert acts.warnings.len() == 1
+    assert acts.warnings[0].contains("Runtime.evaluate")
+    assert acts.warnings[0].contains("command $probe_id")
+    assert !acts.warnings[0].contains("unknown command")
+
+    // Another Runtime.evaluate refusal is deduplicated by method.
+    let eval_id = probe_id - 1
+    sess.handle_cdp(mut acts, "{\"id\":$eval_id,\"sessionId\":\"S1\",\"error\":{\"code\":-1,\"message\":\"refused\"}}")
+    assert acts.warnings.len() == 1
+
+    // A different method is attributed separately.
+    sess.handle_cdp(mut acts, "{\"id\":2,\"sessionId\":\"S1\",\"error\":{\"code\":-1,\"message\":\"refused\"}}")
+    assert acts.warnings.len() == 2
+    assert acts.warnings[1].contains("Page.enable")
+    assert acts.warnings[1].contains("command 2")
+}
+
+test "cdp adversarial: LOSS_DETACH triggers before context and frame recovery" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.loadEventFired\"}")
+    assert sess.is_ready()
+    assert sess.doc.gate.ready()
+
+    acts.commands.clear()
+    acts.warnings.clear()
+    let loss = LOSS_DETACH.union(LOSS_CONTEXT).union(LOSS_FRAME_STATE).union(LOSS_LOAD_EVENT)
+    sess.handle_loss(mut acts, loss)
+
+    assert sess.session_id() == .None
+    assert sess.doc.guard.main_url == .None
+    assert !sess.doc.gate.ready()
+    assert !sess.is_ready()
+    assert acts.commands.len() == 1
+    assert acts.commands[0].contains("Target.getTargets")
+    assert !acts.commands[0].contains("\"sessionId\"")
+    assert acts.warnings.len() == 0
+}
+
+test "cdp adversarial: LOSS_FRAME_STATE then LOSS_CONTEXT ordering" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    let probe_id = json_id(acts.commands[acts.commands.len() - 1]) ?? 0i64
+    // Resolve the ready probe without asking for reload.
+    sess.handle_cdp(mut acts, "{\"id\":$probe_id,\"sessionId\":\"S1\",\"result\":{\"result\":{\"value\":\"loading\"}}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.loadEventFired\"}")
+    assert sess.is_ready()
+
+    acts.commands.clear()
+    acts.warnings.clear()
+    sess.handle_loss(mut acts, LOSS_FRAME_STATE.union(LOSS_CONTEXT))
+    assert sess.session_id() == .Some("S1")
+    assert sess.doc.guard.main_url == .None
+    assert !sess.doc.gate.ready()
+    assert !sess.is_ready()
+    assert acts.commands.len() == 5
+    assert acts.commands[0].contains("Page.getFrameTree")
+    assert acts.commands[1].contains("Runtime.enable")
+    assert acts.commands[2].contains("Runtime.addBinding")
+    assert acts.commands[3].contains("Page.addScriptToEvaluateOnNewDocument")
+    assert acts.commands[4].contains("Runtime.evaluate")
+    for cmd in acts.commands {
+        assert cmd.contains("\"sessionId\":\"S1\"")
+    }
+    assert acts.warnings.len() == 1
+    assert acts.warnings[0].contains("stale")
+}
+
+test "cdp adversarial: LOSS_CONTEXT reinstalls bridge and recovers on load" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    let probe_id = json_id(acts.commands[acts.commands.len() - 1]) ?? 0i64
+    sess.handle_cdp(mut acts, "{\"id\":$probe_id,\"sessionId\":\"S1\",\"result\":{\"result\":{\"value\":\"loading\"}}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.loadEventFired\"}")
+    assert sess.is_ready()
+
+    acts.commands.clear()
+    acts.warnings.clear()
+    sess.handle_loss(mut acts, LOSS_CONTEXT)
+    assert sess.session_id() == .Some("S1")
+    assert sess.doc.guard.main_url == .Some("file:///shell/index.html")
+    assert sess.doc.guard.url_allows()
+    assert !sess.doc.gate.ready()
+    assert !sess.is_ready()
+    assert acts.commands.len() == 4
+    assert acts.commands[0].contains("Runtime.enable")
+    assert acts.commands[1].contains("Runtime.addBinding")
+    assert acts.commands[2].contains("Page.addScriptToEvaluateOnNewDocument")
+    assert acts.commands[3].contains("Runtime.evaluate")
+    for cmd in acts.commands {
+        assert cmd.contains("\"sessionId\":\"S1\"")
+    }
+
+    // Gate is closed: a compositor event is queued, not evaluated.
+    acts.commands.clear()
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":1}")
+    assert sess.queued_len() == 1
+    assert acts.commands.len() == 0
+
+    // loadEventFired reopens the gate and drains the queue.
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.loadEventFired\"}")
+    assert sess.is_ready()
+    assert sess.queued_len() == 0
+    assert acts.commands.len() == 1
+    assert acts.commands[0].contains("Runtime.evaluate")
+    assert acts.commands[0].contains("\"sessionId\":\"S1\"")
+}
+
+test "cdp adversarial: foreign sessionId traffic is isolated from active session" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    let probe_id = json_id(acts.commands[acts.commands.len() - 1]) ?? 0i64
+    sess.handle_cdp(mut acts, "{\"id\":$probe_id,\"sessionId\":\"S1\",\"result\":{\"result\":{\"value\":\"loading\"}}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.loadEventFired\"}")
+    assert sess.is_ready()
+
+    acts.commands.clear()
+    acts.warnings.clear()
+    // Foreign top-frame navigation to an off-origin URL must not alter the guard.
+    sess.handle_cdp(mut acts, "{\"sessionId\":\"OTHER\",\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"main\",\"url\":\"https://evil.example/\",\"parentId\":null}}}")
+    assert sess.doc.guard.main_url == .Some("file:///shell/index.html")
+    assert sess.doc.gate.ready()
+    assert sess.is_ready()
+
+    // Foreign binding call from our trusted context id must not be forwarded.
+    sess.handle_cdp(mut acts, "{\"sessionId\":\"OTHER\",\"method\":\"Runtime.bindingCalled\",\"params\":{\"name\":\"__viewport_send\",\"payload\":\"{\\\"evil\\\":true}\",\"executionContextId\":7}}")
+    assert acts.outbound.len() == 0
+
+    // Foreign detach event must not detach our session.
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":\"OTHER\",\"targetId\":\"T2\"}}")
+    assert sess.session_id() == .Some("S1")
+    assert acts.commands.len() == 0
+
+    // Foreign error for pending command id 2 must not consume it or warn.
+    sess.handle_cdp(mut acts, "{\"id\":2,\"sessionId\":\"OTHER\",\"error\":{\"code\":-1,\"message\":\"refused\"}}")
+    assert acts.warnings.len() == 0
+
+    // Genuine error for the same command id is attributed to our session.
+    sess.handle_cdp(mut acts, "{\"id\":2,\"sessionId\":\"S1\",\"error\":{\"code\":-1,\"message\":\"refused\"}}")
+    assert acts.warnings.len() == 1
+    assert acts.warnings[0].contains("Page.enable")
+    assert acts.warnings[0].contains("command 2")
+
+    // Genuine binding from our main context still forwards.
+    sess.handle_cdp(mut acts, "{\"sessionId\":\"S1\",\"method\":\"Runtime.bindingCalled\",\"params\":{\"name\":\"__viewport_send\",\"payload\":\"{\\\"ok\\\":true}\",\"executionContextId\":7}}")
+    assert acts.outbound.len() == 1
+    assert acts.outbound[0] == "{\"ok\":true}"
+}
+
+test "cdp adversarial: handle_disconnect resets session and preserves queue" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":7}")
+    assert sess.queued_len() == 1
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert sess.doc.guard.main_url == .Some("file:///shell/index.html")
+    assert !sess.is_ready()
+
+    sess.handle_disconnect()
+    assert sess.session_id() == .None
+    assert sess.doc.guard.main_url == .None
+    assert !sess.doc.gate.ready()
+    assert !sess.is_ready()
+    assert sess.queued_len() == 1
+    assert sess.queued_dropped() == 0
+
+    // New events while origin is unknown still queue instead of draining.
+    acts.commands.clear()
+    acts.warnings.clear()
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":8}")
+    assert sess.queued_len() == 2
+    assert acts.commands.len() == 0
+    assert acts.warnings.len() == 0
+}
+
+test "cdp adversarial: handle_detach reattaches known target or lists targets" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    acts.commands.clear()
+    acts.warnings.clear()
+    sess.handle_detach(mut acts, .Some("T_NEW"))
+    assert sess.session_id() == .None
+    assert sess.doc.guard.main_url == .None
+    assert !sess.is_ready()
+    assert acts.commands.len() == 1
+    assert acts.commands[0].contains("Target.attachToTarget")
+    assert acts.commands[0].contains("\"targetId\":\"T_NEW\"")
+    assert acts.warnings.len() == 0
+
+    let sess2 = CdpSession.new()
+    let acts2 = CdpActions.new()
+    sess2.handle_cdp(mut acts2, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess2.handle_cdp(mut acts2, "{\"id\":1,\"result\":{\"sessionId\":\"S2\"}}")
+    acts2.commands.clear()
+    acts2.warnings.clear()
+    sess2.handle_detach(mut acts2, .None)
+    assert sess2.session_id() == .None
+    assert acts2.commands.len() == 1
+    assert acts2.commands[0].contains("Target.getTargets")
+    assert !acts2.commands[0].contains("\"sessionId\"")
+    assert acts2.warnings.len() == 0
+}
+
+test "cdp adversarial: detachedFromTarget event reattaches known target" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    acts.commands.clear()
+    acts.warnings.clear()
+
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":\"S1\",\"targetId\":\"T_NEXT\"}}")
+    assert sess.session_id() == .None
+    assert sess.doc.guard.main_url == .None
+    assert acts.warnings.len() == 1
+    assert acts.warnings[0].contains("detached")
+    assert acts.commands.len() == 1
+    assert acts.commands[0].contains("Target.attachToTarget")
+    assert acts.commands[0].contains("\"targetId\":\"T_NEXT\"")
+}
+
+test "cdp adversarial: handle_stale_guard fails closed and refetches frame tree" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    let probe_id = json_id(acts.commands[acts.commands.len() - 1]) ?? 0i64
+    sess.handle_cdp(mut acts, "{\"id\":$probe_id,\"sessionId\":\"S1\",\"result\":{\"result\":{\"value\":\"loading\"}}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.loadEventFired\"}")
+    assert sess.is_ready()
+
+    acts.commands.clear()
+    acts.warnings.clear()
+    sess.handle_stale_guard(mut acts)
+    assert sess.session_id() == .Some("S1")
+    assert sess.doc.guard.main_url == .None
+    assert !sess.doc.guard.events_allowed()
+    assert !sess.is_ready()
+    assert acts.commands.len() == 1
+    assert acts.commands[0].contains("Page.getFrameTree")
+    assert acts.commands[0].contains("\"sessionId\":\"S1\"")
+    assert acts.warnings.len() == 1
+    assert acts.warnings[0].contains("stale")
+
+    // Events are queued while stale, not evaluated.
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":11}")
+    assert sess.queued_len() == 1
+    assert acts.commands.len() == 1
+
+    // Fresh frame tree confirms origin and drains the queue.
+    acts.commands.clear()
+    acts.warnings.clear()
+    sess.handle_cdp(mut acts, "{\"sessionId\":\"S1\",\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert sess.doc.guard.main_url == .Some("file:///shell/index.html")
+    assert sess.is_ready()
+    assert sess.queued_len() == 0
+    assert acts.commands.len() == 1
+    assert acts.commands[0].contains("Runtime.evaluate")
+
+    // Stale guard with no session warns without emitting commands.
+    let sess2 = CdpSession.new()
+    let acts2 = CdpActions.new()
+    sess2.handle_stale_guard(mut acts2)
+    assert acts2.commands.len() == 0
+    assert acts2.warnings.len() == 1
+    assert sess2.doc.guard.main_url == .None
+}
+
+test "cdp adversarial: handle_loss load, announcement, reply, and frame bits" {
+    // LOSS_LOAD_EVENT re-probes when no probe is outstanding.
+    let s1 = CdpSession.new()
+    let a1 = CdpActions.new()
+    s1.handle_cdp(mut a1, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    s1.handle_cdp(mut a1, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    let probe_id = json_id(a1.commands[a1.commands.len() - 1]) ?? 0i64
+    s1.handle_cdp(mut a1, "{\"id\":$probe_id,\"sessionId\":\"S1\",\"result\":{\"result\":{\"value\":\"loading\"}}}")
+    a1.commands.clear()
+    a1.warnings.clear()
+    s1.handle_loss(mut a1, LOSS_LOAD_EVENT)
+    assert a1.commands.len() == 1
+    assert a1.commands[0].contains("Runtime.evaluate")
+    assert a1.commands[0].contains("\"sessionId\":\"S1\"")
+
+    // LOSS_PAGE_ANNOUNCEMENT asks for targets only when idle.
+    let s2 = CdpSession.new()
+    let a2 = CdpActions.new()
+    s2.handle_loss(mut a2, LOSS_PAGE_ANNOUNCEMENT)
+    assert a2.commands.len() == 1
+    assert a2.commands[0].contains("Target.getTargets")
+
+    let s2b = CdpSession.new()
+    let a2b = CdpActions.new()
+    s2b.handle_cdp(mut a2b, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    a2b.commands.clear()
+    s2b.handle_loss(mut a2b, LOSS_PAGE_ANNOUNCEMENT)
+    assert a2b.commands.len() == 0
+
+    // LOSS_REPLY retries a pending attach.
+    let s3 = CdpSession.new()
+    let a3 = CdpActions.new()
+    s3.handle_cdp(mut a3, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    a3.commands.clear()
+    a3.warnings.clear()
+    s3.handle_loss(mut a3, LOSS_REPLY)
+    assert a3.commands.len() == 1
+    assert a3.commands[0].contains("Target.attachToTarget")
+    assert a3.warnings.len() == 1
+    assert a3.warnings[0].contains("retrying Target.attachToTarget")
+
+    // LOSS_REPLY re-probes a pending ready probe.
+    let s4 = CdpSession.new()
+    let a4 = CdpActions.new()
+    s4.handle_cdp(mut a4, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    s4.handle_cdp(mut a4, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    a4.commands.clear()
+    a4.warnings.clear()
+    s4.handle_loss(mut a4, LOSS_REPLY)
+    assert a4.commands.len() == 1
+    assert a4.commands[0].contains("Runtime.evaluate")
+
+    // LOSS_FRAME_STATE routes through handle_stale_guard.
+    let s5 = CdpSession.new()
+    let a5 = CdpActions.new()
+    s5.handle_cdp(mut a5, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    s5.handle_cdp(mut a5, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    s5.handle_cdp(mut a5, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    a5.commands.clear()
+    a5.warnings.clear()
+    s5.handle_loss(mut a5, LOSS_FRAME_STATE)
+    assert s5.doc.guard.main_url == .None
+    assert a5.commands.len() == 1
+    assert a5.commands[0].contains("Page.getFrameTree")
+    assert a5.warnings.len() == 1
+    assert a5.warnings[0].contains("stale")
+}
+
+test "cdp adversarial: malformed Page.frameNavigated fails closed without corrupting guard" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    let probe_id = json_id(acts.commands[acts.commands.len() - 1]) ?? 0i64
+    sess.handle_cdp(mut acts, "{\"id\":$probe_id,\"sessionId\":\"S1\",\"result\":{\"result\":{\"value\":\"loading\"}}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.loadEventFired\"}")
+    assert sess.is_ready()
+
+    acts.commands.clear()
+    acts.warnings.clear()
+    // Missing frame.id top-level navigation with an evil URL.
+    sess.handle_cdp(mut acts, "{\"sessionId\":\"S1\",\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"url\":\"https://evil.example/\"}}}")
+    assert sess.doc.guard.main_frame == .Some("main")
+    assert sess.doc.guard.main_url == .Some("file:///shell/index.html")
+    assert sess.doc.guard.main_context == .Some(7)
+    assert sess.doc.guard.context_allows(.Some(7))
+    assert !sess.doc.gate.ready()
+    assert !sess.is_ready()
+    assert acts.commands.len() == 0
+    assert acts.warnings.len() == 0
+
+    // Event is queued while gate is closed.
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":1}")
+    assert sess.queued_len() == 1
+    assert acts.commands.len() == 0
+
+    // Non-string id and empty params also leave guard state untouched.
+    sess.handle_cdp(mut acts, "{\"sessionId\":\"S1\",\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":123,\"parentId\":null,\"url\":\"https://evil.example/\"}}}")
+    sess.handle_cdp(mut acts, "{\"sessionId\":\"S1\",\"method\":\"Page.frameNavigated\",\"params\":{}}")
+    assert sess.doc.guard.main_frame == .Some("main")
+    assert sess.doc.guard.main_url == .Some("file:///shell/index.html")
+    assert sess.doc.guard.main_context == .Some(7)
+    assert acts.commands.len() == 0
+
+    // Valid top-frame navigation to an off-origin URL updates the guard and drops events.
+    sess.handle_cdp(mut acts, "{\"sessionId\":\"S1\",\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"main\",\"parentId\":null,\"url\":\"https://evil.example/\"}}}")
+    assert sess.doc.guard.main_url == .Some("https://evil.example/")
+    assert sess.doc.guard.main_context == .None
+    assert !sess.doc.guard.context_allows(.Some(7))
+    assert !sess.doc.guard.url_allows()
+    assert !sess.doc.guard.events_allowed()
+    assert !sess.doc.gate.ready()
+
+    // Leaving the allowed origin purges events queued before navigation so they cannot replay into evil origin.
+    assert sess.queued_len() == 0
+    assert acts.warnings.len() == 1
+    assert acts.warnings[0].contains("queued compositor event")
+
+    // New compositor events are dropped immediately (not queued) while off-origin, with deduplicated warning.
+    acts.warnings.clear()
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":2}")
+    assert sess.queued_len() == 0
+    assert acts.commands.len() == 0
+    assert acts.warnings.len() == 1
+    assert acts.warnings[0].contains("dropping compositor event")
+
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":3}")
+    assert sess.queued_len() == 0
+    assert acts.warnings.len() == 1
+}
+
+test "cdp adversarial: burst beyond MAX_UNANSWERED drops old attribution" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    assert sess.session_id() == .Some("S1")
+
+    let old_id: i64 = 0
+    for cmd in acts.commands {
+        if cmd.contains("\"method\":\"Page.enable\"") {
+            old_id = json_id(cmd) ?? 0i64
+        }
+    }
+    assert old_id > 0
+
+    // Push the unanswered command table past its bound without resolving any reply.
+    acts.commands.clear()
+    acts.warnings.clear()
+    for _ in 0..(MAX_UNANSWERED + 8u64) {
+        sess.handle_stale_guard(mut acts)
+    }
+    let recent_id = json_id(acts.commands[acts.commands.len() - 1]) ?? 0i64
+    assert recent_id > old_id
+
+    acts.commands.clear()
+    acts.warnings.clear()
+    // Late error for the evicted command id is unattributed.
+    sess.handle_cdp(mut acts, "{\"id\":$old_id,\"sessionId\":\"S1\",\"error\":{\"code\":-1,\"message\":\"refused\"}}")
+    assert acts.warnings.len() == 1
+    assert acts.warnings[0].contains("an unknown command")
+    assert acts.warnings[0].contains("command $old_id")
+
+    // Repeated unattributed refusal is deduplicated.
+    sess.handle_cdp(mut acts, "{\"id\":$old_id,\"sessionId\":\"S1\",\"error\":{\"code\":-1,\"message\":\"refused\"}}")
+    assert acts.warnings.len() == 1
+
+    // A still-tracked recent command is attributed to its actual method.
+    sess.handle_cdp(mut acts, "{\"id\":$recent_id,\"sessionId\":\"S1\",\"error\":{\"code\":-1,\"message\":\"refused\"}}")
+    assert acts.warnings.len() == 2
+    assert acts.warnings[1].contains("Page.getFrameTree")
+    assert acts.warnings[1].contains("command $recent_id")
+}

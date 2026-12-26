@@ -1,0 +1,390 @@
+namespace vein
+
+priv fn ei_recv_matches(wire: [u8], object_id: u64, opcode: u32, payload: [u8]) -> bool {
+    let expected = backend.ei_build_msg(object_id, opcode, payload)
+    if wire.len() != expected.len() { return false }
+    for i in 0..expected.len() {
+        if wire[i] != expected[i] { return false }
+    }
+    true
+}
+
+test "ei receiver new_receiver_in_memory state and region mapping_id emission" {
+    let caps = backend.EI_CAP_POINTER | backend.EI_CAP_BUTTON
+    let regions: Vec<backend.EiRegion> = [
+        backend.EiRegion {
+            x: 0u32, y: 0u32, w: 1920u32, h: 1080u32,
+            scale: 1.0f32, mapping_id: "DP-1",
+        },
+        backend.EiRegion {
+            x: 10u32, y: 20u32, w: 800u32, h: 600u32,
+            scale: 1.5f32, mapping_id: "",
+        },
+    ]
+    let srv = backend.EiServer.new_receiver_in_memory(caps, regions)
+    assert srv.context_type == backend.EI_CTX_TYPE_RECEIVER
+    assert srv.expected_context_type == backend.EI_CTX_TYPE_RECEIVER
+    assert srv.granted_devices == caps
+    assert srv.bound_caps == 0u32
+    assert srv.regions.len() == 2u64
+    assert srv.regions[0].x == 0u32 && srv.regions[0].y == 0u32
+    assert srv.regions[0].w == 1920u32 && srv.regions[0].h == 1080u32
+    assert srv.regions[0].scale == 1.0f32
+    assert srv.regions[0].mapping_id == "DP-1"
+    assert srv.regions[1].x == 10u32 && srv.regions[1].y == 20u32
+    assert srv.regions[1].w == 800u32 && srv.regions[1].h == 600u32
+    assert srv.regions[1].scale == 1.5f32
+    assert srv.regions[1].mapping_id == ""
+    assert !srv.disconnected && !srv.emulating && !srv.handshake_done
+    assert srv.server_fd == -1i32 && srv.client_fd == -1i32
+    assert srv.pending_keymap_fd == -1i32 && srv.pending_keymap_size == 0u32
+
+    // Complete handshake so seat bind is accepted, then drain handshake output.
+    srv.feed_bytes(backend.ei_build_msg(backend.EI_OBJ_HANDSHAKE, backend.EI_HS_REQ_FINISH, []).view_of())
+    assert srv.handshake_done
+    let handshake_wire = srv.take_outbound()
+    assert handshake_wire.len() > 0u64
+
+    // Bind pointer + button to trigger emit_device_interfaces.
+    let p_bind: Vec<u8> = []
+    backend.ei_push_u64(mut p_bind, caps.to_u64())
+    srv.feed_bytes(backend.ei_build_msg(srv.seat_id, backend.EI_SEAT_REQ_BIND, p_bind.view_of()).view_of())
+    assert srv.bound_caps == caps
+
+    let wire = srv.take_outbound()
+    let reg_count = 0u64
+    let mapping_count = 0u64
+    let saw_device = false
+    let saw_name = false
+    let saw_physical = false
+    let saw_pointer_iface = false
+    let saw_button_iface = false
+    let saw_done = false
+    let saw_resumed = false
+    let resumed_serial = 0u32
+    let off = 0u64
+    while off < wire.len() {
+        let .Some(h) = backend.ei_parse_header(wire.view_of(), off) else { assert false; break }
+        let pl = wire.view_of()[(off + 16u64)..(off + h.length.to_u64())]
+        if h.object_id == srv.seat_id && h.opcode == backend.EI_SEAT_EV_DEVICE {
+            assert h.length == 28u32
+            assert (backend.ei_read_u64(pl, 0u64) ?? 0u64) == srv.device_id
+            assert (backend.ei_read_u32(pl, 8u64) ?? 0u32) == 1u32
+            saw_device = true
+        } else if h.object_id == srv.device_id && h.opcode == backend.EI_DEV_EV_NAME {
+            if backend.ei_read_str(pl, 0u64) is .Some((name, next)) {
+                assert name == "vein-captured-device"
+                assert next == pl.len()
+            } else {
+                assert false
+            }
+            saw_name = true
+        } else if h.object_id == srv.device_id && h.opcode == backend.EI_DEV_EV_DEVICE_TYPE {
+            assert pl.len() == 4u64
+            assert (backend.ei_read_u32(pl, 0u64) ?? 0u32) == backend.EI_DEV_TYPE_PHYSICAL
+            saw_physical = true
+        } else if h.object_id == srv.device_id && h.opcode == backend.EI_DEV_EV_REGION {
+            assert pl.len() == 20u64
+            if reg_count == 0u64 {
+                assert (backend.ei_read_u32(pl, 0u64) ?? 99u32) == 0u32
+                assert (backend.ei_read_u32(pl, 4u64) ?? 99u32) == 0u32
+                assert (backend.ei_read_u32(pl, 8u64) ?? 0u32) == 1920u32
+                assert (backend.ei_read_u32(pl, 12u64) ?? 0u32) == 1080u32
+                assert (backend.ei_read_f32(pl, 16u64) ?? 0.0f32) == 1.0f32
+            } else {
+                assert (backend.ei_read_u32(pl, 0u64) ?? 0u32) == 10u32
+                assert (backend.ei_read_u32(pl, 4u64) ?? 0u32) == 20u32
+                assert (backend.ei_read_u32(pl, 8u64) ?? 0u32) == 800u32
+                assert (backend.ei_read_u32(pl, 12u64) ?? 0u32) == 600u32
+                assert (backend.ei_read_f32(pl, 16u64) ?? 0.0f32) == 1.5f32
+            }
+            reg_count += 1u64
+        } else if h.object_id == srv.device_id && h.opcode == backend.EI_DEV_EV_REGION_MAPPING_ID {
+            if backend.ei_read_str(pl, 0u64) is .Some((mapping_id, next)) {
+                assert mapping_id == "DP-1"
+                assert next == pl.len()
+            } else {
+                assert false
+            }
+            mapping_count += 1u64
+        } else if h.object_id == srv.device_id && h.opcode == backend.EI_DEV_EV_INTERFACE {
+            if backend.ei_read_str(pl, 8u64) is .Some((iface, next)) {
+                assert (backend.ei_read_u32(pl, next) ?? 0u32) == 1u32
+                assert next + 4u64 == pl.len()
+                let oid = backend.ei_read_u64(pl, 0u64) ?? 0u64
+                if oid == srv.ptr_id && iface == "ei_pointer" {
+                    saw_pointer_iface = true
+                } else if oid == srv.btn_id && iface == "ei_button" {
+                    saw_button_iface = true
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else if h.object_id == srv.device_id && h.opcode == backend.EI_DEV_EV_DONE {
+            assert h.length == 16u32
+            saw_done = true
+        } else if h.object_id == srv.device_id && h.opcode == backend.EI_DEV_EV_RESUMED {
+            assert h.length == 20u32
+            assert pl.len() == 4u64
+            resumed_serial = backend.ei_read_u32(pl, 0u64) ?? 0u32
+            saw_resumed = true
+        } else {
+            assert false
+        }
+        off += h.length.to_u64()
+    }
+    assert off == wire.len()
+    assert saw_device && saw_name && saw_physical
+    assert reg_count == 2u64
+    assert mapping_count == 1u64
+    assert saw_pointer_iface && saw_button_iface
+    assert saw_done && saw_resumed
+    assert srv.last_serial == 1u32
+    assert resumed_serial == 1u32
+}
+
+test "ei receiver emulation pointer button scroll key frame wire args" {
+    let caps = backend.EI_CAP_POINTER
+        | backend.EI_CAP_BUTTON
+        | backend.EI_CAP_SCROLL
+        | backend.EI_CAP_KEYBOARD
+    let regions: Vec<backend.EiRegion> = []
+    let srv = backend.EiServer.new_receiver_in_memory(caps, regions)
+    srv.bound_caps = caps
+    assert !srv.emulating
+
+    srv.send_start_emulating(7u32)
+    assert srv.emulating
+    assert srv.last_serial == 1u32
+    let start_wire = srv.take_outbound()
+    let exp_start: Vec<u8> = [
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x07u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert ei_recv_matches(start_wire.view_of(), srv.device_id, backend.EI_DEV_EV_START_EMULATING, exp_start.view_of())
+
+    srv.send_pointer_motion(12.5, -3.25)
+    let mot_wire = srv.take_outbound()
+    let exp_mot: Vec<u8> = [
+        0x00u8, 0x00u8, 0x48u8, 0x41u8,
+        0x00u8, 0x00u8, 0x50u8, 0xC0u8,
+    ]
+    assert ei_recv_matches(mot_wire.view_of(), srv.ptr_id, backend.EI_PTR_EV_MOTION_REL, exp_mot.view_of())
+
+    srv.send_button(272u32, true)
+    let btn_wire = srv.take_outbound()
+    let exp_btn: Vec<u8> = [
+        0x10u8, 0x01u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert ei_recv_matches(btn_wire.view_of(), srv.btn_id, backend.EI_BTN_EV_BUTTON, exp_btn.view_of())
+    srv.send_button(272u32, false)
+    let rel_wire = srv.take_outbound()
+    let exp_rel: Vec<u8> = [
+        0x10u8, 0x01u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert ei_recv_matches(rel_wire.view_of(), srv.btn_id, backend.EI_BTN_EV_BUTTON, exp_rel.view_of())
+
+    srv.send_scroll(0.0, 15.0)
+    let scr_wire = srv.take_outbound()
+    let exp_scr: Vec<u8> = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x70u8, 0x41u8,
+    ]
+    assert ei_recv_matches(scr_wire.view_of(), srv.scroll_id, backend.EI_SCR_EV_SCROLL, exp_scr.view_of())
+
+    srv.send_scroll_discrete(-120i32, 240i32)
+    let disc_wire = srv.take_outbound()
+    let exp_disc: Vec<u8> = [
+        0x88u8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xF0u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert ei_recv_matches(disc_wire.view_of(), srv.scroll_id, backend.EI_SCR_EV_SCROLL_DISCRETE, exp_disc.view_of())
+
+    srv.send_keyboard_key(30u32, true)
+    let key_wire = srv.take_outbound()
+    let exp_key: Vec<u8> = [
+        0x1Eu8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert ei_recv_matches(key_wire.view_of(), srv.kbd_id, backend.EI_KBD_EV_KEY, exp_key.view_of())
+    srv.send_keyboard_key(30u32, false)
+    let key_rel_wire = srv.take_outbound()
+    let exp_key_rel: Vec<u8> = [
+        0x1Eu8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert ei_recv_matches(key_rel_wire.view_of(), srv.kbd_id, backend.EI_KBD_EV_KEY, exp_key_rel.view_of())
+
+    srv.send_device_frame(0x1122334455667788u64)
+    assert srv.last_serial == 2u32
+    let frame_wire = srv.take_outbound()
+    let exp_frame: Vec<u8> = [
+        0x02u8, 0x00u8, 0x00u8, 0x00u8,
+        0x88u8, 0x77u8, 0x66u8, 0x55u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8,
+    ]
+    assert ei_recv_matches(frame_wire.view_of(), srv.device_id, backend.EI_DEV_EV_FRAME, exp_frame.view_of())
+
+    srv.send_stop_emulating()
+    assert !srv.emulating
+    assert srv.last_serial == 3u32
+    let stop_wire = srv.take_outbound()
+    let exp_stop: Vec<u8> = [0x03u8, 0x00u8, 0x00u8, 0x00u8]
+    assert ei_recv_matches(stop_wire.view_of(), srv.device_id, backend.EI_DEV_EV_STOP_EMULATING, exp_stop.view_of())
+}
+
+test "ei receiver keyboard modifiers wire argument order" {
+    let caps = backend.EI_CAP_KEYBOARD
+    let regions: Vec<backend.EiRegion> = []
+    let srv = backend.EiServer.new_receiver_in_memory(caps, regions)
+    srv.last_serial = 42u32
+    // Signature is (dep, lat, locked, group); wire order is serial, dep, locked, lat, group.
+    srv.send_keyboard_modifiers(3u32, 5u32, 7u32, 11u32)
+    let wire = srv.take_outbound()
+    let expected: Vec<u8> = [
+        0x2Au8, 0x00u8, 0x00u8, 0x00u8, // serial 42
+        0x03u8, 0x00u8, 0x00u8, 0x00u8, // depressed 3
+        0x07u8, 0x00u8, 0x00u8, 0x00u8, // locked 7
+        0x05u8, 0x00u8, 0x00u8, 0x00u8, // latched 5
+        0x0Bu8, 0x00u8, 0x00u8, 0x00u8, // group 11
+    ]
+    assert ei_recv_matches(wire.view_of(), srv.kbd_id, backend.EI_KBD_EV_MODIFIERS, expected.view_of())
+    if backend.ei_parse_header(wire.view_of(), 0u64) is .Some(h) {
+        assert h.object_id == srv.kbd_id
+        assert h.opcode == backend.EI_KBD_EV_MODIFIERS
+        assert h.length == 36u32
+        let pl = wire.view_of()[16u64..36u64]
+        assert pl.len() == 20u64
+        assert (backend.ei_read_u32(pl, 0u64) ?? 0u32) == 42u32
+        assert (backend.ei_read_u32(pl, 4u64) ?? 0u32) == 3u32
+        assert (backend.ei_read_u32(pl, 8u64) ?? 0u32) == 7u32
+        assert (backend.ei_read_u32(pl, 12u64) ?? 0u32) == 5u32
+        assert (backend.ei_read_u32(pl, 16u64) ?? 0u32) == 11u32
+    } else {
+        assert false
+    }
+
+    let no_kbd_regions: Vec<backend.EiRegion> = []
+    let no_kbd = backend.EiServer.new_receiver_in_memory(backend.EI_CAP_POINTER, no_kbd_regions)
+    no_kbd.send_keyboard_modifiers(1u32, 2u32, 3u32, 4u32)
+    assert no_kbd.out_buf.len() == 0u64
+}
+
+test "ei receiver context-type mismatch disconnects and halts trailing messages" {
+    let caps = backend.EI_CAP_POINTER | backend.EI_CAP_KEYBOARD
+    let regions: Vec<backend.EiRegion> = []
+    let srv = backend.EiServer.new_receiver_in_memory(caps, regions)
+    assert srv.expected_context_type == backend.EI_CTX_TYPE_RECEIVER
+    assert srv.context_type == backend.EI_CTX_TYPE_RECEIVER
+
+    let p_ct: Vec<u8> = []
+    backend.ei_push_u32(mut p_ct, backend.EI_CTX_TYPE_SENDER)
+    let p_name: Vec<u8> = []
+    backend.ei_push_str(mut p_name, "must-not-apply")
+
+    // Combine mismatched context_type + trailing NAME + trailing FINISH in one feed chunk.
+    let chunk: Vec<u8> = []
+    let m_ct = backend.ei_build_msg(backend.EI_OBJ_HANDSHAKE, backend.EI_HS_REQ_CONTEXT_TYPE, p_ct.view_of())
+    for i in 0..m_ct.len() { chunk.push(m_ct[i]) }
+    let m_name = backend.ei_build_msg(backend.EI_OBJ_HANDSHAKE, backend.EI_HS_REQ_NAME, p_name.view_of())
+    for i in 0..m_name.len() { chunk.push(m_name[i]) }
+    let m_fin = backend.ei_build_msg(backend.EI_OBJ_HANDSHAKE, backend.EI_HS_REQ_FINISH, [])
+    for i in 0..m_fin.len() { chunk.push(m_fin[i]) }
+
+    srv.feed_bytes(chunk.view_of())
+    assert srv.disconnected
+    assert !srv.emulating
+    assert !srv.handshake_done
+    assert srv.client_name == ""
+    assert srv.context_type == backend.EI_CTX_TYPE_RECEIVER
+    assert srv.recv_buf.len() == 0u64
+    assert srv.out_buf.len() == 0u64
+    let evs = srv.take_events()
+    assert evs.len() == 1u64
+    assert match evs[0] { .Disconnected => true, _ => false }
+
+    // Any later message is ignored once disconnected.
+    let late_fin = backend.ei_build_msg(backend.EI_OBJ_HANDSHAKE, backend.EI_HS_REQ_FINISH, [])
+    srv.feed_bytes(late_fin.view_of())
+    assert !srv.handshake_done
+    assert srv.out_buf.len() == 0u64
+    assert srv.take_events().len() == 0u64
+}
+
+test "ei receiver unbound-cap gating and RESUMED serial" {
+    let caps = backend.EI_CAP_POINTER
+        | backend.EI_CAP_BUTTON
+        | backend.EI_CAP_SCROLL
+        | backend.EI_CAP_KEYBOARD
+    let regions: Vec<backend.EiRegion> = []
+    let srv = backend.EiServer.new_receiver_in_memory(caps, regions)
+    assert srv.granted_devices == caps && srv.bound_caps == 0u32
+
+    // Granted capabilities alone must not emit before the client binds them.
+    srv.send_pointer_motion(1.0, 2.0)
+    srv.send_button(272u32, true)
+    srv.send_scroll(1.0, 2.0)
+    srv.send_scroll_discrete(120i32, -120i32)
+    srv.send_keyboard_key(30u32, true)
+    assert srv.out_buf.len() == 0u64
+
+    // Finish handshake, then bind only pointer + button (+ ungranted touchscreen).
+    srv.feed_bytes(backend.ei_build_msg(backend.EI_OBJ_HANDSHAKE, backend.EI_HS_REQ_FINISH, []).view_of())
+    assert srv.handshake_done
+    let _ = srv.take_outbound()
+    let requested = backend.EI_CAP_POINTER
+        | backend.EI_CAP_BUTTON
+        | backend.EI_CAP_TOUCHSCREEN
+    let p_bind: Vec<u8> = []
+    backend.ei_push_u64(mut p_bind, requested.to_u64())
+    srv.feed_bytes(backend.ei_build_msg(srv.seat_id, backend.EI_SEAT_REQ_BIND, p_bind.view_of()).view_of())
+    let expected_bound = backend.EI_CAP_POINTER | backend.EI_CAP_BUTTON
+    assert srv.bound_caps == expected_bound
+    assert (srv.bound_caps & backend.EI_CAP_TOUCHSCREEN) == 0u32
+
+    // BIND emitted RESUMED via next_serial(): first serial is 1.
+    assert srv.last_serial == 1u32
+    let bind_wire = srv.take_outbound()
+    let off = 0u64
+    let saw_resumed = false
+    let resumed_serial = 0u32
+    while off < bind_wire.len() {
+        let .Some(h) = backend.ei_parse_header(bind_wire.view_of(), off) else { assert false; break }
+        let pl = bind_wire.view_of()[(off + 16u64)..(off + h.length.to_u64())]
+        if h.object_id == srv.device_id && h.opcode == backend.EI_DEV_EV_RESUMED {
+            assert h.length == 20u32
+            assert pl.len() == 4u64
+            resumed_serial = backend.ei_read_u32(pl, 0u64) ?? 0u32
+            saw_resumed = true
+        }
+        off += h.length.to_u64()
+    }
+    assert off == bind_wire.len()
+    assert saw_resumed
+    assert resumed_serial == 1u32
+
+    // Bound pointer + button emit, unbound scroll + keyboard stay silent.
+    srv.send_pointer_motion(1.0, 2.0)
+    let mot_wire = srv.take_outbound()
+    let exp_mot: Vec<u8> = [
+        0x00u8, 0x00u8, 0x80u8, 0x3Fu8,
+        0x00u8, 0x00u8, 0x00u8, 0x40u8,
+    ]
+    assert ei_recv_matches(mot_wire.view_of(), srv.ptr_id, backend.EI_PTR_EV_MOTION_REL, exp_mot.view_of())
+
+    srv.send_button(272u32, true)
+    let btn_wire = srv.take_outbound()
+    let exp_btn: Vec<u8> = [
+        0x10u8, 0x01u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert ei_recv_matches(btn_wire.view_of(), srv.btn_id, backend.EI_BTN_EV_BUTTON, exp_btn.view_of())
+
+    srv.send_scroll(1.0, 2.0)
+    srv.send_scroll_discrete(120i32, -120i32)
+    srv.send_keyboard_key(30u32, true)
+    assert srv.out_buf.len() == 0u64
+}

@@ -1,0 +1,144 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Security regression tests for `artery.shell.servoshell` (CORS origin gating,
+/// constant-time token comparison, and fail-closed HTTP header/line limits).
+namespace artery.shell.servoshell;
+
+test "token comparison accepts exact match and rejects all mismatches" {
+    let expected = "0123456789abcdef0123456789abcdef"
+    assert token_constant_time_eq(expected, expected)
+    assert token_matches(.Some(expected.clone()), expected)
+    assert !token_matches(.None, expected)
+    assert !token_matches(.Some(""), expected)
+    // Same length, differing only in the last byte (no early-exit mismatch shortcut).
+    assert !token_matches(.Some("0123456789abcdef0123456789abcdee"), expected)
+    // Same length, differing only in the first byte.
+    assert !token_matches(.Some("1123456789abcdef0123456789abcdef"), expected)
+    // Strict prefix (shorter) and prefix plus extra byte (longer).
+    assert !token_matches(.Some("0123456789abcdef"), expected)
+    assert !token_matches(.Some("${expected}0"), expected)
+    assert token_constant_time_eq("", "")
+
+    let log = EventLog.new()
+    let ok_req = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: ""
+        token: .Some(expected.clone())
+        content_length: .Some(2)
+        keep_alive: true
+    }
+    let (r_ok, _) = handle_bridge_request(ok_req, "{}", expected, mut log)
+    assert r_ok.status == 204
+
+    let bad_req = BridgeRequest { token: .Some("0123456789abcdef0123456789abcdee"), ..ok_req }
+    let (r_bad, _) = handle_bridge_request(bad_req, "{}", expected, mut log)
+    assert r_bad.status == 403
+}
+
+test "more than 100 header lines fails closed instead of truncating" {
+    // Exactly MAX_HEADER_LINES total headers (including token) succeeds.
+    let exact100 = std.bytes.Bytes.new()
+    exact100.push_str("GET /events HTTP/1.1\r\n")
+    exact100.push_str("X-Viewport-Token: secret\r\n")
+    for i in 0..(MAX_HEADER_LINES - 1) {
+        exact100.push_str("X-Pad-${i}: 1\r\n")
+    }
+    exact100.push_str("\r\n")
+    let raw100 = exact100.to_str() ?? ""
+    assert parse_http_request(raw100) is .Ok(_)
+
+    // 101 headers (token placed past the old 100-line cutoff) must NOT parse.
+    let over = std.bytes.Bytes.new()
+    over.push_str("GET /events HTTP/1.1\r\n")
+    for i in 0..(MAX_HEADER_LINES - 1) {
+        over.push_str("X-Pad-${i}: 1\r\n")
+    }
+    over.push_str("X-Filler: last-before-cutoff\r\n")
+    over.push_str("X-Viewport-Token: secret\r\n")
+    over.push_str("\r\n")
+    let parsed_over = parse_http_request(over.to_str() ?? "")
+    assert parsed_over is .Err(431)
+
+    // Header block exceeding MAX_HEADER_BYTES is rejected too.
+    let big_hdr = std.bytes.Bytes.new()
+    big_hdr.push_str("GET /events HTTP/1.1\r\nX-Big: ")
+    for i in 0..MAX_HEADER_BYTES {
+        big_hdr.push_byte('a')
+    }
+    big_hdr.push_str("\r\n\r\n")
+    assert parse_http_request(big_hdr.to_str() ?? "") is .Err(431)
+}
+
+test "request line over MAX_REQUEST_LINE yields 414" {
+    let ok_raw = std.bytes.Bytes.new()
+    ok_raw.push_str("GET /")
+    for i in 0..(MAX_REQUEST_LINE - 14) {
+        ok_raw.push_byte('a')
+    }
+    ok_raw.push_str(" HTTP/1.1\r\n\r\n")
+    let raw_ok = ok_raw.to_str() ?? ""
+    let .Ok((ok_req, _)) = parse_http_request(raw_ok) else {
+        assert false
+        return
+    }
+    assert ok_req.method == "GET"
+
+    let over = std.bytes.Bytes.new()
+    over.push_str("GET /")
+    for i in 0..(MAX_REQUEST_LINE - 13) {
+        over.push_byte('a')
+    }
+    over.push_str(" HTTP/1.1\r\n\r\n")
+    assert parse_http_request(over.to_str() ?? "") is .Err(414)
+
+    let r414 = format_http_response(BridgeResponse { status: 414, content_type: "text/plain", body: "URI too long", keep_alive: false })
+    assert r414.starts_with("HTTP/1.1 414 URI Too Long\r\n")
+}
+
+test "CORS omits wildcard and echoes only approved local origins" {
+    assert is_allowed_cors_origin("http://127.0.0.1:8080")
+    assert is_allowed_cors_origin("http://localhost:3000")
+    assert is_allowed_cors_origin("https://localhost")
+    assert is_allowed_cors_origin("http://[::1]:4321")
+
+    assert !is_allowed_cors_origin("https://evil.example")
+    assert !is_allowed_cors_origin("http://localhost.evil.example")
+    assert !is_allowed_cors_origin("http://127.0.0.1.evil.example")
+    assert !is_allowed_cors_origin("null")
+    assert !is_allowed_cors_origin("file:///tmp/index.html")
+    assert !is_allowed_cors_origin("http://localhost:8080/path")
+    assert !is_allowed_cors_origin("http://localhost:8080/")
+    assert !is_allowed_cors_origin("http://user@localhost:8080")
+    assert !is_allowed_cors_origin("http://localhost:99999")
+    assert !is_allowed_cors_origin("http://127.0.0.1:8080\r\nX-Injected: 1")
+    assert !is_allowed_cors_origin("http://127.0.0.1:8080 http://evil.example")
+
+    // Approved loopback Origin echoed verbatim with Vary: Origin and never `*`.
+    let good_raw = "OPTIONS /send HTTP/1.1\r\nOrigin: http://localhost:1234\r\nContent-Length: 0\r\n\r\n"
+    let .Ok((good_req, good_body)) = parse_http_request(good_raw) else {
+        assert false
+        return
+    }
+    let log = EventLog.new()
+    let (good_resp, _) = handle_bridge_request(good_req, good_body, "secret", mut log)
+    let good_wire = format_http_response(good_resp)
+    assert good_wire.contains("Access-Control-Allow-Origin: http://localhost:1234\r\n")
+    assert good_wire.contains("Vary: Origin\r\n")
+    assert !good_wire.contains("Access-Control-Allow-Origin: *")
+
+    // Disallowed origin gets no Access-Control-Allow-Origin header at all.
+    let bad_raw = "OPTIONS /send HTTP/1.1\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n"
+    let .Ok((bad_req, bad_body)) = parse_http_request(bad_raw) else {
+        assert false
+        return
+    }
+    let (bad_resp, _) = handle_bridge_request(bad_req, bad_body, "secret", mut log)
+    let bad_wire = format_http_response(bad_resp)
+    assert !bad_wire.contains("Access-Control-Allow-Origin")
+    assert !bad_wire.contains("*")
+
+    // Non-browser request without Origin also gets no wildcard CORS header.
+    let no_origin = BridgeResponse { status: 200, content_type: "text/plain", body: "ok", keep_alive: false }
+    assert !format_http_response(no_origin).contains("Access-Control-Allow-Origin")
+}

@@ -14,10 +14,11 @@
 #      -> the change stands (no silent revert after Keep).
 #
 # The deadline is shortened with VIEWPORT_OUTPUT_REVERT_SECS so this does
-# not take twelve wall-clock seconds; the 12 s production value is pinned
-# by a unit test in state.rs. Run via scripts/integration.sh, or directly:
+# not take fifteen wall-clock seconds; the production value is
+# PROVISIONAL_REVERT_MS in apps/artery/state/outputs.blood. Run via
+# scripts/integration.sh, or directly:
 #
-#   tests/output-revert.test.sh target/debug/viewport
+#   tests/output-revert.test.sh build/artery
 set -uo pipefail
 
 VIEWPORT=${1:?usage: output-revert.test.sh VIEWPORT}
@@ -56,6 +57,10 @@ LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 
 cleanup() {
+	if [ -n "${cleanup_done:-}" ]; then
+		return
+	fi
+	cleanup_done=1
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
 		kill -TERM "$COMPOSITOR_PID" 2>/dev/null
 		for _ in $(seq 20); do
@@ -66,7 +71,7 @@ cleanup() {
 	fi
 	rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {
@@ -96,7 +101,7 @@ export VIEWPORT_OUTPUT_REVERT_SECS=4.5
 # reason named.
 export VIEWPORT_IPC_TRUST_EXE="$(command -v python3)"
 
-printf '{ "layout": "tiling" }\n' >"$WORK/config.json"
+printf '{ "layout": "scrolling" }\n' >"$WORK/config.json"
 
 "$VIEWPORT" --headless -c "$WORK/config.json" >"$LOG" 2>&1 &
 COMPOSITOR_PID=$!

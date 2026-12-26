@@ -1,0 +1,525 @@
+namespace vein
+
+test "seat FocusTarget surface_id and is_some helpers" {
+    let none = seat.FocusTarget.None
+    assert none.surface_id() == 0u64
+    assert !none.is_some()
+
+    let wayland = seat.FocusTarget.Wayland { surface_id: 42u64 }
+    assert wayland.surface_id() == 42u64
+    assert wayland.is_some()
+
+    let x11 = seat.FocusTarget.X11 { window_id: 7u32, surface_id: 99u64 }
+    assert x11.surface_id() == 99u64
+    assert x11.is_some()
+
+    assert wayland == seat.FocusTarget.Wayland { surface_id: 42u64 }
+    assert wayland != x11
+}
+
+test "seat alloc_serial wraps at u32 max to 1" {
+    let s = seat.Seat.new("seat0")
+    assert s.name == "seat0"
+    assert s.next_serial == 1u32
+
+    assert s.alloc_serial() == 1u32
+    assert s.alloc_serial() == 2u32
+    assert s.next_serial == 3u32
+
+    s.next_serial = 0xFFFFFFFFu32
+    assert s.alloc_serial() == 0xFFFFFFFFu32
+    assert s.next_serial == 1u32
+    assert s.alloc_serial() == 1u32
+    assert s.next_serial == 2u32
+}
+
+test "seat CursorState hidden named and surface transitions" {
+    let c = seat.CursorState.new()
+    assert c.visible
+    assert c.scale == 1i32
+    assert match c.status {
+        seat.CursorImageStatus.Named { name } => name == "default",
+        _ => false,
+    }
+
+    c.set_hidden()
+    assert !c.visible
+    assert match c.status {
+        seat.CursorImageStatus.Hidden => true,
+        _ => false,
+    }
+
+    c.set_named("pointer")
+    assert c.visible
+    assert match c.status {
+        seat.CursorImageStatus.Named { name } => name == "pointer",
+        _ => false,
+    }
+
+    c.set_surface(123u64, 4i32, 5i32)
+    assert c.visible
+    assert match c.status {
+        seat.CursorImageStatus.Surface { surface_id, hotspot_x, hotspot_y } =>
+            surface_id == 123u64 && hotspot_x == 4i32 && hotspot_y == 5i32,
+        _ => false,
+    }
+}
+
+test "seat KeyboardHandle press release idempotence repeat info and dedup" {
+    let kbd = seat.KeyboardHandle.new(backend.XkbConfig.default())
+    assert kbd.focus == seat.FocusTarget.None
+    assert kbd.repeat_rate == 25i32
+    assert kbd.repeat_delay == 600i32
+    assert !kbd.is_key_pressed(30u32)
+
+    kbd.press_key(30u32)
+    kbd.press_key(30u32)
+    assert kbd.pressed_keys.len() == 1u64
+    assert kbd.is_key_pressed(30u32)
+    kbd.press_key(42u32)
+    assert kbd.pressed_keys.len() == 2u64
+
+    kbd.release_key(30u32)
+    kbd.release_key(30u32)
+    assert !kbd.is_key_pressed(30u32)
+    assert kbd.is_key_pressed(42u32)
+    kbd.release_key(42u32)
+    assert kbd.pressed_keys.is_empty()
+
+    kbd.set_focus(seat.FocusTarget.Wayland { surface_id: 77u64 })
+    assert kbd.focus.surface_id() == 77u64
+
+    // Negative repeat values are ignored; zeros are accepted.
+    kbd.set_repeat_info(40i32, 250i32)
+    assert kbd.repeat_rate == 40i32
+    assert kbd.repeat_delay == 250i32
+    kbd.set_repeat_info(-1i32, 100i32)
+    assert kbd.repeat_rate == 40i32
+    assert kbd.repeat_delay == 250i32
+    kbd.set_repeat_info(30i32, -5i32)
+    assert kbd.repeat_rate == 40i32
+    assert kbd.repeat_delay == 250i32
+    kbd.set_repeat_info(0i32, 0i32)
+    assert kbd.repeat_rate == 0i32
+    assert kbd.repeat_delay == 0i32
+
+    // wl_keyboard resources are deduplicated.
+    kbd.add_wl_keyboard(9001u64)
+    kbd.add_wl_keyboard(9001u64)
+    kbd.add_wl_keyboard(9002u64)
+    assert kbd.wl_keyboards.len() == 2u64
+    assert kbd.wl_keyboards.contains(9001u64)
+    kbd.remove_wl_keyboard(9001u64)
+    kbd.remove_wl_keyboard(9001u64)
+    assert kbd.wl_keyboards.len() == 1u64
+    assert kbd.wl_keyboards[0] == 9002u64
+}
+
+test "seat PointerHandle set_focus motion and button step" {
+    let p = seat.PointerHandle.new()
+    assert p.focus == seat.FocusTarget.None
+    assert !p.is_grabbed()
+    assert p.event_log.is_empty()
+    assert p.pressed_buttons.is_empty()
+    assert !p.flushing
+
+    let wl10 = seat.FocusTarget.Wayland { surface_id: 10u64 }
+    let wl20 = seat.FocusTarget.Wayland { surface_id: 20u64 }
+
+    p.set_focus(wl10, 1u32)
+    assert p.event_log.len() == 1u64
+    assert p.event_log[0].kind == seat.PTR_LOG_ENTER
+    assert p.event_log[0].surface_id == 10u64
+    assert p.event_log[0].serial == 1u32
+
+    // Same target does not emit another enter.
+    p.set_focus(wl10, 2u32)
+    assert p.event_log.len() == 1u64
+
+    // Transition emits leave for old and enter for new.
+    p.set_focus(wl20, 3u32)
+    assert p.event_log.len() == 3u64
+    assert p.event_log[1].kind == seat.PTR_LOG_LEAVE
+    assert p.event_log[1].surface_id == 10u64
+    assert p.event_log[2].kind == seat.PTR_LOG_ENTER
+    assert p.event_log[2].surface_id == 20u64
+
+    // Setting focus to None emits only leave.
+    p.set_focus(seat.FocusTarget.None, 4u32)
+    assert p.focus == seat.FocusTarget.None
+    assert p.event_log.len() == 4u64
+    assert p.event_log[3].kind == seat.PTR_LOG_LEAVE
+    assert p.event_log[3].surface_id == 20u64
+
+    // Motion without grab logs directly and updates coordinates.
+    p.motion_step(5.5, 6.5, 7u32)
+    assert p.x == 5.5
+    assert p.y == 6.5
+    assert p.pending_cmds.is_empty()
+    assert p.event_log.len() == 5u64
+    assert p.event_log[4].kind == seat.PTR_LOG_MOTION
+    assert p.event_log[4].serial == 7u32
+
+    // Button press deduplicates; release removes.
+    p.button_step(100u32, true, 8u32)
+    p.button_step(100u32, true, 9u32)
+    assert p.pressed_buttons.len() == 1u64
+    p.button_step(100u32, false, 10u32)
+    assert p.pressed_buttons.is_empty()
+    assert p.event_log.len() == 8u64
+    assert p.event_log[5].kind == seat.PTR_LOG_BUTTON
+    assert p.event_log[5].state == 1u32
+    assert p.event_log[7].kind == seat.PTR_LOG_BUTTON
+    assert p.event_log[7].state == 0u32
+}
+
+test "seat PointerHandle grab overwrite release and flush" {
+    let p = seat.PointerHandle.new()
+    let wl20 = seat.FocusTarget.Wayland { surface_id: 20u64 }
+    p.set_focus(wl20, 1u32)
+
+    let g1 = seat.PointerGrab {
+        kind: .Move,
+        target: wl20,
+        serial: 2u32,
+        button: 272u32,
+        start_x: 10.0,
+        start_y: 20.0,
+        active: true,
+    }
+    p.set_grab(g1)
+    assert p.is_grabbed()
+    assert p.pending_cmds.is_empty()
+
+    let g2 = seat.PointerGrab {
+        kind: .Resize,
+        target: wl20,
+        serial: 3u32,
+        button: 273u32,
+        start_x: 10.0,
+        start_y: 20.0,
+        active: true,
+    }
+    // Overwriting an active grab releases it (queues RefreshFocus) then installs new.
+    p.set_grab(g2)
+    assert p.is_grabbed()
+    assert p.pending_cmds.len() == 1u64
+    assert match p.grab {
+        .Some(g) => g.button == 273u32 && g.kind == seat.PointerGrabKind.Resize,
+        .None => false,
+    }
+
+    // Motion during grab queues Motion and updates coordinates.
+    p.motion_step(150.0, 220.0, 4u32)
+    assert p.pending_cmds.len() == 2u64
+    assert p.x == 150.0
+    assert p.y == 220.0
+
+    // release_grab returns grab and queues RefreshFocus; repeat is None.
+    let released = p.release_grab()
+    assert match released {
+        .Some(g) => g.button == 273u32,
+        .None => false,
+    }
+    assert !p.is_grabbed()
+    assert p.pending_cmds.len() == 3u64
+    assert p.release_grab() is .None
+    assert p.pending_cmds.len() == 3u64
+
+    // Installing inactive grab and overwriting it with active does not queue release.
+    let inactive = seat.PointerGrab {
+        kind: .Popup,
+        target: wl20,
+        serial: 4u32,
+        button: 274u32,
+        start_x: 0.0,
+        start_y: 0.0,
+        active: false,
+    }
+    p.set_grab(inactive)
+    assert p.is_grabbed()
+    assert p.pending_cmds.len() == 3u64
+    let g3 = seat.PointerGrab {
+        kind: .Dnd,
+        target: wl20,
+        serial: 5u32,
+        button: 275u32,
+        start_x: 0.0,
+        start_y: 0.0,
+        active: true,
+    }
+    p.set_grab(g3)
+    assert p.pending_cmds.len() == 3u64
+
+    // Pressing other buttons keeps grab; releasing grab button clears it.
+    p.button_step(100u32, true, 6u32)
+    p.button_step(100u32, true, 7u32)
+    p.button_step(275u32, true, 8u32)
+    assert p.pressed_buttons.len() == 2u64
+    assert p.is_grabbed()
+    p.button_step(100u32, false, 9u32)
+    assert p.is_grabbed()
+    assert p.pressed_buttons.len() == 1u64
+    p.button_step(275u32, false, 10u32)
+    assert !p.is_grabbed()
+    assert p.pressed_buttons.is_empty()
+    assert p.pending_cmds.len() == 4u64
+
+    // Flush all four queued commands: 3x RefreshFocus + 1x Motion.
+    let fallback = seat.FocusTarget.Wayland { surface_id: 30u64 }
+    let flushed = p.flush_pending(fallback, 11u32)
+    assert flushed == 4u32
+    assert p.pending_cmds.is_empty()
+    assert p.refresh_count == 3u32
+    assert p.focus.surface_id() == 30u64
+    assert !p.flushing
+}
+
+test "seat PointerHandle flush_pending reentrancy guard and inner 1024 limit" {
+    let fallback = seat.FocusTarget.Wayland { surface_id: 50u64 }
+    let p = seat.PointerHandle.new()
+    p.queue_command(seat.SeatCommand.RefreshFocus)
+    assert p.pending_cmds.len() == 1u64
+
+    // Re-entrant call while flushing returns 0 and leaves queue untouched.
+    p.flushing = true
+    let blocked = p.flush_pending(fallback, 1u32)
+    assert blocked == 0u32
+    assert p.pending_cmds.len() == 1u64
+    assert p.refresh_count == 0u32
+    assert p.flushing
+    p.flushing = false
+    let done = p.flush_pending(fallback, 2u32)
+    assert done == 1u32
+    assert p.pending_cmds.is_empty()
+    assert p.refresh_count == 1u32
+    assert !p.flushing
+
+    // Inner batch limit processes at most 1024 commands per call.
+    let q = seat.PointerHandle.new()
+    let i: u64 = 0u64
+    while i < 1030u64 {
+        q.pending_cmds.push(seat.SeatCommand.RefreshFocus)
+        i += 1u64
+    }
+    assert q.pending_cmds.len() == 1030u64
+    let first = q.flush_pending(fallback, 10u32)
+    assert first == 1024u32
+    assert q.pending_cmds.len() == 6u64
+    assert q.refresh_count == 1024u32
+    assert !q.flushing
+    let second = q.flush_pending(fallback, 11u32)
+    assert second == 6u32
+    assert q.pending_cmds.is_empty()
+    assert q.refresh_count == 1030u32
+    // Event log is bounded by PTR_EVENT_LOG_CAP.
+    assert q.event_log.len() == seat.PTR_EVENT_LOG_CAP
+
+    // queue_command caps the pending queue, dropping the oldest entries.
+    let r = seat.PointerHandle.new()
+    let j: u64 = 0u64
+    while j < 1030u64 {
+        r.queue_command(seat.SeatCommand.RefreshFocus)
+        j += 1u64
+    }
+    assert r.pending_cmds.len() == seat.PTR_PENDING_CMDS_CAP
+}
+
+test "seat TabletHandle proximity pruning tool type tip guard and clamps" {
+    let tab = seat.TabletHandle.new()
+    let wl100 = seat.FocusTarget.Wayland { surface_id: 100u64 }
+    let wl200 = seat.FocusTarget.Wayland { surface_id: 200u64 }
+
+    // Proximity true adds tool with default PEN type and focus.
+    tab.proximity(1u64, 10u64, true, wl100)
+    assert tab.tools.len() == 1u64
+    assert tab.is_in_proximity(1u64, 10u64)
+    assert tab.tools[0].tool_type == proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN
+    assert tab.tools[0].focus == wl100
+    assert !tab.tools[0].tip_down
+
+    // Duplicate proximity updates focus without duplicating the tool.
+    tab.proximity(1u64, 10u64, true, wl200)
+    assert tab.tools.len() == 1u64
+    assert tab.tools[0].focus == wl200
+
+    // Second tool is added independently.
+    tab.proximity(2u64, 20u64, true, wl100)
+    assert tab.tools.len() == 2u64
+    assert tab.is_in_proximity(2u64, 20u64)
+
+    // set_tool_type updates only the matching tool; unknown tool is no-op.
+    tab.set_tool_type(1u64, 10u64, proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_ERASER)
+    assert tab.tools[0].tool_type == proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_ERASER
+    assert tab.tools[1].tool_type == proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN
+    tab.set_tool_type(99u64, 99u64, proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_BRUSH)
+    assert tab.tools.len() == 2u64
+
+    // Tip up/down works while in proximity.
+    tab.tip(1u64, 10u64, true)
+    assert tab.tools[0].tip_down
+    tab.tip(1u64, 10u64, false)
+    assert !tab.tools[0].tip_down
+
+    // Leaving proximity prunes the tool entry entirely.
+    tab.proximity(1u64, 10u64, false, wl200)
+    assert tab.tools.len() == 1u64
+    assert tab.tools[0].tool_id == 20u64
+    assert !tab.is_in_proximity(1u64, 10u64)
+    assert tab.is_in_proximity(2u64, 20u64)
+    tab.proximity(3u64, 30u64, false, wl100)
+    assert tab.tools.len() == 1u64
+
+    // Tip guard: a tool outside proximity cannot be pressed down.
+    let guarded = seat.TabletHandle.new()
+    guarded.tools.push(seat.TabletToolState {
+        serial: 9u64,
+        tool_id: 90u64,
+        tool_type: proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN,
+        in_proximity: false,
+        tip_down: false,
+        focus: seat.FocusTarget.None,
+        pressure_milli: 0u32,
+        distance_milli: 0u32,
+        tilt_x_milli: 0i32,
+        tilt_y_milli: 0i32,
+    })
+    guarded.tip(9u64, 90u64, true)
+    assert !guarded.tools[0].tip_down
+    guarded.tip(9u64, 90u64, false)
+    assert !guarded.tools[0].tip_down
+    guarded.tools[0].in_proximity = true
+    guarded.tip(9u64, 90u64, true)
+    assert guarded.tools[0].tip_down
+
+    // Axis clamps normal, negative, NaN, infinite, and huge finite values.
+    tab.axis(2u64, 20u64, 0.5, 0.25)
+    assert tab.tools[0].pressure_milli == 500u32
+    assert tab.tools[0].distance_milli == 250u32
+    tab.axis(2u64, 20u64, -1.0, std.f64.NAN)
+    assert tab.tools[0].pressure_milli == 0u32
+    assert tab.tools[0].distance_milli == 0u32
+    tab.axis(2u64, 20u64, std.f64.INFINITY, std.f64.NEG_INFINITY)
+    assert tab.tools[0].pressure_milli == std.u32.MAX
+    assert tab.tools[0].distance_milli == 0u32
+    tab.axis(2u64, 20u64, 1.0e12, 1.0e12)
+    assert tab.tools[0].pressure_milli == std.u32.MAX
+    assert tab.tools[0].distance_milli == std.u32.MAX
+
+    // Tilt clamps normal, negative, NaN, infinite, and huge finite values.
+    tab.set_tilt(2u64, 20u64, 0.5, -0.25)
+    assert tab.tools[0].tilt_x_milli == 500i32
+    assert tab.tools[0].tilt_y_milli == -250i32
+    tab.set_tilt(2u64, 20u64, std.f64.NAN, std.f64.NAN)
+    assert tab.tools[0].tilt_x_milli == 0i32
+    assert tab.tools[0].tilt_y_milli == 0i32
+    tab.set_tilt(2u64, 20u64, std.f64.INFINITY, std.f64.NEG_INFINITY)
+    assert tab.tools[0].tilt_x_milli == std.i32.MAX
+    assert tab.tools[0].tilt_y_milli == std.i32.MIN
+    tab.set_tilt(2u64, 20u64, 1.0e12, -1.0e12)
+    assert tab.tools[0].tilt_x_milli == std.i32.MAX
+    assert tab.tools[0].tilt_y_milli == std.i32.MIN
+
+    // Tablet seat resources are deduplicated.
+    tab.add_tablet_seat(500u64)
+    tab.add_tablet_seat(500u64)
+    tab.add_tablet_seat(501u64)
+    assert tab.wl_tablet_seats.len() == 2u64
+    tab.remove_tablet_seat(500u64)
+    tab.remove_tablet_seat(500u64)
+    assert tab.wl_tablet_seats.len() == 1u64
+    assert tab.wl_tablet_seats[0] == 501u64
+}
+
+test "seat TouchHandle down motion clamping up frame cancel and slot cap" {
+    let t = seat.TouchHandle.new()
+    let target = seat.FocusTarget.Wayland { surface_id: 11u64 }
+    assert t.active_points.is_empty()
+    assert t.frame_count == 0u32
+
+    t.down(0i32, target, 12.5, -3.25)
+    assert t.active_points.len() == 1u64
+    assert t.active_points[0].slot == 0i32
+    assert t.active_points[0].target == target
+    assert t.active_points[0].x_milli == 12500i32
+    assert t.active_points[0].y_milli == -3250i32
+
+    // Re-down on same slot replaces rather than duplicates.
+    t.down(0i32, target, 1.0, 2.0)
+    assert t.active_points.len() == 1u64
+    assert t.active_points[0].x_milli == 1000i32
+    assert t.active_points[0].y_milli == 2000i32
+
+    // NaN clamps to zero.
+    t.down(1i32, target, std.f64.NAN, std.f64.NAN)
+    assert t.active_points.len() == 2u64
+    assert t.active_points[1].slot == 1i32
+    assert t.active_points[1].x_milli == 0i32
+    assert t.active_points[1].y_milli == 0i32
+
+    // Infinite and huge finite values clamp to i32 bounds.
+    t.down(2i32, target, std.f64.INFINITY, std.f64.NEG_INFINITY)
+    assert t.active_points[2].x_milli == std.i32.MAX
+    assert t.active_points[2].y_milli == std.i32.MIN
+    t.down(3i32, target, 1.0e12, -1.0e12)
+    assert t.active_points[3].x_milli == std.i32.MAX
+    assert t.active_points[3].y_milli == std.i32.MIN
+
+    // Motion NaN clamps to zero; normal motion updates slot.
+    t.motion(0i32, std.f64.NAN, std.f64.NAN)
+    assert t.active_points[0].x_milli == 0i32
+    assert t.active_points[0].y_milli == 0i32
+    t.motion(0i32, 7.5, 8.5)
+    assert t.active_points[0].x_milli == 7500i32
+    assert t.active_points[0].y_milli == 8500i32
+    t.motion(99i32, 1.0, 1.0)
+    assert t.active_points.len() == 4u64
+
+    // Up removes only the matching slot and is idempotent.
+    t.up(1i32)
+    t.up(1i32)
+    assert t.active_points.len() == 3u64
+    assert t.active_points[1].slot == 2i32
+
+    // Frame increments frame count.
+    t.frame()
+    t.frame()
+    assert t.frame_count == 2u32
+
+    // Cancel clears active points but preserves frame count.
+    t.cancel()
+    assert t.active_points.is_empty()
+    assert t.frame_count == 2u32
+    t.motion(0i32, 1.0, 1.0)
+    assert t.active_points.is_empty()
+
+    // Slot cap is 16; new slots beyond cap are rejected, existing slots replace.
+    let cap_t = seat.TouchHandle.new()
+    let i: i32 = 0i32
+    while i < 16i32 {
+        cap_t.down(i, target, 1.0, 2.0)
+        i += 1i32
+    }
+    assert cap_t.active_points.len() == seat.TOUCH_MAX_ACTIVE_POINTS
+    cap_t.down(99i32, target, 3.0, 4.0)
+    assert cap_t.active_points.len() == 16u64
+    let found99 = false
+    for pt in cap_t.active_points {
+        if pt.slot == 99i32 {
+            found99 = true
+        }
+    }
+    assert !found99
+
+    cap_t.down(0i32, target, 9.0, 10.0)
+    assert cap_t.active_points.len() == 16u64
+    let found0 = false
+    for pt in cap_t.active_points {
+        if pt.slot == 0i32 {
+            found0 = true
+            assert pt.x_milli == 9000i32
+            assert pt.y_milli == 10000i32
+        }
+    }
+    assert found0
+}

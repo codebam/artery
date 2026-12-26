@@ -1,0 +1,351 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Live socketpair integration tests for `artery.bridge` IPC helpers:
+/// `read_ipc_lines`, `send_startup_queries`, `flush_outbound`, and `shutdown_write`.
+/// Complements the pure unit helpers in `bridge_tests.blood` with real
+/// `artery.bridge.socketpair()` descriptors.
+namespace artery.bridge;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Unwrap the line list from a `.Lines` result, failing the test on `.Quit`/`.Closed`.
+priv fn must_lines(move res: IpcRead) -> Vec<str> {
+    match move res {
+        .Lines(v) => v
+        _ => {
+            assert false
+            []
+        }
+    }
+}
+
+/// Drain every byte currently readable from `fd` until the non-blocking read
+/// reports EOF, `EAGAIN`, or an error.
+priv fn drain_fd(fd: i32) -> str needs { BridgeSys } {
+    let raw = std.bytes.Bytes.new()
+    let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+    let got_n = std.ffi.CSize.from_u64(0u64)
+    loop {
+        let rc = read_fd_chunk(fd, mut buf, mut got_n)
+        if rc != LINE_OK {
+            break
+        }
+        let n = got_n.to_u64()
+        if n == 0u64 {
+            break
+        }
+        raw.push_bytes(buf[0..n])
+    }
+    raw.to_str() ?? ""
+}
+
+/// Build a single-line JSON outbound payload of a fixed size for batch tests.
+priv fn payload_of(x_count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":\"test.payload\",\"data\":\"")
+    for _ in 0..x_count {
+        b.push_byte('x')
+    }
+    b.push_str("\"}")
+    b.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// read_ipc_lines
+// ---------------------------------------------------------------------------
+
+test "socketpair read_ipc_lines partial chunk arrival" {
+    provide { BridgeSys } {
+        let (a, b) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(a)
+        defer artery.bridge.close_fd(b)
+
+        let reader = artery.bridge.LineReader.new()
+        let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+
+        // Incomplete first chunk: no newline yet, so no line is surfaced.
+        let w1 = artery.bridge.write_fd(b, "{\"type\":\"view.added\",\"id\":")
+        assert w1 > 0i64
+        let partial = must_lines(move artery.bridge.read_ipc_lines(a, mut reader, mut buf))
+        assert partial.len() == 0u64
+
+        // Remainder completes the NDJSON line across two socket reads.
+        let w2 = artery.bridge.write_fd(b, "1}\n")
+        assert w2 == 3i64
+        let complete = must_lines(move artery.bridge.read_ipc_lines(a, mut reader, mut buf))
+        assert complete.len() == 1u64
+        assert complete[0] == "{\"type\":\"view.added\",\"id\":1}"
+    }
+}
+
+test "socketpair read_ipc_lines splits one line across small read buffers" {
+    provide { BridgeSys } {
+        let (a, b) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(a)
+        defer artery.bridge.close_fd(b)
+
+        // Longer than 8 bytes * MAX_READ_CHUNKS so a single read_ipc_lines call
+        // cannot drain the whole line through an 8-byte buffer.
+        let expected = payload_of(990u64)
+        assert expected.len() + 1u64 > 8u64 * MAX_READ_CHUNKS
+        let w = artery.bridge.write_fd(b, "${expected}\n")
+        assert w > 0i64
+
+        let reader = artery.bridge.LineReader.new()
+        let small: Vec<u8> = std.Vec.filled(8u64, 0u8)
+        let got: Vec<str> = []
+        let rounds: u64 = 0u64
+        while got.is_empty() && rounds < 32u64 {
+            let chunk = must_lines(move artery.bridge.read_ipc_lines(a, mut reader, mut small))
+            for x in move chunk {
+                got.push(move x)
+            }
+            rounds += 1u64
+        }
+        assert rounds > 1u64
+        assert got.len() == 1u64
+        assert got[0] == expected
+    }
+}
+
+test "socketpair read_ipc_lines returns multiple NDJSON lines per recv" {
+    provide { BridgeSys } {
+        let (a, b) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(a)
+        defer artery.bridge.close_fd(b)
+
+        let reader = artery.bridge.LineReader.new()
+        let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+
+        let wire = "{\"type\":\"view.added\",\"id\":1}\n{\"type\":\"view.removed\",\"id\":2}\n{\"type\":\"view.configured\",\"id\":2,\"width\":640,\"height\":480}\n"
+        let w = artery.bridge.write_fd(b, wire)
+        assert w > 0i64
+
+        let lines = must_lines(move artery.bridge.read_ipc_lines(a, mut reader, mut buf))
+        assert lines.len() == 3u64
+        assert lines[0] == "{\"type\":\"view.added\",\"id\":1}"
+        assert lines[1] == "{\"type\":\"view.removed\",\"id\":2}"
+        assert lines[2] == "{\"type\":\"view.configured\",\"id\":2,\"width\":640,\"height\":480}"
+
+        // Nothing left buffered: an idle socket reports an empty line list.
+        let idle = must_lines(move artery.bridge.read_ipc_lines(a, mut reader, mut buf))
+        assert idle.len() == 0u64
+    }
+}
+
+test "socketpair read_ipc_lines returns Quit mid-stream" {
+    provide { BridgeSys } {
+        let (a, b) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(a)
+        defer artery.bridge.close_fd(b)
+
+        let reader = artery.bridge.LineReader.new()
+        let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+
+        // Valid event, quit instruction, then a trailing event in the same recv.
+        let wire = "{\"type\":\"view.added\",\"id\":1}\n{\"type\":\"quit\"}\n{\"type\":\"view.removed\",\"id\":2}\n"
+        let w = artery.bridge.write_fd(b, wire)
+        assert w > 0i64
+
+        let res = artery.bridge.read_ipc_lines(a, mut reader, mut buf)
+        let is_quit = match res {
+            .Quit => true
+            .Lines(_) => false
+            .Closed => false
+        }
+        assert is_quit
+    }
+}
+
+test "socketpair read_ipc_lines detects quit split across chunks" {
+    provide { BridgeSys } {
+        let (a, b) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(a)
+        defer artery.bridge.close_fd(b)
+
+        let reader = artery.bridge.LineReader.new()
+        let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+
+        // Complete event plus the first half of the quit instruction.
+        let w1 = artery.bridge.write_fd(b, "{\"type\":\"view.added\",\"id\":7}\n{\"type\":\"qu")
+        assert w1 > 0i64
+        let first = must_lines(move artery.bridge.read_ipc_lines(a, mut reader, mut buf))
+        assert first.len() == 1u64
+        assert first[0] == "{\"type\":\"view.added\",\"id\":7}"
+
+        // Finishing the quit line flips the result to `.Quit`.
+        let w2 = artery.bridge.write_fd(b, "it\"}\n")
+        assert w2 == 5i64
+        let res = artery.bridge.read_ipc_lines(a, mut reader, mut buf)
+        let is_quit = match res {
+            .Quit => true
+            .Lines(_) => false
+            .Closed => false
+        }
+        assert is_quit
+    }
+}
+
+// ---------------------------------------------------------------------------
+// send_startup_queries
+// ---------------------------------------------------------------------------
+
+test "socketpair send_startup_queries emits exact query wire format" {
+    provide { BridgeSys } {
+        let (a, b) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(a)
+        defer artery.bridge.close_fd(b)
+
+        let outbound = artery.bridge.Outbound.new()
+        assert artery.bridge.send_startup_queries(a, mut outbound)
+        assert outbound.queued_len() == 0u64
+        assert outbound.queued_bytes() == 0u64
+
+        let wire = drain_fd(b)
+        assert wire == "{\"type\":\"config.query\"}\n{\"type\":\"output.query\"}\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// flush_outbound
+// ---------------------------------------------------------------------------
+
+test "socketpair flush_outbound drains multiple batches in order" {
+    provide { BridgeSys } {
+        let (a, b) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(a)
+        defer artery.bridge.close_fd(b)
+
+        let outbound = artery.bridge.Outbound.new()
+        let payload = payload_of(990u64)
+        let per_line = payload.len() + 1u64
+        // 1024-byte lines land the first 64 messages exactly on MAX_BATCH so
+        // every batch fits in one 64 KiB write.
+        assert per_line == 1024u64
+        let count: u64 = 70u64
+        let expected_total = count * per_line
+        // More than one MAX_BATCH (64 KiB) worth forces multiple take_batch calls.
+        assert expected_total > MAX_BATCH
+
+        let i: u64 = 0u64
+        while i < count {
+            assert outbound.send(payload)
+            i += 1u64
+        }
+        assert outbound.queued_len() == count
+        assert outbound.queued_bytes() == expected_total
+
+        assert artery.bridge.flush_outbound(a, mut outbound)
+        assert outbound.queued_len() == 0u64
+        assert outbound.queued_bytes() == 0u64
+
+        let received = drain_fd(b)
+        let expected = std.bytes.Bytes.new()
+        let j: u64 = 0u64
+        while j < count {
+            expected.push_str(payload)
+            expected.push_byte('\n')
+            j += 1u64
+        }
+        let expected_wire = expected.to_str() ?? ""
+        assert received.len() == expected_total
+        assert received == expected_wire
+    }
+}
+
+test "socketpair flush_outbound returns false when peer is closed" {
+    provide { BridgeSys } {
+        let (a, b) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(a)
+        defer artery.bridge.close_fd(b)
+
+        let outbound = artery.bridge.Outbound.new()
+        assert outbound.send("{\"type\":\"view.added\",\"id\":1}")
+        assert outbound.queued_len() == 1u64
+
+        // Close the reading peer first; the deferred close becomes a no-op.
+        artery.bridge.close_fd(b)
+        b = -1i32
+        assert !artery.bridge.flush_outbound(a, mut outbound)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// shutdown_write
+// ---------------------------------------------------------------------------
+
+test "socketpair shutdown_write propagates EOF as Closed" {
+    provide { BridgeSys } {
+        let (a, b) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(a)
+        defer artery.bridge.close_fd(b)
+
+        let reader = artery.bridge.LineReader.new()
+        let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+
+        // Bytes sent before the half-close are still delivered.
+        let w = artery.bridge.write_fd(b, "{\"type\":\"view.added\",\"id\":1}\n")
+        assert w > 0i64
+        let lines = must_lines(move artery.bridge.read_ipc_lines(a, mut reader, mut buf))
+        assert lines.len() == 1u64
+        assert lines[0] == "{\"type\":\"view.added\",\"id\":1}"
+
+        // Half-close of the peer's write side surfaces as `.Closed` once drained
+        // (read_ipc_lines reports `.Closed` whenever recv observes EOF).
+        artery.bridge.shutdown_write(b)
+        let res = artery.bridge.read_ipc_lines(a, mut reader, mut buf)
+        let is_closed = match res {
+            .Closed => true
+            .Lines(_) => false
+            .Quit => false
+        }
+        assert is_closed
+    }
+}

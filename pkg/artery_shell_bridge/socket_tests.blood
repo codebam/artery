@@ -1,0 +1,129 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Focused regression tests for `artery.bridge` socket framing and batching.
+namespace artery.bridge;
+
+test "line reader feed tracks lengths incrementally across chunks and pops" {
+    let r = LineReader.new(8)
+    assert r.feed(std.bytes.of_str("abcd").view_of())
+    assert r.feed(std.bytes.of_str("ef\ngh").view_of())
+    assert r.next_line(false) == .Line("abcdef")
+    assert r.feed(std.bytes.of_str("ijk\n").view_of())
+    assert r.next_line(false) == .Line("ghijk")
+    assert r.next_line(false) == .Pending
+
+    // CRLF trimming and empty lines after popping.
+    assert r.feed(std.bytes.of_str("\r\n\r\n").view_of())
+    assert r.next_line(false) == .Line("")
+    assert r.next_line(false) == .Line("")
+
+    // Exactly `max_line` bytes are allowed; one more without a newline overruns.
+    let eight: Vec<u8> = std.Vec.filled(8u64, 120u8)
+    assert r.feed(eight.view_of())
+    assert r.next_line(false) == .Pending
+    assert !r.feed(std.bytes.of_str("y").view_of())
+    assert r.close_reason() == .Overrun
+}
+
+test "line reader feeds a large line in chunks without rescanning" {
+    let total: u64 = 2u64 * 1024u64 * 1024u64
+    let r = LineReader.new(total)
+    let chunk: Vec<u8> = std.Vec.filled(2048u64, 97u8)
+    let n_chunks = total / 2048u64
+    for _ in 0..n_chunks {
+        assert r.feed(chunk.view_of())
+    }
+    assert r.next_line(false) == .Pending
+    assert r.feed(std.bytes.of_str("\ntail\n").view_of())
+    let first = r.next_line(false)
+    match first {
+        .Line(s) => {
+            assert s.len() == total
+            assert s.starts_with("aaa")
+            assert s.ends_with("aaa")
+        }
+        _ => assert false
+    }
+    assert r.next_line(false) == .Line("tail")
+    assert r.next_line(false) == .Pending
+}
+
+test "outbound take_batch stops before exceeding MAX_BATCH" {
+    let small_vec: Vec<u8> = std.Vec.filled(63u64 * 1024u64, 120u8)
+    let small = try { std.text.from_utf8(small_vec)? } catch {
+        std.Malformed { .. } => {
+            assert false
+            return
+        }
+    }
+    let big_vec: Vec<u8> = std.Vec.filled(3u64 * 1024u64 * 1024u64, 121u8)
+    let big = try { std.text.from_utf8(big_vec)? } catch {
+        std.Malformed { .. } => {
+            assert false
+            return
+        }
+    }
+
+    let o = Outbound.new()
+    assert o.send(small)
+    assert o.send(big)
+    assert o.queued_len() == 2
+
+    let .Some(batch1) = o.take_batch() else { assert false; return }
+    assert batch1.len() == 63u64 * 1024u64 + 1
+    assert batch1.len() <= MAX_BATCH
+    assert o.queued_len() == 1
+    assert o.queued_bytes() == big.len() + 1
+
+    // A single message larger than MAX_BATCH is still emitted alone for progress.
+    let .Some(batch2) = o.take_batch() else { assert false; return }
+    assert batch2.len() == big.len() + 1
+    assert o.take_batch() is .None
+
+    // Messages that fit exactly up to MAX_BATCH stay in one batch.
+    let o2 = Outbound.new()
+    let exact_vec: Vec<u8> = std.Vec.filled(MAX_BATCH - 3u64, 97u8)
+    let exact = try { std.text.from_utf8(exact_vec)? } catch {
+        std.Malformed { .. } => {
+            assert false
+            return
+        }
+    }
+    assert o2.send(exact)
+    assert o2.send("b")
+    let .Some(exact_batch) = o2.take_batch() else { assert false; return }
+    assert exact_batch.len() == MAX_BATCH
+    assert o2.take_batch() is .None
+}
+
+test "line reader reports invalid UTF-8 and closed state explicitly" {
+    let r = LineReader.new()
+    assert r.close_reason() == .Open
+    let bad: Vec<u8> = [0xffu8, 0xfeu8, 10u8]
+    assert r.feed(bad.view_of())
+    let res = r.next_line(false)
+    assert res == .Eof
+    assert r.close_reason() == .InvalidUtf8
+    assert r.is_closed()
+    assert line_from_read(res) == .Some(.Closed)
+    assert r.next_line(false) == .Eof
+    assert !r.feed(bad.view_of())
+
+    let r2 = LineReader.new()
+    let bad_eof: Vec<u8> = [0xffu8]
+    assert r2.feed(bad_eof.view_of())
+    assert r2.next_line(false) == .Pending
+    assert r2.next_line(true) == .Eof
+    assert r2.close_reason() == .InvalidUtf8
+
+    let r3 = LineReader.new(4)
+    assert r3.next_line(true) == .Eof
+    assert r3.close_reason() == .Eof
+    assert r3.next_line(false) == .Eof
+    assert r3.close_reason() == .Eof
+
+    let r4 = LineReader.new(4)
+    assert !r4.feed(std.bytes.of_str("12345").view_of())
+    assert r4.close_reason() == .Overrun
+    assert r4.next_line(false) == .Overrun
+}

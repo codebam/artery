@@ -81,19 +81,6 @@ function handleShellCommand(command, args) {
     case 'window.focus_parent':
       focusParent();
       break;
-    /* Lock the container the focused window is in against new arrivals, or
-       unlock it. Hyprland's `deny_from_group`, and the half of it that can be
-       a chord — the rule matcher is the other. Nothing happens on a plain
-       split, which has no tabs to protect. */
-    case 'group.lock': {
-      if (focusedId == null) break;
-      const parent = findLeaf(focusedId)?.parent;
-      if (isGroup(parent)) {
-        parent.locked = !parent.locked;
-        relayoutAll();
-      }
-      break;
-    }
     case 'rule.toggle': {
       const name = arg;
       if (!name) break;
@@ -122,71 +109,19 @@ function handleShellCommand(command, args) {
     case 'window.move': {
       if (focusedId == null && selectedIds.size === 0) break;
 
-      /* On the canvas a window is moved across the plane rather than through a
-         tree, and running off the edge of the screen is not running out of
-         workspace — the plane has no edge, and the view follows. Falling
-         through to moveViewToOutput would carry the window to the other
-         monitor the first time it reached the edge of this one, which is a
-         plane that is not infinite after all. */
-      if (layoutModeOf() === 'canvas') {
-        if (focusedId != null) canvasMoveFocused(arg);
-        break;
-      }
-
-      if (layoutModeOf() === 'scrolling') {
-        if (selectedIds.size > 0) {
-          if (!scrollMoveSelected(arg) && focusedId != null) {
-            moveViewToOutput(focusedId, arg);
-          }
-        } else if (focusedId != null) {
-          if (!scrollMove(arg, focusedId)) {
-            moveViewToOutput(focusedId, arg);
-          }
-        }
-        break;
-      }
-
-      if (selectedContainer != null && selectedContainer !== workspaces.get(activeWorkspace())) {
-        if (!moveContainer(selectedContainer, arg) && focusedId != null) {
+      if (selectedIds.size > 0) {
+        if (!scrollMoveSelected(arg) && focusedId != null) {
           moveViewToOutput(focusedId, arg);
         }
       } else if (focusedId != null) {
-        if (isFloating(focusedId)) {
-          const step = 40;
-          moveByDelta(focusedId,
-            arg === 'left' ? -step : arg === 'right' ? step : 0,
-            arg === 'up' ? -step : arg === 'down' ? step : 0);
-        } else if (!moveLeaf(focusedId, arg)) {
+        if (!scrollMove(arg, focusedId)) {
           moveViewToOutput(focusedId, arg);
-        } else {
-          relayoutAll();
         }
       }
       break;
     }
-    case 'layout.split':
-      pendingSplit = arg === 'vertical' ? 'vertical' : 'horizontal';
-      break;
-    /* Switch arrangement without editing the config file. No argument cycles,
-       which is what a single key wants to do; a name picks one outright. */
-    case 'layout.mode': {
-      const workspace = activeWorkspace();
-      const current = tilingModeOf(workspace);
-      const next = TILING_MODES.includes(arg)
-        ? arg
-        : TILING_MODES[(TILING_MODES.indexOf(current) + 1) % TILING_MODES.length];
-      if (next !== current) {
-        setWorkspaceRuntime(workspace, 'tiling_mode', next);
-        /* Nothing to invalidate: the next relayout works out what the shape
-           should be and compares it against what is there. */
-        relayoutAll();
-      }
-      break;
-    }
-    /* Switch layout model without editing the config file. No argument cycles,
-       which is what a single key wants to do; a name picks one outright. The
-       tree survives the switch — every model reads the same one — so this is a
-       change of presentation and not of what is open. */
+    /* Switch to or cycle layout presentation (built-in scrolling or a
+       registered layout extension). */
     case 'layout.model': {
       const workspace = activeWorkspace();
       const current = layoutModeOf(workspace);
@@ -217,52 +152,9 @@ function handleShellCommand(command, args) {
     case 'notifications':
       toggleNotificationCentre();
       break;
-    case 'notifications.dnd':
-      setNotificationDnd(arg === 'on' ? true
-        : arg === 'off' ? false : !notificationDndManual);
-      break;
-    /* The two radios. Bound to Mod4+Shift+n and Mod4+Shift+t, and reachable
-       by clicking the bar's network module — the same two ways in the
-       clipboard and the power picker have between them. */
-    case 'network':
-      toggleNetworkPicker();
-      break;
-    case 'bluetooth':
-      toggleBluetoothPicker();
-      break;
-    /* The power picker: the profiles the daemon offers, then the rows that
-       are always there — suspend, power off, reboot, quit. A shell verb for
-       the same reason the clipboard and the network radios are: the
-       compositor keeps the list and the page draws it. */
-    case 'power':
-      togglePowerPicker();
-      break;
-    /* The calendar under the clock. A shell verb as well as a click on the
-       module, which is the pair the network picker and the power picker each
-       have: the pointer is the obvious way in, and a desk driven from the
-       keyboard should not have to reach for one to see what the date is. */
-    case 'calendar':
-      toggleCalendar();
-      break;
-    /* The on-screen keyboard. Bound to Mod4+Shift+k for a desk that has a
-       real keyboard and wants to raise it anyway; a touch-only desk never
-       needs the chord, because `osk.wanted` already brings it up. See
-       osk.js. */
-    case 'settings':
-      toggleSettings();
-      break;
-    case 'osk':
-      toggleOsk();
-      break;
 
     case 'bar.toggle':
       toggleBar();
-      break;
-    case 'layout.toggle':
-      toggleLayout();
-      break;
-    case 'layout.resize':
-      resizeFocused(arg);
       break;
     case 'window.fullscreen.set': {
       /* A client asked to go fullscreen itself, e.g. a video player. */
@@ -311,69 +203,38 @@ function handleShellCommand(command, args) {
       break;
     }
     case 'layout.resize.delta': {
-      const dx = Number(args[0]);
-      const dy = Number(args[1]);
-      const amount = Number(args[2]);
-      if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(amount)) {
-        resizeByDelta(dx, dy, amount, args[3]);
+      const id = Number(args[0]);
+      const dx = Number(args[1]);
+      const dy = Number(args[2]);
+      if (Number.isFinite(id) && Number.isFinite(dx) && Number.isFinite(dy)) {
+        resizeByDelta(id, dx, dy, args[3]);
       }
       break;
     }
     case 'layout.move.delta': {
-      const dx = Number(args[0]);
-      const dy = Number(args[1]);
-      const amount = Number(args[2]);
-      if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(amount)) {
-        moveByDelta(dx, dy, amount);
+      const id = Number(args[0]);
+      const dx = Number(args[1]);
+      const dy = Number(args[2]);
+      if (Number.isFinite(id) && Number.isFinite(dx) && Number.isFinite(dy)) {
+        moveByDelta(id, dx, dy);
       }
       break;
     }
-    /* Mod4 + left drag on the desktop, where there is no window to take hold
-       of. Only the canvas has a view to move, so it is a no-op everywhere else
-       — the compositor cannot tell which layout is running and should not have
-       to guess. */
-    case 'canvas.pan.delta': {
-      const dx = Number(args[0]);
-      const dy = Number(args[1]);
-      if (Number.isFinite(dx) && Number.isFinite(dy)) canvasPanBy(dx, dy);
-      break;
-    }
-    /* The button that was driving any of the three above came up. Nothing
-       moves; what ends is the gesture, and with it the coalescing and the
-       suppressed animations. */
+    /* The button that was driving an active drag came up. Nothing moves;
+       what ends is the gesture, and with it the coalescing and the suppressed
+       animations. */
     case 'layout.drag.end':
-      /* Before the layout is settled: a window dropped on a group joins it
-         instead of staying where the hand left it. Hyprland's
-         `group:drag_into_group`; a no-op when nothing was dragged. */
-      finishWindowDrag();
       endGesture();
       break;
     case 'layout.float.toggle':
       toggleFloating(focusedId);
       break;
-    case 'layout.tabbed':
-      setContainerLayout('tabbed');
-      break;
-    case 'layout.stacked':
-      setContainerLayout('stacked');
-      break;
 
-    /* Scrolling layout, and the canvas for `next`/`prev`. Bound only when the
-       compositor is configured for one of them, but harmless to receive
-       otherwise.
-
-       Two layouts answer this because two layouts have windows the compositor
-       cannot see: a column scrolled off the strip and a window panned off the
-       plane are both reported as not on screen, and the compositor's own
-       cycle walks what is on screen. Everywhere else Mod4+Tab stays where it
-       has always been. */
+    /* A column scrolled off the strip is reported as not on screen, so the
+       shell walks the strip's focus order rather than only what is visible. */
     case 'layout.focus':
       clearSelection();
-      if (layoutModeOf() === 'canvas') {
-        canvasFocusStep(arg !== 'prev');
-      } else {
-        scrollFocus(arg);
-      }
+      scrollFocus(arg);
       break;
     case 'layout.consume':
       consumeWindow();
@@ -388,60 +249,6 @@ function handleShellCommand(command, args) {
       cycleWindowHeight();
       break;
 
-    /* Touchpad. The compositor keeps three-finger swipes for itself and sends
-       them here; everything else goes to the focused client. */
-    case 'gesture.scroll':
-      if (Number.isFinite(Number(arg))) gestureScroll(Number(arg));
-      break;
-    case 'gesture.settle':
-      gestureSettle();
-      endGesture();
-      break;
-    case 'layout.overview':
-      setOverview(!overviewActive);
-      break;
-
-    /* Solar. Bound only when the compositor is configured for it, and each of
-       these is a no-op in the other two layouts rather than an error: a chord
-       left over in someone's config file should do nothing, not log. */
-    case 'solar.ray':
-      if (layoutModeOf() === 'solar') {
-        clearSelection();
-        solarRay(arg);
-      }
-      break;
-    case 'solar.spin':
-      if (layoutModeOf() === 'solar') solarSpin(Number(arg) < 0 ? -1 : 1);
-      break;
-    case 'solar.slingshot':
-      if (layoutModeOf() === 'solar') solarSlingshot();
-      break;
-    case 'solar.mass':
-      if (layoutModeOf() === 'solar') solarMass(Number(arg) < 0 ? -1 : 1);
-      break;
-    case 'solar.field':
-      if (layoutModeOf() === 'solar') solarToggleField();
-      break;
-
-    /* Canvas. Bound only when the compositor is configured for it, and each of
-       these is a no-op in the other layouts rather than an error — the same
-       bargain solar's chords make. canvasTarget() is where that no-op lives,
-       so nothing here has to ask twice. */
-    case 'canvas.pan':
-      canvasPanDirection(arg);
-      break;
-    case 'canvas.zoom':
-      canvasZoom(arg);
-      break;
-    case 'canvas.fit':
-      canvasFit();
-      break;
-    case 'canvas.home':
-      canvasHome();
-      break;
-    case 'canvas.fill':
-      canvasFillFocused();
-      break;
     case 'output.hdr':
       /* No state of its own: the compositor owns whether an output is in HDR,
          and toggling is asking it to flip whatever it currently has. */
@@ -461,77 +268,6 @@ function handleShellCommand(command, args) {
     default:
       console.warn('unknown shell command:', command, args);
   }
-}
-
-/* Live gesture ownership was declared before begin and stays on this record
- * until end, even if focus, output or layout changes under the fingers. */
-function handleLiveGesture(message) {
-  if (message.type === 'gesture.begin') {
-    /* A backend interruption can lose an end event. Restore the old sequence
-     * before accepting the next begin rather than applying new deltas to its
-     * frozen workspace. */
-    if (liveGesture !== null) cancelLiveGesture();
-    if (message.kind === 'swipe' && message.fingers === 3) {
-      const output = outputs.get(activeOutputName());
-      if (!output || layoutModeOf(output.workspace) !== 'scrolling') return;
-      liveGesture = {
-        kind: 'swipe', workspace: output.workspace,
-        start: scrollOffsets.get(output.workspace) ?? 0,
-      };
-      gestureWorkspace = output.workspace;
-      gestureRelayout();
-    } else if (message.kind === 'pinch' && message.fingers === 2) {
-      const pinch = canvasPinchBegin();
-      if (pinch) {
-        liveGesture = { kind: 'pinch', pinch };
-        gestureRelayout();
-      }
-    }
-    return;
-  }
-
-  if (liveGesture === null || message.kind !== liveGesture.kind) return;
-  if (message.type === 'gesture.update') {
-    if (liveGesture.kind === 'swipe') {
-      const dx = Number(message.dx);
-      if (Number.isFinite(dx)) {
-        gestureScroll(-dx, liveGesture.workspace, liveGesture.start);
-      }
-    } else {
-      canvasPinchUpdate(liveGesture.pinch, Number(message.scale));
-    }
-    return;
-  }
-
-  if (message.type !== 'gesture.end') return;
-  const gesture = liveGesture;
-  liveGesture = null;
-  if (gesture.kind === 'swipe') {
-    if (message.cancelled) {
-      scrollOffsets.set(gesture.workspace, gesture.start);
-      gestureWorkspace = null;
-      endGesture(true);
-    } else {
-      gestureSettle();
-      endGesture();
-    }
-  } else {
-    if (message.cancelled) canvasPinchCancel(gesture.pinch);
-    endGesture(message.cancelled);
-  }
-}
-
-function cancelLiveGesture() {
-  const gesture = liveGesture;
-  liveGesture = null;
-  if (!gesture) return;
-  if (gesture.kind === 'swipe') {
-    scrollOffsets.set(gesture.workspace, gesture.start);
-    gestureWorkspace = null;
-  } else {
-    canvasPinchCancel(gesture.pinch);
-  }
-  endGesture(true);
 }
 
 /* ------------------------------------------------------------------------
@@ -686,8 +422,7 @@ function sanitizeInbound(message) {
       return out;
     }
 
-    case 'view.removed':
-    case 'view.anr_resolved': {
+    case 'view.removed': {
       const id = inboundId(message.id);
       return id === null ? null : { ...message, id };
     }
@@ -746,16 +481,6 @@ function sanitizeInbound(message) {
       return { ...message, id, width, height };
     }
 
-    case 'view.anr': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      if (!inboundOptional(message, 'app_id', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'title', (v) => typeof v === 'string')) {
-        return null;
-      }
-      return { ...message, id };
-    }
-
     case 'notification.add': {
       const id = inboundId(message.id);
       if (id === null) return null;
@@ -795,21 +520,6 @@ function sanitizeInbound(message) {
          with no OSD in it, not a reason to throw. */
       return inboundOptional(message, 'osd', (v) => typeof v === 'string')
         ? message : null;
-
-    case 'ai.usage':
-      if (message.usage === undefined || message.usage === null) {
-        return { ...message, usage: [] };
-      }
-      return Array.isArray(message.usage) ? message : null;
-
-    case 'ai.auth': {
-      if (typeof message.provider !== 'string' || message.provider === '') return null;
-      if (!inboundOptional(message, 'state', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'url', (v) => typeof v === 'string')) {
-        return null;
-      }
-      return message;
-    }
 
     case 'clipboard.history':
       return !inboundOptional(message, 'entries', Array.isArray) ? null : message;
@@ -854,16 +564,6 @@ function sanitizeInbound(message) {
       return out;
     }
 
-    case 'extensions.list':
-    case 'extensions.changed': {
-      if (!Array.isArray(message.extensions)) return null;
-      if (!inboundOptional(message, 'changed', Array.isArray)
-          || !inboundOptional(message, 'removed', Array.isArray)) {
-        return null;
-      }
-      return message;
-    }
-
     /* The session file is text the page parses; anything else is not a file. */
     case 'session.restore':
       return typeof message.state === 'string' ? message : null;
@@ -892,82 +592,9 @@ function sanitizeInbound(message) {
       return args.length === message.args.length ? { ...message, args } : null;
     }
 
-    case 'gesture.begin': {
-      if (typeof message.kind !== 'string') return null;
-      if (message.fingers === undefined) return message;
-      /* A finger count is a count: snapped, never rounded onto a gesture the
-         page would then run. */
-      return Number.isInteger(message.fingers) && message.fingers >= 0
-        && message.fingers <= 10 ? message : null;
-    }
-
-    case 'gesture.update': {
-      const out = { ...message };
-      for (const field of ['dx', 'dy', 'scale']) {
-        if (out[field] === undefined) continue;
-        const amount = inboundRatio(out[field], -MAX_INBOUND_PX, MAX_INBOUND_PX);
-        if (amount === null) return null;
-        out[field] = amount;
-      }
-      return out;
-    }
-
     case 'mpris.update':
       return inboundOptional(message, 'player', (v) => typeof v === 'object')
         ? message : null;
-
-    /* A radio snapshot is a list of rows the picker draws verbatim, so each
-       row is rebuilt field by field rather than passed through: a
-       non-array list refuses the whole message (the picker keeps the last
-       good snapshot), a row with no ssid/address to name or act on is
-       dropped, and every other field is typed or clamped — strength into
-       0–100, rssi into i16 — so a bad number paints a real bar instead of
-       'undefined' and cannot be sent back as a connect address. */
-    case 'network.update': {
-      if (message.access_points !== undefined && message.access_points !== null
-          && !Array.isArray(message.access_points)) {
-        return null;
-      }
-      const out = { ...message };
-      out.access_points = (Array.isArray(message.access_points)
-        ? message.access_points : [])
-        .filter((point) => point && typeof point === 'object'
-          && !Array.isArray(point) && typeof point.ssid === 'string')
-        .map((point) => ({
-          ...point,
-          strength: inboundAmount(point.strength, 0, 100) ?? 0,
-          security: typeof point.security === 'string' ? point.security : '',
-          known: point.known === true,
-          active: point.active === true,
-        }));
-      return out;
-    }
-
-    case 'bluetooth.update': {
-      if (message.devices !== undefined && message.devices !== null
-          && !Array.isArray(message.devices)) {
-        return null;
-      }
-      const out = { ...message };
-      out.devices = (Array.isArray(message.devices) ? message.devices : [])
-        .filter((device) => device && typeof device === 'object'
-          && !Array.isArray(device) && typeof device.address === 'string')
-        .map((device) => {
-          const clean = {
-            ...device,
-            name: typeof device.name === 'string' ? device.name : '',
-            icon: typeof device.icon === 'string' ? device.icon : '',
-            paired: device.paired === true,
-            trusted: device.trusted === true,
-            connected: device.connected === true,
-          };
-          const rssi = inboundAmount(device.rssi, -32768, 32767);
-          if (rssi === null) delete clean.rssi;
-          else clean.rssi = rssi;
-          return clean;
-        });
-      return out;
-    }
 
     default:
       return message;
@@ -988,6 +615,9 @@ let initialConfigReady = false;
    for the `view.query` that follows an output.layout. See the config case. */
 let sessionRestored = false;
 let layoutLoadGeneration = 0;
+/* state.js's registerWidget / registerNotification still read these two
+   generations for in-page registration validation; config no longer loads
+   widget or notification extension scripts. */
 let widgetLoadGeneration = 0;
 let wallpaperLoadGeneration = 0;
 let notificationLoadGeneration = 0;
@@ -995,15 +625,14 @@ const pendingViewReplay = [];
 
 /* Set by `output.layout` when its own sync already ran relayoutAll() and a
  * `view.query` was sent. The immediate Config reply can skip its duplicate
- * relayout (and settings redraw) when it is identical to the previous Config;
- * any intervening message clears it, and a changed Config always runs the
- * pass. */
+ * relayout when it is identical to the previous Config; any intervening
+ * message clears it, and a changed Config always runs the pass. */
 let pendingOutputLayoutConfigSkip = false;
 let lastConfigSignature = null;
 /* Per-block signatures so an identical (or mostly identical) Config does not
  * re-run the expensive apply pipeline: writing every theme/motion property on
- * the root, clearing the clock cache and rebuilding an open calendar, or
- * restarting extension pipelines. `shellConfig` is still replaced on every
+ * the root, clearing the clock cache, or restarting layout/wallpaper
+ * pipelines. `shellConfig` is still replaced on every
  * Config, and async extension callbacks already in flight are left alone by
  * not bumping their generations when their manifest has not changed. */
 let lastThemeSignature = null;
@@ -1013,10 +642,7 @@ let lastWorkspaceRulesSignature = null;
 let lastBorderSignature = null;
 let lastClockSignature = null;
 let lastDocumentFlagsSignature = null;
-let lastWidgetExtensionsSignature = null;
 let lastWallpaperExtensionsSignature = null;
-let lastNotificationExtensionsSignature = null;
-let keybindsRawSignature = null;
 
 /* A stable signature for one Config block. Undefined is its own value rather
  * than the string "undefined" a JSON.stringify would already produce for the
@@ -1024,8 +650,6 @@ let keybindsRawSignature = null;
 function configSignatureOf(value) {
   return value === undefined ? 'undefined' : JSON.stringify(value);
 }
-/* What the settings panel's Displays section last drew from. */
-let lastSettingsOutputsSignature = null;
 
 const EXTENSION_SPECS = {
   layout: {
@@ -1035,26 +659,12 @@ const EXTENSION_SPECS = {
     getGeneration: () => layoutLoadGeneration,
     bumpGeneration: () => ++layoutLoadGeneration,
   },
-  widget: {
-    kind: 'widget',
-    registry: widgetRegistry,
-    sources: widgetSources,
-    getGeneration: () => widgetLoadGeneration,
-    bumpGeneration: () => ++widgetLoadGeneration,
-  },
   wallpaper: {
     kind: 'wallpaper',
     registry: wallpaperRegistry,
     sources: wallpaperSources,
     getGeneration: () => wallpaperLoadGeneration,
     bumpGeneration: () => ++wallpaperLoadGeneration,
-  },
-  notification: {
-    kind: 'notification',
-    registry: notificationRegistry,
-    sources: notificationSources,
-    getGeneration: () => notificationLoadGeneration,
-    bumpGeneration: () => ++notificationLoadGeneration,
   },
 };
 
@@ -1171,8 +781,8 @@ function loadExtensionManifest(spec, entries, generation) {
 /* Bump the load generation for `spec`, fetch any pending manifest scripts,
  * and run `applyFn(ok)` once ready (synchronously when nothing needs to be
  * fetched, or after the manifest resolves if still the latest generation).
- * When `applyNow` is true (widgets), `applyFn(true)` also runs immediately so
- * built-in items render while custom scripts are in flight. */
+ * When `applyNow` is true (layouts), `applyFn(true)` also runs immediately so
+ * the built-in layout applies while custom scripts are in flight. */
 function runExtensionConfig(spec, entries, applyFn, errorContext, { applyNow = false } = {}) {
   const generation = spec.bumpGeneration();
   const loading = loadExtensionManifest(spec, entries, generation);
@@ -1196,56 +806,6 @@ function runExtensionConfig(spec, entries, applyFn, errorContext, { applyNow = f
   } else {
     run(true, false);
   }
-}
-
-function loadLayoutScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.layout, entry, generation);
-}
-
-function loadLayoutExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.layout, entries, generation);
-}
-
-function loadWidgetScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.widget, entry, generation);
-}
-
-function loadWidgetExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.widget, entries, generation);
-}
-
-function loadWallpaperScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.wallpaper, entry, generation);
-}
-
-function loadWallpaperExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.wallpaper, entries, generation);
-}
-
-function loadNotificationScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.notification, entry, generation);
-}
-
-function loadNotificationExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.notification, entries, generation);
-}
-
-/* Which notification extension is selected, or null for the shell's own
- * popups. Unlike a wallpaper there is nothing to apply now: the descriptor's
- * filter/render are called per notification as it arrives. */
-let activeNotificationExtension = null;
-function applyNotificationExtension(name) {
-  const wanted = typeof name === 'string' && name.trim() !== '' ? name.trim() : null;
-  if (wanted !== null && !notificationRegistry.has(wanted)) {
-    console.error(`notification extension: ${wanted} is not registered`);
-  }
-  activeNotificationExtension = wanted;
-}
-
-/* The selected notification descriptor, or null. Read per notification. */
-function activeNotificationDescriptor() {
-  return activeNotificationExtension === null
-    ? null : notificationRegistry.get(activeNotificationExtension) ?? null;
 }
 
 /* Game mode: strip shell animations, hide the bar and pause the wallpaper
@@ -1304,7 +864,7 @@ function finishLayoutConfig(message, skipDuplicateConfig = false) {
     LAYOUT_MODES.splice(0, LAYOUT_MODES.length, ...availableModes);
     const available = BUILTIN_LAYOUT_MODES.includes(message.layout) || declared.has(message.layout);
     const next = available && layoutRegistry.has(message.layout)
-      ? message.layout : 'tiling';
+      ? message.layout : 'scrolling';
     if (next !== layoutMode) {
       layoutMode = next;
       normaliseForLayout();
@@ -1312,7 +872,6 @@ function finishLayoutConfig(message, skipDuplicateConfig = false) {
     reapplyWindowRules();
     if (!skipDuplicateConfig) {
       relayoutAll();
-      settingsChanged();
     }
   } finally {
     if (!initialConfigReady) {
@@ -1336,9 +895,7 @@ function finishLayoutConfig(message, skipDuplicateConfig = false) {
 }
 
 function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
-  /* The whole message, kept as it arrived, for the settings panel to draw
-     its switches from. Before anything below unpacks it: what the panel
-     needs is what the compositor *said*, not what the page did with it. */
+  /* The whole message, kept as it arrived. */
   const configSignature = JSON.stringify(message);
   const configDuplicate = configSignature === lastConfigSignature;
   lastConfigSignature = configSignature;
@@ -1385,9 +942,6 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
     lastMotionSignature = motionSignature;
     applyMotion(effectiveMotion);
   }
-  /* Whether a new window joins the tabbed container it was opened from.
-     Absent leaves the shell's own axis rule. */
-  applyGroup(message.group);
   const workspaceRulesSignature = configSignatureOf(message.workspaces);
   if (workspaceRulesSignature !== lastWorkspaceRulesSignature) {
     lastWorkspaceRulesSignature = workspaceRulesSignature;
@@ -1403,32 +957,14 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
      is what a config file that says nothing has always got. */
   applyBarBlur(message.bar_blur);
   applyBarMode(message.bar);
-  /* Widget, wallpaper and notification extensions share the same generation-
-     guarded manifest loader. Widgets also render built-ins immediately while
-     any custom scripts are still in flight. Each pipeline is skipped when its
-     manifest and selection are unchanged: an in-flight async load from the
-     previous Config keeps its generation and still runs its callback. */
-  const widgetExtensionsSignature = configSignatureOf([
-    message.widget_extensions,
-    message.bar_widgets,
-    message.bar_items,
-  ]);
-  if (widgetExtensionsSignature !== lastWidgetExtensionsSignature) {
-    lastWidgetExtensionsSignature = widgetExtensionsSignature;
-    runExtensionConfig(
-      EXTENSION_SPECS.widget,
-      message.widget_extensions,
-      (ok, afterLoad) => {
-        applyBarConfig(message.bar_widgets, message.bar_items,
-          { force: afterLoad === true });
-      },
-      'bar widgets',
-      { applyNow: true },
-    );
-  }
-  /* The OLED drive-budget guard mode, read before the extension is applied
-     so the first sample already honours it. */
+  /* Bar widgets and items render from built-ins alone. */
+  applyBarConfig(message.bar_widgets, message.bar_items);
+  /* The OLED drive-budget guard mode, read before the wallpaper extension is
+     applied so the first sample already honours it. */
   applyWallpaperOledGuard(message.wallpaper_oled_guard);
+  /* Live wallpaper scripts load through the generation-guarded manifest
+     loader and apply once ready. Skipped when unchanged so a duplicate Config
+     does not remount the running wallpaper. */
   const wallpaperExtensionsSignature = configSignatureOf([
     message.wallpaper_extensions,
     message.wallpaper_extension,
@@ -1445,52 +981,26 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
       'wallpaper',
     );
   }
-  const notificationExtensionsSignature = configSignatureOf([
-    message.notification_extensions,
-    message.notification_extension,
-  ]);
-  if (notificationExtensionsSignature !== lastNotificationExtensionsSignature) {
-    lastNotificationExtensionsSignature = notificationExtensionsSignature;
-    runExtensionConfig(
-      EXTENSION_SPECS.notification,
-      message.notification_extensions,
-      () => applyNotificationExtension(message.notification_extension),
-      'notification',
-    );
-  }
-  /* How the clock is written, and with it the calendar under it: the
-     locale, the twelve-or-twenty-four-hour choice and an optional format
-     string. Absent is not en-US and not any other tag written down here —
-     it is the locale the engine is running under, which is what the
-     session already said with LANG. Guarded so a duplicate Config does not
-     clear the formatter cache or rebuild an open calendar. */
+  /* How the clock is written: the locale and the twelve-or-twenty-four-hour
+     choice. Absent is not en-US and not any other tag written down here — it
+     is the locale the engine is running under, which is what the session
+     already said with LANG. Guarded so a duplicate Config does not clear the
+     formatter cache. */
   const clockSignature = configSignatureOf(message.clock);
   if (clockSignature !== lastClockSignature) {
     lastClockSignature = clockSignature;
     applyClock(message.clock);
   }
-  /* Whether notification popups have been silenced by hand, as
-     `notifications.dnd` — the config file's, the runtime setter's, and what
-     `config.save` writes down. Read here rather than kept only in the session,
-     because the bar toggle is a switch and a switch that forgets it was on
-     after a restart is the bug this key exists to fix. */
-  applyNotificationConfig(message.notifications);
-  /* 'auto', 'manual' or 'off' — see applyOskMode in osk.js for what
-     changing it does to a keyboard already on screen. */
-  applyOskMode(message.osk);
   const documentFlagsSignature = configSignatureOf([
     message.logo,
-    message.tutorial,
     message.background_terminal,
   ]);
   if (documentFlagsSignature !== lastDocumentFlagsSignature) {
     lastDocumentFlagsSignature = documentFlagsSignature;
-    /* Absent means on: a config file that says nothing should get the
-       explanation, and only someone who has read it once turns it off. */
+    /* Absent means on: a config file that says nothing should get the mark,
+       and only someone who has read it once turns it off. */
     document.documentElement.classList.toggle('no-logo',
       message.logo === false);
-    document.documentElement.classList.toggle('no-tutorial',
-      message.tutorial === false);
     /* Something is being drawn behind the page — a terminal, as the
        wallpaper — so the gradient in `body` has to go, or it is painted over
        the thing it is meant to reveal. Absent means nothing is back there,
@@ -1498,43 +1008,10 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
     document.documentElement.classList.toggle('behind',
       message.background_terminal === true);
   }
-  /* The keymap as the compositor will really act on it, for the tutorial
-     on an empty desktop. Absent from an older compositor, which leaves the
-     two lines the markup ships with rather than emptying the box. A duplicate
-     Config skips the filter and serialise entirely; a non-duplicate whose
-     binds did not move skips them too. `renderKeybinds` still runs so a new
-     output's tutorial is filled even when the keymap is unchanged. */
-  if (Array.isArray(message.binds)) {
-    if (!configDuplicate) {
-      const rawSignature = configSignatureOf(message.binds);
-      if (rawSignature !== keybindsRawSignature) {
-        keybindsRawSignature = rawSignature;
-        const next = message.binds.filter(
-          (bind) => bind && typeof bind.chord === 'string'
-            && typeof bind.action === 'string');
-        const signature = JSON.stringify(next);
-        if (signature !== keybindsSignature) {
-          keybinds = next;
-          keybindsSignature = signature;
-        }
-      }
-    }
-    renderKeybinds();
-  }
   applyWallpaperConfig(message);
   /* Absent means on, matching the compositor's own default: only an
      explicit false keeps focus on the monitor it is on. */
   focusCrossesOutputs = message.focus_crosses_outputs !== false;
-  /* Absent is manual: the tree of splits this has always built. A mode
-     arriving while windows are open rearranges them on the next relayout,
-     so switching it in the config file and reloading is enough. */
-  {
-    const next = TILING_MODES.includes(message.tiling_mode)
-      ? message.tiling_mode : 'manual';
-    if (next !== tilingMode) {
-      tilingMode = next;
-    }
-  }
   /* Load every explicitly declared extension before selecting one. The
    * initial session/view replay is gated in finishLayoutConfig above.
    *
@@ -1577,10 +1054,6 @@ function dispatchViewport(message) {
       break;
 
     case 'output.layout': {
-      const settingsSignature = physicalOutputsSignature(message.outputs);
-      const settingsOutputsChanged =
-        settingsSignature !== lastSettingsOutputsSignature;
-      lastSettingsOutputsSignature = settingsSignature;
       syncOutputs(message.outputs);
       /* A lock screen is built from the outputs that exist when it goes up,
          and nothing re-sends the lock when one comes or goes: Rust
@@ -1592,25 +1065,14 @@ function dispatchViewport(message) {
       refreshLockScreenForLayout();
       if (initialConfigReady) {
         /* `syncOutputs` has already relaid out; an identical Config reply to
-           the view.query below skips a second full pass and a settings redraw. */
+           the view.query below skips a second full pass. */
         pendingOutputLayoutConfigSkip = true;
         send({ type: 'view.query' });
       } else {
         pendingOutputLayoutConfigSkip = false;
       }
-      /* The panel's Displays section is drawn from these, so a monitor
-         unplugged — or a mode that has just been applied — redraws it. A
-         layer surface arriving leaves the heads identical and must not
-         rebuild an open panel (and lose typed field state). */
-      if (settingsOutputsChanged) settingsChanged();
       break;
     }
-
-    /* The runtime settings were written down. Only the panel cares, and only
-       so it can say so on the line along its bottom. */
-    case 'config.saved':
-      settingsWasSaved(message.path);
-      break;
 
     case 'view.added':
       addView(message);
@@ -1635,7 +1097,6 @@ function dispatchViewport(message) {
         syncWindowTitle(view);
         reapplyWindowRule(message.id);
         renderBars();
-        notifyShellExtensionsState();
       }
       break;
     }
@@ -1649,35 +1110,23 @@ function dispatchViewport(message) {
       const view = views.get(message.id);
       if (view) {
         view.parent = Number.isFinite(message.parent) ? message.parent : null;
-        /* The canvas placed it in the middle of the view for want of anything
-           better; now there is something better. A no-op in every other
-           layout, and for a window someone has since moved themselves. */
-        if (canvasReparented(message.id)) relayoutAll();
       }
       break;
     }
 
-    /* The client was configured at a different size from the one asked for,
-       because it would not go as small as the layout wanted. The canvas holds
-       a rectangle that *is* the client's size, so it has to take the correction
-       — otherwise everything measured against that rectangle, a dialog centred
-       on it most visibly, is out by the difference. */
     case 'view.configured': {
       const configuredWidth = Number(message.width);
       const configuredHeight = Number(message.height);
-      const canvasChanged = canvasConfigured(message.id, configuredWidth, configuredHeight);
-      const viewChanged = typeof handleViewConfigured === 'function'
-        && handleViewConfigured(message.id, configuredWidth, configuredHeight);
-      if (canvasChanged || viewChanged) relayoutAll();
+      if (typeof handleViewConfigured === 'function'
+          && handleViewConfigured(message.id, configuredWidth, configuredHeight)) {
+        relayoutAll();
+      }
       break;
     }
 
     case 'view.removed':
       selectedIds.delete(message.id);
       removeView(message.id);
-      /* A window that goes — force-quit or on its own — takes its
-         not-responding dialog with it. */
-      hideAnrDialog(message.id);
       break;
 
     case 'view.focused': {
@@ -1690,16 +1139,6 @@ function dispatchViewport(message) {
          that click looks like from here, and an open menu has to go with it. */
       closeTrayMenu();
       focusedId = nextId;
-      /* The whole state transition for the matrix layout: one splice, and the
-         relayout at the bottom of this case reads the array as it now stands.
-         Kept here rather than inside that layout's own plan because the
-         history is what was focused *in what order*, which a plan built from
-         the current focus alone cannot recover. */
-      matrixFocused(focusedId);
-      /* And the canvas pans to whatever was just focused, if it is not already
-         on screen. Here rather than in its own plan for the same reason: the
-         plan is a function of where the view is, and this is what moves it. */
-      canvasFocused(focusedId);
       const found = focusedId != null ? findLeaf(focusedId) : null;
       /* A floating window is not a tree leaf, but focusing it is still the
          user moving to the monitor hosting its workspace. Without this a
@@ -1732,21 +1171,6 @@ function dispatchViewport(message) {
       lastStatus = message;
       renderBarsModules();
       if (message.osd) showStatusOsd(message);
-      notifyShellExtensionsState();
-      break;
-
-    case 'ai.usage':
-      aiUsage = new Map((message.usage || []).map((usage) =>
-        [usage.provider, usage]));
-      renderBarsWidgets();
-      break;
-
-    case 'ai.auth':
-      aiAuth.set(message.provider, message);
-      if (message.state === 'pending' && message.url) {
-        send({ type: 'shell.exec', command: `xdg-open ${shQuote(message.url)}` });
-      }
-      renderBarsWidgets();
       break;
 
     case 'screencast.pick':
@@ -1757,14 +1181,6 @@ function dispatchViewport(message) {
 
     case 'screencast.pick.done':
       hideScreencastPicker(message.id);
-      break;
-
-    case 'view.anr':
-      showAnrDialog(message);
-      break;
-
-    case 'view.anr_resolved':
-      hideAnrDialog(message.id);
       break;
 
     case 'screencast.active':
@@ -1806,16 +1222,10 @@ function dispatchViewport(message) {
          the widgets and nothing else: a track starting cannot move a window. */
       mprisPlayer = message.player ?? null;
       renderBarsWidgets();
-      notifyShellExtensionsState();
       break;
 
     case 'power.update':
       applyPower(message);
-      notifyShellExtensionsState();
-      break;
-
-    case 'osk.wanted':
-      applyOskWanted(message.wanted === true);
       break;
 
     /* The lock screen. Nothing here decides any of it: whether the session is
@@ -1832,17 +1242,6 @@ function dispatchViewport(message) {
 
     case 'session.unlock':
       applySessionUnlock();
-      break;
-
-    case 'network.update':
-      /* Sent whenever NetworkManager changes its mind, which while a scan is
-         running is several times a second. Drawn only while the picker is
-         open; see applyNetwork. */
-      applyNetwork(message);
-      break;
-
-    case 'bluetooth.update':
-      applyBluetooth(message);
       break;
 
     case 'tray.menu':
@@ -1885,41 +1284,11 @@ function dispatchViewport(message) {
       /* Most commands rearrange something; saving is debounced, so asking on
          every one of them costs a timer reset. */
       saveSession();
-      notifyShellExtensionsState();
       break;
 
-    case 'gesture.begin':
-    case 'gesture.update':
-    case 'gesture.end':
-      handleLiveGesture(message);
-      break;
-
-    case 'extensions.list':
-      applyShellExtensions(message.extensions ?? []);
-      break;
-
-    case 'extensions.changed':
-      applyShellExtensions(
-        message.extensions ?? [],
-        message.changed ?? [],
-        message.removed ?? [],
-      );
-      break;
 
     case 'error':
       console.error(`viewport: ${message.context}: ${message.message}`);
-      /* A refusal of something the panel asked for is not a console line: the
-         panel is where somebody is looking for the answer. `config.save` was
-         never written down; `output.configure` and `config.wallpaper` were
-         not applied, which used to look like success until the panel's own
-         mirror retired the Keep bar over a screen that never changed, or a
-         half-arranged desk stayed overlapped with no explanation. Other
-         errors stay in the log, as they have no surface of their own. */
-      if (message.context === 'config.save'
-          || message.context === 'output.configure'
-          || message.context === 'config.wallpaper') {
-        settingsRefused(message.context, message.message);
-      }
       break;
 
     default:
@@ -1943,7 +1312,7 @@ function dispatchViewport(message) {
  * — may go straight on to the next message.
  *
  * The config case is the one where containment is not enough. It runs
- * third-party widget extension code inline, and if it throws before
+ * extension or apply code inline, and if it throws before
  * finishLayoutConfig then the initial-config gate never opens — every later
  * view message would queue in pendingViewReplay forever, the desktop would
  * come up with no windows, and the next config would throw at the same place.
@@ -1977,7 +1346,7 @@ function deliverViewportMessage(message) {
     if (clean.type === 'config' && !initialConfigReady) {
       try {
         /* Loaded as if the extensions were all in: the ones that did load are
-           registered, and finishLayoutConfig falls back to tiling for a layout
+           registered, and finishLayoutConfig falls back to scrolling for a layout
            that never got as far as registering itself. */
         finishLayoutConfig(clean);
       } catch (recoveryError) {
@@ -2050,48 +1419,19 @@ document.addEventListener('click', () => {
      that act — forget, and an action button — so what reaches here is a click
      on the list's own background or beyond it. */
   closeNotificationCentre();
-  /* And the two radio pickers, on the same terms. Closing them is not only
-     tidiness: the network picker stops the scan and the Bluetooth one stops
-     the discovery, so one left open by a click that missed is a radio left
-     transmitting. The click that opens the network picker — on the bar's
-     network module — stops itself for exactly this reason. */
-  closeNetworkPicker();
-  closeBluetoothPicker();
-  /* And the power picker, on the same terms. Its rows stop the clicks that
-     act — a profile chosen, or suspend / power off / reboot / quit — so what
-     reaches here is a click that missed, and the battery widget that opens
-     it stops itself the same way the network module does. */
-  closePowerPicker();
-  /* And the calendar, on the same terms as the notification centre: it is
-     mostly text, so its panel stops the clicks that land on it rather than
-     leaving that to rows that mostly are not buttons. What reaches here is a
-     click past it — and the click on the clock that opens it stops itself, the
-     way the network module's does. */
-  closeCalendar();
-  /* And the settings panel. Its dialog stops the clicks that act — a switch,
-     a field clicked for the caret, Save — so what reaches here is a click on
-     the desktop beyond it. Closing it gives the keyboard back, and leaves any
-     unconfirmed display change to the compositor's own deadline, which is the
-     safe way for it to end. */
-  closeSettings();
 });
 
 /* Escape closes the topmost open surface.
  *
  * The only global key handler in the shell, and it is here rather than in
- * settings.js for the reason the click above is here: it is a rule about the
+ * keys.js for the reason the click above is here: it is a rule about the
  * document, not about one dialog, and a keydown that lands on the body reaches
  * no element's own listener. The topmost key-nav surface goes first — its
- * binding is on its dialog, which this press never reaches — and only when
- * no such surface is up does the settings panel close, which is the one
- * surface with several fields in it, so "get me out of this" has to work
- * from wherever the caret ended up — the fields' own Escape handlers stop
- * the event when they have something to undo, so the first press puts a
- * half-typed number back and the second closes the panel. One press, one
+ * binding is on its dialog, which this press never reaches. One press, one
  * surface, always: a held Escape's repeats close nothing, and a press while
- * a picker sits over the panel takes the picker down and leaves the panel.
+ * another surface sits over the topmost one takes only the topmost down.
  *
- * Every other picker is also dismissed by pressing its own chord again,
+ * Every picker is also dismissed by pressing its own chord again,
  * which works because the compositor routes bound chords before the page
  * sees them. */
 document.addEventListener('keydown', (event) => {
@@ -2100,10 +1440,8 @@ document.addEventListener('keydown', (event) => {
      surface down, and the repeat must not take the next one with it. */
   if (isRepeatKeydown(event)) return;
   /* The topmost key-nav surface first: its own binding is on its dialog,
-     which a keydown that landed on the body never reaches. Only when no
-     such surface is up does the settings panel — which binds no key-nav
-     of its own, because its fields are the keyboard — close here. One
-     press, one surface: never the panel and a picker together. */
+     which a keydown that landed on the body never reaches. One press, one
+     surface. */
   const top = typeof keyNavTop === 'function' ? keyNavTop() : null;
   const dismiss = top ? keyNavState.get(top)?.on?.dismiss : null;
   if (typeof dismiss === 'function') {
@@ -2111,9 +1449,6 @@ document.addEventListener('keydown', (event) => {
     dismiss();
     return;
   }
-  if (!settingsOpen) return;
-  event.preventDefault?.();
-  closeSettings();
 });
 
 send({ type: 'output.query' });

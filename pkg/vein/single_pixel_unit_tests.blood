@@ -1,0 +1,265 @@
+namespace vein
+
+priv fn sp_mk_req(
+    iface_idx: u32,
+    opcode: u32,
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    args: [wl.RawArg],
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.version = 1u32
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn sp_mk_create(
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    r: u32,
+    g: u32,
+    b: u32,
+    a: u32,
+) -> wl.WlEvent {
+    let args: [wl.RawArg] = [
+        wl.RawArg.obj(0u64),
+        wl.RawArg.uint(r),
+        wl.RawArg.uint(g),
+        wl.RawArg.uint(b),
+        wl.RawArg.uint(a),
+    ]
+    sp_mk_req(
+        proto.IFACE_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1,
+        proto.REQ_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_CREATE_U32_RGBA_BUFFER,
+        client_id,
+        obj_id,
+        new_obj_id,
+        args,
+    )
+}
+
+priv fn sp_make_color(r: u32, g: u32, b: u32, a: u32) -> compositor.SinglePixelColor {
+    compositor.SinglePixelColor { r, g, b, a }
+}
+
+test "single_pixel F32.from_u32 endpoints zero half max" {
+    let zero = sp_make_color(0u32, 0u32, 0u32, 0u32)
+    let fz = compositor.SinglePixelF32.from_u32(zero)
+    assert fz.r_f32 == 0.0f32
+    assert fz.g_f32 == 0.0f32
+    assert fz.b_f32 == 0.0f32
+    assert fz.a_f32 == 0.0f32
+
+    let half = 0x8000_0000u32
+    let fh = compositor.SinglePixelF32.from_u32(sp_make_color(half, half, half, half))
+    assert fh.r_f32 == 0.5f32
+    assert fh.g_f32 == 0.5f32
+    assert fh.b_f32 == 0.5f32
+    assert fh.a_f32 == 0.5f32
+
+    let max = std.u32.MAX
+    let fm = compositor.SinglePixelF32.from_u32(sp_make_color(max, max, max, max))
+    assert fm.r_f32 == 1.0f32
+    assert fm.g_f32 == 1.0f32
+    assert fm.b_f32 == 1.0f32
+    assert fm.a_f32 == 1.0f32
+
+    // Mixed channels preserve ordering: 0x7FFFFFFF is just under half, 0xC0000000 is 0.75.
+    let near_half = 0x7FFF_FFFFu32
+    let three_quarter = 0xC000_0000u32
+    let quarter = 0x4000_0000u32
+    let fq = compositor.SinglePixelF32.from_u32(sp_make_color(quarter, near_half, three_quarter, max))
+    assert fq.r_f32 > 0.249f32 && fq.r_f32 < 0.251f32
+    assert fq.g_f32 > 0.499f32 && fq.g_f32 < 0.501f32
+    assert fq.b_f32 > 0.749f32 && fq.b_f32 < 0.751f32
+    assert fq.a_f32 == 1.0f32
+}
+
+test "single_pixel manager missing ids unrelated iface destroy and invalid creates" {
+    let sp = compositor.SinglePixelManager.new()
+    assert sp.get_color(1u64).is_none()
+    assert sp.get_color_f32(1u64).is_none()
+    assert sp.get_rgba_f32(1u64).is_none()
+    assert sp.get_rgba8(1u64).is_none()
+    // Removing an unknown buffer id is a no-op.
+    sp.remove_buffer(1u64)
+    assert sp.get_color(1u64).is_none()
+
+    // Unrelated interface is rejected without touching state.
+    let unrelated = sp_mk_req(
+        proto.IFACE_WL_COMPOSITOR,
+        proto.REQ_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_CREATE_U32_RGBA_BUFFER,
+        1u64, 1u64, 700u64,
+        [],
+    )
+    // Give the unrelated request a realistic payload via a fresh event with 5 args.
+    let unrelated2 = sp_mk_req(
+        proto.IFACE_WL_COMPOSITOR,
+        proto.REQ_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_CREATE_U32_RGBA_BUFFER,
+        1u64, 1u64, 700u64,
+        [
+            wl.RawArg.obj(0u64),
+            wl.RawArg.uint(1u32),
+            wl.RawArg.uint(2u32),
+            wl.RawArg.uint(3u32),
+            wl.RawArg.uint(4u32),
+        ],
+    )
+    assert !sp.handle_request(unrelated)
+    assert !sp.handle_request(unrelated2)
+    assert sp.get_color(700u64).is_none()
+
+    // Unknown opcode on the manager interface is rejected.
+    let unknown_op = sp_mk_req(
+        proto.IFACE_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1,
+        99u32,
+        1u64, 1u64, 701u64,
+        [],
+    )
+    assert !sp.handle_request(unknown_op)
+    assert sp.get_color(701u64).is_none()
+
+    // Valid create followed by DESTROY succeeds and keeps the tracked buffer.
+    let valid = sp_mk_create(1u64, 1u64, 600u64, 0xFFFF_FFFFu32, 0u32, 0x7FFF_FFFFu32, 0x8000_0000u32)
+    assert sp.handle_request(valid)
+    let destroy = sp_mk_req(
+        proto.IFACE_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1,
+        proto.REQ_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_DESTROY,
+        1u64, 1u64, 0u64,
+        [],
+    )
+    assert sp.handle_request(destroy)
+    assert sp.get_color(600u64).is_some()
+
+    // Short arg_count is accepted as a request but creates nothing.
+    let short_args: [wl.RawArg] = [
+        wl.RawArg.obj(0u64),
+        wl.RawArg.uint(1u32),
+        wl.RawArg.uint(2u32),
+        wl.RawArg.uint(3u32),
+    ]
+    let short_req = sp_mk_req(
+        proto.IFACE_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1,
+        proto.REQ_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_CREATE_U32_RGBA_BUFFER,
+        1u64, 1u64, 601u64,
+        short_args,
+    )
+    assert sp.handle_request(short_req)
+    assert sp.get_color(601u64).is_none()
+
+    // Zero new_obj_id creates nothing (and never inserts id 0).
+    let zero_id = sp_mk_create(1u64, 1u64, 0u64, 1u32, 2u32, 3u32, 4u32)
+    assert sp.handle_request(zero_id)
+    assert sp.get_color(0u64).is_none()
+    assert sp.get_color_f32(0u64).is_none()
+}
+
+test "single_pixel getters rounding lifecycle and remove_buffer" {
+    let sp = compositor.SinglePixelManager.new()
+    let create = sp_mk_create(
+        1u64, 1u64, 600u64,
+        0x7FFF_FFFFu32, 0x8000_0000u32, 0xFFFF_FFFFu32, 0x4000_0000u32,
+    )
+    assert sp.handle_request(create)
+
+    let .Some(col) = sp.get_color(600u64) else {
+        assert false
+        return
+    }
+    assert col.r == 0x7FFF_FFFFu32
+    assert col.g == 0x8000_0000u32
+    assert col.b == 0xFFFF_FFFFu32
+    assert col.a == 0x4000_0000u32
+
+    let .Some(f) = sp.get_color_f32(600u64) else {
+        assert false
+        return
+    }
+    assert f.r_f32 > 0.499f32 && f.r_f32 < 0.501f32
+    assert f.g_f32 == 0.5f32
+    assert f.b_f32 == 1.0f32
+    assert f.a_f32 == 0.25f32
+
+    let .Some(rgba_f) = sp.get_rgba_f32(600u64) else {
+        assert false
+        return
+    }
+    let (rf, gf, bf, af) = rgba_f
+    assert rf == f.r_f32
+    assert gf == f.g_f32
+    assert bf == f.b_f32
+    assert af == f.a_f32
+
+    let .Some(rgba8) = sp.get_rgba8(600u64) else {
+        assert false
+        return
+    }
+    let (r8, g8, b8, a8) = rgba8
+    // Normalized 255-scale nearest rounding: 0x7FFF_FFFF is just under half -> 127,
+    // while the exact half 0x8000_0000 -> 128.
+    assert r8 == 127u8
+    assert g8 == 128u8
+    assert b8 == 255u8
+    assert a8 == 64u8
+
+    // A buffer with every channel at 0x7FFF_FFFF rounds just below the midpoint.
+    assert sp.handle_request(sp_mk_create(
+        1u64, 1u64, 603u64,
+        0x7FFF_FFFFu32, 0x7FFF_FFFFu32, 0x7FFF_FFFFu32, 0x7FFF_FFFFu32,
+    ))
+    let .Some(near_half8) = sp.get_rgba8(603u64) else {
+        assert false
+        return
+    }
+    let (nr, ng, nb, na) = near_half8
+    assert nr == 127u8 && ng == 127u8 && nb == 127u8 && na == 127u8
+
+    // Endpoint buffers map exactly.
+    assert sp.handle_request(sp_mk_create(1u64, 1u64, 601u64, 0u32, 0u32, 0u32, 0u32))
+    let .Some(z) = sp.get_rgba8(601u64) else {
+        assert false
+        return
+    }
+    let (zr, zg, zb, za) = z
+    assert zr == 0u8 && zg == 0u8 && zb == 0u8 && za == 0u8
+
+    assert sp.handle_request(sp_mk_create(
+        1u64, 1u64, 602u64,
+        std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX,
+    ))
+    let .Some(m) = sp.get_rgba8(602u64) else {
+        assert false
+        return
+    }
+    let (mr, mg, mb, ma) = m
+    assert mr == 255u8 && mg == 255u8 && mb == 255u8 && ma == 255u8
+
+    // remove_buffer drops every derived view and allows re-creation with new color.
+    sp.remove_buffer(600u64)
+    assert sp.get_color(600u64).is_none()
+    assert sp.get_color_f32(600u64).is_none()
+    assert sp.get_rgba_f32(600u64).is_none()
+    assert sp.get_rgba8(600u64).is_none()
+
+    assert sp.handle_request(sp_mk_create(
+        1u64, 1u64, 600u64,
+        0x8000_0000u32, 0x8000_0000u32, 0x8000_0000u32, 0xFFFF_FFFFu32,
+    ))
+    let .Some(r) = sp.get_rgba8(600u64) else {
+        assert false
+        return
+    }
+    let (rr, rg, rb, ra) = r
+    assert rr == 128u8 && rg == 128u8 && rb == 128u8 && ra == 255u8
+}

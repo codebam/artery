@@ -12,10 +12,10 @@
 # wl-copy and wl-paste are those clients. The compositor is headless, so this
 # needs no display.
 #
-#   tests/clipboard.test.sh target/debug/viewport
-set -u
+#   tests/clipboard.test.sh build/artery
+set -uo pipefail
 
-viewport=${1:-target/debug/viewport}
+viewport=${1:-build/artery}
 if [ ! -x "$viewport" ]; then
 	echo "missing $viewport — build first" >&2
 	exit 2
@@ -55,24 +55,29 @@ for tool in wl-copy wl-paste; do
 	fi
 done
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 wl_copy_pids=()
+cleaned_up=0
 
 # By PID, and a named one: pattern matching on "viewport" has killed a live
 # session more than once and this runs on the same machine as one. The
 # wl-copy owners below are tracked the same way — never by name.
 cleanup() {
+	[ "$cleaned_up" = 1 ] && return 0
+	cleaned_up=1
 	local pid
 	for pid in "${wl_copy_pids[@]+"${wl_copy_pids[@]}"}"; do
 		kill "$pid" 2>/dev/null
 		wait "$pid" 2>/dev/null
 	done
-	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
-	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
+	if [ -n "$viewport_pid" ]; then
+		kill "$viewport_pid" 2>/dev/null
+		wait "$viewport_pid" 2>/dev/null
+	fi
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # A private runtime directory, off whatever session is already running:
 # the compositor's Wayland and control sockets live under
@@ -156,15 +161,15 @@ start_viewport() {
 # the answer.
 history_json() {
 	"$viewport" msg --socket "$socket" -t clipboard.query 2>/dev/null |
-		grep '"clipboard.history"' | tail -1
+		grep '"clipboard.history"' | tail -1 || true
 }
 
 # The tray is off in both runs: this test is about selections, and a watcher
 # name claimed on a private bus is one more thing that can go wrong in it.
 echo '{ "tray": false, "clipboard_history": 5 }' >"$workdir/on.json"
 start_viewport "$workdir/on.json" "$workdir/on.log"
-socket=$(grep -o "control socket at .*" "$workdir/on.log" | tail -1 | cut -d' ' -f4-)
-display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' "$workdir/on.log" | head -1 | cut -d= -f2)
+socket=$(grep -o "control socket at .*" "$workdir/on.log" | tail -1 | cut -d' ' -f4- || true)
+display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' "$workdir/on.log" | head -1 | cut -d= -f2 || true)
 if [ -z "$socket" ] || [ -z "$display" ]; then
 	echo "the compositor did not name its socket or its display" >&2
 	exit 2
@@ -193,9 +198,15 @@ check "newest first" yes \
 # The point of the whole thing: the clients that offered these selections are
 # gone, and the older entry can still be pasted.
 stop_wl_copy
-sleep 0.3
+# The compositor learns an owner is gone from its socket; wait until the
+# withdrawn offer stops pasting rather than sleeping a fixed delay before
+# asking the history to paste it back.
+for _ in $(seq 1 50); do
+	[ -z "$(timeout 5 wl-paste --no-newline 2>/dev/null)" ] && break
+	sleep 0.1
+done
 id=$(printf '%s' "$entries" | tr '{' '\n' | grep 'the first thing' |
-	grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
+	grep -o '"id":[0-9]*' | head -1 | cut -d: -f2 || true)
 check "the older entry is still named by an id" yes \
 	"$([ -n "$id" ] && echo yes || echo no)"
 "$viewport" msg --socket "$socket" -t clipboard.paste --id "${id:-0}" >/dev/null 2>&1
@@ -254,17 +265,23 @@ viewport_pid=
 # ---------------------------------------------------------------------------
 echo '{ "tray": false, "clipboard_history": 0 }' >"$workdir/off.json"
 start_viewport "$workdir/off.json" "$workdir/off.log"
-socket=$(grep -o "control socket at .*" "$workdir/off.log" | tail -1 | cut -d' ' -f4-)
-display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' "$workdir/off.log" | head -1 | cut -d= -f2)
+socket=$(grep -o "control socket at .*" "$workdir/off.log" | tail -1 | cut -d' ' -f4- || true)
+display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' "$workdir/off.log" | head -1 | cut -d= -f2 || true)
 export WAYLAND_DISPLAY="$display"
 
 copy_selection 'not remembered'
-sleep 0.5
+# Wait for wl-paste to report the selection with a bounded poll rather than
+# a fixed settle delay, then confirm the history of zero kept nothing.
+pasted=
+for _ in $(seq 1 50); do
+	pasted=$(timeout 5 wl-paste --no-newline 2>/dev/null)
+	[ "$pasted" = 'not remembered' ] && break
+	sleep 0.1
+done
 check "a history of zero keeps nothing" no \
 	"$(case "$(history_json)" in *'not remembered'*) echo yes ;; *) echo no ;; esac)"
 # And the clipboard itself still works, because none of this touches it.
-check "but the clipboard itself is untouched" "not remembered" \
-	"$(timeout 5 wl-paste --no-newline 2>/dev/null)"
+check "but the clipboard itself is untouched" "not remembered" "$pasted"
 stop_wl_copy
 
 if [ "$failures" -ne 0 ]; then

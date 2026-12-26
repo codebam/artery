@@ -108,8 +108,8 @@ function normalizeChord(input) {
 
 /* Whether two chords — either side an event or a string — are the same
  * chord. The comparison every surface that matches a chord by hand should
- * be making (and the one the network passphrase box, the settings field
- * boxes and the lock box make below, through `isKeyChord`): so a binding
+ * be making (and the one the network passphrase box and the lock box make
+ * below, through `isKeyChord`): so a binding
  * written "Shift+Ctrl+x" fires on the same press as one written
  * "Ctrl+Shift+x", whichever way round the user was holding them. */
 function chordsEqual(a, b) {
@@ -148,8 +148,8 @@ function isRepeatKeydown(event) {
  * should take down. Escape at the document level (commands.js) asks this
  * stack which surface is topmost instead of closing the one surface it
  * happens to know about, so a press closes exactly one surface: the last
- * one opened, never the settings panel underneath a picker that opened
- * after it, and never every open surface at once. */
+ * one opened, never a picker underneath another that opened after it, and
+ * never every open surface at once. */
 const keyNavStack = [];
 function keyNavTop() {
   return keyNavStack.length ? keyNavStack[keyNavStack.length - 1] : null;
@@ -236,7 +236,9 @@ function keyNavRows(root) {
     for (const child of el.children ?? []) {
       if (child.hidden) continue;
       if (child.classList?.contains?.(KEY_NAV_ROW)
-        && !child.classList.contains('disabled')) {
+        && !child.classList.contains('disabled')
+        && child.disabled !== true
+        && child.getAttribute?.('aria-disabled') !== 'true') {
         found.push(child);
       }
       walk(child);
@@ -464,8 +466,8 @@ function keyNavTabField(state, backwards) {
   walk(root);
   if (tabbables.length === 0) return;
   const active = typeof document !== 'undefined' ? document.activeElement : null;
-  let i = tabbables.findIndex((el) => el === active || el._focused
-    || el === state.on?.focus);
+  let i = tabbables.findIndex((el) => el === active || el._focused);
+  if (i === -1) i = tabbables.indexOf(state.on?.focus);
   if (i === -1) i = backwards ? 0 : -1;
   const next = tabbables[
     (i + (backwards ? -1 : 1) + tabbables.length) % tabbables.length];
@@ -555,10 +557,17 @@ function keyNavKey(name, e) {
       keyNavRefresh(name);
       return;
     case 'Enter':
-    case ' ':
       e.preventDefault?.();
       keyNavActivate(name);
       return;
+    case ' ': {
+      const field = typeof state.on?.field === 'function'
+        ? state.on.field() : state.on?.field;
+      if (field) return;
+      e.preventDefault?.();
+      keyNavActivate(name);
+      return;
+    }
     case 'Delete':
     case 'Backspace': {
       const remove = state.on?.remove;

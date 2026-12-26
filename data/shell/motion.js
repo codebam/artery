@@ -18,23 +18,22 @@
  *     surface the compositor draws, so its opacity is an IPC message and no
  *     rule here can reach it. See runMotion.
  *
- * GSAP drives them, vendored at data/shell/vendor/gsap.min.js and loaded
- * before every other script. It is used as a tween engine only: no
- * ScrollTrigger, no Flip, no plugins. The FLIP in geometry.js stays hand
- * written because it is a measurement pass the compositor has to be told
- * about, not an effect.
+ * The platform's Web Animations API (`el.animate`) drives them, with the
+ * durations and curves read from shell.css. There is no vendored tween engine
+ * and no plugin. The FLIP in geometry.js stays hand written because it is a
+ * measurement pass the compositor has to be told about, not an effect.
  *
  * Two rules hold everywhere in this file, and breaking either is a compositor
  * bug rather than an ugly animation:
  *
  * **Nothing measured may be transformed.** A window frame, a `.viewport` hole,
- * an overview thumbnail, the strip, and any element handed to setOverlay are
+ * the strip, and any element handed to setOverlay are
  * read back with getBoundingClientRect and sent to the compositor. A transform
  * on one of those — or on any of their ancestors — is not a visual effect, it
  * is a stream of new geometry for every client on the screen, for as long as
  * the animation runs. Where an entrance is wanted on something measured, it
  * fades: opacity moves no rectangle. The same reasoning is written out at
- * `overview-in` and `.screencast-dialog` in shell.css.
+ * `.screencast-dialog` in shell.css.
  *
  * **Nothing repeats forever.** Every frame the shell paints is a composited
  * frame for the whole desktop, so an idling loop — a pulsing dot, a drifting
@@ -44,36 +43,6 @@
  * One of the ordered scripts that make up the shell; see index.html for the
  * load order and shell.md for what the whole is meant to do.
  */
-
-/* Whether the engine actually loaded. A shell whose vendor directory did not
-   get installed should be a desktop without animations, not a desktop that
-   throws on the first notification, so every helper below falls through to the
-   end state when this is false. */
-const motionReady = typeof gsap === 'object' && gsap !== null;
-
-if (motionReady) {
-  gsap.config({
-    /* How long the engine keeps its frame callback scheduled after the last
-       tween ends, in frames. The stock 120 is two seconds of a page asking to
-       be woken up per frame with nothing to draw — cheap in a browser tab,
-       not cheap here, where this page is the desktop and the machine it is on
-       may be doing nothing at all. Twenty is a third of a second, which costs
-       nothing to keep and is long enough that a burst of notifications does
-       not restart the ticker between each one. It wakes itself on the next
-       tween either way. */
-    autoSleep: 20,
-    /* No translateZ. GSAP's default promotes an animating element to its own
-       layer for the duration, which is a reasonable trade in a document and a
-       poor one in a page whose every frame is composited into a desktop
-       alongside real client surfaces. Nothing animated here needs it: these
-       are short fades over a few elements. */
-    force3D: false,
-    /* A target that has gone is not news. The shell animates things that are
-       being taken off the screen, and a notification dismissed twice in a
-       frame is ordinary. */
-    nullTargetWarn: false,
-  });
-}
 
 /* Durations and the curve come from shell.css.
  *
@@ -121,8 +90,9 @@ function motionSeconds(property) {
    are. It used to be a constant duplicating `--ease` in shell.css; the config
    file's `motion.ease` now lands on that property, so a tween left on the old
    constant would move on a different curve from every CSS transition beside
-   it. GSAP accepts a `cubic-bezier(...)` string directly — the old constant
-   was one. Cached like the durations, and cleared by applyMotion. */
+   it. The Web Animations API takes a `cubic-bezier(...)` string directly —
+   the old constant was one. Cached like the durations, and cleared by
+   applyMotion. */
 let motionEaseValue = null;
 
 /* The motion tree, resolved: every leaf with the pace, curve and spring it
@@ -413,12 +383,10 @@ function runMotion(leaf, sample, done) {
     return false;
   }
   if (leaf.spring) {
-    vpdbg('motion', { ms, spring: true });
     runSpring(leaf.spring, sample, done);
     return true;
   }
   const duration = ms / 1000;
-  vpdbg('motion', { ms, spring: false });
   const curve = leafCurve(leaf);
   let started = null;
   let frames = 0;
@@ -428,7 +396,6 @@ function runMotion(leaf, sample, done) {
     sample(easeValue(curve, t));
     if (t < 1 && ++frames < MOTION_FRAME_CAP) requestAnimationFrame(step);
     else {
-      vpdbg('motion-end', { frames, t: Number(t.toFixed(3)), capped: t < 1 });
       if (done) done();
     }
   };
@@ -503,7 +470,63 @@ function springAdvance(state, spring, dt) {
    is geometry.js's, checked at the point of use so that changing the setting
    takes effect without a reload — see the note there. */
 function motionAllowed() {
-  return motionReady && !reducedMotion();
+  return !reducedMotion();
+}
+
+/* ------------------------------------------------------------------------
+ * The platform's animation primitive
+ * --------------------------------------------------------------------- */
+
+/* Native Web Animations API, instead of a vendored tween engine.
+ *
+ * Every helper below checks for `el.animate` before using it: a browser has
+ * it, while the headless Node DOM harness does not, and there an entrance
+ * simply lands at its resting state and an exit calls its completion callback
+ * at once rather than throwing on the first notification. */
+function motionAnimate(el, keyframes, timing, done) {
+  if (!motionAllowed() || !el || typeof el.animate !== 'function') {
+    if (done) done();
+    return null;
+  }
+  const duration = Math.max(0, timing.duration ?? 0);
+  const delay = Math.max(0, timing.delay ?? 0);
+  if (duration === 0 && delay === 0) {
+    if (done) done();
+    return null;
+  }
+  const animation = el.animate(keyframes, {
+    duration,
+    delay,
+    easing: timing.easing,
+    fill: timing.fill ?? 'none',
+  });
+  if (timing.onUpdate && typeof requestAnimationFrame === 'function') {
+    const tick = () => {
+      timing.onUpdate();
+      if (animation.playState === 'running') requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+  if (done) {
+    const settle = () => { done(); };
+    if (animation.finished && typeof animation.finished.then === 'function') {
+      animation.finished.then(settle, settle);
+    } else {
+      animation.onfinish = settle;
+    }
+  }
+  return animation;
+}
+
+/* Stagger offsets, in milliseconds, for a list of items. `fromEdges` deals the
+   delay from both ends toward the centre, the way the bar's modules arrive. */
+function staggerDelays(count, amountMs, fromEdges = false) {
+  if (count <= 1) return [0];
+  const max = fromEdges ? Math.floor((count - 1) / 2) : count - 1;
+  return Array.from({ length: count }, (_, index) => {
+    const rank = fromEdges ? Math.min(index, count - 1 - index) : index;
+    return max > 0 ? (amountMs * rank) / max : 0;
+  });
 }
 
 /* The system setting moving under a running page, re-applied live.
@@ -519,9 +542,8 @@ function motionAllowed() {
    when it lifts. The layout itself is untouched either way; only durations
    move.
 
-   Registered once, at load, on the query this file already asks. Engines
-   without addEventListener on the list get the legacy addListener; an
-   engine with neither simply never re-applies, and reducedMotion() still
+   Registered once, at load, on the query this file already asks. An engine
+   without addEventListener simply never re-applies, and reducedMotion() still
    answers at every use. */
 if (typeof matchMedia === 'function') {
   const reducedMotionQuery = matchMedia('(prefers-reduced-motion: reduce)');
@@ -530,8 +552,6 @@ if (typeof matchMedia === 'function') {
   };
   if (typeof reducedMotionQuery.addEventListener === 'function') {
     reducedMotionQuery.addEventListener('change', onReducedMotionChange);
-  } else if (typeof reducedMotionQuery.addListener === 'function') {
-    reducedMotionQuery.addListener(onReducedMotionChange);
   }
 }
 
@@ -558,7 +578,11 @@ function animateBarIn(output) {
      to reveal. */
   if (!motionAllowed() || !output.barEl) return;
 
-  const slow = layerSeconds();
+  const slowMs = layerSeconds() * 1000;
+  const ease = layerEase();
+  motionAnimate(output.barEl, [{ opacity: 0 }, { opacity: 1 }],
+    { duration: slowMs, easing: ease });
+
   const halves = [output.barEl.querySelector('.bar-left'),
     output.barEl.querySelector('.bar-right')].filter(Boolean);
   /* Only what is on screen. `.module:empty` collapses a status the compositor
@@ -567,32 +591,21 @@ function animateBarIn(output) {
      middle for no reason anyone could see. */
   const items = halves.flatMap((half) => [...half.children]
     .filter((el) => !el.hidden && el.textContent !== ''));
+  /* Four pixels, and not more. Under 'auto' the compositor draws the bar
+     cropped to the strip's own rect, so the part of a module that is still
+     above its resting place is the part that is outside the crop — it is
+     drawn at all only because it is a few pixels at the top of a fade. A
+     longer throw would be a visibly clipped animation.
 
-  const timeline = gsap.timeline();
-  timeline.fromTo(output.barEl, { opacity: 0 }, {
-    opacity: 1, duration: slow, ease: layerEase(), clearProps: 'opacity',
+     `amount` style staggering: the whole sequence takes six tenths of the
+     pace however many modules there are, dealt from the edges inward. */
+  const delays = staggerDelays(items.length, slowMs * 0.6, true);
+  items.forEach((item, index) => {
+    motionAnimate(item,
+      [{ opacity: 0, transform: 'translateY(-4px)' },
+        { opacity: 1, transform: 'translateY(0)' }],
+      { duration: slowMs, delay: delays[index], easing: ease });
   });
-  if (items.length > 0) {
-    /* Four pixels, and not more. Under 'auto' the compositor draws the bar
-       cropped to the strip's own rect, so the part of a module that is still
-       above its resting place is the part that is outside the crop — it is
-       drawn at all only because it is a few pixels at the top of a fade. A
-       longer throw would be a visibly clipped animation. */
-    timeline.fromTo(items, { opacity: 0, y: -4 }, {
-      opacity: 1,
-      y: 0,
-      duration: slow,
-      ease: layerEase(),
-      /* `amount`, not `each`: the whole sequence takes this long however many
-         modules there are, so a bar with the network module showing does not
-         take visibly longer to arrive than one without it. */
-      stagger: { amount: slow * 0.6, from: 'edges' },
-      /* The elements are retained — the bar is built once per output and
-         updated in place — so anything left behind on them is left behind for
-         good. Clearing returns them to the stylesheet's idea of themselves. */
-      clearProps: 'opacity,transform',
-    }, 0);
-  }
 }
 
 /* The binding-mode badge appearing.
@@ -610,17 +623,16 @@ function animateBarIn(output) {
 function animateModeIn(el) {
   if (!motionAllowed()) return;
 
-  gsap.fromTo(el, { opacity: 0, scale: 0.88 }, {
-    opacity: 1,
-    scale: 1,
-    duration: motionSeconds('--anim'),
-    /* A small overshoot. The badge sits inside the bar, and under 'auto' the
-       bar is drawn cropped to its own rect — so the ease is one that settles
-       just past its resting size rather than one that bounces out of the strip
-       it lives in. */
-    ease: 'back.out(1.4)',
-    clearProps: 'opacity,transform',
-  });
+  motionAnimate(el,
+    [{ opacity: 0, transform: 'scale(0.88)' },
+      { opacity: 1, transform: 'scale(1)' }],
+    {
+      duration: motionSeconds('--anim') * 1000,
+      /* A small overshoot. CSS easing has no back.out(), so the curve settles
+         just past its resting size rather than bouncing out of the strip the
+         badge lives in. */
+      easing: 'cubic-bezier(0.34, 1.56, 0.64, 1)',
+    });
 }
 
 /* ------------------------------------------------------------------------
@@ -664,9 +676,22 @@ const NOTIFICATION_BOX = [
   'borderBottomWidth',
 ];
 
-/* The collapsed state, as tween values: every box property at zero. */
+/* The collapsed state, as keyframe values: every box property at zero. */
 function notificationCollapsed() {
-  return Object.fromEntries(NOTIFICATION_BOX.map((key) => [key, 0]));
+  return Object.fromEntries(NOTIFICATION_BOX.map((key) => [key, '0px']));
+}
+
+/* The natural box, measured from the cascade the way the overlay rectangle is:
+   the values a WAAPI tween has to arrive at are whatever the text and the
+   stylesheet made them, never assumed. */
+function notificationBoxValues(el) {
+  const computed = typeof getComputedStyle === 'function'
+    ? getComputedStyle(el) : null;
+  const values = {};
+  for (const key of NOTIFICATION_BOX) {
+    values[key] = computed ? computed[key] : (el.style?.[key] ?? '');
+  }
+  return values;
 }
 
 /* One arriving.
@@ -677,22 +702,15 @@ function notificationCollapsed() {
  * this piece of the shell cropped to exactly that, and a child translated past
  * the container's edge is drawn outside the crop — which is to say not drawn.
  *
- * `from` rather than `fromTo`, because the values it grows *to* are whatever
- * the stylesheet and the text made them: the box is measured, never assumed.
- * See NOTIFICATION_BOX for why the growth is the box and not a fade. */
+ * The box grows from collapsed to its measured size: the box is measured,
+ * never assumed. See NOTIFICATION_BOX for why the growth is the box and not a
+ * fade. The frame loop keeps the overlay rect in step while the card settles. */
 function animateNotificationIn(el) {
   if (!motionAllowed()) return;
 
-  gsap.from(el, {
-    ...notificationCollapsed(),
-    duration: layerSeconds(),
-    ease: layerEase(),
-    clearProps: NOTIFICATION_BOX.join(','),
-    /* The strip grew, and it is growing for the length of the tween. The
-       overlay rect is measured off the container, so it has to be re-measured
-       while the thing inside it is still settling or the compositor spends the
-       entrance drawing a rectangle the size of the stack before this one
-       arrived. */
+  motionAnimate(el, [notificationCollapsed(), notificationBoxValues(el)], {
+    duration: layerSeconds() * 1000,
+    easing: layerEase(),
     onUpdate: reportNotificationRect,
   });
 }
@@ -718,23 +736,25 @@ function animateNotificationOut(el, remove) {
     remove();
   };
 
-  /* One tween, not two. This used to fade and shrink first and collapse the
-     box afterwards, and the fade was the bug the user saw: for the length of
-     it the compositor went on drawing a strip-sized rectangle of shell over
+  /* One animation, not two. This used to fade and shrink first and collapse
+     the box afterwards, and the fade was the bug the user saw: for the length
+     of it the compositor went on drawing a strip-sized rectangle of shell over
      the window while the notification inside it dissolved, so what appeared
      underneath was the wallpaper rather than the window that was really
      there. See NOTIFICATION_BOX.
 
-     Measured, not assumed: the box is whatever the text made it, and the
-     stack above has to travel exactly that far. GSAP reads the current
-     computed values itself, which is why only the destination is named. */
-  gsap.to(el, {
-    ...notificationCollapsed(),
-    duration: layerSeconds('--anim'),
-    ease: layerEase(),
-    onUpdate: reportNotificationRect,
-    onComplete: done,
-  });
+     Measured, not assumed: the natural box is read from the cascade and
+     collapsed to zero, and the stack above travels exactly that far. `forwards`
+     holds the collapsed box for the instant before removal lands. */
+  motionAnimate(el,
+    [notificationBoxValues(el), notificationCollapsed()],
+    {
+      duration: layerSeconds('--anim') * 1000,
+      easing: layerEase(),
+      fill: 'forwards',
+      onUpdate: reportNotificationRect,
+    },
+    done);
 }
 
 /* ------------------------------------------------------------------------
@@ -755,20 +775,19 @@ function animateNotificationOut(el, remove) {
 function animateScreencastIn(dialog, rows) {
   if (!motionAllowed()) return;
 
-  const slow = layerSeconds();
-  const timeline = gsap.timeline();
-  timeline.fromTo(dialog, { opacity: 0 }, {
-    opacity: 1, duration: slow, ease: layerEase(), clearProps: 'opacity',
-  });
+  const slowMs = layerSeconds() * 1000;
+  const ease = layerEase();
+  motionAnimate(dialog, [{ opacity: 0 }, { opacity: 1 }],
+    { duration: slowMs, easing: ease });
   if (rows.length > 0) {
-    timeline.fromTo(rows, { opacity: 0, y: 8 }, {
-      opacity: 1,
-      y: 0,
-      duration: slow,
-      ease: layerEase(),
-      stagger: { amount: slow * 0.8 },
-      clearProps: 'opacity,transform',
-    }, slow * 0.25);
+    const delays = staggerDelays(rows.length, slowMs * 0.8);
+    const base = slowMs * 0.25;
+    rows.forEach((row, index) => {
+      motionAnimate(row,
+        [{ opacity: 0, transform: 'translateY(8px)' },
+          { opacity: 1, transform: 'translateY(0)' }],
+        { duration: slowMs, delay: base + delays[index], easing: ease });
+    });
   }
 }
 

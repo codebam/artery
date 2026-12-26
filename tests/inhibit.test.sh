@@ -14,11 +14,11 @@
 # a test that joined the live one would be fighting whatever screensaver the
 # machine already has.
 #
-#   tests/inhibit.test.sh target/debug/viewport target/debug/examples/inhibit-holder
-set -u
+#   tests/inhibit.test.sh build/artery build/inhibit-holder
+set -uo pipefail
 
-viewport=${1:-target/debug/viewport}
-holder=${2:-target/debug/examples/inhibit-holder}
+viewport=${1:-build/artery}
+holder=${2:-build/inhibit-holder}
 if [ ! -x "$viewport" ]; then
 	echo "missing $viewport — build first" >&2
 	exit 2
@@ -86,20 +86,27 @@ if [ "${VIEWPORT_INHIBIT_TEST_BUS:-}" != yes ]; then
 	exec dbus-run-session --config-file="$bus_config" -- "$0" "$viewport" "$holder"
 fi
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 holder_pid=
+cleaned_up=0
 
 # By PID, and named ones: pattern matching on "viewport" has killed a live
 # session more than once and this runs on the same machine as one.
 cleanup() {
-	[ -n "$holder_pid" ] && kill "$holder_pid" 2>/dev/null
-	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
-	[ -n "$holder_pid" ] && wait "$holder_pid" 2>/dev/null
-	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
+	[ "$cleaned_up" = 1 ] && return 0
+	cleaned_up=1
+	if [ -n "$holder_pid" ]; then
+		kill "$holder_pid" 2>/dev/null
+		wait "$holder_pid" 2>/dev/null
+	fi
+	if [ -n "$viewport_pid" ]; then
+		kill "$viewport_pid" 2>/dev/null
+		wait "$viewport_pid" 2>/dev/null
+	fi
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {

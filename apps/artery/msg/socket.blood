@@ -28,7 +28,11 @@ pub fn validate_socket(path: str) -> Result<(), str> needs { artery.sys.ArterySy
         return .Err("owned by uid ${uid_buf[0]}, not uid $euid")
     }
     if rc == 4 {
-        return .Err("mode ${mode_buf[0]}, not 0600")
+        let m = mode_buf[0]
+        let d1 = (m / 64) % 8
+        let d2 = (m / 8) % 8
+        let d3 = m % 8
+        return .Err("mode 0${d1}${d2}${d3}, not 0600")
     }
     .Err("cannot stat socket $path (errno ${0 - rc})")
 }
@@ -40,28 +44,45 @@ pub fn newest_socket(runtime_dir: str) -> Option<str> needs { std.sys.Fs, artery
     }
     let best_path: Option<str> = .None
     let best_mtime: i64 = -1
+    let best_is_artery = false
     for i in 0..entries.len() {
         let name = entries[i].name
-        let prefix_ok = name.starts_with("artery-") || name.starts_with("viewport-")
-        if !prefix_ok || !name.ends_with(".sock") {
+        let is_artery = name.starts_with("artery-")
+        if !is_artery && !name.starts_with("viewport-") {
+            continue
+        }
+        if !name.ends_with(".sock") {
             continue
         }
         let full = std.path.join(runtime_dir, name)
         if validate_socket(full) is .Err(_) {
             continue
         }
-        // Prefer artery-* on ties by bumping mtime key conceptually via lexicographic fallback.
-        let mtime = try { std.sys.Fs.stat(full)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        let mtime = try { std.sys.Fs.stat(full)?.modified.ns } catch { std.sys.IoError { .. } => continue }
         let better = match best_path {
             .None => true
-            .Some(prev) => mtime > best_mtime || (mtime == best_mtime && full.contains("/artery-") && !prev.contains("/artery-"))
+            .Some(_) => mtime > best_mtime || (mtime == best_mtime && is_artery && !best_is_artery)
         }
         if better {
             best_path = .Some(full)
             best_mtime = mtime
+            best_is_artery = is_artery
         }
     }
     best_path
+}
+
+/// True when `disp` is a safe single-component Wayland display name (no path traversal or NUL).
+fn is_safe_display_name(disp: str) -> bool {
+    if disp.is_empty() || disp.contains("/") || disp.contains("..") {
+        return false
+    }
+    for i in 0..disp.len() {
+        if disp.byte(i) == 0u8 {
+            return false
+        }
+    }
+    true
 }
 
 /// Resolve the control socket path in precedence order:
@@ -70,7 +91,8 @@ pub fn newest_socket(runtime_dir: str) -> Option<str> needs { std.sys.Fs, artery
 /// 3. `$XDG_RUNTIME_DIR/artery-$WAYLAND_DISPLAY.sock`
 /// 4. `$XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock`
 /// 5. Newest private 0600 `{artery,viewport}-*.sock` in `$XDG_RUNTIME_DIR`
-/// No `/tmp` fallback.
+/// Refuses invalid `WAYLAND_DISPLAY` names and never falls back to step 5 when an explicit
+/// `WAYLAND_DISPLAY` socket exists but fails `validate_socket`. No `/tmp` fallback.
 pub fn discover() -> Result<Discovered, str> needs { std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
     if std.sys.Env.var("ARTERY_SOCKET") is .Some(p) {
         if !p.is_empty() {
@@ -95,6 +117,9 @@ pub fn discover() -> Result<Discovered, str> needs { std.sys.Env, std.sys.Fs, ar
     let display_refusal: Option<str> = .None
     if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(disp) {
         if !disp.is_empty() {
+            if !is_safe_display_name(disp) {
+                return .Err("invalid WAYLAND_DISPLAY ($disp): must not contain '/', '..' or NUL; pass --socket")
+            }
             let artery_path = std.path.join(runtime, "artery-$disp.sock")
             if validate_socket(artery_path) is .Ok(_) {
                 return .Ok(.Named(artery_path))
@@ -114,11 +139,11 @@ pub fn discover() -> Result<Discovered, str> needs { std.sys.Env, std.sys.Fs, ar
             }
         }
     }
-    if newest_socket(runtime) is .Some(path) {
-        return .Ok(.Newest(path))
-    }
     if display_refusal is .Some(refusal) {
         return .Err("no compositor found in $runtime ($refusal); pass --socket")
+    }
+    if newest_socket(runtime) is .Some(path) {
+        return .Ok(.Newest(path))
     }
     .Err("no compositor found: no private 0600 artery-*.sock or viewport-*.sock in $runtime; pass --socket")
 }

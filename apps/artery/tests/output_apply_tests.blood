@@ -1,0 +1,137 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.tests
+
+test "apply/output: test_add mHz refresh and collision-free names after remove" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"width\":1280,\"height\":720,\"refresh\":120000}")
+        assert state.outputs.list.len() == 2
+        assert state.outputs.list[1].refresh_mhz == 120000u32
+        assert state.outputs.list[1].name == "HEADLESS-2"
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_remove\",\"name\":\"HEADLESS-2\"}")
+        assert state.outputs.list.len() == 1
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\"}")
+        assert state.outputs.list.len() == 2
+        assert state.outputs.list[1].refresh_mhz == 60000u32
+        assert state.outputs.list[1].name != state.outputs.list[0].name
+        let n0 = state.outputs.list[0].name.clone()
+        let n1 = state.outputs.list[1].name.clone()
+        assert state.outputs.find_index(n0) is .Some(_)
+        assert state.outputs.find_index(n1) is .Some(_)
+    }
+}
+
+test "apply/output: test_remove clears mirror references and keeps active primary output" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\"}")
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\"}")
+        assert state.outputs.list[1].mirror_of == .Some("HEADLESS-1")
+        let _ = take_client_lines(mut state, shell)
+
+        // Remove the active/primary target that DP-2 mirrors.
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_remove\",\"name\":\"HEADLESS-1\"}")
+        assert state.outputs.list.len() == 1
+        assert state.outputs.list[0].mirror_of is .None
+        assert state.outputs.list[0].active
+        assert state.outputs.list[0].primary
+        assert state.outputs.active_name() == .Some("DP-2")
+    }
+}
+
+test "apply/output: configure treats mode.refresh as mHz and rejects overflow" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mode\":{\"refresh\":143998}}")
+        assert state.outputs.list[0].refresh_mhz == 143998u32
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mode\":{\"refresh\":5000000000}}")
+        assert state.outputs.list[0].refresh_mhz == 143998u32
+    }
+}
+
+test "apply/output: configure rejects missing name and invalid values atomically" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"scale\":2.0}")
+        let missing_name_err = take_client_lines(mut state, shell)
+        assert missing_name_err.len() == 1
+        assert missing_name_err[0].contains("\"error\"")
+        assert missing_name_err[0].contains("output.configure")
+        assert state.outputs.list[0].scale == 1.0
+        assert state.outputs.provisional.is_empty()
+
+        // Invalid non-positive scale: nothing may apply and no revert timer is armed.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"scale\":-1.0,\"x\":123}")
+        let bad_scale_err = take_client_lines(mut state, shell)
+        assert bad_scale_err.len() == 1
+        assert bad_scale_err[0].contains("\"error\"")
+        assert state.outputs.list[0].scale == 1.0
+        assert state.outputs.list[0].x == 0
+        assert state.outputs.provisional.is_empty()
+
+        // Non-finite JSON number (1e999 overflows f64) never sets scale.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"scale\":1e999}")
+        let _ = take_client_lines(mut state, shell)
+        assert state.outputs.list[0].scale == 1.0
+        let _ = state.outputs.confirm("")
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"transform\":\"sideways\"}")
+        let tr_err = take_client_lines(mut state, shell)
+        assert tr_err.len() == 1
+        assert tr_err[0].contains("\"error\"")
+        assert state.outputs.list[0].transform == "normal"
+        assert state.outputs.provisional.is_empty()
+
+        // Valid transform still applies.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"transform\":\"flipped-90\"}")
+        assert state.outputs.list[0].transform == "flipped-90"
+    }
+}
+
+test "apply/output: configure rejects self mirror unknown mirror and mirror cycles" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mirror\":\"HEADLESS-1\"}")
+        assert state.outputs.list[0].mirror_of is .None
+        assert state.outputs.provisional.is_empty()
+        assert take_client_lines(mut state, shell).len() == 1
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mirror\":\"NOPE-9\"}")
+        assert state.outputs.list[0].mirror_of is .None
+        assert state.outputs.provisional.is_empty()
+        assert take_client_lines(mut state, shell).len() == 1
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\"}")
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\"}")
+        assert state.outputs.list[1].mirror_of == .Some("HEADLESS-1")
+        let _ = take_client_lines(mut state, shell)
+
+        // Cycle: HEADLESS-1 -> DP-2 -> HEADLESS-1.
+        let _ = state.outputs.confirm("")
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mirror\":\"DP-2\"}")
+        assert state.outputs.list[0].mirror_of is .None
+        assert state.outputs.provisional.is_empty()
+        assert take_client_lines(mut state, shell).len() == 1
+
+        // Clearing mirror with empty string is allowed.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"\"}")
+        assert state.outputs.list[1].mirror_of is .None
+    }
+}

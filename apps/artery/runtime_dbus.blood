@@ -218,6 +218,120 @@ pub fn DbusRuntimeState.new() -> DbusRuntimeState {
     DbusRuntimeState {}
 }
 
+/// True when the global idle-inhibit hold table is at `MAX_INHIBIT_HOLDS`.
+pub fn inhibit_hold_cap_reached(d: DbusRuntimeState) -> bool {
+    d.inhibit_holds.len() >= MAX_INHIBIT_HOLDS
+}
+
+/// True when portal/ScreenSaver inhibit flags request idle inhibition (bit 3 = `INHIBIT_IDLE_FLAG`).
+pub fn inhibit_flags_request_idle(flags: u32) -> bool {
+    (flags & INHIBIT_IDLE_FLAG) != 0u32
+}
+
+/// Allocate the next non-zero inhibit cookie, wrapping past `u32::MAX` back to 1.
+pub fn allocate_inhibit_cookie(mut d: DbusRuntimeState) -> u32 {
+    let cookie = d.next_inhibit_cookie
+    d.next_inhibit_cookie = cookie.wrapping_add(1u32)
+    if d.next_inhibit_cookie == 0u32 { d.next_inhibit_cookie = 1u32 }
+    cookie
+}
+
+/// Store an inhibit hold when below `MAX_INHIBIT_HOLDS` and register its idle inhibitor.
+pub fn store_inhibit_hold(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    cookie: u32,
+    owner: str,
+    app: str,
+    reason: str,
+    req_path: str,
+) -> bool {
+    if inhibit_hold_cap_reached(d) { return false }
+    d.inhibit_holds.push(InhibitHold {
+        cookie,
+        owner: owner.clone(),
+        app: app.clone(),
+        reason: reason.clone(),
+        req_path: req_path.clone(),
+    })
+    state.input.idle.add_inhibitor(cookie.to_u64())
+    true
+}
+
+/// Portal Inhibit flow: reject at cap before allocating a cookie; returns the new cookie.
+pub fn try_add_portal_inhibit(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    owner: str,
+    app: str,
+    reason: str,
+    req_path: str,
+) -> Option<u32> {
+    if inhibit_hold_cap_reached(d) { return .None }
+    let cookie = allocate_inhibit_cookie(mut d)
+    let _ = store_inhibit_hold(mut d, mut state, cookie, owner, app, reason, req_path)
+    .Some(cookie)
+}
+
+/// ScreenSaver Inhibit flow: always advances the cookie; returns (cookie, stored).
+pub fn add_screensaver_inhibit(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    owner: str,
+    app: str,
+    reason: str,
+) -> (u32, bool) {
+    let cookie = allocate_inhibit_cookie(mut d)
+    let stored = store_inhibit_hold(mut d, mut state, cookie, owner, app, reason, "")
+    (cookie, stored)
+}
+
+/// Release an inhibit hold owned by `owner` with matching `cookie`; returns true if removed.
+pub fn release_inhibit_by_cookie(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    cookie: u32,
+    owner: str,
+) -> bool {
+    let keep: Vec<InhibitHold> = []
+    let removed = false
+    for i in 0..d.inhibit_holds.len() {
+        let h = d.inhibit_holds[i]
+        if h.cookie == cookie && h.owner == owner {
+            state.input.idle.remove_inhibitor(cookie.to_u64())
+            removed = true
+        } else {
+            keep.push(h.clone())
+        }
+    }
+    d.inhibit_holds = keep
+    removed
+}
+
+/// Release inhibit holds matching a portal Request.Close `req_path`; returns removed count.
+pub fn release_inhibits_by_req_path(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    req_path: str,
+    sender: str,
+    is_fe: bool,
+) -> u64 {
+    let keep: Vec<InhibitHold> = []
+    let removed: u64 = 0u64
+    for i in 0..d.inhibit_holds.len() {
+        let h = d.inhibit_holds[i]
+        let owned = (!h.owner.is_empty() && h.owner == sender) || is_fe
+        if !h.req_path.is_empty() && h.req_path == req_path && owned {
+            state.input.idle.remove_inhibitor(h.cookie.to_u64())
+            removed += 1u64
+        } else {
+            keep.push(h.clone())
+        }
+    }
+    d.inhibit_holds = keep
+    removed
+}
+
 // ---------------------------------------------------------------------------
 // Generic helpers & JSON wire types
 // ---------------------------------------------------------------------------
@@ -409,11 +523,11 @@ priv struct BluetoothUpdateMsg {
 }
 
 @derive(std.Json)
-priv struct ApprovedShortcutWire {
-    id: str = ""
-    description: str = ""
+pub struct ApprovedShortcutWire {
+    pub id: str = ""
+    pub description: str = ""
     @std.Json(alias: "trigger")
-    chord: str = ""
+    pub chord: str = ""
 }
 
 @derive(std.Json)
@@ -455,12 +569,12 @@ priv fn send_ipc_error(mut state: artery.state.ArteryState, client_id: u64, cont
     state.ipc.send_to(client_id, std.json.encode(IpcErrorMsg { context: context.clone(), message: message.clone() }))
 }
 
-priv fn raw_id_u64(raw: str) -> Option<u64> {
+pub fn raw_id_u64(raw: str) -> Option<u64> {
     if raw.is_empty() { return .None }
     try { .Some(std.json.decode<u64>(raw)?) } catch { std.json.Bad { .. } => .None }
 }
 
-priv fn raw_id_str_opt(raw: str) -> Option<str> {
+pub fn raw_id_str_opt(raw: str) -> Option<str> {
     if raw.is_empty() { return .None }
     try { .Some(std.json.decode<str>(raw)?) } catch { std.json.Bad { .. } => .None }
 }
@@ -717,9 +831,15 @@ priv fn effective_appearance(rt: artery.runtime.ArteryRuntime) -> artery.service
     }
 }
 
-priv fn sync_portal_live_flags(mut rt: artery.runtime.ArteryRuntime, state: artery.state.ArteryState) {
+/// True when either the built-in power/lockscreen path or ext_session_lock_v1 holds a lock.
+/// Consent overrides (VIEWPORT_UNSAFE_NO_CONSENT) must never bypass this.
+priv fn is_locked_any(rt: artery.runtime.ArteryRuntime, state: artery.state.ArteryState) -> bool {
+    state.lock_power.locked || rt.handlers.session_lock.locked
+}
+
+pub fn sync_portal_live_flags(mut rt: artery.runtime.ArteryRuntime, state: artery.state.ArteryState) {
     let live = rt.shell_surface_id != 0u64 || rt.dbus_state.unsafe_no_consent
-    let locked_any = state.lock_power.locked || rt.handlers.session_lock.locked
+    let locked_any = is_locked_any(rt, state)
     rt.dbus_state.rd_portal.shell_live = live
     rt.dbus_state.rd_portal.set_locked(locked_any)
     rt.dbus_state.shortcuts_portal.shell_live = live
@@ -731,7 +851,7 @@ priv fn sync_portal_live_and_lock(
     state: artery.state.ArteryState,
 ) needs { vein.backend.VeinBackendSys } {
     sync_portal_live_flags(mut rt, state)
-    set_portals_locked(mut rt.dbus_state, state.lock_power.locked || rt.handlers.session_lock.locked)
+    set_portals_locked(mut rt.dbus_state, is_locked_any(rt, state))
 }
 
 pub fn rd_devices_to_ei_caps(devices: u32) -> u32 {
@@ -792,16 +912,23 @@ pub fn ei_fds(d: DbusRuntimeState) -> Vec<i32> {
 }
 
 /// Poll all active sender and receiver `EiServer`s, draining inbound RemoteDesktop events.
-pub fn poll_ei_servers(mut d: DbusRuntimeState, now_ms: u64) needs { vein.backend.VeinBackendSys } {
+pub fn poll_ei_servers(mut d: DbusRuntimeState, now_ms: u64) needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     let _ = now_ms
     let senders = std.mem.take(mut d.ei_senders)
     let keep_senders: Vec<EiSessionSlot> = []
     for slot in move senders {
         let srv = move slot.server
         let spath = slot.session_path.clone()
+        let srv_fd = srv.server_fd
         let prc = srv.poll_inbound()
-        let _frc = srv.flush_outbound()
-        let disconnected = prc < 0i32
+        let frc = srv.flush_outbound()
+        // vein_seat_fd_read/write return 0 for EAGAIN/EWOULDBLOCK (idle, not EOF) and -errno
+        // (-EPIPE on clean peer EOF, or another negative errno on socket failure). A negative
+        // server_fd means the slot is already closed. Treat any negative I/O status as disconnect.
+        let disconnected = srv_fd < 0i32 || prc < 0i32 || frc < 0i32
+        if disconnected {
+            artery.sys.log_err("remote desktop: closing EIS sender $spath (fd=$srv_fd read=$prc write=$frc)")
+        }
         let evs = srv.take_events()
         for ev in evs {
             match ev {
@@ -849,9 +976,13 @@ pub fn poll_ei_servers(mut d: DbusRuntimeState, now_ms: u64) needs { vein.backen
     for slot in move receivers {
         let srv = move slot.server
         let spath = slot.session_path.clone()
+        let srv_fd = srv.server_fd
         let prc = srv.poll_inbound()
-        let _frc = srv.flush_outbound()
-        let disconnected = prc < 0i32
+        let frc = srv.flush_outbound()
+        let disconnected = srv_fd < 0i32 || prc < 0i32 || frc < 0i32
+        if disconnected {
+            artery.sys.log_err("input capture: closing EIS receiver $spath (fd=$srv_fd read=$prc write=$frc)")
+        }
         let evs = srv.take_events()
         for ev in evs {
             if ev is .Disconnected {
@@ -940,7 +1071,7 @@ priv fn close_ei_receiver_for(mut d: DbusRuntimeState, sess_path: str) needs { v
 }
 
 /// Notify Clipboard portal sessions that the local desktop took selection ownership.
-pub fn notify_local_selection_changed(mut d: DbusRuntimeState, mimes: Vec<str>) {
+pub fn notify_local_selection_changed(mut d: DbusRuntimeState, mimes: Vec<str>) needs { artery.sys.ArterySys } {
     d.pending_remote_clip_mimes = []
     d.pending_remote_clip_bytes = []
     d.pending_remote_clip_ready = false
@@ -1052,34 +1183,79 @@ pub fn check_input_capture_pointer_motion(
     dx: f64,
     dy: f64,
     time_usec: u64,
-) -> bool needs { vein.backend.VeinBackendSys } {
+) -> bool needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     if d.input_capture.active is .Some(active) {
         let sess_path = active.session_handle.clone()
+        let found = false
         for i in 0..d.ei_receivers.len() {
-            if d.ei_receivers[i].session_path == sess_path {
+            if d.ei_receivers[i].session_path == sess_path && d.ei_receivers[i].server.server_fd >= 0i32 {
                 d.ei_receivers[i].server.send_pointer_motion(dx, dy)
                 d.ei_receivers[i].server.send_device_frame(time_usec)
-                let _ = d.ei_receivers[i].server.flush_outbound()
+                let frc = d.ei_receivers[i].server.flush_outbound()
+                if frc < 0i32 {
+                    artery.sys.log_err("input capture: motion flush failed for $sess_path ($frc)")
+                }
+                found = true
                 break
             }
         }
         d.last_pointer_x = x
         d.last_pointer_y = y
         d.has_last_pointer = true
-        return true
+        if found {
+            return true
+        }
+        // Never suppress the local cursor for an active capture whose receiver EIS is gone.
+        artery.sys.log_err("input capture: active session $sess_path lost its receiver EIS slot; releasing")
+        if d.input_capture.disable_session(sess_path) is .Some(deact) {
+            d.pending_ic_signals.push(QueuedPortalSignal {
+                path: artery.services.PORTAL_OBJECT_PATH,
+                iface: artery.services.INPUT_CAPTURE_IFACE,
+                member: "Deactivated",
+                body: artery.services.encode_capture_deactivated(deact),
+            })
+        }
+        d.pending_ic_signals.push(QueuedPortalSignal {
+            path: artery.services.PORTAL_OBJECT_PATH,
+            iface: artery.services.INPUT_CAPTURE_IFACE,
+            member: "Disabled",
+            body: artery.services.encode_capture_disabled(sess_path),
+        })
+        return false
     }
     if d.has_last_pointer {
         if d.input_capture.check_pointer_crossing(d.last_pointer_x, d.last_pointer_y, x, y) is .Some(ev) {
             let sess_path = ev.session_handle.clone()
             let aid = ev.activation_id
+            let found = false
             for i in 0..d.ei_receivers.len() {
-                if d.ei_receivers[i].session_path == sess_path {
+                if d.ei_receivers[i].session_path == sess_path && d.ei_receivers[i].server.server_fd >= 0i32 {
                     d.ei_receivers[i].server.send_start_emulating(aid)
                     d.ei_receivers[i].server.send_pointer_motion(dx, dy)
                     d.ei_receivers[i].server.send_device_frame(time_usec)
-                    let _ = d.ei_receivers[i].server.flush_outbound()
+                    let frc = d.ei_receivers[i].server.flush_outbound()
+                    if frc < 0i32 {
+                        artery.sys.log_err("input capture: activation flush failed for $sess_path ($frc)")
+                    }
+                    found = true
                     break
                 }
+            }
+            d.last_pointer_x = x
+            d.last_pointer_y = y
+            d.has_last_pointer = true
+            if !found {
+                // check_pointer_crossing already set input_capture.active; roll it back and do
+                // not emit Activated or suppress the local cursor without a live receiver EIS slot.
+                artery.sys.log_err("input capture: refusing activation for $sess_path without live receiver EIS slot")
+                let _ = d.input_capture.disable_session(sess_path)
+                d.pending_ic_signals.push(QueuedPortalSignal {
+                    path: artery.services.PORTAL_OBJECT_PATH,
+                    iface: artery.services.INPUT_CAPTURE_IFACE,
+                    member: "Disabled",
+                    body: artery.services.encode_capture_disabled(sess_path),
+                })
+                return false
             }
             d.pending_ic_signals.push(QueuedPortalSignal {
                 path: artery.services.PORTAL_OBJECT_PATH,
@@ -1087,8 +1263,6 @@ pub fn check_input_capture_pointer_motion(
                 member: "Activated",
                 body: artery.services.encode_capture_activated(ev),
             })
-            d.last_pointer_x = x
-            d.last_pointer_y = y
             return true
         }
     }
@@ -1556,19 +1730,7 @@ pub fn poll_dbus(
         }
     }
 
-    // Snapshot writing pipe read FDs before reaping expired clipboard transfers so none leak.
-    let before_fds: Vec<(u32, i32)> = []
-    rt.dbus_state.clipboard_portal.writing.for_each { serial, tr =>
-        if tr.read_fd >= 0i32 {
-            before_fds.push((serial, tr.read_fd))
-        }
-    }
     let expired_clip = rt.dbus_state.clipboard_portal.reap_expired_transfers(now_ms)
-    for pair in before_fds {
-        if !rt.dbus_state.clipboard_portal.writing.contains(pair.0) {
-            let _ = artery.sys.ArterySys.fd_close(pair.1)
-        }
-    }
     for gone in expired_clip {
         rt.dbus_state.pending_owner_signals.push(artery.services.ClipboardOwnerSignal {
             session_handle: gone.clone(),
@@ -1889,21 +2051,10 @@ priv fn handle_method_call(
                     let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
                 }
             }
-            if rt.dbus_state.inhibit_holds.len() < MAX_INHIBIT_HOLDS {
-                let cookie = rt.dbus_state.next_inhibit_cookie
-                rt.dbus_state.next_inhibit_cookie = cookie.wrapping_add(1u32)
-                if rt.dbus_state.next_inhibit_cookie == 0u32 { rt.dbus_state.next_inhibit_cookie = 1u32 }
-                let safe_app = artery.services.truncate_utf8(app_id, 256u64)
-                let safe_reason = artery.services.truncate_utf8(reason, 256u64)
-                rt.dbus_state.inhibit_holds.push(InhibitHold {
-                    cookie,
-                    owner: msg.sender.clone(),
-                    app: safe_app.clone(),
-                    reason: safe_reason.clone(),
-                    req_path: req_path.clone(),
-                })
-                state.input.idle.add_inhibitor(cookie.to_u64())
-                if (flags & INHIBIT_IDLE_FLAG) != 0u32 {
+            let safe_app = artery.services.truncate_utf8(app_id, 256u64)
+            let safe_reason = artery.services.truncate_utf8(reason, 256u64)
+            if try_add_portal_inhibit(mut rt.dbus_state, mut state, msg.sender, safe_app, safe_reason, req_path) is .Some(_) {
+                if inhibit_flags_request_idle(flags) {
                     artery.sys.log_err("inhibit: $safe_app is holding the screen awake ($safe_reason)")
                 }
             }
@@ -1934,6 +2085,18 @@ priv fn handle_method_call(
     reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method")
 }
 
+priv fn portal_owner_matches(owner: str, sender: str, is_fe: bool) -> bool {
+    (!owner.is_empty() && owner == sender) || is_fe
+}
+
+priv fn screencast_pw_session_allowed(sess_path: str, in_cast: bool, in_rd: bool) -> bool {
+    !sess_path.is_empty() && (in_cast || in_rd)
+}
+
+priv fn clipboard_session_close_allowed(in_clipboard: bool, verified_owner: bool, is_fe: bool) -> bool {
+    !in_clipboard || verified_owner || is_fe
+}
+
 priv fn handle_portal_session_close(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -1945,29 +2108,48 @@ priv fn handle_portal_session_close(
     let is_fe = is_authorized_portal_frontend(mut rt, dc, msg.sender)
 
     // Verify ownership across whichever portal owns sess_path before mutating anything.
+    let verified_owner = false
     if rt.dbus_state.cast_sessions.get_view(sess_path) is .Some(cs) {
-        if !cs.owner.is_empty() && cs.owner != msg.sender && !is_fe {
+        if !portal_owner_matches(cs.owner, msg.sender, is_fe) {
             reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "caller does not own session")
             return
+        }
+        if !cs.owner.is_empty() && cs.owner == msg.sender {
+            verified_owner = true
         }
     }
     if rt.dbus_state.rd_portal.sessions.get_view(sess_path) is .Some(rs) {
-        if !rs.owner.is_empty() && rs.owner != msg.sender && !is_fe {
+        if !portal_owner_matches(rs.owner, msg.sender, is_fe) {
             reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "caller does not own session")
             return
+        }
+        if !rs.owner.is_empty() && rs.owner == msg.sender {
+            verified_owner = true
         }
     }
     if rt.dbus_state.shortcuts_portal.sessions.get_view(sess_path) is .Some(ss) {
-        if !ss.owner.is_empty() && ss.owner != msg.sender && !is_fe {
+        if !portal_owner_matches(ss.owner, msg.sender, is_fe) {
             reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "caller does not own session")
             return
+        }
+        if !ss.owner.is_empty() && ss.owner == msg.sender {
+            verified_owner = true
         }
     }
     if rt.dbus_state.input_capture.sessions.get_view(sess_path) is .Some(ics) {
-        if !ics.owner.is_empty() && ics.owner != msg.sender && !is_fe {
+        if !portal_owner_matches(ics.owner, msg.sender, is_fe) {
             reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "caller does not own session")
             return
         }
+        if !ics.owner.is_empty() && ics.owner == msg.sender {
+            verified_owner = true
+        }
+    }
+    // ClipboardSessionEntry has no owner field yet: a clipboard-only session can only be
+    // closed by the frontend unless another portal verified this caller as session owner.
+    if !clipboard_session_close_allowed(rt.dbus_state.clipboard_portal.sessions.contains_str(sess_path), verified_owner, is_fe) {
+        reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "caller does not own clipboard session")
+        return
     }
 
     // ScreenCast stream cleanup.
@@ -2025,9 +2207,9 @@ priv fn handle_portal_session_close(
     }
     close_ei_receiver_for(mut rt.dbus_state, sess_path)
 
-    // Cancel pending ScreenCast pick for this session.
+    // Cancel pending ScreenCast pick for this session (only when owned by the caller or frontend).
     if rt.dbus_state.pending_pick is .Some(pk) {
-        if pk.sess_path == sess_path {
+        if pk.sess_path == sess_path && portal_owner_matches(pk.sender, msg.sender, is_fe) {
             let pid = pk.id
             let psender = pk.sender.clone()
             let pserial = pk.serial
@@ -2037,8 +2219,8 @@ priv fn handle_portal_session_close(
         }
     }
 
-    // Cancel any pending consent dialog for this session.
-    cancel_consent_picks_for_session(mut rt, mut state, dc, sess_path, artery.services.PORTAL_RESPONSE_FAILED)
+    // Cancel any pending consent dialog for this session owned by the caller or frontend.
+    cancel_consent_picks_for_session(mut rt, mut state, dc, sess_path, msg.sender, is_fe, artery.services.PORTAL_RESPONSE_FAILED)
 
     if closed_any && rt.dbus_state.pw_streams.is_empty() {
         state.ipc.broadcast("{\"type\":\"screencast.active\",\"active\":false}", false)
@@ -2056,21 +2238,11 @@ priv fn handle_portal_request_close(
     let is_fe = is_authorized_portal_frontend(mut rt, dc, msg.sender)
 
     // 1. Release Inhibit hold matching req_path.
-    let keep_holds: Vec<InhibitHold> = []
-    for i in 0..rt.dbus_state.inhibit_holds.len() {
-        let h = rt.dbus_state.inhibit_holds[i]
-        let owned = h.owner.is_empty() || h.owner == msg.sender || is_fe
-        if !h.req_path.is_empty() && h.req_path == rpath && owned {
-            state.input.idle.remove_inhibitor(h.cookie.to_u64())
-        } else {
-            keep_holds.push(h.clone())
-        }
-    }
-    rt.dbus_state.inhibit_holds = keep_holds
+    let _ = release_inhibits_by_req_path(mut rt.dbus_state, mut state, rpath, msg.sender, is_fe)
 
-    // 2. Cancel pending ScreenCast pick matching req_path.
+    // 2. Cancel pending ScreenCast pick matching req_path (only when owned by caller or frontend).
     if rt.dbus_state.pending_pick is .Some(pk) {
-        if pk.req_path == rpath {
+        if pk.req_path == rpath && portal_owner_matches(pk.sender, msg.sender, is_fe) {
             let pid = pk.id
             let psender = pk.sender.clone()
             let pserial = pk.serial
@@ -2084,7 +2256,7 @@ priv fn handle_portal_request_close(
     let keep_c: Vec<PendingConsentPick> = []
     let old_c = std.mem.take(mut rt.dbus_state.pending_consent_picks)
     for pk in move old_c {
-        if pk.req_path == rpath {
+        if pk.req_path == rpath && portal_owner_matches(pk.sender, msg.sender, is_fe) {
             let pid = pk.id
             match pk.kind {
                 .GlobalShortcuts => {
@@ -2115,12 +2287,14 @@ priv fn cancel_consent_picks_for_session(
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
     sess_path: str,
+    owner_sender: str,
+    is_fe: bool,
     code: u32,
 ) needs { artery_dbus.ArteryDbusSys, std.mem.Arena } {
     let keep_c: Vec<PendingConsentPick> = []
     let old_c = std.mem.take(mut rt.dbus_state.pending_consent_picks)
     for pk in move old_c {
-        if pk.sess_path == sess_path {
+        if pk.sess_path == sess_path && portal_owner_matches(pk.sender, owner_sender, is_fe) {
             let pid = pk.id
             if pk.kind is .GlobalShortcuts {
                 state.ipc.broadcast("{\"type\":\"shortcuts.pick.done\",\"id\":$pid}", false)
@@ -2460,18 +2634,8 @@ priv fn handle_screensaver_call(
         let d = artery_dbus.TlvDecoder.new(msg.body.clone())
         let app = try { d.read_str()? } catch { std.Malformed { .. } => "unknown" }
         let reason = tlv_read_str(mut d) ?? ""
-        let cookie = rt.dbus_state.next_inhibit_cookie
-        rt.dbus_state.next_inhibit_cookie = cookie.wrapping_add(1u32)
-        if rt.dbus_state.next_inhibit_cookie == 0u32 { rt.dbus_state.next_inhibit_cookie = 1u32 }
-        if rt.dbus_state.inhibit_holds.len() < MAX_INHIBIT_HOLDS {
-            rt.dbus_state.inhibit_holds.push(InhibitHold {
-                cookie,
-                owner: msg.sender.clone(),
-                app: app.clone(),
-                reason: reason.clone(),
-                req_path: "",
-            })
-            state.input.idle.add_inhibitor(cookie.to_u64())
+        let (cookie, stored) = add_screensaver_inhibit(mut rt.dbus_state, mut state, msg.sender, app, reason)
+        if stored {
             artery.sys.log_err("$app is holding the screen awake ($reason)")
         }
         let r = artery_dbus.TlvEncoder.new()
@@ -2482,16 +2646,7 @@ priv fn handle_screensaver_call(
     if msg.member == "UnInhibit" {
         let d = artery_dbus.TlvDecoder.new(msg.body.clone())
         let cookie = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
-        let keep: Vec<InhibitHold> = []
-        for i in 0..rt.dbus_state.inhibit_holds.len() {
-            let h = rt.dbus_state.inhibit_holds[i]
-            if h.cookie == cookie && h.owner == msg.sender {
-                state.input.idle.remove_inhibitor(cookie.to_u64())
-            } else {
-                keep.push(h.clone())
-            }
-        }
-        rt.dbus_state.inhibit_holds = keep
+        let _ = release_inhibit_by_cookie(mut rt.dbus_state, mut state, cookie, msg.sender)
         reply_empty(dc, msg)
         return
     }
@@ -3211,7 +3366,7 @@ priv fn push_streams_entry(mut results: artery_dbus.TlvEncoder, pw_node: u32, sr
     results.push_dict_entry(k_streams, v_streams)
 }
 
-priv fn encode_shortcuts_variant_entry(mut results: artery_dbus.TlvEncoder, shortcuts: [artery.services.GrantedShortcut]) {
+pub fn encode_shortcuts_variant_entry(mut results: artery_dbus.TlvEncoder, shortcuts: [artery.services.GrantedShortcut]) {
     let arr_inner = artery_dbus.TlvEncoder.new()
     for sc in shortcuts {
         let opts = artery_dbus.TlvEncoder.new()
@@ -3229,7 +3384,7 @@ priv fn encode_shortcuts_variant_entry(mut results: artery_dbus.TlvEncoder, shor
     results.push_dict_entry(k, v)
 }
 
-priv fn encode_zones_entries(mut results: artery_dbus.TlvEncoder, zone_set: u32, zones: [artery.services.CaptureZone]) {
+pub fn encode_zones_entries(mut results: artery_dbus.TlvEncoder, zone_set: u32, zones: [artery.services.CaptureZone]) {
     let zarr = artery_dbus.TlvEncoder.new()
     for z in zones {
         let tup = artery_dbus.TlvEncoder.new()
@@ -3601,7 +3756,13 @@ priv fn handle_portal_screencast(
     }
     let d = artery_dbus.TlvDecoder.new(msg.body.clone())
     if msg.member == "OpenPipeWireRemote" {
-        let _sess = tlv_read_str(mut d) ?? ""
+        let sess_path = tlv_read_str(mut d) ?? ""
+        let in_cast = rt.dbus_state.cast_sessions.contains_str(sess_path)
+        let in_rd = rt.dbus_state.rd_portal.sessions.contains_str(sess_path)
+        if !screencast_pw_session_allowed(sess_path, in_cast, in_rd) {
+            reply_err(dc, msg, "org.freedesktop.DBus.Error.AccessDenied", "unknown or empty session handle")
+            return
+        }
         let sock_path = resolve_pipewire_socket()
         let cpath = try { std.ffi.CStr.from_str(sock_path)? } catch {
             std.Malformed { .. } => {
@@ -3725,6 +3886,13 @@ priv fn handle_portal_screencast(
         return
     }
     if msg.member == "Start" {
+        // Fail closed before any start path (including restore-token fast path) while locked
+        // (either lock mechanism, never bypassed by unsafe_no_consent) or headless without override.
+        if is_locked_any(rt, state) || (rt.shell_surface_id == 0u64 && !rt.dbus_state.unsafe_no_consent) {
+            artery.sys.log_err("portal screencast: Start refused (locked or headless without consent override)")
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            return
+        }
         let req_path = tlv_read_str(mut d) ?? ""
         let sess_path = tlv_read_str(mut d) ?? ""
         let _app_id = tlv_read_str(mut d) ?? ""
@@ -3813,13 +3981,14 @@ priv fn handle_portal_screencast(
             }
         }
 
+        // Fail closed check above also covers the restore-token fast path.
         let sources = collect_pick_sources(rt, state, cs.source_types)
         if sources.is_empty() {
             reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_CANCELLED, artery_dbus.TlvEncoder.new())
             return
         }
 
-        if !rt.dbus_state.unsafe_no_consent && rt.shell_surface_id != 0u64 && !state.lock_power.locked {
+        if !rt.dbus_state.unsafe_no_consent && rt.shell_surface_id != 0u64 {
             if rt.dbus_state.pending_pick.is_some() || !rt.dbus_state.pending_consent_picks.is_empty() {
                 artery.sys.log_err("portal screencast: Start refused (picker already open)")
                 reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_CANCELLED, artery_dbus.TlvEncoder.new())
@@ -3855,6 +4024,130 @@ priv fn handle_portal_screencast(
 // ---------------------------------------------------------------------------
 // org.freedesktop.impl.portal.RemoteDesktop (v2)
 // ---------------------------------------------------------------------------
+
+priv fn eval_remote_desktop_notify(
+    p: artery.services.ScreencastPortal,
+    member: str,
+    move body: Vec<u8>,
+) -> Option<PortalInjectedInput> {
+    let d = artery_dbus.TlvDecoder.new(body)
+    if member == "NotifyPointerMotion" {
+        let .Some(sess) = tlv_read_str(mut d) else { return .None }
+        if !tlv_skip_one(mut d) { return .None }
+        let dx = try { d.read_f64()? } catch { std.Malformed { .. } => return .None }
+        let dy = try { d.read_f64()? } catch { std.Malformed { .. } => return .None }
+        if p.validate_notify_pointer_motion(sess, dx, dy) is .Ok(()) {
+            return .Some(.PointerMotion { dx, dy })
+        }
+        return .None
+    }
+    if member == "NotifyPointerMotionAbsolute" {
+        let .Some(sess) = tlv_read_str(mut d) else { return .None }
+        if !tlv_skip_one(mut d) { return .None }
+        let stream_id = try { d.read_u32()? } catch { std.Malformed { .. } => return .None }
+        let x = try { d.read_f64()? } catch { std.Malformed { .. } => return .None }
+        let y = try { d.read_f64()? } catch { std.Malformed { .. } => return .None }
+        if p.validate_notify_pointer_motion_absolute(sess, stream_id, x, y) is .Ok(()) {
+            return .Some(.PointerMotionAbsolute { stream_id, x, y })
+        }
+        return .None
+    }
+    if member == "NotifyPointerButton" {
+        let .Some(sess) = tlv_read_str(mut d) else { return .None }
+        if !tlv_skip_one(mut d) { return .None }
+        let button = try { d.read_i32()? } catch { std.Malformed { .. } => -1i32 }
+        let btn_state = try { d.read_u32()? } catch { std.Malformed { .. } => 2u32 }
+        if button >= 0i32 && (p.validate_notify_pointer_button(sess, button, btn_state) is .Ok(())) {
+            return .Some(.PointerButton { button: button.to_u32(), pressed: btn_state != 0u32 })
+        }
+        return .None
+    }
+    if member == "NotifyPointerAxis" {
+        let .Some(sess) = tlv_read_str(mut d) else { return .None }
+        let finish = false
+        let oc = try { d.enter_array()?.1 } catch { std.Malformed { .. } => return .None }
+        for _ in 0..oc.to_u64() {
+            let _ = try { d.enter_dict()? } catch { std.Malformed { .. } => return .None }
+            let k = try { d.read_str()? } catch { std.Malformed { .. } => return .None }
+            let vsig = try { d.enter_variant()? } catch { std.Malformed { .. } => return .None }
+            if k == "finish" && vsig == "b" {
+                finish = try { d.read_bool()? } catch { std.Malformed { .. } => return .None }
+            } else {
+                let _ = try { d.skip_one()? } catch { std.Malformed { .. } => return .None }
+            }
+        }
+        let dx = try { d.read_f64()? } catch { std.Malformed { .. } => return .None }
+        let dy = try { d.read_f64()? } catch { std.Malformed { .. } => return .None }
+        if p.validate_notify_pointer_axis(sess, dx, dy) is .Ok(()) {
+            return .Some(.PointerAxis { dx, dy, finish })
+        }
+        return .None
+    }
+    if member == "NotifyPointerAxisDiscrete" {
+        let .Some(sess) = tlv_read_str(mut d) else { return .None }
+        if !tlv_skip_one(mut d) { return .None }
+        let axis = try { d.read_u32()? } catch { std.Malformed { .. } => 99u32 }
+        let steps = try { d.read_i32()? } catch { std.Malformed { .. } => 0i32 }
+        if p.validate_notify_pointer_axis_discrete(sess, axis, steps) is .Ok(()) {
+            return .Some(.PointerAxisDiscrete { axis, steps })
+        }
+        return .None
+    }
+    if member == "NotifyKeyboardKeycode" {
+        let .Some(sess) = tlv_read_str(mut d) else { return .None }
+        if !tlv_skip_one(mut d) { return .None }
+        let keycode = try { d.read_i32()? } catch { std.Malformed { .. } => -1i32 }
+        let kstate = try { d.read_u32()? } catch { std.Malformed { .. } => 2u32 }
+        if p.validate_notify_keyboard_keycode(sess, keycode, kstate) is .Ok(()) {
+            return .Some(.KeyboardKeycode { keycode: keycode.to_u32(), pressed: kstate != 0u32 })
+        }
+        return .None
+    }
+    if member == "NotifyKeyboardKeysym" {
+        let .Some(sess) = tlv_read_str(mut d) else { return .None }
+        if !tlv_skip_one(mut d) { return .None }
+        let keysym = try { d.read_i32()? } catch { std.Malformed { .. } => 0i32 }
+        let kstate = try { d.read_u32()? } catch { std.Malformed { .. } => 2u32 }
+        if p.validate_notify_keyboard_keysym(sess, keysym, kstate) is .Ok(()) {
+            return .Some(.KeyboardKeysym { keysym, pressed: kstate != 0u32 })
+        }
+        return .None
+    }
+    if member == "NotifyTouchDown" {
+        let .Some(sess) = tlv_read_str(mut d) else { return .None }
+        if !tlv_skip_one(mut d) { return .None }
+        let stream_id = try { d.read_u32()? } catch { std.Malformed { .. } => return .None }
+        let slot = try { d.read_u32()? } catch { std.Malformed { .. } => return .None }
+        let x = try { d.read_f64()? } catch { std.Malformed { .. } => return .None }
+        let y = try { d.read_f64()? } catch { std.Malformed { .. } => return .None }
+        if p.validate_notify_touch_down(sess, stream_id, slot, x, y) is .Ok(()) {
+            return .Some(.TouchDown { stream_id, slot, x, y })
+        }
+        return .None
+    }
+    if member == "NotifyTouchMotion" {
+        let .Some(sess) = tlv_read_str(mut d) else { return .None }
+        if !tlv_skip_one(mut d) { return .None }
+        let stream_id = try { d.read_u32()? } catch { std.Malformed { .. } => return .None }
+        let slot = try { d.read_u32()? } catch { std.Malformed { .. } => return .None }
+        let x = try { d.read_f64()? } catch { std.Malformed { .. } => return .None }
+        let y = try { d.read_f64()? } catch { std.Malformed { .. } => return .None }
+        if p.validate_notify_touch_motion(sess, stream_id, slot, x, y) is .Ok(()) {
+            return .Some(.TouchMotion { stream_id, slot, x, y })
+        }
+        return .None
+    }
+    if member == "NotifyTouchUp" {
+        let .Some(sess) = tlv_read_str(mut d) else { return .None }
+        if !tlv_skip_one(mut d) { return .None }
+        let slot = try { d.read_u32()? } catch { std.Malformed { .. } => return .None }
+        if p.validate_notify_touch_up(sess, slot) is .Ok(()) {
+            return .Some(.TouchUp { slot })
+        }
+        return .None
+    }
+    .None
+}
 
 priv fn handle_portal_remote_desktop(
     mut rt: artery.runtime.ArteryRuntime,
@@ -3931,8 +4224,8 @@ priv fn handle_portal_remote_desktop(
         let req_path = tlv_read_str(mut d) ?? ""
         let sess_path = tlv_read_str(mut d) ?? ""
         let app_id = tlv_read_str(mut d) ?? ""
-        // Fail closed when headless or locked (never bypass unless debug VIEWPORT_UNSAFE_NO_CONSENT=1).
-        if !rt.dbus_state.unsafe_no_consent && (rt.shell_surface_id == 0u64 || state.lock_power.locked) {
+        // Fail closed when locked (even with unsafe_no_consent) or headless without debug override.
+        if is_locked_any(rt, state) || (!rt.dbus_state.unsafe_no_consent && rt.shell_surface_id == 0u64) {
             artery.sys.log_err("no desktop page is drawing, so refusing")
             reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
             return
@@ -4014,127 +4307,19 @@ priv fn handle_portal_remote_desktop(
     }
 
     // All 10 Notify* methods.
-    if msg.member == "NotifyPointerMotion" {
-        let sess = tlv_read_str(mut d) ?? ""
-        let _ = tlv_skip_one(mut d)
-        let dx = try { d.read_f64()? } catch { std.Malformed { .. } => 0.0 }
-        let dy = try { d.read_f64()? } catch { std.Malformed { .. } => 0.0 }
-        if rt.dbus_state.rd_portal.validate_notify_pointer_motion(sess, dx, dy) is .Ok(()) {
-            rt.dbus_state.pending_injected_inputs.push(.PointerMotion { dx, dy })
-        }
-        reply_empty(dc, msg)
-        return
-    }
-    if msg.member == "NotifyPointerMotionAbsolute" {
-        let sess = tlv_read_str(mut d) ?? ""
-        let _ = tlv_skip_one(mut d)
-        let stream_id = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
-        let x = try { d.read_f64()? } catch { std.Malformed { .. } => 0.0 }
-        let y = try { d.read_f64()? } catch { std.Malformed { .. } => 0.0 }
-        if rt.dbus_state.rd_portal.validate_notify_pointer_motion_absolute(sess, stream_id, x, y) is .Ok(()) {
-            rt.dbus_state.pending_injected_inputs.push(.PointerMotionAbsolute { stream_id, x, y })
-        }
-        reply_empty(dc, msg)
-        return
-    }
-    if msg.member == "NotifyPointerButton" {
-        let sess = tlv_read_str(mut d) ?? ""
-        let _ = tlv_skip_one(mut d)
-        let button = try { d.read_i32()? } catch { std.Malformed { .. } => -1i32 }
-        let btn_state = try { d.read_u32()? } catch { std.Malformed { .. } => 2u32 }
-        if button >= 0i32 && (rt.dbus_state.rd_portal.validate_notify_pointer_button(sess, button, btn_state) is .Ok(())) {
-            rt.dbus_state.pending_injected_inputs.push(.PointerButton { button: button.to_u32(), pressed: btn_state != 0u32 })
-        }
-        reply_empty(dc, msg)
-        return
-    }
-    if msg.member == "NotifyPointerAxis" {
-        let sess = tlv_read_str(mut d) ?? ""
-        let finish = false
-        let oc = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0u32 }
-        for _ in 0..oc.to_u64() {
-            let _ = try { d.enter_dict()? } catch { std.Malformed { .. } => break }
-            let k = try { d.read_str()? } catch { std.Malformed { .. } => break }
-            let vsig = try { d.enter_variant()? } catch { std.Malformed { .. } => break }
-            if k == "finish" && vsig == "b" {
-                finish = try { d.read_bool()? } catch { std.Malformed { .. } => false }
-            } else {
-                let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
-            }
-        }
-        let dx = try { d.read_f64()? } catch { std.Malformed { .. } => 0.0 }
-        let dy = try { d.read_f64()? } catch { std.Malformed { .. } => 0.0 }
-        if rt.dbus_state.rd_portal.validate_notify_pointer_axis(sess, dx, dy) is .Ok(()) {
-            rt.dbus_state.pending_injected_inputs.push(.PointerAxis { dx, dy, finish })
-        }
-        reply_empty(dc, msg)
-        return
-    }
-    if msg.member == "NotifyPointerAxisDiscrete" {
-        let sess = tlv_read_str(mut d) ?? ""
-        let _ = tlv_skip_one(mut d)
-        let axis = try { d.read_u32()? } catch { std.Malformed { .. } => 99u32 }
-        let steps = try { d.read_i32()? } catch { std.Malformed { .. } => 0i32 }
-        if rt.dbus_state.rd_portal.validate_notify_pointer_axis_discrete(sess, axis, steps) is .Ok(()) {
-            rt.dbus_state.pending_injected_inputs.push(.PointerAxisDiscrete { axis, steps })
-        }
-        reply_empty(dc, msg)
-        return
-    }
-    if msg.member == "NotifyKeyboardKeycode" {
-        let sess = tlv_read_str(mut d) ?? ""
-        let _ = tlv_skip_one(mut d)
-        let keycode = try { d.read_i32()? } catch { std.Malformed { .. } => -1i32 }
-        let kstate = try { d.read_u32()? } catch { std.Malformed { .. } => 2u32 }
-        if rt.dbus_state.rd_portal.validate_notify_keyboard_keycode(sess, keycode, kstate) is .Ok(()) {
-            rt.dbus_state.pending_injected_inputs.push(.KeyboardKeycode { keycode: keycode.to_u32(), pressed: kstate != 0u32 })
-        }
-        reply_empty(dc, msg)
-        return
-    }
-    if msg.member == "NotifyKeyboardKeysym" {
-        let sess = tlv_read_str(mut d) ?? ""
-        let _ = tlv_skip_one(mut d)
-        let keysym = try { d.read_i32()? } catch { std.Malformed { .. } => 0i32 }
-        let kstate = try { d.read_u32()? } catch { std.Malformed { .. } => 2u32 }
-        if rt.dbus_state.rd_portal.validate_notify_keyboard_keysym(sess, keysym, kstate) is .Ok(()) {
-            rt.dbus_state.pending_injected_inputs.push(.KeyboardKeysym { keysym, pressed: kstate != 0u32 })
-        }
-        reply_empty(dc, msg)
-        return
-    }
-    if msg.member == "NotifyTouchDown" {
-        let sess = tlv_read_str(mut d) ?? ""
-        let _ = tlv_skip_one(mut d)
-        let stream_id = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
-        let slot = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
-        let x = try { d.read_f64()? } catch { std.Malformed { .. } => -1.0 }
-        let y = try { d.read_f64()? } catch { std.Malformed { .. } => -1.0 }
-        if rt.dbus_state.rd_portal.validate_notify_touch_down(sess, stream_id, slot, x, y) is .Ok(()) {
-            rt.dbus_state.pending_injected_inputs.push(.TouchDown { stream_id, slot, x, y })
-        }
-        reply_empty(dc, msg)
-        return
-    }
-    if msg.member == "NotifyTouchMotion" {
-        let sess = tlv_read_str(mut d) ?? ""
-        let _ = tlv_skip_one(mut d)
-        let stream_id = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
-        let slot = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
-        let x = try { d.read_f64()? } catch { std.Malformed { .. } => -1.0 }
-        let y = try { d.read_f64()? } catch { std.Malformed { .. } => -1.0 }
-        if rt.dbus_state.rd_portal.validate_notify_touch_motion(sess, stream_id, slot, x, y) is .Ok(()) {
-            rt.dbus_state.pending_injected_inputs.push(.TouchMotion { stream_id, slot, x, y })
-        }
-        reply_empty(dc, msg)
-        return
-    }
-    if msg.member == "NotifyTouchUp" {
-        let sess = tlv_read_str(mut d) ?? ""
-        let _ = tlv_skip_one(mut d)
-        let slot = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
-        if rt.dbus_state.rd_portal.validate_notify_touch_up(sess, slot) is .Ok(()) {
-            rt.dbus_state.pending_injected_inputs.push(.TouchUp { slot })
+    if msg.member == "NotifyPointerMotion"
+        || msg.member == "NotifyPointerMotionAbsolute"
+        || msg.member == "NotifyPointerButton"
+        || msg.member == "NotifyPointerAxis"
+        || msg.member == "NotifyPointerAxisDiscrete"
+        || msg.member == "NotifyKeyboardKeycode"
+        || msg.member == "NotifyKeyboardKeysym"
+        || msg.member == "NotifyTouchDown"
+        || msg.member == "NotifyTouchMotion"
+        || msg.member == "NotifyTouchUp"
+    {
+        if eval_remote_desktop_notify(rt.dbus_state.rd_portal, msg.member, msg.body.clone()) is .Some(ev) {
+            rt.dbus_state.pending_injected_inputs.push(move ev)
         }
         reply_empty(dc, msg)
         return
@@ -4463,6 +4648,12 @@ priv fn handle_portal_input_capture(
     }
 
     if msg.member == "CreateSession" || msg.member == "Start" {
+        // Fail closed before creating any session state when locked (even with unsafe_no_consent)
+        // or headless without the explicit debug override.
+        if is_locked_any(rt, state) || (!rt.dbus_state.unsafe_no_consent && rt.shell_surface_id == 0u64) {
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            return
+        }
         let is_create = msg.member == "CreateSession"
         let req_path = tlv_read_str(mut d) ?? ""
         let sess_path = tlv_read_str(mut d) ?? ""
@@ -4485,10 +4676,6 @@ priv fn handle_portal_input_capture(
                 reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
                 return
             }
-        }
-        if !rt.dbus_state.unsafe_no_consent && (rt.shell_surface_id == 0u64 || state.lock_power.locked) {
-            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
-            return
         }
         let consent = match rt.dbus_state.input_capture.request_start(req_path, sess_path, app_id, wanted_caps) {
             .Ok(c) => c
@@ -4757,6 +4944,36 @@ priv fn poll_system_bus(
     }
 }
 
+/// Apply a `NameOwnerChanged` signal from the bus daemon (`org.freedesktop.DBus` sender).
+/// Returns `true` when a fresh sleep inhibitor should be acquired on `sc`.
+priv fn apply_logind_name_owner(
+    mut d: DbusRuntimeState,
+    sender: str,
+    move body: Vec<u8>,
+) -> bool needs { artery.sys.ArterySys } {
+    if sender != "org.freedesktop.DBus" {
+        return false
+    }
+    let dec = artery_dbus.TlvDecoder.new(body)
+    let name = try { dec.read_str()? } catch { std.Malformed { .. } => return false }
+    let _old = try { dec.read_str()? } catch { std.Malformed { .. } => return false }
+    let new_owner = try { dec.read_str()? } catch { std.Malformed { .. } => return false }
+    if name != artery.services.LOGIND_BUS {
+        return false
+    }
+    let owner_changed = d.logind_owner != new_owner
+    d.logind_owner = new_owner.clone()
+    if new_owner.is_empty() {
+        release_sleep_inhibitor(mut d)
+        return false
+    }
+    if owner_changed || d.power_state.inhibitor_fd < 0i32 {
+        release_sleep_inhibitor(mut d)
+        return true
+    }
+    false
+}
+
 priv fn handle_system_signal(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -4766,16 +4983,9 @@ priv fn handle_system_signal(
     defer close_msg_fds(msg)
 
     if msg.iface == "org.freedesktop.DBus" && msg.member == "NameOwnerChanged" {
-        let d = artery_dbus.TlvDecoder.new(msg.body.clone())
-        let name = try { d.read_str()? } catch { std.Malformed { .. } => return }
-        let _old = try { d.read_str()? } catch { std.Malformed { .. } => return }
-        let new_owner = try { d.read_str()? } catch { std.Malformed { .. } => return }
-        if name == artery.services.LOGIND_BUS {
-            rt.dbus_state.logind_owner = new_owner.clone()
-            if !new_owner.is_empty() && rt.dbus_state.power_state.inhibitor_fd < 0i32 {
-                if (try { artery.services.acquire_sleep_inhibitor(sc)? } catch { std.Malformed { .. } => .None }) is .Some(ifd) {
-                    rt.dbus_state.power_state.inhibitor_fd = ifd
-                }
+        if apply_logind_name_owner(mut rt.dbus_state, msg.sender, msg.body.clone()) {
+            if (try { artery.services.acquire_sleep_inhibitor(sc)? } catch { std.Malformed { .. } => .None }) is .Some(ifd) {
+                rt.dbus_state.power_state.inhibitor_fd = ifd
             }
         }
         return
@@ -5369,12 +5579,12 @@ priv fn handle_bluetooth_device(
 // Service IPC verbs called from main loop
 // ---------------------------------------------------------------------------
 
-priv fn parse_approved_shortcuts_json(raw: [u8]) -> Option<Vec<artery.services.GrantedShortcut>> {
+pub fn parse_approved_shortcuts_json(raw: [u8]) -> Option<Vec<artery.services.GrantedShortcut>> {
     let req = try { std.json.decode_bytes<ServiceIpcReq>(raw)? } catch { std.json.Bad { .. } => return .None }
     convert_approved_shortcuts(req.approved)
 }
 
-priv fn convert_approved_shortcuts(raw: Option<Vec<ApprovedShortcutWire>>) -> Option<Vec<artery.services.GrantedShortcut>> {
+pub fn convert_approved_shortcuts(raw: Option<Vec<ApprovedShortcutWire>>) -> Option<Vec<artery.services.GrantedShortcut>> {
     let .Some(items) = raw else { return .None }
     let out: Vec<artery.services.GrantedShortcut> = []
     for item in items {
@@ -5876,11 +6086,11 @@ pub fn handle_service_ipc(
 // org.freedesktop.impl.portal.Screenshot (v2)
 // ---------------------------------------------------------------------------
 
-priv fn screenshot_dir() -> str needs { std.sys.Env, artery.sys.ArterySys } {
+pub fn screenshot_dir() -> str needs { std.sys.Env, artery.sys.ArterySys } {
     "${runtime_base_dir()}/artery-screenshots"
 }
 
-priv fn reap_old_screenshots() needs { std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
+pub fn reap_old_screenshots() needs { std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
     let dir = screenshot_dir()
     let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
     if !exists { return }
@@ -5938,6 +6148,14 @@ priv fn handle_portal_screenshot(
         return
     }
 
+    // Never capture the framebuffer while locked (either lock mechanism, no consent bypass)
+    // or headless without explicit debug override.
+    if is_locked_any(rt, state) || (rt.shell_surface_id == 0u64 && !rt.dbus_state.unsafe_no_consent) {
+        artery.sys.log_err("portal screenshot: refusing while locked or headless without consent override")
+        reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        return
+    }
+
     rt.capture_framebuffer(state, true)
     let w = rt.fb_width
     let h = rt.fb_height
@@ -5973,8 +6191,8 @@ priv fn handle_portal_screenshot(
     }
 
     let dir = screenshot_dir()
-    if !ensure_private_dir(dir) {
-        artery.sys.log_err("portal screenshot: failed to create $dir")
+    if !artery.sys.ensure_private_dir_0700(dir) {
+        artery.sys.log_err("portal screenshot: refusing unsafe screenshot directory $dir")
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
         return
     }
@@ -5982,15 +6200,7 @@ priv fn handle_portal_screenshot(
 
     let ts = artery.sys.ArterySys.monotonic_ns()
     let path = "$dir/artery-portal-shot-$ts.png"
-    let cpath = try {
-        std.ffi.CStr.from_str(path)?
-    } catch {
-        std.Malformed { .. } => {
-            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
-            return
-        }
-    }
-    let rc = artery.sys.ArterySys.write_file(cpath, png.view_of(), png.len())
+    let rc = artery.sys.write_file_exclusive(path, png.view_of())
     if rc != 0i32 {
         artery.sys.log_err("portal screenshot: failed to write $path (rc=$rc)")
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
@@ -6006,7 +6216,41 @@ priv fn handle_portal_screenshot(
 // PipeWire ScreenCast frame push + cursor metadata + privacy redaction
 // ---------------------------------------------------------------------------
 
-priv fn push_stream_cursor(
+/// Whether a ScreenCast stream requested cursor metadata instead of embedded/hidden cursors.
+pub fn stream_cursor_wants_metadata(d: DbusRuntimeState, node_id: u32) -> bool {
+    let cm = d.stream_cursor_modes.get_cloned(node_id) ?? artery.services.CURSOR_MODE_EMBEDDED
+    cm == artery.services.CURSOR_MODE_METADATA
+}
+
+/// Compute stream-relative cursor position and visibility (locked or out-of-bounds cursors are hidden).
+pub fn stream_cursor_position(
+    state: artery.state.ArteryState,
+    origin_x: i32,
+    origin_y: i32,
+    cw: i32,
+    ch: i32,
+) -> (i32, i32, i32) {
+    let cx = state.input.pointer_x.to_i32() - origin_x
+    let cy = state.input.pointer_y.to_i32() - origin_y
+    let visible = if cx >= 0i32 && cy >= 0i32 && cx < cw && cy < ch && !state.lock_power.locked { 1i32 } else { 0i32 }
+    (cx, cy, visible)
+}
+
+/// Compute the cursor metadata update for a stream, or None when the stream is not in metadata mode.
+pub fn stream_cursor_update_for(
+    d: DbusRuntimeState,
+    state: artery.state.ArteryState,
+    node_id: u32,
+    origin_x: i32,
+    origin_y: i32,
+    cw: i32,
+    ch: i32,
+) -> Option<(i32, i32, i32)> {
+    if !stream_cursor_wants_metadata(d, node_id) { return .None }
+    .Some(stream_cursor_position(state, origin_x, origin_y, cw, ch))
+}
+
+fn push_stream_cursor(
     rt: artery.runtime.ArteryRuntime,
     state: artery.state.ArteryState,
     st: artery.services.ScreencastStream,
@@ -6015,13 +6259,10 @@ priv fn push_stream_cursor(
     cw: i32,
     ch: i32,
 ) needs { artery.services.ArteryPwSys } {
-    let cm = rt.dbus_state.stream_cursor_modes.get_cloned(st.node_id) ?? artery.services.CURSOR_MODE_EMBEDDED
-    if cm != artery.services.CURSOR_MODE_METADATA {
-        return
-    }
-    let cx = state.input.pointer_x.to_i32() - origin_x
-    let cy = state.input.pointer_y.to_i32() - origin_y
-    let visible = if cx >= 0i32 && cy >= 0i32 && cx < cw && cy < ch && !state.lock_power.locked { 1i32 } else { 0i32 }
+    let .Some((cx, cy, pos_visible)) = stream_cursor_update_for(
+        rt.dbus_state, state, st.node_id, origin_x, origin_y, cw, ch,
+    ) else { return }
+    let visible = if is_locked_any(rt, state) { 0i32 } else { pos_visible }
     let empty_px: [u8; 0] = []
     artery.services.ArteryPwSys.pw_video_set_cursor(
         st.handle,
@@ -6036,9 +6277,156 @@ priv fn push_stream_cursor(
     )
 }
 
+/// Clamp an `i64` value into the `i32` domain without wrapping.
+priv fn clamp_i64_to_i32(v: i64) -> i32 {
+    if v < -2147483648i64 { -2147483648i32 } else if v > 2147483647i64 { 2147483647i32 } else { v.to_i32() }
+}
+
+/// Collect screen-space rectangles covering all descendant subsurfaces of `surf_id`
+/// (depth-bounded to 8, matching compositor subsurface compositing depth).
+priv fn collect_subsurface_redaction_rects(
+    rt: artery.runtime.ArteryRuntime,
+    surf_id: u64,
+    base_x: i32,
+    base_y: i32,
+    fallback_w: i32,
+    fallback_h: i32,
+    depth: i32,
+    mut out: Vec<artery.state.views.Rect>,
+) {
+    if surf_id == 0u64 || depth > 8i32 {
+        return
+    }
+    if rt.compositor.subcompositor.children_of.get_view(surf_id) is .Some(children) {
+        for ci in 0..children.len() {
+            let cid = children[ci]
+            let ox: i32 = 0i32
+            let oy: i32 = 0i32
+            if rt.compositor.subcompositor.nodes.get_view(cid) is .Some(node) {
+                ox = node.pos_x
+                oy = node.pos_y
+            }
+            let cx = clamp_i64_to_i32(base_x.to_i64() + ox.to_i64())
+            let cy = clamp_i64_to_i32(base_y.to_i64() + oy.to_i64())
+            let kw: i32 = 0i32
+            let kh: i32 = 0i32
+            if rt.compositor.surfaces.get_view(cid) is .Some(cs) {
+                if cs.current.viewport_dst is .Some(vd) {
+                    kw = vd.w
+                    kh = vd.h
+                }
+            }
+            if (kw <= 0i32 || kh <= 0i32) && rt.dmabuf_surface_dims.get_cloned(cid) is .Some((dw, dh)) {
+                if kw <= 0i32 { kw = clamp_i64_to_i32(dw.to_i64()) }
+                if kh <= 0i32 { kh = clamp_i64_to_i32(dh.to_i64()) }
+            }
+            if (kw <= 0i32 || kh <= 0i32) && rt.find_surface_pixels(cid) is .Some(pi) {
+                if kw <= 0i32 { kw = rt.surface_pixels[pi].width.to_i32() }
+                if kh <= 0i32 { kh = rt.surface_pixels[pi].height.to_i32() }
+            }
+            if kw <= 0i32 { kw = fallback_w }
+            if kh <= 0i32 { kh = fallback_h }
+            if kw > 0i32 && kh > 0i32 {
+                out.push(artery.state.views.Rect { x: cx, y: cy, width: kw, height: kh })
+                collect_subsurface_redaction_rects(rt, cid, cx, cy, kw, kh, depth + 1i32, mut out)
+            }
+        }
+    }
+}
+
+/// Compute global screen-space redaction rects for every private (`!capture_allowed`)
+/// view, its entire subsurface tree (even outside `box_rect`), and any `xdg_popup`
+/// (and popup subsurfaces) whose owning root view is private.
+priv fn collect_private_redaction_rects(
+    rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+) -> Vec<artery.state.views.Rect> {
+    let out: Vec<artery.state.views.Rect> = []
+    for si in 0..state.stack_order.len() {
+        let vid = state.stack_order[si]
+        if state.views.find_index(vid) is .Some(vidx) {
+            let v = state.views.items[vidx]
+            if v.mapped && v.visible && !v.minimized && !v.capture_allowed {
+                if v.box_rect.width > 0i32 && v.box_rect.height > 0i32 {
+                    out.push(artery.state.views.Rect { x: v.box_rect.x, y: v.box_rect.y, width: v.box_rect.width, height: v.box_rect.height })
+                }
+                // Subsurface positions are relative to the root surface origin (box_rect minus window-geometry offset).
+                let gx_off: i32 = 0i32
+                let gy_off: i32 = 0i32
+                for xsi in 0..rt.handlers.xdg.surfaces.len() {
+                    let xs = rt.handlers.xdg.surfaces[xsi]
+                    if xs.surface_id == v.surface_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
+                        if xs.geometry.x > 0i32 { gx_off = xs.geometry.x }
+                        if xs.geometry.y > 0i32 { gy_off = xs.geometry.y }
+                        break
+                    }
+                }
+                let sx0 = clamp_i64_to_i32(v.box_rect.x.to_i64() - gx_off.to_i64())
+                let sy0 = clamp_i64_to_i32(v.box_rect.y.to_i64() - gy_off.to_i64())
+                collect_subsurface_redaction_rects(rt, v.surface_id, sx0, sy0, v.box_rect.width, v.box_rect.height, 1i32, mut out)
+            }
+        }
+    }
+    for pi in 0..rt.space.popups.popups.len() {
+        let pop = rt.space.popups.popups[pi]
+        if !pop.mapped { continue }
+        if rt.popup_owner_view_capture_allowed(state, pop) { continue }
+        if rt.popup_screen_rect(state, pop) is .Some((px0, py0, _, _, pw, ph)) {
+            if pw > 0i32 && ph > 0i32 {
+                out.push(artery.state.views.Rect { x: px0, y: py0, width: pw, height: ph })
+                collect_subsurface_redaction_rects(rt, pop.surface_id, px0, py0, pw, ph, 1i32, mut out)
+            }
+        }
+    }
+    out
+}
+
+/// Paint private view, subsurface, and popup redaction rects into `rt.dbus_state.cast_buf`
+/// for a captured region whose top-left screen coordinate is `(origin_x, origin_y)`.
+priv fn redact_private_regions_into_cast_buf(
+    mut rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    origin_x: i32,
+    origin_y: i32,
+    cw: i32,
+    ch: i32,
+) needs { artery.sys.ArterySys } {
+    if cw <= 0i32 || ch <= 0i32 {
+        return
+    }
+    let rects = collect_private_redaction_rects(rt, state)
+    for ri in 0..rects.len() {
+        let r = rects[ri]
+        let lx64 = r.x.to_i64() - origin_x.to_i64()
+        let ly64 = r.y.to_i64() - origin_y.to_i64()
+        if lx64 > cw.to_i64() || ly64 > ch.to_i64() { continue }
+        if lx64 + r.width.to_i64() <= 0i64 || ly64 + r.height.to_i64() <= 0i64 { continue }
+        artery.runtime_lock_clip.fill_rect_alpha(
+            mut rt.dbus_state.cast_buf, cw, ch,
+            clamp_i64_to_i32(lx64), clamp_i64_to_i32(ly64), r.width, r.height,
+            0u8, 0u8, 0u8, 255u8,
+        )
+    }
+}
+
+/// Returns true when `st` captures a single window (`SOURCE_WINDOW` + `view_id`) whose
+/// target view currently disallows capture (`!capture_allowed`).
+priv fn screencast_target_window_private(
+    state: artery.state.ArteryState,
+    st: artery.services.ScreencastStream,
+) -> bool {
+    if st.source_type != artery.services.SOURCE_WINDOW || st.view_id == 0u32 {
+        return false
+    }
+    if state.views.find_index(st.view_id) is .Some(vidx) {
+        return !state.views.items[vidx].capture_allowed
+    }
+    false
+}
+
 /// Push the current BGRA framebuffer to each active PipeWire ScreenCast stream,
 /// throttled to ~30fps (`SCREENCAST_MIN_INTERVAL_NS`) per stream.
-/// Redacts `!capture_allowed` windows on both Vulkan fast path and fallback readback path.
+/// Redacts `!capture_allowed` windows (plus their subsurfaces and popups) on both Vulkan fast path and fallback readback path.
 pub fn push_screencast_frames(
     mut rt: artery.runtime.ArteryRuntime,
     state: artery.state.ArteryState,
@@ -6065,7 +6453,7 @@ pub fn push_screencast_frames(
     }
 
     let all_handled_fast = false
-    if rt.vk is .Some(vk) && !rt.drm_outputs.is_empty() && rt.drm_outputs[0].vk_target_0 != 0u64 {
+    if rt.vk is .Some(vk) && !rt.drm_outputs.is_empty() {
         let can_fast = for i in 0..rt.dbus_state.pw_streams.len() {
             let st = rt.dbus_state.pw_streams[i].clone()
             if st.handle.is_null() { continue }
@@ -6131,22 +6519,18 @@ pub fn push_screencast_frames(
                         }
                         let rc = vk.read_pixels_bgra_into(target_id, lx, ly, cw, ch, mut rt.dbus_state.cast_buf.slice_mut(0u64, need_b))
                         if rc >= 0i32 {
-                            for si in 0..state.stack_order.len() {
-                                let vid = state.stack_order[si]
-                                if state.views.find_index(vid) is .Some(vidx) {
-                                    let v = state.views.items[vidx]
-                                    if v.mapped && v.visible && !v.minimized && !v.capture_allowed {
-                                        let vx = v.box_rect.x - (ox + lx)
-                                        let vy = v.box_rect.y - (oy + ly)
-                                        artery.runtime_lock_clip.fill_rect_alpha(
-                                            mut rt.dbus_state.cast_buf, cw, ch,
-                                            vx, vy, v.box_rect.width, v.box_rect.height,
-                                            0u8, 0u8, 0u8, 255u8,
-                                        )
-                                    }
-                                }
+                            if screencast_target_window_private(state, st) {
+                                // Single-window stream of a private window: paint the whole frame black so
+                                // neither window content nor previously streamed pixels remain visible.
+                                artery.runtime_lock_clip.fill_rect_alpha(
+                                    mut rt.dbus_state.cast_buf, cw, ch,
+                                    0i32, 0i32, cw, ch,
+                                    0u8, 0u8, 0u8, 255u8,
+                                )
+                            } else {
+                                redact_private_regions_into_cast_buf(mut rt, state, ox + lx, oy + ly, cw, ch)
+                                push_stream_cursor(rt, state, st, ox + lx, oy + ly, cw, ch)
                             }
-                            push_stream_cursor(rt, state, st, ox + lx, oy + ly, cw, ch)
                             let eff = artery.services.ScreencastStream {
                                 handle: st.handle,
                                 node_id: st.node_id,
@@ -6160,7 +6544,10 @@ pub fn push_screencast_frames(
                                 w: cw,
                                 h: ch,
                             }]
-                            let _prc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..need_b], cw.to_u32() * 4u32, dmg.view_of(), now_ns)
+                            let prc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..need_b], cw.to_u32() * 4u32, dmg.view_of(), now_ns)
+                            if prc < 0i32 {
+                                artery.sys.log_err("screencast: push_shm failed (rc=$prc) for node ${st.node_id}")
+                            }
                         }
                     }
                 }
@@ -6224,26 +6611,20 @@ pub fn push_screencast_frames(
                 rt.dbus_state.cast_buf[dst_off + b] = rt.framebuffer[src_off + b]
             }
         }
-        // Redact any private (!capture_allowed) window overlapping the shared region.
+        // Redact private (!capture_allowed) windows, their subsurfaces, and their popups in the shared region.
         let cw_i = copy_w.to_i32()
         let ch_i = copy_h.to_i32()
-        for si in 0..state.stack_order.len() {
-            let vid = state.stack_order[si]
-            if state.views.find_index(vid) is .Some(vidx) {
-                let v = state.views.items[vidx]
-                if v.mapped && v.visible && !v.minimized && !v.capture_allowed {
-                    let vx = v.box_rect.x - cx.to_i32()
-                    let vy = v.box_rect.y - cy.to_i32()
-                    artery.runtime_lock_clip.fill_rect_alpha(
-                        mut rt.dbus_state.cast_buf, cw_i, ch_i,
-                        vx, vy, v.box_rect.width, v.box_rect.height,
-                        0u8, 0u8, 0u8, 255u8,
-                    )
-                }
-            }
+        if screencast_target_window_private(state, st) {
+            artery.runtime_lock_clip.fill_rect_alpha(
+                mut rt.dbus_state.cast_buf, cw_i, ch_i,
+                0i32, 0i32, cw_i, ch_i,
+                0u8, 0u8, 0u8, 255u8,
+            )
+        } else {
+            redact_private_regions_into_cast_buf(mut rt, state, cx.to_i32(), cy.to_i32(), cw_i, ch_i)
+            push_stream_cursor(rt, state, st, cx.to_i32(), cy.to_i32(), cw_i, ch_i)
         }
 
-        push_stream_cursor(rt, state, st, cx.to_i32(), cy.to_i32(), cw_i, ch_i)
         let eff = artery.services.ScreencastStream {
             handle: st.handle,
             node_id: st.node_id,
@@ -6257,7 +6638,10 @@ pub fn push_screencast_frames(
             w: cw_i,
             h: ch_i,
         }]
-        let _rc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..out_bytes], row_bytes.to_u32(), dmg.view_of(), now_ns)
+        let prc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..out_bytes], row_bytes.to_u32(), dmg.view_of(), now_ns)
+        if prc < 0i32 {
+            artery.sys.log_err("screencast: push_shm failed (rc=$prc) for node ${st.node_id}")
+        }
         st.last_push_ns = now_ns
         rt.dbus_state.pw_streams[i] = st
     }
@@ -6307,6 +6691,7 @@ test "ei sender socketpair polls injected input and broadcasts modifiers" {
         srv.client_fd = -1i32
         srv.handshake_done = true
         srv.bound_caps = caps
+        srv.emulating = true
         d.ei_senders.push(EiSessionSlot { session_path: "/sess/rd1", server: move srv })
 
         assert ei_fds(d).len() == 1u64
@@ -6338,22 +6723,24 @@ test "ei sender socketpair polls injected input and broadcasts modifiers" {
 }
 
 test "clipboard portal hooks queue owner signals and remote selection handoff" {
-    let d = DbusRuntimeState.new()
-    assert d.clipboard_portal.request_clipboard("/sess/c1")
-    assert d.clipboard_portal.grant_session("/sess/c1", true)
-    assert d.clipboard_portal.set_selection_at("/sess/c1", ["text/plain"], 10u64) is .Ok(_)
+    provide { artery.sys.ArterySys } {
+        let d = DbusRuntimeState.new()
+        assert d.clipboard_portal.request_clipboard("/sess/c1")
+        assert d.clipboard_portal.grant_session("/sess/c1", true)
+        assert d.clipboard_portal.set_selection_at("/sess/c1", ["text/plain"], 10u64) is .Ok(_)
 
-    d.pending_remote_clip_mimes = ["text/plain"]
-    d.pending_remote_clip_bytes = [104u8, 105u8]
-    d.pending_remote_clip_ready = true
-    let taken = take_pending_remote_selection(mut d)
-    assert taken is .Some(_)
-    assert take_pending_remote_selection(mut d) is .None
+        d.pending_remote_clip_mimes = ["text/plain"]
+        d.pending_remote_clip_bytes = [104u8, 105u8]
+        d.pending_remote_clip_ready = true
+        let taken = take_pending_remote_selection(mut d)
+        assert taken is .Some(_)
+        assert take_pending_remote_selection(mut d) is .None
 
-    notify_local_selection_changed(mut d, ["text/plain;charset=utf-8"])
-    assert d.pending_owner_signals.len() == 1u64
-    assert !d.pending_owner_signals[0].session_is_owner
-    assert drain_pending_clipboard_reads(mut d).is_empty()
+        notify_local_selection_changed(mut d, ["text/plain;charset=utf-8"])
+        assert d.pending_owner_signals.len() == 1u64
+        assert !d.pending_owner_signals[0].session_is_owner
+        assert drain_pending_clipboard_reads(mut d).is_empty()
+    }
 }
 
 test "try_match_global_shortcut emits Activated and Deactivated" {
@@ -6435,6 +6822,148 @@ test "input capture hooks cross barrier, forward input, emergency release, and l
     }
 }
 
+test "poll_ei_servers reaps EOF and closed-fd EIS slots while keeping idle EAGAIN slots" {
+    provide { vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let d = DbusRuntimeState.new()
+        let caps = rd_devices_to_ei_caps(artery.services.DEVICE_POINTER)
+        let .Some(idle_srv) = vein.backend.EiServer.open_socketpair(caps) else {
+            assert false
+            return
+        }
+        let idle_client = idle_srv.client_fd
+        idle_srv.client_fd = -1i32
+        idle_srv.handshake_done = true
+        idle_srv.bound_caps = caps
+        d.ei_senders.push(EiSessionSlot { session_path: "/sess/idle", server: move idle_srv })
+
+        let .Some(eof_srv) = vein.backend.EiServer.open_socketpair(caps) else {
+            assert false
+            return
+        }
+        let eof_client = eof_srv.client_fd
+        eof_srv.client_fd = -1i32
+        eof_srv.handshake_done = true
+        eof_srv.bound_caps = caps
+        d.ei_senders.push(EiSessionSlot { session_path: "/sess/eof", server: move eof_srv })
+
+        // Clean peer close: vein_seat_fd_read yields -EPIPE (prc < 0), whereas idle is 0 (EAGAIN).
+        let _ = artery.sys.ArterySys.fd_close(eof_client)
+        poll_ei_servers(mut d, 100u64)
+        assert d.ei_senders.len() == 1u64
+        assert d.ei_senders[0].session_path == "/sess/idle"
+
+        // Already-closed server fd: poll_inbound returns 0, but slot must not stay alive.
+        let .Some(dead_srv) = vein.backend.EiServer.open_socketpair(caps) else {
+            assert false
+            return
+        }
+        vein.backend.VeinBackendSys.seat_fd_close(dead_srv.server_fd)
+        dead_srv.server_fd = -1i32
+        d.ei_senders.push(EiSessionSlot { session_path: "/sess/deadfd", server: move dead_srv })
+        poll_ei_servers(mut d, 150u64)
+        assert d.ei_senders.len() == 1u64
+        assert d.ei_senders[0].session_path == "/sess/idle"
+        let _ = artery.sys.ArterySys.fd_close(idle_client)
+
+        // Active InputCapture receiver hitting peer EOF must deactivate capture and emit Disabled.
+        d.input_capture.shell_live = true
+        let outs: Vec<artery.state.outputs.OutputInfo> = [artery.state.outputs.OutputInfo {
+            name: "DP-1",
+            width: 1920u32,
+            height: 1080u32,
+            x: 0i32,
+            y: 0i32,
+            enabled: true,
+        }]
+        sync_input_capture_zones(mut d, outs.view_of())
+        assert d.input_capture.create_session2("/sess/ic_eof", "org.test.Kvm", ":1.21") is .Ok(_)
+        assert d.input_capture.start_session("/sess/ic_eof", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_SUCCESS
+        let .Some(ic_caps) = d.input_capture.authorize_eis("/sess/ic_eof") else {
+            assert false
+            return
+        }
+        let .Ok((rsrv, rclient)) = vein.backend.EiServer.open_receiver_socketpair(ic_caps_to_ei_caps(ic_caps), []) else {
+            assert false
+            return
+        }
+        d.ei_receivers.push(EiSessionSlot { session_path: "/sess/ic_eof", server: move rsrv })
+        let bar: Vec<artery.services.CaptureBarrier> = [artery.services.CaptureBarrier { id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32 }]
+        assert d.input_capture.set_barriers("/sess/ic_eof", d.input_capture.zone_set, bar.view_of()) is .Ok(_)
+        assert d.input_capture.enable_session("/sess/ic_eof") is .Ok(())
+        assert !check_input_capture_pointer_motion(mut d, 1900.0, 500.0, 10.0, 0.0, 1000u64)
+        assert check_input_capture_pointer_motion(mut d, 1925.0, 500.0, 25.0, 0.0, 2000u64)
+        assert d.input_capture.active is .Some(_)
+
+        let _ = artery.sys.ArterySys.fd_close(rclient)
+        poll_ei_servers(mut d, 200u64)
+        assert d.ei_receivers.is_empty()
+        assert d.input_capture.active is .None
+        let saw_deact = false
+        let saw_disabled = false
+        for sig in d.pending_ic_signals {
+            if sig.member == "Deactivated" { saw_deact = true }
+            if sig.member == "Disabled" { saw_disabled = true }
+        }
+        assert saw_deact
+        assert saw_disabled
+        cleanup_dbus_resources(mut d)
+    }
+}
+
+test "check_input_capture_pointer_motion refuses activation and suppression without live receiver slot" {
+    provide { vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let d = DbusRuntimeState.new()
+        d.input_capture.shell_live = true
+        let outs: Vec<artery.state.outputs.OutputInfo> = [artery.state.outputs.OutputInfo {
+            name: "DP-1",
+            width: 1920u32,
+            height: 1080u32,
+            x: 0i32,
+            y: 0i32,
+            enabled: true,
+        }]
+        sync_input_capture_zones(mut d, outs.view_of())
+        assert d.input_capture.create_session2("/sess/ic_noslot", "org.test.Kvm", ":1.22") is .Ok(_)
+        assert d.input_capture.start_session("/sess/ic_noslot", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_SUCCESS
+        let .Some(ic_caps) = d.input_capture.authorize_eis("/sess/ic_noslot") else {
+            assert false
+            return
+        }
+        let bar: Vec<artery.services.CaptureBarrier> = [artery.services.CaptureBarrier { id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32 }]
+        assert d.input_capture.set_barriers("/sess/ic_noslot", d.input_capture.zone_set, bar.view_of()) is .Ok(_)
+        assert d.input_capture.enable_session("/sess/ic_noslot") is .Ok(())
+
+        // Session enabled (eis_connected=true in state) but no EiServer receiver slot attached.
+        assert !check_input_capture_pointer_motion(mut d, 1900.0, 500.0, 10.0, 0.0, 1000u64)
+        assert !check_input_capture_pointer_motion(mut d, 1925.0, 500.0, 25.0, 0.0, 2000u64)
+        assert d.input_capture.active is .None
+        let saw_activated = false
+        for sig in d.pending_ic_signals {
+            if sig.member == "Activated" { saw_activated = true }
+        }
+        assert !saw_activated
+
+        // Attach a real receiver slot, re-enable, and cross again -> activates normally.
+        let .Ok((srv, cfd)) = vein.backend.EiServer.open_receiver_socketpair(ic_caps_to_ei_caps(ic_caps), []) else {
+            assert false
+            return
+        }
+        d.ei_receivers.push(EiSessionSlot { session_path: "/sess/ic_noslot", server: move srv })
+        assert d.input_capture.enable_session("/sess/ic_noslot") is .Ok(())
+        assert !check_input_capture_pointer_motion(mut d, 1950.0, 500.0, 25.0, 0.0, 3000u64)
+        assert check_input_capture_pointer_motion(mut d, 1910.0, 500.0, -40.0, 0.0, 4000u64)
+        assert d.input_capture.active is .Some(_)
+
+        // Lose the receiver slot while capture is active -> must stop suppressing local cursor.
+        close_ei_receiver_for(mut d, "/sess/ic_noslot")
+        assert !check_input_capture_pointer_motion(mut d, 1935.0, 500.0, 10.0, 0.0, 5000u64)
+        assert d.input_capture.active is .None
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        cleanup_dbus_resources(mut d)
+    }
+}
+
 test "sync_portal_cursor, parse_approved_shortcuts_json, and sleep pending flags" {
     let d = DbusRuntimeState.new()
     sync_portal_cursor(mut d, "Bibata-Modern-Ice", 0u32)
@@ -6462,4 +6991,512 @@ test "sync_portal_cursor, parse_approved_shortcuts_json, and sleep pending flags
     d.sleep_wake_pending = true
     assert take_sleep_wake_pending(mut d)
     assert !take_sleep_wake_pending(mut d)
+}
+
+test "screencast redacts private subsurface trees and private popups and checks window privacy" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        let display = vein.wl.Display.create()?
+        let comp = vein.compositor.CompositorState.new(0u64)
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let rt = artery.runtime.ArteryRuntime {
+            display,
+            socket_name: "wayland-screencast-redact-test",
+            space,
+            compositor: comp,
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+            fb_width: 1920u32,
+            fb_height: 1080u32,
+        }
+        let mut_state = artery.state.ArteryState.new(1920, 1080)
+
+        // Private view at (100,100) size 200x150 (surface 5001, xdg_surface obj 4001).
+        let priv_vid = mut_state.views.insert(5001u64, false, .None)
+        if mut_state.views.find_index(priv_vid) is .Some(idx) {
+            mut_state.views.items[idx].mapped = true
+            mut_state.views.items[idx].visible = true
+            mut_state.views.items[idx].capture_allowed = false
+            mut_state.views.items[idx].box_rect = artery.state.views.Rect { x: 100, y: 100, width: 200, height: 150 }
+        }
+        mut_state.stack_order.push(priv_vid)
+
+        // Public view at (450,200) size 60x60 (surface 5005, xdg_surface obj 4005).
+        let pub_vid = mut_state.views.insert(5005u64, false, .None)
+        if mut_state.views.find_index(pub_vid) is .Some(idx) {
+            mut_state.views.items[idx].mapped = true
+            mut_state.views.items[idx].visible = true
+            mut_state.views.items[idx].capture_allowed = true
+            mut_state.views.items[idx].box_rect = artery.state.views.Rect { x: 450, y: 200, width: 60, height: 60 }
+        }
+        mut_state.stack_order.push(pub_vid)
+
+        rt.handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+            obj_id: 4001u64,
+            surface_id: 5001u64,
+            client_id: 1u64,
+            wm_base_id: 10u64,
+            window_id: 1u64,
+            pending_serial: 1u32,
+            acked_serial: 1u32,
+            sent_serials: [1u32],
+            geometry: vein.desktop.Rect.new(0i32, 0i32, 200i32, 150i32),
+            has_role: true,
+            role_obj_id: 9001u64,
+            initial_configure_sent: true,
+        })
+        rt.handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+            obj_id: 4005u64,
+            surface_id: 5005u64,
+            client_id: 2u64,
+            wm_base_id: 10u64,
+            window_id: 2u64,
+            pending_serial: 1u32,
+            acked_serial: 1u32,
+            sent_serials: [1u32],
+            geometry: vein.desktop.Rect.new(0i32, 0i32, 60i32, 60i32),
+            has_role: true,
+            role_obj_id: 9005u64,
+            initial_configure_sent: true,
+        })
+
+        // Nested subsurfaces extending outside box_rect:
+        // child at (-80,-40) size 300x100 -> global (20,60,300,100)
+        // grandchild at child+(-10,90) size 50x60 -> global (10,150,50,60)
+        assert rt.compositor.subcompositor.add_subsurface(6101u64, 6001u64, 5001u64)
+        if rt.compositor.subcompositor.nodes.get_cloned(6001u64) is .Some(nd) {
+            nd.pos_x = -80i32
+            nd.pos_y = -40i32
+            rt.compositor.subcompositor.nodes.insert(6001u64, move nd)
+        }
+        rt.dmabuf_surface_dims.insert(6001u64, (300u32, 100u32))
+        assert rt.compositor.subcompositor.add_subsurface(6102u64, 6002u64, 6001u64)
+        if rt.compositor.subcompositor.nodes.get_cloned(6002u64) is .Some(nd) {
+            nd.pos_x = -10i32
+            nd.pos_y = 90i32
+            rt.compositor.subcompositor.nodes.insert(6002u64, move nd)
+        }
+        rt.dmabuf_surface_dims.insert(6002u64, (50u32, 60u32))
+
+        // Popup of private view: global (280,110,120,80), extending right of box_rect (300).
+        rt.space.popups.add(vein.desktop.Popup {
+            id: 7001u64,
+            surface_id: 5002u64,
+            parent_surface_id: 4001u64,
+            positioner: vein.desktop.PositionerState.new(),
+            geometry: vein.desktop.Rect.new(180i32, 10i32, 120i32, 80i32),
+            grabbed: false,
+            grab_serial: 0u32,
+            mapped: true,
+        })
+        rt.handlers.xdg.popups.push(vein.handlers.XdgPopupRecord {
+            obj_id: 7001u64,
+            client_id: 1u64,
+            xdg_surface_id: 4002u64,
+            parent_xdg_surface_id: 4001u64,
+            parent_layer_surface_id: 0u64,
+            popup_id: 7001u64,
+            grabbed: false,
+            grab_serial: 0u32,
+            grab_seat_id: 0u64,
+            grab_client_id: 0u64,
+            grab_pending: false,
+        })
+        // Nested submenu of private popup: global (380,160,60,40).
+        rt.space.popups.add(vein.desktop.Popup {
+            id: 7002u64,
+            surface_id: 5003u64,
+            parent_surface_id: 4002u64,
+            positioner: vein.desktop.PositionerState.new(),
+            geometry: vein.desktop.Rect.new(100i32, 50i32, 60i32, 40i32),
+            grabbed: false,
+            grab_serial: 0u32,
+            mapped: true,
+        })
+        rt.handlers.xdg.popups.push(vein.handlers.XdgPopupRecord {
+            obj_id: 7002u64,
+            client_id: 1u64,
+            xdg_surface_id: 4003u64,
+            parent_xdg_surface_id: 4002u64,
+            parent_layer_surface_id: 0u64,
+            popup_id: 7002u64,
+            grabbed: false,
+            grab_serial: 0u32,
+            grab_seat_id: 0u64,
+            grab_client_id: 0u64,
+            grab_pending: false,
+        })
+        // Public view popup at global (470,260,50,30) must NOT be redacted.
+        rt.space.popups.add(vein.desktop.Popup {
+            id: 7005u64,
+            surface_id: 5006u64,
+            parent_surface_id: 4005u64,
+            positioner: vein.desktop.PositionerState.new(),
+            geometry: vein.desktop.Rect.new(20i32, 60i32, 50i32, 30i32),
+            grabbed: false,
+            grab_serial: 0u32,
+            mapped: true,
+        })
+
+        let origin_x: i32 = 10i32
+        let origin_y: i32 = 20i32
+        let cw: i32 = 500i32
+        let ch: i32 = 400i32
+        rt.dbus_state.cast_buf = std.Vec.filled(cw.to_u64() * ch.to_u64() * 4u64, 0x7fu8)
+        redact_private_regions_into_cast_buf(mut rt, mut_state, origin_x, origin_y, cw, ch)
+
+        // Check BGRA pixel values directly.
+        let black_pts: [(i32, i32); 5] = [(150, 150), (30, 65), (15, 155), (350, 120), (420, 170)]
+        for bi in 0..black_pts.len() {
+            let (gx, gy) = black_pts[bi]
+            let off = ((gy - origin_y).to_u64() * cw.to_u64() + (gx - origin_x).to_u64()) * 4u64
+            assert rt.dbus_state.cast_buf[off] == 0u8
+            assert rt.dbus_state.cast_buf[off + 1u64] == 0u8
+            assert rt.dbus_state.cast_buf[off + 2u64] == 0u8
+            assert rt.dbus_state.cast_buf[off + 3u64] == 255u8
+        }
+        let clean_pts: [(i32, i32); 2] = [(480, 270), (500, 50)]
+        for ci in 0..clean_pts.len() {
+            let (gx, gy) = clean_pts[ci]
+            let off = ((gy - origin_y).to_u64() * cw.to_u64() + (gx - origin_x).to_u64()) * 4u64
+            assert rt.dbus_state.cast_buf[off] == 0x7fu8
+            assert rt.dbus_state.cast_buf[off + 3u64] == 0x7fu8
+        }
+
+        // Single-window stream privacy checks.
+        let st_priv = artery.services.ScreencastStream {
+            handle: artery.services.PwVideoHandle.null(),
+            node_id: 42u32,
+            width: 200u32,
+            height: 150u32,
+            source_type: artery.services.SOURCE_WINDOW,
+            view_id: priv_vid,
+        }
+        assert screencast_target_window_private(mut_state, st_priv)
+        let st_pub = artery.services.ScreencastStream { view_id: pub_vid, ..st_priv.clone() }
+        assert !screencast_target_window_private(mut_state, st_pub)
+        let st_mon = artery.services.ScreencastStream { source_type: artery.services.SOURCE_MONITOR, ..st_priv.clone() }
+        assert !screencast_target_window_private(mut_state, st_mon)
+        let st_missing = artery.services.ScreencastStream { view_id: 9999u32, ..st_priv }
+        assert !screencast_target_window_private(mut_state, st_missing)
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "is_locked_any covers both lock_power and ext_session_lock_v1" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let display = vein.wl.Display.create()?
+        let comp = vein.compositor.CompositorState.new(0u64)
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let rt = artery.runtime.ArteryRuntime {
+            display,
+            socket_name: "wayland-test-is-locked-any",
+            space,
+            compositor: comp,
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+            fb_width: 1920u32,
+            fb_height: 1080u32,
+        }
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        assert !is_locked_any(rt, state)
+
+        state.lock_power.locked = true
+        assert is_locked_any(rt, state)
+        state.lock_power.locked = false
+        assert !is_locked_any(rt, state)
+
+        rt.handlers.session_lock.locked = true
+        assert is_locked_any(rt, state)
+        state.lock_power.locked = true
+        assert is_locked_any(rt, state)
+
+        cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "screenshot private dir and exclusive 0600 file helpers refuse symlinks and overwrite" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let base = "/tmp/artery-shot-sec-${artery.sys.ArterySys.getpid()}-${artery.sys.ArterySys.monotonic_ns()}"
+        std.sys.Fs.create_dir_mode(base, 0o700u32)?
+        let dir = "$base/shots"
+        assert artery.sys.ensure_private_dir_0700(dir)
+        assert artery.sys.ensure_private_dir_0700(dir)
+        let st = std.sys.Fs.lstat(dir)?
+        assert (st.mode & 0o7777u16) == 0o700u16
+
+        let dir_link = "$base/dir-link"
+        std.sys.Fs.symlink(dir, dir_link)?
+        assert !artery.sys.ensure_private_dir_0700(dir_link)
+        assert !artery.sys.ensure_private_dir_0700("$base/missing-parent/shots")
+
+        let shot = "$dir/shot.png"
+        assert artery.sys.write_file_exclusive(shot, [1u8, 2u8, 3u8]) == 0i32
+        let fst = std.sys.Fs.lstat(shot)?
+        assert (fst.mode & 0o7777u16) == 0o600u16
+        assert fst.len == 3u64
+
+        // O_EXCL refuses overwriting an existing file and leaves contents untouched.
+        assert artery.sys.write_file_exclusive(shot, [9u8, 9u8]) != 0i32
+        let fst2 = std.sys.Fs.lstat(shot)?
+        assert fst2.len == 3u64
+
+        // O_NOFOLLOW refuses a pre-planted symlink even to an owned file in the same dir.
+        let sym = "$dir/planted.png"
+        std.sys.Fs.symlink(shot, sym)?
+        assert artery.sys.write_file_exclusive(sym, [7u8]) != 0i32
+        assert std.sys.Fs.lstat(shot)?.len == 3u64
+
+        let _ = (try std.sys.Fs.remove(sym)).ok()
+        let _ = (try std.sys.Fs.remove(shot)).ok()
+        let _ = (try std.sys.Fs.remove(dir_link)).ok()
+        let _ = (try std.sys.Fs.remove(dir)).ok()
+        let _ = (try std.sys.Fs.remove(base)).ok()
+    }
+}
+
+test "portal close ownership predicate fails closed on empty or foreign owner" {
+    assert portal_owner_matches(":1.42", ":1.42", false)
+    assert !portal_owner_matches(":1.42", ":1.99", false)
+    assert portal_owner_matches(":1.42", ":1.99", true)
+    // Empty session owner (cast/rd/shortcuts/input_capture/inhibit) fails closed.
+    assert !portal_owner_matches("", ":1.99", false)
+    assert portal_owner_matches("", ":1.99", true)
+    // Pending pick / consent pick sender uses the same check: empty pk.sender is denied.
+    assert !portal_owner_matches("", "", false)
+    assert !portal_owner_matches("", ":1.42", false)
+}
+
+test "clipboard-only close and OpenPipeWireRemote session checks fail closed" {
+    assert !clipboard_session_close_allowed(true, false, false)
+    assert clipboard_session_close_allowed(true, true, false)
+    assert clipboard_session_close_allowed(true, false, true)
+    assert clipboard_session_close_allowed(false, false, false)
+
+    assert !screencast_pw_session_allowed("", true, false)
+    assert !screencast_pw_session_allowed("", false, true)
+    assert !screencast_pw_session_allowed("/org/freedesktop/portal/desktop/session/1/2", false, false)
+    assert screencast_pw_session_allowed("/org/freedesktop/portal/desktop/session/1/2", true, false)
+    assert screencast_pw_session_allowed("/org/freedesktop/portal/desktop/session/1/2", false, true)
+}
+
+test "remote desktop malformed Notify payloads drop without injecting fallback inputs" {
+    let rd = artery.services.ScreencastPortal.new(true)
+    assert rd.create_session("/rd/sec1", "org.example.rd", ":1.4242", true) is .Ok(())
+    assert rd.select_devices("/rd/sec1", artery.services.ALL_DEVICES) is .Ok(())
+    assert rd.request_start("/req/sec1", "/rd/sec1", "org.example.rd") is .Ok(_)
+    let res = rd.resolve_remote_consent("/req/sec1", true, artery.services.ALL_DEVICES, true, 0u32)
+    assert res is .Ok(_)
+
+    let sess = "/rd/sec1"
+    // Positive control: well-formed Notify* frames for all 6 methods still decode and validate.
+    let e1 = artery_dbus.TlvEncoder.new()
+    e1.push_str(sess)
+    e1.push_empty_array("{sv}")
+    e1.push_f64(3.5)
+    e1.push_f64(-2.25)
+    assert eval_remote_desktop_notify(rd, "NotifyPointerMotion", e1.buf.view_of().to_vec()) == .Some(.PointerMotion { dx: 3.5, dy: -2.25 })
+
+    let e2 = artery_dbus.TlvEncoder.new()
+    e2.push_str(sess)
+    e2.push_empty_array("{sv}")
+    e2.push_u32(7u32)
+    e2.push_f64(100.0)
+    e2.push_f64(200.0)
+    assert eval_remote_desktop_notify(rd, "NotifyPointerMotionAbsolute", e2.buf.view_of().to_vec()) == .Some(.PointerMotionAbsolute { stream_id: 7u32, x: 100.0, y: 200.0 })
+
+    let e3 = artery_dbus.TlvEncoder.new()
+    let opts3 = artery_dbus.TlvEncoder.new()
+    let key3 = artery_dbus.TlvEncoder.new()
+    key3.push_str("finish")
+    let val3 = artery_dbus.TlvEncoder.new()
+    val3.push_variant_bool(true)
+    opts3.push_dict_entry(key3, val3)
+    e3.push_str(sess)
+    e3.push_array("{sv}", opts3)
+    e3.push_f64(0.0)
+    e3.push_f64(4.0)
+    assert eval_remote_desktop_notify(rd, "NotifyPointerAxis", e3.buf.view_of().to_vec()) == .Some(.PointerAxis { dx: 0.0, dy: 4.0, finish: true })
+
+    let e4 = artery_dbus.TlvEncoder.new()
+    e4.push_str(sess)
+    e4.push_empty_array("{sv}")
+    e4.push_u32(7u32)
+    e4.push_u32(3u32)
+    e4.push_f64(10.0)
+    e4.push_f64(20.0)
+    assert eval_remote_desktop_notify(rd, "NotifyTouchDown", e4.buf.view_of().to_vec()) == .Some(.TouchDown { stream_id: 7u32, slot: 3u32, x: 10.0, y: 20.0 })
+
+    let e5 = artery_dbus.TlvEncoder.new()
+    e5.push_str(sess)
+    e5.push_empty_array("{sv}")
+    e5.push_u32(7u32)
+    e5.push_u32(3u32)
+    e5.push_f64(11.0)
+    e5.push_f64(21.0)
+    assert eval_remote_desktop_notify(rd, "NotifyTouchMotion", e5.buf.view_of().to_vec()) == .Some(.TouchMotion { stream_id: 7u32, slot: 3u32, x: 11.0, y: 21.0 })
+
+    let e6 = artery_dbus.TlvEncoder.new()
+    e6.push_str(sess)
+    e6.push_empty_array("{sv}")
+    e6.push_u32(3u32)
+    assert eval_remote_desktop_notify(rd, "NotifyTouchUp", e6.buf.view_of().to_vec()) == .Some(.TouchUp { slot: 3u32 })
+
+    // Malformed frames: wrong TLV tag or truncated body at each guarded scalar.
+    // Each of these previously fell back to 0.0 / stream_id=0 / slot=0 and passed validate_notify_*.
+    let bad_bodies: Vec<(str, Vec<u8>)> = []
+
+    let b1 = artery_dbus.TlvEncoder.new()
+    b1.push_str(sess)
+    b1.push_empty_array("{sv}")
+    b1.push_u32(99u32) // wrong tag for dx f64 -> used to become 0.0
+    b1.push_f64(5.0)
+    bad_bodies.push(("NotifyPointerMotion", b1.buf.view_of().to_vec()))
+
+    let b1t = artery_dbus.TlvEncoder.new()
+    b1t.push_str(sess)
+    b1t.push_empty_array("{sv}")
+    b1t.push_f64(1.25) // truncated missing dy -> used to become 0.0
+    bad_bodies.push(("NotifyPointerMotion", b1t.buf.view_of().to_vec()))
+
+    let b2 = artery_dbus.TlvEncoder.new()
+    b2.push_str(sess)
+    b2.push_empty_array("{sv}")
+    b2.push_f64(1.0) // wrong tag for stream_id u32 -> used to become stream_id=0
+    b2.push_f64(100.0)
+    b2.push_f64(200.0)
+    bad_bodies.push(("NotifyPointerMotionAbsolute", b2.buf.view_of().to_vec()))
+
+    let b3 = artery_dbus.TlvEncoder.new()
+    b3.push_str(sess)
+    b3.push_empty_array("{sv}")
+    b3.push_u32(1u32) // wrong tag for dx f64 -> used to become 0.0
+    b3.push_f64(4.0)
+    bad_bodies.push(("NotifyPointerAxis", b3.buf.view_of().to_vec()))
+
+    let b3o = artery_dbus.TlvEncoder.new()
+    b3o.push_str(sess)
+    b3o.push_u32(12345u32) // wrong tag for options array
+    b3o.push_f64(0.0)
+    b3o.push_f64(4.0)
+    bad_bodies.push(("NotifyPointerAxis", b3o.buf.view_of().to_vec()))
+
+    let b4 = artery_dbus.TlvEncoder.new()
+    b4.push_str(sess)
+    b4.push_empty_array("{sv}")
+    b4.push_u32(7u32)
+    b4.push_str("bad_slot") // wrong tag for slot u32 -> used to become slot=0
+    b4.push_f64(10.0)
+    b4.push_f64(20.0)
+    bad_bodies.push(("NotifyTouchDown", b4.buf.view_of().to_vec()))
+
+    let b4s = artery_dbus.TlvEncoder.new()
+    b4s.push_str(sess)
+    b4s.push_empty_array("{sv}")
+    b4s.push_bool(true) // wrong tag for stream_id u32 -> used to become stream_id=0
+    b4s.push_u32(0u32)
+    b4s.push_f64(10.0)
+    b4s.push_f64(20.0)
+    bad_bodies.push(("NotifyTouchDown", b4s.buf.view_of().to_vec()))
+
+    let b5 = artery_dbus.TlvEncoder.new()
+    b5.push_str(sess)
+    b5.push_empty_array("{sv}")
+    b5.push_u32(7u32)
+    b5.push_str("bad_slot") // wrong tag for slot u32 -> used to become slot=0
+    b5.push_f64(11.0)
+    b5.push_f64(21.0)
+    bad_bodies.push(("NotifyTouchMotion", b5.buf.view_of().to_vec()))
+
+    let b6 = artery_dbus.TlvEncoder.new()
+    b6.push_str(sess)
+    b6.push_empty_array("{sv}")
+    b6.push_str("not_u32") // wrong tag for slot u32 -> used to become slot=0
+    bad_bodies.push(("NotifyTouchUp", b6.buf.view_of().to_vec()))
+
+    let b6t = artery_dbus.TlvEncoder.new()
+    b6t.push_str(sess)
+    b6t.push_empty_array("{sv}") // truncated missing slot -> used to become slot=0
+    bad_bodies.push(("NotifyTouchUp", b6t.buf.view_of().to_vec()))
+
+    assert bad_bodies.len() == 10u64
+    for item in move bad_bodies {
+        assert eval_remote_desktop_notify(rd, item.0, item.1) is .None
+    }
+}
+
+test "system bus logind NameOwnerChanged checks dbus sender and refreshes inhibitor" {
+    provide { artery.sys.ArterySys } {
+        let d = DbusRuntimeState.new()
+        d.logind_owner = ":1.100"
+
+        // 1. Spoofed NameOwnerChanged (sender != org.freedesktop.DBus) must be ignored.
+        let p1: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.pipe(mut p1) == 0i32
+        d.power_state.inhibitor_fd = p1[0]
+        let s1 = artery_dbus.TlvEncoder.new()
+        s1.push_str(artery.services.LOGIND_BUS)
+        s1.push_str(":1.100")
+        s1.push_str("")
+        assert !apply_logind_name_owner(mut d, ":1.666", s1.buf.view_of().to_vec())
+        assert d.logind_owner == ":1.100"
+        assert d.power_state.inhibitor_fd == p1[0]
+        // Read end is still open (not closed by release_sleep_inhibitor).
+        assert artery.sys.ArterySys.fd_close(p1[0]) == 0i32
+        let _ = artery.sys.ArterySys.fd_close(p1[1])
+        d.power_state.inhibitor_fd = -1i32
+
+        // 2. Legitimate logind departure releases inhibitor fd and clears logind_owner (no re-acquire).
+        let p2: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.pipe(mut p2) == 0i32
+        d.logind_owner = ":1.100"
+        d.power_state.inhibitor_fd = p2[0]
+        let s2 = artery_dbus.TlvEncoder.new()
+        s2.push_str(artery.services.LOGIND_BUS)
+        s2.push_str(":1.100")
+        s2.push_str("")
+        assert !apply_logind_name_owner(mut d, "org.freedesktop.DBus", s2.buf.view_of().to_vec())
+        assert d.logind_owner.is_empty()
+        assert d.power_state.inhibitor_fd == -1i32
+        assert artery.sys.ArterySys.fd_close(p2[0]) != 0i32 // already closed
+        let _ = artery.sys.ArterySys.fd_close(p2[1])
+
+        // 3. Logind restart (new owner appears) releases stale inhibitor fd and requests re-acquire.
+        let p3: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.pipe(mut p3) == 0i32
+        d.power_state.inhibitor_fd = p3[0]
+        let s3 = artery_dbus.TlvEncoder.new()
+        s3.push_str(artery.services.LOGIND_BUS)
+        s3.push_str("")
+        s3.push_str(":1.200")
+        assert apply_logind_name_owner(mut d, "org.freedesktop.DBus", s3.buf.view_of().to_vec())
+        assert d.logind_owner == ":1.200"
+        assert d.power_state.inhibitor_fd == -1i32
+        assert artery.sys.ArterySys.fd_close(p3[0]) != 0i32 // stale fd was closed
+        let _ = artery.sys.ArterySys.fd_close(p3[1])
+
+        // 4. Owner transition from one unique name to another also replaces a live inhibitor fd.
+        let p4: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.pipe(mut p4) == 0i32
+        d.power_state.inhibitor_fd = p4[0]
+        let s4 = artery_dbus.TlvEncoder.new()
+        s4.push_str(artery.services.LOGIND_BUS)
+        s4.push_str(":1.200")
+        s4.push_str(":1.201")
+        assert apply_logind_name_owner(mut d, "org.freedesktop.DBus", s4.buf.view_of().to_vec())
+        assert d.logind_owner == ":1.201"
+        assert d.power_state.inhibitor_fd == -1i32
+        assert artery.sys.ArterySys.fd_close(p4[0]) != 0i32
+        let _ = artery.sys.ArterySys.fd_close(p4[1])
+
+        // 5. Duplicate owner notification with a healthy inhibitor does not churn it.
+        d.power_state.inhibitor_fd = 42i32
+        assert !apply_logind_name_owner(mut d, "org.freedesktop.DBus", s4.buf.view_of().to_vec())
+        assert d.power_state.inhibitor_fd == 42i32
+    }
 }

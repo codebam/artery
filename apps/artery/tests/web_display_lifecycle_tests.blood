@@ -1,0 +1,260 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Integration tests for the web display lifecycle inside `apps/artery`:
+/// `artery.web.reload_action` origin checks against `artery_ipc` URL helpers,
+/// bridge shim contract, display config validation, and DMA-BUF plane /
+/// frame-generation lifecycle invariants.
+namespace artery.tests
+
+test "reload_action reloads in place for loopback and file origins" {
+    let generated = artery_ipc.file_url("/usr/share/viewport/index.html")
+    assert generated == "file:///usr/share/viewport/index.html"
+    assert artery_ipc.shell_url_allowed(generated)
+    assert artery.web.reload_action(.Some(generated.clone()), true) == .Reload
+    assert artery.web.reload_action(.Some(generated.clone()), false) == .Reload
+
+    let locals: [str; 8] = [
+        "file:///usr/share/viewport/index.html",
+        "file://localhost/usr/share/viewport/index.html",
+        "file:/usr/share/viewport/index.html",
+        "http://localhost:3000/",
+        "http://127.0.0.1:8080/shell",
+        "https://localhost/",
+        "http://[::1]:3000/",
+        "https://[::1]/",
+    ]
+    for i in 0..8 {
+        assert artery_ipc.shell_url_allowed(locals[i])
+        assert artery.web.reload_action(.Some(locals[i].clone()), true) == .Reload
+        assert artery.web.reload_action(.Some(locals[i].clone()), false) == .Reload
+    }
+
+    assert artery.web.reload_action(.Some("https://example.com/"), true) == .LoadShell
+    assert artery.web.reload_action(.Some("https://example.com/"), false) == .Nothing
+    assert artery.web.reload_action(.None, true) == .LoadShell
+    assert artery.web.reload_action(.None, false) == .Nothing
+}
+
+test "reload_action rejects deceptive loopback origins" {
+    let bad: [str; 18] = [
+        "http://127.0.0.1.evil.com/",
+        "http://localhost.attacker.com/",
+        "http://***@evil.com/",
+        "http://***@127.0.0.1/",
+        "http://evil.com/?localhost",
+        "http://127.0.0.1%2eevil.com/",
+        "http://127.0.0.2/",
+        "http://127.0.0.1.nip.io/",
+        "https://[::1].evil.com/",
+        "http://[:***@evil.com/",
+        "http://localhost:65536/",
+        "http://127.0.0.1:99999/",
+        "file://evil.com/share",
+        "file:///\\evil.com/share",
+        "javascript:alert(1)",
+        "data:text/html,<script>",
+        "//localhost/",
+        "",
+    ]
+    for i in 0..18 {
+        assert !artery_ipc.shell_url_allowed(bad[i])
+        assert artery.web.reload_action(.Some(bad[i].clone()), true) == .LoadShell
+        assert artery.web.reload_action(.Some(bad[i].clone()), false) == .Nothing
+    }
+}
+
+test "web bridge shim and encoded file urls satisfy lifecycle contracts" {
+    let shim = artery.web.bridge_shim()
+    assert !shim.is_empty()
+    assert shim == artery_ipc.BRIDGE_SHIM
+    assert shim.contains("window.webkit.messageHandlers.viewport")
+    assert shim.contains(artery_ipc.BINDING)
+    assert shim.contains("postMessage")
+    assert shim.contains("JSON.stringify(message)")
+    assert shim.contains("typeof serialized !== 'string'")
+    assert shim.contains("window.top !== window")
+
+    let encoded = artery.web.file_url("/tmp/my wall\\pic #1?.png")
+    assert encoded == "file:///tmp/my%20wall%5Cpic%20%231%3F.png"
+    assert artery_ipc.file_url("/tmp/my wall\\pic #1?.png") == encoded
+    assert encoded.contains("%5C")
+    assert artery_ipc.shell_url_allowed(encoded)
+    assert artery.web.reload_action(.Some(encoded), false) == .Reload
+
+    let control = artery.web.file_url("/a\tb\nc")
+    assert control == "file:///a%09b%0Ac"
+    assert artery.web.file_url("/caf\u{e9}") == "file:///caf%C3%A9"
+    assert artery.web.file_url("relative path") == "file:///relative%20path"
+    assert artery.web.file_url("") == "file:///"
+    assert artery_ipc.shell_url_allowed(control)
+    assert artery_ipc.shell_url_allowed(artery.web.file_url("/caf\u{e9}"))
+}
+
+test "display config validate rejects missing drm nodes" {
+    let ok_cfg = artery.web.DisplayConfig {
+        primary_node: "/dev/dri/card0"
+        render_node: "/dev/dri/renderD128"
+        format_codes: [0x34324241u32]
+        format_modifiers: [0u64]
+    }
+    let ok = try {
+        ok_cfg.validate()?
+        true
+    } catch {
+        _ => false
+    }
+    assert ok
+
+    let missing_primary = artery.web.DisplayConfig {
+        primary_node: ""
+        render_node: "/dev/dri/renderD128"
+        format_codes: []
+        format_modifiers: []
+    }
+    let bad_primary = try {
+        missing_primary.validate()?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_primary
+
+    let missing_render = artery.web.DisplayConfig {
+        primary_node: "/dev/dri/card0"
+        render_node: ""
+        format_codes: []
+        format_modifiers: []
+    }
+    let bad_render = try {
+        missing_render.validate()?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_render
+
+    let both_missing = artery.web.DisplayConfig {
+        primary_node: ""
+        render_node: ""
+        format_codes: []
+        format_modifiers: []
+    }
+    let bad_both = try {
+        both_missing.validate()?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_both
+}
+
+test "dmabuf plane validation accepts 1..=4 non-negative planes and rejects bad descriptors" {
+    let one: Vec<artery.web.Plane> = [artery.web.Plane { fd: 0, offset: 0, stride: 16 }]
+    let ok_one = try {
+        artery.web.validate_frame_planes(one.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    assert ok_one
+
+    let four: Vec<artery.web.Plane> = [
+        artery.web.Plane { fd: 3, offset: 0, stride: 256 }
+        artery.web.Plane { fd: 4, offset: 4096, stride: 256 }
+        artery.web.Plane { fd: 5, offset: 8192, stride: 256 }
+        artery.web.Plane { fd: 6, offset: 12288, stride: 256 }
+    ]
+    let ok_four = try {
+        artery.web.validate_frame_planes(four.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    assert ok_four
+
+    let empty: Vec<artery.web.Plane> = []
+    let bad_empty = try {
+        artery.web.validate_frame_planes(empty.view_of())?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_empty
+
+    let five: Vec<artery.web.Plane> = [
+        artery.web.Plane { fd: 1, offset: 0, stride: 64 }
+        artery.web.Plane { fd: 2, offset: 0, stride: 64 }
+        artery.web.Plane { fd: 3, offset: 0, stride: 64 }
+        artery.web.Plane { fd: 4, offset: 0, stride: 64 }
+        artery.web.Plane { fd: 5, offset: 0, stride: 64 }
+    ]
+    let bad_five = try {
+        artery.web.validate_frame_planes(five.view_of())?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_five
+
+    let neg: Vec<artery.web.Plane> = [
+        artery.web.Plane { fd: 3, offset: 0, stride: 64 }
+        artery.web.Plane { fd: -2, offset: 0, stride: 64 }
+    ]
+    let bad_neg = try {
+        artery.web.validate_frame_planes(neg.view_of())?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_neg
+
+    provide { artery.web.WpeShim } {
+        let shim_one: Vec<i32> = [0]
+        assert artery.web.shim_validate_planes(shim_one.view_of())
+        let shim_four: Vec<i32> = [3, 4, 5, 6]
+        assert artery.web.shim_validate_planes(shim_four.view_of())
+        let shim_empty: Vec<i32> = []
+        assert !artery.web.shim_validate_planes(shim_empty.view_of())
+        let shim_five: Vec<i32> = [3, 4, 5, 6, 7]
+        assert !artery.web.shim_validate_planes(shim_five.view_of())
+        let shim_neg: Vec<i32> = [3, -2]
+        assert !artery.web.shim_validate_planes(shim_neg.view_of())
+    }
+}
+
+test "frame generation retires old tokens and keeps newest token live" {
+    let g = artery.web.FrameGeneration.new()
+    assert g.current() == 0
+    let f0 = artery.web.FrameToken.from_raw(0x100u64, 0)
+    assert f0.is_live(g)
+    let premature = artery.web.FrameToken.from_raw(0x101u64, 1)
+    assert !premature.is_live(g)
+
+    g.bump()
+    assert g.current() == 1
+    assert !f0.is_live(g)
+    assert premature.is_live(g)
+
+    let f1 = artery.web.FrameToken.from_raw(0x200u64, g.current())
+    assert f1.is_live(g)
+    assert !f0.is_live(g)
+
+    // Simulate repeated web-process death / respawn cycles.
+    let cycles = 0u64
+    while cycles < 64 {
+        g.bump()
+        cycles = cycles + 1
+    }
+    assert g.current() == 65
+    assert !f0.is_live(g)
+    assert !f1.is_live(g)
+    assert !premature.is_live(g)
+
+    let live = artery.web.FrameToken.from_raw(0x300u64, g.current())
+    assert live.is_live(g)
+    let stale = artery.web.FrameToken.from_raw(0x300u64, g.current() - 1)
+    assert !stale.is_live(g)
+    let same_gen_other_raw = artery.web.FrameToken.from_raw(0x999u64, g.current())
+    assert same_gen_other_raw.is_live(g)
+    let max_gen = artery.web.FrameToken.from_raw(0x300u64, std.u64.MAX)
+    assert !max_gen.is_live(g)
+}

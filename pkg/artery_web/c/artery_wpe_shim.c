@@ -147,11 +147,19 @@ static gboolean artery_shim_view_render_buffer(WPEView *view,
         return FALSE;
     }
 
+    int buf_width = wpe_buffer_get_width(buffer);
+    int buf_height = wpe_buffer_get_height(buffer);
+    if (buf_width <= 0 || buf_height <= 0) {
+        g_set_error(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED,
+            "DMA-BUF dimensions %d x %d are not positive", buf_width, buf_height);
+        return FALSE;
+    }
+
     WPEBufferDMABuf *dmabuf = WPE_BUFFER_DMA_BUF(buffer);
     ArteryShimFrame frame;
     memset(&frame, 0, sizeof(frame));
-    frame.width = (uint32_t)wpe_buffer_get_width(buffer);
-    frame.height = (uint32_t)wpe_buffer_get_height(buffer);
+    frame.width = (uint32_t)buf_width;
+    frame.height = (uint32_t)buf_height;
     frame.format = wpe_buffer_dma_buf_get_format(dmabuf);
     frame.modifier = wpe_buffer_dma_buf_get_modifier(dmabuf);
     frame.n_planes = wpe_buffer_dma_buf_get_n_planes(dmabuf);
@@ -185,6 +193,10 @@ static gboolean artery_shim_view_render_buffer(WPEView *view,
         return FALSE;
     }
 
+    /* wpe_buffer_get_rendering_fence() returns a fd borrowed from @buffer
+     * (unlike wpe_buffer_take_rendering_fence()); the WPEBuffer retains
+     * ownership. Never close it on refusal, or WPEBuffer would later double-close
+     * or close a reused fd. Compositors keeping the fd must dup() it. */
     frame.fence_fd = wpe_buffer_get_rendering_fence(buffer);
     if (!self->callbacks.render_frame(self->callbacks.user, &frame)) {
         g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED,
@@ -308,9 +320,10 @@ ArteryShimDisplay *artery_shim_display_new(
     const ArteryShimCallbacks *callbacks,
     char **error_out)
 {
-    if (config == NULL || config->render_node == NULL || config->primary_node == NULL) {
+    if (config == NULL || config->render_node == NULL || config->primary_node == NULL ||
+        config->render_node[0] == '\0' || config->primary_node[0] == '\0') {
         if (error_out != NULL) {
-            *error_out = dup_cstring("both a primary and a render node are required");
+            *error_out = dup_cstring("non-empty primary and render nodes are required");
         }
         return NULL;
     }
@@ -329,6 +342,13 @@ ArteryShimDisplay *artery_shim_display_new(
     }
     if (config->n_formats > 0 && config->format_codes != NULL && config->format_modifiers != NULL) {
         WPEBufferFormatsBuilder *builder = wpe_buffer_formats_builder_new(display->drm_device);
+        if (builder == NULL) {
+            if (error_out != NULL) {
+                *error_out = dup_cstring("could not create WPE buffer formats builder");
+            }
+            g_object_unref(display);
+            return NULL;
+        }
         wpe_buffer_formats_builder_append_group(builder,
             display->drm_device, WPE_BUFFER_FORMAT_USAGE_RENDERING);
         for (uint32_t i = 0; i < config->n_formats; i++) {
@@ -361,7 +381,8 @@ void artery_shim_display_free(ArteryShimDisplay *display)
 
 void *artery_shim_display_handle(ArteryShimDisplay *display)
 {
-    return display != NULL ? display->display : NULL;
+    return (display != NULL && display->display != NULL)
+        ? (void *)display->display->drm_device : NULL;
 }
 
 int artery_shim_display_has_wpe(const ArteryShimDisplay *display)
@@ -422,6 +443,9 @@ void artery_shim_pointer_motion(ArteryShimDisplay *display,
         ? WPE_EVENT_POINTER_LEAVE : WPE_EVENT_POINTER_MOVE;
     WPEEvent *event = wpe_event_pointer_move_new(type, view,
         WPE_INPUT_SOURCE_MOUSE, time_msec, modifiers, x, y, 0, 0);
+    if (event == NULL) {
+        return;
+    }
     wpe_view_event(view, event);
     wpe_event_unref(event);
 }
@@ -435,10 +459,16 @@ void artery_shim_pointer_button(ArteryShimDisplay *display,
     }
     WPEView *view = display->display->view;
     guint wpe_button = artery_wpe_map_button(button);
+    if (wpe_button == 0) {
+        return;
+    }
     WPEEvent *event = wpe_event_pointer_button_new(
         pressed ? WPE_EVENT_POINTER_DOWN : WPE_EVENT_POINTER_UP,
         view, WPE_INPUT_SOURCE_MOUSE, time_msec, modifiers, wpe_button,
         x, y, pressed ? 1 : 0);
+    if (event == NULL) {
+        return;
+    }
     wpe_view_event(view, event);
     wpe_event_unref(event);
 }
@@ -453,6 +483,9 @@ void artery_shim_pointer_axis(ArteryShimDisplay *display,
     WPEView *view = display->display->view;
     WPEEvent *event = wpe_event_scroll_new(view, WPE_INPUT_SOURCE_MOUSE,
         time_msec, modifiers, -dx, -dy, precise, FALSE, x, y);
+    if (event == NULL) {
+        return;
+    }
     wpe_view_event(view, event);
     wpe_event_unref(event);
 }
@@ -468,6 +501,9 @@ void artery_shim_keyboard_key(ArteryShimDisplay *display,
     WPEEvent *event = wpe_event_keyboard_new(
         pressed ? WPE_EVENT_KEYBOARD_KEY_DOWN : WPE_EVENT_KEYBOARD_KEY_UP,
         view, WPE_INPUT_SOURCE_KEYBOARD, time_msec, modifiers, keycode, keysym);
+    if (event == NULL) {
+        return;
+    }
     wpe_view_event(view, event);
     wpe_event_unref(event);
 }
@@ -520,12 +556,18 @@ static uint32_t wpe_dlopen_load(ArteryWpeDynamic *dyn)
     }
     if (dyn->platform_lib != NULL) {
         bits |= ARTERY_WPE_PROBE_PLATFORM;
-        *(void **)&dyn->drm_device_new = dlsym(dyn->platform_lib, "wpe_drm_device_new");
-        *(void **)&dyn->drm_device_unref = dlsym(dyn->platform_lib, "wpe_drm_device_unref");
-        *(void **)&dyn->view_buffer_rendered = dlsym(dyn->platform_lib, "wpe_view_buffer_rendered");
-        *(void **)&dyn->view_resized = dlsym(dyn->platform_lib, "wpe_view_resized");
-        *(void **)&dyn->view_map = dlsym(dyn->platform_lib, "wpe_view_map");
-        *(void **)&dyn->view_focus_in = dlsym(dyn->platform_lib, "wpe_view_focus_in");
+        void *sym = dlsym(dyn->platform_lib, "wpe_drm_device_new");
+        memcpy(&dyn->drm_device_new, &sym, sizeof(sym));
+        sym = dlsym(dyn->platform_lib, "wpe_drm_device_unref");
+        memcpy(&dyn->drm_device_unref, &sym, sizeof(sym));
+        sym = dlsym(dyn->platform_lib, "wpe_view_buffer_rendered");
+        memcpy(&dyn->view_buffer_rendered, &sym, sizeof(sym));
+        sym = dlsym(dyn->platform_lib, "wpe_view_resized");
+        memcpy(&dyn->view_resized, &sym, sizeof(sym));
+        sym = dlsym(dyn->platform_lib, "wpe_view_map");
+        memcpy(&dyn->view_map, &sym, sizeof(sym));
+        sym = dlsym(dyn->platform_lib, "wpe_view_focus_in");
+        memcpy(&dyn->view_focus_in, &sym, sizeof(sym));
     }
     if (dyn->webkit_lib != NULL) {
         bits |= ARTERY_WPE_PROBE_WEBKIT;
@@ -533,25 +575,31 @@ static uint32_t wpe_dlopen_load(ArteryWpeDynamic *dyn)
     return bits;
 }
 
+/* libWPEPlatform and libWPEWebKit register static GLib GTypes and other process
+ * state on load; dlclose()ing them once they have been used (or probed) can
+ * unload type info still referenced by live or future GObjects. Keep every
+ * dlopen() reference for the process lifetime and never call dlclose(). */
 static void wpe_dlopen_close(ArteryWpeDynamic *dyn)
 {
-    if (dyn->webkit_lib != NULL) {
-        dlclose(dyn->webkit_lib);
-        dyn->webkit_lib = NULL;
+    if (dyn == NULL) {
+        return;
     }
-    if (dyn->platform_lib != NULL) {
-        dlclose(dyn->platform_lib);
-        dyn->platform_lib = NULL;
-    }
+    dyn->webkit_lib = NULL;
+    dyn->platform_lib = NULL;
 }
 
 uint32_t artery_wpe_probe(void)
 {
-    ArteryWpeDynamic dyn;
-    memset(&dyn, 0, sizeof(dyn));
-    uint32_t bits = wpe_dlopen_load(&dyn);
-    wpe_dlopen_close(&dyn);
-    return bits;
+    static int probe_cached = 0;
+    static uint32_t probe_bits = 0;
+    if (!probe_cached) {
+        ArteryWpeDynamic dyn;
+        memset(&dyn, 0, sizeof(dyn));
+        probe_bits = wpe_dlopen_load(&dyn);
+        /* Retain the dlopen references intentionally; never dlclose them. */
+        probe_cached = 1;
+    }
+    return probe_bits;
 }
 
 ArteryShimDisplay *artery_shim_display_new(
@@ -559,9 +607,10 @@ ArteryShimDisplay *artery_shim_display_new(
     const ArteryShimCallbacks *callbacks,
     char **error_out)
 {
-    if (config == NULL || config->render_node == NULL || config->primary_node == NULL) {
+    if (config == NULL || config->render_node == NULL || config->primary_node == NULL ||
+        config->render_node[0] == '\0' || config->primary_node[0] == '\0') {
         if (error_out != NULL) {
-            *error_out = dup_cstring("both a primary and a render node are required");
+            *error_out = dup_cstring("non-empty primary and render nodes are required");
         }
         return NULL;
     }
@@ -578,16 +627,21 @@ ArteryShimDisplay *artery_shim_display_new(
         return NULL;
     }
 
-    void *drm = NULL;
-    if (dyn.drm_device_new != NULL) {
-        drm = dyn.drm_device_new(config->primary_node, config->render_node);
-        if (drm == NULL) {
-            wpe_dlopen_close(&dyn);
-            if (error_out != NULL) {
-                *error_out = dup_cstring("could not open the DRM device for the display");
-            }
-            return NULL;
+    if (dyn.drm_device_new == NULL) {
+        wpe_dlopen_close(&dyn);
+        if (error_out != NULL) {
+            *error_out = dup_cstring("wpe_drm_device_new symbol is missing");
         }
+        return NULL;
+    }
+
+    void *drm = dyn.drm_device_new(config->primary_node, config->render_node);
+    if (drm == NULL) {
+        wpe_dlopen_close(&dyn);
+        if (error_out != NULL) {
+            *error_out = dup_cstring("could not open the DRM device for the display");
+        }
+        return NULL;
     }
 
     ArteryShimDisplay *handle = (ArteryShimDisplay *)calloc(1, sizeof(*handle));

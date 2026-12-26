@@ -202,6 +202,28 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
     }
 }
 
+/// Build the background shell pipeline that exports the active session environment to
+/// systemd + D-Bus, starts `viewport-session.target`, and try-restarts stale live portal
+/// daemons once the compositor's own portal backend is registered on D-Bus.
+pub fn build_session_portal_sync_cmd(has_display: bool, has_xcursor_theme: bool, has_xcursor_size: bool) -> str {
+    let vars = "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE"
+    if has_display {
+        vars = "$vars DISPLAY"
+    }
+    if has_xcursor_theme {
+        vars = "$vars XCURSOR_THEME"
+    }
+    if has_xcursor_size {
+        vars = "$vars XCURSOR_SIZE"
+    }
+    let unset_step = if has_display {
+        ""
+    } else {
+        "systemctl --user unset-environment DISPLAY 2>/dev/null || true; "
+    }
+    "{ ${unset_step}systemctl --user import-environment ${vars} 2>/dev/null || true; dbus-update-activation-environment --systemd ${vars} 2>/dev/null || true; systemctl --user start viewport-session.target 2>/dev/null || true; systemctl --user try-restart xdg-desktop-portal.service xdg-desktop-portal-wlr.service xdg-desktop-portal-gtk.service 2>/dev/null || true; } >/dev/null 2>&1"
+}
+
 priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
     for i in 0..args.len() {
         if args[i] == "--help" || args[i] == "-h" {
@@ -374,10 +396,6 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     rt.configure_xwayland_from_config(state.config)
     rt.try_start_xwayland()
 
-    if want_drm {
-        let _ = artery.sys.spawn_sh("dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE >/dev/null 2>&1")
-    }
-
     let sock: Option<str> = match opts.socket_path {
         .Some(p) => Option<str>.Some(p.clone())
         .None => artery.ipc.server.default_socket_path()
@@ -420,6 +438,13 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     rt.sync_ei_loop_fds()
     artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
     rt.sync_portal_cursor_from_config(state)
+    if want_drm {
+        let has_display = std.sys.Env.var("DISPLAY").is_some()
+        let has_xcursor_theme = std.sys.Env.var("XCURSOR_THEME").is_some()
+        let has_xcursor_size = std.sys.Env.var("XCURSOR_SIZE").is_some()
+        let sync_cmd = build_session_portal_sync_cmd(has_display, has_xcursor_theme, has_xcursor_size)
+        let _ = artery.sys.spawn_sh(sync_cmd)
+    }
     rt.last_portals_locked = state.lock_power.locked || rt.handlers.session_lock.locked
 
     // Launch out-of-process shell (explicit VIEWPORT_SHELL_BIN or sibling artery-shell-<backend>).
@@ -501,6 +526,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             || !rt.dbus_state.pw_streams.is_empty()
             || !state.fade.ghosts.is_empty()
             || !state.fade.popup_fades.is_empty()
+            || !rt.xw.pending_writes.is_empty()
         {
             4i32
         } else if state.lock_power.auth.in_flight() {
@@ -633,6 +659,16 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         for i in 0..pending.len() {
             let pair = pending[i]
             artery.ipc.server.dispatch_line(mut state, pair.0, pair.1)
+            // `server.blood` filters `clipboard_history_json` for per-id `clipboard.forget`
+            // without setting `pending_clip_forget`; queue the matching removal from
+            // runtime `rt.lc.clip_history` for authorized, unlocked requests here.
+            if pair.1.contains("clipboard.forget") && state.ipc.is_client_trusted(pair.0) && !state.lock_power.locked {
+                if artery.runtime_lock_clip.parse_clipboard_forget_target(pair.1) is .Some(target_opt) {
+                    if target_opt is .Some(forget_id) {
+                        state.pending_clip_forget_id = .Some(forget_id)
+                    }
+                }
+            }
             if pair.1.contains("\"shell.focus\"") {
                 if rt.shell_surface_id != 0u64 {
                     rt.focus_wl_surface(rt.shell_surface_id)
@@ -690,7 +726,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         if state.pending_clip_paste_id is .Some(cid) {
             state.pending_clip_paste_id = .None
             if artery.runtime_lock_clip.paste_history_entry(mut rt.lc, mut rt.handlers.selection, cid) {
-                rt.publish_clipboard_bytes(false, rt.lc.internal_clip_mimes.clone(), rt.lc.internal_clip_bytes.clone(), false)
+                rt.publish_clipboard_bytes(false, rt.lc.internal_clip_mimes.clone(), rt.lc.internal_clip_bytes.clone(), false, state.lock_power.locked || rt.handlers.session_lock.locked)
             }
             state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
             rt.last_clip_id_formatted = rt.lc.next_clip_id
@@ -698,12 +734,20 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
         if state.pending_clip_forget {
             state.pending_clip_forget = false
+            state.pending_clip_forget_id = .None
             artery.runtime_lock_clip.forget_clipboard(mut rt.lc, mut rt.handlers.selection)
             rt.clear_clipboard(false)
+            rt.clear_clipboard(true)
             rt.xw.clip_history = []
             state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
             rt.last_clip_id_formatted = rt.lc.next_clip_id
             rt.display.flush()
+        }
+        if state.pending_clip_forget_id is .Some(forget_id) {
+            state.pending_clip_forget_id = .None
+            let _ = artery.runtime_lock_clip.forget_clipboard_entry(mut rt.lc, forget_id)
+            state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
+            rt.last_clip_id_formatted = rt.lc.next_clip_id
         }
         if !state.pending_close_view_ids.is_empty() {
             let close_ids = state.pending_close_view_ids.clone()
@@ -766,7 +810,10 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             state.ipc.flush_and_reap(now_ms)
         }
         if !rt.xw.pending_reads.is_empty() {
-            rt.poll_xw_pending_reads(now_ms)
+            rt.poll_xw_pending_reads(now_ms, state.lock_power.locked || rt.handlers.session_lock.locked)
+        }
+        if !rt.xw.pending_writes.is_empty() {
+            rt.poll_xw_pending_writes(now_ms)
         }
         let pam_verdict: Option<artery.state.lock_power.PamVerdict> = .None
         if state.pending_unlock.clone() is .Some((ugen, upw)) {
@@ -834,7 +881,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             }
             if x11_had_events || rt.x11_dirty {
                 rt.x11_dirty = false
-                rt.sync_x11_selections()
+                rt.sync_x11_selections(state.lock_power.locked || rt.handlers.session_lock.locked)
                 rt.sync_x11_views(mut state, now_ms)
                 rt.configures_dirty = true
             }

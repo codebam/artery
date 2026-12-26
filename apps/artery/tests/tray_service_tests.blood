@@ -1,0 +1,577 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Consolidated unit and security regression coverage for `apps/artery/services/tray.blood`.
+/// Verifies `opt_b14_tray_sec` and `opt_b14_tray_fix` invariants: safe theme validation,
+/// D-Bus SNI name/path syntax, owner hijack rejection, host/item ceilings, UTF-8 bounded
+/// item fields, overflow-safe pixmap selection with budget/URL fallback, deterministic
+/// snapshot ordering with 4 MiB icon budget, and menu traversal bounds.
+namespace artery.tests
+
+/// Build a valid-sized ARGB32 pixmap filled with one byte value.
+fn tray_solid_argb(w: u32, h: u32, byte: u8) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.filled(w.to_u64() * h.to_u64() * 4u64, byte)
+    out
+}
+
+/// Build a deterministic high-entropy ARGB32 pixmap that resists PNG compression.
+fn tray_noisy_argb(w: u32, h: u32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let out: Vec<u8> = std.Vec.with_capacity(total)
+    let state: u64 = 1u64
+    let i: u64 = 0
+    while i < total {
+        state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+        let b = ((state / 65536u64) % 256u64).to_u8()
+        out.push(b)
+        i += 1
+    }
+    out
+}
+
+/// Construct a tray item with the given display fields for `bound_tray_item` tests.
+fn tray_item_with_fields(title: str, tooltip: str, icon_name: str, theme_path: str) -> artery.services.TrayItem {
+    artery.services.TrayItem {
+        id: "org.test.Item/StatusNotifierItem",
+        bus_name: "org.test.Item",
+        object_path: "/StatusNotifierItem",
+        owner: ":1.5",
+        title: title.clone(),
+        tooltip: tooltip.clone(),
+        status: "Active",
+        icon_name: icon_name.clone(),
+        icon_theme_path: theme_path.clone(),
+        icon_url: "data:image/png;base64,AAA",
+        menu_path: "/MenuBar",
+        item_is_menu: true,
+        unresponsive: true,
+    }
+}
+
+/// Clone an item from the watcher map, replacing only its icon URL.
+fn tray_set_icon_url(mut w: artery.services.TrayWatcher, key: str, url: str) {
+    if w.items.get_cloned_str(key) is .Some(item) {
+        w.items.insert(key.clone(), artery.services.TrayItem {
+            id: item.id.clone(),
+            bus_name: item.bus_name.clone(),
+            object_path: item.object_path.clone(),
+            owner: item.owner.clone(),
+            title: item.title.clone(),
+            tooltip: item.tooltip.clone(),
+            status: item.status.clone(),
+            icon_name: item.icon_name.clone(),
+            icon_theme_path: item.icon_theme_path.clone(),
+            icon_url: url.clone(),
+            menu_path: item.menu_path.clone(),
+            item_is_menu: item.item_is_menu,
+            unresponsive: item.unresponsive,
+        })
+    }
+}
+
+test "tray watcher new validates icon theme and falls back to hicolor" {
+    let empty = artery.services.TrayWatcher.new("")
+    assert empty.icon_theme == "hicolor"
+    let good = artery.services.TrayWatcher.new("Adwaita")
+    assert good.icon_theme == "Adwaita"
+    let dotted = artery.services.TrayWatcher.new(".")
+    assert dotted.icon_theme == "hicolor"
+    let dotdot = artery.services.TrayWatcher.new("..")
+    assert dotdot.icon_theme == "hicolor"
+    let traversal = artery.services.TrayWatcher.new("../../etc")
+    assert traversal.icon_theme == "hicolor"
+    let absolute = artery.services.TrayWatcher.new("/etc/passwd")
+    assert absolute.icon_theme == "hicolor"
+    let slash = artery.services.TrayWatcher.new("foo/bar")
+    assert slash.icon_theme == "hicolor"
+    let backslash = artery.services.TrayWatcher.new("foo\\bar")
+    assert backslash.icon_theme == "hicolor"
+}
+
+test "tray parse_sni_registration rejects empty and oversized services" {
+    assert artery.services.parse_sni_registration("", ":1.5") is .None
+    let long_bus = std.text.repeat("a", artery.services.MAX_TRAY_PATH + 1u64)
+    assert artery.services.parse_sni_registration(long_bus, ":1.5") is .None
+    let long_path = std.text.concat("/", std.text.repeat("p", artery.services.MAX_TRAY_PATH))
+    assert long_path.len() == artery.services.MAX_TRAY_PATH + 1u64
+    assert artery.services.parse_sni_registration(long_path, ":1.5") is .None
+    let exact_path = std.text.concat("/", std.text.repeat("p", artery.services.MAX_TRAY_PATH - 1u64))
+    assert exact_path.len() == artery.services.MAX_TRAY_PATH
+    assert artery.services.parse_sni_registration(exact_path, ":1.5") is .Some(_)
+}
+
+test "tray parse_sni_registration handles object paths and validates bus/path syntax" {
+    let item_path = "/StatusNotifierItem"
+    let with_sender = artery.services.parse_sni_registration(item_path, ":1.42")
+    if with_sender is .Some((bus, path)) {
+        assert bus == ":1.42"
+        assert path == item_path
+    } else {
+        assert false
+    }
+    assert artery.services.parse_sni_registration(item_path, "") is .None
+    assert artery.services.parse_sni_registration(item_path, "bad") is .None
+    assert artery.services.parse_sni_registration(item_path, "evil/name") is .None
+    assert artery.services.parse_sni_registration("/", ":1.42") is .Some((":1.42", "/"))
+    assert artery.services.parse_sni_registration("/ok_path/Item2", ":1.7") is .Some((":1.7", "/ok_path/Item2"))
+
+    // Path service never echoes the path as a bus name, preventing key collisions.
+    let collision = artery.services.parse_sni_registration("/Foo", ":1.5")
+    if collision is .Some((bus, path)) {
+        assert bus == ":1.5"
+        assert path == "/Foo"
+    } else {
+        assert false
+    }
+
+    // Invalid object path syntax rejected when sender is present.
+    assert artery.services.parse_sni_registration("/Status//Item", ":1.5") is .None
+    assert artery.services.parse_sni_registration("/Status/..", ":1.5") is .None
+    assert artery.services.parse_sni_registration("/../etc", ":1.5") is .None
+    assert artery.services.parse_sni_registration("/Status/", ":1.5") is .None
+    assert artery.services.parse_sni_registration("//", ":1.5") is .None
+    assert artery.services.parse_sni_registration("/Status Item", ":1.5") is .None
+    assert artery.services.parse_sni_registration("/Status-Item", ":1.5") is .None
+
+    // Well-known bus name service resolves to the default item path.
+    let well_known = artery.services.parse_sni_registration("org.kde.StatusNotifierItem", ":1.5")
+    if well_known is .Some((bus, path)) {
+        assert bus == "org.kde.StatusNotifierItem"
+        assert path == artery.services.SNI_DEFAULT_PATH
+    } else {
+        assert false
+    }
+    let hyphen_ok = artery.services.parse_sni_registration("org.example.App-1", ":1.5")
+    if hyphen_ok is .Some((bus, path)) {
+        assert bus == "org.example.App-1"
+        assert path == artery.services.SNI_DEFAULT_PATH
+    } else {
+        assert false
+    }
+    let unique = artery.services.parse_sni_registration(":1.42", ":1.5")
+    if unique is .Some((bus, path)) {
+        assert bus == ":1.42"
+        assert path == artery.services.SNI_DEFAULT_PATH
+    } else {
+        assert false
+    }
+
+    // Invalid bus names rejected.
+    assert artery.services.parse_sni_registration("nodot", ":1.5") is .None
+    assert artery.services.parse_sni_registration(".org.foo", ":1.5") is .None
+    assert artery.services.parse_sni_registration("org..foo", ":1.5") is .None
+    assert artery.services.parse_sni_registration("org.foo.", ":1.5") is .None
+    assert artery.services.parse_sni_registration("org.1foo", ":1.5") is .None
+    assert artery.services.parse_sni_registration("org.foo/bar", ":1.5") is .None
+    assert artery.services.parse_sni_registration(":1..42", ":1.5") is .None
+    assert artery.services.parse_sni_registration(":", ":1.5") is .None
+
+    let long_bus = std.text.concat("a.", std.text.repeat("b", 254u64))
+    assert long_bus.len() == 256u64
+    assert artery.services.parse_sni_registration(long_bus, ":1.5") is .None
+    let max_bus = std.text.concat("a.", std.text.repeat("b", 253u64))
+    assert max_bus.len() == 255u64
+    assert artery.services.parse_sni_registration(max_bus, ":1.5") is .Some(_)
+}
+
+test "tray register_item dedups same owner and rejects different owner hijack" {
+    let w = artery.services.TrayWatcher.new("hicolor")
+    let first = w.register_item("org.example.Item", ":1.10")
+    assert first is .Some(k1) && k1 == "org.example.Item/StatusNotifierItem"
+    assert w.items.len() == 1u64
+    let again = w.register_item("org.example.Item", ":1.10")
+    assert again is .Some(k2) && k2 == "org.example.Item/StatusNotifierItem"
+    assert w.items.len() == 1u64
+    assert (w.owner_counts.get_cloned(":1.10") ?? 0u64) == 1u64
+
+    // Different sender cannot take over an existing bus-name item key.
+    let hijack = w.register_item("org.example.Item", ":1.20")
+    assert hijack is .None
+    assert w.items.len() == 1u64
+    if w.items.get_view_str("org.example.Item/StatusNotifierItem") is .Some(item) {
+        assert item.owner == ":1.10"
+    } else {
+        assert false
+    }
+    assert w.owner_counts.get_cloned(":1.20") is .None
+    assert (w.owner_counts.get_cloned(":1.10") ?? 0u64) == 1u64
+}
+
+test "tray register_item revalidates service and path syntax" {
+    let w = artery.services.TrayWatcher.new("hicolor")
+    assert w.register_item("nodot", ":1.5") is .None
+    assert w.register_item("", ":1.5") is .None
+    assert w.register_item("/../etc", ":1.5") is .None
+    assert w.register_item("/Foo", "") is .None
+    assert w.register_item("/Foo", "bad") is .None
+    assert w.items.is_empty()
+    assert w.register_item("org.test.Item", ":1.5") is .Some(_)
+    assert w.items.len() == 1u64
+}
+
+test "tray register_item enforces MAX_ITEMS_PER_OWNER of 16" {
+    let w = artery.services.TrayWatcher.new("hicolor")
+    let i: u64 = 0
+    let accepted: u64 = 0u64
+    while i < 16u64 {
+        let svc = "org.limit.Item$i"
+        if w.register_item(svc, ":1.30") is .Some(_) {
+            accepted += 1u64
+        }
+        i += 1u64
+    }
+    assert accepted == 16u64
+    assert w.items.len() == 16u64
+    assert (w.owner_counts.get_cloned(":1.30") ?? 0u64) == 16u64
+    assert w.register_item("org.limit.Item16", ":1.30") is .None
+    assert w.items.len() == 16u64
+    assert (w.owner_counts.get_cloned(":1.30") ?? 0u64) == 16u64
+    // Another owner still has its own budget.
+    assert w.register_item("org.other.Item", ":1.31") is .Some(_)
+    assert w.items.len() == 17u64
+}
+
+test "tray register_item enforces MAX_TRAY_ITEMS of 256" {
+    let w = artery.services.TrayWatcher.new("hicolor")
+    let i: u64 = 0
+    let accepted: u64 = 0u64
+    while i < 256u64 {
+        let bucket = i / 16u64
+        let owner = ":1.$bucket"
+        let svc = "org.bulk.Item$i"
+        if w.register_item(svc, owner) is .Some(_) {
+            accepted += 1u64
+        }
+        i += 1u64
+    }
+    assert accepted == 256u64
+    assert w.items.len() == 256u64
+    assert (w.owner_counts.get_cloned(":1.0") ?? 0u64) == 16u64
+    assert (w.owner_counts.get_cloned(":1.15") ?? 0u64) == 16u64
+    assert w.register_item("org.bulk.Item256", ":1.16") is .None
+    assert w.items.len() == 256u64
+    assert w.owner_counts.get_cloned(":1.16") is .None
+}
+
+test "tray register_host dedups and enforces host length cap" {
+    let w = artery.services.TrayWatcher.new("hicolor")
+    w.register_host("")
+    assert w.hosts.len() == 0u64
+    w.register_host(":1.5")
+    w.register_host(":1.5")
+    assert w.hosts.len() == 1u64
+    let h255 = std.text.repeat("h", 255u64)
+    let h256 = std.text.repeat("g", 256u64)
+    w.register_host(h255)
+    assert w.hosts.len() == 2u64
+    assert w.hosts[1].len() == 255u64
+    w.register_host(h256)
+    assert w.hosts.len() == 2u64
+    assert !w.hosts.contains(h256)
+}
+
+test "tray register_host enforces MAX_TRAY_HOSTS of 64" {
+    let w = artery.services.TrayWatcher.new("hicolor")
+    let i: u64 = 0
+    while i < 64u64 {
+        let host = "host$i"
+        w.register_host(host)
+        i += 1u64
+    }
+    assert w.hosts.len() == 64u64
+    w.register_host("host64")
+    assert w.hosts.len() == 64u64
+    assert !w.hosts.contains("host64")
+    // Dedup at capacity does not alter the list.
+    w.register_host("host0")
+    assert w.hosts.len() == 64u64
+}
+
+test "tray remove_owner clears items resets owner counts and prunes hosts" {
+    let w = artery.services.TrayWatcher.new("hicolor")
+    w.register_host(":1.10")
+    w.register_host(":1.20")
+    assert w.register_item("org.test.A", ":1.10") is .Some(_)
+    assert w.register_item("org.test.B", ":1.10") is .Some(_)
+    assert w.register_item("org.test.C", ":1.20") is .Some(_)
+    assert w.items.len() == 3u64
+    assert (w.owner_counts.get_cloned(":1.10") ?? 0u64) == 2u64
+
+    let removed = w.remove_owner(":1.10")
+    assert removed == 2u64
+    assert w.items.len() == 1u64
+    assert !w.items.contains_str("org.test.A/StatusNotifierItem")
+    assert !w.items.contains_str("org.test.B/StatusNotifierItem")
+    assert w.items.contains_str("org.test.C/StatusNotifierItem")
+    assert w.owner_counts.get_cloned(":1.10") is .None
+    assert (w.owner_counts.get_cloned(":1.20") ?? 0u64) == 1u64
+    assert w.hosts.len() == 1u64
+    assert w.hosts[0] == ":1.20"
+    assert !w.hosts.contains(":1.10")
+
+    // Re-registering the same owner after removal uses a reset count map.
+    assert w.register_item("org.test.A", ":1.10") is .Some(_)
+    assert (w.owner_counts.get_cloned(":1.10") ?? 0u64) == 1u64
+    assert w.remove_owner(":1.99") == 0u64
+    assert w.hosts.len() == 1u64
+}
+
+test "tray bound_tray_item enforces MAX_TRAY caps and preserves metadata" {
+    let big_title = std.text.repeat("T", artery.services.MAX_TRAY_TITLE + 500u64)
+    let big_tooltip = std.text.repeat("P", artery.services.MAX_TRAY_TOOLTIP + 500u64)
+    let big_icon = std.text.repeat("I", artery.services.MAX_TRAY_ICON_NAME + 500u64)
+    let big_theme = std.text.repeat("H", artery.services.MAX_TRAY_THEME_PATH + 500u64)
+    let src = tray_item_with_fields(big_title, big_tooltip, big_icon, big_theme)
+    let out = artery.services.bound_tray_item(src)
+    assert out.title.len() == artery.services.MAX_TRAY_TITLE
+    assert out.tooltip.len() == artery.services.MAX_TRAY_TOOLTIP
+    assert out.icon_name.len() == artery.services.MAX_TRAY_ICON_NAME
+    assert out.icon_theme_path.len() == artery.services.MAX_TRAY_THEME_PATH
+    assert out.id == "org.test.Item/StatusNotifierItem"
+    assert out.bus_name == "org.test.Item"
+    assert out.object_path == "/StatusNotifierItem"
+    assert out.owner == ":1.5"
+    assert out.status == "Active"
+    assert out.icon_url == "data:image/png;base64,AAA"
+    assert out.menu_path == "/MenuBar"
+    assert out.item_is_menu
+    assert out.unresponsive
+
+    let short = tray_item_with_fields("ok", "tip", "icon", "/theme")
+    let bounded = artery.services.bound_tray_item(short)
+    assert bounded.title == "ok"
+    assert bounded.tooltip == "tip"
+    assert bounded.icon_name == "icon"
+    assert bounded.icon_theme_path == "/theme"
+}
+
+test "tray bound_tray_item truncates on UTF-8 character boundaries" {
+    let eacute = std.text.from_scalar(0xe9u32)
+    let utf8_title = std.text.concat("a", std.text.repeat(eacute, 600u64))
+    assert utf8_title.len() == 1201u64
+    let item = tray_item_with_fields(utf8_title, "", "", "")
+    let bounded = artery.services.bound_tray_item(item)
+    assert bounded.title.len() == 1023u64
+    let expected = std.text.concat("a", std.text.repeat(eacute, 511u64))
+    assert bounded.title == expected
+
+    let emoji = std.text.from_scalar(0x1f600u32)
+    let emoji_title = std.text.concat("a", std.text.repeat(emoji, 300u64))
+    assert emoji_title.len() == 1201u64
+    let item2 = tray_item_with_fields(emoji_title, "", "", "")
+    let bounded2 = artery.services.bound_tray_item(item2)
+    assert bounded2.title.len() == 1021u64
+    let expected2 = std.text.concat("a", std.text.repeat(emoji, 255u64))
+    assert bounded2.title == expected2
+}
+
+test "tray clamp_tray_scroll clamps to plus/minus 120 including i32 extremes" {
+    assert artery.services.clamp_tray_scroll(0i32) == 0i32
+    assert artery.services.clamp_tray_scroll(119i32) == 119i32
+    assert artery.services.clamp_tray_scroll(120i32) == 120i32
+    assert artery.services.clamp_tray_scroll(121i32) == 120i32
+    assert artery.services.clamp_tray_scroll(1000i32) == 120i32
+    assert artery.services.clamp_tray_scroll(-119i32) == -119i32
+    assert artery.services.clamp_tray_scroll(-120i32) == -120i32
+    assert artery.services.clamp_tray_scroll(-121i32) == -120i32
+    assert artery.services.clamp_tray_scroll(-1000i32) == -120i32
+    assert artery.services.clamp_tray_scroll(std.i32.MAX) == artery.services.MAX_TRAY_SCROLL_DELTA
+    assert artery.services.clamp_tray_scroll(std.i32.MIN) == -artery.services.MAX_TRAY_SCROLL_DELTA
+}
+
+test "tray choose_pixmap_url limits candidates to MAX_PIXMAPS" {
+    let pix: Vec<(u32, u32, Vec<u8>)> = []
+    let i: u64 = 0
+    while i < 32u64 {
+        let empty: Vec<u8> = []
+        pix.push(move (0u32, 0u32, empty))
+        i += 1u64
+    }
+    let data21 = tray_solid_argb(21u32, 21u32, 0xffu8)
+    pix.push(move (21u32, 21u32, data21))
+    assert pix.len() == 33u64
+    // The only valid entry is at index 32, beyond the 32-entry scan window.
+    assert artery.services.choose_pixmap_url(pix.view_of(), 22u32) is .None
+
+    let pix2: Vec<(u32, u32, Vec<u8>)> = []
+    let j: u64 = 0
+    while j < 31u64 {
+        let empty: Vec<u8> = []
+        pix2.push(move (0u32, 0u32, empty))
+        j += 1u64
+    }
+    let good = tray_solid_argb(21u32, 21u32, 0xffu8)
+    pix2.push(move (21u32, 21u32, good.clone()))
+    assert pix2.len() == 32u64
+    let res = artery.services.choose_pixmap_url(pix2.view_of(), 22u32)
+    assert res is .Some(_)
+    let expected = artery.services.pixmap_data_url(21u32, 21u32, good.view_of())
+    assert expected is .Some(_)
+}
+
+test "tray choose_pixmap_url skips u32.MAX overflow invalid and oversized entries" {
+    // u32.MAX dimensions must not overflow the byte-count guard.
+    let huge_dims: Vec<(u32, u32, Vec<u8>)> = []
+    let empty: Vec<u8> = []
+    huge_dims.push(move (std.u32.MAX, std.u32.MAX, empty))
+    assert artery.services.choose_pixmap_url(huge_dims.view_of(), 22u32) is .None
+
+    let with_fallback: Vec<(u32, u32, Vec<u8>)> = []
+    let empty2: Vec<u8> = []
+    with_fallback.push(move (std.u32.MAX, std.u32.MAX, empty2))
+    let valid21 = tray_solid_argb(21u32, 21u32, 0xffu8)
+    with_fallback.push(move (21u32, 21u32, valid21.clone()))
+    let got = artery.services.choose_pixmap_url(with_fallback.view_of(), 22u32)
+    if got is .Some(got_url) {
+        let want = artery.services.pixmap_data_url(21u32, 21u32, valid21.view_of())
+        if want is .Some(want_url) {
+            assert got_url == want_url
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Short pixel data and dimensions over 512 are skipped, never trap.
+    let short: Vec<(u32, u32, Vec<u8>)> = []
+    let too_short: Vec<u8> = std.Vec.filled(100u64, 0xffu8)
+    short.push(move (21u32, 21u32, too_short))
+    let solid30 = tray_solid_argb(30u32, 30u32, 0xffu8)
+    short.push(move (30u32, 30u32, solid30.clone()))
+    let short_res = artery.services.choose_pixmap_url(short.view_of(), 22u32)
+    if short_res is .Some(short_url) {
+        let want30 = artery.services.pixmap_data_url(30u32, 30u32, solid30.view_of())
+        if want30 is .Some(want30_url) {
+            assert short_url == want30_url
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let over_dim: Vec<(u32, u32, Vec<u8>)> = []
+    let big513 = std.Vec.filled(513u64 * 513u64 * 4u64, 0xffu8)
+    over_dim.push(move (513u32, 513u32, big513))
+    assert artery.services.choose_pixmap_url(over_dim.view_of(), 22u32) is .None
+
+    // Entry exceeding MAX_PIXMAP_TOTAL_BYTES is skipped (continue), not fatal.
+    let over_budget: Vec<(u32, u32, Vec<u8>)> = []
+    let giant = std.Vec.filled(artery.services.MAX_PIXMAP_TOTAL_BYTES + 1u64, 0u8)
+    over_budget.push(move (1u32, 1u32, giant))
+    let fallback = tray_solid_argb(21u32, 21u32, 0xffu8)
+    over_budget.push(move (21u32, 21u32, fallback.clone()))
+    let over_res = artery.services.choose_pixmap_url(over_budget.view_of(), 22u32)
+    if over_res is .Some(over_url) {
+        let want_fallback = artery.services.pixmap_data_url(21u32, 21u32, fallback.view_of())
+        if want_fallback is .Some(fallback_url) {
+            assert over_url == fallback_url
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let empty_list: Vec<(u32, u32, Vec<u8>)> = []
+    assert artery.services.choose_pixmap_url(empty_list.view_of(), 22u32) is .None
+}
+
+test "tray choose_pixmap_url prefers 21px over 1022px and 30px for target 22" {
+    let entries: Vec<(u32, u32, Vec<u8>)> = []
+    let huge = std.Vec.filled(1022u64 * 1022u64 * 4u64, 0xffu8)
+    entries.push(move (1022u32, 1022u32, huge))
+    let solid30 = tray_solid_argb(30u32, 30u32, 0xffu8)
+    entries.push(move (30u32, 30u32, solid30))
+    let solid21 = tray_solid_argb(21u32, 21u32, 0xffu8)
+    entries.push(move (21u32, 21u32, solid21.clone()))
+    let got = artery.services.choose_pixmap_url(entries.view_of(), 22u32)
+    let want = artery.services.pixmap_data_url(21u32, 21u32, solid21.view_of())
+    if got is .Some(got_url) {
+        if want is .Some(want_url) {
+            assert got_url == want_url
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "tray choose_pixmap_url falls back when closest exceeds MAX_ICON_URL" {
+    let noisy = tray_noisy_argb(128u32, 128u32)
+    let encoded = artery.services.pixmap_data_url(128u32, 128u32, noisy.view_of())
+    assert encoded is .None
+
+    let entries: Vec<(u32, u32, Vec<u8>)> = []
+    entries.push(move (128u32, 128u32, noisy))
+    let tiny = tray_solid_argb(16u32, 16u32, 0xffu8)
+    entries.push(move (16u32, 16u32, tiny.clone()))
+    let got = artery.services.choose_pixmap_url(entries.view_of(), 128u32)
+    let want = artery.services.pixmap_data_url(16u32, 16u32, tiny.view_of())
+    if got is .Some(got_url) {
+        if want is .Some(want_url) {
+            assert got_url == want_url
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Alone, the unencodable closest candidate yields None.
+    let alone: Vec<(u32, u32, Vec<u8>)> = []
+    let noisy_again = tray_noisy_argb(128u32, 128u32)
+    alone.push(move (128u32, 128u32, noisy_again))
+    assert artery.services.choose_pixmap_url(alone.view_of(), 128u32) is .None
+}
+
+test "tray snapshot_items sorts ids deterministically and enforces 4 MiB icon budget" {
+    let w = artery.services.TrayWatcher.new("hicolor")
+    assert w.register_item("org.zeta.Item", ":1.1") is .Some(_)
+    assert w.register_item("org.alpha.Item", ":1.1") is .Some(_)
+    assert w.register_item("org.middle.Item", ":1.1") is .Some(_)
+    assert w.items.len() == 3u64
+    let three_mib = std.text.repeat("a", 3145728u64)
+    let one_mib = std.text.repeat("b", 1048576u64)
+    tray_set_icon_url(mut w, "org.zeta.Item/StatusNotifierItem", "should-be-cleared")
+    tray_set_icon_url(mut w, "org.alpha.Item/StatusNotifierItem", three_mib)
+    tray_set_icon_url(mut w, "org.middle.Item/StatusNotifierItem", one_mib)
+
+    let snap = w.snapshot_items()
+    assert snap.len() == 3u64
+    assert snap[0].id == "org.alpha.Item/StatusNotifierItem"
+    assert snap[1].id == "org.middle.Item/StatusNotifierItem"
+    assert snap[2].id == "org.zeta.Item/StatusNotifierItem"
+    // 3 MiB + 1 MiB reaches MAX_SNAPSHOT_ICON_BYTES exactly; the third is cleared.
+    assert snap[0].icon_url.len() == 3145728u64
+    assert snap[1].icon_url.len() == 1048576u64
+    assert snap[2].icon_url.is_empty()
+    // Snapshot copies do not mutate the live map entry.
+    if w.items.get_cloned_str("org.zeta.Item/StatusNotifierItem") is .Some(orig) {
+        assert orig.icon_url == "should-be-cleared"
+    } else {
+        assert false
+    }
+    // Repeated snapshots preserve deterministic order.
+    let snap2 = w.snapshot_items()
+    assert snap2.len() == 3u64
+    assert snap2[0].id == snap[0].id
+    assert snap2[1].id == snap[1].id
+    assert snap2[2].id == snap[2].id
+    assert snap2[2].icon_url.is_empty()
+
+    let empty_w = artery.services.TrayWatcher.new("hicolor")
+    assert empty_w.snapshot_items().is_empty()
+}
+
+test "tray menu_walk_allowed enforces depth 16 and seen 512 bounds" {
+    assert artery.services.menu_walk_allowed(0u64, 0u64)
+    assert artery.services.menu_walk_allowed(16u64, 0u64)
+    assert artery.services.menu_walk_allowed(16u64, 511u64)
+    assert artery.services.menu_walk_allowed(0u64, 511u64)
+    assert !artery.services.menu_walk_allowed(17u64, 0u64)
+    assert !artery.services.menu_walk_allowed(17u64, 511u64)
+    assert !artery.services.menu_walk_allowed(16u64, 512u64)
+    assert !artery.services.menu_walk_allowed(16u64, 513u64)
+    assert !artery.services.menu_walk_allowed(0u64, 512u64)
+}

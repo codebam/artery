@@ -230,6 +230,12 @@ int32_t artery_sys_file_exists(const char *path);
 /* Write text/bytes to path (0644, truncating). Returns 0 or -errno. */
 int32_t artery_sys_write_file(const char *path, const uint8_t *buf, size_t len);
 
+/* Ensure path is a getuid()-owned non-symlink directory with mode 0700 (creates if missing). */
+int32_t artery_sys_ensure_private_dir_0700(const char *path);
+
+/* Exclusive O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC 0600 write; unlinks partial file on error. */
+int32_t artery_sys_write_file_exclusive(const char *path, const uint8_t *buf, size_t len);
+
 /* Fast C BGRA/XRGB8888 surface blit onto framebuffer. */
 void artery_sys_blit_surface(
     uint8_t *dst,

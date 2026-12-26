@@ -1,0 +1,232 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Boundary and helper tests for `artery.web`: frame plane validation, C shim
+/// validation, display config requirements, frame token liveness, termination
+/// messages, evdev button mapping, and probe bitmask.
+namespace artery.web;
+
+test "termination messages and raw mapping cover all reasons" {
+    assert termination_from_raw(0) == .Crashed
+    assert termination_from_raw(1) == .ExceededMemoryLimit
+    assert termination_from_raw(2) == .TerminatedByApi
+    assert termination_from_raw(3) == .Crashed
+    assert termination_from_raw(0xFFFFFFFFu32) == .Crashed
+
+    assert termination_is_recoverable(.Crashed)
+    assert termination_is_recoverable(.ExceededMemoryLimit)
+    assert !termination_is_recoverable(.TerminatedByApi)
+
+    assert termination_message(.Crashed) == "the web process crashed"
+    assert termination_message(.ExceededMemoryLimit) == "the web process exceeded its memory limit"
+    assert termination_message(.TerminatedByApi) == "the web process was terminated by an API call"
+}
+
+test "frame token from_raw and is_live track generation strictly" {
+    let g = FrameGeneration.new()
+    assert g.current() == 0
+
+    let t0 = FrameToken.from_raw(0, 0)
+    assert t0.raw == 0
+    assert t0.generation == 0
+    assert t0.is_live(g)
+
+    let t_other_raw = FrameToken.from_raw(0xdeadbeefu64, 0)
+    assert t_other_raw.is_live(g)
+
+    let t_future = FrameToken.from_raw(0x1234u64, 1)
+    assert !t_future.is_live(g)
+
+    let t_high = FrameToken.from_raw(0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64)
+    assert t_high.raw == 0xFFFFFFFFFFFFFFFFu64
+    assert t_high.generation == 0xFFFFFFFFFFFFFFFFu64
+    assert !t_high.is_live(g)
+
+    g.bump()
+    assert g.current() == 1
+    assert !t0.is_live(g)
+    assert !t_other_raw.is_live(g)
+    assert t_future.is_live(g)
+    assert !t_high.is_live(g)
+}
+
+test "validate_frame_planes accepts 1..=4 non-negative planes" {
+    let one: Vec<Plane> = [Plane { fd: 0, offset: 0, stride: 0 }]
+    let ok_one = try {
+        validate_frame_planes(one.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    assert ok_one
+
+    let four: Vec<Plane> = [
+        Plane { fd: 0, offset: 0, stride: 16 }
+        Plane { fd: 1, offset: 4096, stride: 64 }
+        Plane { fd: 2, offset: 8192, stride: 128 }
+        Plane { fd: 1024, offset: 12288, stride: 4096 }
+    ]
+    let ok_four = try {
+        validate_frame_planes(four.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    assert ok_four
+}
+
+test "validate_frame_planes rejects invalid counts and reports negative plane index" {
+    let empty: Vec<Plane> = []
+    let bad_empty = try {
+        validate_frame_planes(empty.view_of())?
+        false
+    } catch {
+        FrameError.InvalidPlaneCount { count } => count == 0
+        _ => false
+    }
+    assert bad_empty
+
+    let five: Vec<Plane> = [
+        Plane { fd: 1, offset: 0, stride: 64 }
+        Plane { fd: 2, offset: 0, stride: 64 }
+        Plane { fd: 3, offset: 0, stride: 64 }
+        Plane { fd: 4, offset: 0, stride: 64 }
+        Plane { fd: 5, offset: 0, stride: 64 }
+    ]
+    let bad_five = try {
+        validate_frame_planes(five.view_of())?
+        false
+    } catch {
+        FrameError.InvalidPlaneCount { count } => count == 5
+        _ => false
+    }
+    assert bad_five
+
+    let neg_at_one: Vec<Plane> = [
+        Plane { fd: 3, offset: 0, stride: 64 }
+        Plane { fd: -7, offset: 0, stride: 64 }
+        Plane { fd: -1, offset: 0, stride: 64 }
+    ]
+    let bad_neg = try {
+        validate_frame_planes(neg_at_one.view_of())?
+        false
+    } catch {
+        FrameError.NegativePlaneFd { plane, fd } => plane == 1 && fd == -7
+        _ => false
+    }
+    assert bad_neg
+
+    let neg_at_last: Vec<Plane> = [
+        Plane { fd: 3, offset: 0, stride: 64 }
+        Plane { fd: 4, offset: 0, stride: 64 }
+        Plane { fd: 5, offset: 0, stride: 64 }
+        Plane { fd: -1, offset: 0, stride: 64 }
+    ]
+    let bad_last = try {
+        validate_frame_planes(neg_at_last.view_of())?
+        false
+    } catch {
+        FrameError.NegativePlaneFd { plane, fd } => plane == 3 && fd == -1
+        _ => false
+    }
+    assert bad_last
+}
+
+test "shim_validate_planes enforces count and fd bounds via WpeShim" {
+    provide { WpeShim } {
+        let one: Vec<i32> = [0]
+        assert shim_validate_planes(one.view_of())
+        let four: Vec<i32> = [3, 4, 5, 6]
+        assert shim_validate_planes(four.view_of())
+        let empty: Vec<i32> = []
+        assert !shim_validate_planes(empty.view_of())
+        let five: Vec<i32> = [3, 4, 5, 6, 7]
+        assert !shim_validate_planes(five.view_of())
+        let neg_first: Vec<i32> = [-1, 4]
+        assert !shim_validate_planes(neg_first.view_of())
+        let neg_last: Vec<i32> = [3, -2]
+        assert !shim_validate_planes(neg_last.view_of())
+    }
+}
+
+test "map_button maps evdev codes 0, 0x10f, and 0x110..0x115" {
+    provide { WpeShim } {
+        assert map_button(0u32) == 0
+        assert map_button(0x10fu32) == 0
+        assert map_button(0x110u32) == 1
+        assert map_button(0x111u32) == 3
+        assert map_button(0x112u32) == 2
+        assert map_button(0x113u32) == 4
+        assert map_button(0x114u32) == 5
+        assert map_button(0x115u32) == 6
+    }
+}
+
+test "wpe_probe returns only known probe bits" {
+    provide { WpeShim } {
+        let mask: u32 = PROBE_PLATFORM | PROBE_WEBKIT | PROBE_DIRECT
+        let bits = wpe_probe()
+        assert (bits | mask) == mask
+    }
+}
+
+test "display config validate requires both primary and render nodes" {
+    let missing_primary = DisplayConfig {
+        primary_node: ""
+        render_node: "/dev/dri/renderD128"
+        format_codes: []
+        format_modifiers: []
+    }
+    let bad_primary = try {
+        missing_primary.validate()?
+        false
+    } catch {
+        FrameError.MissingDrmNode {} => true
+        _ => false
+    }
+    assert bad_primary
+
+    let missing_render = DisplayConfig {
+        primary_node: "/dev/dri/card0"
+        render_node: ""
+        format_codes: []
+        format_modifiers: []
+    }
+    let bad_render = try {
+        missing_render.validate()?
+        false
+    } catch {
+        FrameError.MissingDrmNode {} => true
+        _ => false
+    }
+    assert bad_render
+
+    let both_missing = DisplayConfig {
+        primary_node: ""
+        render_node: ""
+        format_codes: []
+        format_modifiers: []
+    }
+    let bad_both = try {
+        both_missing.validate()?
+        false
+    } catch {
+        FrameError.MissingDrmNode {} => true
+        _ => false
+    }
+    assert bad_both
+
+    let ok_cfg = DisplayConfig {
+        primary_node: "/dev/dri/card0"
+        render_node: "/dev/dri/renderD128"
+        format_codes: [0x34324241u32]
+        format_modifiers: [0u64]
+    }
+    let ok = try {
+        ok_cfg.validate()?
+        true
+    } catch {
+        FrameError.MissingDrmNode {} => false
+        _ => false
+    }
+    assert ok
+}

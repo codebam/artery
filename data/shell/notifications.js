@@ -135,6 +135,8 @@ function renderNotificationCentre() {
   const footer = document.createElement('div');
   footer.className = 'notification-centre-footer';
   const clear = document.createElement('button');
+  clear.type = 'button';
+  clear.setAttribute('type', 'button');
   clear.className = 'notification-centre-clear';
   clear.textContent = 'Clear all';
   keyNavRowEl(clear);
@@ -194,6 +196,9 @@ function notificationRow(entry) {
   head.append(age);
 
   const forget = document.createElement('button');
+  forget.type = 'button';
+  forget.setAttribute('type', 'button');
+  forget.setAttribute('aria-label', 'Forget notification');
   forget.className = 'notification-centre-forget';
   forget.textContent = '✕';
   forget.addEventListener('click', (e) => {
@@ -297,11 +302,10 @@ function notificationOutputName(message) {
   return activeOutputName();
 }
 
-/* The two reasons every output is kept quiet at once: the desktop was told to
- * be quiet, or it is being recorded. Both are properties of the session, so
- * neither can be answered per screen. */
+/* Whether every output is kept quiet at once: the desktop is being recorded.
+ * A property of the session, so it cannot be answered per screen. */
 function notificationPopupsSuppressedEverywhere() {
-  return notificationDndManual || screencastActive;
+  return screencastActive;
 }
 
 /* Whether a popup is kept off *one* output.
@@ -347,80 +351,6 @@ function suppressNotificationPopups(output = null) {
   }
   if (removed) reportNotificationRect();
   return removed;
-}
-
-/* The user's own silence, which fullscreen windows and screencasts add to but
- * never change. Three things happen on a change and only on one:
- *
- *  - the popups already on screen leave, because a strip left standing over a
- *    window is exactly what the toggle was pressed to stop seeing;
- *  - the bar toggles are redrawn, since the state is theirs to show;
- *  - the state is announced and written to the compositor's runtime
- *    `notifications.dnd`, which is what `config.save` puts in settings.json and
- *    what the next start hands back. `fromConfig` is the compositor already
- *    saying it — adopting that must not echo a setter back at it, or every
- *    `config` message would be answered with one, and adopting it at startup
- *    must not read out "do not disturb on" to somebody who has not asked for
- *    anything this session.
- *
- * Setting the state it already had is a no-op: the chord and the bar button
- * both reach this, and neither should send a message for a press that changed
- * nothing. */
-function setNotificationDnd(value, options = {}) {
-  const on = value === true;
-  const changed = notificationDndManual !== on;
-  if (!changed) return;
-  notificationDndManual = on;
-  if (notificationPopupsSuppressedEverywhere()) suppressNotificationPopups();
-  if (typeof renderDndToggles === 'function') renderDndToggles();
-  if (options.fromConfig) return;
-  announceNotificationDnd(on);
-  send({ type: 'config.notifications', dnd: on });
-}
-
-/* The `notifications` block of a `config` message, as the compositor holds it:
- * a config file's `notifications.dnd`, a reload that changed it, or the echo
- * of the setter above. Absent leaves the choice this session has — that is a
- * compositor that does not know the key, and its shell keeps the session's
- * answer. */
-function applyNotificationConfig(notifications) {
-  if (!notifications || typeof notifications !== 'object') return;
-  if (typeof notifications.dnd === 'boolean') {
-    setNotificationDnd(notifications.dnd, { fromConfig: true });
-  }
-}
-
-/* Where a change of state is said in words.
- *
- * The toggle is a glyph that changes and an `aria-pressed` that changes with
- * it, and neither is heard by a reader that is not sitting on the button —
- * which, after a chord, it is not. A polite live region is the one thing on
- * this page that is announced wherever the reader happens to be. It is built
- * on first use and lives for the session: a status region that is replaced
- * between messages is not one a reader reliably watches. */
-let dndAnnouncerEl = null;
-
-function dndAnnouncerElement() {
-  if (dndAnnouncerEl) return dndAnnouncerEl;
-  const el = document.createElement('div');
-  el.className = 'dnd-announcer';
-  el.setAttribute('role', 'status');
-  el.setAttribute('aria-live', 'polite');
-  el.setAttribute('aria-atomic', 'true');
-  const host = document.body ?? document.documentElement;
-  if (!host) return null;
-  host.append(el);
-  dndAnnouncerEl = el;
-  return el;
-}
-
-function announceNotificationDnd(on) {
-  const el = dndAnnouncerElement();
-  if (el) el.textContent = on ? 'Do not disturb on' : 'Do not disturb off';
-}
-
-function toggleNotificationDnd() {
-  setNotificationDnd(!notificationDndManual);
 }
 
 function setScreencastActive(value) {
@@ -548,11 +478,16 @@ function buildNotificationGroup(output, message) {
   head.append(countEl);
 
   const expandEl = document.createElement('button');
+  expandEl.type = 'button';
+  expandEl.setAttribute('type', 'button');
   expandEl.className = 'notification-close notification-expand';
   expandEl.hidden = true;
   head.append(expandEl);
 
   const close = document.createElement('button');
+  close.type = 'button';
+  close.setAttribute('type', 'button');
+  close.setAttribute('aria-label', 'Dismiss notification');
   close.className = 'notification-close notification-dismiss';
   close.textContent = '×';
   head.append(close);
@@ -619,6 +554,8 @@ function buildNotificationGroup(output, message) {
 
 /* Register a message in a card, with its own expiry timer. */
 function addNotificationToGroup(group, message) {
+  const existing = notifications.get(message.id);
+  if (existing) clearTimeout(existing.timer);
   group.messages.push({ id: message.id, message });
   const ms = notificationTimeoutMs(message);
   notifications.set(message.id, {
@@ -662,6 +599,7 @@ function retireNotificationGroup(group, immediate = false) {
        over the windows, and no click and no timer will ever take it away.
        setTimeout is not on the animation clock, so this is the one that
        lands. */
+    clearTimeout(group.fallback);
     group.fallback = setTimeout(remove, NOTIFICATION_EXIT_FALLBACK_MS);
     animateNotificationOut(group.el, remove);
   }
