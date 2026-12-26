@@ -9,6 +9,7 @@
 #include <gbm.h>
 #include <linux/dma-buf.h>
 #include <math.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,9 +23,10 @@
 
 #define MAX_VK_CTXS    4u
 #define MAX_VK_TARGETS 32u
-#define MAX_VK_TEXS    512u
+#define MAX_VK_TEXS    1024u
 #define MAX_VK_YCBCR   32u
 #define VK_TARGET_FMT_COUNT 4u
+#define VK_MAX_FRAME_DMABUFS 64u
 
 typedef struct {
     VkFormat format;
@@ -78,6 +80,7 @@ typedef struct {
     uint32_t mem_count;
     VkImageView view;
     VkDescriptorSet cached_ds;
+    int32_t dmabuf_fd;
     uint32_t width;
     uint32_t height;
     uint32_t fourcc;
@@ -86,6 +89,8 @@ typedef struct {
     uint32_t gen;
     uint8_t in_use;
     uint8_t pending_destroy;
+    uint8_t is_dmabuf;
+    uint8_t has_dmabuf_fd;
 } VkTexSlot;
 
 #define VK_FRAME_SLOTS 4u
@@ -102,8 +107,12 @@ typedef struct {
     VkCommandBuffer saved_cmd_buf;
     VkFence oneshot_fence;
     VkCommandBuffer frame_cmds[VK_FRAME_SLOTS];
+    VkCommandBuffer frame_acq_cmds[VK_FRAME_SLOTS];
     VkFence frame_fences[VK_FRAME_SLOTS];
     VkSemaphore frame_sync_sems[VK_FRAME_SLOTS];
+    VkSemaphore frame_wait_sems[VK_FRAME_SLOTS][VK_MAX_FRAME_DMABUFS];
+    uint32_t frame_dmabuf_idxs[VK_FRAME_SLOTS][VK_MAX_FRAME_DMABUFS];
+    uint32_t frame_dmabuf_count[VK_FRAME_SLOTS];
     VkDescriptorPool frame_desc_pools[VK_FRAME_SLOTS];
     uint8_t frame_desc_dirty[VK_FRAME_SLOTS];
     uint8_t frame_pending[VK_FRAME_SLOTS];
@@ -918,6 +927,13 @@ static void vein_vk_destroy_ctx(VkCtx *c) {
             vkDestroySemaphore(c->dev, c->frame_sync_sems[i], NULL);
             c->frame_sync_sems[i] = VK_NULL_HANDLE;
         }
+        for (uint32_t j = 0; j < VK_MAX_FRAME_DMABUFS; j++) {
+            if (c->frame_wait_sems[i][j]) {
+                vkDestroySemaphore(c->dev, c->frame_wait_sems[i][j], NULL);
+                c->frame_wait_sems[i][j] = VK_NULL_HANDLE;
+            }
+        }
+        c->frame_dmabuf_count[i] = 0;
         if (c->frame_fences[i]) {
             vkDestroyFence(c->dev, c->frame_fences[i], NULL);
             c->frame_fences[i] = VK_NULL_HANDLE;
@@ -1174,12 +1190,12 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
     }
 
     VkCommandBufferAllocateInfo cbai;
-    VkCommandBuffer all_cmds[1u + VK_FRAME_SLOTS];
+    VkCommandBuffer all_cmds[1u + 2u * VK_FRAME_SLOTS];
     memset(&cbai, 0, sizeof(cbai));
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cbai.commandPool = c->cmd_pool;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1u + VK_FRAME_SLOTS;
+    cbai.commandBufferCount = 1u + 2u * VK_FRAME_SLOTS;
     if (vkAllocateCommandBuffers(c->dev, &cbai, all_cmds) != VK_SUCCESS) {
         vkDestroyCommandPool(c->dev, c->cmd_pool, NULL);
         vkDestroyDevice(c->dev, NULL);
@@ -1190,6 +1206,7 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
     c->cmd_buf = c->oneshot_cmd;
     for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
         c->frame_cmds[i] = all_cmds[1u + i];
+        c->frame_acq_cmds[i] = all_cmds[1u + VK_FRAME_SLOTS + i];
     }
 
     VkFenceCreateInfo fci;
@@ -1272,6 +1289,12 @@ static void vk_free_texture_slot(VkCtx *c, VkTexSlot *t) {
             if (t->mem[m]) vkFreeMemory(c->dev, t->mem[m], NULL);
         }
     }
+    if (t->has_dmabuf_fd && t->dmabuf_fd >= 0) {
+        close(t->dmabuf_fd);
+    }
+    t->dmabuf_fd = -1;
+    t->has_dmabuf_fd = 0;
+    t->is_dmabuf = 0;
     t->image = VK_NULL_HANDLE;
     t->view = VK_NULL_HANDLE;
     for (uint32_t m = 0; m < VEIN_VK_MAX_PLANES; m++) {
@@ -2258,6 +2281,9 @@ uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t wid
         return 0u;
     }
 
+    t->dmabuf_fd = -1;
+    t->has_dmabuf_fd = 0;
+    t->is_dmabuf = 0;
     t->width = width;
     t->height = height;
     t->fourcc = fourcc;
@@ -2508,7 +2534,8 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
                 vkDestroyImage(c->dev, img, NULL);
                 return 0u;
             }
-            close(dup_fd);
+            // Per Vulkan spec, successful vkAllocateMemory with VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+            // takes ownership of dup_fd; never close(dup_fd) after success.
             mem_count++;
             plane_binds[p].sType = VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO;
             plane_binds[p].planeAspect = k_plane_aspects[p];
@@ -2582,7 +2609,7 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
             vkDestroyImage(c->dev, img, NULL);
             return 0u;
         }
-        close(dup_fd);
+        // Per Vulkan spec, successful vkAllocateMemory takes ownership of dup_fd.
         mem_count = 1u;
         if (vkBindImageMemory(c->dev, img, mems[0], 0) != VK_SUCCESS) {
             vkFreeMemory(c->dev, mems[0], NULL);
@@ -2620,39 +2647,14 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
         return 0u;
     }
 
-    // Acquire external DMA-BUF image ownership and transition UNDEFINED -> SHADER_READ_ONLY_OPTIMAL.
-    // ici.initialLayout is VK_IMAGE_LAYOUT_UNDEFINED, so oldLayout must be UNDEFINED (not GENERAL);
-    // the external queue-family ownership transfer makes prior layout contents implicitly available
-    // to the destination queue while discarding undefined previous layout state.
-    int acquire_ok = 0;
-    if (run_oneshot_begin(c) == 0) {
-        VkImageMemoryBarrier bar;
-        memset(&bar, 0, sizeof(bar));
-        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-        bar.dstQueueFamilyIndex = c->queue_family;
-        bar.image = img;
-        bar.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        bar.subresourceRange.levelCount = 1;
-        bar.subresourceRange.layerCount = 1;
-        bar.srcAccessMask = 0;
-        bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(
-            c->cmd_buf,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-            0, 0, NULL, 0, NULL, 1, &bar
-        );
-        acquire_ok = (run_oneshot_end(c) == 0);
-    }
-    if (!acquire_ok) {
-        vkDestroyImageView(c->dev, view, NULL);
-        for (uint32_t m = 0; m < mem_count; m++) vkFreeMemory(c->dev, mems[m], NULL);
-        vkDestroyImage(c->dev, img, NULL);
-        return 0u;
-    }
+    // Keep a CLOEXEC dup of the plane-0 DMA-BUF fd for per-frame implicit dma_resv
+    // synchronization (DMA_BUF_IOCTL_EXPORT_SYNC_FILE wait before sampling and
+    // DMA_BUF_IOCTL_IMPORT_SYNC_FILE read fence on submit). External DMA-BUFs stay in
+    // VK_IMAGE_LAYOUT_GENERAL owned by VK_QUEUE_FAMILY_EXTERNAL between frames; each
+    // frame acquires GENERAL -> SHADER_READ_ONLY_OPTIMAL before sampling and releases back
+    // to GENERAL after the render pass so RDNA3 L2/DCC caches stay coherent without
+    // discarding DCC metadata via UNDEFINED.
+    int sync_dmabuf_fd = fcntl(desc->fds[0], F_DUPFD_CLOEXEC, 3);
 
     VkTexSlot *t = &c->texs[idx];
     uint32_t old_gen = t->gen;
@@ -2663,6 +2665,9 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
     }
     t->mem_count = mem_count;
     t->view = view;
+    t->dmabuf_fd = sync_dmabuf_fd;
+    t->is_dmabuf = 1u;
+    t->has_dmabuf_fd = (sync_dmabuf_fd >= 0) ? 1u : 0u;
     t->width = desc->width;
     t->height = desc->height;
     t->fourcc = desc->fourcc;
@@ -2871,6 +2876,7 @@ int32_t vein_vk_begin_frame(uint64_t ctx_id, uint64_t target_id, float r, float 
         c->frame_pending[s] = 0;
     }
     c->active_frame_slot = s;
+    c->frame_dmabuf_count[s] = 0u;
     c->cmd_buf = c->frame_cmds[s];
     c->desc_pool = c->frame_desc_pools[s];
     if (c->frame_desc_dirty[s]) {
@@ -2954,6 +2960,18 @@ int32_t vein_vk_draw_texture(uint64_t ctx_id, uint64_t tex_id, const VeinVkPush 
     VkCtx *c = get_vk(ctx_id);
     VkTexSlot *tex = get_tex(c, tex_id);
     if (!c || !tex || !push || !c->in_frame) return -1;
+
+    if (tex->is_dmabuf) {
+        uint32_t tidx = (uint32_t)(tex - c->texs);
+        uint32_t s = c->active_frame_slot;
+        int dup_seen = 0;
+        for (uint32_t di = 0; di < c->frame_dmabuf_count[s]; di++) {
+            if (c->frame_dmabuf_idxs[s][di] == tidx) { dup_seen = 1; break; }
+        }
+        if (!dup_seen && c->frame_dmabuf_count[s] < VK_MAX_FRAME_DMABUFS) {
+            c->frame_dmabuf_idxs[s][c->frame_dmabuf_count[s]++] = tidx;
+        }
+    }
 
     VkPipeline pipe_tex = c->pipe_tex[c->active_fmt_idx];
     VkPipeline pipe_tex_lut = c->pipe_tex_lut[c->active_fmt_idx];
@@ -3198,9 +3216,46 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
     VkTargetSlot *t = get_target(c, target_id);
     uint32_t s = c->active_frame_slot;
     VkCommandBuffer cmd = c->frame_cmds[s];
+    VkCommandBuffer acq_cmd = c->frame_acq_cmds[s];
     VkFence fence = c->frame_fences[s];
+    uint32_t ndm = c->frame_dmabuf_count[s];
+    c->frame_dmabuf_count[s] = 0u;
 
     vkCmdEndRenderPass(cmd);
+
+    // Release external DMA-BUF images back to VK_QUEUE_FAMILY_EXTERNAL / GENERAL after sampling.
+    if (ndm > 0u) {
+        VkImageMemoryBarrier rel_bars[VK_MAX_FRAME_DMABUFS];
+        uint32_t rel_n = 0u;
+        for (uint32_t di = 0u; di < ndm && rel_n < VK_MAX_FRAME_DMABUFS; di++) {
+            uint32_t tidx = c->frame_dmabuf_idxs[s][di];
+            if (tidx >= MAX_VK_TEXS) continue;
+            VkTexSlot *dt = &c->texs[tidx];
+            if (!dt->in_use || dt->image == VK_NULL_HANDLE) continue;
+            VkImageMemoryBarrier *b = &rel_bars[rel_n++];
+            memset(b, 0, sizeof(*b));
+            b->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b->oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b->newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b->srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b->dstAccessMask = 0;
+            b->srcQueueFamilyIndex = c->queue_family;
+            b->dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            b->image = dt->image;
+            b->subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            b->subresourceRange.levelCount = 1u;
+            b->subresourceRange.layerCount = 1u;
+        }
+        if (rel_n > 0u) {
+            vkCmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                0, 0, NULL, 0, NULL, rel_n, rel_bars
+            );
+        }
+    }
+
     if (t && t->is_scanout) {
         VkImageMemoryBarrier bar;
         memset(&bar, 0, sizeof(bar));
@@ -3227,6 +3282,52 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
     }
     c->in_frame = 0;
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return -1;
+
+    // Record pre-render-pass external DMA-BUF acquire barriers in acq_cmd so every
+    // sampled client DMA-BUF transitions GENERAL -> SHADER_READ_ONLY_OPTIMAL and
+    // invalidates GPU L2/DCC caches before cmd begins its render pass.
+    VkCommandBuffer submit_cmds[2];
+    uint32_t submit_cmd_count = 0u;
+    if (ndm > 0u && acq_cmd != VK_NULL_HANDLE) {
+        VkImageMemoryBarrier acq_bars[VK_MAX_FRAME_DMABUFS];
+        uint32_t acq_n = 0u;
+        for (uint32_t di = 0u; di < ndm && acq_n < VK_MAX_FRAME_DMABUFS; di++) {
+            uint32_t tidx = c->frame_dmabuf_idxs[s][di];
+            if (tidx >= MAX_VK_TEXS) continue;
+            VkTexSlot *dt = &c->texs[tidx];
+            if (!dt->in_use || dt->image == VK_NULL_HANDLE) continue;
+            VkImageMemoryBarrier *b = &acq_bars[acq_n++];
+            memset(b, 0, sizeof(*b));
+            b->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b->oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b->newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b->srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            b->dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b->srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            b->dstQueueFamilyIndex = c->queue_family;
+            b->image = dt->image;
+            b->subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            b->subresourceRange.levelCount = 1u;
+            b->subresourceRange.layerCount = 1u;
+        }
+        if (acq_n > 0u) {
+            vkResetCommandBuffer(acq_cmd, 0);
+            VkCommandBufferBeginInfo abi;
+            memset(&abi, 0, sizeof(abi));
+            abi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            abi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (vkBeginCommandBuffer(acq_cmd, &abi) != VK_SUCCESS) return -1;
+            vkCmdPipelineBarrier(
+                acq_cmd,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                0, 0, NULL, 0, NULL, acq_n, acq_bars
+            );
+            if (vkEndCommandBuffer(acq_cmd) != VK_SUCCESS) return -1;
+            submit_cmds[submit_cmd_count++] = acq_cmd;
+        }
+    }
+    submit_cmds[submit_cmd_count++] = cmd;
 
     VkSemaphore wait_sem = VK_NULL_HANDLE;
     VkSemaphore sig_sem = VK_NULL_HANDLE;
@@ -3263,22 +3364,85 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
         }
     }
 
-    int want_scanout_sync = (async_nosync && wait_sem == VK_NULL_HANDLE && sig_sem == VK_NULL_HANDLE &&
-                             t && t->is_scanout && t->has_dmabuf_fd && t->dmabuf_fd >= 0 &&
-                             c->frame_sync_sems[s] != VK_NULL_HANDLE && c->p_vkGetSemaphoreFdKHR != NULL);
-    VkSemaphore scanout_sem = want_scanout_sync ? c->frame_sync_sems[s] : VK_NULL_HANDLE;
+    // Export unsignaled implicit dma_resv write fences from sampled client DMA-BUFs so
+    // Vulkan waits on client GPU producers (OpenGL/EGL/Vulkan) before fragment sampling.
+    VkSemaphore all_waits[1u + VK_MAX_FRAME_DMABUFS];
+    VkPipelineStageFlags all_stages[1u + VK_MAX_FRAME_DMABUFS];
+    uint32_t n_waits = 0u;
+    uint32_t dm_wait_n = 0u;
+    if (wait_sem) {
+        all_waits[n_waits] = wait_sem;
+        all_stages[n_waits] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        n_waits++;
+    }
+#ifdef DMA_BUF_IOCTL_EXPORT_SYNC_FILE
+    if (ndm > 0u && c->has_ext_sem && c->p_vkImportSemaphoreFdKHR != NULL) {
+        for (uint32_t di = 0u; di < ndm && dm_wait_n < VK_MAX_FRAME_DMABUFS; di++) {
+            uint32_t tidx = c->frame_dmabuf_idxs[s][di];
+            if (tidx >= MAX_VK_TEXS) continue;
+            VkTexSlot *dt = &c->texs[tidx];
+            if (!dt->in_use || !dt->has_dmabuf_fd || dt->dmabuf_fd < 0) continue;
+            struct dma_buf_export_sync_file exp_sync;
+            memset(&exp_sync, 0, sizeof(exp_sync));
+            exp_sync.flags = DMA_BUF_SYNC_READ;
+            exp_sync.fd = -1;
+            if (ioctl(dt->dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &exp_sync) != 0 || exp_sync.fd < 0) {
+                continue;
+            }
+            struct pollfd pfd;
+            pfd.fd = exp_sync.fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 0) > 0) {
+                close(exp_sync.fd);
+                continue;
+            }
+            if (c->frame_wait_sems[s][dm_wait_n] == VK_NULL_HANDLE) {
+                VkSemaphoreCreateInfo wsci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0 };
+                if (vkCreateSemaphore(c->dev, &wsci, NULL, &c->frame_wait_sems[s][dm_wait_n]) != VK_SUCCESS) {
+                    c->frame_wait_sems[s][dm_wait_n] = VK_NULL_HANDLE;
+                }
+            }
+            VkSemaphore wsem = c->frame_wait_sems[s][dm_wait_n];
+            if (wsem == VK_NULL_HANDLE) {
+                close(exp_sync.fd);
+                continue;
+            }
+            VkImportSemaphoreFdInfoKHR imp;
+            memset(&imp, 0, sizeof(imp));
+            imp.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+            imp.semaphore = wsem;
+            imp.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+            imp.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            imp.fd = exp_sync.fd;
+            if (c->p_vkImportSemaphoreFdKHR(c->dev, &imp) == VK_SUCCESS) {
+                all_waits[n_waits] = wsem;
+                all_stages[n_waits] = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                n_waits++;
+                dm_wait_n++;
+            } else {
+                close(exp_sync.fd);
+            }
+        }
+    }
+#endif
 
-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    int has_scanout_fd = (t && t->is_scanout && t->has_dmabuf_fd && t->dmabuf_fd >= 0);
+    int want_export_sync = (async_nosync && wait_sem == VK_NULL_HANDLE && sig_sem == VK_NULL_HANDLE &&
+                            c->frame_sync_sems[s] != VK_NULL_HANDLE && c->p_vkGetSemaphoreFdKHR != NULL &&
+                            (has_scanout_fd || ndm > 0u));
+    VkSemaphore scanout_sem = want_export_sync ? c->frame_sync_sems[s] : VK_NULL_HANDLE;
+
     vkResetFences(c->dev, 1, &fence);
     VkSubmitInfo si;
     memset(&si, 0, sizeof(si));
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    if (wait_sem) {
-        si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &wait_sem;
-        si.pWaitDstStageMask = &wait_stage;
+    si.commandBufferCount = submit_cmd_count;
+    si.pCommandBuffers = submit_cmds;
+    if (n_waits > 0u) {
+        si.waitSemaphoreCount = n_waits;
+        si.pWaitSemaphores = all_waits;
+        si.pWaitDstStageMask = all_stages;
     }
     if (sig_sem) {
         si.signalSemaphoreCount = 1;
@@ -3289,52 +3453,67 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
     }
 
     int rc = (vkQueueSubmit(c->queue, 1, &si, fence) == VK_SUCCESS) ? 0 : -1;
+    if (rc != 0 && dm_wait_n > 0u) {
+        for (uint32_t wi = 0u; wi < dm_wait_n; wi++) {
+            if (c->frame_wait_sems[s][wi]) {
+                vkDestroySemaphore(c->dev, c->frame_wait_sems[s][wi], NULL);
+                c->frame_wait_sems[s][wi] = VK_NULL_HANDLE;
+            }
+        }
+    }
     if (async_nosync && wait_sem == VK_NULL_HANDLE && sig_sem == VK_NULL_HANDLE) {
         if (rc == 0) {
             if (t) {
                 t->last_frame_slot = s;
                 t->has_last_frame = 1u;
             }
-            if (t && t->is_scanout) {
-                int synced_dmabuf = 0;
-                if (scanout_sem) {
-                    VkSemaphoreGetFdInfoKHR gfi;
-                    memset(&gfi, 0, sizeof(gfi));
-                    gfi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
-                    gfi.semaphore = scanout_sem;
-                    gfi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-                    int sync_fd = -1;
-                    if (c->p_vkGetSemaphoreFdKHR(c->dev, &gfi, &sync_fd) == VK_SUCCESS && sync_fd >= 0) {
+            int synced_scanout = 0;
+            if (scanout_sem) {
+                VkSemaphoreGetFdInfoKHR gfi;
+                memset(&gfi, 0, sizeof(gfi));
+                gfi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+                gfi.semaphore = scanout_sem;
+                gfi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+                int sync_fd = -1;
+                if (c->p_vkGetSemaphoreFdKHR(c->dev, &gfi, &sync_fd) == VK_SUCCESS && sync_fd >= 0) {
 #ifdef DMA_BUF_IOCTL_IMPORT_SYNC_FILE
+                    if (has_scanout_fd) {
                         struct dma_buf_import_sync_file imp_sync;
                         memset(&imp_sync, 0, sizeof(imp_sync));
                         imp_sync.flags = DMA_BUF_SYNC_WRITE;
                         imp_sync.fd = sync_fd;
                         if (ioctl(t->dmabuf_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &imp_sync) == 0) {
-                            synced_dmabuf = 1;
+                            synced_scanout = 1;
                         }
-#endif
-                        close(sync_fd);
-                    } else {
-                        if (sync_fd >= 0) close(sync_fd);
-                        // Export failed after submit signaled scanout_sem: wait and replace semaphore
-                        // so the slot semaphore is never reused in a signaled state.
-                        vkWaitForFences(c->dev, 1, &fence, VK_TRUE, UINT64_MAX);
-                        vkDestroySemaphore(c->dev, scanout_sem, NULL);
-                        c->frame_sync_sems[s] = vk_create_sync_fd_semaphore(c);
-                        return 0;
                     }
-                }
-                if (synced_dmabuf) {
-                    c->frame_pending[s] = 1;
+                    // Also attach a READ fence onto every sampled client DMA-BUF so clients
+                    // cannot clear/overwrite buffers while our GPU is still sampling them.
+                    for (uint32_t di = 0u; di < ndm; di++) {
+                        uint32_t tidx = c->frame_dmabuf_idxs[s][di];
+                        if (tidx >= MAX_VK_TEXS) continue;
+                        VkTexSlot *dt = &c->texs[tidx];
+                        if (!dt->in_use || !dt->has_dmabuf_fd || dt->dmabuf_fd < 0) continue;
+                        struct dma_buf_import_sync_file imp_read;
+                        memset(&imp_read, 0, sizeof(imp_read));
+                        imp_read.flags = DMA_BUF_SYNC_READ;
+                        imp_read.fd = sync_fd;
+                        (void)ioctl(dt->dmabuf_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &imp_read);
+                    }
+#endif
+                    close(sync_fd);
                 } else {
-                    // Could not attach explicit kernel dma_resv fence to scanout BO: wait for GPU
-                    // completion so KMS never scans out a half-rendered framebuffer.
+                    if (sync_fd >= 0) close(sync_fd);
                     vkWaitForFences(c->dev, 1, &fence, VK_TRUE, UINT64_MAX);
+                    vkDestroySemaphore(c->dev, scanout_sem, NULL);
+                    c->frame_sync_sems[s] = vk_create_sync_fd_semaphore(c);
+                    return 0;
                 }
-                return 0;
             }
-            c->frame_pending[s] = 1;
+            if (t && t->is_scanout && !synced_scanout) {
+                vkWaitForFences(c->dev, 1, &fence, VK_TRUE, UINT64_MAX);
+            } else {
+                c->frame_pending[s] = 1;
+            }
         }
         return rc;
     }

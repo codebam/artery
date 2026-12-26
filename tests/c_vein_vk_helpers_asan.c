@@ -37,6 +37,7 @@ static int g_vk_wait_fences_calls = 0;
 static VkFence g_vk_last_waited_fence = VK_NULL_HANDLE;
 static int g_vk_submit_calls = 0;
 static uint32_t g_vk_last_submit_sig_count = 0;
+static uint32_t g_vk_last_submit_cmd_count = 0;
 static int g_vk_destroy_image_view_calls = 0;
 static int g_vk_destroy_image_calls = 0;
 static int g_vk_free_memory_calls = 0;
@@ -757,6 +758,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue,
 	(void)fence;
 	g_vk_submit_calls++;
 	g_vk_last_submit_sig_count = (submitCount > 0 && pSubmits) ? pSubmits[0].signalSemaphoreCount : 0u;
+	g_vk_last_submit_cmd_count = (submitCount > 0 && pSubmits) ? pSubmits[0].commandBufferCount : 0u;
 	return VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
@@ -1323,6 +1325,46 @@ static void test_scanout_sync_and_target_slot_fence(void)
 	vk_free_target_slot(c, t1);
 	CHECK(fcntl(pfd[0], F_GETFD) == -1);
 	close(pfd[1]);
+
+	/* Drawing a DMA-BUF texture submits 2 command buffers (acq_cmd + frame_cmd) and closes tex dmabuf_fd safely. */
+	for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
+		c->frame_acq_cmds[i] = (VkCommandBuffer)(uintptr_t)(0x180u + i);
+	}
+	c->pipe_tex[0] = (VkPipeline)(uintptr_t)0x600;
+	c->pl_tex = (VkPipelineLayout)(uintptr_t)0x601;
+	VkTexSlot *tx = &c->texs[0];
+	memset(tx, 0, sizeof(*tx));
+	tx->gen = 7u;
+	tx->in_use = 1u;
+	tx->image = (VkImage)(uintptr_t)0x700;
+	tx->view = (VkImageView)(uintptr_t)0x701;
+	tx->cached_ds = (VkDescriptorSet)(uintptr_t)0x702;
+	tx->ycbcr_idx = -1;
+	tx->is_dmabuf = 1u;
+	tx->has_dmabuf_fd = 0u;
+	tx->dmabuf_fd = 0;
+	uint64_t tx_h = vk_mk_h(7u, 0u);
+	VeinVkPush push;
+	memset(&push, 0, sizeof(push));
+
+	g_vk_last_submit_cmd_count = 0u;
+	CHECK(vein_vk_begin_frame(ctx_h, t0_h, 0.0f, 0.0f, 0.0f, 1.0f) == 0);
+	CHECK(vein_vk_draw_texture(ctx_h, tx_h, &push) == 0);
+	CHECK(vein_vk_draw_texture(ctx_h, tx_h, &push) == 0); /* deduplicated */
+	CHECK(c->frame_dmabuf_count[c->active_frame_slot] == 1u);
+	CHECK(vein_vk_end_frame_nosync(ctx_h, t0_h, -1) == 0);
+	CHECK(g_vk_last_submit_cmd_count == 2u);
+	CHECK(c->frame_dmabuf_count[c->active_frame_slot] == 0u);
+
+	int tpipe[2] = { -1, -1 };
+	CHECK(pipe(tpipe) == 0);
+	tx->dmabuf_fd = tpipe[0];
+	tx->has_dmabuf_fd = 1u;
+	vk_free_texture_slot(c, tx);
+	CHECK(fcntl(tpipe[0], F_GETFD) == -1);
+	CHECK(tx->has_dmabuf_fd == 0u);
+	CHECK(tx->is_dmabuf == 0u);
+	close(tpipe[1]);
 
 	memset(c, 0, sizeof(*c));
 }
