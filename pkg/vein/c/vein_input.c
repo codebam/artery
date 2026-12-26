@@ -84,10 +84,24 @@ static uint32_t dev_find_or_add(VeinInputCtx *ctx, struct libinput_device *dev) 
     }
     for (uint32_t i = 0; i < VEIN_MAX_INPUT_DEVS; i++) {
         if (!ctx->devs[i].dev) {
-            ctx->devs[i].id = ctx->next_dev_id++;
+            uint32_t id = ctx->next_dev_id;
+            if (id == 0u) id = 1u;
+            for (;;) {
+                bool used = false;
+                for (uint32_t j = 0; j < VEIN_MAX_INPUT_DEVS; j++) {
+                    if (ctx->devs[j].dev && ctx->devs[j].id == id) {
+                        used = true;
+                        break;
+                    }
+                }
+                if (!used) break;
+                id = (id == UINT32_MAX) ? 1u : id + 1u;
+            }
+            ctx->next_dev_id = (id == UINT32_MAX) ? 1u : id + 1u;
+            ctx->devs[i].id = id;
             ctx->devs[i].dev = dev;
             libinput_device_ref(dev);
-            return ctx->devs[i].id;
+            return id;
         }
     }
     return 0u;
@@ -139,10 +153,15 @@ static int open_restricted(const char *path, int flags, void *user_data) {
                 if (ctx->fds[i].fd < 0) {
                     ctx->fds[i].fd = fd;
                     ctx->fds[i].seat_dev_id = seat_dev_id;
-                    break;
+                    return fd;
                 }
             }
-            return fd;
+            // Tracking table full: release the libseat device slot and fd so nothing leaks.
+            if (seat_dev_id >= 0) {
+                vein_seat_close_restricted_internal(ctx->seat_id, seat_dev_id);
+            }
+            close(fd);
+            return -EMFILE;
         }
         return rc < 0 ? rc : -EACCES;
     }
@@ -509,10 +528,15 @@ int32_t vein_input_device_name(uint64_t ctx_id, uint32_t device_id, uint8_t *out
     struct libinput_device *dev = dev_lookup_by_id(ctx, device_id);
     if (!dev || !out_buf || cap == 0) return -1;
     const char *name = libinput_device_get_name(dev);
-    if (!name) return 0;
+    if (!name) {
+        out_buf[0] = '\0';
+        return 0;
+    }
     size_t n = strlen(name);
-    if (n > cap) n = cap;
+    if (n >= cap) n = cap - 1u;
     memcpy(out_buf, name, n);
+    out_buf[n] = '\0';
+    if (n > (size_t)INT32_MAX) n = (size_t)INT32_MAX;
     return (int32_t)n;
 }
 
@@ -558,6 +582,8 @@ int32_t vein_input_device_config_i32(uint64_t ctx_id, uint32_t device_id, uint32
         st = libinput_device_config_dwt_set_enabled(dev, val ? LIBINPUT_CONFIG_DWT_ENABLED : LIBINPUT_CONFIG_DWT_DISABLED);
         break;
     case VEIN_CFG_3FG_DRAG: {
+        // enum libinput_config_3fg_drag_state: 0=DISABLED, 1=ENABLED_3FG, 2=ENABLED_4FG.
+        if (val < 0 || val > 2) return -EINVAL;
         void *sym = dlsym(RTLD_DEFAULT, "libinput_device_config_3fg_drag_set_enabled");
         if (!sym) return -ENOTSUP;
         fn_3fg_drag_set_t fn = NULL;
@@ -715,6 +741,7 @@ int32_t vein_xkb_feed_key(uint64_t xkb_id, uint32_t evdev_keycode, uint32_t pres
     VeinXkbCtx *xc = xkb_lookup(xkb_id);
     if (!xc || !xc->state || !out_res) return -1;
     memset(out_res, 0, sizeof(*out_res));
+    if (evdev_keycode > UINT32_MAX - 8u) return -1;
 
     xkb_keycode_t xkb_code = (xkb_keycode_t)(evdev_keycode + 8u);
     out_res->keysym = (uint32_t)xkb_state_key_get_one_sym(xc->state, xkb_code);
@@ -761,21 +788,36 @@ int32_t vein_xkb_export_keymap_memfd(uint64_t xkb_id, uint64_t *out_size) {
         ssize_t n = write(fd, str + off, len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
+            int e = errno;
             close(fd);
             free(str);
-            return -errno;
+            return -e;
+        }
+        if (n == 0) {
+            close(fd);
+            free(str);
+            return -EIO;
         }
         off += (size_t)n;
     }
     free(str);
 
-    fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL);
-    lseek(fd, 0, SEEK_SET);
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
     *out_size = (uint64_t)len;
     return (int32_t)fd;
 }
 
 int32_t vein_xkb_create_test_memfd(const uint8_t *data, size_t len, uint64_t truncate_size) {
+    if (truncate_size > (uint64_t)INT64_MAX) return -EINVAL;
     int fd = memfd_create("vein-xkb-test", MFD_CLOEXEC);
     if (fd < 0) return -errno;
     size_t off = 0u;
@@ -783,8 +825,9 @@ int32_t vein_xkb_create_test_memfd(const uint8_t *data, size_t len, uint64_t tru
         ssize_t n = write(fd, data + off, len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
+            int e = errno;
             close(fd);
-            return -errno;
+            return -e;
         }
         off += (size_t)n;
     }
@@ -793,6 +836,10 @@ int32_t vein_xkb_create_test_memfd(const uint8_t *data, size_t len, uint64_t tru
         close(fd);
         return -e;
     }
-    lseek(fd, 0, SEEK_SET);
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
     return (int32_t)fd;
 }
