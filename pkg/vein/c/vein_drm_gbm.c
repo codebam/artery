@@ -116,7 +116,7 @@ typedef struct {
 
 static VeinDrmCtx *g_drms[VEIN_MAX_DRM_CTXS];
 static VeinGbmCtx *g_gbms[VEIN_MAX_GBM_DEVS];
-static VeinDrmCtx *g_active_flip_ctx = NULL;
+static _Thread_local VeinDrmCtx *g_active_flip_ctx = NULL;
 
 static VeinDrmCtx *drm_lookup(uint64_t drm_id) {
     if (drm_id == 0 || drm_id > VEIN_MAX_DRM_CTXS) return NULL;
@@ -384,6 +384,7 @@ uint64_t vein_drm_open_fd(int32_t fd) {
 }
 
 static void destroy_cursor_buf(int fd, CursorBuf *cb);
+static void destroy_dumb_buf(int fd, DumbBuf *b);
 
 void vein_drm_close(uint64_t drm_id) {
     if (drm_id == 0 || drm_id > VEIN_MAX_DRM_CTXS) return;
@@ -393,6 +394,8 @@ void vein_drm_close(uint64_t drm_id) {
         vein_drm_restore_state(drm_id);
     }
     for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        destroy_dumb_buf(ctx->fd, &ctx->dumb_outs[i].bufs[0]);
+        destroy_dumb_buf(ctx->fd, &ctx->dumb_outs[i].bufs[1]);
         destroy_cursor_buf(ctx->fd, &ctx->cursor_bufs[i]);
     }
     for (uint32_t i = 0; i < VEIN_MAX_DMABUF_FBS; i++) {
@@ -1130,6 +1133,10 @@ int32_t vein_drm_present_dumb_region(
         int rc1 = create_dumb_buf(ctx->fd, out_w, out_h, &slot->bufs[1]);
         if (rc1 != 0) {
             destroy_dumb_buf(ctx->fd, &slot->bufs[0]);
+            slot->width = 0u;
+            slot->height = 0u;
+            slot->modeset_done = 0u;
+            slot->cur_buf = 0u;
             return rc1;
         }
         slot->width = out_w;
