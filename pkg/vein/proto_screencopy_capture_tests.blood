@@ -254,7 +254,8 @@ test "screencopy v1 v2 v3 buffer info and copy_with_damage event gating" {
         sc.register_dmabuf_buffer(700u64, 640u32, 480u32)
         sc.register_dmabuf_buffer(701u64, 640u32, 480u32)
 
-        // v1: BUFFER only, and DAMAGE is version-gated (>= 2) even if copy_with_damage was used.
+        // v1: BUFFER only. COPY_WITH_DAMAGE is only valid since version 2, so on a
+        // v1 frame it is refused immediately: frame retired (used, no buffer) + FAILED.
         let r1 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 1u32)
         assert r1 != 0u64
         assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r1, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
@@ -268,23 +269,13 @@ test "screencopy v1 v2 v3 buffer info and copy_with_damage event gating" {
         assert pcc_u32_le(ev1[0].body.view_of(), 12u64) == 2560u32
         assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE, cid, r1, 0u64, 1u32, [wl.RawArg.obj(700u64)]), space)
         assert sc.wlr_frames[0].used
-        assert sc.wlr_frames[0].with_damage
-        sc.complete_wlr_frame_with_flags(r1, true, proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT, 0x100000002u64, 999u32)
+        assert !sc.wlr_frames[0].with_damage
+        assert sc.wlr_frames[0].buffer_id == 0u64
         let ev1c = pcc_drain(disp, cli)
+        assert pcc_count_opcode(ev1c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 1u64
         assert pcc_count_opcode(ev1c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_DAMAGE) == 0u64
-        assert pcc_count_opcode(ev1c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FLAGS) == 1u64
-        assert pcc_count_opcode(ev1c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_READY) == 1u64
-        for ev in ev1c {
-            if ev.opcode == proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FLAGS {
-                assert pcc_u32_le(ev.body.view_of(), 0u64) == proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT
-            }
-            if ev.opcode == proto.EV_ZWLR_SCREENCOPY_FRAME_V1_READY {
-                assert ev.body.len() >= 12u64
-                assert pcc_u32_le(ev.body.view_of(), 0u64) == 1u32
-                assert pcc_u32_le(ev.body.view_of(), 4u64) == 2u32
-                assert pcc_u32_le(ev.body.view_of(), 8u64) == 999u32
-            }
-        }
+        assert pcc_count_opcode(ev1c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FLAGS) == 0u64
+        assert pcc_count_opcode(ev1c, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_READY) == 0u64
 
         // v2: BUFFER only, COPY_WITH_DAMAGE emits DAMAGE; plain COPY does not.
         let r2 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 2u32)
@@ -359,68 +350,77 @@ test "screencopy v1 v2 v3 buffer info and copy_with_damage event gating" {
 test "screencopy invalid buffer handling and ALREADY_USED" {
     provide { VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
         let disp = wl.Display.create()?
-        let (cid, cli) = pcc_new_client(disp)
         let space = pcc_space()
         let sc = handlers.ScreencopyState.new()
         sc.register_dmabuf_buffer(700u64, 640u32, 480u32)
         sc.register_dmabuf_buffer(701u64, 640u32, 480u32)
-        sc.register_dmabuf_buffer_for_client(800u64, 640u32, 480u32, cid)
 
-        // Zero / unregistered buffers fail the frame: used=true, buffer_id=0, FAILED event.
-        // Note: current handler reports rejection via zwlr_screencopy_frame_v1.failed on COPY;
-        // the INVALID_BUFFER protocol error enum is not emitted on this path.
-        let r1 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 3u32)
-        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r1, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
-        let _ = pcc_drain(disp, cli)
-        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid, r1, 0u64, 3u32, [wl.RawArg.obj(0u64)]), space)
+        // INVALID_BUFFER is a protocol error, which disconnects the offending client,
+        // so each rejected-buffer case runs on its own client.
+        let (cid_a, cli_a) = pcc_new_client(disp)
+        sc.register_dmabuf_buffer_for_client(800u64, 640u32, 480u32, cid_a)
+
+        // Zero buffer: fails the frame (used=true, buffer_id=0) with INVALID_BUFFER.
+        let r1 = wl.create_server_resource(cid_a, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 3u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid_a, 1u64, r1, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let _ = pcc_drain(disp, cli_a)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid_a, r1, 0u64, 3u32, [wl.RawArg.obj(0u64)]), space)
         assert sc.wlr_frames[0].used
         assert sc.wlr_frames[0].buffer_id == 0u64
-        let ev1 = pcc_drain(disp, cli)
-        assert pcc_count_opcode(ev1, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 1u64
-        assert pcc_count_error(ev1) == 0u64
+        let ev1 = pcc_drain(disp, cli_a)
+        assert pcc_has_error(ev1, proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER)
+        assert pcc_count_error(ev1) == 1u64
+        assert pcc_count_opcode(ev1, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 0u64
+        vein.loop.VeinLoopSys.close_fd(cli_a)
 
-        let r2 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 3u32)
-        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r2, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
-        let _ = pcc_drain(disp, cli)
-        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid, r2, 0u64, 3u32, [wl.RawArg.obj(999u64)]), space)
+        // Unregistered buffer 999: same rejection on a fresh client.
+        let (cid_b, cli_b) = pcc_new_client(disp)
+        let r2 = wl.create_server_resource(cid_b, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 3u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid_b, 1u64, r2, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let _ = pcc_drain(disp, cli_b)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid_b, r2, 0u64, 3u32, [wl.RawArg.obj(999u64)]), space)
         let r2_idx = pcc_wlr_index(sc, r2)
         assert r2_idx < sc.wlr_frames.len()
         assert sc.wlr_frames[r2_idx].used
         assert sc.wlr_frames[r2_idx].buffer_id == 0u64
-        let ev2 = pcc_drain(disp, cli)
-        assert pcc_count_opcode(ev2, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 1u64
+        let ev2 = pcc_drain(disp, cli_b)
+        assert pcc_has_error(ev2, proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER)
+        assert pcc_count_error(ev2) == 1u64
+        vein.loop.VeinLoopSys.close_fd(cli_b)
 
-        // Cross-client dmabuf buffer is rejected on a healthy second client.
-        let (cid2, cli2) = pcc_new_client(disp)
-        let r3 = wl.create_server_resource(cid2, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 3u32)
-        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid2, 1u64, r3, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
-        let _ = pcc_drain(disp, cli2)
-        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid2, r3, 0u64, 3u32, [wl.RawArg.obj(800u64)]), space)
+        // Cross-client dmabuf buffer 800 (owned by cid_a) is rejected for a third client.
+        let (cid_c, cli_c) = pcc_new_client(disp)
+        let r3 = wl.create_server_resource(cid_c, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 3u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid_c, 1u64, r3, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let _ = pcc_drain(disp, cli_c)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid_c, r3, 0u64, 3u32, [wl.RawArg.obj(800u64)]), space)
         let r3_idx = pcc_wlr_index(sc, r3)
         assert r3_idx < sc.wlr_frames.len()
         assert sc.wlr_frames[r3_idx].buffer_id == 0u64
-        let ev3 = pcc_drain(disp, cli2)
-        assert pcc_count_opcode(ev3, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 1u64
-        assert pcc_count_error(ev3) == 0u64
+        let ev3 = pcc_drain(disp, cli_c)
+        assert pcc_has_error(ev3, proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER)
+        assert pcc_count_error(ev3) == 1u64
+        assert pcc_count_opcode(ev3, proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED) == 0u64
+        vein.loop.VeinLoopSys.close_fd(cli_c)
 
         // ALREADY_USED: second copy attempt posts protocol error and preserves first buffer/flags.
-        let r4 = wl.create_server_resource(cid, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 2u32)
-        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid, 1u64, r4, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
-        let _ = pcc_drain(disp, cli)
-        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid, r4, 0u64, 2u32, [wl.RawArg.obj(700u64)]), space)
+        let (cid_d, cli_d) = pcc_new_client(disp)
+        let r4 = wl.create_server_resource(cid_d, proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, 2u32)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1, proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT, cid_d, 1u64, r4, 3u32, [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.obj(10u64)]), space)
+        let _ = pcc_drain(disp, cli_d)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY, cid_d, r4, 0u64, 2u32, [wl.RawArg.obj(700u64)]), space)
         let r4_idx = pcc_wlr_index(sc, r4)
         assert r4_idx < sc.wlr_frames.len()
         assert sc.wlr_frames[r4_idx].buffer_id == 700u64
         assert !sc.wlr_frames[r4_idx].with_damage
-        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE, cid, r4, 0u64, 2u32, [wl.RawArg.obj(701u64)]), space)
+        assert sc.handle_event(pcc_req(proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1, proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE, cid_d, r4, 0u64, 2u32, [wl.RawArg.obj(701u64)]), space)
         assert sc.wlr_frames[r4_idx].buffer_id == 700u64
         assert !sc.wlr_frames[r4_idx].with_damage
-        let ev4 = pcc_drain(disp, cli)
+        let ev4 = pcc_drain(disp, cli_d)
         assert pcc_has_error(ev4, proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_ERROR_ALREADY_USED)
         assert pcc_count_error(ev4) == 1u64
+        vein.loop.VeinLoopSys.close_fd(cli_d)
 
-        vein.loop.VeinLoopSys.close_fd(cli)
-        vein.loop.VeinLoopSys.close_fd(cli2)
         disp.destroy()
     }
 }
@@ -812,7 +812,7 @@ test "image copy capture session duplicate frame no buffer and stopped frame fai
         assert pcc_count_error(ev2) == 1u64
         vein.loop.VeinLoopSys.close_fd(cli2)
 
-        // Stopped session: create_frame still creates a frame, capture fails FAILURE_REASON_STOPPED.
+        // Stopped session: create_frame fails with FAILURE_REASON_STOPPED and enqueues no frame.
         let (cid3, cli3) = pcc_new_client(disp)
         let sc3 = handlers.ScreencopyState.new()
         assert sc3.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid3, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(999u64)]), space)
@@ -824,11 +824,6 @@ test "image copy capture session duplicate frame no buffer and stopped frame fai
         assert pcc_count_opcode(ev3s, proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_STOPPED) == 1u64
         let f3 = wl.create_server_resource(cid3, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
         assert sc3.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid3, s3, f3, 1u32, []), space)
-        assert sc3.sessions[0].active_frame == f3
-        assert sc3.copy_frames.len() == 1u64
-        sc3.register_dmabuf_buffer(700u64, 640u32, 480u32)
-        assert sc3.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER, cid3, f3, 0u64, 1u32, [wl.RawArg.obj(700u64)]), space)
-        assert sc3.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE, cid3, f3, 0u64, 1u32, []), space)
         assert sc3.sessions[0].active_frame == 0u64
         assert sc3.copy_frames.is_empty()
         let ev3 = pcc_drain(disp, cli3)
@@ -932,7 +927,9 @@ test "image copy capture damage buffer validation clamping and ALREADY_CAPTURED"
         assert sc1.copy_frames[0].damage_h == 0i32
         vein.loop.VeinLoopSys.close_fd(cli1)
 
-        // OOB damage is accepted and clamped when emitted; i32 overflow falls back to full damage.
+        // OOB damage is rejected with INVALID_BUFFER_DAMAGE; state untouched.
+        // INVALID_BUFFER_DAMAGE is a protocol error (disconnects the client), so the
+        // accepted and overflow cases below each use a fresh client.
         let (cid2, cli2) = pcc_new_client(disp)
         let sc2 = handlers.ScreencopyState.new()
         assert sc2.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid2, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(30u64)]), space)
@@ -942,13 +939,32 @@ test "image copy capture damage buffer validation clamping and ALREADY_CAPTURED"
         let f2 = wl.create_server_resource(cid2, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
         assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid2, s2, f2, 1u32, []), space)
         assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER, cid2, f2, 0u64, 1u32, [wl.RawArg.int(60i32), wl.RawArg.int(40i32), wl.RawArg.int(100i32), wl.RawArg.int(100i32)]), space)
-        assert sc2.copy_frames[0].damaged
-        assert sc2.copy_frames[0].damage_x == 60i32
-        assert sc2.copy_frames[0].damage_w == 100i32
-        assert pcc_drain(disp, cli2).is_empty()
-        sc2.complete_copy_frame(f2, true, 0u32, 7u64, 8u32)
-        assert sc2.sessions[0].active_frame == 0u64
-        let ev2 = pcc_drain(disp, cli2)
+        assert !sc2.copy_frames[0].damaged
+        assert sc2.copy_frames[0].damage_x == 0i32
+        let ev2err = pcc_drain(disp, cli2)
+        assert pcc_has_error(ev2err, proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_INVALID_BUFFER_DAMAGE)
+        assert pcc_count_error(ev2err) == 1u64
+        vein.loop.VeinLoopSys.close_fd(cli2)
+
+        // In-bounds damage is accepted verbatim and emitted as recorded.
+        let (cid2b, cli2b) = pcc_new_client(disp)
+        let sc2b = handlers.ScreencopyState.new()
+        assert sc2b.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid2b, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(30u64)]), space)
+        let s2b = wl.create_server_resource(cid2b, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc2b.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid2b, 50u64, s2b, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        let _ = pcc_drain(disp, cli2b)
+        let f2b = wl.create_server_resource(cid2b, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc2b.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid2b, s2b, f2b, 1u32, []), space)
+        assert sc2b.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER, cid2b, f2b, 0u64, 1u32, [wl.RawArg.int(60i32), wl.RawArg.int(40i32), wl.RawArg.int(40i32), wl.RawArg.int(40i32)]), space)
+        assert sc2b.copy_frames[0].damaged
+        assert sc2b.copy_frames[0].damage_x == 60i32
+        assert sc2b.copy_frames[0].damage_y == 40i32
+        assert sc2b.copy_frames[0].damage_w == 40i32
+        assert sc2b.copy_frames[0].damage_h == 40i32
+        assert pcc_drain(disp, cli2b).is_empty()
+        sc2b.complete_copy_frame(f2b, true, 0u32, 7u64, 8u32)
+        assert sc2b.sessions[0].active_frame == 0u64
+        let ev2 = pcc_drain(disp, cli2b)
         assert pcc_count_opcode(ev2, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE) == 1u64
         for ev in ev2 {
             if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE {
@@ -959,12 +975,34 @@ test "image copy capture damage buffer validation clamping and ALREADY_CAPTURED"
                 assert pcc_i32_le(ev.body.view_of(), 12u64) == 40i32
             }
         }
-        let f3 = wl.create_server_resource(cid2, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
-        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid2, s2, f3, 1u32, []), space)
-        assert sc2.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER, cid2, f3, 0u64, 1u32, [wl.RawArg.int(0x7fffffffi32), wl.RawArg.int(0x7fffffffi32), wl.RawArg.int(0x7fffffffi32), wl.RawArg.int(0x7fffffffi32)]), space)
-        assert sc2.copy_frames[0].damaged
-        sc2.complete_copy_frame(f3, true, 0u32, 9u64, 10u32)
-        let ev3 = pcc_drain(disp, cli2)
+        vein.loop.VeinLoopSys.close_fd(cli2b)
+
+        // i32 overflow extents are rejected; completion emits full-session damage.
+        let (cid2c, cli2c) = pcc_new_client(disp)
+        let sc2c = handlers.ScreencopyState.new()
+        assert sc2c.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid2c, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(30u64)]), space)
+        let s2c = wl.create_server_resource(cid2c, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc2c.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid2c, 50u64, s2c, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        let _ = pcc_drain(disp, cli2c)
+        let f2c = wl.create_server_resource(cid2c, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc2c.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid2c, s2c, f2c, 1u32, []), space)
+        assert sc2c.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER, cid2c, f2c, 0u64, 1u32, [wl.RawArg.int(0x7fffffffi32), wl.RawArg.int(0x7fffffffi32), wl.RawArg.int(0x7fffffffi32), wl.RawArg.int(0x7fffffffi32)]), space)
+        assert !sc2c.copy_frames[0].damaged
+        let ev3err = pcc_drain(disp, cli2c)
+        assert pcc_has_error(ev3err, proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_INVALID_BUFFER_DAMAGE)
+        assert pcc_count_error(ev3err) == 1u64
+        vein.loop.VeinLoopSys.close_fd(cli2c)
+        // Emit path with no recorded damage still emits full-session damage.
+        let (cid2d, cli2d) = pcc_new_client(disp)
+        let sc2d = handlers.ScreencopyState.new()
+        assert sc2d.handle_event(pcc_req(proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1, proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE, cid2d, 50u64, 200u64, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(30u64)]), space)
+        let s2d = wl.create_server_resource(cid2d, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, 1u32)
+        assert sc2d.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION, cid2d, 50u64, s2d, 1u32, [wl.RawArg.empty(), wl.RawArg.obj(200u64), wl.RawArg.uint(0u32)]), space)
+        let _ = pcc_drain(disp, cli2d)
+        let f2d = wl.create_server_resource(cid2d, proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1, 1u32)
+        assert sc2d.handle_event(pcc_req(proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1, proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME, cid2d, s2d, f2d, 1u32, []), space)
+        sc2d.complete_copy_frame(f2d, true, 0u32, 9u64, 10u32)
+        let ev3 = pcc_drain(disp, cli2d)
         assert pcc_count_opcode(ev3, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE) == 1u64
         for ev in ev3 {
             if ev.opcode == proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE {
@@ -974,7 +1012,7 @@ test "image copy capture damage buffer validation clamping and ALREADY_CAPTURED"
                 assert pcc_i32_le(ev.body.view_of(), 12u64) == 80i32
             }
         }
-        vein.loop.VeinLoopSys.close_fd(cli2)
+        vein.loop.VeinLoopSys.close_fd(cli2d)
 
         // ALREADY_CAPTURED: DAMAGE_BUFFER, ATTACH_BUFFER, and CAPTURE post-capture each error.
         let (cid3, cli3) = pcc_new_client(disp)
@@ -1391,7 +1429,8 @@ test "image copy capture cursor session lifecycle and stop propagation" {
         sc.reap_all_on_lock()
         assert sc.sessions[0].active_frame == 0u64
         assert sc.copy_frames.is_empty()
-        assert !sc.cursor_sessions[0].stopped
+        // Lock reap also stops cursor sessions (branch lifecycle hardening).
+        assert sc.cursor_sessions[0].stopped
         let ev2 = pcc_drain(disp, cli)
         assert pcc_count_opcode(ev2, proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED) == 1u64
         assert pcc_count_opcode(ev2, proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_STOPPED) == 0u64
