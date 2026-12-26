@@ -101,7 +101,7 @@ priv fn prs_pump_sync(
 ) -> Map<str, u32> needs {
     vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
     vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
-    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs,
+    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs, std.sys.Stdio,
 } {
     let raw: Vec<u8> = []
     let globals: Map<str, u32> = Map.new()
@@ -143,6 +143,11 @@ priv fn prs_pump_sync(
             }
             // wl_display.error means the wire exchange went wrong; fail loudly.
             if obj_id == 1u32 && opcode == 0u32 {
+                let ecode = if body.len() >= 8u64 { prs_read_u32_le(body, 4u64) } else { 9999u32 }
+                let target_obj = if body.len() >= 4u64 { prs_read_u32_le(body, 0u64) } else { 0u32 }
+                let msg_len = if body.len() >= 12u64 { prs_read_u32_le(body, 8u64).to_u64() } else { 0u64 }
+                let emsg = if msg_len > 0u64 && 12u64 + msg_len <= body.len() { std.text.from_utf8_slice(body[12u64..12u64 + msg_len - 1u64]) ?? "badutf8" } else { "nomsg" }
+                std.sys.Stdio.eprintln("PRS wl_display.error: code=${ecode} target=${target_obj} msg=${emsg} step=${step}")
                 assert false
             }
             if stop_sync_id != 0u32 && obj_id == stop_sync_id && opcode == 0u32 {
@@ -169,7 +174,7 @@ priv fn prs_bind_shm_client(
 ) -> Map<str, u32> needs {
     vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
     vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
-    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs,
+    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs, std.sys.Stdio,
 } {
     let init: Vec<u8> = []
     prs_frame_u32(mut init, 1u32, 1u32, 2u32) // wl_display.get_registry(2)
@@ -199,7 +204,7 @@ priv fn prs_tick_views(
 ) needs {
     vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
     vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
-    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs,
+    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs, std.sys.Stdio,
 } {
     rt.views_dirty = true
     rt.dispatch_wayland_events(mut state, now_ns)
@@ -335,7 +340,7 @@ test "sync_views converges 256 synthetic toplevels through unmap and close, sync
     provide {
         vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
         vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
-        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio,
     } {
         let rt = prs_new_runtime()?
         let state = new_test_state()
@@ -543,7 +548,7 @@ priv fn prs_commit_shm_round(
 ) needs {
     vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
     vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
-    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs,
+    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs, std.sys.Stdio,
 } {
     if mode == 1u32 {
         let batch: Vec<u8> = []
@@ -578,8 +583,11 @@ priv fn prs_commit_shm_round(
             pool_bytes[off + 3u64] = ((marker >> 24u64) & 0xffu64).to_u8()
         }
     }
-    let pool_fd = vein.VeinSys.wl_create_memfd_with_bytes(pool_bytes.view_of(), std.ffi.CSize.from_u64(pool_size))
+    // libwayland wl_shm mmaps pools PROT_WRITE/MAP_SHARED, which fails with EPERM on
+    // F_SEAL_WRITE memfds; create an unsealed writable memfd instead of wl_create_memfd_with_bytes.
+    let pool_fd = vein.loop.VeinLoopSys.test_memfd_create(c"prs-shm-pool", pool_size)
     assert pool_fd >= 0i32
+    assert vein.loop.VeinLoopSys.test_memfd_write(pool_fd, 0u64, pool_bytes.view_of(), std.ffi.CSize.from_u64(pool_size)) == pool_size.to_i32()
     let pool_id = prs_alloc_id(mut next_id)
     let pool_req: Vec<u8> = []
     let pb: Vec<u8> = []
@@ -668,7 +676,7 @@ test "surface_pixels handles 512 SHM surface upserts, in-place updates, removals
     provide {
         vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
         vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
-        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio,
     } {
         let rt = prs_new_runtime()?
         rt.compositor.shm.init(rt.display.handle)?
@@ -821,7 +829,7 @@ priv fn prs_trigger_surface_destroy(
 ) needs {
     vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
     vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
-    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs,
+    artery.services.ArteryPwSys, std.sys.Env, std.sys.Fs, std.sys.Stdio,
 } {
     let dummy = vein.wl.create_server_resource(client_id, vein.proto.IFACE_WL_SURFACE, 4u32)
     assert dummy != 0u64
@@ -833,7 +841,7 @@ test "gc_retired_dmabuf_texs converges exact surviving displayed textures at sca
     provide {
         vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
         vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
-        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio,
     } {
         let rt = prs_new_runtime()?
         let state = new_test_state()
@@ -925,7 +933,7 @@ test "syncobj_on_client_disconnect reclaims dead timelines and pending release s
     provide {
         vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
         vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
-        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio,
     } {
         let rt = prs_new_runtime()?
         let state = new_test_state()
@@ -1098,7 +1106,7 @@ test "runtime lifecycle: single-pixel mapping, lock grab release, and unmap/clos
     provide {
         vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
         vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
-        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio,
     } {
         let rt = prs_new_runtime()?
         let state = new_test_state()
