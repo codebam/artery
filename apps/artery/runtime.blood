@@ -117,6 +117,18 @@ pub struct FifoDeferredCommit {
     pub queued_ns: u64
 }
 
+/// Staged commit for a synchronized `wl_subsurface`, applied atomically on parent commit.
+pub struct PendingSyncSubsurfaceCommit {
+    pub surface_id: u64
+    pub client_id: u64
+    pub buf_id: Option<u64>
+    pub null_attach: bool
+    pub sync_acq: Option<vein.dmabuf.SyncPoint>
+    pub sync_rel: Option<vein.dmabuf.SyncPoint>
+    pub frame_cbs: Vec<u64>
+    pub set_barrier: bool
+}
+
 /// Incremental non-blocking read state for a `zwlr_gamma_control_v1.set_gamma` fd.
 pub struct PendingGammaRead {
     pub output_id: u64
@@ -193,6 +205,7 @@ pub struct ArteryRuntime {
     pub fifo_pending_wait_barrier: Map<u64, bool> = Map.new()
     pub fifo_barrier_active: Map<u64, u64> = Map.new()
     pub fifo_deferred: Vec<FifoDeferredCommit> = []
+    pub sync_subsurface_commits: Map<u64, PendingSyncSubsurfaceCommit> = Map.new()
     pub syncobj_timelines: Vec<(u64, u64, u32, bool)> = []
     pub surface_pending_acquire: Vec<(u64, u64, u64)> = []
     pub syncobj_acquire_eventfds: Vec<(u64, u64, u64, i32, u64)> = []
@@ -1562,11 +1575,16 @@ priv fn ArteryRuntime.hit_test_subsurfaces(
         while ci > 0u64 {
             ci -= 1u64
             let cid = children[ci]
+            let is_below = false
             let ox: f64 = 0.0
             let oy: f64 = 0.0
             if rt.compositor.subcompositor.nodes.get_view(cid) is .Some(node) {
+                is_below = node.below_parent
                 ox = node.pos_x.to_f64()
                 oy = node.pos_y.to_f64()
+            }
+            if is_below {
+                continue
             }
             let cx = parent_origin_x + ox
             let cy = parent_origin_y + oy
@@ -4376,6 +4394,35 @@ priv fn ArteryRuntime.push_surface_tree(
     if eff_alpha <= 0.0f32 {
         return
     }
+    if rt.compositor.subcompositor.children_of.get_view(surf_id) is .Some(below_children) {
+        for ci in 0..below_children.len() {
+            let cid = below_children[ci]
+            let is_below = false
+            let ox: i32 = 0i32
+            let oy: i32 = 0i32
+            if rt.compositor.subcompositor.nodes.get_view(cid) is .Some(node) {
+                is_below = node.below_parent
+                ox = node.pos_x
+                oy = node.pos_y
+            }
+            if !is_below { continue }
+            let cx = base_x + ox - src_x
+            let cy = base_y + oy - src_y
+            if max_w > 0 || max_h > 0 {
+                let csx = if max_w > 0 && base_x > cx { base_x - cx } else { 0i32 }
+                let csy = if max_h > 0 && base_y > cy { base_y - cy } else { 0i32 }
+                let cdx = cx + csx
+                let cdy = cy + csy
+                let cmw = if max_w > 0 { (base_x + max_w) - cdx } else { 0i32 }
+                let cmh = if max_h > 0 { (base_y + max_h) - cdy } else { 0i32 }
+                if (max_w <= 0 || cmw > 0) && (max_h <= 0 || cmh > 0) {
+                    rt.push_surface_tree(mut frame, cid, cdx, cdy, csx, csy, cmw, cmh, 0.0f32, eff_alpha, out_x, out_y, out_w, out_h, depth + 1i32, allow_blur)
+                }
+            } else {
+                rt.push_surface_tree(mut frame, cid, cx, cy, 0i32, 0i32, 0i32, 0i32, 0.0f32, eff_alpha, out_x, out_y, out_w, out_h, depth + 1i32, allow_blur)
+            }
+        }
+    }
     if allow_blur && depth > 0i32 {
         let bw_hint = if vp_dst is .Some(vd) { vd.w } else if max_w > 0i32 { max_w } else { out_w }
         let bh_hint = if vp_dst is .Some(vd) { vd.h } else if max_h > 0i32 { max_h } else { out_h }
@@ -4466,12 +4513,15 @@ priv fn ArteryRuntime.push_surface_tree(
     if rt.compositor.subcompositor.children_of.get_view(surf_id) is .Some(children) {
         for ci in 0..children.len() {
             let cid = children[ci]
+            let is_below = false
             let ox: i32 = 0i32
             let oy: i32 = 0i32
             if rt.compositor.subcompositor.nodes.get_view(cid) is .Some(node) {
+                is_below = node.below_parent
                 ox = node.pos_x
                 oy = node.pos_y
             }
+            if is_below { continue }
             let cx = base_x + ox - src_x
             let cy = base_y + oy - src_y
             if max_w > 0 || max_h > 0 {
@@ -5030,7 +5080,102 @@ priv fn ArteryRuntime.syncobj_is_referenced(rt: ArteryRuntime, tl_id: u64) -> bo
             if rsp.timeline_id == tl_id { return true }
         }
     }
+    for entry in rt.sync_subsurface_commits.entries() {
+        let sc = entry.1
+        if sc.sync_acq is .Some(asp) {
+            if asp.timeline_id == tl_id { return true }
+        }
+        if sc.sync_rel is .Some(rsp) {
+            if rsp.timeline_id == tl_id { return true }
+        }
+    }
     false
+}
+
+/// Inspect all effectively-synchronized descendants of `parent_id` and return the first
+/// staged commit whose explicit syncobj acquire point is still unsignaled.
+priv fn ArteryRuntime.sync_children_pending_acquire(
+    rt: ArteryRuntime,
+    parent_id: u64,
+) -> Option<(u64, vein.dmabuf.SyncPoint)> needs { vein.backend.VeinBackendSys } {
+    if rt.sync_subsurface_commits.is_empty() {
+        return .None
+    }
+    let queue: Vec<u64> = [parent_id]
+    let head: u64 = 0u64
+    let visited: u64 = 0u64
+    while head < queue.len() && visited < 256u64 {
+        let cur = queue[head]
+        head += 1u64
+        visited += 1u64
+        let kids = rt.compositor.subcompositor.pending_children_of.get_cloned(cur)
+            ?? (rt.compositor.subcompositor.children_of.get_cloned(cur) ?? [])
+        for kid_id in kids {
+            if rt.compositor.subcompositor.nodes.get_view(kid_id) is .Some(kn) {
+                if kn.mode is .Sync {
+                    if rt.sync_subsurface_commits.get_view(kid_id) is .Some(sc) {
+                        if sc.sync_acq is .Some(asp) {
+                            if rt.syncobj_point_is_pending(asp) {
+                                return .Some((kid_id, asp))
+                            }
+                        }
+                    }
+                    queue.push(kid_id)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Discard and release any staged synchronized subsurface commit for `surf_id`.
+priv fn ArteryRuntime.clear_sync_subsurface_commit(
+    mut rt: ArteryRuntime,
+    surf_id: u64,
+) needs { vein.VeinSys, vein.backend.VeinBackendSys } {
+    if rt.sync_subsurface_commits.remove(surf_id) is .Some(sc) {
+        if sc.sync_rel is .Some(rsp) {
+            rt.syncobj_signal_point(rsp.timeline_id, rsp.point)
+        } else if sc.buf_id is .Some(bid) {
+            vein.wl.post_event(bid, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+        }
+        for ci in 0..sc.frame_cbs.len() {
+            rt.pending_frame_cbs.push(sc.frame_cbs[ci])
+            rt.pending_frame_cb_surfaces.insert(sc.frame_cbs[ci], surf_id)
+        }
+        if sc.sync_acq is .Some(asp) {
+            rt.syncobj_maybe_destroy(asp.timeline_id)
+        }
+    }
+}
+
+/// Apply any staged commits for synchronized child subsurfaces promoted by a parent commit.
+priv fn ArteryRuntime.apply_pending_sync_subsurfaces(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    sync_kids: [u64],
+    now_ns: u64,
+) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    if rt.sync_subsurface_commits.is_empty() || sync_kids.is_empty() {
+        return
+    }
+    for ki in 0..sync_kids.len() {
+        let kid_id = sync_kids[ki]
+        if rt.sync_subsurface_commits.remove(kid_id) is .Some(sc) {
+            rt.apply_surface_commit_inner(
+                mut state,
+                sc.surface_id,
+                sc.client_id,
+                sc.buf_id,
+                sc.null_attach,
+                sc.sync_acq,
+                sc.sync_rel,
+                sc.frame_cbs,
+                sc.set_barrier,
+                now_ns,
+            )
+        }
+    }
 }
 
 priv fn ArteryRuntime.syncobj_maybe_destroy(mut rt: ArteryRuntime, tl_id: u64) needs { vein.backend.VeinBackendSys } {
@@ -9431,6 +9576,15 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             rt.configures_dirty = true
             rt.mark_all_outputs_dirty()
             rt.fifo_deferred.retain { dc => dc.client_id != r.client_id }
+            let drop_sync_subs: Vec<u64> = []
+            for entry in rt.sync_subsurface_commits.entries() {
+                if entry.1.client_id == r.client_id {
+                    drop_sync_subs.push(entry.0)
+                }
+            }
+            for dsi in 0..drop_sync_subs.len() {
+                let _ = rt.sync_subsurface_commits.remove(drop_sync_subs[dsi])
+            }
             rt.syncobj_on_client_disconnect(r.client_id)
             // Capture disconnecting client's virtual keyboards before `on_client_disconnect`
             // removes them from `virtual_keyboard_clients`.
@@ -9652,6 +9806,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 let _ = rt.lc.surface_has_committed_buf.remove(r.obj_id)
                 rt.syncobj_cleanup_surface(r.obj_id)
                 rt.release_dmabuf_surface_buffers(r.obj_id)
+                rt.clear_sync_subsurface_commit(r.obj_id)
                 rt.clear_fifo_surface(r.obj_id)
                 rt.destroy_surface_shm_resources(r.obj_id)
                 let _ = rt.single_pixel_surfaces.remove(r.obj_id)
@@ -9843,6 +9998,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             }
             if r.iface_idx == vein.proto.IFACE_WL_SURFACE {
                 if r.opcode == vein.proto.REQ_WL_SURFACE_DESTROY {
+                    rt.clear_sync_subsurface_commit(r.obj_id)
                     let maybe_root = rt.surface_root(r.obj_id)
                     if maybe_root != 0u64 && maybe_root != r.obj_id {
                         rt.handlers.color.on_obj_destroy(r.obj_id)
@@ -9895,6 +10051,93 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                         want_wait = sv.pending.fifo_wait_barrier
                         target_ns_opt = sv.pending.commit_target_ns
                     }
+                    // Synchronized wl_subsurface: per Wayland spec, hold buffer attach, null_attach,
+                    // sync points, and surface attributes in cached state until parent commits atomically.
+                    if rt.compositor.subcompositor.is_effectively_sync(r.obj_id) {
+                        if rt.compositor.surfaces.remove(r.obj_id) is .Some(surf_c) {
+                            surf_c.stage_to_cached()
+                            rt.compositor.surfaces.insert(r.obj_id, move surf_c)
+                        }
+                        let merged_cbs: Vec<u64> = []
+                        let next_buf = buf_opt
+                        let next_null = null_attach
+                        let next_acq = sync_acq
+                        let next_rel = sync_rel
+                        let next_set = want_set
+                        let old_acq_tl: u64 = 0u64
+                        if rt.sync_subsurface_commits.remove(r.obj_id) is .Some(prev) {
+                            for pi in 0..prev.frame_cbs.len() {
+                                merged_cbs.push(prev.frame_cbs[pi])
+                            }
+                            if buf_opt.is_some() || null_attach {
+                                if prev.sync_rel is .Some(prsp) {
+                                    rt.syncobj_signal_point(prsp.timeline_id, prsp.point)
+                                } else if prev.buf_id is .Some(pbid) {
+                                    if buf_opt != .Some(pbid) {
+                                        vein.wl.post_event(pbid, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                                    }
+                                }
+                                if prev.sync_acq is .Some(pasp) {
+                                    old_acq_tl = pasp.timeline_id
+                                }
+                            } else {
+                                next_buf = prev.buf_id
+                                next_null = prev.null_attach
+                                if next_acq.is_none() { next_acq = prev.sync_acq }
+                                if next_rel.is_none() { next_rel = prev.sync_rel }
+                            }
+                            next_set = next_set || prev.set_barrier
+                        }
+                        for ci in 0..cbs.len() {
+                            merged_cbs.push(cbs[ci])
+                        }
+                        rt.sync_subsurface_commits.insert(r.obj_id, PendingSyncSubsurfaceCommit {
+                            surface_id: r.obj_id,
+                            client_id: r.client_id,
+                            buf_id: next_buf,
+                            null_attach: next_null,
+                            sync_acq: next_acq,
+                            sync_rel: next_rel,
+                            frame_cbs: move merged_cbs,
+                            set_barrier: next_set,
+                        })
+                        if old_acq_tl != 0u64 {
+                            rt.syncobj_maybe_destroy(old_acq_tl)
+                        }
+                        if next_acq is .Some(asp) {
+                            if rt.syncobj_point_is_pending(asp) {
+                                rt.syncobj_ensure_acquire_eventfd(r.obj_id, asp.timeline_id, asp.point)
+                            }
+                        }
+                        continue
+                    }
+                    // If this surface transitioned sync -> desync while a staged sync commit was pending,
+                    // fold the staged state into this desync commit per Wayland spec.
+                    if rt.sync_subsurface_commits.remove(r.obj_id) is .Some(prev) {
+                        let combined_cbs: Vec<u64> = prev.frame_cbs
+                        for ci in 0..cbs.len() {
+                            combined_cbs.push(cbs[ci])
+                        }
+                        cbs = move combined_cbs
+                        want_set = want_set || prev.set_barrier
+                        if buf_opt.is_some() || null_attach {
+                            if prev.sync_rel is .Some(prsp) {
+                                rt.syncobj_signal_point(prsp.timeline_id, prsp.point)
+                            } else if prev.buf_id is .Some(pbid) {
+                                if buf_opt != .Some(pbid) {
+                                    vein.wl.post_event(pbid, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                                }
+                            }
+                            if prev.sync_acq is .Some(pasp) {
+                                rt.syncobj_maybe_destroy(pasp.timeline_id)
+                            }
+                        } else {
+                            buf_opt = prev.buf_id
+                            null_attach = prev.null_attach
+                            if sync_acq.is_none() { sync_acq = prev.sync_acq }
+                            if sync_rel.is_none() { sync_rel = prev.sync_rel }
+                        }
+                    }
                     let has_queued = for fi in 0..rt.fifo_deferred.len() {
                         if rt.fifo_deferred[fi].surface_id == r.obj_id {
                             break true
@@ -9911,7 +10154,8 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                         .Some(asp) => rt.syncobj_point_is_pending(asp)
                         .None => false
                     }
-                    if has_queued || wait_fifo_now || wait_time_now || wait_syncobj_now {
+                    let wait_sync_kid_acq = rt.sync_children_pending_acquire(r.obj_id)
+                    if has_queued || wait_fifo_now || wait_time_now || wait_syncobj_now || wait_sync_kid_acq.is_some() {
                         // Double-buffer safe deferral: stage to cached so viewport/alpha_modifier/content_type/
                         // opaque_region/buffer_scale/color/color_repr/bg_effect/icon AND dmabuf textures only
                         // become live once FIFO, commit-timing, and explicit syncobj acquire fences are clear.
@@ -9936,6 +10180,12 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                                 }
                             }
                         }
+                        if wait_sync_kid_acq is .Some((kid_id, kasp)) {
+                            new_blockers.push(vein.compositor.BlockerKind.SyncobjAcquire { timeline_id: kasp.timeline_id, point: kasp.point })
+                            if !has_queued {
+                                rt.syncobj_ensure_acquire_eventfd(kid_id, kasp.timeline_id, kasp.point)
+                            }
+                        }
                         if !new_blockers.is_empty() {
                             let _ = rt.compositor.blockers.enqueue_blocked(r.obj_id, move new_blockers)
                         }
@@ -9955,20 +10205,16 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                         rt.sync_commit_timer(now_ns)
                         continue
                     }
-                    // Commit is NOT deferred: commit surface attributes now (respecting sync subsurfaces).
+                    // Commit is NOT deferred: commit surface attributes and atomically promote sync subsurfaces.
+                    let sync_kids: Vec<u64> = []
                     if rt.compositor.surfaces.remove(r.obj_id) is .Some(surf_c) {
-                        if rt.compositor.subcompositor.is_effectively_sync(r.obj_id) {
-                            surf_c.stage_to_cached()
-                            rt.compositor.surfaces.insert(r.obj_id, move surf_c)
-                        } else {
-                            surf_c.commit_direct()
-                            let sync_kids = rt.compositor.subcompositor.apply_parent_commit(r.obj_id)
-                            rt.compositor.surfaces.insert(r.obj_id, move surf_c)
-                            for kid_id in sync_kids {
-                                if rt.compositor.surfaces.remove(kid_id) is .Some(kid) {
-                                    let _k = kid.apply_cached()
-                                    rt.compositor.surfaces.insert(kid_id, move kid)
-                                }
+                        surf_c.commit_direct()
+                        sync_kids = rt.compositor.subcompositor.apply_parent_commit(r.obj_id)
+                        rt.compositor.surfaces.insert(r.obj_id, move surf_c)
+                        for kid_id in sync_kids {
+                            if rt.compositor.surfaces.remove(kid_id) is .Some(kid) {
+                                let _k = kid.apply_cached()
+                                rt.compositor.surfaces.insert(kid_id, move kid)
                             }
                         }
                     }
@@ -9984,6 +10230,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                         want_set,
                         now_ns
                     )
+                    rt.apply_pending_sync_subsurfaces(mut state, sync_kids.view_of(), now_ns)
                     continue
                 }
             }
@@ -11775,7 +12022,12 @@ pub fn ArteryRuntime.release_fifo_barriers_for_outputs(
             .Some(asp) => !syncobj_timed_out && rt.syncobj_point_is_pending(asp)
             .None => false
         }
-        if barrier_clear && time_clear && !syncobj_pending {
+        let sync_kid_pending: Option<(u64, vein.dmabuf.SyncPoint)> = if !syncobj_timed_out {
+            rt.sync_children_pending_acquire(dc.surface_id)
+        } else {
+            .None
+        }
+        if barrier_clear && time_clear && !syncobj_pending && sync_kid_pending.is_none() {
             popped_surfs.push(dc.surface_id)
             to_apply.push(move dc)
         } else {
@@ -11783,6 +12035,9 @@ pub fn ArteryRuntime.release_fifo_barriers_for_outputs(
                 if dc.sync_acq is .Some(asp) {
                     arm_acquires.push((dc.surface_id, asp.timeline_id, asp.point))
                 }
+            }
+            if sync_kid_pending is .Some((kid_id, kasp)) {
+                arm_acquires.push((kid_id, kasp.timeline_id, kasp.point))
             }
             remaining.push(move dc)
         }
@@ -11793,6 +12048,13 @@ pub fn ArteryRuntime.release_fifo_barriers_for_outputs(
     }
     for i in 0..to_apply.len() {
         let dc = to_apply[i]
+        let sync_kids = rt.compositor.subcompositor.apply_parent_commit(dc.surface_id)
+        for kid_id in sync_kids {
+            if rt.compositor.surfaces.remove(kid_id) is .Some(kid) {
+                let _k = kid.apply_cached()
+                rt.compositor.surfaces.insert(kid_id, move kid)
+            }
+        }
         rt.apply_surface_commit_inner(
             mut state,
             dc.surface_id,
@@ -11805,6 +12067,7 @@ pub fn ArteryRuntime.release_fifo_barriers_for_outputs(
             dc.set_barrier,
             now_ns
         )
+        rt.apply_pending_sync_subsurfaces(mut state, sync_kids.view_of(), now_ns)
     }
     for ai in 0..arm_acquires.len() {
         let a = arm_acquires[ai]
@@ -16497,6 +16760,69 @@ test "syncobj_is_referenced pins timelines in fifo_deferred and preserves FIFO o
         assert rt.fifo_deferred.is_empty()
         assert !rt.syncobj_is_referenced(tl_acq)
         assert !rt.syncobj_is_referenced(tl_rel)
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "synchronized wl_subsurface stages buffer and null_attach until parent commit and honors place_below" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = edge_test_runtime()?
+        let state = artery.state.ArteryState.new(1920, 1080)
+
+        let parent = 400u64
+        let child_below = 401u64
+        let child_above = 402u64
+        let cid = 9u64
+
+        rt.compositor.surfaces.insert(parent, vein.compositor.SurfaceState.new(parent, cid))
+        rt.compositor.surfaces.insert(child_below, vein.compositor.SurfaceState.new(child_below, cid))
+        rt.compositor.surfaces.insert(child_above, vein.compositor.SurfaceState.new(child_above, cid))
+        assert rt.compositor.subcompositor.add_subsurface(601u64, child_below, parent)
+        assert rt.compositor.subcompositor.add_subsurface(602u64, child_above, parent)
+        // New subsurfaces default to Sync.
+        assert rt.compositor.subcompositor.is_effectively_sync(child_below)
+        assert rt.compositor.subcompositor.place_below_deferred(601u64, parent)
+
+        // Stage a null_attach on a sync subsurface while it currently displays a single-pixel buffer.
+        rt.single_pixel_surfaces.insert(parent, (10u8, 20u8, 30u8, 255u8))
+        rt.single_pixel_surfaces.insert(child_below, (255u8, 0u8, 0u8, 255u8))
+        rt.single_pixel_surfaces.insert(child_above, (0u8, 255u8, 0u8, 255u8))
+        rt.sync_subsurface_commits.insert(child_above, PendingSyncSubsurfaceCommit {
+            surface_id: child_above,
+            client_id: cid,
+            buf_id: .None,
+            null_attach: true,
+            sync_acq: .Some(vein.dmabuf.SyncPoint { timeline_id: 7777u64, point: 3u64 }),
+            sync_rel: .None,
+            frame_cbs: [],
+            set_barrier: false,
+        })
+        assert rt.syncobj_is_referenced(7777u64)
+        // Before parent commit, child_above MUST still retain its previous buffer!
+        assert rt.single_pixel_surfaces.contains(child_above)
+
+        // Parent commit atomically promotes place_below(parent) AND applies child_above's staged null_attach.
+        let kids = rt.compositor.subcompositor.apply_parent_commit(parent)
+        rt.apply_pending_sync_subsurfaces(mut state, kids.view_of(), 5000u64)
+        assert rt.sync_subsurface_commits.is_empty()
+        assert !rt.single_pixel_surfaces.contains(child_above)
+        let _ = rt.syncobj_wait_pending_acquires()
+        assert !rt.syncobj_is_referenced(7777u64)
+
+        // Verify push_surface_tree draws child_below BEFORE parent!
+        let f = vein.render.OutputFrame.new(0u64, vein.render.FrameContext.new(200i32, 200i32))
+        rt.push_surface_tree(mut f, parent, 0i32, 0i32, 0i32, 0i32, 100i32, 100i32, 0.0f32, 1.0f32, 0i32, 0i32, 200i32, 200i32, 0i32, true)
+        assert f.elements.len() == 2u64
+        match f.elements[0] {
+            .Solid { color, .. } => { assert color.r > 0.9f32 && color.g < 0.1f32 },
+            _ => { assert false },
+        }
+        match f.elements[1] {
+            .Solid { color, .. } => { assert color.r < 0.2f32 && color.b > 0.1f32 },
+            _ => { assert false },
+        }
 
         rt.event_loop.destroy()
         rt.display.destroy()
