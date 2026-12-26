@@ -1,0 +1,495 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Policy unit tests for `artery.runtime_lock_clip`:
+/// - `sync_lock_keyboard_focus`: candidate filtering, focus transitions, unlock/builtin
+///   leave handling, strict `focus_serial` increments, and `kbd_clients` ownership filtering.
+/// - `surface_has_non_lock_role`: xdg role/`has_role`, layer-surface, subsurface, and bare
+///   `wl_surface` classification.
+/// - `record_user_activity`: lock-delay cancellation, delay visual state clearing, blanked
+///   output wake without a delay, and awake false return.
+/// - `sync_window_rules`: rule field application, resolved capture preservation, rect-once
+///   semantics, `auto_hdr_pending` edge transitions, and `rule_blur_logged` toggles.
+namespace artery.tests
+
+priv fn lock_surface(
+    lock_obj_id: u64,
+    surface_id: u64,
+    client_id: u64,
+    acked: bool,
+    has_buffer: bool,
+    stale: bool,
+) -> vein.handlers.LockSurfaceState {
+    vein.handlers.LockSurfaceState {
+        obj_id: surface_id + 1000u64,
+        lock_obj_id,
+        client_id,
+        surface_id,
+        output_id: 1u64,
+        last_serial: 1u32,
+        acked,
+        has_buffer,
+        width: 1920u32,
+        height: 1080u32,
+        acked_width: 1920u32,
+        acked_height: 1080u32,
+        stale,
+    }
+}
+
+priv fn new_policy_runtime() -> artery.runtime.ArteryRuntime {
+    artery.runtime.ArteryRuntime {
+        display: vein.wl.Display { handle: 0u64 },
+        socket_name: "lock-clip-policy-test",
+        space: vein.desktop.Space.new(),
+        compositor: vein.compositor.CompositorState.new(0u64),
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: vein.loop.EventLoop {
+            epfd: -1i32,
+            timer_fd: -1i32,
+            signal_fd: -1i32,
+            wake_fd: -1i32,
+            next_token: 0u64,
+        },
+    }
+}
+
+test "sync_lock_keyboard_focus skips ineligible lock surfaces and acquires valid focus" {
+    provide { vein.VeinSys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let sl = vein.handlers.SessionLockState.new()
+        lc.kbd_clients.insert(10u64, 7u64)
+        lc.kbd_clients.insert(20u64, 9u64)
+        lc.kbd_clients.insert(30u64, 7u64)
+        sl.locked = true
+        sl.active_lock_obj = 100u64
+
+        // Every ineligible kind is skipped: unacked, bufferless, stale, and wrong lock obj.
+        sl.surfaces.push(lock_surface(100u64, 490u64, 7u64, false, true, false))
+        sl.surfaces.push(lock_surface(100u64, 491u64, 7u64, true, false, false))
+        sl.surfaces.push(lock_surface(100u64, 492u64, 7u64, true, true, true))
+        sl.surfaces.push(lock_surface(999u64, 493u64, 7u64, true, true, false))
+
+        let kbds: Vec<u64> = [10u64, 20u64, 30u64]
+        let serial0 = sl.focus_serial
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, kbds.view_of())
+        assert sl.focused_surface_id == 0u64
+        assert sl.focused_client_id == 0u64
+        assert sl.focus_serial == serial0
+
+        // First valid surface wins; only keyboards owned by client 7 (10 and 30) get ENTER.
+        sl.surfaces.push(lock_surface(100u64, 500u64, 7u64, true, true, false))
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, kbds.view_of())
+        assert sl.focused_surface_id == 500u64
+        assert sl.focused_client_id == 7u64
+        assert sl.focus_serial == serial0 + 2u32
+
+        // Repeating with unchanged focus is a strict no-op.
+        let serial1 = sl.focus_serial
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, kbds.view_of())
+        assert sl.focused_surface_id == 500u64
+        assert sl.focused_client_id == 7u64
+        assert sl.focus_serial == serial1
+    }
+}
+
+test "sync_lock_keyboard_focus transitions focus and filters keyboards by kbd_clients ownership" {
+    provide { vein.VeinSys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let sl = vein.handlers.SessionLockState.new()
+        lc.kbd_clients.insert(10u64, 7u64)
+        lc.kbd_clients.insert(20u64, 9u64)
+        lc.kbd_clients.insert(30u64, 7u64)
+        sl.locked = true
+        sl.active_lock_obj = 100u64
+        sl.surfaces.push(lock_surface(100u64, 500u64, 7u64, true, true, false))
+        let kbds: Vec<u64> = [10u64, 20u64, 30u64]
+
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, kbds.view_of())
+        assert sl.focused_surface_id == 500u64
+        assert sl.focused_client_id == 7u64
+        let s0 = sl.focus_serial
+
+        // Switch from client 7 to client 9: LEAVE matches 10 and 30 (+2), ENTER matches 20 (+1).
+        sl.surfaces = []
+        sl.surfaces.push(lock_surface(100u64, 501u64, 9u64, true, true, false))
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, kbds.view_of())
+        assert sl.focused_surface_id == 501u64
+        assert sl.focused_client_id == 9u64
+        assert sl.focus_serial == s0 + 3u32
+
+        // Switch to client 8 with no owning keyboard: LEAVE 9 (+1), ENTER 8 (+0).
+        let s1 = sl.focus_serial
+        sl.surfaces = []
+        sl.surfaces.push(lock_surface(100u64, 502u64, 8u64, true, true, false))
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, kbds.view_of())
+        assert sl.focused_surface_id == 502u64
+        assert sl.focused_client_id == 8u64
+        assert sl.focus_serial == s1 + 1u32
+
+        // Empty keyboard list still updates focus state, but increments no serials.
+        let s2 = sl.focus_serial
+        sl.surfaces = []
+        sl.surfaces.push(lock_surface(100u64, 503u64, 7u64, true, true, false))
+        let no_kbds: Vec<u64> = []
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, no_kbds.view_of())
+        assert sl.focused_surface_id == 503u64
+        assert sl.focused_client_id == 7u64
+        assert sl.focus_serial == s2
+    }
+}
+
+test "sync_lock_keyboard_focus leaves focus on unlock, builtin lock, or missing active lock" {
+    provide { vein.VeinSys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let sl = vein.handlers.SessionLockState.new()
+        lc.kbd_clients.insert(10u64, 7u64)
+        lc.kbd_clients.insert(20u64, 9u64)
+        lc.kbd_clients.insert(30u64, 7u64)
+        let kbds: Vec<u64> = [10u64, 20u64, 30u64]
+
+        // Unlocked: leaves focused client over keyboards 10 and 30, then clears focus.
+        sl.locked = false
+        sl.focused_surface_id = 500u64
+        sl.focused_client_id = 7u64
+        sl.focus_serial = 10u32
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, kbds.view_of())
+        assert sl.focused_surface_id == 0u64
+        assert sl.focused_client_id == 0u64
+        assert sl.focus_serial == 12u32
+
+        // Builtin lock: leaves focused client 9 over keyboard 20 only.
+        sl.locked = true
+        sl.builtin_locked = true
+        sl.active_lock_obj = 100u64
+        sl.focused_surface_id = 600u64
+        sl.focused_client_id = 9u64
+        sl.focus_serial = 20u32
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, kbds.view_of())
+        assert sl.focused_surface_id == 0u64
+        assert sl.focused_client_id == 0u64
+        assert sl.focus_serial == 21u32
+
+        // Missing active lock object is also treated as leave/no active lock.
+        sl.builtin_locked = false
+        sl.active_lock_obj = 0u64
+        sl.focused_surface_id = 700u64
+        sl.focused_client_id = 7u64
+        sl.focus_serial = 30u32
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, kbds.view_of())
+        assert sl.focused_surface_id == 0u64
+        assert sl.focused_client_id == 0u64
+        assert sl.focus_serial == 32u32
+
+        // Already unfocused: no-op without serial bump.
+        sl.locked = false
+        sl.focus_serial = 40u32
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, kbds.view_of())
+        assert sl.focused_surface_id == 0u64
+        assert sl.focused_client_id == 0u64
+        assert sl.focus_serial == 40u32
+
+        // No keyboard owned by focused client: focus clears without a serial bump.
+        sl.focused_surface_id = 800u64
+        sl.focused_client_id = 8u64
+        sl.focus_serial = 50u32
+        artery.runtime_lock_clip.sync_lock_keyboard_focus(mut lc, mut sl, kbds.view_of())
+        assert sl.focused_surface_id == 0u64
+        assert sl.focused_client_id == 0u64
+        assert sl.focus_serial == 50u32
+    }
+}
+
+test "surface_has_non_lock_role rejects xdg, layer, and subsurface roles and accepts bare wl_surface" {
+    let rt = new_policy_runtime()
+
+    // Bare wl_surface has no non-lock role.
+    assert !artery.runtime_lock_clip.surface_has_non_lock_role(rt, 900u64)
+
+    // xdg_surface with has_role=true rejects; has_role=false accepts; matching is per surface_id.
+    rt.handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+        obj_id: 1u64,
+        surface_id: 900u64,
+        client_id: 1u64,
+        wm_base_id: 1u64,
+        window_id: 1u64,
+        pending_serial: 0u32,
+        acked_serial: 0u32,
+        sent_serials: [],
+        geometry: vein.desktop.Rect.new(0i32, 0i32, 100i32, 100i32),
+        has_role: true,
+        role_obj_id: 2u64,
+        initial_configure_sent: false,
+    })
+    assert artery.runtime_lock_clip.surface_has_non_lock_role(rt, 900u64)
+    rt.handlers.xdg.surfaces[0].has_role = false
+    assert !artery.runtime_lock_clip.surface_has_non_lock_role(rt, 900u64)
+    rt.handlers.xdg.surfaces[0].surface_id = 901u64
+    rt.handlers.xdg.surfaces[0].has_role = true
+    assert !artery.runtime_lock_clip.surface_has_non_lock_role(rt, 900u64)
+    assert artery.runtime_lock_clip.surface_has_non_lock_role(rt, 901u64)
+    rt.handlers.xdg.surfaces = []
+
+    // zwlr_layer_surface_v1 records reject regardless of xdg state.
+    rt.handlers.layer.surfaces.push(vein.handlers.LayerSurfaceRecord {
+        obj_id: 3u64,
+        surface_id: 902u64,
+        client_id: 1u64,
+        shell_obj_id: 30u64,
+        output_id: 1u64,
+        last_serial: 0u32,
+        acked_serial: 0u32,
+        last_rect: vein.desktop.Rect.new(0i32, 0i32, 100i32, 100i32),
+        mapped: false,
+        has_pending: false,
+        pending_anchor: 0u32,
+        pending_desired_w: 0u32,
+        pending_desired_h: 0u32,
+        pending_exclusive_zone: 0i32,
+        pending_exclusive_edge: 0u32,
+        pending_margin_top: 0i32,
+        pending_margin_right: 0i32,
+        pending_margin_bottom: 0i32,
+        pending_margin_left: 0i32,
+        pending_keyboard_interactivity: .None,
+        pending_layer: .Background,
+        sent_serials: [],
+        last_exclusive_zone: 0i32,
+        closed_sent: false,
+    })
+    assert artery.runtime_lock_clip.surface_has_non_lock_role(rt, 902u64)
+    assert !artery.runtime_lock_clip.surface_has_non_lock_role(rt, 900u64)
+    rt.handlers.layer.surfaces = []
+
+    // wl_subsurface child node rejects; its bare parent and unrelated surfaces accept.
+    assert rt.compositor.subcompositor.add_subsurface(10u64, 903u64, 900u64)
+    assert artery.runtime_lock_clip.surface_has_non_lock_role(rt, 903u64)
+    assert !artery.runtime_lock_clip.surface_has_non_lock_role(rt, 900u64)
+    assert !artery.runtime_lock_clip.surface_has_non_lock_role(rt, 904u64)
+}
+
+test "record_user_activity returns false when awake and resets idle timers" {
+    provide { artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let state = new_test_state()
+        state.input.idle.last_activity_ms = 0u64
+        state.input.idle.blanked_for_idle = true
+        state.input.idle.locked_for_idle = true
+        state.input.idle.current_dim = 0.25
+        state.needs_render = false
+
+        assert !artery.runtime_lock_clip.record_user_activity(mut lc, mut state, 1234u64)
+        assert lc.last_activity_ms == 1234u64
+        assert state.input.idle.last_activity_ms == 1234u64
+        assert !state.input.idle.blanked_for_idle
+        assert !state.input.idle.locked_for_idle
+        assert state.input.idle.current_dim == 1.0
+        assert state.lock_power.lock_delay_deadline_ms == .None
+        assert !state.lock_power.outputs_blanked
+        assert !state.needs_render
+    }
+}
+
+test "record_user_activity cancels armed lock delay and clears delay visual state" {
+    provide { artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let state = new_test_state()
+        state.lock_power.lock_delay_deadline_ms = .Some(5000u64)
+        state.lock_power.lock_delay_keep_blanked = true
+        state.lock_power.outputs_blanked = true
+        lc.last_delay_deadline_logged = 5000u64
+        state.input.idle.blanked_for_idle = true
+        state.input.idle.locked_for_idle = true
+        state.input.idle.current_dim = 0.4
+        state.needs_render = false
+
+        assert artery.runtime_lock_clip.record_user_activity(mut lc, mut state, 2000u64)
+        assert lc.last_activity_ms == 2000u64
+        assert state.input.idle.last_activity_ms == 2000u64
+        assert !state.input.idle.blanked_for_idle
+        assert !state.input.idle.locked_for_idle
+        assert state.input.idle.current_dim == 1.0
+        assert state.lock_power.lock_delay_deadline_ms == .None
+        assert !state.lock_power.lock_delay_keep_blanked
+        assert !state.lock_power.outputs_blanked
+        assert lc.last_delay_deadline_logged == 0u64
+        assert state.needs_render
+
+        // Once the delay is cancelled, another activity report is awake/no-op.
+        state.needs_render = false
+        assert !artery.runtime_lock_clip.record_user_activity(mut lc, mut state, 2500u64)
+        assert lc.last_activity_ms == 2500u64
+        assert !state.needs_render
+    }
+}
+
+test "record_user_activity wakes blanked outputs without an armed delay" {
+    provide { artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let state = new_test_state()
+        state.lock_power.lock_delay_deadline_ms = .None
+        state.lock_power.lock_delay_keep_blanked = true
+        state.lock_power.outputs_blanked = true
+        lc.last_delay_deadline_logged = 777u64
+        state.needs_render = false
+
+        assert artery.runtime_lock_clip.record_user_activity(mut lc, mut state, 3000u64)
+        assert lc.last_activity_ms == 3000u64
+        assert state.input.idle.last_activity_ms == 3000u64
+        assert !state.lock_power.outputs_blanked
+        assert state.lock_power.lock_delay_deadline_ms == .None
+        // The no-delay wake path wakes outputs without touching delay bookkeeping.
+        assert state.lock_power.lock_delay_keep_blanked
+        assert lc.last_delay_deadline_logged == 777u64
+        assert state.needs_render
+    }
+}
+
+test "sync_window_rules applies matched rule fields, preserves resolved capture, and logs blur transitions" {
+    provide { artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let state = new_test_state()
+        state.config.rules.push(artery.config.rules.WindowRule {
+            app_id_pattern: .Some("^game$"),
+            capture_allowed: .Some(false),
+            opacity: .Some(0.5f32),
+            blur: .Some(true),
+            floating: .Some(true),
+            no_auto_hdr: .Some(true),
+            x: .Some(50i32),
+            width: .Some(400i32),
+        })
+        let vid = add_placed_view(
+            mut state,
+            810u64,
+            "game",
+            "Arena",
+            artery.state.views.Rect { x: 10, y: 20, width: 300, height: 200 },
+            false,
+        )
+        let vidx = state.views.find_index(vid) ?? 0u64
+        state.views.items[vidx].placed = false
+        state.stack_order = []
+        state.auto_hdr_pending = false
+        state.needs_render = false
+
+        artery.runtime_lock_clip.sync_window_rules(mut lc, mut state, vidx, vid, "game", "Arena", 1000u64)
+
+        assert !state.views.items[vidx].capture_allowed
+        assert state.views.items[vidx].rule_opacity == 0.5f32
+        assert state.views.items[vidx].rule_blur
+        assert state.views.items[vidx].floating
+        assert state.views.items[vidx].rule_no_auto_hdr
+        assert state.auto_hdr_pending
+        assert state.views.items[vidx].box_rect.x == 50
+        assert state.views.items[vidx].box_rect.y == 20
+        assert state.views.items[vidx].box_rect.width == 400
+        assert state.views.items[vidx].box_rect.height == 200
+        assert state.views.items[vidx].placed
+        assert state.views.items[vidx].placed_at_ms == .Some(1000u64)
+        assert state.stack_order.len() == 1u64 && state.stack_order[0] == vid
+        assert lc.rule_applied_once.get_cloned(vid) == .Some(true)
+        assert lc.rule_blur_logged.get_cloned(vid) == .Some(true)
+        assert state.needs_render
+
+        // Resolved capture is preserved; unchanged no_auto_hdr does not re-arm pending;
+        // rule_applied_once prevents rect overwrite; unchanged blur does not re-log.
+        state.views.items[vidx].capture_resolved = true
+        state.views.items[vidx].capture_allowed = true
+        state.views.items[vidx].box_rect = artery.state.views.Rect { x: 7, y: 8, width: 90, height: 91 }
+        state.auto_hdr_pending = false
+        state.needs_render = false
+        artery.runtime_lock_clip.sync_window_rules(mut lc, mut state, vidx, vid, "game", "Arena", 2000u64)
+
+        assert state.views.items[vidx].capture_allowed
+        assert state.views.items[vidx].rule_no_auto_hdr
+        assert !state.auto_hdr_pending
+        assert state.views.items[vidx].box_rect.x == 7
+        assert state.views.items[vidx].box_rect.y == 8
+        assert state.views.items[vidx].box_rect.width == 90
+        assert state.views.items[vidx].box_rect.height == 91
+        assert state.views.items[vidx].placed_at_ms == .Some(1000u64)
+        assert state.stack_order.len() == 1u64
+        assert lc.rule_blur_logged.get_cloned(vid) == .Some(true)
+        assert !state.needs_render
+
+        // Changing no_auto_hdr re-arms auto_hdr_pending; blur true->false toggles the log flag.
+        state.config.rules[0].no_auto_hdr = .Some(false)
+        state.config.rules[0].blur = .Some(false)
+        artery.runtime_lock_clip.sync_window_rules(mut lc, mut state, vidx, vid, "game", "Arena", 3000u64)
+        assert !state.views.items[vidx].rule_no_auto_hdr
+        assert state.auto_hdr_pending
+        assert !state.views.items[vidx].rule_blur
+        assert lc.rule_blur_logged.get_cloned(vid) == .Some(false)
+        assert state.needs_render
+
+        // Repeating the now-false state logs nothing and leaves pending unset.
+        state.auto_hdr_pending = false
+        state.needs_render = false
+        artery.runtime_lock_clip.sync_window_rules(mut lc, mut state, vidx, vid, "game", "Arena", 4000u64)
+        assert !state.auto_hdr_pending
+        assert lc.rule_blur_logged.get_cloned(vid) == .Some(false)
+        assert !state.needs_render
+    }
+}
+
+test "sync_window_rules unmatched and fieldless rules reset blur and rule overrides" {
+    provide { artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let state = new_test_state()
+        let vid = add_placed_view(
+            mut state,
+            820u64,
+            "app.term",
+            "Terminal",
+            artery.state.views.Rect { x: 1, y: 2, width: 300, height: 400 },
+            false,
+        )
+        let vidx = state.views.find_index(vid) ?? 0u64
+        state.views.items[vidx].rule_blur = true
+        state.views.items[vidx].rule_opacity = 0.75f32
+        state.views.items[vidx].floating = true
+        state.views.items[vidx].capture_allowed = false
+        lc.rule_blur_logged.insert(vid, true)
+        state.needs_render = false
+
+        // No matching rule: blur/opacity/floating rule overrides reset, log flag toggles
+        // true->false, and non-rule fields stay untouched.
+        artery.runtime_lock_clip.sync_window_rules(mut lc, mut state, vidx, vid, "app.term", "Terminal", 5000u64)
+        assert !state.views.items[vidx].rule_blur
+        assert lc.rule_blur_logged.get_cloned(vid) == .Some(false)
+        assert state.needs_render
+        assert state.views.items[vidx].rule_opacity == 1.0f32
+        assert !state.views.items[vidx].floating
+        assert !state.views.items[vidx].capture_allowed
+        assert state.views.items[vidx].placed_at_ms == .None
+
+        // Matching rule with blur/opacity/floating=None and no rect resets those overrides,
+        // marks rule_applied_once without painting a rect, and does not re-log when the
+        // logged value is already false.
+        state.config.rules.push(artery.config.rules.WindowRule { app_id_pattern: .Some("^app.term$") })
+        state.views.items[vidx].rule_blur = true
+        state.views.items[vidx].rule_opacity = 0.75f32
+        state.views.items[vidx].floating = true
+        state.needs_render = false
+        artery.runtime_lock_clip.sync_window_rules(mut lc, mut state, vidx, vid, "app.term", "Terminal", 6000u64)
+        assert !state.views.items[vidx].rule_blur
+        assert lc.rule_applied_once.get_cloned(vid) == .Some(true)
+        assert state.views.items[vidx].placed_at_ms == .None
+        assert lc.rule_blur_logged.get_cloned(vid) == .Some(false)
+        assert state.needs_render
+        assert state.views.items[vidx].rule_opacity == 1.0f32
+        assert !state.views.items[vidx].floating
+        assert !state.views.items[vidx].capture_allowed
+
+        // Matched blur=true toggles the log flag false->true and requests render.
+        state.config.rules = []
+        state.config.rules.push(artery.config.rules.WindowRule {
+            app_id_pattern: .Some("^app.term$"),
+            blur: .Some(true),
+        })
+        state.needs_render = false
+        artery.runtime_lock_clip.sync_window_rules(mut lc, mut state, vidx, vid, "app.term", "Terminal", 7000u64)
+        assert state.views.items[vidx].rule_blur
+        assert lc.rule_blur_logged.get_cloned(vid) == .Some(true)
+        assert state.needs_render
+    }
+}
