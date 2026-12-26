@@ -712,6 +712,53 @@ priv fn parse_launcher_apps(apps_json: str) -> Option<std.json.Value> {
     .Some(v)
 }
 
+/// Rasterizes any `data:image/svg+xml;base64,...` icon fields in the scanner's
+/// app array into safe `data:image/png;base64,...` URLs (dropping unrasterizable
+/// SVGs so `image/svg+xml` never crosses IPC into the shell DOM).
+priv fn sanitize_launcher_apps_value(apps_val: std.json.Value) -> std.json.Value {
+    match apps_val {
+        .List { items } => {
+            let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let s: [std.json.Value] = items.slice(0u64, items.len())
+            for i in 0..s.len() {
+                let item = s[i].clone()
+                match item {
+                    .Object { keys, values } => {
+                        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                        let ks: [str] = keys.slice(0u64, n)
+                        let vs: [std.json.Value] = values.slice(0u64, n)
+                        let b: std.json.ObjectBuilder = std.json.object()
+                        for ki in 0..n {
+                            let k: str = ks[ki].clone()
+                            let v = vs[ki].clone()
+                            if k == "icon" {
+                                match v {
+                                    .Str { value } => {
+                                        if value.starts_with("data:image/svg+xml;base64,") {
+                                            if artery.services.svg_data_url_to_png_data_url(value, 48u64) is .Some(png_url) {
+                                                b.push(k, .Str { value: png_url })
+                                            }
+                                        } else {
+                                            b.push(k, .Str { value })
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            } else {
+                                b.push(k, v)
+                            }
+                        }
+                        out_items.push(b.finish())
+                    },
+                    other => out_items.push(other.clone()),
+                }
+            }
+            .List { items: out_items }
+        },
+        other => other.clone(),
+    }
+}
+
 /// Encodes a `launcher.list` NDJSON reply with a verified single-line `apps` array;
 /// malformed or multi-line scanner output is replaced with `[]` so one request can
 /// never inject extra NDJSON frames or break the reply's JSON shape.
@@ -721,7 +768,7 @@ priv fn encode_launcher_list(gen: u64, apps_json: str) -> str {
     w.field_str("type", "launcher.list")
     w.field_u64("generation", gen)
     match parse_launcher_apps(apps_json) {
-        .Some(apps_val) => w.field("apps", apps_val),
+        .Some(apps_val) => w.field("apps", sanitize_launcher_apps_value(apps_val)),
         .None => {
             w.key("apps")
             w.begin_array()
@@ -3124,4 +3171,17 @@ test "control_socket listen rebind cleans up old socket and shutdown guards unli
         miss_srv.shutdown()
         assert miss_srv.socket_path is .None
     }
+}
+
+test "encode_launcher_list rasterizes SVG icons to PNG and drops invalid SVGs" {
+    let tiny_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"#00ff00\"/></svg>"
+    let svg_url = "data:image/svg+xml;base64,${artery.services.base64_encode(tiny_svg)}"
+    let apps = "[{\"id\":\"a.desktop\",\"name\":\"A\",\"detail\":\"\",\"icon\":\"$svg_url\"},{\"id\":\"b.desktop\",\"name\":\"B\",\"detail\":\"\",\"icon\":\"data:image/svg+xml;base64,PGh0bWw+PC9odG1sPg==\"},{\"id\":\"c.desktop\",\"name\":\"C\",\"detail\":\"\",\"icon\":\"data:image/png;base64,iVBORw0KGgo=\"}]"
+    let encoded = encode_launcher_list(7u64, apps)
+    assert !encoded.contains("image/svg+xml")
+    assert encoded.contains("\"id\":\"a.desktop\"")
+    assert encoded.contains("data:image/png;base64,")
+    assert encoded.contains("\"id\":\"b.desktop\"")
+    assert encoded.contains("\"id\":\"c.desktop\"")
+    assert encoded.contains("data:image/png;base64,iVBORw0KGgo=")
 }

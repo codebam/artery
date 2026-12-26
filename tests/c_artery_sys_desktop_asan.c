@@ -512,6 +512,94 @@ int main(void) {
         usleep(10 * 1000);
     }
 
+    /* 10) Symlinked .desktop entries and icons (NixOS/Flatpak layout) work while
+           symlinks escaping trusted XDG/store roots are rejected, and PNG beats SVG. */
+    char store_dir[512], store_desktop[600], sym_desktop[600], sym_marker[512], sym_helper[512];
+    snprintf(store_dir, sizeof(store_dir), "%s/mock_store", root);
+    mkdir_p(store_dir);
+    snprintf(sym_helper, sizeof(sym_helper), "%s/sym_launch_helper.sh", root);
+    snprintf(sym_marker, sizeof(sym_marker), "%s/sym_launch_marker.txt", root);
+    char sym_helper_body[1024];
+    snprintf(sym_helper_body, sizeof(sym_helper_body), "#!/bin/sh\necho SYM_OK > '%s'\n", sym_marker);
+    write_text_file(sym_helper, sym_helper_body);
+    if (chmod(sym_helper, 0755) != 0) return 2;
+
+    char sym_exec[1024];
+    snprintf(sym_exec, sizeof(sym_exec), "Exec=%s\nIcon=zqsymicon\n", sym_helper);
+    write_desktop_full(store_dir, "zq_symlinked.desktop", "ZqSymlinkedApp", sym_exec);
+    snprintf(store_desktop, sizeof(store_desktop), "%s/zq_symlinked.desktop", store_dir);
+    snprintf(sym_desktop, sizeof(sym_desktop), "%s/zq_symlinked.desktop", apps_a);
+    if (symlink(store_desktop, sym_desktop) != 0) return 2;
+
+    /* Allowed symlinked icon (target inside abs_a/icons/hicolor/48x48/apps). */
+    char ic_dir_48[600], ic_dir_svg[600], real_ic[700], link_ic[700];
+    snprintf(ic_dir_48, sizeof(ic_dir_48), "%s/icons/hicolor/48x48/apps", abs_a);
+    snprintf(ic_dir_svg, sizeof(ic_dir_svg), "%s/icons/hicolor/scalable/apps", abs_a);
+    mkdir_p(ic_dir_48);
+    mkdir_p(ic_dir_svg);
+    snprintf(real_ic, sizeof(real_ic), "%s/zqsymicon_real.png", abs_pixmaps);
+    write_bytes_file(real_ic, 64);
+    snprintf(link_ic, sizeof(link_ic), "%s/zqsymicon.png", ic_dir_48);
+    if (symlink(real_ic, link_ic) != 0) return 2;
+
+    /* SVG in scalable/apps vs PNG in pixmaps: raster PNG must win over SVG. */
+    char svg_ic[700], png_pix[700];
+    snprintf(svg_ic, sizeof(svg_ic), "%s/zqrasterwins.svg", ic_dir_svg);
+    write_text_file(svg_ic, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"/>");
+    snprintf(png_pix, sizeof(png_pix), "%s/zqrasterwins.png", abs_pixmaps);
+    write_bytes_file(png_pix, 64);
+    write_desktop_full(apps_a, "zq_raster_wins.desktop", "ZqRasterWinsApp", "Icon=zqrasterwins\n");
+
+    /* Malicious symlinked icon pointing outside XDG/store roots must be rejected. */
+    char outside_secret[600], evil_link[700];
+    snprintf(outside_secret, sizeof(outside_secret), "%s/outside_secret.png", root);
+    write_bytes_file(outside_secret, 64);
+    snprintf(evil_link, sizeof(evil_link), "%s/zqevilicon.png", abs_pixmaps);
+    if (symlink(outside_secret, evil_link) != 0) return 2;
+    write_desktop_full(apps_a, "zq_evil_sym.desktop", "ZqEvilSymApp", "Icon=zqevilicon\n");
+
+    memset(buf, 0, 131072);
+    rc = artery_sys_scan_desktop_apps("ZqSymlinkedApp", buf, 131072);
+    check(rc > 0 && strstr((char *)buf, "zq_symlinked.desktop") != NULL &&
+          strstr((char *)buf, "\"icon\":\"data:image/png;base64,") != NULL && json_valid((char *)buf),
+          "symlinked desktop app and symlinked XDG icon resolved as PNG data URL");
+
+    memset(buf, 0, 131072);
+    rc = artery_sys_scan_desktop_apps("ZqRasterWinsApp", buf, 131072);
+    check(rc > 0 && strstr((char *)buf, "\"icon\":\"data:image/png;base64,") != NULL &&
+          strstr((char *)buf, "image/svg+xml") == NULL && json_valid((char *)buf),
+          "raster PNG icon preferred over SVG");
+
+    memset(buf, 0, 131072);
+    rc = artery_sys_scan_desktop_apps("ZqEvilSymApp", buf, 131072);
+    check(rc > 0 && strstr((char *)buf, "ZqEvilSymApp") != NULL &&
+          strstr((char *)buf, "\"icon\":") == NULL && json_valid((char *)buf),
+          "symlinked icon escaping trusted XDG/store roots rejected");
+
+    int sym_lrc = artery_sys_launch_desktop_app("zq_symlinked.desktop");
+    check(sym_lrc == 0, "launch(symlinked .desktop) returns 0");
+    int sym_marker_ok = 0;
+    for (int iter = 0; iter < 100; iter++) {
+        FILE *mf = fopen(sym_marker, "rb");
+        if (mf) {
+            char mbuf[64] = { 0 };
+            size_t mr = fread(mbuf, 1, sizeof(mbuf) - 1, mf);
+            fclose(mf);
+            if (mr > 0 && strstr(mbuf, "SYM_OK") != NULL) {
+                sym_marker_ok = 1;
+                break;
+            }
+        }
+        usleep(20 * 1000);
+    }
+    check(sym_marker_ok, "launch(symlinked .desktop) spawned target Exec");
+    for (int i = 0; i < 200; i++) {
+        int wst = 0;
+        pid_t wp = waitpid(-1, &wst, WNOHANG);
+        if (wp != 0) break;
+        usleep(10 * 1000);
+    }
+
     free(buf);
     if (chdir("/") != 0) return 2;
     remove_tree(root);

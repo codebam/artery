@@ -2492,7 +2492,43 @@ static int parse_desktop_file(
     return 0;
 }
 
-static int encode_icon_file_data_url(const char *path, char *out_url, size_t out_cap) {
+static int path_is_under_prefix(const char *path, const char *prefix) {
+    if (!path || !prefix || !prefix[0]) return 0;
+    size_t plen = strlen(prefix);
+    while (plen > 1u && prefix[plen - 1u] == '/') plen--;
+    if (strncmp(path, prefix, plen) != 0) return 0;
+    return path[plen] == '\0' || path[plen] == '/';
+}
+
+static int path_is_pseudo_fs(const char *path) {
+    return path_is_under_prefix(path, "/proc")
+        || path_is_under_prefix(path, "/sys")
+        || path_is_under_prefix(path, "/dev");
+}
+
+static int resolved_icon_path_allowed(const char *resolved, char canon_bases[64][PATH_MAX], size_t ncanon) {
+    if (!resolved || resolved[0] != '/' || path_is_pseudo_fs(resolved)) return 0;
+    if (path_is_under_prefix(resolved, "/nix/store")
+        || path_is_under_prefix(resolved, "/usr/share")
+        || path_is_under_prefix(resolved, "/run/current-system/sw/share")
+        || path_is_under_prefix(resolved, "/etc/profiles")) {
+        return 1;
+    }
+    for (size_t i = 0; i < ncanon; i++) {
+        if (canon_bases[i][0] && path_is_under_prefix(resolved, canon_bases[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int encode_icon_file_data_url(
+    const char *path,
+    char canon_bases[64][PATH_MAX],
+    size_t ncanon,
+    char *out_url,
+    size_t out_cap
+) {
     if (!path || !out_url || out_cap == 0) return -1;
     size_t plen = strlen(path);
     const char *mime = NULL;
@@ -2505,7 +2541,12 @@ static int encode_icon_file_data_url(const char *path, char *out_url, size_t out
     } else {
         return -1;
     }
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) return -1;
+    if (!resolved_icon_path_allowed(resolved, canon_bases, ncanon)) return -1;
+    /* Open the canonicalized target with O_NOFOLLOW to follow legitimate NixOS /
+       XDG theme symlinks while preventing TOCTOU symlink-swap races. */
+    int fd = open(resolved, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 16384) {
@@ -2554,7 +2595,8 @@ static int encode_icon_file_data_url(const char *path, char *out_url, size_t out
 
 static int icon_name_is_safe(const char *icon_name) {
     if (!icon_name || !icon_name[0]) return 0;
-    if (icon_name[0] == '/' || icon_name[0] == '\\') return 0;
+    if (icon_name[0] == '\\') return 0;
+    if (icon_name[0] == '/' && !path_is_under_prefix(icon_name, "/nix/store")) return 0;
     if (strstr(icon_name, "..") || strchr(icon_name, '\\')) return 0;
     for (const unsigned char *p = (const unsigned char *)icon_name; *p; p++) {
         if (*p < 0x20 || *p == 0x7f) return 0;
@@ -2562,79 +2604,171 @@ static int icon_name_is_safe(const char *icon_name) {
     return 1;
 }
 
+static void add_unique_dir(char list[64][512], size_t *count, const char *dir) {
+    if (!dir || !dir[0] || *count >= 64u) return;
+    for (size_t i = 0; i < *count; i++) {
+        if (strcmp(list[i], dir) == 0) return;
+    }
+    snprintf(list[(*count)++], 512, "%s", dir);
+}
+
 static void resolve_icon_url(const char *icon_name, char *out_url, size_t out_cap) {
     if (!out_url || out_cap == 0) return;
     out_url[0] = '\0';
     if (!icon_name_is_safe(icon_name)) return;
-    static const char *themes[] = { "hicolor", "Adwaita", "Papirus", "breeze", "gnome" };
-    static const char *sizes[]  = { "48x48", "64x64", "32x32", "128x128", "scalable", "256x256" };
-    static const char *exts[]   = { "png", "svg" };
-    char bases[16][512];
+    char bases[64][512];
     size_t nb = 0;
     const char *home = getenv("HOME");
-    if (home && home[0] && nb < 16) snprintf(bases[nb++], 512, "%s/.local/share", home);
+    char tmp[512];
+    if (home && home[0]) {
+        snprintf(tmp, sizeof(tmp), "%s/.local/share", home);
+        add_unique_dir(bases, &nb, tmp);
+    }
     const char *user = getenv("USER");
-    if (user && user[0] && nb < 16) snprintf(bases[nb++], 512, "/etc/profiles/per-user/%s/share", user);
+    if (user && user[0]) {
+        snprintf(tmp, sizeof(tmp), "/etc/profiles/per-user/%s/share", user);
+        add_unique_dir(bases, &nb, tmp);
+    }
     const char *xdg = getenv("XDG_DATA_DIRS");
     if (xdg && xdg[0]) {
         const char *p = xdg;
-        while (*p && nb < 16) {
+        while (*p && nb < 63) {
             const char *c = strchr(p, ':');
             size_t len = c ? (size_t)(c - p) : strlen(p);
-            if (len > 0 && p[0] == '/' && len < 480) snprintf(bases[nb++], 512, "%.*s", (int)len, p);
+            if (len > 0 && p[0] == '/' && len < 480) {
+                snprintf(tmp, sizeof(tmp), "%.*s", (int)len, p);
+                add_unique_dir(bases, &nb, tmp);
+            }
             if (!c) break;
             p = c + 1;
         }
     }
-    if (nb < 16) snprintf(bases[nb++], 512, "/run/current-system/sw/share");
-    char cand[1024];
+    add_unique_dir(bases, &nb, "/run/current-system/sw/share");
+    static _Thread_local char canon_bases[64][PATH_MAX];
+    size_t ncanon = 0;
     for (size_t bi = 0; bi < nb; bi++) {
-        for (size_t ti = 0; ti < 5; ti++) {
-            for (size_t si = 0; si < 6; si++) {
-                for (size_t ei = 0; ei < 2; ei++) {
-                    int cn = snprintf(cand, sizeof(cand), "%s/icons/%s/%s/apps/%s.%s", bases[bi], themes[ti], sizes[si], icon_name, exts[ei]);
-                    if (cn < 0 || (size_t)cn >= sizeof(cand)) continue;
-                    if (encode_icon_file_data_url(cand, out_url, out_cap) == 0) {
-                        return;
+        if (realpath(bases[bi], canon_bases[ncanon])) {
+            ncanon++;
+        } else {
+            snprintf(canon_bases[ncanon++], PATH_MAX, "%s", bases[bi]);
+        }
+    }
+    if (icon_name[0] == '/') {
+        /* Only /nix/store/ absolute paths pass icon_name_is_safe. */
+        (void)encode_icon_file_data_url(icon_name, canon_bases, ncanon, out_url, out_cap);
+        return;
+    }
+    static const char *color_themes[]  = { "hicolor", "Adwaita", "Papirus", "breeze", "gnome" };
+    static const char *raster_sizes[]  = { "48x48", "64x64", "32x32", "128x128", "256x256", "24x24", "16x16" };
+    static const char *subdirs[]       = { "apps", "categories" };
+    static const char *raster_exts[]   = { "png", "webp" };
+    static const char *svg_themes[]    = { "hicolor", "Adwaita", "Papirus", "breeze", "breeze-dark", "gnome" };
+    static const char *svg_sizes[]     = { "scalable", "48x48", "64x64", "32x32", "128x128" };
+    static const char *breeze_sizes[]  = { "48", "32", "64", "22" };
+    char cand[1024];
+
+    /* Pass 1: Prefer colorful raster PNG/WebP across all XDG bases so the shell
+       renders directly without SVG rasterization. */
+    char tdir[768];
+    for (size_t ti = 0; ti < 5; ti++) {
+        for (size_t bi = 0; bi < nb; bi++) {
+            int tn = snprintf(tdir, sizeof(tdir), "%s/icons/%s", bases[bi], color_themes[ti]);
+            if (tn < 0 || (size_t)tn >= sizeof(tdir) || access(tdir, F_OK) != 0) continue;
+            for (size_t si = 0; si < 7; si++) {
+                for (size_t sdi = 0; sdi < 2; sdi++) {
+                    for (size_t ei = 0; ei < 2; ei++) {
+                        int cn = snprintf(cand, sizeof(cand), "%s/%s/%s/%s.%s",
+                                          tdir, raster_sizes[si], subdirs[sdi], icon_name, raster_exts[ei]);
+                        if (cn < 0 || (size_t)cn >= sizeof(cand)) continue;
+                        if (encode_icon_file_data_url(cand, canon_bases, ncanon, out_url, out_cap) == 0) return;
                     }
                 }
             }
         }
+    }
+    for (size_t bi = 0; bi < nb; bi++) {
+        int tn = snprintf(tdir, sizeof(tdir), "%s/pixmaps", bases[bi]);
+        if (tn < 0 || (size_t)tn >= sizeof(tdir) || access(tdir, F_OK) != 0) continue;
         for (size_t ei = 0; ei < 2; ei++) {
-            int cn = snprintf(cand, sizeof(cand), "%s/pixmaps/%s.%s", bases[bi], icon_name, exts[ei]);
+            int cn = snprintf(cand, sizeof(cand), "%s/%s.%s", tdir, icon_name, raster_exts[ei]);
             if (cn < 0 || (size_t)cn >= sizeof(cand)) continue;
-            if (encode_icon_file_data_url(cand, out_url, out_cap) == 0) {
-                return;
+            if (encode_icon_file_data_url(cand, canon_bases, ncanon, out_url, out_cap) == 0) return;
+        }
+    }
+
+    /* Pass 2: SVG icons (rasterized to PNG in IPC server before reaching the shell). */
+    for (size_t ti = 0; ti < 6; ti++) {
+        for (size_t bi = 0; bi < nb; bi++) {
+            int tn = snprintf(tdir, sizeof(tdir), "%s/icons/%s", bases[bi], svg_themes[ti]);
+            if (tn < 0 || (size_t)tn >= sizeof(tdir) || access(tdir, F_OK) != 0) continue;
+            for (size_t si = 0; si < 5; si++) {
+                for (size_t sdi = 0; sdi < 2; sdi++) {
+                    int cn = snprintf(cand, sizeof(cand), "%s/%s/%s/%s.svg",
+                                      tdir, svg_sizes[si], subdirs[sdi], icon_name);
+                    if (cn < 0 || (size_t)cn >= sizeof(cand)) continue;
+                    if (encode_icon_file_data_url(cand, canon_bases, ncanon, out_url, out_cap) == 0) return;
+                }
+            }
+            for (size_t sdi = 0; sdi < 2; sdi++) {
+                for (size_t bsi = 0; bsi < 4; bsi++) {
+                    int cn = snprintf(cand, sizeof(cand), "%s/%s/%s/%s.svg",
+                                      tdir, subdirs[sdi], breeze_sizes[bsi], icon_name);
+                    if (cn < 0 || (size_t)cn >= sizeof(cand)) continue;
+                    if (encode_icon_file_data_url(cand, canon_bases, ncanon, out_url, out_cap) == 0) return;
+                }
+            }
+        }
+    }
+    for (size_t bi = 0; bi < nb; bi++) {
+        int cn = snprintf(cand, sizeof(cand), "%s/pixmaps/%s.svg", bases[bi], icon_name);
+        if (cn < 0 || (size_t)cn >= sizeof(cand)) continue;
+        if (encode_icon_file_data_url(cand, canon_bases, ncanon, out_url, out_cap) == 0) return;
+    }
+
+    /* Pass 3: Monochrome HighContrast raster fallback (e.g. generic icon names). */
+    for (size_t bi = 0; bi < nb; bi++) {
+        int tn = snprintf(tdir, sizeof(tdir), "%s/icons/HighContrast", bases[bi]);
+        if (tn < 0 || (size_t)tn >= sizeof(tdir) || access(tdir, F_OK) != 0) continue;
+        for (size_t si = 0; si < 7; si++) {
+            for (size_t sdi = 0; sdi < 2; sdi++) {
+                int cn = snprintf(cand, sizeof(cand), "%s/%s/%s/%s.png",
+                                  tdir, raster_sizes[si], subdirs[sdi], icon_name);
+                if (cn < 0 || (size_t)cn >= sizeof(cand)) continue;
+                if (encode_icon_file_data_url(cand, canon_bases, ncanon, out_url, out_cap) == 0) return;
             }
         }
     }
 }
 
-static size_t collect_app_dirs(char dirs[16][512]) {
+static size_t collect_app_dirs(char dirs[64][512]) {
     size_t n = 0;
+    char tmp[512];
     const char *home = getenv("HOME");
-    if (home && home[0] && n < 16) {
-        snprintf(dirs[n++], 512, "%s/.local/share/applications", home);
+    if (home && home[0]) {
+        snprintf(tmp, sizeof(tmp), "%s/.local/share/applications", home);
+        add_unique_dir(dirs, &n, tmp);
     }
     const char *user = getenv("USER");
-    if (user && user[0] && n < 16) {
-        snprintf(dirs[n++], 512, "/etc/profiles/per-user/%s/share/applications", user);
+    if (user && user[0]) {
+        snprintf(tmp, sizeof(tmp), "/etc/profiles/per-user/%s/share/applications", user);
+        add_unique_dir(dirs, &n, tmp);
     }
     const char *xdg = getenv("XDG_DATA_DIRS");
     if (xdg && xdg[0]) {
         const char *p = xdg;
-        while (*p && n < 16) {
+        while (*p && n < 62) {
             const char *c = strchr(p, ':');
             size_t len = c ? (size_t)(c - p) : strlen(p);
             if (len > 0 && p[0] == '/' && len < 480) {
-                snprintf(dirs[n++], 512, "%.*s/applications", (int)len, p);
+                snprintf(tmp, sizeof(tmp), "%.*s/applications", (int)len, p);
+                add_unique_dir(dirs, &n, tmp);
             }
             if (!c) break;
             p = c + 1;
         }
     }
-    if (n < 16) snprintf(dirs[n++], 512, "/run/current-system/sw/share/applications");
-    if (n < 16) snprintf(dirs[n++], 512, "/usr/share/applications");
+    add_unique_dir(dirs, &n, "/run/current-system/sw/share/applications");
+    add_unique_dir(dirs, &n, "/usr/share/applications");
     return n;
 }
 
@@ -2716,7 +2850,7 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
        malloc/free on every scan and is safe across concurrent callers. */
     static _Thread_local char icon_url[DESKTOP_ICON_URL_CAP];
 
-    char dirs[16][512];
+    char dirs[64][512];
     size_t ndirs = collect_app_dirs(dirs);
     desktop_seen_set seen = { 0 };
     size_t emitted = 0;
@@ -2918,13 +3052,17 @@ static int desktop_exec_tokenize(const char *exec, char *argv[DESKTOP_EXEC_MAX_A
 
 int32_t artery_sys_launch_desktop_app(const char *app_id) {
     if (!desktop_app_id_valid(app_id)) return -EINVAL;
-    char dirs[16][512];
+    char dirs[64][512];
     size_t ndirs = collect_app_dirs(dirs);
     for (size_t di = 0; di < ndirs; di++) {
-        int dir_fd = open(dirs[di], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dir_fd < 0) continue;
-        int fd = openat(dir_fd, app_id, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-        close(dir_fd);
+        char full[1024];
+        int fn = snprintf(full, sizeof(full), "%s/%s", dirs[di], app_id);
+        if (fn < 0 || (size_t)fn >= sizeof(full)) continue;
+        char resolved[PATH_MAX];
+        if (!realpath(full, resolved) || path_is_pseudo_fs(resolved)) continue;
+        /* Canonicalized target avoids O_NOFOLLOW failing on NixOS/Flatpak
+           .desktop symlinks while still preventing TOCTOU symlink swaps. */
+        int fd = open(resolved, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) continue;
         struct stat st;
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -2949,8 +3087,12 @@ int32_t artery_sys_launch_desktop_app(const char *app_id) {
         }
         sigset_t empty_mask;
         sigemptyset(&empty_mask);
-        int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+        sigset_t def_sigs;
+        sigemptyset(&def_sigs);
+        sigaddset(&def_sigs, SIGPIPE);
+        int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
         if (rc == 0) rc = posix_spawnattr_setsigmask(&attr, &empty_mask);
+        if (rc == 0) rc = posix_spawnattr_setsigdefault(&attr, &def_sigs);
         pid_t pid = -1;
         if (rc == 0) {
             rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, environ);
