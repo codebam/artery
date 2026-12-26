@@ -8961,6 +8961,45 @@ pub fn ArteryRuntime.reap_on_session_lock(
     state.needs_render = true
 }
 
+priv fn ArteryRuntime.apply_session_unlock(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    now_ms: u64,
+) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    rt.handlers.session_lock.just_unlocked = false
+    rt.handlers.selection.session_locked = false
+    rt.handlers.output_mgmt.session_locked = false
+    if !state.lock_power.lock_owned_by_shell {
+        state.lock_power.locked = false
+        state.ipc.broadcast("{\"type\":\"session.unlock\",\"generation\":${state.lock_power.lock_generation}}", false)
+        if state.focused_view_id > 0u32 {
+            if state.views.find_index(state.focused_view_id) is .Some(fidx) {
+                let fv = state.views.items[fidx]
+                if fv.mapped && fv.visible && !fv.minimized && fv.surface_id != 0u64 {
+                    rt.focus_wl_surface(fv.surface_id)
+                    if rt.x11wm.is_some() {
+                        let taken = rt.x11wm.clone()
+                        rt.x11wm = .None
+                        if taken is .Some(wm_in) {
+                            let wm = wm_in.clone()
+                            if fv.is_x11 && fv.x11_win != 0u32 {
+                                wm.set_focus(vein.xwayland.FocusTarget.X11 { window: fv.x11_win }, 0u32)
+                            } else {
+                                wm.set_focus(vein.xwayland.FocusTarget.None, 0u32)
+                            }
+                            rt.x11wm = .Some(move wm)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rt.refresh_pointer_constraints(mut state)
+    rt.dispatch_pointer_motion(mut state, state.input.pointer_x, state.input.pointer_y, now_ms.to_u32(), now_ms)
+    rt.mark_all_outputs_dirty()
+    state.needs_render = true
+}
+
 pub fn ArteryRuntime.dispatch_wayland_events(
     mut rt: ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -9560,25 +9599,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
         rt.reap_on_session_lock(mut state)
     }
     if rt.handlers.session_lock.just_unlocked {
-        rt.handlers.session_lock.just_unlocked = false
-        rt.handlers.selection.session_locked = false
-        rt.handlers.output_mgmt.session_locked = false
-        if !state.lock_power.lock_owned_by_shell {
-            state.lock_power.locked = false
-        }
-        state.ipc.broadcast("{\"type\":\"session.unlock\"}", false)
-        if state.focused_view_id > 0u32 {
-            if state.views.find_index(state.focused_view_id) is .Some(fidx) {
-                let fv = state.views.items[fidx]
-                if fv.mapped && fv.visible && !fv.minimized && fv.surface_id != 0u64 {
-                    rt.focus_wl_surface(fv.surface_id)
-                }
-            }
-        }
-        rt.refresh_pointer_constraints(mut state)
-        rt.dispatch_pointer_motion(mut state, state.input.pointer_x, state.input.pointer_y, now_ms.to_u32(), now_ms)
-        rt.mark_all_outputs_dirty()
-        state.needs_render = true
+        rt.apply_session_unlock(mut state, now_ms)
     }
     // Built-in shell lock unlocks via PAM/IPC without ext-session-lock's just_unlocked edge;
     // restore data-control selection once neither lock source is active.
@@ -9711,11 +9732,24 @@ pub fn ArteryRuntime.apply_workspace_list(mut rt: ArteryRuntime, line: str) need
             let start = pos
             let depth: u64 = 0
             let end = start
+            let in_string = false
+            let escaped = false
             loop {
                 if end >= line.len() { break }
                 let c = line.byte(end)
-                if c == '{' { depth += 1 }
-                else if c == '}' {
+                if in_string {
+                    if escaped {
+                        escaped = false
+                    } else if c == '\\' {
+                        escaped = true
+                    } else if c == '"' {
+                        in_string = false
+                    }
+                } else if c == '"' {
+                    in_string = true
+                } else if c == '{' {
+                    depth += 1
+                } else if c == '}' {
                     depth -= 1
                     if depth == 0 { break }
                 }
@@ -11985,7 +12019,9 @@ pub fn ArteryRuntime.handle_security_context_event(mut rt: ArteryRuntime, tok: u
         if !should_close {
             let scratch: [u8; 16] = [0u8; 16]
             let n = artery.sys.ArterySys.fd_read(cfd, mut scratch, 16u64)
-            if n <= 0 {
+            if n == 0i64 {
+                should_close = true
+            } else if n < 0i64 && n != -11i64 {
                 should_close = true
             }
         }
@@ -12117,6 +12153,40 @@ priv fn resolve_xdg_icon_data_url(icon_name: str, shm_buf_obj: u64, mut shm: vei
     .None
 }
 
+/// Return true when assigning `child_vid`'s parent to `parent_vid` would create a
+/// direct self-parent or an ancestor cycle in the view parent chain.
+priv fn views_parent_change_creates_cycle(
+    state: artery.state.ArteryState,
+    child_vid: u32,
+    parent_vid: u32,
+) -> bool {
+    if child_vid == parent_vid {
+        return true
+    }
+    let cur = parent_vid
+    let depth: i32 = 0i32
+    while depth < 64i32 {
+        if cur == child_vid {
+            return true
+        }
+        if state.views.find_index(cur) is .Some(idx) {
+            let parent_opt = state.views.items[idx].parent_id
+            if parent_opt is .Some(pid) {
+                if pid == child_vid || pid == cur {
+                    return true
+                }
+                cur = pid
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+        depth += 1i32
+    }
+    true
+}
+
 /// Drain pure Wave 1 XDG extension queues (modal, activation, parent, tag, bell).
 /// Icon theme/SHM lookups live in `drain_xdg_icon_changes` so this state
 /// transition does not carry `Env`/`Fs` effects.
@@ -12124,7 +12194,7 @@ priv fn ArteryRuntime.drain_xdg_extensions(
     mut rt: ArteryRuntime,
     mut state: artery.state.ArteryState,
     now_ms: u64,
-) needs { vein.VeinSys, artery.sys.ArterySys } {
+) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     if !rt.handlers.xdg.pending_modal_changes.is_empty() {
         let modals = std.mem.take(mut rt.handlers.xdg.pending_modal_changes)
         for mi in 0..modals.len() {
@@ -12164,7 +12234,17 @@ priv fn ArteryRuntime.drain_xdg_extensions(
                         let v = state.views.items[vidx]
                         if v.mapped && v.visible && !v.minimized {
                             state.focused_view_id = vid
+                            state.input.keyboard_focus = .Wayland { surface_id: v.surface_id, view_id: vid }
                             state.raise_view(vid)
+                            if rt.x11wm.is_some() {
+                                let taken = rt.x11wm.clone()
+                                rt.x11wm = .None
+                                if taken is .Some(wm_in) {
+                                    let wm = wm_in.clone()
+                                    wm.set_focus(vein.xwayland.FocusTarget.None, 0u32)
+                                    rt.x11wm = .Some(move wm)
+                                }
+                            }
                             if v.surface_id != 0u64 {
                                 rt.focus_wl_surface(v.surface_id)
                                 rt.refresh_pointer_constraints(mut state)
@@ -12186,6 +12266,17 @@ priv fn ArteryRuntime.drain_xdg_extensions(
                 state.views.by_surface.get_cloned(pc.parent_surface_id)
             } else {
                 .None
+            }
+            let creates_cycle = pc.parent_surface_id != 0u64 && pc.parent_surface_id == pc.child_surface_id
+            if !creates_cycle {
+                if child_vid_opt is .Some(cvid) {
+                    if parent_vid_opt is .Some(pvid) {
+                        creates_cycle = views_parent_change_creates_cycle(state, cvid, pvid)
+                    }
+                }
+            }
+            if creates_cycle {
+                continue
             }
             let child_win_id: u64 = 0u64
             let parent_win_id: u64 = 0u64
@@ -14844,6 +14935,107 @@ test "frame callback and fifo flush output scoping targets only flipped outputs"
         rt.display.destroy()
     }
 }
+// ---------------------------------------------------------------------------
+// Inline regression tests for protocol / event-loop edge cases.
+// ---------------------------------------------------------------------------
+
+priv fn edge_test_runtime() -> ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    ArteryRuntime {
+        display,
+        socket_name: "wayland-test-edge-cases",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn edge_test_empty_x11_wm() -> vein.xwayland.X11Wm {
+    vein.xwayland.X11Wm {
+        handle: 0u64,
+        root: 1u32,
+        wm_window: 2u32,
+        client_scale: 1i32,
+        publish_xsettings: false,
+        xsettings_serial: 0u32,
+        focus: .None,
+        keyboard_grabbed_win: 0u32,
+        auto_focus_on_map: true,
+        locked: false,
+        windows: [],
+        selection: vein.xwayland.SelectionBridgeState.new(),
+        pending_activations: [],
+        pending_parent_changes: [],
+        pending_props_changes: [],
+    }
+}
+
+test "security_context close_fd ignores EAGAIN and closes on EOF or HUP" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        let rt = edge_test_runtime()?
+        let sp_listen: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut sp_listen) == 0i32
+        let sp_close: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut sp_close) == 0i32
+        let _ = artery.sys.ArterySys.fd_set_nonblock(sp_close[0], 1i32)
+        rt.sec_ctx_listeners.push((100u64, 101u64, sp_listen[0], sp_close[0]))
+
+        // Nonblocking empty read returns -EAGAIN (-11); listener must stay registered.
+        assert rt.handle_security_context_event(101u64, 0u32)
+        assert rt.sec_ctx_listeners.len() == 1u64
+
+        // EOF closes both fds and unregisters the listener.
+        let _ = artery.sys.ArterySys.fd_close(sp_close[1])
+        assert rt.handle_security_context_event(101u64, 0u32)
+        assert rt.sec_ctx_listeners.is_empty()
+        let _ = artery.sys.ArterySys.fd_close(sp_listen[1])
+
+        // HUP/ERR masks close even without an EOF read.
+        let sp_l2: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut sp_l2) == 0i32
+        let sp_c2: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut sp_c2) == 0i32
+        rt.sec_ctx_listeners.push((200u64, 201u64, sp_l2[0], sp_c2[0]))
+        assert rt.handle_security_context_event(201u64, vein.loop.MASK_HUP)
+        assert rt.sec_ctx_listeners.is_empty()
+        let _ = artery.sys.ArterySys.fd_close(sp_l2[1])
+        let _ = artery.sys.ArterySys.fd_close(sp_c2[1])
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "apply_workspace_list preserves braces quotes and backslashes in names" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+        let rt = edge_test_runtime()?
+        let n_open = escape_json("x{y")
+        let n_close = escape_json("x}y")
+        let n_quote = escape_json("a\"b")
+        let n_bslash = escape_json("a\\b")
+        let line = "{\"type\":\"workspace.list\",\"workspaces\":[{\"id\":\"ws1\",\"name\":\"${n_open}\",\"output\":\"DP-1\",\"active\":true},{\"id\":\"ws2\",\"name\":\"${n_close}\",\"output\":\"DP-1\"},{\"id\":\"ws3\",\"name\":\"${n_quote}\",\"output\":\"DP-1\"},{\"id\":\"ws4\",\"name\":\"${n_bslash}\",\"output\":\"DP-1\"}]}"
+        rt.apply_workspace_list(line)
+        let ws = rt.handlers.workspace.shell_workspaces
+        assert ws.len() == 4u64
+        assert ws[0].id == "ws1"
+        assert ws[0].name == "x{y"
+        assert ws[1].name == "x}y"
+        assert ws[2].name == "a\"b"
+        assert ws[3].name == "a\\b"
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
 
 test "push_surface_tree swaps rotated logical dims and software renders rotated buffer" {
     provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
@@ -14911,6 +15103,40 @@ test "push_surface_tree swaps rotated logical dims and software renders rotated 
         rt.display.destroy()
     }
 }
+test "xdg activation syncs keyboard focus and clears stale X11 focus" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, std.sys.Env.Empty, std.sys.Fs.Empty } {
+        let rt = edge_test_runtime()?
+        let state = artery.state.ArteryState.new(1920, 1080)
+        let vid = state.views.insert(600u64, false, .None)
+        if state.views.find_index(vid) is .Some(idx) {
+            state.views.items[idx].mapped = true
+            state.views.items[idx].visible = true
+            state.views.items[idx].placed = true
+        }
+        let wm = edge_test_empty_x11_wm()
+        wm.focus = vein.xwayland.FocusTarget.X11 { window: 77u32 }
+        rt.x11wm = .Some(move wm)
+        state.input.keyboard_focus = .X11 { window_id: 77u32, view_id: vid }
+        state.focused_view_id = 0u32
+
+        rt.handlers.xdg.pending_activations.push(vein.handlers.PendingActivation {
+            target_surface_id: 600u64,
+            app_id: "",
+            token: "",
+        })
+        rt.drain_xdg_extensions(mut state, 10u64)
+
+        assert state.focused_view_id == vid
+        assert state.input.keyboard_focus == .Wayland { surface_id: 600u64, view_id: vid }
+        if rt.x11wm is .Some(wm_chk) {
+            assert wm_chk.focus == vein.xwayland.FocusTarget.None
+        } else {
+            assert false
+        }
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
 
 test "composite_surface_tree_offset unifies vp_src vp_dst scaling and max clamping" {
     provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
@@ -14959,6 +15185,65 @@ test "composite_surface_tree_offset unifies vp_src vp_dst scaling and max clampi
         assert rt.framebuffer[p_out_x] == 0u8 && rt.framebuffer[p_out_x + 2u64] == 0u8
         assert rt.framebuffer[p_out_y] == 0u8 && rt.framebuffer[p_out_y + 2u64] == 0u8
 
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+test "xdg parent changes reject self-parent and ancestor cycles" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, std.sys.Env.Empty, std.sys.Fs.Empty } {
+        let rt = edge_test_runtime()?
+        let state = artery.state.ArteryState.new(1920, 1080)
+        let va = state.views.insert(700u64, false, .None)
+        let vb = state.views.insert(701u64, false, .None)
+        let vc = state.views.insert(702u64, false, .None)
+
+        // Self-parent rejected.
+        rt.handlers.xdg.pending_parent_changes.push(vein.handlers.PendingParentChange {
+            child_surface_id: 701u64,
+            parent_surface_id: 701u64,
+        })
+        rt.drain_xdg_extensions(mut state, 11u64)
+        if state.views.find_index(vb) is .Some(idx) {
+            assert state.views.items[idx].parent_id == .None
+        }
+
+        // A -> B accepted.
+        rt.handlers.xdg.pending_parent_changes.push(vein.handlers.PendingParentChange {
+            child_surface_id: 700u64,
+            parent_surface_id: 701u64,
+        })
+        rt.drain_xdg_extensions(mut state, 12u64)
+        if state.views.find_index(va) is .Some(idx) {
+            assert state.views.items[idx].parent_id == .Some(vb)
+        }
+
+        // B -> A creates a 2-cycle and is rejected.
+        rt.handlers.xdg.pending_parent_changes.push(vein.handlers.PendingParentChange {
+            child_surface_id: 701u64,
+            parent_surface_id: 700u64,
+        })
+        rt.drain_xdg_extensions(mut state, 13u64)
+        if state.views.find_index(vb) is .Some(idx) {
+            assert state.views.items[idx].parent_id == .None
+        }
+
+        // B -> C accepted; then C -> A would make C -> A -> B -> C, rejected.
+        rt.handlers.xdg.pending_parent_changes.push(vein.handlers.PendingParentChange {
+            child_surface_id: 701u64,
+            parent_surface_id: 702u64,
+        })
+        rt.drain_xdg_extensions(mut state, 14u64)
+        if state.views.find_index(vb) is .Some(idx) {
+            assert state.views.items[idx].parent_id == .Some(vc)
+        }
+        rt.handlers.xdg.pending_parent_changes.push(vein.handlers.PendingParentChange {
+            child_surface_id: 702u64,
+            parent_surface_id: 700u64,
+        })
+        rt.drain_xdg_extensions(mut state, 15u64)
+        if state.views.find_index(vc) is .Some(idx) {
+            assert state.views.items[idx].parent_id == .None
+        }
         rt.event_loop.destroy()
         rt.display.destroy()
     }
@@ -15291,6 +15576,68 @@ test "direct scanout opacity requires opaque dmabuf or opaque region and avoids 
         rt.store_scanout_fb(99u64, 0u32)
         assert rt.dmabuf_fb_by_buf.get_cloned(99u64) is .None
 
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+test "ext session unlock suppresses broadcast during shell lock and restores X11 focus" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+        let rt = edge_test_runtime()?
+        let state = artery.state.ArteryState.new(1920, 1080)
+        let cid = state.ipc.next_client_id
+        state.ipc.next_client_id += 1u64
+        state.ipc.clients.push(artery.ipc.server.IpcClient {
+            id: cid,
+            fd: -1i32,
+            pid: 1001i32,
+            exe: .Some("/usr/bin/artery"),
+            trusted: true,
+            is_shell: true,
+        })
+        let xvid = state.views.insert(777u64, true, .None)
+        if state.views.find_index(xvid) is .Some(idx) {
+            state.views.items[idx].mapped = true
+            state.views.items[idx].visible = true
+            state.views.items[idx].x11_win = 88u32
+        }
+        state.focused_view_id = xvid
+        let wm = edge_test_empty_x11_wm()
+        wm.focus = vein.xwayland.FocusTarget.X11 { window: 88u32 }
+        rt.x11wm = .Some(move wm)
+
+        // Shell lock still owns session: no unlock broadcast and X11 focus untouched.
+        state.lock_power.locked = true
+        state.lock_power.lock_owned_by_shell = true
+        state.lock_power.lock_generation = 91u64
+        rt.handlers.session_lock.just_unlocked = true
+        rt.apply_session_unlock(mut state, 20u64)
+        assert state.lock_power.locked
+        let raw1 = state.ipc.clients[0].tx_buf.to_str() ?? ""
+        assert !raw1.contains("session.unlock")
+        if rt.x11wm is .Some(wm_chk) {
+            assert wm_chk.focus == vein.xwayland.FocusTarget.X11 { window: 88u32 }
+        } else {
+            assert false
+        }
+
+        // External lock unlock: emit generation and restore X11 focus.
+        state.ipc.clients[0].tx_buf = std.bytes.Bytes.new()
+        let wm2 = edge_test_empty_x11_wm()
+        rt.x11wm = .Some(move wm2)
+        state.lock_power.locked = true
+        state.lock_power.lock_owned_by_shell = false
+        state.lock_power.lock_generation = 91u64
+        rt.handlers.session_lock.just_unlocked = true
+        rt.apply_session_unlock(mut state, 21u64)
+        assert !state.lock_power.locked
+        let raw2 = state.ipc.clients[0].tx_buf.to_str() ?? ""
+        assert raw2.contains("\"type\":\"session.unlock\"")
+        assert raw2.contains("\"generation\":91")
+        if rt.x11wm is .Some(wm_chk) {
+            assert wm_chk.focus == vein.xwayland.FocusTarget.X11 { window: 88u32 }
+        } else {
+            assert false
+        }
         rt.event_loop.destroy()
         rt.display.destroy()
     }
