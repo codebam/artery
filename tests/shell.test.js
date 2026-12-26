@@ -498,118 +498,10 @@ function setReducedMotion(matches) {
   }
 }
 
-/* The tween engine, stubbed.
- *
- * The real one is data/shell/vendor/gsap.min.js and it is not loaded here: it
- * wants a window with a layout, and this file has an object with a Proxy for a
- * style. What the shell asks of it, though, is small and worth exercising
- * rather than stubbing to nothing — a fade whose samples never arrive is a
- * window that opens invisible, and that is exactly the kind of thing these
- * tests are for. So this runs the tween: numeric properties are interpolated
- * on the fake clock above, every callback fires, and the end state is applied.
- *
- * It is not GSAP. Eases are ignored, strings are assigned rather than parsed,
- * and staggers land together. Nothing here checks what an animation looks
- * like; what it checks is what the animation *sends* and what it leaves
- * behind. */
-const TWEEN_KEYS = new Set(['duration', 'ease', 'stagger', 'onUpdate',
-  'onComplete', 'onStart', 'clearProps', 'overwrite', 'immediateRender']);
-
-function applyTweenValues(target, values) {
-  for (const [key, value] of Object.entries(values)) {
-    if (TWEEN_KEYS.has(key)) continue;
-    if (target.style) target.style[key] = value;
-    else target[key] = value;
-  }
-}
-
-function runTween(targets, from, to) {
-  const list = Array.isArray(targets) ? targets : [targets];
-  const frames = Math.max(1, Math.round(((to.duration ?? 0.2) * 1000) / 16));
-
-  for (const target of list) {
-    if (from) applyTweenValues(target, from);
-    /* Only plain objects are interpolated. An element's styles are strings and
-       units as far as this file is concerned, so they jump to their end value;
-       a number on a bare object is the surface-opacity tween, and its
-       intermediate values are the whole point of it. */
-    const numeric = !target.style
-      ? Object.keys(to).filter((k) => !TWEEN_KEYS.has(k)
-        && typeof to[k] === 'number' && typeof target[k] === 'number')
-      : [];
-    const start = Object.fromEntries(numeric.map((k) => [k, target[k]]));
-
-    for (let frame = 1; frame <= frames; frame++) {
-      const t = frame / frames;
-      for (const key of numeric) target[key] = start[key] + (to[key] - start[key]) * t;
-      to.onUpdate?.();
-    }
-    applyTweenValues(target, to);
-    /* What GSAP's own `clearProps` does at the end: take the inline values off
-       again and leave the element to the stylesheet. Modelled because the
-       shell uses it to grow a notification into whatever size its text made it
-       — a stub that left the tween's own numbers behind would leave every
-       arrival pinned to the box it was measured against. */
-    if (to.clearProps && target.style) {
-      for (const key of String(to.clearProps).split(',')) {
-        target.style.removeProperty(key.trim());
-      }
-    }
-  }
-  to.onComplete?.();
-}
-
-/* `gsap.from` animates *from* the values it is given to whatever the element
- * already has, which is not the same as running the same values twice: a
- * notification growing in is growing to a height nothing has written down. So
- * the destination is read off the target before the start values are applied
- * over it. */
-function runFromTween(targets, vars) {
-  const list = Array.isArray(targets) ? targets : [targets];
-  for (const target of list) {
-    const destination = { duration: vars.duration, ease: vars.ease,
-      onUpdate: vars.onUpdate, onComplete: vars.onComplete,
-      clearProps: vars.clearProps };
-    for (const key of Object.keys(vars)) {
-      if (TWEEN_KEYS.has(key)) continue;
-      destination[key] = target.style ? target.style[key] : target[key];
-    }
-    runTween(target, vars, destination);
-  }
-}
-
-global.gsap = {
-  /* Accepted and ignored: what it sets — when the engine's frame callback goes
-     back to sleep, whether it promotes a layer — is about a browser, and there
-     is not one here. */
-  config: () => {},
-  defaults: () => {},
-  to: (targets, vars) => runTween(targets, null, vars),
-  from: (targets, vars) => runFromTween(targets, vars),
-  fromTo: (targets, from, to) => runTween(targets, from, to),
-  set: (targets, vars) => runTween(targets, null, { ...vars, duration: 0 }),
-  /* A timeline runs each tween as it is added and there is no clock to hold
-     the next one back, so it has finished as soon as it has anything on it.
-     onComplete therefore fires once, after the first tween: later ones still
-     run, on whatever the callback left behind. That is close enough for the
-     one thing that depends on it — a notification's exit ending in the element
-     being removed — and it is why nothing here should be given work to do
-     after an animation that this file cannot actually sequence. */
-  timeline: (config = {}) => {
-    let finished = false;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      config.onComplete?.();
-    };
-    const self = {
-      to: (targets, vars) => { runTween(targets, null, vars); finish(); return self; },
-      from: (targets, vars) => { runFromTween(targets, vars); finish(); return self; },
-      fromTo: (targets, from, to) => { runTween(targets, from, to); finish(); return self; },
-    };
-    return self;
-  },
-};
+/* The headless DOM deliberately has no Element.animate: motion.js must treat
+ * that as a no-op fallback (an entrance simply appears, an exit removes its
+ * element at once). Tests that need a hung animation install a temporary
+ * animate stub of their own. */
 
 /* Top-level const/let inside an eval stay in that eval's own scope, so the
  * shell's state is unreachable from out here unless it hands it over. */
@@ -2512,9 +2404,9 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
 
   /* The entrance is checked at the source as well as at the element, because
      what an arrival leaves behind cannot show what it looked like on the way
-     in: `clearProps` takes the inline values off at the end, so a tween that
-     faded the whole way and one that never touched opacity end identically.
-     What can be stated is that neither tween names either property. */
+     in: a tween that faded the whole way and one that never touched opacity
+     end identically. What can be stated is that neither tween names either
+     property, and that both animate the measured box through el.animate. */
   {
     const motion = fs.readFileSync(`${shellDir}/motion.js`, 'utf8');
     const tweens = motion
@@ -2523,6 +2415,9 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     check('neither notification tween asks for opacity or a transform',
       !/\bopacity\s*:/.test(tweens) && !/\bscale\s*:/.test(tweens)
       && !/\b(x|y)\s*:\s*-?\d/.test(tweens));
+    check('both notification tweens collapse the box through el.animate',
+      /motionAnimate\(/.test(tweens)
+      && /notificationCollapsed\(\)/.test(tweens));
   }
 
   const before = sent.length;
@@ -2535,9 +2430,13 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   check('nor scaled on its way out', leaving.style.scale === ''
     && leaving.style.transform === '');
   /* What it does instead: the box itself goes to nothing, so the rectangle
-     the compositor is given and the picture inside it shrink together. */
-  check('what collapses is the box', leaving.style.height === 0
-    && leaving.style.paddingTop === 0 && leaving.style.borderTopWidth === 0);
+     the compositor is given and the picture inside it shrink together. With no
+     el.animate in this headless DOM the exit falls back to completing at once
+     without writing any of those inline values behind it. */
+  check('the fallback exit leaves no inline box values behind',
+    leaving.style.height === ''
+    && leaving.style.paddingTop === ''
+    && leaving.style.borderTopWidth === '');
 
   /* One that has been dismissed animates out, and the removal is what the
      animation is handed rather than something that has already happened — so
@@ -9447,10 +9346,15 @@ if (mode === 'scrolling') {
   emit({ type: 'screencast.active', active: false });
   check('the popup strip is empty before the flood', strip.children.length === 0);
 
-  const realTo = global.gsap.to;
+  const realAnimate = El.prototype.animate;
   const realSetTimeout = global.setTimeout;
   let fallbacks = 0;
-  global.gsap.to = () => {}; // the exit tween never finishes
+  /* A hung animation: its `finished` promise never settles, so a normal exit
+     never removes the element and the 2s fallback timer is the only path out. */
+  El.prototype.animate = () => ({
+    playState: 'finished',
+    finished: new Promise(() => {}),
+  });
   global.setTimeout = (fn, ms) => {
     if (ms === 2000) fallbacks++;
     return realSetTimeout(fn, ms);
@@ -9461,7 +9365,8 @@ if (mode === 'scrolling') {
         summary: `flood ${i}`, body: '', urgency: 1, timeout: 0, actions: [] });
     }
   } finally {
-    global.gsap.to = realTo;
+    if (realAnimate) El.prototype.animate = realAnimate;
+    else delete El.prototype.animate;
     global.setTimeout = realSetTimeout;
   }
   check('a popup flood keeps the DOM at the cap', strip.children.length <= 8);
