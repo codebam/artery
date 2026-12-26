@@ -427,9 +427,6 @@ function renderBarModules(name) {
   setModule(m.disk, s.disk_free >= 0 ? `󰋊 ${formatBytes(s.disk_free)}` : '');
   setModule(m.net, s.net_rx !== undefined
     ? `󰇚 ${formatBytes(s.net_rx)}/s 󰕒 ${formatBytes(s.net_tx)}/s` : '');
-  /* Not a status sample: nothing in `lastStatus` moves when the chord is
-     pressed, so the toggle is drawn from its own state. */
-  updateDndToggle(m.dnd);
   syncTray(output);
   renderBarWidgets(output);
 }
@@ -443,100 +440,6 @@ function setModule(el, text) {
  * sample. */
 function setModuleTitle(el, title) {
   if (el && el.title !== title) el.title = title;
-}
-
-/* ------------------------------------------------------------------------
- * Do not disturb
- * --------------------------------------------------------------------- */
-
-/* The bar's half of the toggle: the glyph, its state and its input. The state
- * itself is notifications.js's (see setNotificationDnd there), because that is
- * the file that knows what a suppressed popup means. This draws it and asks
- * for the change; it never decides one.
- *
- * A button on the bar rather than only the chord, because the chord is the
- * wrong shape for this: `Mod4+Shift+i` is how somebody already at the keyboard
- * goes quiet, and a switch that is on needs to be visible while it is on —
- * otherwise the desktop is silent and there is nothing on screen saying why. */
-const DND_OFF_GLYPH = '󰂚';
-const DND_ON_GLYPH = '󰂛';
-
-/* Bound once per element. The elements outlive the state — a status sample
- * updates them in place — so a listener rebound per render would be a leak for
- * no gain. */
-function wireDndToggle(el) {
-  if (!el || el._dndWired) return;
-  el._dndWired = true;
-  /* The same shape the tray's own buttons use: a click that is this toggle
-     stops at it, so the document's close-everything listener does not treat
-     the press as a click that missed a picker. Gated on the element's
-     current module: the elements are kept by position across a `bar_items`
-     change, so an element wired as `dnd` can be standing for `net` or
-     `clock` by the next click — and its module handler (wireWidget, bound
-     once like this one) reads `el._module` back at click time for exactly
-     that reason. Without the gate, such a reused element toggled DND on
-     every click beside its new action. The shipped `<button>` has no
-     `_module` — it is never reused — so it is asked whether it is the
-     toggle instead: the class the markup gives it. */
-  el.addEventListener('click', (e) => {
-    if (el._module !== undefined ? el._module !== 'dnd'
-      : !el.classList.contains('dnd')) return;
-    e.stopPropagation?.();
-    toggleNotificationDnd();
-  });
-  /* A `bar_items` override builds a plain span where the shipped markup has
-     a button, and `updateDndToggle` gives it `role="button"` and
-     `tabindex="0"` — so it is announced as a button and can take the
-     keyboard, but a span has no native activation and Enter/Space would do
-     nothing. Answer them here, the way a button does (the keys `keyNavKey`
-     activates on): toggle, and stop the press doing anything else — Space
-     would otherwise scroll. A real `<button>` already activates on these
-     keys and fires the click above, so wiring them there too would toggle
-     twice, once on the press and once on the click. A held key repeats;
-     one press is one toggle. Gated on the element's current module for the
-     click handler's reason: an element reused away from `dnd` must not
-     toggle on its new module's keys either. */
-  if (String(el.tagName ?? '').toLowerCase() !== 'button') {
-    el.addEventListener('keydown', (e) => {
-      if (el._module !== 'dnd') return;
-      if (e.key !== 'Enter' && e.key !== ' ') return;
-      if (isRepeatKeydown(e)) return;
-      e.preventDefault?.();
-      toggleNotificationDnd();
-    });
-  }
-}
-
-/* Guarded like every other write in this file: this runs on every status
- * sample, and assigning a glyph the element already has is a repaint of the
- * whole desktop. `aria-pressed` and the label change with it, so the state is
- * readable without seeing the colour or the glyph. */
-function updateDndToggle(el) {
-  if (!el) return;
-  const on = notificationDndManual;
-  const glyph = on ? DND_ON_GLYPH : DND_OFF_GLYPH;
-  if (el.textContent !== glyph) el.textContent = glyph;
-  if (el.classList.contains('active') !== on) el.classList.toggle('active', on);
-  /* A `bar_items` override builds a plain span where the shipped markup has a
-     button; the attributes make the two the same thing to a reader. */
-  if (el.getAttribute?.('role') !== 'button') el.setAttribute?.('role', 'button');
-  if (el.getAttribute?.('tabindex') !== '0') el.setAttribute?.('tabindex', '0');
-  const pressed = on ? 'true' : 'false';
-  if (el.getAttribute?.('aria-pressed') !== pressed) {
-    el.setAttribute?.('aria-pressed', pressed);
-  }
-  const label = on ? 'Do not disturb, on' : 'Do not disturb, off';
-  if (el.getAttribute?.('aria-label') !== label) {
-    el.setAttribute?.('aria-label', label);
-  }
-  if (el.title !== label) el.title = label;
-}
-
-/* Every bar that is showing one. Called when the state changes and from the
- * module pass, so a bar revealed after a change (its modules are skipped while
- * hidden) still draws the state it is in. */
-function renderDndToggles() {
-  for (const output of outputs.values()) updateDndToggle(output.modules?.dnd);
 }
 
 /* ------------------------------------------------------------------------
@@ -1140,7 +1043,6 @@ function widgetTitle(w) {
     /* The media widget writes its own, from what is playing. */
     case 'mpris': return '';
     case 'battery': return 'battery';
-    case 'ai': return `${w.provider || 'AI'} usage`;
   }
   return '';
 }
@@ -1148,7 +1050,6 @@ function widgetTitle(w) {
 function moduleTitle(name) {
   switch (name) {
     case 'tray': return '';
-    case 'dnd': return 'do not disturb';
     case 'clock': return 'clock';
     case 'net': return 'network';
     case 'disk': return 'free on /';
@@ -1202,13 +1103,6 @@ function wireWidget(el) {
       /* A click that missed the buttons — on the cover or the title — is the
          same as pressing play. */
       send({ type: 'mpris.control', action: 'play-pause' });
-    } else if (w.type === 'ai' && w.provider === 'openai') {
-      const auth = aiAuth.get('openai');
-      if (auth?.state === 'pending' && auth.url) {
-        cmd(`xdg-open ${shQuote(auth.url)}`);
-      } else if (!aiUsage.has('openai')) {
-        send({ type: 'ai.login', provider: 'openai' });
-      }
     } else if (w.type === 'disk') {
       /* Open the mount in the default file manager — for this user that is
          a terminal at the directory. `xdg-open` respects the system default,
@@ -1266,7 +1160,7 @@ function syncBarWidgets(output) {
     }
     const w = barWidgets[i];
     el._widget = w;
-    const key = `${w.type}:${w.path || w.location || w.provider || ''}`;
+    const key = `${w.type}:${w.path || w.location || ''}`;
     if (el.dataset.widget !== key) el.dataset.widget = key;
     const title = widgetTitle(w);
     if (el.title !== title) el.title = title;
@@ -1328,7 +1222,6 @@ function syncBarRight(output) {
       /* The default module refs come back from the markup; see outputs.js. */
       output.modules = {
         tray: container.querySelector('.tray'),
-        dnd: container.querySelector('.dnd'),
         clock: container.querySelector('.clock'),
         cpu: container.querySelector('.cpu'),
         memory: container.querySelector('.memory'),
@@ -1339,10 +1232,6 @@ function syncBarRight(output) {
       output.modeEl = container.querySelector('.mode');
     }
     syncBarWidgets(output);
-    /* The shipped toggle is a button in the markup, so its click is bound
-       here rather than by wireWidget — which only ever sees elements this file
-       created. Guarded per element inside. */
-    wireDndToggle(container.querySelector('.dnd'));
     return;
   }
 
@@ -1390,15 +1279,12 @@ function syncBarRight(output) {
          click handler: the elements are kept by position and a config change
          can move a different module onto this one. */
       el._module = item;
-      /* The do-not-disturb override row is the same toggle as the shipped
-         one, in a plain span; wireDndToggle is what makes it press. */
-      if (item === 'dnd') wireDndToggle(el);
       const title = moduleTitle(item);
       if (el.title !== title) el.title = title;
     } else {
       el._widget = item;
       el._module = null;
-      const key = `${item.type}:${item.path || item.location || item.provider || ''}`;
+      const key = `${item.type}:${item.path || item.location || ''}`;
       if (el.dataset.widget !== key) el.dataset.widget = key;
       const title = widgetTitle(item);
       if (el.title !== title) el.title = title;
@@ -1482,69 +1368,9 @@ function renderBarWidgets(output) {
       return;
     } else if (w.type === 'battery') {
       text = batteryText();
-    } else if (w.type === 'ai') {
-      text = aiUsageText(w.provider);
-      const title = aiUsageTitle(w.provider);
-      if (el.title !== title) el.title = title;
     }
     if (el.textContent !== text) el.textContent = text;
   });
-}
-
-function aiUsageText(provider) {
-  const usage = aiUsage.get(provider);
-  if (!usage) {
-    const auth = aiAuth.get(provider);
-    if (provider === 'openai' && auth?.state === 'pending') {
-      return `OpenAI ${auth.code || 'signing in'}`;
-    }
-    return provider === 'openai' ? 'OpenAI sign in' : '';
-  }
-  const name = provider === 'openai' ? 'OpenAI'
-    : provider === 'openrouter' ? 'OpenRouter' : 'Claude';
-  if (Number.isFinite(usage.remaining)) {
-    return `${name} $${usage.remaining.toFixed(2)}`;
-  }
-  const windows = [];
-  if (Number.isFinite(usage.primary)) {
-    windows.push(`${aiWindowLabel(usage.primary_seconds)} ${Math.round(usage.primary)}%`);
-  }
-  if (Number.isFinite(usage.secondary)) {
-    windows.push(`${aiWindowLabel(usage.secondary_seconds)} ${Math.round(usage.secondary)}%`);
-  }
-  return windows.length ? `${name} ${windows.join(' ')}` : '';
-}
-
-function aiWindowLabel(seconds) {
-  if (!Number.isFinite(seconds)) return 'usage';
-  if (seconds % 86400 === 0) return `${seconds / 86400}d`;
-  if (seconds % 3600 === 0) return `${seconds / 3600}h`;
-  return 'usage';
-}
-
-function aiUsageTitle(provider) {
-  const usage = aiUsage.get(provider);
-  if (!usage) {
-    const auth = aiAuth.get(provider);
-    if (auth?.state === 'pending') {
-      return `Enter ${auth.code} at ${auth.url}`;
-    }
-    if (auth?.state === 'error') return auth.message || 'OpenAI sign-in failed';
-    return provider === 'openai' ? 'Click to sign in with OpenAI'
-      : `${provider || 'AI'} usage`;
-  }
-  if (Number.isFinite(usage.remaining)) return 'OpenRouter credits remaining';
-  const reset = (value) => {
-    if (!value) return '';
-    const date = /^\d+$/.test(String(value))
-      ? new Date(Number(value) * 1000) : new Date(value);
-    return Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
-  };
-  return [usage.primary_reset &&
-      `${aiWindowLabel(usage.primary_seconds)} resets ${reset(usage.primary_reset)}`,
-    usage.secondary_reset &&
-      `${aiWindowLabel(usage.secondary_seconds)} resets ${reset(usage.secondary_reset)}`]
-    .filter(Boolean).join('\n') || `${provider} usage`;
 }
 
 /* UPower's last sample, stored here for the battery widget, the low-battery
@@ -1602,13 +1428,13 @@ function batteryText() {
  * a warning is most likely to be needed rather than noise.
  *
  * The toast is drawn by showNotification() (notifications.js) with a
- * shell-local id, so it inherits that path's suppression for free: manual
- * Do Not Disturb, an active screencast, a fullscreen window over the output
- * it would land on, and a notification extension's filter all keep it off
- * the screen exactly as they keep any other popup off. The threshold is
- * still marked fired before the call, suppression or not — lifting DND
- * must not replay a warning about a charge state that has since moved on,
- * the same rule the suppressed popups above follow. Ids are negative and
+ * shell-local id, so it inherits that path's suppression for free: an active
+ * screencast, a fullscreen window over the output it would land on, and a
+ * notification extension's filter all keep it off the screen exactly as they
+ * keep any other popup off. The threshold is still marked fired before the
+ * call, suppression or not — lifting suppression must not replay a warning
+ * about a charge state that has since moved on, the same rule the suppressed
+ * popups above follow. Ids are negative and
  * far from the compositor's D-Bus ids (which start at 1 and climb), so a
  * shell toast can never be mistaken for an application's notification or
  * answered on its behalf; dismissing or expiring one drops it locally
@@ -1687,8 +1513,9 @@ function checkLowBattery() {
    call that removes the card and frees its popup-cap slot, and it answers
    nothing to a sender — `expired: false`, so no `notification.expire` goes
    back for an id nobody owns. It is a no-op for an id already gone — a toast
-   the user dismissed by hand, one suppression took while DND or a fullscreen
-   window was up, or one a grouped card left with early — so it can be called
+   the user dismissed by hand, one suppression took while a screencast or a
+   fullscreen window was up, or one a grouped card left with early — so it can
+   be called
    on every recovery sample without knowing which. Guarded like
    `warnLowBattery`: notifications.js loads after bar.js, so the lookup is at
    call time, and a bar drawn before it exists drops nothing rather than
@@ -2110,84 +1937,4 @@ function clockTick() {
   renderClocks();
   renderLockClocks();
   armClockTick();
-}
-
-
-/* ------------------------------------------------------------------------
- * The keys, on an empty desktop
- *
- * The tutorial under the mark, filled in from the keymap the compositor sent.
- *
- * From the compositor and not from a table here, because the keymap is not
- * knowable from this side: a few chords exist only in one layout — the strip's
- * consume and expel, solar's spin, the canvas's pan — and a config file may
- * add its own or shadow any of them. A list written here would be describing a
- * keyboard nobody has, and would be wrong in exactly the case someone is most
- * likely to be reading it: a layout they have just switched to.
- * --------------------------------------------------------------------- */
-
-/* Every chord the compositor will act on, as { chord, action, mode }. Replaced
- * whole on each `config`, which is sent on connect and on reload. */
-let keybinds = [];
-/* The serialised binds last applied, so an unchanged Config reply does not
- * even allocate the filtered copy. */
-let keybindsSignature = null;
-/* The visible (non-mode) copy and its serialised signature, rebuilt only when
- * `keybinds` itself is replaced. A Config reply to every output.layout used to
- * filter and stringify the whole keymap twice each time even when unchanged. */
-let keybindsShownFor = null;
-let keybindsShown = [];
-let keybindsShownSignature = '';
-
-/* Fill in every output's tutorial.
- *
- * The ordinary keymap only. A binding mode is a second keymap that is not
- * active — resize mode's `h` is not a key you can press right now — and listing
- * the two together on an empty desktop says that Mod4+h and h do the same
- * thing, which they do not.
- *
- * Nothing is dropped beyond that. A cheat sheet that decides which of your
- * bindings are worth mentioning is one you cannot trust when the key you are
- * looking for is not on it. */
-function renderKeybinds() {
-  if (keybinds.length === 0) return;
-
-  if (keybindsShownFor !== keybinds) {
-    keybindsShown = keybinds.filter((bind) => !bind.mode);
-    keybindsShownFor = keybinds;
-    keybindsShownSignature = JSON.stringify(keybindsShown);
-  }
-  const shown = keybindsShown;
-  if (shown.length === 0) return;
-
-  /* A Config arrives after every layer-shell change (`output.layout` sends
-   * view.query), and the keymap almost never moves. Key the tutorial rows by
-   * the visible bindings so an unchanged keymap leaves every `.key` node in
-   * place; a newly created output has no marker yet and still gets its rows. */
-  const signature = keybindsShownSignature;
-
-  for (const [, output] of outputs) {
-    const el = output.emptyEl?.querySelector('.keys');
-    if (!el) continue;
-    if (el._keybindsSignature === signature) continue;
-    el._keybindsSignature = signature;
-
-    el.replaceChildren();
-    for (const bind of shown) {
-      const row = document.createElement('div');
-      row.className = 'key';
-
-      const chord = document.createElement('kbd');
-      chord.textContent = bind.chord;
-      const what = document.createElement('span');
-      /* A binding's own description when the config file gave one — Hyprland's
-         `bindd` — and the raw action otherwise, which is what every binding
-         without one still shows. */
-      what.textContent = typeof bind.description === 'string'
-        && bind.description.trim() !== '' ? bind.description : bind.action;
-
-      row.append(chord, what);
-      el.append(row);
-    }
-  }
 }
