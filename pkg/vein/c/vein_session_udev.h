@@ -83,3 +83,5 @@ int32_t  vein_udev_monitor_pop_event(uint64_t mon_id, VeinUdevEvent *out_ev);
 #ifdef __cplusplus
 }
 #endif
+
+#include "vein_layout_static_checks.h"

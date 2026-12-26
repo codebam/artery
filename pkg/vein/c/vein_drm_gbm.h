@@ -234,3 +234,5 @@ void     vein_gbm_bo_destroy(uint64_t gbm_id, uint64_t bo_handle);
 #ifdef __cplusplus
 }
 #endif
+
+#include "vein_layout_static_checks.h"

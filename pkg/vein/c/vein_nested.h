@@ -44,3 +44,5 @@ int32_t  vein_nested_pop_event(uint64_t handle, VeinNestedEvent *out_ev);
 int32_t  vein_nested_present_shm(uint64_t handle, const uint8_t *rgba, int32_t width, int32_t height, int32_t stride);
 void     vein_nested_set_title(uint64_t handle, const char *title);
 int32_t  vein_nested_shortcuts_inhibited(uint64_t handle);
+
+#include "vein_layout_static_checks.h"
