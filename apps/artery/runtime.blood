@@ -1566,7 +1566,7 @@ priv fn ArteryRuntime.dispatch_key_press_ex(
     xkb_mods: u32,
     xkb_keysym: u32,
     vkb_custom_keymap: bool,
-) needs { vein.VeinSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
+) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
     if is_pressed {
         if artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms) {
             rt.mark_all_outputs_dirty()
@@ -1621,6 +1621,11 @@ priv fn ArteryRuntime.dispatch_key_press_ex(
                         state.lock_power.perform_lock_now()
                         let _ = state.capture.reap_on_lock()
                         state.input.release_grabs()
+                        rt.handlers.screencopy.reap_all_on_lock()
+                        rt.handlers.selection.session_locked = true
+                        rt.handlers.selection.invalidate_all_data_control()
+                        artery.runtime_dbus.set_portals_locked(mut rt.dbus_state, true)
+                        rt.last_portals_locked = true
                         if state.lock_power.lock_owned_by_shell {
                             let gen = state.lock_power.lock_generation
                             state.lock_power.lock_broadcast_generation = gen
@@ -1643,6 +1648,11 @@ priv fn ArteryRuntime.dispatch_key_press_ex(
                         state.lock_power.outputs_blanked = true
                         let _ = state.capture.reap_on_lock()
                         state.input.release_grabs()
+                        rt.handlers.screencopy.reap_all_on_lock()
+                        rt.handlers.selection.session_locked = true
+                        rt.handlers.selection.invalidate_all_data_control()
+                        artery.runtime_dbus.set_portals_locked(mut rt.dbus_state, true)
+                        rt.last_portals_locked = true
                         if state.lock_power.lock_owned_by_shell {
                             let gen = state.lock_power.lock_generation
                             state.lock_power.lock_broadcast_generation = gen
@@ -5070,7 +5080,7 @@ priv fn ArteryRuntime.push_surface_blur_rects(
     }
 }
 
-priv fn ArteryRuntime.build_drm_output_frame(
+pub fn ArteryRuntime.build_drm_output_frame(
     rt: ArteryRuntime,
     state: artery.state.ArteryState,
     oi: u64,
@@ -5095,7 +5105,8 @@ priv fn ArteryRuntime.build_drm_output_frame(
     } else {
         vein.render.Color4.rgba(0.0627f32, 0.0627f32, 0.0941f32, 1.0f32)
     }
-    let frame = vein.render.OutputFrame.new(oi + 1u64, fctx)
+    let out_oid = if rt.drm_outputs[oi].output_id != 0u64 { rt.drm_outputs[oi].output_id } else { oi + 1u64 }
+    let frame = vein.render.OutputFrame.new(out_oid, fctx)
     if locked {
         let ext_locked = rt.handlers.session_lock.is_external_locked()
         let builtin_locked = rt.is_builtin_locked(state)
@@ -5104,7 +5115,7 @@ priv fn ArteryRuntime.build_drm_output_frame(
         } else if !state.lock_power.outputs_blanked && ext_locked {
             for lsi in 0..rt.handlers.session_lock.surfaces.len() {
                 let ls = rt.handlers.session_lock.surfaces[lsi]
-                if ls.acked && ls.has_buffer && !ls.stale && (ls.output_id == 0u64 || ls.output_id == oi + 1u64 || rt.drm_outputs.len() == 1u64) {
+                if ls.acked && ls.has_buffer && !ls.stale && (ls.output_id == 0u64 || ls.output_id == out_oid || rt.drm_outputs.len() == 1u64) {
                     rt.push_surface_tree(mut frame, ls.surface_id, ox, oy, 0i32, 0i32, ow, oh, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
                 }
             }
@@ -6933,9 +6944,152 @@ priv fn ArteryRuntime.composite_layer_levels(
     }
 }
 
+/// Resolve a lock surface's destination rect `(x, y, w, h)` on the global CPU framebuffer
+/// from its `output_id` (falling back to the sole output when only one exists).
+/// Returns zero width/height when the target output is unknown on a multi-output layout,
+/// so callers leave that region fail-closed black instead of blitting at the wrong origin.
+priv fn ArteryRuntime.lock_surface_fb_rect(
+    rt: ArteryRuntime,
+    ls: vein.handlers.LockSurfaceState,
+) -> (i32, i32, i32, i32) {
+    let fw = rt.fb_width.to_i32()
+    let fh = rt.fb_height.to_i32()
+    if ls.output_id != 0u64 {
+        for oi in 0..rt.space.outputs.len() {
+            let o = rt.space.outputs[oi]
+            if o.id == ls.output_id {
+                let (lw, lh) = o.logical_size()
+                let dw = if lw > 0i32 { lw } else if ls.width > 0u32 { ls.width.to_i32() } else { fw }
+                let dh = if lh > 0i32 { lh } else if ls.height > 0u32 { ls.height.to_i32() } else { fh }
+                return (o.x, o.y, dw, dh)
+            }
+        }
+        for doi in 0..rt.drm_outputs.len() {
+            let d = rt.drm_outputs[doi]
+            if d.output_id == ls.output_id {
+                for oi in 0..rt.space.outputs.len() {
+                    if rt.space.outputs[oi].name == d.name {
+                        let o = rt.space.outputs[oi]
+                        let (lw, lh) = o.logical_size()
+                        let dw = if lw > 0i32 { lw } else if d.width > 0u32 { d.width.to_i32() } else { fw }
+                        let dh = if lh > 0i32 { lh } else if d.height > 0u32 { d.height.to_i32() } else { fh }
+                        return (o.x, o.y, dw, dh)
+                    }
+                }
+                let dw = if d.width > 0u32 { d.width.to_i32() } else { fw }
+                let dh = if d.height > 0u32 { d.height.to_i32() } else { fh }
+                return (d.x.to_i32(), d.y.to_i32(), dw, dh)
+            }
+        }
+    }
+    if rt.space.outputs.len() == 1u64 {
+        let o = rt.space.outputs[0]
+        let (lw, lh) = o.logical_size()
+        let dw = if lw > 0i32 { lw } else { fw }
+        let dh = if lh > 0i32 { lh } else { fh }
+        return (o.x, o.y, dw, dh)
+    }
+    if rt.space.outputs.is_empty() && rt.drm_outputs.len() == 1u64 {
+        let d = rt.drm_outputs[0]
+        let dw = if d.width > 0u32 { d.width.to_i32() } else { fw }
+        let dh = if d.height > 0u32 { d.height.to_i32() } else { fh }
+        return (d.x.to_i32(), d.y.to_i32(), dw, dh)
+    }
+    if ls.output_id == 0u64 || (rt.space.outputs.is_empty() && rt.drm_outputs.is_empty()) {
+        return (0i32, 0i32, fw, fh)
+    }
+    (0i32, 0i32, 0i32, 0i32)
+}
+
+priv fn ArteryRuntime.render_lock_tree_vk_rgba(
+    rt: ArteryRuntime,
+    vk: vein.render.VulkanRenderer,
+    target: u64,
+    surf_id: u64,
+    dw: i32,
+    dh: i32,
+) -> Vec<u8> needs { vein.render.VeinRenderSys } fails { vein.render.RenderError } {
+    let fctx = vein.render.FrameContext.new(dw, dh)
+    fctx.clear_color = vein.render.Color4.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let frame = vein.render.OutputFrame.new(1u64, fctx)
+    rt.push_surface_tree(mut frame, surf_id, 0i32, 0i32, 0i32, 0i32, dw, dh, 0.0f32, 1.0f32, 0i32, 0i32, dw, dh, 0i32)
+    vk.render_frame_fast(target, frame)?
+    vk.read_pixels(target, 0i32, 0i32, dw, dh)?
+}
+
+priv fn ArteryRuntime.render_lock_tree_gles_rgba(
+    rt: ArteryRuntime,
+    gles: vein.render.GlesRenderer,
+    fbo: u64,
+    surf_id: u64,
+    dw: i32,
+    dh: i32,
+) -> Vec<u8> needs { vein.render.VeinRenderSys } fails { vein.render.RenderError } {
+    let fctx = vein.render.FrameContext.new(dw, dh)
+    fctx.clear_color = vein.render.Color4.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let frame = vein.render.OutputFrame.new(1u64, fctx)
+    rt.push_surface_tree(mut frame, surf_id, 0i32, 0i32, 0i32, 0i32, dw, dh, 0.0f32, 1.0f32, 0i32, 0i32, dw, dh, 0i32)
+    gles.render_frame(fbo, frame)?
+    gles.finish()
+    gles.read_pixels(fbo, 0i32, 0i32, dw, dh)?
+}
+
+/// Render a DMA-BUF lock surface tree through an offscreen GPU target and copy it into
+/// the global CPU framebuffer at `(dx, dy)`. Returns false when no GPU readback path works.
+priv fn ArteryRuntime.blit_lock_surface_gpu_to_fb(
+    mut rt: ArteryRuntime,
+    surf_id: u64,
+    dx: i32,
+    dy: i32,
+    dw: i32,
+    dh: i32,
+) -> bool needs { vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    if dw <= 0i32 || dh <= 0i32 {
+        return false
+    }
+    let total = rt.framebuffer.len()
+    if rt.vk is .Some(vk) {
+        let target = vk.create_target(dw, dh, vein.render.FOURCC_XRGB8888) ?? 0u64
+        if target != 0u64 {
+            let px_opt: Option<Vec<u8>> = try {
+                Option<Vec<u8>>.Some(rt.render_lock_tree_vk_rgba(vk, target, surf_id, dw, dh)?)
+            } catch {
+                _ => Option<Vec<u8>>.None
+            }
+            vk.destroy_target(target)
+            if px_opt is .Some(rgba) {
+                artery.sys.ArterySys.rgba_to_bgra_region(
+                    mut rt.framebuffer.slice_mut(0u64, total), total, rt.fb_width.to_i32(), rt.fb_height.to_i32(),
+                    rgba.view_of(), rgba.len(), dx, dy, dw, dh, 0i32,
+                )
+                return true
+            }
+        }
+    }
+    if rt.gles is .Some(gles) {
+        let fbo = gles.create_fbo(dw, dh, vein.render.FOURCC_XRGB8888) ?? 0u64
+        if fbo != 0u64 {
+            let px_opt: Option<Vec<u8>> = try {
+                Option<Vec<u8>>.Some(rt.render_lock_tree_gles_rgba(gles, fbo, surf_id, dw, dh)?)
+            } catch {
+                _ => Option<Vec<u8>>.None
+            }
+            gles.destroy_fbo(fbo)
+            if px_opt is .Some(rgba) {
+                artery.sys.ArterySys.rgba_to_bgra_region(
+                    mut rt.framebuffer.slice_mut(0u64, total), total, rt.fb_width.to_i32(), rt.fb_height.to_i32(),
+                    rgba.view_of(), rgba.len(), dx, dy, dw, dh, 0i32,
+                )
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Composite all visible mapped views into `rt.framebuffer` (XRGB8888).
 /// When `redact_private` is true, views with `!capture_allowed` are painted solid black.
-pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.state.ArteryState, redact_private: bool) needs { artery.sys.ArterySys } {
+pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.state.ArteryState, redact_private: bool) needs { vein.render.VeinRenderSys, artery.sys.ArterySys } {
     let fw = rt.fb_width.to_i32()
     let fh = rt.fb_height.to_i32()
     let total = fw.to_u64() * fh.to_u64() * 4u64
@@ -6961,14 +7115,13 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
             for lsi in 0..rt.handlers.session_lock.surfaces.len() {
                 let ls = rt.handlers.session_lock.surfaces[lsi]
                 if ls.acked && ls.has_buffer && !ls.stale {
-                    if rt.find_surface_pixels(ls.surface_id) is .Some(pi) {
-                        let sp = rt.surface_pixels[pi]
-                        let cw = std.num.min(sp.width.to_i32(), fw)
-                        let ch = std.num.min(sp.height.to_i32(), fh)
-                        artery.runtime_lock_clip.blend_surface_onto(
-                            mut rt.framebuffer, fw, fh, sp.pixels.view_of(), cw, ch, sp.stride, sp.format, 0i32, 0i32, 0i32, 0i32
-                        )
+                    let (dx, dy, dw, dh) = rt.lock_surface_fb_rect(ls)
+                    if dw <= 0i32 || dh <= 0i32 { continue }
+                    if rt.dmabuf_surfaces.get_cloned(ls.surface_id).is_some()
+                        && rt.blit_lock_surface_gpu_to_fb(ls.surface_id, dx, dy, dw, dh) {
+                        continue
                     }
+                    rt.composite_surface_tree(ls.surface_id, dx, dy, dw, dh, 0i32)
                 }
             }
         }
@@ -8071,6 +8224,11 @@ pub fn ArteryRuntime.dispatch_wayland_events(
         rt.dispatch_pointer_motion(mut state, state.input.pointer_x, state.input.pointer_y, now_ms.to_u32(), now_ms)
         rt.mark_all_outputs_dirty()
         state.needs_render = true
+    }
+    // Built-in shell lock unlocks via PAM/IPC without ext-session-lock's just_unlocked edge;
+    // restore data-control selection once neither lock source is active.
+    if !state.lock_power.locked && !rt.handlers.session_lock.locked && rt.handlers.selection.session_locked {
+        rt.handlers.selection.session_locked = false
     }
 
     // Drain layer popups -> attach to xdg_shell.
