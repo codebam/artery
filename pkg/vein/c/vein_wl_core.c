@@ -1949,6 +1949,29 @@ int32_t vein_wl_shm_write_buffer(uint64_t buffer_obj_id, const uint8_t *src, siz
     return faulted ? -6 : 0;
 }
 
+int32_t vein_wl_shm_buffer_meta(uint64_t buffer_obj_id, VeinShmCopyMeta *out_meta) {
+    if (!out_meta) return -1;
+    memset(out_meta, 0, sizeof(*out_meta));
+    ObjSlot *os = get_obj(buffer_obj_id);
+    if (!os || !os->wl) return -2;
+    struct wl_shm_buffer *sb = wl_shm_buffer_get(os->wl);
+    if (!sb) return -2;
+    int32_t w = wl_shm_buffer_get_width(sb);
+    int32_t h = wl_shm_buffer_get_height(sb);
+    int32_t stride = wl_shm_buffer_get_stride(sb);
+    uint32_t fmt = wl_shm_buffer_get_format(sb);
+    if (w <= 0 || h <= 0 || stride <= 0) return -3;
+    uint64_t total = (uint64_t)h * (uint64_t)stride;
+    if (total == 0u || total > 0xFFFFFFFFu) return -3;
+    out_meta->width = (uint32_t)w;
+    out_meta->height = (uint32_t)h;
+    out_meta->stride = (uint32_t)stride;
+    out_meta->format = fmt;
+    out_meta->offset = 0;
+    out_meta->data_len = (uint32_t)total;
+    return 0;
+}
+
 uint32_t vein_wl_shm_buffer_size(uint64_t buffer_obj_id) {
     ObjSlot *os = get_obj(buffer_obj_id);
     if (!os || !os->wl) return 0u;
