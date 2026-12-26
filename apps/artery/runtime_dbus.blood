@@ -156,6 +156,7 @@ pub struct DbusRuntimeState {
     pub notif_claimed: bool = false
     pub tray_claimed: bool = false
     pub screensaver_claimed: bool = false
+    pub screensaver_active_since_ms: Option<u64> = .None
     pub frontend_owner: str = ""
     pub next_inhibit_cookie: u32 = 1u32
     pub inhibit_holds: Vec<InhibitHold> = []
@@ -2235,16 +2236,31 @@ priv fn handle_method_call(
             }
             let safe_app = artery.services.truncate_utf8(app_id, 256u64)
             let safe_reason = artery.services.truncate_utf8(reason, 256u64)
-            if try_add_portal_inhibit(mut rt.dbus_state, mut state, msg.sender, safe_app, safe_reason, req_path) is .Some(_) {
-                if inhibit_flags_request_idle(flags) {
-                    artery.sys.log_err("inhibit: $safe_app is holding the screen awake ($safe_reason)")
-                }
+            if rt.dbus_state.inhibit_holds.len() >= MAX_INHIBIT_HOLDS {
+                artery.sys.log_err("inhibit: inhibit hold cap reached; rejecting request from $safe_app")
+                reply_err(dc, msg, "org.freedesktop.DBus.Error.LimitsExceeded", "too many inhibit holds")
+                return
+            }
+            let cookie = rt.dbus_state.next_inhibit_cookie
+            rt.dbus_state.next_inhibit_cookie = cookie.wrapping_add(1u32)
+            if rt.dbus_state.next_inhibit_cookie == 0u32 { rt.dbus_state.next_inhibit_cookie = 1u32 }
+            rt.dbus_state.inhibit_holds.push(InhibitHold {
+                cookie,
+                owner: msg.sender.clone(),
+                app: safe_app.clone(),
+                reason: safe_reason.clone(),
+                req_path: req_path.clone(),
+            })
+            if inhibit_flags_request_idle(flags) {
+                state.input.idle.add_inhibitor(cookie.to_u64())
+                artery.sys.log_err("inhibit: $safe_app is holding the screen awake ($safe_reason)")
             }
             reply_empty(dc, msg)
             return
         }
-        // Version 1 is advertised deliberately; v2 CreateMonitor / QueryEndResponse are omitted.
-        reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown Inhibit method")
+        // Version 1 is advertised deliberately; v2 CreateMonitor / QueryEndResponse are unimplemented.
+        artery.sys.log_err("inhibit: unknown method ${msg.member} on org.freedesktop.impl.portal.Inhibit (version=1; v2 CreateMonitor/QueryEndResponse unimplemented)")
+        reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown Inhibit method (version=1; v2 CreateMonitor/QueryEndResponse unimplemented)")
         return
     }
 
@@ -3003,6 +3019,40 @@ priv fn build_notification_history_json(rt: artery.runtime.ArteryRuntime) -> str
 // org.freedesktop.ScreenSaver (idle inhibit)
 // ---------------------------------------------------------------------------
 
+priv fn screensaver_active_state(state: artery.state.ArteryState) -> bool {
+    state.lock_power.locked
+        || state.lock_power.outputs_blanked
+        || state.input.idle.blanked_for_idle
+        || state.input.idle.locked_for_idle
+}
+
+priv fn refresh_screensaver_active(
+    mut rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    now_ms: u64,
+) -> bool {
+    let active = screensaver_active_state(state)
+    if active {
+        if rt.dbus_state.screensaver_active_since_ms is .None {
+            rt.dbus_state.screensaver_active_since_ms = .Some(now_ms)
+        }
+    } else {
+        rt.dbus_state.screensaver_active_since_ms = .None
+    }
+    active
+}
+
+priv fn screensaver_active_seconds(active: bool, since_ms: Option<u64>, now_ms: u64) -> u32 {
+    if !active {
+        return 0u32
+    }
+    let since = since_ms ?? now_ms
+    let elapsed_ms = if now_ms > since { now_ms - since } else { 0u64 }
+    let elapsed_s = elapsed_ms / 1000u64
+    let clamped = if elapsed_s > 4_294_967_295u64 { 4_294_967_295u64 } else { elapsed_s }
+    clamped.to_u32()
+}
+
 priv fn handle_screensaver_call(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -3014,9 +3064,16 @@ priv fn handle_screensaver_call(
         let d = artery_dbus.TlvDecoder.new(msg.body.clone())
         let app = try { d.read_str()? } catch { std.Malformed { .. } => "unknown" }
         let reason = tlv_read_str(mut d) ?? ""
-        let (cookie, stored) = add_screensaver_inhibit(mut rt.dbus_state, mut state, msg.sender, app, reason)
+        let safe_app = artery.services.truncate_utf8(app, 256u64)
+        let safe_reason = artery.services.truncate_utf8(reason, 256u64)
+        if inhibit_hold_cap_reached(rt.dbus_state) {
+            artery.sys.log_err("screensaver: inhibit hold cap reached; rejecting request from $safe_app")
+            reply_err(dc, msg, "org.freedesktop.DBus.Error.LimitsExceeded", "too many inhibit holds")
+            return
+        }
+        let (cookie, stored) = add_screensaver_inhibit(mut rt.dbus_state, mut state, msg.sender, safe_app, safe_reason)
         if stored {
-            artery.sys.log_err("$app is holding the screen awake ($reason)")
+            artery.sys.log_err("$safe_app is holding the screen awake ($safe_reason)")
         }
         let r = artery_dbus.TlvEncoder.new()
         r.push_u32(cookie)
@@ -3031,14 +3088,17 @@ priv fn handle_screensaver_call(
         return
     }
     if msg.member == "GetActive" {
+        let active = refresh_screensaver_active(mut rt, state, now_ms)
         let r = artery_dbus.TlvEncoder.new()
-        r.push_bool(false)
+        r.push_bool(active)
         let _ = send_reply_ok(dc, msg.sender, msg.serial, r)
         return
     }
     if msg.member == "GetActiveTime" {
+        let active = refresh_screensaver_active(mut rt, state, now_ms)
+        let secs = screensaver_active_seconds(active, rt.dbus_state.screensaver_active_since_ms, now_ms)
         let r = artery_dbus.TlvEncoder.new()
-        r.push_u32(0u32)
+        r.push_u32(secs)
         let _ = send_reply_ok(dc, msg.sender, msg.serial, r)
         return
     }
@@ -10581,4 +10641,26 @@ test "notification.action broadcasts close and malformed forget keeps history" {
         rt.event_loop.destroy()
         rt.display.destroy()
     }
+}
+
+test "screensaver active state and elapsed active seconds track lock/idle state" {
+    let state = artery.state.ArteryState.new(1920u32, 1080u32)
+    assert !screensaver_active_state(state)
+    state.lock_power.locked = true
+    assert screensaver_active_state(state)
+    state.lock_power.locked = false
+    state.input.idle.blanked_for_idle = true
+    assert screensaver_active_state(state)
+    state.input.idle.blanked_for_idle = false
+    state.input.idle.locked_for_idle = true
+    assert screensaver_active_state(state)
+    state.input.idle.locked_for_idle = false
+    state.lock_power.outputs_blanked = true
+    assert screensaver_active_state(state)
+
+    assert screensaver_active_seconds(false, .Some(1000u64), 9000u64) == 0u32
+    assert screensaver_active_seconds(true, .Some(1000u64), 9000u64) == 8u32
+    assert screensaver_active_seconds(true, .Some(9000u64), 1000u64) == 0u32
+    assert screensaver_active_seconds(true, .None, 9000u64) == 0u32
+    assert screensaver_active_seconds(true, .Some(0u64), 5_000_000_000_000u64) == 4_294_967_295u32
 }
