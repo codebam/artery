@@ -279,10 +279,6 @@ function handleShellCommand(command, args) {
       cycleWindowHeight();
       break;
 
-    case 'layout.overview':
-      setOverview(!overviewActive);
-      break;
-
     case 'output.hdr':
       /* No state of its own: the compositor owns whether an output is in HDR,
          and toggling is asking it to flip whatever it currently has. */

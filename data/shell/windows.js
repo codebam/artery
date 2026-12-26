@@ -353,10 +353,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   viewport.dataset.viewId = String(id);
   el.addEventListener('mousedown', (event) => {
     if (!selectedIds.has(id)) clearSelection();
-    if (overviewActive) {
-      beginOverviewDrag(event, id);
-      return;
-    }
     send({ type: 'view.focus', id });
   });
 
@@ -401,8 +397,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
        keeps it stacked over the tiled ones. Separate from `floating` above:
        that is the rect, this is what went out on the wire. */
     reportedFloating: false,
-    /* Set while the overview is up; see clearOverviewState(). */
-    overview: null,
     pseudotile: null,
     swallow: false,
     swallowParent: null,
@@ -427,7 +421,7 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   const view = views.get(id);
   /* Hyprland's `animation` rule effect: this window opens and closes without
      the fade every other one gets. Kept on the view because fadeIn is also
-     called on the way back from the overview and from a workspace switch. */
+     called from a workspace switch. */
   view.noAnimation = rule?.animation === false;
   /* Hyprland's `keep_aspect_ratio`: the window keeps its width-to-height
      ratio when resized by hand. Read by the floating resize path, which is
@@ -899,9 +893,9 @@ function removeView(id) {
 
   resizeObserver.unobserve(view.viewport);
   view.el.remove();
-  /* The floating rect and the overview state live on the record, so they go
-     with it — there is no second structure left to forget. Clear any stale
-     parent references pointing at the removed view. */
+  /* The floating rect lives on the record, so it goes with it — there is no
+     second structure left to forget. Clear any stale parent references
+     pointing at the removed view. */
   views.delete(id);
   for (const other of views.values()) {
     if (other.parent === id) other.parent = null;

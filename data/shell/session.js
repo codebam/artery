@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * Remembering the layout, restoring slots, and workspace/overview transitions.
+ * Remembering the layout, restoring slots, and workspace transitions.
  *
  * The saved blob is this file's own format; the compositor stores and returns it
  * without interpreting it. Slots are how a restored layout waits for the
@@ -787,8 +787,7 @@ function clampRestoredFloatingRect(slot) {
   }
 }
 
-/* Move one window to a workspace, without it having to be focused first. The
- * overview can act on any window on screen, not just the current one. */
+/* Move one window to a workspace, without it having to be focused first. */
 function moveViewToWorkspace(id, n) {
   n = ensureWorkspace(Number(n));
   if (n === null) return false;
@@ -825,75 +824,6 @@ function moveViewToWorkspace(id, n) {
 
   treeGeneration++;
   return true;
-}
-
-/* Pressing a window in the overview either takes you to it or moves it.
- *
- * Which one is decided on release, by where the pointer ended up: released over
- * the thumbnail it started in, it is a click and you go there; released over a
- * different one, the window is moved to that workspace and the overview stays
- * open so you can keep arranging. Dragging is the only gesture available here
- * — the compositor routes all input to the shell while the overview is up, so
- * the window under the pointer never sees any of this. */
-function beginOverviewDrag(event, id) {
-  event.preventDefault();
-  event.stopPropagation();
-
-  const view = views.get(id);
-  const from = view?.overview?.cell;
-  view?.el.classList.add('dragging-overview');
-
-  const thumbAt = (x, y) => {
-    for (const [n, cell] of overviewThumbs) {
-      const r = cell.getBoundingClientRect();
-      if (x >= r.left && x < r.left + r.width &&
-          y >= r.top && y < r.top + r.height) {
-        return { workspace: n, cell };
-      }
-    }
-    return null;
-  };
-
-  const onUp = (up) => {
-    window.removeEventListener('mouseup', onUp);
-    view?.el.classList.remove('dragging-overview');
-
-    const target = thumbAt(up.clientX, up.clientY);
-    if (target !== null && target.cell !== from) {
-      if (moveViewToWorkspace(id, target.workspace)) {
-        send({ type: 'view.focus', id });
-        relayoutAll();
-      }
-      return;
-    }
-
-    /* A click: go to the window. The output showing the overview is the one
-       that takes you there. */
-    const workspace = workspaceOf(id);
-    setOverview(false);
-    if (workspace !== null) {
-      const name = activeOutputName();
-      setActiveOutput(name);
-      switchWorkspace(name, workspace);
-    }
-    send({ type: 'view.focus', id });
-  };
-
-  window.addEventListener('mouseup', onUp);
-}
-
-function setOverview(active) {
-  if (overviewActive === active) return;
-  overviewActive = active;
-
-  if (!active) {
-    clearOverviewState();
-  }
-
-  /* The compositor routes input to the shell while this is up: the windows on
-     screen are miniatures, and a click on one means "go there". */
-  send({ type: 'shell.overview', active });
-  relayoutAll();
 }
 
 /* Step to the next or previous workspace on the active output, for a vertical
