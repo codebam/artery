@@ -1,0 +1,302 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+///
+/// Unit tests for TLV primitive/container encoders and decoder cursor helpers.
+namespace artery_dbus
+
+test "tlv byte round-trips through push_byte" {
+    let enc = TlvEncoder.new()
+    enc.push_byte(0xABu8)
+    assert enc.arg_count == 1u32
+    assert enc.buf.len() == 2u64
+
+    let dec = TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert dec.peek_tag() == TAG_BYTE
+    assert dec.remaining() == 2u64
+    let byte = try { dec.read_byte()? } catch { std.Malformed { .. } => 0u8 }
+    assert byte == 0xABu8
+    assert dec.remaining() == 0u64
+}
+
+test "tlv signed and unsigned 16-bit integers round-trip" {
+    let signed_in: i16 = -12345i16
+    let enc = TlvEncoder.new()
+    enc.push_i16(signed_in)
+    enc.push_u16(65000u16)
+    assert enc.arg_count == 2u32
+    assert enc.buf.len() == 6u64
+
+    let dec = TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert dec.peek_tag() == TAG_I16
+    // No read_i16 helper exists; check TAG_I16 then decode the raw LE payload.
+    let first = try {
+        if dec.read_u8()? != TAG_I16 { fail std.Malformed { at: dec.pos } }
+        dec.read_u16_le()?.to_i16()
+    } catch { std.Malformed { .. } => 0i16 }
+    assert first == signed_in
+    assert dec.peek_tag() == TAG_U16
+    let second = try { dec.read_u16()? } catch { std.Malformed { .. } => 0u16 }
+    assert second == 65000u16
+    assert dec.remaining() == 0u64
+}
+
+test "tlv signed and unsigned 64-bit integers round-trip" {
+    let signed_in: i64 = -1234567890123i64
+    let enc = TlvEncoder.new()
+    enc.push_i64(signed_in)
+    enc.push_u64(0x0102030405060708u64)
+    assert enc.arg_count == 2u32
+    assert enc.buf.len() == 18u64
+
+    let dec = TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert dec.peek_tag() == TAG_I64
+    // No read_i64 helper exists; check TAG_I64 then decode the raw LE payload.
+    let first = try {
+        if dec.read_u8()? != TAG_I64 { fail std.Malformed { at: dec.pos } }
+        dec.read_u64_le()?.to_i64()
+    } catch { std.Malformed { .. } => 0i64 }
+    assert first == signed_in
+    assert dec.peek_tag() == TAG_U64
+    let second = try { dec.read_u64()? } catch { std.Malformed { .. } => 0u64 }
+    assert second == 0x0102030405060708u64
+    assert dec.remaining() == 0u64
+}
+
+test "tlv path and signature round-trip raw strings after tag check" {
+    let enc = TlvEncoder.new()
+    enc.push_path("/org/example/Object")
+    enc.push_sig("a{sv}")
+    assert enc.arg_count == 2u32
+
+    // read_str strictly requires TAG_STR; consume TAG_PATH/TAG_SIG then read_raw_str.
+    let dec = TlvDecoder.new(enc.buf.view_of().to_vec())
+    let ok = try {
+        let first_tag = dec.read_u8()?
+        let path = dec.read_raw_str()?
+        let second_tag = dec.read_u8()?
+        let sig = dec.read_raw_str()?
+        first_tag == TAG_PATH && second_tag == TAG_SIG && path == "/org/example/Object" && sig == "a{sv}"
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert ok
+    assert dec.remaining() == 0u64
+}
+
+test "tlv variant helpers round-trip all six payload kinds" {
+    let enc = TlvEncoder.new()
+    enc.push_variant_str("hello")
+    enc.push_variant_u32(0xDEADBEEFu32)
+    enc.push_variant_i32(-42i32)
+    enc.push_variant_bool(true)
+    enc.push_variant_f64(1.5)
+    enc.push_variant_path("/org/example")
+    assert enc.arg_count == 6u32
+
+    let dec = TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert dec.peek_tag() == TAG_VARIANT
+    let ok = try {
+        let vs = dec.enter_variant()?
+        let s = dec.read_str()?
+        let vu = dec.enter_variant()?
+        let u = dec.read_u32()?
+        let vi = dec.enter_variant()?
+        let i = dec.read_i32()?
+        let vb = dec.enter_variant()?
+        let b = dec.read_bool()?
+        let vf = dec.enter_variant()?
+        let f = dec.read_f64()?
+        let vp = dec.enter_variant()?
+        let ptag = dec.read_u8()?
+        let p = dec.read_raw_str()?
+        vs == "s" && s == "hello" && vu == "u" && u == 0xDEADBEEFu32 && vi == "i" && i == -42i32 && vb == "b" && b && vf == "d" && f == 1.5 && vp == "o" && ptag == TAG_PATH && p == "/org/example"
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert ok
+    assert dec.remaining() == 0u64
+}
+
+test "tlv array helpers encode element signatures and counts" {
+    let arr_inner = TlvEncoder.new()
+    arr_inner.push_u16(1u16)
+    arr_inner.push_u16(2u16)
+
+    let strs: Vec<str> = ["alpha", "beta"]
+    let bytes: Vec<u8> = [0u8, 1u8, 255u8]
+
+    let enc = TlvEncoder.new()
+    enc.push_array("q", arr_inner)
+    enc.push_empty_array("as")
+    enc.push_str_array(strs.view_of())
+    enc.push_byte_array(bytes.view_of())
+    assert enc.arg_count == 4u32
+
+    let dec = TlvDecoder.new(enc.buf.view_of().to_vec())
+    let ok = try {
+        let (sig1, count1) = dec.enter_array()?
+        let a = dec.read_u16()?
+        let b = dec.read_u16()?
+        let (sig2, count2) = dec.enter_array()?
+        let (sig3, count3) = dec.enter_array()?
+        let s1 = dec.read_str()?
+        let s2 = dec.read_str()?
+        let (sig4, count4) = dec.enter_array()?
+        let y0 = dec.read_byte()?
+        let y1 = dec.read_byte()?
+        let y2 = dec.read_byte()?
+        sig1 == "q" && count1 == 2u32 && a == 1u16 && b == 2u16 && sig2 == "as" && count2 == 0u32 && sig3 == "s" && count3 == 2u32 && s1 == "alpha" && s2 == "beta" && sig4 == "y" && count4 == 3u32 && y0 == 0u8 && y1 == 1u8 && y2 == 255u8
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert ok
+    assert dec.remaining() == 0u64
+}
+
+test "tlv struct preserves field count and round-trips fields" {
+    let inner = TlvEncoder.new()
+    inner.push_byte(7u8)
+    inner.push_str("inside")
+
+    let enc = TlvEncoder.new()
+    enc.push_struct(inner)
+    assert enc.arg_count == 1u32
+
+    let dec = TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert dec.peek_tag() == TAG_STRUCT
+    let ok = try {
+        let count = dec.enter_struct()?
+        let b = dec.read_byte()?
+        let s = dec.read_str()?
+        count == 2u32 && b == 7u8 && s == "inside"
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert ok
+    assert dec.remaining() == 0u64
+}
+
+test "tlv dict entry round-trips key and value" {
+    let key = TlvEncoder.new()
+    key.push_str("answer")
+    let val = TlvEncoder.new()
+    val.push_variant_u32(42u32)
+
+    let enc = TlvEncoder.new()
+    enc.push_dict_entry(key, val)
+    assert enc.arg_count == 1u32
+
+    let dec = TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert dec.peek_tag() == TAG_DICT
+    let ok = try {
+        let _ = dec.enter_dict()?
+        let k = dec.read_str()?
+        let vs = dec.enter_variant()?
+        let v = dec.read_u32()?
+        k == "answer" && vs == "u" && v == 42u32
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert ok
+    assert dec.remaining() == 0u64
+}
+
+test "tlv decoder peek_tag and remaining track boundaries" {
+    let empty: Vec<u8> = []
+    let d0 = TlvDecoder.new(empty)
+    assert d0.remaining() == 0u64
+    assert d0.peek_tag() == TAG_INVALID
+
+    let enc = TlvEncoder.new()
+    enc.push_byte(1u8)
+    enc.push_byte(2u8)
+
+    let dec = TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert dec.remaining() == 4u64
+    assert dec.peek_tag() == TAG_BYTE
+    let first = try { dec.read_byte()? } catch { std.Malformed { .. } => 0u8 }
+    assert first == 1u8
+    assert dec.remaining() == 2u64
+    assert dec.peek_tag() == TAG_BYTE
+    let second = try { dec.read_byte()? } catch { std.Malformed { .. } => 0u8 }
+    assert second == 2u8
+    assert dec.remaining() == 0u64
+    assert dec.peek_tag() == TAG_INVALID
+}
+
+test "tlv capture_one extracts exact raw item bytes and reports EOF" {
+    let enc = TlvEncoder.new()
+    enc.push_u32(0x11223344u32)
+    enc.push_str("tail")
+
+    let dec = TlvDecoder.new(enc.buf.view_of().to_vec())
+    let first: Vec<u8> = try { dec.capture_one()? } catch { std.Malformed { .. } => [] }
+    assert first.len() == 5u64
+    assert first[0] == TAG_U32
+    assert first[1] == 0x44u8
+    assert first[2] == 0x33u8
+    assert first[3] == 0x22u8
+    assert first[4] == 0x11u8
+    assert dec.remaining() == 9u64
+
+    let second: Vec<u8> = try { dec.capture_one()? } catch { std.Malformed { .. } => [] }
+    assert second.len() == 9u64
+    assert second[0] == TAG_STR
+    assert dec.remaining() == 0u64
+
+    let empty: Vec<u8> = []
+    let eof_dec = TlvDecoder.new(empty)
+    let eof_bad = try {
+        let _ = eof_dec.capture_one()?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert eof_bad
+}
+
+test "tlv skip_one traverses nested variant struct array and dict entries" {
+    let key1 = TlvEncoder.new()
+    key1.push_str("name")
+    let val1 = TlvEncoder.new()
+    val1.push_variant_str("artery")
+    let key2 = TlvEncoder.new()
+    key2.push_str("count")
+    let val2 = TlvEncoder.new()
+    val2.push_variant_u32(3u32)
+
+    let entries = TlvEncoder.new()
+    entries.push_dict_entry(key1, val1)
+    entries.push_dict_entry(key2, val2)
+    assert entries.arg_count == 2u32
+
+    let fields = TlvEncoder.new()
+    fields.push_str("service")
+    fields.push_array("{sv}", entries)
+    assert fields.arg_count == 2u32
+
+    let struct_wrap = TlvEncoder.new()
+    struct_wrap.push_struct(fields)
+    assert struct_wrap.arg_count == 1u32
+
+    let enc = TlvEncoder.new()
+    enc.push_variant("(sa{sv})", struct_wrap)
+    enc.push_byte(0x5Au8)
+    assert enc.arg_count == 2u32
+    let total = enc.buf.len()
+
+    let dec = TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert dec.peek_tag() == TAG_VARIANT
+    assert dec.remaining() == total
+    let skipped = try {
+        let _ = dec.skip_one()?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert skipped
+    assert dec.remaining() == 2u64
+    assert dec.peek_tag() == TAG_BYTE
+    let tail = try { dec.read_byte()? } catch { std.Malformed { .. } => 0u8 }
+    assert tail == 0x5Au8
+    assert dec.remaining() == 0u64
+}
