@@ -9,6 +9,7 @@ pub const IC_CAP_KEYBOARD: u32 = 1
 pub const IC_CAP_POINTER: u32 = 2
 pub const IC_SUPPORTED_CAPS: u32 = IC_CAP_KEYBOARD | IC_CAP_POINTER
 pub const MAX_BARRIERS_PER_REQUEST: u64 = 64
+pub const MAX_CAPTURE_ZONES: u64 = 64
 pub const MAX_PORTAL_SESSIONS: u64 = 32
 
 pub const IC_MOD_CTRL: u32 = 4u32
@@ -88,6 +89,7 @@ pub struct InputCaptureSession {
 pub struct InputCaptureState {
     pub sessions: Map<str, InputCaptureSession> = Map.new()
     pub pending_consents: Vec<PendingCaptureConsent> = []
+    pub cancelled_consents: Map<str, str> = Map.new()
     pub active: Option<ActiveCapture> = .None
     pub next_activation_id: u32 = 1u32
     pub zones: Vec<CaptureZone> = []
@@ -115,21 +117,29 @@ pub fn InputCaptureState.owns_session(state: InputCaptureState, path: str, sende
 }
 
 /// Update active output zones, incrementing `zone_set` and clearing stale barriers.
+/// Zero-area zones are rejected and at most `MAX_CAPTURE_ZONES` zones are retained.
+/// Any active capture is deactivated and returned so the caller can release held input.
 pub fn InputCaptureState.update_zones(
     mut state: InputCaptureState,
     zones: Vec<CaptureZone>,
-) -> Vec<str> {
-    if state.zones.len() == zones.len() {
-        let same = for i in 0..zones.len() {
-            if state.zones[i] != zones[i] {
+) -> (Vec<str>, Option<CaptureDeactivatedEvent>) {
+    let filtered: Vec<CaptureZone> = []
+    for z in zones {
+        if filtered.len() >= MAX_CAPTURE_ZONES { break }
+        if z.width == 0u32 || z.height == 0u32 { continue }
+        filtered.push(z)
+    }
+    if state.zones.len() == filtered.len() {
+        let same = for i in 0..filtered.len() {
+            if state.zones[i] != filtered[i] {
                 break false
             }
         } else {
             true
         }
-        if same { return [] }
+        if same { return ([], .None) }
     }
-    state.zones = zones.clone()
+    state.zones = filtered.clone()
     state.zone_set = state.zone_set.wrapping_add(1)
     if state.zone_set == 0 { state.zone_set = 1 }
     let affected: Vec<str> = []
@@ -137,7 +147,8 @@ pub fn InputCaptureState.update_zones(
         s.barriers.clear()
         affected.push(k.clone())
     }
-    affected
+    let deact = state.take_active_deactivation()
+    (affected, deact)
 }
 
 /// Create a new InputCapture v2 session tracking its D-Bus `owner`.
@@ -147,7 +158,10 @@ pub fn InputCaptureState.create_session2(
     app_id: str,
     owner: str,
 ) -> Result<u64, str> {
-    if state.sessions.get_cloned(path) is .Some(existing) {
+    if path.is_empty() {
+        return .Err("session path must not be empty")
+    }
+    if state.sessions.get_view(path) is .Some(existing) {
         if existing.owner != owner {
             return .Err("session path already owned by another sender")
         }
@@ -156,8 +170,12 @@ pub fn InputCaptureState.create_session2(
         return .Err("too many portal sessions")
     }
     state.pending_consents.retain { c => c.session_handle != path }
-    if state.active is .Some(a) && a.session_handle == path {
-        state.active = .None
+    let replaces_active = match state.active {
+        .Some(a) => a.session_handle == path,
+        .None => false,
+    }
+    if replaces_active {
+        let _ = state.take_active_deactivation()
     }
     state.next_generation = state.next_generation.wrapping_add(1)
     if state.next_generation == 0 { state.next_generation = 1 }
@@ -201,6 +219,9 @@ pub fn InputCaptureState.request_start(
     app_id: str,
     wanted_caps: u32,
 ) -> Result<PendingCaptureConsent, str> {
+    if req_path.is_empty() {
+        return .Err("request path must not be empty")
+    }
     if !state.shell_live || state.locked || state.suspended {
         return .Err("shell unavailable, locked, or suspended")
     }
@@ -222,6 +243,7 @@ pub fn InputCaptureState.request_start(
         clipboard_requested: s.clipboard_requested,
     }
     state.pending_consents.retain { c => c.req_path != req_path && c.session_handle != path }
+    let _ = state.cancelled_consents.remove(req_path)
     state.pending_consents.push(consent.clone())
     .Ok(consent)
 }
@@ -256,7 +278,10 @@ pub fn InputCaptureState.resolve_consent(
         }
     }
     let .Some(idx) = found_idx else {
-        return .Err("unknown capture consent request")
+        match state.cancelled_consents.remove(req_path) {
+            .Some(session_path) => return .Ok((session_path, PORTAL_RESPONSE_CANCELLED, 0u32, false)),
+            .None => return .Err("unknown capture consent request"),
+        }
     }
     let consent = try { state.pending_consents.remove(idx)? } catch { std.NotFound { .. } => return .Err("consent disappeared") }
     let path = consent.session_handle.clone()
@@ -310,6 +335,9 @@ pub fn InputCaptureState.start_session(
     }
     let updated = state.sessions.get_cloned(path)
     if updated is .Some(s) {
+        if s.started {
+            return PORTAL_RESPONSE_FAILED
+        }
         s.started = true
         s.capabilities = allowed
         state.sessions.insert(path.clone(), s)
@@ -554,7 +582,8 @@ pub fn InputCaptureState.close_session(
 }
 
 /// Check enabled sessions for a barrier crossing along `(x0, y0) -> (x1, y1)`.
-/// Activates the first matching session when idle and unlocked/unsuspended.
+/// Activates the lexicographically first matching session path when idle, shell-live,
+/// and unlocked/unsuspended so selection never depends on Map iteration order.
 pub fn InputCaptureState.check_pointer_crossing(
     mut state: InputCaptureState,
     x0: f64,
@@ -562,12 +591,16 @@ pub fn InputCaptureState.check_pointer_crossing(
     x1: f64,
     y1: f64,
 ) -> Option<CaptureActivatedEvent> {
-    if state.locked || state.suspended || state.active is .Some(_) {
+    if !state.shell_live || state.locked || state.suspended || state.active is .Some(_) {
         return .None
     }
+    let paths = state.sessions.keys_view().to_vec()
+    paths.sort_by { a, b => std.text.cmp(a, b) }
     let hit: Option<(str, u64, u32)> = .None
-    state.sessions.for_each { path, s =>
-        if hit is .None && s.enabled && s.started && s.eis_connected {
+    for path in paths {
+        if hit is .Some(_) { break }
+        let .Some(s) = state.sessions.get_view(path) else { continue }
+        if s.enabled && s.started && s.eis_connected {
             for b in s.barriers {
                 if barrier_crossed(b, x0, y0, x1, y1) {
                     hit = .Some((path.clone(), s.generation, b.id))
@@ -655,6 +688,16 @@ pub fn InputCaptureState.on_emergency_release(
     }
 }
 
+/// Drop pending consent prompts and record one-shot cancellation markers so a late
+/// `resolve_consent` for an already-cancelled prompt replies CANCELLED (never grants caps).
+priv fn InputCaptureState.cancel_pending_consents(mut state: InputCaptureState) {
+    for c in state.pending_consents {
+        if state.cancelled_consents.len() >= MAX_PORTAL_SESSIONS { break }
+        state.cancelled_consents.insert(c.req_path.clone(), c.session_handle.clone())
+    }
+    state.pending_consents.clear()
+}
+
 /// Update screen-lock state; locking immediately disables all enabled capture sessions.
 pub fn InputCaptureState.set_locked(
     mut state: InputCaptureState,
@@ -662,6 +705,7 @@ pub fn InputCaptureState.set_locked(
 ) -> (Option<CaptureDeactivatedEvent>, Vec<str>) {
     state.locked = locked
     if locked {
+        state.cancel_pending_consents()
         state.disable_all_enabled()
     } else {
         (.None, [])
@@ -675,6 +719,7 @@ pub fn InputCaptureState.set_suspended(
 ) -> (Option<CaptureDeactivatedEvent>, Vec<str>) {
     state.suspended = suspended
     if suspended {
+        state.cancel_pending_consents()
         state.disable_all_enabled()
     } else {
         (.None, [])
@@ -695,6 +740,16 @@ pub fn encode_capture_activated(ev: CaptureActivatedEvent) -> artery_dbus.TlvEnc
     let v2 = artery_dbus.TlvEncoder.new()
     v2.push_variant_u32(ev.barrier_id)
     opts.push_dict_entry(k2, v2)
+    let k3 = artery_dbus.TlvEncoder.new()
+    k3.push_str("cursor_position")
+    let cs_st = artery_dbus.TlvEncoder.new()
+    cs_st.push_f64(ev.cursor_x)
+    cs_st.push_f64(ev.cursor_y)
+    let cs_inner = artery_dbus.TlvEncoder.new()
+    cs_inner.push_struct(cs_st)
+    let v3 = artery_dbus.TlvEncoder.new()
+    v3.push_variant("(dd)", cs_inner)
+    opts.push_dict_entry(k3, v3)
     enc.push_array("{sv}", opts)
     enc
 }
@@ -730,4 +785,151 @@ pub fn encode_zones_changed(session_handle: str, zone_set: u32) -> artery_dbus.T
     opts.push_dict_entry(k, v)
     enc.push_array("{sv}", opts)
     enc
+}
+
+test "input_capture session start freeze and empty path rejection" {
+    let ic = artery.services.InputCaptureState.new(true)
+    assert ic.create_session2("", "org.app.A", ":1.1") is .Err(_)
+    assert ic.sessions.is_empty()
+    assert ic.create_session2("/s/a", "org.app.A", ":1.1") is .Ok(_)
+    assert ic.request_start("", "/s/a", "org.app.A", IC_SUPPORTED_CAPS) is .Err(_)
+    assert ic.pending_consents.is_empty()
+
+    assert ic.request_start("/req/a", "/s/a", "org.app.A", IC_CAP_POINTER) is .Ok(_)
+    assert ic.start_session("/s/a", IC_CAP_POINTER, IC_SUPPORTED_CAPS) == PORTAL_RESPONSE_SUCCESS
+    // Post-Start mutation or re-queue of consent must be rejected.
+    assert ic.request_start("/req/b", "/s/a", "org.app.A", IC_SUPPORTED_CAPS) is .Err(_)
+    assert ic.start_session("/s/a", IC_SUPPORTED_CAPS, IC_SUPPORTED_CAPS) == PORTAL_RESPONSE_FAILED
+    assert ic.sessions.get_cloned("/s/a") is .Some(s1) && s1.capabilities == IC_CAP_POINTER && !s1.clipboard_granted
+    assert ic.resolve_consent("/req/a", true, IC_SUPPORTED_CAPS, true) is .Ok(("/s/a", 2u32, 0u32, false))
+    assert ic.sessions.get_cloned("/s/a") is .Some(s2) && s2.capabilities == IC_CAP_POINTER && !s2.clipboard_granted
+
+    // Direct resolve_consent against a session already started elsewhere fails closed.
+    assert ic.create_session2("/s/c", "org.app.C", ":1.1") is .Ok(_)
+    assert ic.request_start("/req/c", "/s/c", "org.app.C", IC_CAP_KEYBOARD) is .Ok(_)
+    assert ic.start_session("/s/c", IC_CAP_KEYBOARD, IC_SUPPORTED_CAPS) == PORTAL_RESPONSE_SUCCESS
+    assert ic.resolve_consent("/req/c", true, IC_SUPPORTED_CAPS, true) is .Ok(("/s/c", 2u32, 0u32, false))
+    assert ic.sessions.get_cloned("/s/c") is .Some(s3) && s3.capabilities == IC_CAP_KEYBOARD
+}
+
+test "input_capture update_zones filters caps and deactivates active capture" {
+    let ic = artery.services.InputCaptureState.new(true)
+    let mixed: Vec<CaptureZone> = [
+        CaptureZone { width: 1920u32, height: 1080u32, x: 0i32, y: 0i32 },
+        CaptureZone { width: 0u32, height: 1080u32, x: 1920i32, y: 0i32 },
+        CaptureZone { width: 1920u32, height: 0u32, x: 0i32, y: 1080i32 },
+    ]
+    let _ = ic.update_zones(mixed)
+    assert ic.zones.len() == 1u64
+
+    let many: Vec<CaptureZone> = []
+    for i in 0..80u64 {
+        many.push(CaptureZone { width: 100u32, height: 100u32, x: (i.to_i32()) * 100i32, y: 0i32 })
+    }
+    let _ = ic.update_zones(many)
+    assert ic.zones.len() == 64u64
+    let capped_set = ic.zone_set
+    let _ = ic.update_zones(many)
+    assert ic.zone_set == capped_set
+
+    let single: Vec<CaptureZone> = [CaptureZone { width: 1920u32, height: 1080u32, x: 0i32, y: 0i32 }]
+    let _ = ic.update_zones(single)
+    assert ic.create_session2("/s/act", "org.app.Act", ":1.1") is .Ok(_)
+    assert ic.start_session("/s/act", IC_CAP_POINTER, IC_SUPPORTED_CAPS) == PORTAL_RESPONSE_SUCCESS
+    assert ic.authorize_eis("/s/act") is .Some(_)
+    let bar: Vec<CaptureBarrier> = [CaptureBarrier { id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32 }]
+    assert ic.set_barriers("/s/act", ic.zone_set, bar.view_of()) is .Ok(_)
+    assert ic.enable_session("/s/act") is .Ok(())
+    assert ic.check_pointer_crossing(1910.0, 500.0, 1925.0, 500.0) is .Some(_)
+    ic.record_captured_key(30u32, true)
+    assert ic.active is .Some(_)
+
+    let wider: Vec<CaptureZone> = [CaptureZone { width: 2560u32, height: 1080u32, x: 0i32, y: 0i32 }]
+    let (affected, deact_opt) = ic.update_zones(wider)
+    let .Some(deact) = deact_opt else {
+        assert false
+        return
+    }
+    assert ic.active is .None
+    assert deact.session_handle == "/s/act" && deact.release_keys.contains(30u32)
+    assert affected.contains("/s/act")
+    assert ic.sessions.get_cloned("/s/act") is .Some(sa) && sa.barriers.is_empty()
+}
+
+test "input_capture crossing requires shell_live and is deterministic and lock clears consents" {
+    let ic = artery.services.InputCaptureState.new(true)
+    let z: Vec<CaptureZone> = [CaptureZone { width: 1920u32, height: 1080u32, x: 0i32, y: 0i32 }]
+    let _ = ic.update_zones(z)
+    // Insert /s/b before /s/a so insertion/iteration order differs from sorted path order.
+    for p in ["/s/b", "/s/a"] {
+        assert ic.create_session2(p, "org.app.A", ":1.1") is .Ok(_)
+        assert ic.start_session(p, IC_CAP_POINTER, IC_SUPPORTED_CAPS) == PORTAL_RESPONSE_SUCCESS
+        assert ic.authorize_eis(p) is .Some(_)
+        let bar: Vec<CaptureBarrier> = [CaptureBarrier { id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32 }]
+        assert ic.set_barriers(p, ic.zone_set, bar.view_of()) is .Ok(_)
+        assert ic.enable_session(p) is .Ok(())
+    }
+    ic.shell_live = false
+    assert ic.check_pointer_crossing(1910.0, 500.0, 1925.0, 500.0) is .None
+    ic.shell_live = true
+    for _ in 0..4u64 {
+        assert ic.check_pointer_crossing(1910.0, 500.0, 1925.0, 500.0) is .Some(ev) && ev.session_handle == "/s/a"
+        let aid = match ic.active { .Some(a) => a.activation_id, .None => 0u32 }
+        let _ = ic.release_capture("/s/a", aid)
+    }
+
+    assert ic.request_start("/req/pend", "/s/a", "org.app.A", IC_SUPPORTED_CAPS) is .Err(_)
+    assert ic.create_session2("/s/pend", "org.app.P", ":1.1") is .Ok(_)
+    assert ic.request_start("/req/pend", "/s/pend", "org.app.P", IC_SUPPORTED_CAPS) is .Ok(_)
+    assert ic.pending_consents.len() == 1u64
+    let _ = ic.set_locked(true)
+    assert ic.pending_consents.is_empty()
+    let _ = ic.set_locked(false)
+    assert ic.request_start("/req/pend2", "/s/pend", "org.app.P", IC_SUPPORTED_CAPS) is .Ok(_)
+    assert ic.pending_consents.len() == 1u64
+    let _ = ic.set_suspended(true)
+    assert ic.pending_consents.is_empty()
+}
+
+test "input_capture encode_capture_activated includes cursor_position dd" {
+    let ev = CaptureActivatedEvent {
+        session_handle: "/s/a",
+        activation_id: 7u32,
+        barrier_id: 3u32,
+        cursor_x: 123.5,
+        cursor_y: -42.25,
+    }
+    let enc = encode_capture_activated(ev)
+    let dec = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
+    let ok = try {
+        let ptag = dec.read_u8()?
+        let p = if ptag == artery_dbus.TAG_PATH { dec.read_raw_str()? } else { "" }
+        let _arr = dec.enter_array()?
+        let found = false
+        let cx = 0.0
+        let cy = 0.0
+        let aid = 0u32
+        let bid = 0u32
+        for _ in 0..3u64 {
+            dec.enter_dict()?
+            let k = dec.read_str()?
+            let vsig = dec.enter_variant()?
+            if k == "cursor_position" && vsig == "(dd)" {
+                let fc = dec.enter_struct()?
+                cx = dec.read_f64()?
+                cy = dec.read_f64()?
+                if fc == 2u32 { found = true }
+            } else if k == "activation_id" && vsig == "u" {
+                aid = dec.read_u32()?
+            } else if k == "barrier_id" && vsig == "u" {
+                bid = dec.read_u32()?
+            } else {
+                let _ = dec.skip_one()?
+            }
+        }
+        ptag == artery_dbus.TAG_PATH && p == "/s/a" && found && cx == 123.5 && cy == -42.25 && aid == 7u32 && bid == 3u32 && dec.remaining() == 0
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert ok
 }

@@ -263,8 +263,6 @@ function syncButtons(container, items, activate) {
       if (button.dataset.key !== item.key) button.dataset.key = item.key;
       setModule(button, item.text);
       if (button.className !== item.className) button.className = item.className;
-      /* Clear stale label, tooltip and current state when a slot changes from
-         a labelled/focused item to one without them. */
       setAttr(button, 'aria-label', item.label || null);
       setModuleTitle(button, item.label || '');
       setAttr(button, 'aria-current',
