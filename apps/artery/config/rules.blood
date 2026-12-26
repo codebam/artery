@@ -214,6 +214,100 @@ pub fn glob_matches(pattern: str, value: str, case_insensitive: bool) -> bool {
     pi == plen
 }
 
+/// Fields extracted for rich matcher parsing of a layer rule entry.
+@derive(std.Json)
+priv struct LayerRuleMatchFields {
+    @std.Json(rename: "namespace")
+    pub r#namespace: Option<std.json.Value> = .None
+    @std.Json(rename: "match")
+    pub match_value: Option<std.json.Value> = .None
+}
+
+/// Parse a layer-shell rule from JSON, validating blur/ignore_alpha/xray fields.
+/// Supports flat `namespace` / `namespace_pattern` keys and rich `match` /
+/// `namespace` matchers (`equals`, `contains`, `regex` with flags). Returns
+/// `.None` without a valid namespace matcher.
+pub fn parse_layer_rule(el: std.json.Cursor) -> Option<LayerRule> {
+    match (el.kind() catch { std.json.Bad { .. } => return .None }) {
+        .Object => {}
+        _ => return .None,
+    }
+    let pat = match layer_namespace_pattern(el) {
+        .Some(p) => p
+        .None => return .None,
+    }
+    let blur = (el.opt_bool("blur") catch { std.json.Bad { .. } => .None }) ?? false
+    let xray = (el.opt_bool("xray") catch { std.json.Bad { .. } => .None }) ?? false
+    let ia: f32 = match (el.opt_f64("ignore_alpha") catch { std.json.Bad { .. } => .None }) {
+        .Some(v) => clamp_ignore_alpha(v.to_f32()),
+        .None => 0.0f32,
+    }
+    let rule = LayerRule {
+        namespace_pattern: pat,
+        blur: blur,
+        ignore_alpha: ia,
+        xray: xray,
+    }
+    let rich = el.decode<LayerRuleMatchFields>() catch { std.json.Bad { .. } => LayerRuleMatchFields {} }
+    // Flat object `namespace` carries a typed matcher; a bare string stays a
+    // glob-capable pattern (handled through namespace_pattern above).
+    if rich.r#namespace is .Some(nv) {
+        if nv.is_object() {
+            if parse_match_condition_value(nv) is .Some(cond) {
+                rule.namespace_match = .Some(cond)
+            } else {
+                return .None
+            }
+        }
+    }
+    // Rich `match` object: retain the full JSON value for parse_rule_match_value
+    // and fail closed when the matcher itself is malformed.
+    if rich.match_value is .Some(mv) {
+        if parse_rule_match_value(mv.clone()) is .None {
+            return .None
+        }
+        rule.match_value = .Some(mv)
+    }
+    .Some(rule)
+}
+
+priv fn layer_namespace_pattern(el: std.json.Cursor) -> Option<str> {
+    if (el.opt_str("namespace_pattern") catch { std.json.Bad { .. } => .None }) is .Some(p) {
+        if !p.is_empty() { return .Some(p) }
+    }
+    if (el.opt_field("namespace") catch { std.json.Bad { .. } => .None }) is .Some(ns) {
+        if matcher_namespace_pattern(ns) is .Some(p) { return .Some(p) }
+    }
+    if (el.opt_field("match") catch { std.json.Bad { .. } => .None }) is .Some(m) {
+        if (m.opt_field("namespace") catch { std.json.Bad { .. } => .None }) is .Some(ns) {
+            if matcher_namespace_pattern(ns) is .Some(p) { return .Some(p) }
+        }
+    }
+    .None
+}
+
+priv fn matcher_namespace_pattern(cur: std.json.Cursor) -> Option<str> {
+    match (cur.kind() catch { std.json.Bad { .. } => return .None }) {
+        .Str => {
+            let s = cur.as_str() catch { std.json.Bad { .. } => return .None }
+            if s.is_empty() { .None } else { .Some(s) }
+        }
+        .Object => {
+            if (cur.opt_str("equals") catch { std.json.Bad { .. } => .None }) is .Some(eq) {
+                if !eq.is_empty() { return .Some(std.text.join(["^", eq, "$"], "")) }
+            }
+            if (cur.opt_str("contains") catch { std.json.Bad { .. } => .None }) is .Some(sub) {
+                if !sub.is_empty() { return .Some(sub) }
+            }
+            if (cur.opt_str("regex") catch { std.json.Bad { .. } => .None }) is .Some(rx) {
+                if !rx.is_empty() { return .Some(rx) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
 /// Match a pattern against a value.
 ///
 /// A pattern containing `*` or `?` is a wildcard glob over the whole value

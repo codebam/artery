@@ -1,0 +1,173 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Tests for layer_rules and full OutputConfig decoding in config.blood, plus
+/// settings.json overlay error handling in load_config_file.
+namespace artery.tests
+
+test "layer_rules parse from JSON with validated blur ignore_alpha and xray" {
+    let res = artery.config.parse_config_json(r#"{
+        "layer_rules": [
+            { "namespace": "waybar", "blur": true, "ignore_alpha": 0.25, "xray": true },
+            { "namespace_pattern": "dock", "blur": true, "ignore_alpha": -0.5 },
+            { "match": { "namespace": { "equals": "private-panel" } }, "blur": "yes", "xray": "no" },
+            { "match": { "namespace": { "contains": "menu" } }, "ignore_alpha": 2.0 },
+            { "namespace": "" },
+            { "blur": true },
+            42
+        ]
+    }"#)
+    assert res is .Ok(_)
+    let cfg = match res {
+        .Ok(c) => c
+        .Err(_) => artery.config.ConfigFile {},
+    }
+    assert cfg.layer_rules.len() == 4
+    assert cfg.layer_rules[0].namespace_pattern == "waybar"
+    assert cfg.layer_rules[0].blur
+    assert cfg.layer_rules[0].ignore_alpha == 0.25
+    assert cfg.layer_rules[0].xray
+    assert cfg.layer_rules[1].namespace_pattern == "dock"
+    assert cfg.layer_rules[1].blur
+    assert cfg.layer_rules[1].ignore_alpha == 0.0
+    assert cfg.layer_rules[2].namespace_pattern == "^private-panel$"
+    assert !cfg.layer_rules[2].blur
+    assert !cfg.layer_rules[2].xray
+    assert cfg.layer_rules[3].namespace_pattern == "menu"
+    // ignore_alpha clamps to the finite [0.0, 1.0] range from rules.blood.
+    assert cfg.layer_rules[3].ignore_alpha == 1.0
+
+    if artery.config.rules.layer_blur_for(cfg.layer_rules.view_of(), "waybar") is .Some(r) {
+        assert r.blur
+    } else {
+        assert false
+    }
+}
+
+test "layer_rules parser caps rules at MAX_RULES and skips invalid entries" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"layer_rules\":[")
+    let total = artery.config.rules.MAX_RULES + 20
+    for i in 0..total {
+        if i > 0 { buf.push_str(",") }
+        buf.push_str("{\"namespace\":\"ns$i\",\"blur\":true}")
+    }
+    buf.push_str("]}")
+    let text = buf.to_str() ?? ""
+    let res = artery.config.parse_config_json(text)
+    assert res is .Ok(_)
+    let cfg = match res {
+        .Ok(c) => c
+        .Err(_) => artery.config.ConfigFile {},
+    }
+    assert cfg.layer_rules.len() == artery.config.rules.MAX_RULES
+    assert cfg.layer_rules[511].namespace_pattern == "ns511"
+}
+
+test "layer_rules and full OutputConfig entries decode and keep legacy maps in sync" {
+    let res = artery.config.parse_config_json(r#"{
+        "outputs": {
+            "*": { "max_refresh": false, "vrr": "off" },
+            "DP-1": {
+                "enabled": true,
+                "max_refresh": true,
+                "mode": "2560x1440@165",
+                "scale": 1.25,
+                "transform": "normal",
+                "hdr": true,
+                "x": 1920,
+                "y": -40,
+                "mirror": "HDMI-A-1",
+                "vrr": "game-or-video",
+                "icc": "/tmp/color.icc",
+                "wallpaper_extension": "gradient"
+            },
+            "HDMI-A-1": { "mirror": "DP-1", "vrr": true, "hdr": false },
+            "DP-2": { "scale": -1.0, "vrr": "fullscreen", "enabled": "yes" },
+            "DP-3": { "adaptive_sync": true }
+        }
+    }"#)
+    assert res is .Ok(_)
+    let cfg = match res {
+        .Ok(c) => c
+        .Err(_) => artery.config.ConfigFile {},
+    }
+    assert cfg.outputs.len() == 5
+
+    assert cfg.outputs.get_cloned("*") is .Some(_)
+    let star = cfg.outputs.get_cloned("*") ?? artery.config.OutputConfig {}
+    assert star.max_refresh == .Some(false)
+    assert star.vrr == .Some("off")
+
+    assert cfg.outputs.get_cloned("DP-1") is .Some(_)
+    let o1 = cfg.outputs.get_cloned("DP-1") ?? artery.config.OutputConfig {}
+    assert o1.enabled == .Some(true)
+    assert o1.max_refresh == .Some(true)
+    assert o1.mode == .Some("2560x1440@165")
+    assert o1.scale == .Some(1.25)
+    assert o1.transform == .Some("normal")
+    assert o1.hdr == .Some(true)
+    assert o1.x == .Some(1920)
+    assert o1.y == .Some(-40)
+    assert o1.mirror == .Some("HDMI-A-1")
+    assert o1.vrr == .Some("game-or-video")
+    assert o1.icc == .Some("/tmp/color.icc")
+    assert o1.wallpaper_extension == .Some("gradient")
+    assert cfg.output_hdr.get_cloned("DP-1") == .Some(true)
+    assert cfg.output_vrr.get_cloned("DP-1") == .Some("game-or-video")
+
+    let o2 = cfg.outputs.get_cloned("HDMI-A-1") ?? artery.config.OutputConfig {}
+    assert o2.mirror == .Some("DP-1")
+    assert o2.vrr == .Some("always")
+    assert o2.hdr == .Some(false)
+    assert cfg.output_vrr.get_cloned("HDMI-A-1") == .Some("always")
+    assert cfg.output_hdr.get_cloned("HDMI-A-1") == .Some(false)
+
+    let o3 = cfg.outputs.get_cloned("DP-2") ?? artery.config.OutputConfig {}
+    assert o3.scale == .None
+    assert o3.enabled == .None
+    assert o3.vrr == .Some("fullscreen")
+
+    let o4 = cfg.outputs.get_cloned("DP-3") ?? artery.config.OutputConfig {}
+    assert cfg.output_vrr.get_cloned("DP-3") == .Some("always")
+    assert o4.vrr == .Some("always")
+}
+
+test "layer_rules config load logs malformed settings.json overlay and keeps base config" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "artery-layer-rules-cfg")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let cfg_path: str = td.join("config.json")?
+        let settings_path: str = td.join("settings.json")?
+        std.sys.write_text(cfg_path, r#"{"terminal":"foot","wallpaper":"base.png"}"#)?
+
+        std.sys.write_text(settings_path, r#"{"wallpaper":"overlay.png"}"#)?
+        let r1 = artery.config.load_config_file(cfg_path)
+        assert r1 is .Ok(.Some(_))
+        let c1 = match r1 {
+            .Ok(.Some(c)) => c
+            _ => artery.config.ConfigFile {},
+        }
+        assert c1.wallpaper == .Some("overlay.png")
+
+        // Truncated JSON after a valid field: must be logged and ignored whole,
+        // not partially applied and not fail the whole config load.
+        std.sys.write_text(settings_path, "{\"wallpaper\":\"partial.png\", \"layout\":")?
+        let r2 = artery.config.load_config_file(cfg_path)
+        assert r2 is .Ok(.Some(_))
+        let c2 = match r2 {
+            .Ok(.Some(c)) => c
+            _ => artery.config.ConfigFile {},
+        }
+        assert c2.wallpaper == .Some("base.png")
+        assert c2.terminal == .Some("foot")
+
+        // Non-object JSON is also an invalid overlay.
+        std.sys.write_text(settings_path, "[1, 2, 3]")?
+        let r3 = artery.config.load_config_file(cfg_path)
+        assert r3 is .Ok(.Some(_))
+        let c3 = match r3 {
+            .Ok(.Some(c)) => c
+            _ => artery.config.ConfigFile {},
+        }
+        assert c3.wallpaper == .Some("base.png")
+    }
+}
