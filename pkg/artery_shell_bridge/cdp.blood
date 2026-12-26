@@ -257,6 +257,7 @@ pub struct CdpSession {
     priv waiting_for_url: bool
     priv commands: Commands
     priv refused: Vec<str>
+    pub shell_url: Option<str>
 }
 
 pub fn CdpSession.new() -> CdpSession {
@@ -275,7 +276,15 @@ pub fn CdpSession.new() -> CdpSession {
         waiting_for_url: false
         commands: Commands.new()
         refused: []
+        shell_url: .None
     }
+}
+
+/// Configure the shell URL used to recover off-origin pages on reload.
+pub fn CdpSession.with_shell_url(move s: CdpSession, url: str) -> CdpSession {
+    let out = move s
+    out.shell_url = .Some(url.clone())
+    out
 }
 
 pub fn CdpSession.is_ready(s: CdpSession) -> bool {
@@ -401,6 +410,17 @@ priv fn CdpSession.trigger_reload(mut s: CdpSession, mut actions: CdpActions) {
             s.ready_probe = Option<i64>.None
             s.ready = false
             s.doc.gate.reload_requested()
+            if !s.doc.guard.url_allows() {
+                match s.shell_url.clone() {
+                    .Some(u) => {
+                        let nav_id = s.commands.take("Page.navigate")
+                        let url = json_str(u)
+                        actions.commands.push(make_session_cmd(nav_id, session, "Page.navigate", "{\"url\":$url}"))
+                        return
+                    }
+                    .None => ()
+                }
+            }
             let id = s.commands.take("Page.reload")
             actions.commands.push(make_session_cmd(id, session, "Page.reload", "{\"ignoreCache\":true}"))
         }
@@ -464,6 +484,12 @@ pub fn CdpSession.handle_stale_guard(mut s: CdpSession, mut actions: CdpActions)
 pub fn CdpSession.handle_compositor_event(mut s: CdpSession, mut actions: CdpActions, json: str) {
     if is_reload(json) {
         s.trigger_reload(mut actions)
+        return
+    }
+    if s.doc.guard.main_url.is_none() {
+        // Origin not confirmed yet: hold events in the bounded queue until
+        // `LoadGate.ready()` and an allowed `main_url` permit delivery.
+        let _ = s.queued.push(json)
         return
     }
     if !s.doc.guard.events_allowed() {
@@ -537,7 +563,9 @@ pub fn CdpSession.handle_cdp(mut s: CdpSession, mut actions: CdpActions, json: s
     // Handle readiness probe reply.
     if answered_id.is_some() && answered_id == s.ready_probe {
         s.ready_probe = Option<i64>.None
-        if !s.ready && ready_state_missed_bridge(json) {
+        if json_has_field(json, "error") {
+            s.record_refusal(answered_id, answered, mut actions)
+        } else if !s.ready && ready_state_missed_bridge(json) {
             actions.warnings.push("page loaded before bridge was installed; reloading")
             s.trigger_reload(mut actions)
         }
@@ -660,14 +688,26 @@ pub fn CdpSession.handle_dropped_reply(mut s: CdpSession, mut actions: CdpAction
 
 /// Recover from obligations reported by a transport reader that had to drop messages.
 pub fn CdpSession.handle_loss(mut s: CdpSession, mut actions: CdpActions, loss: Loss) {
+    if loss.contains(LOSS_DETACH) && s.session.is_some() {
+        s.handle_detach(mut actions, .None)
+        return
+    }
     if loss.contains(LOSS_FRAME_STATE) {
         s.handle_stale_guard(mut actions)
     }
     if loss.contains(LOSS_CONTEXT) {
+        s.doc.gate.context_created()
+        s.ready = false
         match s.session.clone() {
             .Some(session) => {
-                let id = s.commands.take("Runtime.enable")
-                actions.commands.push(make_session_cmd(id, session, "Runtime.enable", "{}"))
+                let id_en = s.commands.take("Runtime.enable")
+                actions.commands.push(make_session_cmd(id_en, session, "Runtime.enable", "{}"))
+                let id_b = s.commands.take("Runtime.addBinding")
+                let bname = json_str(artery_ipc.BINDING)
+                actions.commands.push(make_session_cmd(id_b, session, "Runtime.addBinding", "{\"name\":$bname}"))
+                let id_s = s.commands.take("Page.addScriptToEvaluateOnNewDocument")
+                let shim = json_str(artery_ipc.BRIDGE_SHIM)
+                actions.commands.push(make_session_cmd(id_s, session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":$shim}"))
                 if s.ready_probe.is_none() {
                     s.probe_document(mut actions, session)
                 }
@@ -681,13 +721,106 @@ pub fn CdpSession.handle_loss(mut s: CdpSession, mut actions: CdpActions, loss: 
             .None => ()
         }
     }
-    if loss.contains(LOSS_DETACH) && s.session.is_some() {
-        s.handle_detach(mut actions, .None)
-    }
     if loss.contains(LOSS_PAGE_ANNOUNCEMENT) && s.session.is_none() && s.attach.is_none() && s.get_targets.is_none() {
         s.ask_for_targets(mut actions, 1)
     }
     if loss.contains(LOSS_REPLY) {
         s.handle_dropped_reply(mut actions)
     }
+}
+
+test "ready_probe error reply records refusal" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    assert sess.session_id() == .Some("S1")
+    let probe_id = json_id(acts.commands[acts.commands.len() - 1]) ?? 0i64
+    assert probe_id > 0
+    let before = acts.warnings.len()
+    sess.handle_cdp(mut acts, "{\"id\":$probe_id,\"sessionId\":\"S1\",\"error\":{\"code\":-32000,\"message\":\"context gone\"}}")
+    assert acts.warnings.len() > before
+}
+
+test "LOSS_DETACH combined with context and frame loss detaches without stale session commands" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    assert sess.session_id() == .Some("S1")
+    acts.commands.clear()
+    acts.warnings.clear()
+    let loss = LOSS_DETACH.union(LOSS_CONTEXT).union(LOSS_FRAME_STATE).union(LOSS_LOAD_EVENT)
+    sess.handle_loss(mut acts, loss)
+    assert sess.session_id() == .None
+    for cmd in acts.commands {
+        assert !cmd.contains("\"sessionId\"")
+    }
+    assert acts.commands.len() == 1
+    assert acts.commands[0].contains("Target.getTargets")
+}
+
+test "LOSS_CONTEXT without detach closes LoadGate and reinstalls binding and shim" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.loadEventFired\"}")
+    assert sess.is_ready()
+    assert sess.doc.gate.ready()
+    acts.commands.clear()
+    sess.handle_loss(mut acts, LOSS_CONTEXT)
+    assert !sess.doc.gate.ready()
+    let has_add_binding = false
+    let has_shim = false
+    for cmd in acts.commands {
+        assert cmd.contains("\"sessionId\":\"S1\"")
+        if cmd.contains("\"method\":\"Runtime.addBinding\"") {
+            has_add_binding = true
+        }
+        if cmd.contains("\"method\":\"Page.addScriptToEvaluateOnNewDocument\"") {
+            has_shim = true
+        }
+    }
+    assert has_add_binding
+    assert has_shim
+}
+
+test "reload navigates to shell_url off-origin and reloads on-origin" {
+    let sess = CdpSession.new().with_shell_url("file:///shell/index.html")
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"https://example.com/offorigin\"}}}}")
+    acts.commands.clear()
+    sess.handle_compositor_event(mut acts, "{\"type\":\"shell.reload\"}")
+    let has_nav = false
+    for cmd in acts.commands {
+        assert !cmd.contains("\"method\":\"Page.reload\"")
+        if cmd.contains("\"method\":\"Page.navigate\"") && cmd.contains("file:///shell/index.html") {
+            has_nav = true
+        }
+    }
+    assert has_nav
+
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    acts.commands.clear()
+    sess.handle_compositor_event(mut acts, "{\"type\":\"shell.reload\"}")
+    let has_reload = false
+    for cmd in acts.commands {
+        if cmd.contains("\"method\":\"Page.reload\"") {
+            has_reload = true
+        }
+    }
+    assert has_reload
+}
+
+test "with_shell_url builder chaining and reassignment" {
+    let a = CdpSession.new().with_shell_url("file:///shell/a.html")
+    let b = CdpSession.new()
+    b = b.with_shell_url("file:///shell/b.html")
+    assert a.shell_url == .Some("file:///shell/a.html")
+    assert b.shell_url == .Some("file:///shell/b.html")
 }

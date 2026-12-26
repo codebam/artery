@@ -5,6 +5,27 @@
 /// and D-Bus RemoteDesktop portal fail-closed handling for XTEST (-enable-ei-portal).
 namespace artery.runtime
 
+/// Maximum supported XWayland integer client scale (keeps DPI and output math overflow-safe).
+pub const MAX_XWAYLAND_SCALE: i32 = 8i32
+
+priv fn clamp_xw_client_scale(sc: i32) -> i32 {
+    std.num.clamp(sc, 1i32, MAX_XWAYLAND_SCALE)
+}
+
+/// Overflow-safe `a * b` for signed 32-bit geometry and scale values.
+priv fn sat_mul_i32(a: i32, b: i32) -> i32 {
+    let p = a.to_i64() * b.to_i64()
+    if p > 2147483647i64 { 2147483647i32 } else if p < (-2147483647i64 - 1i64) { -2147483648i32 } else { p.to_i32() }
+}
+
+/// Finiteness- and overflow-safe f64 -> i32 conversion (NaN -> 0, saturates at i32 limits).
+priv fn f64_to_i32_saturating(v: f64) -> i32 {
+    if v.is_nan() { return 0i32 }
+    if v <= -2147483648.0f64 { return (-2147483648.0f64).to_i32() }
+    if v >= 2147483647.0f64 { return (2147483647.0f64).to_i32() }
+    v.to_i32()
+}
+
 pub struct ClipHistoryEntry {
     pub id: u64
     pub mime: str
@@ -153,8 +174,17 @@ pub fn ArteryRuntime.configure_xwayland_from_config(mut rt: ArteryRuntime, cfg: 
     rt.xw.has_no_focus_rule = has_no_focus
 
     if cfg.xwayland_scale is .Some(sc_f) {
-        let sc = sc_f.round().to_i32()
-        let clamped = if sc < 1i32 { 1i32 } else { sc }
+        let rounded = sc_f.round()
+        // Guard finiteness before rounding/casting so NaN/Inf/1e300 can never trap or overflow i32.
+        let clamped: i32 = if !is_finite_f64(rounded) || rounded.is_nan() {
+            if !rounded.is_nan() && rounded > 0.0 { MAX_XWAYLAND_SCALE } else { 1i32 }
+        } else if rounded < 1.0 {
+            1i32
+        } else if rounded >= MAX_XWAYLAND_SCALE.to_f64() {
+            MAX_XWAYLAND_SCALE
+        } else {
+            rounded.to_i32()
+        }
         rt.xw.client_scale = clamped
         rt.xw.dpi = 96i32 * clamped
         rt.xw.publish_xsettings = true
@@ -165,8 +195,9 @@ pub fn ArteryRuntime.configure_xwayland_from_config(mut rt: ArteryRuntime, cfg: 
                 max_sc = rt.space.outputs[i].scale
             }
         }
-        rt.xw.client_scale = max_sc
-        rt.xw.dpi = 96i32 * max_sc
+        let clamped_auto = clamp_xw_client_scale(max_sc)
+        rt.xw.client_scale = clamped_auto
+        rt.xw.dpi = 96i32 * clamped_auto
         rt.xw.publish_xsettings = true
     } else {
         rt.xw.client_scale = 1i32
@@ -175,10 +206,10 @@ pub fn ArteryRuntime.configure_xwayland_from_config(mut rt: ArteryRuntime, cfg: 
     }
 }
 
-priv fn ArteryRuntime.client_scale_for_obj(rt: ArteryRuntime, obj_id: u64) -> i32 needs { vein.VeinSys } {
+pub fn ArteryRuntime.client_scale_for_obj(rt: ArteryRuntime, obj_id: u64) -> i32 needs { vein.VeinSys } {
     if rt.xw.xw_client_id != 0u64 && rt.xw.client_scale > 1i32 {
         if vein.VeinSys.wl_obj_client(obj_id) == rt.xw.xw_client_id {
-            return rt.xw.client_scale
+            return clamp_xw_client_scale(rt.xw.client_scale)
         }
     }
     1i32
@@ -195,31 +226,46 @@ pub fn ArteryRuntime.send_wl_seat_info(obj_id: u64) needs { vein.VeinSys } {
 }
 
 pub fn ArteryRuntime.send_wl_output_info_scaled(rt: ArteryRuntime, obj_id: u64) needs { vein.VeinSys } {
-    if rt.space.outputs.len() == 0u64 {
+    if rt.space.outputs.len() == 0u64 || obj_id == 0u64 {
         return
     }
-    let target_oid = vein.VeinSys.wl_obj_output_id(obj_id)
-    let found_idx: Option<u64> = .None
-    if target_oid != 0u64 {
-        for oi in 0..rt.space.outputs.len() {
-            if rt.space.outputs[oi].id == target_oid {
-                found_idx = .Some(oi)
+    let ver = vein.VeinSys.wl_obj_version(obj_id)
+    if ver == 0u32 {
+        return
+    }
+    let direct_oid = vein.VeinSys.wl_obj_output_id(obj_id)
+    let target_oid: u64 = if direct_oid != 0u64 {
+        direct_oid
+    } else {
+        let mapped: u64 = 0u64
+        for pair in rt.wl_outputs {
+            if pair.0 == obj_id && pair.1 != 0u64 {
+                mapped = pair.1
                 break
             }
         }
-        if found_idx.is_none() {
-            return
+        mapped
+    }
+    // Never fall back to outputs[0] when the wl_output handle is stale or unmapped.
+    if target_oid == 0u64 {
+        return
+    }
+    let found_idx: Option<u64> = .None
+    for oi in 0..rt.space.outputs.len() {
+        if rt.space.outputs[oi].id == target_oid {
+            found_idx = .Some(oi)
+            break
         }
-    } else {
-        found_idx = .Some(0u64)
+    }
+    if found_idx.is_none() {
+        return
     }
     let .Some(oi) = found_idx else { return }
     let o = rt.space.outputs[oi]
     let m = o.physical_mode()
     let sc = rt.client_scale_for_obj(obj_id)
-    let mw = m.width * sc
-    let mh = m.height * sc
-    let ver = vein.VeinSys.wl_obj_version(obj_id)
+    let mw = sat_mul_i32(m.width, sc)
+    let mh = sat_mul_i32(m.height, sc)
 
     let p_geo: Vec<u8> = []
     let mk = push_str_arg(mut p_geo, o.make)
@@ -228,8 +274,8 @@ pub fn ArteryRuntime.send_wl_output_info_scaled(rt: ArteryRuntime, obj_id: u64) 
         obj_id,
         vein.proto.EV_WL_OUTPUT_GEOMETRY,
         [
-            vein.wl.RawArg.int(o.x * sc),
-            vein.wl.RawArg.int(o.y * sc),
+            vein.wl.RawArg.int(sat_mul_i32(o.x, sc)),
+            vein.wl.RawArg.int(sat_mul_i32(o.y, sc)),
             vein.wl.RawArg.int(o.physical_w_mm),
             vein.wl.RawArg.int(o.physical_h_mm),
             vein.wl.RawArg.int(0i32),
@@ -267,7 +313,11 @@ pub fn ArteryRuntime.send_wl_output_info_scaled(rt: ArteryRuntime, obj_id: u64) 
 }
 
 pub fn ArteryRuntime.send_xdg_output_info_scaled(rt: ArteryRuntime, obj_id: u64) needs { vein.VeinSys } {
-    if rt.space.outputs.len() == 0u64 {
+    if rt.space.outputs.len() == 0u64 || obj_id == 0u64 {
+        return
+    }
+    let ver = vein.VeinSys.wl_obj_version(obj_id)
+    if ver == 0u32 {
         return
     }
     let wl_out_obj: u64 = 0u64
@@ -277,44 +327,42 @@ pub fn ArteryRuntime.send_xdg_output_info_scaled(rt: ArteryRuntime, obj_id: u64)
             break
         }
     }
-    let target_oid: u64 = if wl_out_obj != 0u64 {
-        let oid = vein.VeinSys.wl_obj_output_id(wl_out_obj)
-        if oid != 0u64 {
-            oid
-        } else {
-            let mapped: u64 = 0u64
-            for pair in rt.wl_outputs {
-                if pair.0 == wl_out_obj && pair.1 != 0u64 {
-                    mapped = pair.1
-                    break
-                }
-            }
-            mapped
-        }
-    } else {
-        vein.VeinSys.wl_obj_output_id(obj_id)
+    // Require a live, tracked wl_output mapping; never fall back to outputs[0] on stale handles.
+    if wl_out_obj == 0u64 || vein.VeinSys.wl_obj_version(wl_out_obj) == 0u32 {
+        return
     }
-    let found_idx: Option<u64> = .None
-    if target_oid != 0u64 {
-        for oi in 0..rt.space.outputs.len() {
-            if rt.space.outputs[oi].id == target_oid {
-                found_idx = .Some(oi)
+    let direct_oid = vein.VeinSys.wl_obj_output_id(wl_out_obj)
+    let target_oid: u64 = if direct_oid != 0u64 {
+        direct_oid
+    } else {
+        let mapped: u64 = 0u64
+        for pair in rt.wl_outputs {
+            if pair.0 == wl_out_obj && pair.1 != 0u64 {
+                mapped = pair.1
                 break
             }
         }
-        if found_idx.is_none() {
-            return
+        mapped
+    }
+    if target_oid == 0u64 {
+        return
+    }
+    let found_idx: Option<u64> = .None
+    for oi in 0..rt.space.outputs.len() {
+        if rt.space.outputs[oi].id == target_oid {
+            found_idx = .Some(oi)
+            break
         }
-    } else {
-        found_idx = .Some(0u64)
+    }
+    if found_idx.is_none() {
+        return
     }
     let .Some(oi) = found_idx else { return }
     let o = rt.space.outputs[oi]
     let (lw, lh) = o.logical_size()
     let sc = rt.client_scale_for_obj(obj_id)
-    let ver = vein.VeinSys.wl_obj_version(obj_id)
-    vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_LOGICAL_POSITION, [vein.wl.RawArg.int(o.x * sc), vein.wl.RawArg.int(o.y * sc)], [])
-    vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_LOGICAL_SIZE, [vein.wl.RawArg.int(lw * sc), vein.wl.RawArg.int(lh * sc)], [])
+    vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_LOGICAL_POSITION, [vein.wl.RawArg.int(sat_mul_i32(o.x, sc)), vein.wl.RawArg.int(sat_mul_i32(o.y, sc))], [])
+    vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_LOGICAL_SIZE, [vein.wl.RawArg.int(sat_mul_i32(lw, sc)), vein.wl.RawArg.int(sat_mul_i32(lh, sc))], [])
     if ver >= 2u32 {
         let p_n: Vec<u8> = []
         let na = push_str_arg(mut p_n, o.name)
@@ -343,22 +391,33 @@ priv fn ArteryRuntime.send_wl_kbd_focus(mut rt: ArteryRuntime, surf_id: u64) nee
     }
     let prev = rt.xw.last_kbd_surface
     let serial = rt.next_serial()
+    let sent_any = false
     for i in 0..rt.wl_keyboards.len() {
         let kbd = rt.wl_keyboards[i]
         let kc = vein.VeinSys.wl_obj_client(kbd)
+        if kc == 0u64 {
+            continue
+        }
         if prev != 0u64 && vein.VeinSys.wl_obj_client(prev) == kc {
             vein.wl.post_event(kbd, vein.proto.EV_WL_KEYBOARD_LEAVE, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(prev)], [])
+            sent_any = true
         }
         if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == kc {
-            let empty: [u8; 0] = []
+            let key_bytes = std.bytes.Bytes.new()
+            for held in rt.pressed_keys {
+                key_bytes.push_u32_le(held)
+            }
             let a = vein.wl.RawArg.empty()
             a.kind = vein.wl.ARG_ARRAY
             a.offset = 0u32
-            a.len = 0u32
-            vein.wl.post_event(kbd, vein.proto.EV_WL_KEYBOARD_ENTER, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(surf_id), a], empty)
+            a.len = key_bytes.len().to_u32()
+            vein.wl.post_event(kbd, vein.proto.EV_WL_KEYBOARD_ENTER, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(surf_id), a], key_bytes.view_of())
+            sent_any = true
         }
     }
-    rt.xw.last_kbd_surface = surf_id
+    if sent_any || surf_id == 0u64 {
+        rt.xw.last_kbd_surface = surf_id
+    }
 }
 
 pub fn ArteryRuntime.note_pointer_enter_serial(mut rt: ArteryRuntime, ptr_obj: u64, client_id: u64, serial: u32) {
@@ -396,33 +455,55 @@ priv fn ArteryRuntime.is_session_locked(rt: ArteryRuntime, state: artery.state.A
     state.lock_power.locked || rt.handlers.session_lock.locked
 }
 
+priv fn wl_fixed_raw_clamped(v: f64) -> i32 {
+    if !is_finite_f64(v) {
+        return 0i32
+    }
+    let raw = v * 256.0
+    if raw <= -2147483648.0f64 {
+        return (-2147483648.0f64).to_i32()
+    }
+    if raw >= 2147483647.0f64 {
+        return (2147483647.0f64).to_i32()
+    }
+    raw.to_i32()
+}
+
 priv fn ArteryRuntime.send_wl_ptr_enter_motion(mut rt: ArteryRuntime, surf_id: u64, local_x: f64, local_y: f64, now_ms: u64) needs { vein.VeinSys } {
     if rt.xw.locked_pointer_active {
         // Locked pointer: never synthesize absolute motion/leave/enter!
         return
     }
-    let fx = (local_x * 256.0).to_i32()
-    let fy = (local_y * 256.0).to_i32()
+    let fx = wl_fixed_raw_clamped(local_x)
+    let fy = wl_fixed_raw_clamped(local_y)
     let prev = rt.xw.last_pointer_surface
-    let serial = rt.next_serial()
     for i in 0..rt.wl_pointers.len() {
         let ptr = rt.wl_pointers[i]
         let pc = vein.VeinSys.wl_obj_client(ptr)
+        if pc == 0u64 {
+            continue
+        }
+        let emitted = false
         if prev != surf_id {
             if prev != 0u64 && vein.VeinSys.wl_obj_client(prev) == pc {
-                vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(prev)], [])
+                let leave_serial = rt.next_serial()
+                vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(leave_serial), vein.wl.RawArg.obj(prev)], [])
                 let _ = rt.entered_pointers.remove(ptr)
                 rt.clear_pointer_enter_serial(ptr, pc)
+                emitted = true
             }
             if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
-                vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_ENTER, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
+                let enter_serial = rt.next_serial()
+                vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_ENTER, [vein.wl.RawArg.uint(enter_serial), vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
                 rt.entered_pointers.insert(ptr, surf_id)
-                rt.note_pointer_enter_serial(ptr, pc, serial)
+                rt.note_pointer_enter_serial(ptr, pc, enter_serial)
+                emitted = true
             }
         } else if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
             vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_MOTION, [vein.wl.RawArg.uint(now_ms.to_u32()), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
+            emitted = true
         }
-        if vein.VeinSys.wl_obj_version(ptr) >= 5u32 {
+        if emitted && vein.VeinSys.wl_obj_version(ptr) >= 5u32 {
             vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_FRAME, [], [])
         }
     }
@@ -1100,7 +1181,7 @@ pub fn ArteryRuntime.prune_xw_keyboard_grabs_for_surface(mut rt: ArteryRuntime, 
 }
 
 /// Remove XWayland keyboard grabs whose X11 window is no longer mapped/live.
-pub fn ArteryRuntime.prune_stale_xw_keyboard_grabs(mut rt: ArteryRuntime) {
+pub fn ArteryRuntime.prune_stale_xw_keyboard_grabs(mut rt: ArteryRuntime) needs { vein.VeinSys } {
     if rt.handlers.input_ext.xw_grabs.is_empty() {
         return
     }
@@ -1123,7 +1204,9 @@ pub fn ArteryRuntime.prune_stale_xw_keyboard_grabs(mut rt: ArteryRuntime) {
     }
     let keep: Vec<vein.handlers.XwKeyboardGrabRecord> = []
     for g in move std.mem.take(mut rt.handlers.input_ext.xw_grabs) {
-        if live_surfs.contains(g.surface_id) {
+        let obj_client = vein.VeinSys.wl_obj_client(g.obj_id)
+        let map_client = rt.handlers.input_ext.xw_grab_clients.get_cloned(g.obj_id) ?? 0u64
+        if obj_client != 0u64 && map_client == obj_client && live_surfs.contains(g.surface_id) {
             keep.push(move g)
         } else {
             let _ = rt.handlers.input_ext.xw_grab_clients.remove(g.obj_id)
@@ -1287,8 +1370,19 @@ priv fn ArteryRuntime.committed_surface_size(rt: ArteryRuntime, surf_id: u64) ->
     .None
 }
 
+/// Shared logical-vs-X11 conversion for override-redirect windows.
+/// Returns `(logical_x, logical_y, logical_w, logical_h, local_scale)`: stored `xw` geometry is
+/// already in compositor logical units (`scale_x11_to_logical`), while surface-local X11 pixel
+/// offsets (subsurface offsets, warp/hint coordinates) convert via `local_scale = 1 / client_scale`.
+/// Used by both `surface_layout_placement` and `surface_under_point` so placement, hit-test,
+/// warp, and constraint spaces agree at HiDPI (`client_scale > 1`).
+priv fn ArteryRuntime.xw_or_layout_conversion(rt: ArteryRuntime, xw: vein.xwayland.X11WindowState) -> (f64, f64, f64, f64, f64) {
+    let local_scale = 1.0 / clamp_xw_client_scale(rt.xw.client_scale).to_f64()
+    (xw.x.to_f64(), xw.y.to_f64(), xw.width.to_f64(), xw.height.to_f64(), local_scale)
+}
+
 /// Resolve `(screen_origin_x, screen_origin_y, scale)` for surface-local coordinates on `surf_id`.
-priv fn ArteryRuntime.surface_layout_placement(
+pub fn ArteryRuntime.surface_layout_placement(
     rt: ArteryRuntime,
     state: artery.state.ArteryState,
     surf_id: u64
@@ -1330,12 +1424,8 @@ priv fn ArteryRuntime.surface_layout_placement(
                 xsurf = xw.wl_surface_id
             }
             if xsurf == cur {
-                let xw_scale: f64 = if rt.xw.client_scale > 1i32 {
-                    1.0 / rt.xw.client_scale.to_f64()
-                } else {
-                    1.0
-                }
-                return .Some((xw.x.to_f64() + sub_x * xw_scale, xw.y.to_f64() + sub_y * xw_scale, xw_scale))
+                let (lx0, ly0, _lw, _lh, xw_scale) = rt.xw_or_layout_conversion(xw)
+                return .Some((lx0 + sub_x * xw_scale, ly0 + sub_y * xw_scale, xw_scale))
             }
         }
     }
@@ -1439,7 +1529,10 @@ priv fn ArteryRuntime.clamp_to_outputs(rt: ArteryRuntime, from_x: f64, from_y: f
 }
 
 /// Hit-test the topmost surface at global coordinates `(px, py)` (matching `runtime.blood`).
-priv fn ArteryRuntime.surface_under_point(rt: ArteryRuntime, state: artery.state.ArteryState, px: f64, py: f64) -> u64 {
+pub fn ArteryRuntime.surface_under_point(rt: ArteryRuntime, state: artery.state.ArteryState, px: f64, py: f64) -> u64 {
+    if !is_finite_f64(px) || !is_finite_f64(py) {
+        return 0u64
+    }
     if rt.handlers.session_lock.is_external_locked() {
         for ls in rt.handlers.session_lock.surfaces {
             if ls.acked && ls.has_buffer && !ls.stale {
@@ -1498,10 +1591,7 @@ priv fn ArteryRuntime.surface_under_point(rt: ArteryRuntime, state: artery.state
             if xsurf == 0u64 {
                 continue
             }
-            let rx = xw.x.to_f64()
-            let ry = xw.y.to_f64()
-            let rw = xw.width.to_f64()
-            let rh = xw.height.to_f64()
+            let (rx, ry, rw, rh, _xw_scale) = rt.xw_or_layout_conversion(xw)
             if rw > 0.0 && rh > 0.0 && px >= rx && px < rx + rw && py >= ry && py < ry + rh {
                 return xsurf
             }
@@ -1568,16 +1658,22 @@ pub fn ArteryRuntime.sync_hw_cursor_pos(mut rt: ArteryRuntime, state: artery.sta
     let hw_ok = false
     let last_err: i32 = 0i32
     if rt.drm is .Some(d) {
-        let px_i = cx.to_i32()
-        let py_i = cy.to_i32()
+        let px_i = f64_to_i32_saturating(cx)
+        let py_i = f64_to_i32_saturating(cy)
+        let px64 = px_i.to_i64()
+        let py64 = py_i.to_i64()
         for oi in 0..rt.drm_outputs.len() {
             let o = rt.drm_outputs[oi]
-            let ox = o.x.to_i32()
-            let oy = o.y.to_i32()
-            let ow = o.width.to_i32()
-            let oh = o.height.to_i32()
-            let on_out = o.dpms_on && !state.input.cursor.idle_hidden && px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
-            let rc = d.move_cursor(o.crtc_id, px_i - ox, py_i - oy, on_out)
+            // Compute bounds and relative cursor offsets in i64 so ox + ow / py_i - oy never overflow i32.
+            let ox64 = o.x.to_i64()
+            let oy64 = o.y.to_i64()
+            let ow64 = std.num.max(o.width.to_i64(), 0i64)
+            let oh64 = std.num.max(o.height.to_i64(), 0i64)
+            let on_out = o.dpms_on && !state.input.cursor.idle_hidden
+                && px64 >= ox64 && px64 < ox64 + ow64 && py64 >= oy64 && py64 < oy64 + oh64
+            let rel_x = std.num.clamp(px64 - ox64, -2147483648i64, 2147483647i64).to_i32()
+            let rel_y = std.num.clamp(py64 - oy64, -2147483648i64, 2147483647i64).to_i32()
+            let rc = d.move_cursor(o.crtc_id, rel_x, rel_y, on_out)
             if rc == 0i32 && on_out {
                 hw_ok = true
             } else if rc != 0i32 && on_out {
@@ -2089,6 +2185,14 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
             let _ = rt.xw.last_ptr_enter_serial_by_ptr.remove(r.obj_id)
         } else if r.iface_idx == vein.proto.IFACE_ZXDG_OUTPUT_V1 {
             rt.xdg_outputs.retain { pair => pair.0 != r.obj_id }
+        } else if r.iface_idx == vein.proto.IFACE_WL_OUTPUT {
+            // Prune xdg_output and cached output mappings that reference the destroyed wl_output.
+            rt.xdg_outputs.retain { pair => pair.1 != r.obj_id }
+            rt.wl_outputs.retain { pair => pair.0 != r.obj_id }
+            let _ = rt.wl_output_clients.remove(r.obj_id)
+        } else if r.iface_idx == vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_V1 {
+            rt.handlers.input_ext.xw_grabs.retain { g => g.obj_id != r.obj_id }
+            let _ = rt.handlers.input_ext.xw_grab_clients.remove(r.obj_id)
         } else if r.iface_idx == vein.proto.IFACE_ZWP_LOCKED_POINTER_V1 {
             let _ = rt.xw.defunct_oneshot_constraints.remove(r.obj_id)
             if rt.xw.locked_pointer_obj == r.obj_id {
@@ -2113,7 +2217,9 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         if r.iface_idx == vein.proto.IFACE_WL_OUTPUT {
             let oid = vein.VeinSys.wl_obj_output_id(r.obj_id)
             let store_oid = if oid != 0u64 { oid } else { 1u64 }
+            vein.VeinSys.wl_set_surface_output(r.obj_id, store_oid)
             rt.wl_output_clients.insert(r.obj_id, r.client_id)
+            rt.wl_outputs.retain { pair => pair.0 != r.obj_id }
             rt.wl_outputs.push((r.obj_id, store_oid))
             rt.send_wl_output_info_scaled(r.obj_id)
             return true
@@ -2344,8 +2450,15 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
             if !rt.warp_serial_valid(ptr_obj, r.client_id, enter_serial) {
                 return true
             }
-            if rt.is_surface_or_root_constrained_active(surf_id) {
+            if rt.is_surface_or_root_constrained_active(surf_id)
+                || rt.xw.locked_pointer_active
+                || rt.xw.confined_pointer_active {
                 return true
+            }
+            for pc in rt.handlers.input_ext.pointer_constraints {
+                if pc.active {
+                    return true
+                }
             }
             let wx = raw_fx.to_f64() / 256.0
             let wy = raw_fy.to_f64() / 256.0
@@ -2647,7 +2760,13 @@ priv struct IpcXwaylandMsg {
 
 priv fn ipc_pressed_flag(pressed: Option<bool>, state: Option<str>) -> Option<bool> {
     if pressed is .Some(p) { return .Some(p) }
-    if state is .Some(s) { return .Some(s == "pressed") }
+    if state is .Some(s) {
+        return match s {
+            "pressed" => .Some(true),
+            "released" => .Some(false),
+            _ => .None,
+        }
+    }
     .None
 }
 
@@ -3020,4 +3139,248 @@ pub fn ArteryRuntime.sync_ft_handle_for_x11(mut rt: ArteryRuntime, xw: vein.xway
     }
     rt.xw.ft_handles_by_xwin.insert(xw.x11_win, move handles)
     rt.display.flush()
+}
+
+priv fn xwh_rt() -> ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    ArteryRuntime {
+        display,
+        socket_name: "wayland-test-xw-hardening",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn xwh_rt_destroy(move rt: ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn xwh_drain_byte_count(client_fd: i32) -> i64 needs { artery.sys.ArterySys } {
+    let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let total: i64 = 0i64
+    loop {
+        let n = artery.sys.ArterySys.fd_read(client_fd, mut scratch, 4096u64)
+        if n <= 0i64 { break }
+        total += n
+    }
+    total
+}
+
+test "xwayland scale DPI and output/cursor arithmetic stay finite and overflow-safe" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        assert sat_mul_i32(2000000000i32, 8i32) == 2147483647i32
+        assert sat_mul_i32(-2000000000i32, 8i32) == (-2147483648i32)
+        assert sat_mul_i32(1920i32, 8i32) == 15360i32
+        let nan_v = 0.0f64 / 0.0f64
+        assert f64_to_i32_saturating(nan_v) == 0i32
+        assert f64_to_i32_saturating(1.0e300f64) == 2147483647i32
+        assert f64_to_i32_saturating(-1.0e300f64) == (-2147483648i32)
+
+        let rt = xwh_rt()?
+        let cfg_nan = artery.config.ConfigFile { xwayland_scale: .Some(nan_v) }
+        rt.configure_xwayland_from_config(cfg_nan)
+        assert rt.xw.client_scale == 1i32
+        assert rt.xw.dpi == 96i32
+
+        let pos_inf = 1.0f64 / 0.0f64
+        let neg_inf = -1.0f64 / 0.0f64
+        rt.configure_xwayland_from_config(artery.config.ConfigFile { xwayland_scale: .Some(pos_inf) })
+        assert rt.xw.client_scale == MAX_XWAYLAND_SCALE
+        assert rt.xw.dpi == 96i32 * MAX_XWAYLAND_SCALE
+
+        rt.configure_xwayland_from_config(artery.config.ConfigFile { xwayland_scale: .Some(neg_inf) })
+        assert rt.xw.client_scale == 1i32
+        assert rt.xw.dpi == 96i32
+
+        rt.configure_xwayland_from_config(artery.config.ConfigFile { xwayland_scale: .Some(1.0e300f64) })
+        assert rt.xw.client_scale == MAX_XWAYLAND_SCALE
+        assert rt.xw.dpi == 96i32 * MAX_XWAYLAND_SCALE
+
+        rt.space.outputs[0].scale = 99i32
+        rt.configure_xwayland_from_config(artery.config.ConfigFile { xwayland_scale_auto: true })
+        assert rt.xw.client_scale == MAX_XWAYLAND_SCALE
+        assert rt.xw.dpi == 96i32 * MAX_XWAYLAND_SCALE
+
+        // Extreme cursor coordinates saturate instead of trapping on f64.to_i32().
+        let state = artery.state.ArteryState.new(1920, 1080)
+        state.input.pointer_x = 1.0e300f64
+        state.input.pointer_y = -1.0e300f64
+        rt.sync_hw_cursor_pos(state)
+
+        xwh_rt_destroy(move rt)
+    }
+}
+
+test "xwayland OR HiDPI placement and hit-test share one logical conversion" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = xwh_rt()?
+        rt.xw.client_scale = 2i32
+        let wm = vein.xwayland.X11Wm {
+            handle: 0u64,
+            root: 1u32,
+            wm_window: 2u32,
+            client_scale: 2i32,
+            publish_xsettings: false,
+            xsettings_serial: 0u32,
+            focus: .None,
+            keyboard_grabbed_win: 0u32,
+            auto_focus_on_map: true,
+            locked: false,
+            windows: [],
+            selection: vein.xwayland.SelectionBridgeState.new(),
+            pending_activations: [],
+            pending_parent_changes: [],
+            pending_props_changes: [],
+        }
+        let orw = vein.xwayland.X11WindowState.new(0x20u32)
+        orw.mapped = true
+        orw.override_redirect = true
+        orw.x = 100i32
+        orw.y = 50i32
+        orw.width = 200i32
+        orw.height = 100i32
+        orw.wl_surface_id = 80u64
+        wm.windows.push(move orw)
+        rt.x11wm = .Some(move wm)
+
+        let state = artery.state.ArteryState.new(1920, 1080)
+        // Stored xw geometry is logical; surface-local X11 offsets scale by 1/client_scale.
+        if rt.surface_layout_placement(state, 80u64) is .Some((ox, oy, scale)) {
+            assert ox == 100.0
+            assert oy == 50.0
+            assert scale == 0.5
+            // A point at the placement origin lands inside the hit-tested OR rect.
+            assert rt.surface_under_point(state, ox, oy) == 80u64
+            assert rt.surface_under_point(state, ox + 199.0, oy + 99.0) == 80u64
+            assert rt.surface_under_point(state, ox + 200.0, oy + 50.0) == 0u64
+        } else {
+            assert false
+        }
+
+        // Warp/constraint local X11 point (200, 100) maps to layout (200, 100), inside OR rect.
+        if rt.surface_layout_placement(state, 80u64) is .Some((ox, oy, scale)) {
+            let gx = ox + 200.0 * scale
+            let gy = oy + 100.0 * scale
+            assert gx == 200.0
+            assert gy == 100.0
+            assert rt.surface_under_point(state, gx, gy) == 80u64
+        } else {
+            assert false
+        }
+
+        let sub_node = vein.compositor.SubsurfaceNode.new(660u64, 81u64, 80u64)
+        sub_node.pos_x = 20i32
+        sub_node.pos_y = 10i32
+        rt.compositor.subcompositor.nodes.insert(81u64, move sub_node)
+        if rt.surface_layout_placement(state, 81u64) is .Some((ox, oy, scale)) {
+            assert ox == 110.0
+            assert oy == 55.0
+            assert scale == 0.5
+        } else {
+            assert false
+        }
+        let nan_v = 0.0f64 / 0.0f64
+        assert rt.surface_under_point(state, nan_v, 50.0) == 0u64
+
+        xwh_rt_destroy(move rt)
+    }
+}
+
+test "xwayland wl_output destroy prunes xdg_outputs and stale/unmapped outputs never fall back to outputs[0]" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = xwh_rt()?
+        let state = artery.state.ArteryState.new(1920, 1080)
+        let fds_a: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_a) == 0i32
+        let cid_a = rt.display.create_client_fd(fds_a[0], vein.wl.CAP_DEFAULT | vein.wl.CAP_XWAYLAND)
+        let fds_b: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_b) == 0i32
+        let cid_b = rt.display.create_client_fd(fds_b[0], vein.wl.CAP_DEFAULT)
+        assert cid_a != 0u64 && cid_b != 0u64
+
+        let obj_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_WL_OUTPUT, 4u32)
+        let obj_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_WL_OUTPUT, 4u32)
+        let obj_unmapped = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_WL_OUTPUT, 4u32)
+        vein.VeinSys.wl_set_surface_output(obj_a, 1u64)
+        vein.VeinSys.wl_set_surface_output(obj_b, 1u64)
+        // obj_unmapped has output_id 0 and no rt.wl_outputs mapping.
+        rt.wl_outputs.push((obj_a, 1u64))
+        rt.wl_outputs.push((obj_b, 1u64))
+
+        let xdg_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_ZXDG_OUTPUT_V1, 3u32)
+        let xdg_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_ZXDG_OUTPUT_V1, 3u32)
+        let xdg_unmapped = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_ZXDG_OUTPUT_V1, 3u32)
+        rt.xdg_outputs.push((xdg_a, obj_a))
+        rt.xdg_outputs.push((xdg_b, obj_b))
+        rt.xdg_outputs.push((xdg_unmapped, obj_unmapped))
+
+        // Valid mappings emit events; unmapped ones emit nothing instead of guessing outputs[0].
+        rt.send_wl_output_info_scaled(obj_a)
+        rt.display.flush()
+        assert xwh_drain_byte_count(fds_a[1]) > 0i64
+
+        rt.send_wl_output_info_scaled(obj_unmapped)
+        rt.send_xdg_output_info_scaled(xdg_unmapped)
+        rt.display.flush()
+        assert xwh_drain_byte_count(fds_b[1]) == 0i64
+
+        // Destroying obj_a (IFACE_WL_OUTPUT = 18) prunes its xdg_output and wl_outputs cache entry.
+        let ev_destroy = vein.wl.RawEvent.zero()
+        ev_destroy.kind = vein.wl.EV_OBJ_DESTROY
+        ev_destroy.iface_idx = vein.proto.IFACE_WL_OUTPUT
+        ev_destroy.obj_id = obj_a
+        let _ = rt.handle_xwayland_wl_event(mut state, vein.wl.WlEvent { raw: ev_destroy, payload: [] }, 1u64)
+
+        assert rt.xdg_outputs.len() == 2u64
+        assert rt.xdg_outputs[0].0 == xdg_b && rt.xdg_outputs[0].1 == obj_b
+        assert rt.xdg_outputs[1].0 == xdg_unmapped
+        for pair in rt.wl_outputs {
+            assert pair.0 != obj_a
+        }
+
+        // A stale xdg_output whose wl_output mapping was pruned now emits nothing.
+        rt.send_xdg_output_info_scaled(xdg_a)
+        rt.display.flush()
+        assert xwh_drain_byte_count(fds_a[1]) == 0i64
+
+        let _ = artery.sys.ArterySys.fd_close(fds_a[1])
+        let _ = artery.sys.ArterySys.fd_close(fds_b[1])
+        xwh_rt_destroy(move rt)
+    }
 }

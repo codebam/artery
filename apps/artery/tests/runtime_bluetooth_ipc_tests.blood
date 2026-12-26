@@ -1,0 +1,105 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for runtime_dbus Bluetooth IPC scan/device handlers via handle_service_ipc.
+namespace artery.tests
+
+priv fn bt_new_rt() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-bt-ipc-test",
+        space: vein.desktop.Space.new(),
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1280u32,
+        fb_height: 720u32,
+    }
+}
+
+priv fn bt_drop_rt(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+test "bluetooth ipc: bluetooth.scan without system bus broadcasts unavailable update" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = bt_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"bluetooth.scan\",\"enabled\":true}")
+        let lines = take_client_lines(mut state, client)
+        assert lines.len() == 1u64
+        assert lines[0].contains("\"type\":\"bluetooth.update\"")
+        assert lines[0].contains("\"available\":false")
+        assert lines[0].contains("\"powered\":false")
+        assert lines[0].contains("\"discovering\":false")
+        assert lines[0].contains("\"devices\":[]")
+        assert !rt.dbus_state.bt_discovering
+        assert rt.dbus_state.bt_devices.is_empty()
+
+        // disable request with no system bus still reports unavailable.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"bluetooth.scan\",\"enabled\":false}")
+        let off_lines = take_client_lines(mut state, client)
+        assert off_lines.len() == 1u64
+        assert off_lines[0] == lines[0]
+
+        bt_drop_rt(move rt)
+    }
+}
+
+test "bluetooth ipc: bluetooth.device aliases remove to forget, drops unknown verbs, and fails closed without bus" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = bt_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+
+        // Legacy "remove" normalizes to "forget" before strict action parsing.
+        assert artery.runtime_dbus.normalize_bluetooth_verb("remove") == "forget"
+        assert artery.runtime_dbus.normalize_bluetooth_verb("forget") == "forget"
+        assert artery.runtime_dbus.normalize_bluetooth_verb("pair") == "pair"
+        assert artery.runtime_dbus.normalize_bluetooth_verb("format_disk") == "format_disk"
+        assert artery.services.BtDeviceAction.parse(artery.runtime_dbus.normalize_bluetooth_verb("remove")) == .Some(.Forget)
+        assert artery.services.BtDeviceAction.parse(artery.runtime_dbus.normalize_bluetooth_verb("forget")) == .Some(.Forget)
+        assert artery.services.BtDeviceAction.parse(artery.runtime_dbus.normalize_bluetooth_verb("format_disk")) is .None
+
+        // With sys_conn == .None every device request fails closed before any D-Bus call or scan.
+        rt.dbus_state.bt_adapter_path = "/org/bluez/hci0"
+        rt.dbus_state.bt_devices = [artery.runtime_dbus.CachedBtDevice {
+            path: "/org/bluez/hci0/dev_CACHED",
+            address: "11:22:33:44:55:66",
+        }]
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"bluetooth.device\",\"address\":\"AA:BB:CC:DD:EE:FF\",\"path\":\"/org/bluez/hci0/dev_AA\",\"action\":\"remove\"}",
+        )
+        assert take_client_lines(mut state, client).is_empty()
+
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"bluetooth.device\",\"address\":\"AA:BB:CC:DD:EE:FF\",\"path\":\"/org/bluez/hci0/dev_AA\",\"action\":\"forget\"}",
+        )
+        assert take_client_lines(mut state, client).is_empty()
+
+        // Unknown verbs are dropped.
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"bluetooth.device\",\"address\":\"AA:BB:CC:DD:EE:FF\",\"path\":\"/org/bluez/hci0/dev_AA\",\"action\":\"format_disk\"}",
+        )
+        assert take_client_lines(mut state, client).is_empty()
+
+        // Empty path/address, and cached-address resolution, both stop at the missing system bus.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"bluetooth.device\",\"action\":\"pair\"}")
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"bluetooth.device\",\"address\":\"11:22:33:44:55:66\",\"action\":\"connect\"}",
+        )
+        assert take_client_lines(mut state, client).is_empty()
+        assert rt.dbus_state.bt_devices.len() == 1u64
+        assert rt.dbus_state.bt_devices[0].path == "/org/bluez/hci0/dev_CACHED"
+
+        bt_drop_rt(move rt)
+    }
+}

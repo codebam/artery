@@ -45,24 +45,47 @@ priv fn pump_ipc_once(
     }
 }
 
+/// Flags that disable web security, expose remote debugging, or weaken network isolation.
+pub fn is_dangerous_extra_flag(arg: str) -> bool {
+    if arg == "--remote-debugging-port" || arg.starts_with("--remote-debugging-port=") { return true }
+    if arg == "--remote-debugging-address" || arg.starts_with("--remote-debugging-address=") { return true }
+    if arg == "--disable-web-security" || arg.starts_with("--disable-web-security=") { return true }
+    if arg == "--allow-file-access-from-files" || arg.starts_with("--allow-file-access-from-files=") { return true }
+    if arg == "--ignore-certificate-errors" || arg.starts_with("--ignore-certificate-errors=") { return true }
+    if arg == "--host-resolver-rules" || arg.starts_with("--host-resolver-rules=") { return true }
+    false
+}
+
 /// Build CEF browser-process arguments matching the Chromium backend flags.
 /// Defaults to `--in-process-gpu` unless `gpu_process` (`VIEWPORT_CHROMIUM_GPU_PROCESS`) is on.
+/// `--no-sandbox` requires `no_sandbox` opt-in (`ARTERY_CEF_NO_SANDBOX`/`VIEWPORT_CEF_NO_SANDBOX`);
+/// dangerous extra flags are dropped unless `allow_debug` (`ARTERY_SHELL_ALLOW_DEBUG_ARGS`/`VIEWPORT_ALLOW_DEBUG_ARGS`).
 pub fn build_cef_args(
     base_argv: [str],
     gpu_process: bool,
     extra_args: [str],
+    no_sandbox: bool = false,
+    allow_debug: bool = false,
 ) -> Vec<str> {
     let args: Vec<str> = []
     for a in base_argv {
         args.push(a.clone())
     }
     args.push("--ozone-platform=wayland")
-    args.push("--no-sandbox")
+    if no_sandbox {
+        args.push("--no-sandbox")
+    }
     args.push("--enable-logging=stderr")
     if !gpu_process {
         args.push("--in-process-gpu")
     }
     for extra in extra_args {
+        if !allow_debug && is_dangerous_extra_flag(extra) {
+            continue
+        }
+        if !no_sandbox && extra == "--no-sandbox" {
+            continue
+        }
         args.push(extra.clone())
     }
     args
@@ -95,6 +118,8 @@ pub fn CefBridgeState.next_id(mut s: CefBridgeState) -> i64 {
 
 /// Handle a compositor line arriving on the UI thread.
 /// Returns `true` if a reload should be issued immediately.
+/// Non-reload events are gated on the document's origin; before the frame tree
+/// arrives (`main_url == .None`) `events_allowed()` still permits queueing.
 pub fn CefBridgeState.on_compositor_event(mut s: CefBridgeState, json: str, has_browser: bool) -> bool {
     if artery.bridge.is_reload(json) {
         if has_browser {
@@ -103,6 +128,9 @@ pub fn CefBridgeState.on_compositor_event(mut s: CefBridgeState, json: str, has_
             return true
         }
         s.pending_reload = true
+        return false
+    }
+    if !s.doc.guard.events_allowed() {
         return false
     }
     let _ = s.queue.push(json)
@@ -124,14 +152,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let win_size = artery.bridge.parse_window_size(argv.view_of())
         let transparent = artery.bridge.env_flag("VIEWPORT_SHELL_TRANSPARENT")
         let gpu_proc = artery.bridge.env_flag("VIEWPORT_CHROMIUM_GPU_PROCESS")
+        let no_sandbox = artery.bridge.env_flag("ARTERY_CEF_NO_SANDBOX") || artery.bridge.env_flag("VIEWPORT_CEF_NO_SANDBOX")
+        let allow_debug = artery.bridge.env_flag("ARTERY_SHELL_ALLOW_DEBUG_ARGS") || artery.bridge.env_flag("VIEWPORT_ALLOW_DEBUG_ARGS")
         let extra = artery.bridge.extra_args_env("VIEWPORT_CEF_ARGS")
-        let _args = build_cef_args(argv.view_of(), gpu_proc, extra.view_of())
+        let _args = build_cef_args(argv.view_of(), gpu_proc, extra.view_of(), no_sandbox, allow_debug)
 
-        if cef_available() {
+        let available = cef_available()
+        if available {
             let sub_rc = CefShim.execute_process(0i32, .None)
             if sub_rc >= 0 {
                 return sub_rc.to_u8()
             }
+        }
+        if !available {
+            std.sys.Stdio.eprintln("artery_shell_cef: CEF headers not available (${opts.url}, ${win_size.width}x${win_size.height}); set CEF_PATH")
+            return 1
         }
 
         let ipc_fd = artery.bridge.connect_socket(opts.socket)
@@ -155,14 +190,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let outbound = artery.bridge.Outbound.new()
         let _ = artery.bridge.send_startup_queries(ipc_fd, mut outbound)
 
-        if !cef_available() {
-            std.sys.Stdio.eprintln("artery_shell_cef: CEF headers not available (${opts.url}, ${win_size.width}x${win_size.height}); set CEF_PATH")
+        let pump_rc = pump_ipc_once(ipc_fd, mut reader, mut state, mut outbound, false)
+        if pump_rc == 1 {
+            artery.bridge.close_fd(ipc_fd)
+            let _ = artery.bridge.PrivateDir.cleanup(move cache)
+            return 0
+        }
+        if pump_rc < 0 {
+            std.sys.Stdio.eprintln("artery_shell_cef: IPC closed before startup")
             artery.bridge.close_fd(ipc_fd)
             let _ = artery.bridge.PrivateDir.cleanup(move cache)
             return 1
         }
-
-        let _ = pump_ipc_once(ipc_fd, mut reader, mut state, mut outbound, false)
 
         let rc = provide { std.mem.Arena } {
             let curl = std.ffi.CStr.from_str(opts.url) catch { std.Malformed { .. } => c"" }

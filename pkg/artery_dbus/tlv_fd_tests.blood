@@ -1,0 +1,234 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Regression tests for TLV UNIX_FD merging, the 16-FD sidecar cap, and strict
+/// scalar decoder tag matching.
+namespace artery_dbus
+
+priv fn next_unix_fd_index(mut d: TlvDecoder) -> u32 fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_UNIX_FD { fail std.Malformed { at: d.pos } }
+    d.read_u32_le()?
+}
+
+test "dbus tlv push_unix_fd caps sidecar at 16 and keeps wire framing intact" {
+    let e = TlvEncoder.new()
+    for i in 0..20u64 {
+        e.push_unix_fd(100 + i.to_i32())
+    }
+    assert e.fds.len() == MAX_UNIX_FDS
+    assert e.arg_count == 20u32
+
+    let d = TlvDecoder.new(e.buf.view_of().to_vec())
+    let ok = try {
+        let good = true
+        for i in 0..16u64 {
+            let idx = next_unix_fd_index(mut d)?
+            good = good && idx == i.to_u32()
+        }
+        for _ in 16..20u64 {
+            let idx = next_unix_fd_index(mut d)?
+            good = good && idx == 0xFFFFFFFFu32
+        }
+        good
+    } catch { std.Malformed { .. } => false }
+    assert ok
+    assert d.remaining() == 0u64
+}
+
+test "dbus tlv container encoders merge and rebase nested unix fds" {
+    let e = TlvEncoder.new()
+    e.push_unix_fd(10)
+
+    let vi = TlvEncoder.new()
+    vi.push_unix_fd(11)
+    e.push_variant("h", vi)
+
+    let ai = TlvEncoder.new()
+    ai.push_unix_fd(12)
+    ai.push_unix_fd(13)
+    e.push_array("h", ai)
+
+    // String payload deliberately contains byte 13 (TAG_UNIX_FD) and NUL bytes
+    // to prove structural rebasing never rewrites bytes inside string payloads.
+    let sb = std.bytes.Bytes.new()
+    sb.push_byte(13u8)
+    sb.push_byte(0u8)
+    sb.push_byte(13u8)
+    sb.push_byte(65u8)
+    let tricky_str = sb.to_str() ?? "fallback"
+    let si = TlvEncoder.new()
+    si.push_str(tricky_str)
+    si.push_unix_fd(14)
+    e.push_struct(si)
+
+    let k1 = TlvEncoder.new()
+    k1.push_str("k")
+    let v1 = TlvEncoder.new()
+    v1.push_unix_fd(15)
+    e.push_dict_entry(k1, v1)
+
+    let k2 = TlvEncoder.new()
+    k2.push_unix_fd(16)
+    let v2 = TlvEncoder.new()
+    v2.push_unix_fd(17)
+    e.push_dict_entry(k2, v2)
+
+    let vi2 = TlvEncoder.new()
+    vi2.push_unix_fd(18)
+    let vo = TlvEncoder.new()
+    vo.push_variant("h", vi2)
+    e.push_variant("vh", vo)
+
+    assert e.fds.len() == 9u64
+    assert e.arg_count == 7u32
+    for i in 0..9u64 {
+        assert e.fds[i] == (10 + i.to_i32())
+    }
+
+    let d = TlvDecoder.new(e.buf.view_of().to_vec())
+    let ok = try {
+        let good = next_unix_fd_index(mut d)? == 0u32
+        good = good && d.enter_variant()? == "h"
+        good = good && next_unix_fd_index(mut d)? == 1u32
+
+        let arr = d.enter_array()?
+        good = good && arr.0 == "h" && arr.1 == 2u32
+        good = good && next_unix_fd_index(mut d)? == 2u32
+        good = good && next_unix_fd_index(mut d)? == 3u32
+
+        good = good && d.enter_struct()? == 2u32
+        good = good && d.read_str()? == tricky_str
+        good = good && next_unix_fd_index(mut d)? == 4u32
+
+        d.enter_dict()?
+        good = good && d.read_str()? == "k"
+        good = good && next_unix_fd_index(mut d)? == 5u32
+
+        d.enter_dict()?
+        good = good && next_unix_fd_index(mut d)? == 6u32
+        good = good && next_unix_fd_index(mut d)? == 7u32
+
+        good = good && d.enter_variant()? == "vh"
+        good = good && d.enter_variant()? == "h"
+        good = good && next_unix_fd_index(mut d)? == 8u32
+        good
+    } catch { std.Malformed { .. } => false }
+    assert ok
+    assert d.remaining() == 0u64
+}
+
+test "dbus tlv container merge at outer fd cap emits non-aliasing sentinel" {
+    let e = TlvEncoder.new()
+    for i in 0..15u64 {
+        e.push_unix_fd(1000 + i.to_i32())
+    }
+    let inner = TlvEncoder.new()
+    inner.push_unix_fd(500)
+    inner.push_unix_fd(501)
+    e.push_struct(inner)
+
+    assert e.fds.len() == 16u64
+    assert e.fds[15] == 500
+    assert e.arg_count == 16u32
+
+    let d = TlvDecoder.new(e.buf.view_of().to_vec())
+    let ok = try {
+        for _ in 0..15u64 { d.skip_one()? }
+        let good = d.enter_struct()? == 2u32
+        good = good && next_unix_fd_index(mut d)? == 15u32
+        // Second inner FD would land at slot 16 (past cap): must become the
+        // -1 sentinel rather than aliasing any existing fd 0..15.
+        good = good && next_unix_fd_index(mut d)? == 0xFFFFFFFFu32
+        good
+    } catch { std.Malformed { .. } => false }
+    assert ok
+    assert d.remaining() == 0u64
+
+    // Same across key -> val inside push_dict_entry: key consumes slot 15, val
+    // must not wrap into slot 0.
+    let e2 = TlvEncoder.new()
+    for i in 0..15u64 {
+        e2.push_unix_fd(2000 + i.to_i32())
+    }
+    let dk = TlvEncoder.new()
+    dk.push_unix_fd(600)
+    let dv = TlvEncoder.new()
+    dv.push_unix_fd(601)
+    e2.push_dict_entry(dk, dv)
+    assert e2.fds.len() == 16u64
+    assert e2.fds[15] == 600
+
+    let d2 = TlvDecoder.new(e2.buf.view_of().to_vec())
+    let ok2 = try {
+        for _ in 0..15u64 { d2.skip_one()? }
+        d2.enter_dict()?
+        let ki = next_unix_fd_index(mut d2)?
+        let vi = next_unix_fd_index(mut d2)?
+        ki == 15u32 && vi == 0xFFFFFFFFu32
+    } catch { std.Malformed { .. } => false }
+    assert ok2
+    assert d2.remaining() == 0u64
+}
+
+test "dbus tlv typed readers enforce exact tags without conflating types" {
+    let s_enc = TlvEncoder.new()
+    s_enc.push_str("hello")
+    let sd = TlvDecoder.new(s_enc.buf.view_of().to_vec())
+    assert (try { sd.read_str()? } catch { std.Malformed { .. } => "<malformed>" }) == "hello"
+    assert sd.remaining() == 0u64
+
+    let p_enc = TlvEncoder.new()
+    p_enc.push_path("/org/freedesktop")
+    let pd = TlvDecoder.new(p_enc.buf.view_of().to_vec())
+    assert !(try { let _ = pd.read_str()?; true } catch { std.Malformed { .. } => false })
+
+    let sig_enc = TlvEncoder.new()
+    sig_enc.push_sig("s")
+    let sig_d = TlvDecoder.new(sig_enc.buf.view_of().to_vec())
+    assert !(try { let _ = sig_d.read_str()?; true } catch { std.Malformed { .. } => false })
+
+    let u_enc = TlvEncoder.new()
+    u_enc.push_u32(77u32)
+    let ud = TlvDecoder.new(u_enc.buf.view_of().to_vec())
+    assert (try { ud.read_u32()? } catch { std.Malformed { .. } => 0u32 }) == 77u32
+
+    let i_enc = TlvEncoder.new()
+    i_enc.push_i32(77i32)
+    let id_u32 = TlvDecoder.new(i_enc.buf.view_of().to_vec())
+    assert !(try { let _ = id_u32.read_u32()?; true } catch { std.Malformed { .. } => false })
+    let id_i32 = TlvDecoder.new(i_enc.buf.view_of().to_vec())
+    assert (try { id_i32.read_i32()? } catch { std.Malformed { .. } => 0i32 }) == 77i32
+
+    let neg_enc = TlvEncoder.new()
+    neg_enc.push_i32(-123456i32)
+    let neg_d = TlvDecoder.new(neg_enc.buf.view_of().to_vec())
+    assert (try { neg_d.read_i32()? } catch { std.Malformed { .. } => 0i32 }) == -123456i32
+
+    let fd_wire: Vec<u8> = [TAG_UNIX_FD, 0u8, 0u8, 0u8, 0u8]
+    let fdd = TlvDecoder.new(fd_wire)
+    assert !(try { let _ = fdd.read_u32()?; true } catch { std.Malformed { .. } => false })
+
+    let u32_for_i32 = TlvEncoder.new()
+    u32_for_i32.push_u32(5u32)
+    let u32_for_i32_d = TlvDecoder.new(u32_for_i32.buf.view_of().to_vec())
+    assert !(try { let _ = u32_for_i32_d.read_i32()?; true } catch { std.Malformed { .. } => false })
+
+    let u64_enc = TlvEncoder.new()
+    u64_enc.push_u64(4294967298u64)
+    let u64d = TlvDecoder.new(u64_enc.buf.view_of().to_vec())
+    assert (try { u64d.read_u64()? } catch { std.Malformed { .. } => 0u64 }) == 4294967298u64
+
+    let i64_enc = TlvEncoder.new()
+    i64_enc.push_i64(7i64)
+    let i64d = TlvDecoder.new(i64_enc.buf.view_of().to_vec())
+    assert !(try { let _ = i64d.read_u64()?; true } catch { std.Malformed { .. } => false })
+
+    let u16_enc = TlvEncoder.new()
+    u16_enc.push_u16(1234u16)
+    let u16d = TlvDecoder.new(u16_enc.buf.view_of().to_vec())
+    assert (try { u16d.read_u16()? } catch { std.Malformed { .. } => 0u16 }) == 1234u16
+
+    let i16_enc = TlvEncoder.new()
+    i16_enc.push_i16(1234i16)
+    let i16d = TlvDecoder.new(i16_enc.buf.view_of().to_vec())
+    assert !(try { let _ = i16d.read_u16()?; true } catch { std.Malformed { .. } => false })
+}
