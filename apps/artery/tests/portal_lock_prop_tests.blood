@@ -27,27 +27,29 @@ needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
     rt.display.destroy()
 }
 
-priv fn setup_lock_capture(mut d: artery.runtime_dbus.DbusRuntimeState) -> bool {
+priv fn setup_lock_capture(mut d: artery.runtime_dbus.DbusRuntimeState) -> i32
+needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     d.input_capture.shell_live = true
     let zones: Vec<artery.services.CaptureZone> = [artery.services.CaptureZone {
         width: 1920u32, height: 1080u32, x: 0i32, y: 0i32,
     }]
     let _ = d.input_capture.update_zones(zones)
     if d.input_capture.create_session2("/sess/lock", "org.test.Lock", ":1.13") is .Err(_) {
-        return false
+        return -1i32
     }
     if d.input_capture.start_session(
         "/sess/lock",
         artery.services.IC_SUPPORTED_CAPS,
         artery.services.IC_SUPPORTED_CAPS,
     ) != artery.services.PORTAL_RESPONSE_SUCCESS {
-        return false
+        return -1i32
     }
-    let .Some(caps) = d.input_capture.authorize_eis("/sess/lock") else { return false }
-    let srv = vein.backend.EiServer.new_receiver_in_memory(
+    let .Some(caps) = d.input_capture.authorize_eis("/sess/lock") else { return -1i32 }
+    let .Ok((srv, cfd)) = vein.backend.EiServer.open_receiver_socketpair(
         artery.runtime_dbus.ic_caps_to_ei_caps(caps),
         [],
-    )
+    ) else { return -1i32 }
+    srv.bound_caps = artery.runtime_dbus.ic_caps_to_ei_caps(caps)
     d.ei_receivers.push(artery.runtime_dbus.EiSessionSlot {
         session_path: "/sess/lock",
         server: move srv,
@@ -56,15 +58,20 @@ priv fn setup_lock_capture(mut d: artery.runtime_dbus.DbusRuntimeState) -> bool 
         id: 5u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32,
     }]
     if d.input_capture.set_barriers("/sess/lock", d.input_capture.zone_set, bars.view_of()) is .Err(_) {
-        return false
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        return -1i32
     }
-    d.input_capture.enable_session("/sess/lock") is .Ok(())
+    if d.input_capture.enable_session("/sess/lock") is .Ok(()) {
+        return cfd
+    }
+    -1i32
 }
 
 test "set_portals_locked deactivates and disables active capture, queues signals, and unlocking restores availability" {
-    provide { vein.backend.VeinBackendSys } {
+    provide { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
         let d = artery.runtime_dbus.DbusRuntimeState.new()
-        assert setup_lock_capture(mut d)
+        let cfd = setup_lock_capture(mut d)
+        assert cfd >= 0i32
 
         // RemoteDesktop portal session for availability checks.
         d.rd_portal.shell_live = true
@@ -121,6 +128,9 @@ test "set_portals_locked deactivates and disables active capture, queues signals
         assert !d.rd_portal.locked
         assert !d.input_capture.locked
         assert d.input_capture.enable_session("/sess/lock") is .Ok(())
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        let _ = artery.sys.ArterySys.fd_close(d.ei_receivers[0].server.server_fd)
     }
 }
 
