@@ -10580,167 +10580,6 @@ if (mode === 'scrolling') {
   emit({ type: 'view.removed', id: 91 });
 }
 
-/* --- custom bar widgets ------------------------------------------------
- *
- * A user script named in `widget_extensions` registers a widget through
- * `registerWidget`, and a `bar_widgets` or `bar_items` entry of
- * `{ type: 'custom', name }` places it on the bar. What is checkable from
- * here is the lifecycle the contract states — mount once on first placement,
- * update straight after and again on every status sample, destroy before
- * removal — and that registration refuses the several ways a user script can
- * be wrong, so a bad script cannot take the bar down with it. The feature is
- * being built in parallel; if the shell has not landed it yet every check
- * below fails without throwing, so the rest of the suite still runs.
- * --------------------------------------------------------------------- */
-
-{
-  const sh = globalThis.__shell;
-  const out = sh.outputs.get('DP-1');
-  const reg = sh.registerWidget;
-  const registry = sh.widgetRegistry;
-  const hasApi = typeof reg === 'function' && registry instanceof Map;
-
-  /* Kept in this block's closure, because they have to survive the emit()
-     calls below: the shell holds the descriptor across configs, so every
-     lifecycle call lands in the same counters. */
-  const seen = { mounts: 0, updates: 0, destroys: 0, ctx: null };
-  const descriptor = {
-    mount(el, ctx) { seen.mounts++; seen.ctx = ctx; },
-    update() { seen.updates++; },
-    destroy() { seen.destroys++; },
-  };
-  const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-
-  let registered = false;
-  if (hasApi) {
-    /* Guarded so a throwing registerWidget fails this check rather than the
-       whole run; the rest of the block then fails on its own terms. */
-    try { reg('probe', descriptor); } catch (_) { /* reported below */ }
-    /* Kept, and it is the descriptor that was handed over — mount is the
-       function reference the test will watch. */
-    registered = registry.has('probe')
-      && registry.get('probe')?.mount === descriptor.mount;
-  }
-  check('a valid widget descriptor registers and is kept', registered);
-
-  check('an invalid widget name is rejected',
-    hasApi && throws(() => reg('bad name', descriptor)));
-  check('a descriptor with no mount is rejected',
-    hasApi && throws(() => reg('nomount', { update() {} })));
-  check('a built-in widget name is rejected',
-    hasApi && throws(() => reg('disk', descriptor)));
-  check('a duplicate widget name is rejected',
-    hasApi && throws(() => reg('probe', descriptor)));
-
-  /* Placed from `bar_widgets`: the shell builds the element, mounts the
-     widget once, and updates it straight away. */
-  const placeProbe = () => emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'probe', options: { tag: 'a' } }] });
-  placeProbe();
-  const probeEl = (out.widgetsEls ?? [])[0];
-  check('a custom widget is built on the bar',
-    hasApi && out.widgetsEls?.length === 1 && probeEl !== undefined);
-  check('its element names the widget it stands for',
-    hasApi && probeEl?.dataset.widget === 'custom:probe');
-  check('it is mounted once', hasApi && seen.mounts === 1);
-  check('and updated straight after mounting', hasApi && seen.updates >= 1);
-  check('the context carries the widget name and its options',
-    hasApi && seen.ctx?.name === 'probe' && seen.ctx?.options?.tag === 'a');
-
-  /* The Config reply to every output.layout carries the same two bar lists;
-     an unchanged list must not run renderBars() (twice) again. The one
-     relayout of the Config still updates the mounted widget once. */
-  const updatesBeforeRepeat = seen.updates;
-  const mountsBeforeRepeat = seen.mounts;
-  placeProbe();
-  check('an unchanged bar_widgets list does not re-render the bar',
-    hasApi && seen.updates - updatesBeforeRepeat <= 1
-      && seen.mounts === mountsBeforeRepeat);
-
-  /* Every status sample updates it again, without remounting. */
-  const updatesAfterPlace = seen.updates;
-  const mountsAfterPlace = seen.mounts;
-  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
-    net_rx: 0, net_tx: 0, disk_free: 0, disk_total: 0,
-    mounts: [], volume: -1, mic_volume: -1, muted: false });
-  check('a status sample updates the custom widget, does not remount it',
-    hasApi && seen.updates > updatesAfterPlace
-      && seen.mounts === mountsAfterPlace);
-
-  /* The context's send and exec reach the compositor as ordinary messages. */
-  const beforeMessages = sent.length;
-  seen.ctx?.exec('echo hi');
-  seen.ctx?.send({ type: 'shell.exec', command: 'echo bye' });
-  const sentSince = sent.slice(beforeMessages);
-  check('ctx.exec sends a shell.exec message',
-    hasApi && sentSince.some((m) => m.type === 'shell.exec'
-      && m.command === 'echo hi'));
-  check('ctx.send sends the message it is handed',
-    hasApi && sentSince.some((m) => m.type === 'shell.exec'
-      && m.command === 'echo bye'));
-
-  /* A config that drops the widget removes it, and removal destroys it. */
-  const destroysBefore = seen.destroys;
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, bar_widgets: [] });
-  check('removing the custom widget destroys it',
-    hasApi && seen.destroys > destroysBefore);
-  check('and leaves no widget element behind',
-    hasApi && (out.widgetsEls ?? []).length === 0);
-
-  /* The same widget, placed from a `bar_items` override beside a bare module. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['clock', { type: 'custom', name: 'probe' }] });
-  const itemEls = out.barItemsEls ?? [];
-  check('a custom widget places through bar_items too',
-    hasApi && itemEls.length === 2
-      && itemEls[1]?.dataset.widget === 'custom:probe');
-  check('and is mounted there as well', hasApi && seen.mounts > mountsAfterPlace);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-
-  /* A `custom` entry with no registration behind it builds nothing, says so on
-     the error stream, and does not take the bar down with it. */
-  const realError = console.error;
-  let logged = false;
-  let threw = false;
-  console.error = () => { logged = true; };
-  try {
-    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-      bar_widgets: [{ type: 'custom', name: 'nope' }] });
-  } catch (_) { threw = true; }
-  console.error = realError;
-  check('an unregistered custom widget does not throw', hasApi && !threw);
-  check('it renders nothing',
-    hasApi && ((out.widgetsEls ?? [])[0]?.textContent ?? '') === '');
-  check('and logs the failure', hasApi && logged);
-
-  /* A monitor that goes away takes the widgets mounted on its bar with it:
-     destroy runs for each, as it already does for the wallpaper extension,
-     the film and the calendar in the same removal loop. A widget's own
-     timers and listeners are the widget's to stop, and unplug is the one
-     removal path that never re-visits the element to run them. */
-  const outs = (names) => emit({ type: 'output.layout', outputs: names.map(
-    (name, at) => ({ name, x: at * 1920, y: 0, width: 1920, height: 1080,
-      usable_x: at * 1920, usable_y: 30, usable_width: 1920,
-      usable_height: 1050, scale: 1, transform: 'normal', modes: [],
-      enabled: true })) });
-  outs(['DP-1', 'DP-3']);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'probe' }] });
-  const mountsBeforeUnplug = seen.mounts;
-  const destroysBeforeUnplug = seen.destroys;
-  outs(['DP-1']);
-  check('unplugging a monitor destroys the widget mounted on its bar',
-    hasApi && seen.destroys === destroysBeforeUnplug + 1
-      && seen.mounts === mountsBeforeUnplug);
-  check('and the monitor that stayed keeps its widget mounted',
-    hasApi && (sh.outputs.get('DP-1')?.widgetsEls ?? [])[0]?._custom?.descriptor
-      === sh.widgetRegistry.get('probe'));
-
-  /* Back to the default bar and the one monitor everything after this
-     expects. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-}
-
 /* --- custom wallpaper extensions ---------------------------------------
  *
  * A user script named in `wallpaper_extensions` registers a wallpaper through
@@ -10752,9 +10591,8 @@ if (mode === 'scrolling') {
  * states: apply once when selected, clear before it is taken away or replaced,
  * options passed through untouched, the per-output override, and registration
  * refusing the several ways a user script can be wrong so a bad script cannot
- * take the desktop down with it. Guarded like the widget block: if the shell
- * has not landed the API every check below fails without throwing, so the rest
- * of the suite still runs.
+ * take the desktop down with it. If the shell has not landed the API every
+ * check below fails without throwing, so the rest of the suite still runs.
  * --------------------------------------------------------------------- */
 
 {
@@ -16195,29 +16033,16 @@ if (mode === 'scrolling') {
   }
 }
 
-/* U7: one throwing extension cannot wedge the desktop.
+/* U7: a throwing config pass cannot wedge the desktop.
  *
- * The single 'viewport' listener runs third-party widget code inline on the
- * config path, and the initial-config gate sits at the end of that path: a
- * throw in a widget's mount used to abort the config message before the gate
- * opened, so every later view message queued in pendingViewReplay for ever —
- * the desktop came up with no windows and stayed that way, because the next
- * config threw at the same place. These are the layers that stop that: the
- * extension calls are contained, the dispatch is contained, and the gate opens
- * in a finally however the config's own pass went. */
+ * The single 'viewport' listener runs message dispatch and extension hooks
+ * inline on the config path, and the initial-config gate sits at the end of
+ * that path: a throw there used to abort the config message before the gate
+ * opened, so every later view message queued in pendingViewReplay for ever.
+ * Dispatch and the config gate are contained so a failing pass still leaves
+ * the desktop with its windows. */
 {
   const sh = globalThis.__shell;
-  let quietUpdates = 0;
-  sh.registerWidget('boom', {
-    mount() { throw new Error('boom mount'); },
-    update() { throw new Error('boom update'); },
-    destroy() { throw new Error('boom destroy'); },
-  });
-  sh.registerWidget('quiet', {
-    mount() {},
-    update() { quietUpdates += 1; },
-    destroy() { quietUpdates += 100; },
-  });
 
   /* Back to the state a fresh page starts in: no config has been applied, so
      view messages wait for the one that is coming. */
@@ -16228,41 +16053,15 @@ if (mode === 'scrolling') {
   check('a view arriving before the first config waits for it',
     !sh.views.has(901) && sh.pendingViewReplayForTest.length === 1);
 
-  emit({ type: 'config', layout: mode, bar_widgets: [
-    { type: 'custom', name: 'boom', options: {} },
-    { type: 'custom', name: 'quiet', options: {} },
-  ] });
-  check('a throwing widget mount cannot keep the config gate shut',
+  emit({ type: 'config', layout: mode });
+  check('a config cannot keep the config gate shut',
     sh.initialConfigReadyForTest === true);
   check('and the held window is replayed onto the desktop',
     sh.views.has(901) && sh.pendingViewReplayForTest.length === 0);
-  check('the widget after the throwing one still mounted',
-    quietUpdates >= 1);
-
-  /* The per-tick update: one throw must not take the rest of the list down
-     with it, since the list is drawn on every status sample. */
-  const before = quietUpdates;
-  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
-    net_rx: 0, net_tx: 0, disk_free: 0, disk_total: 0,
-    mounts: [], volume: 0.45, muted: false });
-  check('a throwing update does not stop the widgets after it',
-    quietUpdates > before);
-
-  /* Re-syncing the bar tears the dropped widget down; a throwing destroy is
-     contained the same way, and the sync must complete. */
-  let threw = null;
-  try {
-    emit({ type: 'config', layout: mode, bar_widgets: [
-      { type: 'custom', name: 'quiet', options: {} },
-    ] });
-  } catch (error) {
-    threw = error;
-  }
-  check('a throwing destroy cannot break a re-synced bar', !threw);
 
   /* A malformed message is data, not a script: no `type` to dispatch on is a
      message to drop, not a TypeError to raise into the page. */
-  threw = null;
+  let threw = null;
   try {
     for (const fn of windowListeners.viewport ?? []) fn({ detail: { nope: 1 } });
     for (const fn of windowListeners.viewport ?? []) fn({ detail: null });
