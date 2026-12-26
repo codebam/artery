@@ -109,7 +109,7 @@ test "a_non_object_root_is_rejected" {
 }
 
 test "non_string_type_does_not_reach_dispatch" {
-    let samples: [str; 9] = [
+    let samples: [str; 7] = [
         r#"{"type":5}"#,
         r#"{"type":null}"#,
         r#"{"type":{}}"#,
@@ -117,10 +117,8 @@ test "non_string_type_does_not_reach_dispatch" {
         r#"{"type":[]}"#,
         r#"{"type":{"x":[1,2,3]}}"#,
         r#"{}"#,
-        r#"{"type":"view.close","type":5}"#,
-        r#"{"type":"view.close","type":{}}"#,
     ]
-    for i in 0..9 {
+    for i in 0..7 {
         assert must_parse_err(samples[i]) == .MissingType
     }
 }
@@ -146,11 +144,21 @@ test "nesting_past_the_recursion_limit_is_malformed" {
     assert err is .Malformed { .. }
 }
 
-test "a_repeated_type_is_reported_by_its_last_value" {
-    let e1: ParseError = must_parse_err(r#"{"type":"view.close","type":"view.teleport"}"#)
-    assert e1.context() == "view.teleport"
-    let e2: ParseError = must_parse_err(r#"{"type":5,"type":"view.teleport"}"#)
-    assert e2.context() == "view.teleport"
+test "a_repeated_type_is_rejected_consistently" {
+    let samples: [str; 6] = [
+        r#"{"type":"view.close","type":"view.teleport"}"#,
+        r#"{"type":"view.close","type":5}"#,
+        r#"{"type":5,"type":"view.teleport"}"#,
+        r#"{"type":"view.close","id":1,"id":2}"#,
+        r#"{"type":"view.layout","type":"view.close","id":3,"width":800}"#,
+        r#"{"type":"view.layout","type":"view.layout","id":3,"width":800}"#,
+    ]
+    for i in 0..6 {
+        assert must_parse_err(samples[i]) is .Malformed { .. }
+        assert decode_view_layout(samples[i]) == .None
+        let val: std.json.Value = std.json.Value.parse(samples[i])?
+        assert Request.from_json_value(val) is .Err(_)
+    }
 }
 
 test "every_request_type_is_known" {
@@ -431,7 +439,7 @@ test "view_layout_resolution_and_fast_path" {
     assert parse_str(esc) is .Ok(.ViewLayout(_))
     // Duplicate field rejected.
     assert decode_view_layout(r#"{"type":"view.layout","id":3,"width":800,"width":900}"#) == .None
-    assert must_parse_err(r#"{"type":"view.layout","id":3,"width":800,"width":900}"#) is .BadBody { .. }
+    assert must_parse_err(r#"{"type":"view.layout","id":3,"width":800,"width":900}"#) is .Malformed { .. }
 }
 
 test "wheel_notches_clamping" {
@@ -441,6 +449,73 @@ test "wheel_notches_clamping" {
     assert must_parse(r#"{"type":"input.scroll","dx":-255,"dy":255}"#) == .InputScroll { dx: -255, dy: 255 }
     assert must_parse(r#"{"type":"tray.scroll","id":"a/b","delta":2147483647}"#) == .TrayScroll { id: "a/b", delta: 255, orientation: "" }
     assert must_parse(r#"{"type":"tray.scroll","id":"a/b","delta":-2147483648}"#) == .TrayScroll { id: "a/b", delta: -255, orientation: "" }
+}
+
+test "wheel_notches_reject_fractional_numbers" {
+    let bad: [str; 8] = [
+        r#"{"type":"input.scroll","dx":0.5}"#,
+        r#"{"type":"input.scroll","dx":-0.5}"#,
+        r#"{"type":"input.scroll","dy":0.5}"#,
+        r#"{"type":"input.scroll","dy":-254.75}"#,
+        r#"{"type":"input.scroll","dx":1e-1}"#,
+        r#"{"type":"input.scroll","dx":1e400}"#,
+        r#"{"type":"tray.scroll","id":"a/b","delta":0.5}"#,
+        r#"{"type":"tray.scroll","id":"a/b","delta":-0.25}"#,
+    ]
+    for i in 0..8 {
+        assert must_parse_err(bad[i]) is .BadBody { .. }
+    }
+    // Integral floats / exponent forms and out-of-i64 integers clamp cleanly.
+    assert must_parse(r#"{"type":"input.scroll","dx":1e1,"dy":-2.0}"#) == .InputScroll { dx: 10, dy: -2 }
+    assert must_parse(r#"{"type":"input.scroll","dx":1e3,"dy":-1e3}"#) == .InputScroll { dx: 255, dy: -255 }
+    assert must_parse(r#"{"type":"input.scroll","dx":99999999999999999999999999}"#) == .InputScroll { dx: 255, dy: 0 }
+}
+
+test "request_array_caps_enforced_pre_decode" {
+    // Invalid elements prove length caps reject before element decoding/allocation.
+    let ws_chunk: str = "0,"
+    let overlays: str = "[${repeat_str(ws_chunk, MAX_OVERLAY_RECTS)}0]"
+    let e1: ParseError = must_parse_err("{\"type\":\"shell.overlay\",\"rects\":${overlays}}")
+    match e1 {
+        .BadBody { message, .. } => assert message.contains("rectangles") && message.contains("${MAX_OVERLAY_RECTS}"),
+        _ => assert false,
+    }
+
+    let ws: str = "[${repeat_str(ws_chunk, MAX_WORKSPACES)}0]"
+    match must_parse_err("{\"type\":\"workspace.list\",\"workspaces\":${ws}}") {
+        .BadBody { message, .. } => assert message.contains("more than ${MAX_WORKSPACES} workspaces"),
+        _ => assert false,
+    }
+
+    let g: str = "[${repeat_str(ws_chunk, MAX_GESTURE_CAPTURES)}0]"
+    match must_parse_err("{\"type\":\"gesture.capture\",\"gestures\":${g}}") {
+        .BadBody { message, .. } => assert message.contains("more than ${MAX_GESTURE_CAPTURES} gesture captures"),
+        _ => assert false,
+    }
+
+    let arg_chunk: str = r#""x","#
+    let arg_last: str = r#""x""#
+    let args: str = "[${repeat_str(arg_chunk, MAX_SHELL_COMMAND_ARGS)}${arg_last}]"
+    match must_parse_err("{\"type\":\"shell.command\",\"command\":\"c\",\"args\":${args}}") {
+        .BadBody { message, .. } => assert message.contains("more than ${MAX_SHELL_COMMAND_ARGS} arguments"),
+        _ => assert false,
+    }
+
+    // Direct Request.from_json_value path also checks caps before decoding.
+    let v: std.json.Value = std.json.Value.parse("{\"type\":\"gesture.capture\",\"gestures\":${g}}")?
+    assert Request.from_json_value(v) == .Err("more than ${MAX_GESTURE_CAPTURES} gesture captures")
+
+    // Exact-cap valid arrays still decode.
+    let rect_chunk: str = r#"{"x":0,"y":0,"width":1,"height":1},"#
+    let rect_last: str = r#"{"x":0,"y":0,"width":1,"height":1}"#
+    let rects: str = "[${repeat_str(rect_chunk, MAX_OVERLAY_RECTS - 1)}${rect_last}]"
+    let .ShellOverlay { rects: decoded_rects } = must_parse("{\"type\":\"shell.overlay\",\"rects\":${rects}}") else { assert false; return }
+    assert decoded_rects.len() == MAX_OVERLAY_RECTS
+}
+
+test "request_raw_bytes_decode_handles_escaped_keys_and_whitespace" {
+    assert must_parse("  { \"\\u0074ype\" : \"view.close\" , \"\\u0069d\" : 7 }  ") == .ViewClose { id: 7 }
+    assert must_parse(r#"{"type":"view.close","id":42}"#) == .ViewClose { id: 42 }
 }
 
 test "request_explicit_null_and_caps" {
