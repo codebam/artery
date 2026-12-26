@@ -4786,6 +4786,65 @@ pub fn syncobj_poll_is_pending(rc: i32) -> bool {
     rc == 0i32
 }
 
+priv fn ArteryRuntime.syncobj_point_is_pending(
+    rt: ArteryRuntime,
+    asp: vein.dmabuf.SyncPoint,
+) -> bool needs { vein.backend.VeinBackendSys } {
+    let h = rt.syncobj_find_handle(asp.timeline_id)
+    if h == 0u32 {
+        return false
+    }
+    if rt.drm is .Some(d) {
+        let rc = d.syncobj_wait_poll(h, asp.point)
+        return syncobj_poll_is_pending(rc)
+    }
+    false
+}
+
+priv fn ArteryRuntime.syncobj_ensure_acquire_eventfd(
+    mut rt: ArteryRuntime,
+    surf_id: u64,
+    tl_id: u64,
+    pt: u64,
+) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+    let already_pending = for pi in 0..rt.surface_pending_acquire.len() {
+        let p = rt.surface_pending_acquire[pi]
+        if p.0 == surf_id && p.1 == tl_id && p.2 == pt {
+            break true
+        }
+    } else {
+        false
+    }
+    if !already_pending {
+        rt.surface_pending_acquire.push((surf_id, tl_id, pt))
+    }
+    let has_efd = for ei in 0..rt.syncobj_acquire_eventfds.len() {
+        let e = rt.syncobj_acquire_eventfds[ei]
+        if e.0 == surf_id && e.1 == tl_id && e.2 == pt {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_efd {
+        return
+    }
+    let h = rt.syncobj_find_handle(tl_id)
+    if h != 0u32 {
+        if rt.drm is .Some(d) {
+            let efd = d.syncobj_export_eventfd(h, pt)
+            if efd >= 0i32 {
+                let tok = rt.event_loop.register_fd(efd, vein.loop.MASK_IN) catch { _ => 0u64 }
+                if tok != 0u64 {
+                    rt.syncobj_acquire_eventfds.push((surf_id, tl_id, pt, efd, tok))
+                } else {
+                    vein.VeinSys.wl_close_fd(efd)
+                }
+            }
+        }
+    }
+}
+
 priv fn ArteryRuntime.syncobj_is_referenced(rt: ArteryRuntime, tl_id: u64) -> bool {
     for i in 0..rt.surface_pending_acquire.len() {
         if rt.surface_pending_acquire[i].1 == tl_id { return true }
@@ -4801,6 +4860,15 @@ priv fn ArteryRuntime.syncobj_is_referenced(rt: ArteryRuntime, tl_id: u64) -> bo
     }
     for i in 0..rt.pending_flip_releases.len() {
         if rt.pending_flip_releases[i].2 == tl_id { return true }
+    }
+    for i in 0..rt.fifo_deferred.len() {
+        let dc = rt.fifo_deferred[i]
+        if dc.sync_acq is .Some(asp) {
+            if asp.timeline_id == tl_id { return true }
+        }
+        if dc.sync_rel is .Some(rsp) {
+            if rsp.timeline_id == tl_id { return true }
+        }
     }
     false
 }
@@ -9202,6 +9270,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             selection_touched = true
             rt.configures_dirty = true
             rt.mark_all_outputs_dirty()
+            rt.fifo_deferred.retain { dc => dc.client_id != r.client_id }
             rt.syncobj_on_client_disconnect(r.client_id)
             // Capture disconnecting client's virtual keyboards before `on_client_disconnect`
             // removes them from `virtual_keyboard_clients`.
@@ -9317,7 +9386,6 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                     rt.handlers.session_lock.builtin_drawing = false
                 }
             }
-            rt.fifo_deferred.retain { dc => dc.client_id != r.client_id }
             rt.destroy_cached_dmabuf_client(r.client_id)
             state.needs_render = true
         }
@@ -9679,9 +9747,14 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                         .Some(tns) => now_ns < tns
                         .None => false
                     }
-                    if has_queued || wait_fifo_now || wait_time_now {
+                    let wait_syncobj_now = match sync_acq {
+                        .Some(asp) => rt.syncobj_point_is_pending(asp)
+                        .None => false
+                    }
+                    if has_queued || wait_fifo_now || wait_time_now || wait_syncobj_now {
                         // Double-buffer safe deferral: stage to cached so viewport/alpha_modifier/content_type/
-                        // opaque_region/buffer_scale/color/color_repr/bg_effect/icon only become live on apply.
+                        // opaque_region/buffer_scale/color/color_repr/bg_effect/icon AND dmabuf textures only
+                        // become live once FIFO, commit-timing, and explicit syncobj acquire fences are clear.
                         if rt.compositor.surfaces.remove(r.obj_id) is .Some(surf_c) {
                             surf_c.stage_to_cached()
                             rt.compositor.surfaces.insert(r.obj_id, move surf_c)
@@ -9693,6 +9766,14 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                         if target_ns_opt is .Some(tns) {
                             if now_ns < tns {
                                 new_blockers.push(vein.compositor.BlockerKind.CommitTiming { target_ns: tns })
+                            }
+                        }
+                        if wait_syncobj_now {
+                            if sync_acq is .Some(asp) {
+                                new_blockers.push(vein.compositor.BlockerKind.SyncobjAcquire { timeline_id: asp.timeline_id, point: asp.point })
+                                if !has_queued {
+                                    rt.syncobj_ensure_acquire_eventfd(r.obj_id, asp.timeline_id, asp.point)
+                                }
                             }
                         }
                         if !new_blockers.is_empty() {
@@ -10976,9 +11057,13 @@ priv fn ArteryRuntime.clear_fifo_surface(mut rt: ArteryRuntime, surf_id: u64) ne
     let _ = rt.fifo_pending_wait_barrier.remove(surf_id)
     let _ = rt.fifo_barrier_active.remove(surf_id)
     let keep: Vec<FifoDeferredCommit> = []
+    let dropped_acq_tls: Vec<u64> = []
     for i in 0..rt.fifo_deferred.len() {
         let dc = rt.fifo_deferred[i].clone()
         if dc.surface_id == surf_id {
+            if dc.sync_acq is .Some(asp) {
+                dropped_acq_tls.push(asp.timeline_id)
+            }
             if dc.sync_rel is .Some(rsp) {
                 rt.syncobj_signal_point(rsp.timeline_id, rsp.point)
             } else if dc.buf_id is .Some(bid) {
@@ -10993,6 +11078,9 @@ priv fn ArteryRuntime.clear_fifo_surface(mut rt: ArteryRuntime, surf_id: u64) ne
         }
     }
     rt.fifo_deferred = move keep
+    for di in 0..dropped_acq_tls.len() {
+        rt.syncobj_maybe_destroy(dropped_acq_tls[di])
+    }
 }
 
 priv fn ArteryRuntime.apply_surface_commit_inner(
@@ -11497,28 +11585,45 @@ pub fn ArteryRuntime.release_fifo_barriers_for_outputs(
     if rt.fifo_deferred.is_empty() {
         return
     }
-    // Pop at most one deferred commit per surface whose barrier AND commit-timing deadline are clear.
+    // Pop at most one head deferred commit per surface whose FIFO, commit-timing, and syncobj acquire blockers are clear.
     let to_apply: Vec<FifoDeferredCommit> = []
     let remaining: Vec<FifoDeferredCommit> = []
+    let seen_surfs: Vec<u64> = []
     let popped_surfs: Vec<u64> = []
+    let arm_acquires: Vec<(u64, u64, u64)> = []
     for i in 0..rt.fifo_deferred.len() {
         let dc = rt.fifo_deferred[i].clone()
-        let already = for pi in 0..popped_surfs.len() {
-            if popped_surfs[pi] == dc.surface_id {
+        let already_seen = for si in 0..seen_surfs.len() {
+            if seen_surfs[si] == dc.surface_id {
                 break true
             }
         } else {
             false
         }
+        if already_seen {
+            remaining.push(move dc)
+            continue
+        }
+        seen_surfs.push(dc.surface_id)
         let barrier_clear = !dc.wait_barrier || rt.fifo_barrier_active.get_cloned(dc.surface_id).is_none()
         let time_clear = match dc.target_ns {
             .Some(tns) => now_ns >= tns
             .None => true
         }
-        if !already && barrier_clear && time_clear {
+        let syncobj_timed_out = now_ns > dc.queued_ns && (now_ns - dc.queued_ns) >= vein.compositor.BARRIER_IDLE_INTERVAL_NS
+        let syncobj_pending = match dc.sync_acq {
+            .Some(asp) => !syncobj_timed_out && rt.syncobj_point_is_pending(asp)
+            .None => false
+        }
+        if barrier_clear && time_clear && !syncobj_pending {
             popped_surfs.push(dc.surface_id)
             to_apply.push(move dc)
         } else {
+            if syncobj_pending {
+                if dc.sync_acq is .Some(asp) {
+                    arm_acquires.push((dc.surface_id, asp.timeline_id, asp.point))
+                }
+            }
             remaining.push(move dc)
         }
     }
@@ -11540,6 +11645,29 @@ pub fn ArteryRuntime.release_fifo_barriers_for_outputs(
             dc.set_barrier,
             now_ns
         )
+    }
+    for ai in 0..arm_acquires.len() {
+        let a = arm_acquires[ai]
+        rt.syncobj_ensure_acquire_eventfd(a.0, a.1, a.2)
+    }
+    // Also arm eventfds for any newly-exposed head deferred commit whose syncobj acquire is still pending.
+    let armed_next: Vec<u64> = []
+    for ri in 0..rt.fifo_deferred.len() {
+        let dc = rt.fifo_deferred[ri]
+        let seen_r = for si in 0..armed_next.len() {
+            if armed_next[si] == dc.surface_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if seen_r { continue }
+        armed_next.push(dc.surface_id)
+        if dc.sync_acq is .Some(asp) {
+            if rt.syncobj_point_is_pending(asp) {
+                rt.syncobj_ensure_acquire_eventfd(dc.surface_id, asp.timeline_id, asp.point)
+            }
+        }
     }
     rt.sync_commit_timer(now_ns)
 }
@@ -16157,5 +16285,60 @@ test "match_key_with_evdev_fallback handles Mod4+Shift+digit without misfiring n
         assert ecmd == "explicit-bang"
     } else {
         assert false
+    }
+}
+
+test "syncobj_is_referenced pins timelines in fifo_deferred and preserves FIFO order" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = edge_test_runtime()?
+        let state = artery.state.ArteryState.new(1920, 1080)
+
+        let tl_acq = 9001u64
+        let tl_rel = 9002u64
+        let surf_id = 301u64
+        rt.fifo_deferred.push(FifoDeferredCommit {
+            surface_id: surf_id,
+            client_id: 5u64,
+            buf_id: .None,
+            null_attach: false,
+            sync_acq: .Some(vein.dmabuf.SyncPoint { timeline_id: tl_acq, point: 1u64 }),
+            sync_rel: .Some(vein.dmabuf.SyncPoint { timeline_id: tl_rel, point: 2u64 }),
+            frame_cbs: [],
+            set_barrier: false,
+            wait_barrier: true,
+            target_ns: .None,
+            queued_ns: 1000u64,
+        })
+        rt.fifo_deferred.push(FifoDeferredCommit {
+            surface_id: surf_id,
+            client_id: 5u64,
+            buf_id: .None,
+            null_attach: false,
+            sync_acq: .None,
+            sync_rel: .None,
+            frame_cbs: [],
+            set_barrier: false,
+            wait_barrier: false,
+            target_ns: .None,
+            queued_ns: 1001u64,
+        })
+        assert rt.syncobj_is_referenced(tl_acq)
+        assert rt.syncobj_is_referenced(tl_rel)
+
+        // While head commit's barrier is active, second commit (wait_barrier=false) MUST NOT jump ahead.
+        rt.fifo_barrier_active.insert(surf_id, 1000u64)
+        rt.release_fifo_barriers(mut state, 2000u64, true)
+        assert rt.fifo_deferred.len() == 2u64
+        assert rt.fifo_deferred[0].queued_ns == 1000u64
+        assert rt.fifo_deferred[1].queued_ns == 1001u64
+
+        // Clearing the surface drops deferred commits and releases timeline references.
+        rt.clear_fifo_surface(surf_id)
+        assert rt.fifo_deferred.is_empty()
+        assert !rt.syncobj_is_referenced(tl_acq)
+        assert !rt.syncobj_is_referenced(tl_rel)
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
     }
 }

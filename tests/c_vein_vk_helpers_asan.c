@@ -19,6 +19,8 @@
  *     $(pkg-config --cflags vulkan libdrm gbm) \
  *     tests/c_vein_vk_helpers_asan.c -o /tmp/t_vk_helpers
  */
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -31,6 +33,10 @@
 /* ---------------- minimal Vulkan / GBM stubs ---------------- */
 
 static int g_vk_wait_idle_calls = 0;
+static int g_vk_wait_fences_calls = 0;
+static VkFence g_vk_last_waited_fence = VK_NULL_HANDLE;
+static int g_vk_submit_calls = 0;
+static uint32_t g_vk_last_submit_sig_count = 0;
 static int g_vk_destroy_image_view_calls = 0;
 static int g_vk_destroy_image_calls = 0;
 static int g_vk_free_memory_calls = 0;
@@ -748,9 +754,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue,
 	uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence)
 {
 	(void)queue;
-	(void)submitCount;
-	(void)pSubmits;
 	(void)fence;
+	g_vk_submit_calls++;
+	g_vk_last_submit_sig_count = (submitCount > 0 && pSubmits) ? pSubmits[0].signalSemaphoreCount : 0u;
 	return VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
@@ -797,10 +803,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice device,
 	uint64_t timeout)
 {
 	(void)device;
-	(void)fenceCount;
-	(void)pFences;
 	(void)waitAll;
 	(void)timeout;
+	g_vk_wait_fences_calls++;
+	g_vk_last_waited_fence = (fenceCount > 0 && pFences) ? pFences[0] : VK_NULL_HANDLE;
 	return VK_SUCCESS;
 }
 
@@ -1232,6 +1238,95 @@ static void test_f32_to_f16(void)
 	CHECK((nan_h & 0x03ffu) != 0u);
 }
 
+static void test_scanout_sync_and_target_slot_fence(void)
+{
+	VkCtx *c = &g_vk_ctxs[0];
+	memset(c, 0, sizeof(*c));
+	c->gen = 9u;
+	c->in_use = 1u;
+	c->dev = (VkDevice)(uintptr_t)0x55;
+	c->queue = (VkQueue)(uintptr_t)0x66;
+	c->rp_clear[0] = (VkRenderPass)(uintptr_t)0x77;
+	for (uint32_t i = 0; i < VK_FRAME_SLOTS; i++) {
+		c->frame_cmds[i] = (VkCommandBuffer)(uintptr_t)(0x100u + i);
+		c->frame_fences[i] = (VkFence)(uintptr_t)(0x200u + i);
+		c->frame_desc_pools[i] = (VkDescriptorPool)(uintptr_t)(0x300u + i);
+	}
+	uint64_t ctx_h = vk_mk_h(9u, 0u);
+
+	/* Target 0: offscreen (async nosync keeps frame_pending=1; re-begin waits on last_frame_slot). */
+	VkTargetSlot *t0 = &c->targets[0];
+	memset(t0, 0, sizeof(*t0));
+	t0->gen = 3u;
+	t0->in_use = 1u;
+	t0->width = 640;
+	t0->height = 480;
+	t0->fb = (VkFramebuffer)(uintptr_t)0x400;
+	t0->is_scanout = 0u;
+	t0->dmabuf_fd = -1;
+	t0->has_dmabuf_fd = 0u;
+	uint64_t t0_h = vk_mk_h(3u, 0u);
+
+	g_vk_wait_fences_calls = 0;
+	g_vk_last_waited_fence = VK_NULL_HANDLE;
+	g_vk_submit_calls = 0;
+	CHECK(vein_vk_begin_frame(ctx_h, t0_h, 0.0f, 0.0f, 0.0f, 1.0f) == 0);
+	CHECK(vein_vk_end_frame_nosync(ctx_h, t0_h, -1) == 0);
+	CHECK(g_vk_submit_calls == 1);
+	CHECK(g_vk_wait_fences_calls == 0);
+	CHECK(c->frame_pending[0] == 1u);
+	CHECK(t0->has_last_frame == 1u);
+	CHECK(t0->last_frame_slot == 0u);
+
+	/* Re-beginning on t0 before the 4-slot ring wraps MUST wait on t0's previous slot fence (slot 0). */
+	CHECK(vein_vk_begin_frame(ctx_h, t0_h, 0.0f, 0.0f, 0.0f, 1.0f) == 0);
+	CHECK(g_vk_wait_fences_calls == 1);
+	CHECK(g_vk_last_waited_fence == c->frame_fences[0]);
+	CHECK(c->frame_pending[0] == 0u);
+	CHECK(vein_vk_end_frame_nosync(ctx_h, t0_h, -1) == 0);
+
+	/* Target 1: scanout without ext_sem/dmabuf_fd MUST wait on fence before returning to KMS. */
+	VkTargetSlot *t1 = &c->targets[1];
+	memset(t1, 0, sizeof(*t1));
+	t1->gen = 4u;
+	t1->in_use = 1u;
+	t1->width = 1920;
+	t1->height = 1080;
+	t1->fb = (VkFramebuffer)(uintptr_t)0x401;
+	t1->image = (VkImage)(uintptr_t)0x501;
+	t1->is_scanout = 1u;
+	t1->dmabuf_fd = 0; /* zero-init guard: has_dmabuf_fd==0 must NOT close or ioctl fd 0 */
+	t1->has_dmabuf_fd = 0u;
+	uint64_t t1_h = vk_mk_h(4u, 1u);
+
+	g_vk_wait_fences_calls = 0;
+	g_vk_last_waited_fence = VK_NULL_HANDLE;
+	CHECK(vein_vk_begin_frame(ctx_h, t1_h, 0.0f, 0.0f, 0.0f, 1.0f) == 0);
+	CHECK(vein_vk_end_frame_nosync(ctx_h, t1_h, -1) == 0);
+	CHECK(g_vk_wait_fences_calls == 1);
+	CHECK(g_vk_last_waited_fence == c->frame_fences[2]);
+	CHECK(c->frame_pending[2] == 0u);
+
+	/* vk_free_target_slot with has_dmabuf_fd==0 and dmabuf_fd==0 must leave stdin open. */
+	vk_free_target_slot(c, t1);
+	CHECK(t1->in_use == 0u);
+	CHECK(t1->dmabuf_fd == -1);
+	CHECK(fcntl(0, F_GETFD) >= 0 || errno != EBADF);
+
+	/* vk_free_target_slot with has_dmabuf_fd==1 closes its dup'd fd cleanly. */
+	int pfd[2] = { -1, -1 };
+	CHECK(pipe(pfd) == 0);
+	memset(t1, 0, sizeof(*t1));
+	t1->in_use = 1u;
+	t1->dmabuf_fd = pfd[0];
+	t1->has_dmabuf_fd = 1u;
+	vk_free_target_slot(c, t1);
+	CHECK(fcntl(pfd[0], F_GETFD) == -1);
+	close(pfd[1]);
+
+	memset(c, 0, sizeof(*c));
+}
+
 int main(void)
 {
 	test_fourcc_to_vk();
@@ -1240,6 +1335,7 @@ int main(void)
 	test_fmt_to_target_idx();
 	test_stale_handles();
 	test_f32_to_f16();
+	test_scanout_sync_and_target_slot_fence();
 
 	if (g_failures != 0) {
 		fprintf(stderr, "FAILED: %d/%d checks failed\n", g_failures, g_checks);

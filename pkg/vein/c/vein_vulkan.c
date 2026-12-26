@@ -1,15 +1,19 @@
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "vein_vulkan.h"
 #include "vein_vulkan_spv.h"
 
 #include <drm_fourcc.h>
 #include <fcntl.h>
 #include <gbm.h>
+#include <linux/dma-buf.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
@@ -50,6 +54,7 @@ typedef struct {
     VkImageView capture_view;
     VkFramebuffer fb;
     struct gbm_bo *gbm_bo;
+    int32_t dmabuf_fd;
     int32_t width;
     int32_t height;
     int32_t cap_w;
@@ -58,10 +63,13 @@ typedef struct {
     VkImageLayout current_layout;
     uint32_t fourcc;
     uint32_t gen;
+    uint32_t last_frame_slot;
     uint8_t in_use;
     uint8_t pending_destroy;
     uint8_t fmt_idx;
     uint8_t is_scanout;
+    uint8_t has_dmabuf_fd;
+    uint8_t has_last_frame;
 } VkTargetSlot;
 
 typedef struct {
@@ -95,6 +103,7 @@ typedef struct {
     VkFence oneshot_fence;
     VkCommandBuffer frame_cmds[VK_FRAME_SLOTS];
     VkFence frame_fences[VK_FRAME_SLOTS];
+    VkSemaphore frame_sync_sems[VK_FRAME_SLOTS];
     VkDescriptorPool frame_desc_pools[VK_FRAME_SLOTS];
     uint8_t frame_desc_dirty[VK_FRAME_SLOTS];
     uint8_t frame_pending[VK_FRAME_SLOTS];
@@ -905,6 +914,10 @@ static void vein_vk_destroy_ctx(VkCtx *c) {
             vkDestroyDescriptorPool(c->dev, c->frame_desc_pools[i], NULL);
             c->frame_desc_pools[i] = VK_NULL_HANDLE;
         }
+        if (c->frame_sync_sems[i]) {
+            vkDestroySemaphore(c->dev, c->frame_sync_sems[i], NULL);
+            c->frame_sync_sems[i] = VK_NULL_HANDLE;
+        }
         if (c->frame_fences[i]) {
             vkDestroyFence(c->dev, c->frame_fences[i], NULL);
             c->frame_fences[i] = VK_NULL_HANDLE;
@@ -927,6 +940,25 @@ static void vein_vk_destroy_ctx(VkCtx *c) {
     c->gbm_drm_fd = -1;
     c->gbm_drm_rdev = 0u;
     c->in_use = 0;
+}
+
+static VkSemaphore vk_create_sync_fd_semaphore(VkCtx *c) {
+    if (!c || !c->dev || !c->has_ext_sem || !c->p_vkGetSemaphoreFdKHR) {
+        return VK_NULL_HANDLE;
+    }
+    VkExportSemaphoreCreateInfo esci;
+    memset(&esci, 0, sizeof(esci));
+    esci.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+    esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    VkSemaphoreCreateInfo sci;
+    memset(&sci, 0, sizeof(sci));
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    sci.pNext = &esci;
+    VkSemaphore sem = VK_NULL_HANDLE;
+    if (vkCreateSemaphore(c->dev, &sci, NULL, &sem) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    return sem;
 }
 
 uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
@@ -1186,6 +1218,7 @@ uint64_t vein_vk_create(uint64_t drm_dev_t, int32_t prefer_software) {
             vein_vk_destroy_ctx(c);
             return 0u;
         }
+        c->frame_sync_sems[i] = vk_create_sync_fd_semaphore(c);
         c->frame_desc_dirty[i] = 0;
         c->frame_pending[i] = 0;
     }
@@ -1262,6 +1295,13 @@ static void vk_free_target_slot(VkCtx *c, VkTargetSlot *t) {
         if (t->mem) vkFreeMemory(c->dev, t->mem, NULL);
     }
     if (t->gbm_bo) { gbm_bo_destroy(t->gbm_bo); t->gbm_bo = NULL; }
+    if (t->has_dmabuf_fd && t->dmabuf_fd >= 0) {
+        close(t->dmabuf_fd);
+    }
+    t->dmabuf_fd = -1;
+    t->has_dmabuf_fd = 0;
+    t->has_last_frame = 0;
+    t->last_frame_slot = 0;
     t->image = VK_NULL_HANDLE;
     t->mem = VK_NULL_HANDLE;
     t->view = VK_NULL_HANDLE;
@@ -1421,6 +1461,10 @@ uint64_t vein_vk_create_target(uint64_t ctx_id, int32_t width, int32_t height, u
     uint32_t old_gen = t->gen;
     memset(t, 0, sizeof(*t));
     t->gen = old_gen;
+    t->dmabuf_fd = -1;
+    t->has_dmabuf_fd = 0u;
+    t->has_last_frame = 0u;
+    t->last_frame_slot = 0u;
     t->width = width;
     t->height = height;
     t->cap_w = (int32_t)cap_w64;
@@ -1834,6 +1878,7 @@ uint64_t vein_vk_create_scanout_target(
         return 0u;
     }
 
+    int sync_dmabuf_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
     VkTargetSlot *t = &c->targets[idx];
     uint32_t old_gen = t->gen;
     memset(t, 0, sizeof(*t));
@@ -1845,6 +1890,10 @@ uint64_t vein_vk_create_scanout_target(
     t->capture_view = cap_view;
     t->fb = fb;
     t->gbm_bo = bo;
+    t->dmabuf_fd = sync_dmabuf_fd;
+    t->has_dmabuf_fd = (sync_dmabuf_fd >= 0) ? 1u : 0u;
+    t->has_last_frame = 0u;
+    t->last_frame_slot = 0u;
     t->width = width;
     t->height = height;
     t->cap_w = cap_w;
@@ -2808,6 +2857,13 @@ int32_t vein_vk_begin_frame(uint64_t ctx_id, uint64_t target_id, float r, float 
     t = get_target(c, target_id);
     if (!t) return -1;
 
+    if (t->has_last_frame && t->last_frame_slot < VK_FRAME_SLOTS) {
+        uint32_t prev_s = t->last_frame_slot;
+        if (c->frame_pending[prev_s] && c->frame_fences[prev_s]) {
+            vkWaitForFences(c->dev, 1, &c->frame_fences[prev_s], VK_TRUE, UINT64_MAX);
+            c->frame_pending[prev_s] = 0;
+        }
+    }
     uint32_t s = c->frame_cursor;
     c->frame_cursor = (s + 1u) % VK_FRAME_SLOTS;
     if (c->frame_pending[s] && c->frame_fences[s]) {
@@ -3207,6 +3263,11 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
         }
     }
 
+    int want_scanout_sync = (async_nosync && wait_sem == VK_NULL_HANDLE && sig_sem == VK_NULL_HANDLE &&
+                             t && t->is_scanout && t->has_dmabuf_fd && t->dmabuf_fd >= 0 &&
+                             c->frame_sync_sems[s] != VK_NULL_HANDLE && c->p_vkGetSemaphoreFdKHR != NULL);
+    VkSemaphore scanout_sem = want_scanout_sync ? c->frame_sync_sems[s] : VK_NULL_HANDLE;
+
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     vkResetFences(c->dev, 1, &fence);
     VkSubmitInfo si;
@@ -3222,11 +3283,57 @@ static int32_t vein_vk_end_frame_impl(uint64_t ctx_id, uint64_t target_id, int32
     if (sig_sem) {
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &sig_sem;
+    } else if (scanout_sem) {
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &scanout_sem;
     }
 
     int rc = (vkQueueSubmit(c->queue, 1, &si, fence) == VK_SUCCESS) ? 0 : -1;
     if (async_nosync && wait_sem == VK_NULL_HANDLE && sig_sem == VK_NULL_HANDLE) {
         if (rc == 0) {
+            if (t) {
+                t->last_frame_slot = s;
+                t->has_last_frame = 1u;
+            }
+            if (t && t->is_scanout) {
+                int synced_dmabuf = 0;
+                if (scanout_sem) {
+                    VkSemaphoreGetFdInfoKHR gfi;
+                    memset(&gfi, 0, sizeof(gfi));
+                    gfi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+                    gfi.semaphore = scanout_sem;
+                    gfi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+                    int sync_fd = -1;
+                    if (c->p_vkGetSemaphoreFdKHR(c->dev, &gfi, &sync_fd) == VK_SUCCESS && sync_fd >= 0) {
+#ifdef DMA_BUF_IOCTL_IMPORT_SYNC_FILE
+                        struct dma_buf_import_sync_file imp_sync;
+                        memset(&imp_sync, 0, sizeof(imp_sync));
+                        imp_sync.flags = DMA_BUF_SYNC_WRITE;
+                        imp_sync.fd = sync_fd;
+                        if (ioctl(t->dmabuf_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &imp_sync) == 0) {
+                            synced_dmabuf = 1;
+                        }
+#endif
+                        close(sync_fd);
+                    } else {
+                        if (sync_fd >= 0) close(sync_fd);
+                        // Export failed after submit signaled scanout_sem: wait and replace semaphore
+                        // so the slot semaphore is never reused in a signaled state.
+                        vkWaitForFences(c->dev, 1, &fence, VK_TRUE, UINT64_MAX);
+                        vkDestroySemaphore(c->dev, scanout_sem, NULL);
+                        c->frame_sync_sems[s] = vk_create_sync_fd_semaphore(c);
+                        return 0;
+                    }
+                }
+                if (synced_dmabuf) {
+                    c->frame_pending[s] = 1;
+                } else {
+                    // Could not attach explicit kernel dma_resv fence to scanout BO: wait for GPU
+                    // completion so KMS never scans out a half-rendered framebuffer.
+                    vkWaitForFences(c->dev, 1, &fence, VK_TRUE, UINT64_MAX);
+                }
+                return 0;
+            }
             c->frame_pending[s] = 1;
         }
         return rc;
