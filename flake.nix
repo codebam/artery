@@ -223,16 +223,20 @@
         ];
 
         # Pure-data assets shared by packaged backends.
+        # data/shell/shell.md is developer documentation, not runtime UI:
+        # exclude it from the installed share/viewport/shell/ tree.
         viewportAssets = pkgs.lib.fileset.toSource {
           root = ./.;
-          fileset = pkgs.lib.fileset.unions [
-            ./data/shell
-            ./data/portal-share/xdg-desktop-portal/portals/viewport.portal
-            ./data/systemd/user/viewport-session.target
-            ./data/fallback.html
-            ./data/config.example.json
-            ./docs/viewport.1
-          ];
+          fileset = pkgs.lib.fileset.difference
+            (pkgs.lib.fileset.unions [
+              ./data/shell
+              ./data/portal-share/xdg-desktop-portal/portals/viewport.portal
+              ./data/systemd/user/viewport-session.target
+              ./data/fallback.html
+              ./data/config.example.json
+              ./docs/viewport.1
+            ])
+            ./data/shell/shell.md;
         };
 
         workspaceVersion = "0.13.0";
