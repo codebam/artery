@@ -1482,27 +1482,40 @@ pub fn set_dark(mut rt: artery.runtime.ArteryRuntime, dark: bool) needs { artery
     }
 }
 
-/// Poll config watcher (`--watch-config`) and propagate live `dark_mode` changes to the portal.
+/// Unified `--watch-config` live reload: drains `state.config_watch` inotify once, debounces
+/// write bursts, and applies D-Bus `dark_mode` updates and window-rule re-evaluation from the
+/// same config snapshot. Load/parse errors are logged and leave live state untouched.
 pub fn poll_config_watch(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
+    now_ms: u64,
 ) needs { artery.sys.ArterySys, artery_dbus.ArteryDbusSys, std.sys.Fs } {
-    if !state.config_watch.poll_changed() {
-        return
+    if state.config_watch.poll_changed() {
+        rt.lc.config_watch_pending_ms = .Some(now_ms + 100u64)
     }
-    let path = match state.config_watch.path {
-        .Some(p) => p.clone()
-        .None => return
-    }
-    let loaded = artery.config.load_config_file(path)
-    if loaded is .Ok(.Some(cfg)) {
-        let prev_dark = state.config.dark_mode
-        artery.apply.config.apply_config(mut state, cfg)
-        if cfg.dark_mode is .Some(d) {
-            if prev_dark is .Some(pd) && pd == d {
-                // unchanged
-            } else {
-                set_dark(mut rt, d)
+    if rt.lc.config_watch_pending_ms is .Some(deadline) {
+        if now_ms >= deadline {
+            rt.lc.config_watch_pending_ms = .None
+            if state.config_watch.path is .Some(p) {
+                match artery.config.load_config_file(p) {
+                    .Ok(.Some(cfg)) => {
+                        let prev_dark = state.config.dark_mode
+                        artery.apply.config.apply_config(mut state, cfg)
+                        if cfg.dark_mode is .Some(d) {
+                            if prev_dark is .Some(pd) && pd == d {
+                                // unchanged
+                            } else {
+                                set_dark(mut rt, d)
+                            }
+                        }
+                        artery.runtime_lock_clip.reapply_window_rules(mut rt.lc, mut state, now_ms)
+                        artery.sys.log_err("config reloaded from $p")
+                    }
+                    .Ok(.None) => {}
+                    .Err(e) => {
+                        artery.sys.log_err("config live reload failed: $e")
+                    }
+                }
             }
         }
     }
@@ -7217,4 +7230,85 @@ test "read_clipboard_serial rejects malformed serials instead of defaulting to z
     let empty = artery_dbus.TlvEncoder.new()
     let ed = artery_dbus.TlvDecoder.new(empty.buf.view_of().to_vec())
     assert read_clipboard_serial(mut ed) is .None
+}
+
+test "unified config watch reloads dark_mode and window rules from one drain and survives bad config" {
+    provide { std.sys.SystemFs, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let display = vein.wl.Display.create()?
+        let comp = vein.compositor.CompositorState.new(0u64)
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let out = vein.desktop.Output.new(
+            1u64, "DP-1", "Artery", "Watch Test Output", "0001",
+            508i32, 286i32, 1920i32, 1080i32, 60000i32
+        )
+        space.add_output(move out)
+        let rt = artery.runtime.ArteryRuntime {
+            display,
+            socket_name: "wayland-config-watch-test",
+            space,
+            compositor: comp,
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+            fb_width: 1920u32,
+            fb_height: 1080u32,
+        }
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        let vid = state.views.insert(42u64, false, .None)
+        assert vid != 0u32
+        state.views.items[0].app_id = "foot"
+
+        let uniq = artery.sys.ArterySys.monotonic_ns()
+        let path = "/tmp/artery-config-watch-$uniq.json"
+        let initial_text = "{\"dark_mode\":false,\"rules\":[{\"app_id\":\"foot\",\"blur\":false,\"opacity\":1.0}]}"
+        let initial_bytes = std.bytes.of_str(initial_text)
+        {
+            let fd0 = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move fd0)
+            std.sys.Fs.write_all(fd0, initial_bytes.view_of())?
+        }
+        assert state.config_watch.watch(path)
+        state.config.dark_mode = .Some(false)
+
+        // First live update: dark_mode and blur toggle on together from one drain.
+        let next_text = "{\"dark_mode\":true,\"rules\":[{\"app_id\":\"foot\",\"blur\":true,\"opacity\":0.5}]}"
+        let next_bytes = std.bytes.of_str(next_text)
+        {
+            let fd1 = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move fd1)
+            std.sys.Fs.write_all(fd1, next_bytes.view_of())?
+        }
+
+        poll_config_watch(mut rt, mut state, 1000u64)
+        // Debounced: not applied before deadline.
+        assert (rt.lc.config_watch_pending_ms ?? 0u64) == 1100u64
+        assert state.views.items[0].rule_blur == false
+        poll_config_watch(mut rt, mut state, 1050u64)
+        assert state.views.items[0].rule_blur == false
+        poll_config_watch(mut rt, mut state, 1101u64)
+        assert state.config.dark_mode == .Some(true)
+        assert state.views.items[0].rule_blur
+        assert state.views.items[0].rule_opacity > 0.49 && state.views.items[0].rule_opacity < 0.51
+        assert rt.lc.config_watch_pending_ms is .None
+        assert state.needs_render
+
+        // Malformed (non-UTF-8) live reload: logged and ignored without clobbering state.
+        let bad_bytes: Vec<u8> = [0xffu8, 0xfeu8, 0xfd]
+        {
+            let fd2 = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move fd2)
+            std.sys.Fs.write_all(fd2, bad_bytes.view_of())?
+        }
+        poll_config_watch(mut rt, mut state, 2000u64)
+        assert (rt.lc.config_watch_pending_ms ?? 0u64) == 2100u64
+        poll_config_watch(mut rt, mut state, 2200u64)
+        assert state.config.dark_mode == .Some(true)
+        assert state.views.items[0].rule_blur
+        assert rt.lc.config_watch_pending_ms is .None
+
+        state.config_watch.close()
+        std.sys.Fs.remove(path)?
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
 }
