@@ -126,6 +126,7 @@ pub struct XdgPositionerRecord {
     pub state: vein.desktop.PositionerState
 }
 
+@derive(Copy)
 pub struct XdgPopupRecord {
     pub obj_id: u64
     pub client_id: u64
@@ -240,8 +241,8 @@ pub struct XdgShellState {
     pub decorations: Vec<XdgDecorationRecord>
     pub kde_decorations: Vec<KdeDecorationRecord>
     pub icons: Vec<ToplevelIconRecord>
-    pub pending_move_requests: Vec<(u64, u32)>
-    pub pending_resize_requests: Vec<(u64, u32, u32)>
+    pub pending_move_requests: Vec<(u64, u32, u64)>
+    pub pending_resize_requests: Vec<(u64, u32, u32, u64)>
     pub pending_window_menu_requests: Vec<PendingWindowMenu>
     pub pending_parent_changes: Vec<PendingParentChange>
     pub pending_modal_changes: Vec<PendingModalChange>
@@ -390,15 +391,9 @@ priv fn XdgShellState.prune_expired_tokens(mut s: XdgShellState, now_ms: u64) {
 }
 
 priv fn XdgShellState.enforce_token_cap(mut s: XdgShellState) {
-    if s.tokens.len() <= MAX_ACTIVATION_TOKENS {
-        return
+    while s.tokens.len() > MAX_ACTIVATION_TOKENS {
+        let _ = s.tokens.try_remove(0u64)
     }
-    let drop_n = s.tokens.len() - MAX_ACTIVATION_TOKENS
-    let kept: Vec<ActivationTokenRecord> = []
-    for i in drop_n..s.tokens.len() {
-        kept.push(s.tokens[i].clone())
-    }
-    s.tokens = kept
 }
 
 priv fn XdgShellState.token_string_in_use(s: XdgShellState, candidate: str) -> bool {
@@ -1055,6 +1050,33 @@ pub fn XdgShellState.surface_committed_fullscreen(s: XdgShellState, surface_id: 
     false
 }
 
+priv fn serial_is_older_u32(a: u32, b: u32) -> bool {
+    if a == b { return false }
+    let fwd = if b > a { b - a } else { (0xFFFFFFFFu32 - a) + b + 1u32 }
+    fwd < 0x80000000u32
+}
+
+priv fn window_index_by_id(space: vein.desktop.Space, wid: u64) -> Option<u64> {
+    for i in 0..space.windows.len() {
+        if space.windows[i].id == wid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn valid_xdg_resize_edges(edges: u32) -> bool {
+    edges == vein.proto.ENUM_XDG_TOPLEVEL_RESIZE_EDGE_NONE
+        || edges == vein.proto.ENUM_XDG_TOPLEVEL_RESIZE_EDGE_TOP
+        || edges == vein.proto.ENUM_XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM
+        || edges == vein.proto.ENUM_XDG_TOPLEVEL_RESIZE_EDGE_LEFT
+        || edges == vein.proto.ENUM_XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT
+        || edges == vein.proto.ENUM_XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT
+        || edges == vein.proto.ENUM_XDG_TOPLEVEL_RESIZE_EDGE_RIGHT
+        || edges == vein.proto.ENUM_XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT
+        || edges == vein.proto.ENUM_XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT
+}
+
 priv fn obj_client_compatible(recorded_client: u64, obj_id: u64, expected_client: u64) -> bool needs { vein.VeinSys } {
     if expected_client == 0u64 {
         return true
@@ -1270,8 +1292,8 @@ priv fn XdgShellState.handle_obj_destroy(
             break
         }
     }
-    if tok_drop_idx is .Some(_) {
-        s.tokens.retain { t => t.obj_id != obj_id }
+    if tok_drop_idx is .Some(idx) {
+        let _ = s.tokens.try_remove(idx)
     }
 
     let export_handles: Vec<str> = []
@@ -1318,16 +1340,20 @@ priv fn XdgShellState.handle_obj_destroy(
     s.kde_decorations.retain { d => d.obj_id != obj_id }
 
     let dead_pop_xdg: u64 = 0u64
-    let had_pop = for i in 0..s.popups.len() {
+    let dead_pop_pid: u64 = 0u64
+    let found_pop = for i in 0..s.popups.len() {
         if s.popups[i].obj_id == obj_id {
             dead_pop_xdg = s.popups[i].xdg_surface_id
-            space.popups.remove(s.popups[i].popup_id)
+            dead_pop_pid = s.popups[i].popup_id
             break true
         }
     } else {
         false
     }
-    if had_pop {
+    if found_pop && s.popup_has_live_children(obj_id, dead_pop_xdg) {
+        s.post_protocol_error(obj_id, vein.proto.ENUM_XDG_WM_BASE_ERROR_NOT_THE_TOPMOST_POPUP, "popup destroy before child popups")
+    } else if found_pop {
+        space.popups.remove(dead_pop_pid)
         s.popups.retain { p => p.obj_id != obj_id }
         s.pending_popup_grabs.retain { pid => pid != obj_id }
         for si in 0..s.surfaces.len() {
@@ -1366,6 +1392,18 @@ priv fn XdgShellState.handle_obj_destroy(
     }
 
     s.surfaces.retain { sf => sf.obj_id != obj_id }
+}
+
+priv fn XdgShellState.popup_has_live_children(s: XdgShellState, popup_obj: u64, popup_xdg_sid: u64) -> bool {
+    if popup_xdg_sid == 0u64 {
+        return false
+    }
+    for p in s.popups {
+        if p.obj_id != popup_obj && p.parent_xdg_surface_id == popup_xdg_sid {
+            return true
+        }
+    }
+    false
 }
 
 priv fn XdgShellState.surface_has_any_role(s: XdgShellState, xdg_surf_idx: u64) -> bool {
@@ -1441,7 +1479,7 @@ pub fn XdgShellState.handle_event(
         } else if r.opcode == vein.proto.REQ_XDG_WM_BASE_GET_XDG_SURFACE {
             let surf_id = r.args[1].obj_id
             if surf_id == 0u64 || !obj_client_compatible(0u64, surf_id, r.client_id) {
-                vein.wl.post_error(
+                s.post_protocol_error(
                     r.obj_id,
                     vein.proto.ENUM_XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE,
                     "wl_surface does not belong to requesting client",
@@ -1450,7 +1488,7 @@ pub fn XdgShellState.handle_event(
             }
             for sf in s.surfaces {
                 if sf.surface_id == surf_id {
-                    vein.wl.post_error(
+                    s.post_protocol_error(
                         r.obj_id,
                         vein.proto.ENUM_XDG_WM_BASE_ERROR_ROLE,
                         "wl_surface already has an xdg_surface",
@@ -1461,7 +1499,7 @@ pub fn XdgShellState.handle_event(
             for lm in space.layer_maps {
                 for ls in lm.layers {
                     if ls.surface_id == surf_id {
-                        vein.wl.post_error(
+                        s.post_protocol_error(
                             r.obj_id,
                             vein.proto.ENUM_XDG_WM_BASE_ERROR_ROLE,
                             "wl_surface already has a layer_surface role",
@@ -1496,13 +1534,7 @@ pub fn XdgShellState.handle_event(
             }
             if matched is .Some(idx) {
                 let p_client = s.pending_pings[idx].client_id
-                let keep_pings: Vec<PendingPing> = []
-                for pi in 0..s.pending_pings.len() {
-                    if pi != idx {
-                        keep_pings.push(s.pending_pings[pi])
-                    }
-                }
-                s.pending_pings = keep_pings
+                let _ = s.pending_pings.try_remove(idx)
                 s.last_pong_serial = serial
                 let cid = if r.client_id != 0u64 { r.client_id } else { p_client }
                 s.acked_pong_clients.push(cid)
@@ -1673,11 +1705,42 @@ pub fn XdgShellState.handle_event(
                     }
                     let parent_xdg = r.args[1].obj_id
                     let pos_id = r.args[2].obj_id
+                    let pos_found = false
+                    let pos_owned = false
                     let pos_state = vein.desktop.PositionerState.new()
                     for p in s.positioners {
                         if p.obj_id == pos_id {
+                            pos_found = true
+                            pos_owned = obj_client_compatible(p.client_id, pos_id, r.client_id)
                             pos_state = p.state
                             break
+                        }
+                    }
+                    if !pos_found || !pos_owned {
+                        s.post_protocol_error(
+                            r.obj_id,
+                            vein.proto.ENUM_XDG_WM_BASE_ERROR_INVALID_POSITIONER,
+                            "popup positioner is missing or belongs to another client",
+                        )
+                        return true
+                    }
+                    if parent_xdg != 0u64 {
+                        let parent_found = false
+                        let parent_owned = false
+                        for sf in s.surfaces {
+                            if sf.obj_id == parent_xdg {
+                                parent_found = true
+                                parent_owned = sf.client_id == r.client_id || obj_client_compatible(sf.client_id, parent_xdg, r.client_id)
+                                break
+                            }
+                        }
+                        if parent_xdg == r.obj_id || !parent_found || !parent_owned {
+                            s.post_protocol_error(
+                                r.obj_id,
+                                vein.proto.ENUM_XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,
+                                "popup parent is missing or belongs to another client",
+                            )
+                            return true
                         }
                     }
                     let pid = r.new_obj_id
@@ -1741,10 +1804,18 @@ pub fn XdgShellState.handle_event(
                     }
                 } else if r.opcode == vein.proto.REQ_XDG_SURFACE_ACK_CONFIGURE {
                     let serial = r.args[0].u
+                    if !s.surfaces[i].has_role {
+                        s.post_protocol_error(
+                            r.obj_id,
+                            vein.proto.ENUM_XDG_SURFACE_ERROR_NOT_CONSTRUCTED,
+                            "ack_configure before role object is constructed",
+                        )
+                        return true
+                    }
                     let valid = serial != 0u32
                         && (serial == s.surfaces[i].pending_serial || s.surfaces[i].sent_serials.contains(serial))
                     if !valid {
-                        vein.wl.post_error(
+                        s.post_protocol_error(
                             r.obj_id,
                             vein.proto.ENUM_XDG_SURFACE_ERROR_INVALID_SERIAL,
                             "ack_configure serial was never sent",
@@ -1756,8 +1827,11 @@ pub fn XdgShellState.handle_event(
                         if s.surfaces[i].sent_serial_fullscreen[k].0 == serial {
                             s.surfaces[i].acked_fullscreen = s.surfaces[i].sent_serial_fullscreen[k].1
                             s.surfaces[i].has_acked_fullscreen = true
+                            break
                         }
                     }
+                    s.surfaces[i].sent_serials.retain { v => !serial_is_older_u32(v, serial) }
+                    s.surfaces[i].sent_serial_fullscreen.retain { pair => !serial_is_older_u32(pair.0, serial) }
                 } else if r.opcode == vein.proto.REQ_XDG_SURFACE_DESTROY {
                     let role_obj = s.surfaces[i].role_obj_id
                     let has_live_role = false
@@ -1812,16 +1886,16 @@ pub fn XdgShellState.handle_event(
                 let xdg_sid = s.toplevels[i].xdg_surface_id
                 if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_TITLE {
                     let t = ev.arg_str(0u64)
-                    s.toplevels[i].title = t.clone()
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid { space.windows[w].title = t.clone() }
+                    if window_index_by_id(space, wid) is .Some(wi) {
+                        space.windows[wi].title = t.clone()
                     }
+                    s.toplevels[i].title = t
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_APP_ID {
                     let a = ev.arg_str(0u64)
-                    s.toplevels[i].app_id = a.clone()
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid { space.windows[w].app_id = a.clone() }
+                    if window_index_by_id(space, wid) is .Some(wi) {
+                        space.windows[wi].app_id = a.clone()
                     }
+                    s.toplevels[i].app_id = a
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_PARENT {
                     let parent_tl = r.args[0].obj_id
                     if parent_tl == r.obj_id || s.toplevels[i].client_id != r.client_id {
@@ -1865,11 +1939,8 @@ pub fn XdgShellState.handle_event(
                     s.toplevels[i].parent_toplevel_id = parent_tl
                     s.toplevels[i].parent_surface_id = new_parent_surf
                     s.toplevels[i].parent_is_foreign = false
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid {
-                            space.windows[w].parent_id = new_parent_wid
-                            break
-                        }
+                    if window_index_by_id(space, wid) is .Some(wi) {
+                        space.windows[wi].parent_id = new_parent_wid
                     }
                     if new_parent_surf != old_parent_surf {
                         s.pending_parent_changes.push(PendingParentChange {
@@ -1888,10 +1959,19 @@ pub fn XdgShellState.handle_event(
                     })
                     cap_vec(mut s.pending_window_menu_requests, MAX_PENDING_EVENTS)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_MOVE {
-                    s.pending_move_requests.push((wid, r.args[1].u))
+                    s.pending_move_requests.push((wid, r.args[1].u, r.args[0].obj_id))
                     cap_vec(mut s.pending_move_requests, MAX_PENDING_EVENTS)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_RESIZE {
-                    s.pending_resize_requests.push((wid, r.args[1].u, r.args[2].u))
+                    let edges = r.args[2].u
+                    if !valid_xdg_resize_edges(edges) {
+                        s.post_protocol_error(
+                            r.obj_id,
+                            vein.proto.ENUM_XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE,
+                            "invalid resize edge",
+                        )
+                        return true
+                    }
+                    s.pending_resize_requests.push((wid, r.args[1].u, edges, r.args[0].obj_id))
                     cap_vec(mut s.pending_resize_requests, MAX_PENDING_EVENTS)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_MIN_SIZE {
                     let new_min_w = r.args[0].i
@@ -1908,12 +1988,9 @@ pub fn XdgShellState.handle_event(
                     }
                     s.toplevels[i].min_w = new_min_w
                     s.toplevels[i].min_h = new_min_h
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid {
-                            space.windows[w].min_width = new_min_w
-                            space.windows[w].min_height = new_min_h
-                            break
-                        }
+                    if window_index_by_id(space, wid) is .Some(wi) {
+                        space.windows[wi].min_width = new_min_w
+                        space.windows[wi].min_height = new_min_h
                     }
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_MAX_SIZE {
                     let new_max_w = r.args[0].i
@@ -1930,26 +2007,19 @@ pub fn XdgShellState.handle_event(
                     }
                     s.toplevels[i].max_w = new_max_w
                     s.toplevels[i].max_h = new_max_h
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid {
-                            space.windows[w].max_width = new_max_w
-                            space.windows[w].max_height = new_max_h
-                            break
-                        }
+                    if window_index_by_id(space, wid) is .Some(wi) {
+                        space.windows[wi].max_width = new_max_w
+                        space.windows[wi].max_height = new_max_h
                     }
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_MAXIMIZED {
                     s.toplevels[i].maximized = true
                     s.toplevels[i].pending_state.maximized = true
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid { space.windows[w].maximized = true }
-                    }
+                    if window_index_by_id(space, wid) is .Some(wi) { space.windows[wi].maximized = true }
                     s.reply_configure_if_sent(i, space)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_UNSET_MAXIMIZED {
                     s.toplevels[i].maximized = false
                     s.toplevels[i].pending_state.maximized = false
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid { space.windows[w].maximized = false }
-                    }
+                    if window_index_by_id(space, wid) is .Some(wi) { space.windows[wi].maximized = false }
                     s.reply_configure_if_sent(i, space)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_FULLSCREEN {
                     let out_obj = r.args[0].obj_id
@@ -1957,24 +2027,18 @@ pub fn XdgShellState.handle_event(
                     s.toplevels[i].fullscreen_output_obj_id = out_obj
                     s.toplevels[i].pending_state.fullscreen = true
                     s.toplevels[i].pending_state.fullscreen_output_obj_id = out_obj
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid { space.windows[w].fullscreen = true }
-                    }
+                    if window_index_by_id(space, wid) is .Some(wi) { space.windows[wi].fullscreen = true }
                     s.reply_configure_if_sent(i, space)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_UNSET_FULLSCREEN {
                     s.toplevels[i].fullscreen = false
                     s.toplevels[i].fullscreen_output_obj_id = 0u64
                     s.toplevels[i].pending_state.fullscreen = false
                     s.toplevels[i].pending_state.fullscreen_output_obj_id = 0u64
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid { space.windows[w].fullscreen = false }
-                    }
+                    if window_index_by_id(space, wid) is .Some(wi) { space.windows[wi].fullscreen = false }
                     s.reply_configure_if_sent(i, space)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_MINIMIZED {
                     s.toplevels[i].minimized = true
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid { space.windows[w].minimized = true }
-                    }
+                    if window_index_by_id(space, wid) is .Some(wi) { space.windows[wi].minimized = true }
                     s.reply_configure_if_sent(i, space)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_DESTROY {
                     s.cleanup_destroyed_toplevel_links(r.obj_id, surf_id, mut space)
@@ -2002,6 +2066,22 @@ pub fn XdgShellState.handle_event(
                 if r.opcode == vein.proto.REQ_XDG_POPUP_GRAB {
                     let seat_id = r.args[0].obj_id
                     let serial = r.args[1].u
+                    if s.popup_has_live_children(r.obj_id, s.popups[i].xdg_surface_id) {
+                        s.post_protocol_error(
+                            r.obj_id,
+                            vein.proto.ENUM_XDG_POPUP_ERROR_INVALID_GRAB,
+                            "popup grab is not the topmost popup",
+                        )
+                        return true
+                    }
+                    if seat_id != 0u64 && (s.popups[i].grab_pending || s.popups[i].grabbed) {
+                        s.post_protocol_error(
+                            r.obj_id,
+                            vein.proto.ENUM_XDG_POPUP_ERROR_INVALID_GRAB,
+                            "popup already has an active or pending grab",
+                        )
+                        return true
+                    }
                     s.popups[i].grab_seat_id = seat_id
                     s.popups[i].grab_serial = serial
                     s.popups[i].grab_client_id = r.client_id
@@ -2078,6 +2158,14 @@ pub fn XdgShellState.handle_event(
                     vein.wl.post_event(xdg_sid, vein.proto.EV_XDG_SURFACE_CONFIGURE, [vein.wl.RawArg.uint(serial)], [])
                 } else if r.opcode == vein.proto.REQ_XDG_POPUP_DESTROY {
                     let xdg_sid = s.popups[i].xdg_surface_id
+                    if s.popup_has_live_children(r.obj_id, xdg_sid) {
+                        s.post_protocol_error(
+                            r.obj_id,
+                            vein.proto.ENUM_XDG_WM_BASE_ERROR_NOT_THE_TOPMOST_POPUP,
+                            "cannot destroy popup with live child popups",
+                        )
+                        return true
+                    }
                     space.popups.remove(r.obj_id)
                     s.popups.retain { p => p.obj_id != r.obj_id }
                     s.pending_popup_grabs.retain { pid => pid != r.obj_id }
@@ -2371,13 +2459,7 @@ pub fn XdgShellState.handle_event(
             }
             if found_idx is .Some(idx) {
                 let tok = s.tokens[idx].clone()
-                let keep_tokens: Vec<ActivationTokenRecord> = []
-                for ti in 0..s.tokens.len() {
-                    if ti != idx {
-                        keep_tokens.push(s.tokens[ti].clone())
-                    }
-                }
-                s.tokens = keep_tokens
+                let _ = s.tokens.try_remove(idx)
                 let expired = activation_token_expired(tok, s.now_ms)
                 let auth_ok = tok.external || s.is_user_action_serial_valid(tok.serial)
                 let ownership_ok = obj_client_compatible(0u64, tok.seat_obj_id, tok.client_id)
@@ -2751,12 +2833,12 @@ pub fn XdgShellState.handle_event(
                     let wid = s.toplevels[i].window_id
                     let surf_id = s.toplevels[i].surface_id
                     let desc = s.toplevels[i].description.clone()
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid { space.windows[w].tag = tag.clone() }
+                    if window_index_by_id(space, wid) is .Some(wi) {
+                        space.windows[wi].tag = tag.clone()
                     }
                     s.pending_tag_changes.push(PendingTagChange {
                         surface_id: surf_id,
-                        tag: tag.clone(),
+                        tag: tag,
                         description: desc,
                     })
                     cap_vec(mut s.pending_tag_changes, MAX_PENDING_EVENTS)
@@ -2776,13 +2858,13 @@ pub fn XdgShellState.handle_event(
                     let wid = s.toplevels[i].window_id
                     let surf_id = s.toplevels[i].surface_id
                     let tag = s.toplevels[i].tag.clone()
-                    for w in 0..space.windows.len() {
-                        if space.windows[w].id == wid { space.windows[w].description = desc.clone() }
+                    if window_index_by_id(space, wid) is .Some(wi) {
+                        space.windows[wi].description = desc.clone()
                     }
                     s.pending_tag_changes.push(PendingTagChange {
                         surface_id: surf_id,
                         tag,
-                        description: desc.clone(),
+                        description: desc,
                     })
                     cap_vec(mut s.pending_tag_changes, MAX_PENDING_EVENTS)
                     break
@@ -3421,10 +3503,10 @@ test "xdg_toplevel destroy clears child parent links and disconnect purges queue
         xdg.acked_pong_serials.clear()
         let wid1 = xdg.toplevels[0].window_id
         let wid2 = xdg.toplevels[1].window_id
-        xdg.pending_move_requests.push((wid1, 1u32))
-        xdg.pending_move_requests.push((wid2, 2u32))
-        xdg.pending_resize_requests.push((wid1, 1u32, 1u32))
-        xdg.pending_resize_requests.push((wid2, 2u32, 2u32))
+        xdg.pending_move_requests.push((wid1, 1u32, 10u64))
+        xdg.pending_move_requests.push((wid2, 2u32, 20u64))
+        xdg.pending_resize_requests.push((wid1, 1u32, 1u32, 10u64))
+        xdg.pending_resize_requests.push((wid2, 2u32, 2u32, 20u64))
         xdg.pending_window_menu_requests.push(PendingWindowMenu { window_id: wid1, seat_id: 1u64, serial: 1u32, x: 0i32, y: 0i32 })
         xdg.pending_window_menu_requests.push(PendingWindowMenu { window_id: wid2, seat_id: 1u64, serial: 2u32, x: 0i32, y: 0i32 })
         xdg.pending_parent_changes.push(PendingParentChange { child_surface_id: 101u64, parent_surface_id: 0u64 })
@@ -3470,5 +3552,127 @@ test "xdg_toplevel destroy clears child parent links and disconnect purges queue
         for p in xdg.pending_pings {
             assert p.client_id != 1u64
         }
+    }
+}
+
+test "xdg_popup parent positioner grab resize and ack serial guards" {
+    provide { vein.VeinSys } {
+        let xdg = XdgShellState.new()
+        let space = vein.desktop.Space.new()
+        xdg_tl_spawn(mut xdg, mut space, 1u64, 10u64, 100u64, 200u64, 300u64)
+        xdg_tl_spawn(mut xdg, mut space, 2u64, 20u64, 110u64, 210u64, 310u64)
+
+        // Unconstructed ack_configure posts NOT_CONSTRUCTED and never records ack.
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 10u64, vein.proto.IFACE_XDG_WM_BASE, vein.proto.REQ_XDG_WM_BASE_GET_XDG_SURFACE, 230u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(120u64)]),
+            mut space,
+        )
+        let uidx: u64 = 1u64
+        for i in 0..xdg.surfaces.len() {
+            if xdg.surfaces[i].obj_id == 230u64 { uidx = i; break }
+        }
+        xdg.surfaces[uidx].pending_serial = 77u32
+        xdg.surfaces[uidx].sent_serials.push(77u32)
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 230u64, vein.proto.IFACE_XDG_SURFACE, vein.proto.REQ_XDG_SURFACE_ACK_CONFIGURE, 0u64, [vein.wl.RawArg.uint(77u32)]),
+            mut space,
+        )
+        assert xdg.last_error_code == vein.proto.ENUM_XDG_SURFACE_ERROR_NOT_CONSTRUCTED
+        assert xdg.surfaces[uidx].acked_serial == 0u32
+
+        // Fullscreen serial pruned once newer plain serial is acked; replay rejected.
+        let s_fs = xdg.configure_toplevel(300u64, 200u64, 1920i32, 1080i32, [vein.proto.ENUM_XDG_TOPLEVEL_STATE_FULLSCREEN])
+        let s_norm = xdg.configure_toplevel(300u64, 200u64, 800i32, 600i32, [])
+        let tidx: u64 = 0u64
+        for i in 0..xdg.surfaces.len() {
+            if xdg.surfaces[i].obj_id == 200u64 { tidx = i; break }
+        }
+        let _ = xdg.handle_event(xdg_tl_req(1u64, 200u64, vein.proto.IFACE_XDG_SURFACE, vein.proto.REQ_XDG_SURFACE_ACK_CONFIGURE, 0u64, [vein.wl.RawArg.uint(s_norm)]), mut space)
+        assert xdg.surfaces[tidx].acked_serial == s_norm
+        assert xdg.surfaces[tidx].has_acked_fullscreen && !xdg.surfaces[tidx].acked_fullscreen
+        let _ = xdg.handle_event(xdg_tl_req(1u64, 200u64, vein.proto.IFACE_XDG_SURFACE, vein.proto.REQ_XDG_SURFACE_ACK_CONFIGURE, 0u64, [vein.wl.RawArg.uint(s_fs)]), mut space)
+        assert xdg.surfaces[tidx].acked_serial == s_norm
+        assert !xdg.surfaces[tidx].acked_fullscreen
+
+        // Positioner ownership and popup parent validation.
+        let _ = xdg.handle_event(xdg_tl_req(1u64, 10u64, vein.proto.IFACE_XDG_WM_BASE, vein.proto.REQ_XDG_WM_BASE_CREATE_POSITIONER, 500u64, [vein.wl.RawArg.empty()]), mut space)
+        let _ = xdg.handle_event(xdg_tl_req(2u64, 20u64, vein.proto.IFACE_XDG_WM_BASE, vein.proto.REQ_XDG_WM_BASE_CREATE_POSITIONER, 501u64, [vein.wl.RawArg.empty()]), mut space)
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 10u64, vein.proto.IFACE_XDG_WM_BASE, vein.proto.REQ_XDG_WM_BASE_GET_XDG_SURFACE, 231u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(121u64)]),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 231u64, vein.proto.IFACE_XDG_SURFACE, vein.proto.REQ_XDG_SURFACE_GET_POPUP, 600u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(200u64), vein.wl.RawArg.obj(501u64)]),
+            mut space,
+        )
+        assert xdg.last_error_code == vein.proto.ENUM_XDG_WM_BASE_ERROR_INVALID_POSITIONER
+        assert xdg.popups.is_empty()
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 231u64, vein.proto.IFACE_XDG_SURFACE, vein.proto.REQ_XDG_SURFACE_GET_POPUP, 600u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(210u64), vein.wl.RawArg.obj(500u64)]),
+            mut space,
+        )
+        assert xdg.last_error_code == vein.proto.ENUM_XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT
+        assert xdg.popups.is_empty()
+
+        // Create parent popup 601 on xdg_surface 231 (parent_xdg=200), child popup 602 on xdg_surface 232 (parent_xdg=231).
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 231u64, vein.proto.IFACE_XDG_SURFACE, vein.proto.REQ_XDG_SURFACE_GET_POPUP, 601u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(200u64), vein.wl.RawArg.obj(500u64)]),
+            mut space,
+        )
+        assert xdg.popups.len() == 1u64
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 10u64, vein.proto.IFACE_XDG_WM_BASE, vein.proto.REQ_XDG_WM_BASE_GET_XDG_SURFACE, 232u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(122u64)]),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 232u64, vein.proto.IFACE_XDG_SURFACE, vein.proto.REQ_XDG_SURFACE_GET_POPUP, 602u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(231u64), vein.wl.RawArg.obj(500u64)]),
+            mut space,
+        )
+        assert xdg.popups.len() == 2u64
+
+        // Parent grab rejected (non-topmost) with ENUM_XDG_POPUP_ERROR_INVALID_GRAB.
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 601u64, vein.proto.IFACE_XDG_POPUP, vein.proto.REQ_XDG_POPUP_GRAB, 0u64, [vein.wl.RawArg.obj(55u64), vein.wl.RawArg.uint(10u32)]),
+            mut space,
+        )
+        assert xdg.last_error_code == vein.proto.ENUM_XDG_POPUP_ERROR_INVALID_GRAB
+        assert !xdg.popups[0].grab_pending && !xdg.popups[0].grabbed
+
+        // Parent destroy rejected (not topmost) with NOT_THE_TOPMOST_POPUP; obj destroy also refused.
+        let _ = xdg.handle_event(xdg_tl_req(1u64, 601u64, vein.proto.IFACE_XDG_POPUP, vein.proto.REQ_XDG_POPUP_DESTROY, 0u64, []), mut space)
+        assert xdg.last_error_code == vein.proto.ENUM_XDG_WM_BASE_ERROR_NOT_THE_TOPMOST_POPUP
+        assert xdg.popups.len() == 2u64
+        let raw_d = vein.wl.RawEvent.zero()
+        raw_d.kind = vein.wl.EV_OBJ_DESTROY
+        raw_d.obj_id = 601u64
+        raw_d.iface_idx = vein.proto.IFACE_XDG_POPUP
+        let _ = xdg.handle_event(vein.wl.WlEvent { raw: raw_d, payload: [] }, mut space)
+        assert xdg.popups.len() == 2u64
+
+        // Child grab succeeds; duplicate grab rejected.
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 602u64, vein.proto.IFACE_XDG_POPUP, vein.proto.REQ_XDG_POPUP_GRAB, 0u64, [vein.wl.RawArg.obj(55u64), vein.wl.RawArg.uint(20u32)]),
+            mut space,
+        )
+        assert xdg.popups[1].grab_pending && xdg.popups[1].grab_serial == 20u32
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 602u64, vein.proto.IFACE_XDG_POPUP, vein.proto.REQ_XDG_POPUP_GRAB, 0u64, [vein.wl.RawArg.obj(55u64), vein.wl.RawArg.uint(21u32)]),
+            mut space,
+        )
+        assert xdg.last_error_code == vein.proto.ENUM_XDG_POPUP_ERROR_INVALID_GRAB
+        assert xdg.popups[1].grab_serial == 20u32
+
+        // Resize edge validation and seat_id preservation in move/resize queues.
+        let seat_move: u64 = 77u64
+        let _ = xdg.handle_event(xdg_tl_req(1u64, 300u64, vein.proto.IFACE_XDG_TOPLEVEL, vein.proto.REQ_XDG_TOPLEVEL_MOVE, 0u64, [vein.wl.RawArg.obj(seat_move), vein.wl.RawArg.uint(42u32)]), mut space)
+        assert xdg.pending_move_requests.len() == 1u64
+        assert xdg.pending_move_requests[0].2 == seat_move
+        let _ = xdg.handle_event(xdg_tl_req(1u64, 300u64, vein.proto.IFACE_XDG_TOPLEVEL, vein.proto.REQ_XDG_TOPLEVEL_RESIZE, 0u64, [vein.wl.RawArg.obj(seat_move), vein.wl.RawArg.uint(43u32), vein.wl.RawArg.uint(3u32)]), mut space)
+        assert xdg.last_error_code == vein.proto.ENUM_XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE
+        assert xdg.pending_resize_requests.is_empty()
+        let _ = xdg.handle_event(xdg_tl_req(1u64, 300u64, vein.proto.IFACE_XDG_TOPLEVEL, vein.proto.REQ_XDG_TOPLEVEL_RESIZE, 0u64, [vein.wl.RawArg.obj(seat_move), vein.wl.RawArg.uint(44u32), vein.wl.RawArg.uint(10u32)]), mut space)
+        assert xdg.pending_resize_requests.len() == 1u64
+        assert xdg.pending_resize_requests[0].2 == 10u32
+        assert xdg.pending_resize_requests[0].3 == seat_move
     }
 }
