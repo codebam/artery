@@ -1943,6 +1943,8 @@ uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t wid
         VkImageMemoryBarrier bar;
         memset(&bar, 0, sizeof(bar));
         bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         bar.image = t->image;
@@ -1993,6 +1995,8 @@ int32_t vein_vk_update_shm(uint64_t ctx_id, uint64_t tex_id, const uint8_t *pixe
     VkImageMemoryBarrier bar;
     memset(&bar, 0, sizeof(bar));
     bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     bar.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     bar.image = t->image;
@@ -2438,6 +2442,8 @@ int32_t vein_vk_upload_lut(uint64_t ctx_id, uint32_t size, const float *rgba_dat
         VkImageMemoryBarrier bar;
         memset(&bar, 0, sizeof(bar));
         bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         bar.image = c->lut_image;
@@ -2734,6 +2740,8 @@ int32_t vein_vk_capture_and_blur(uint64_t ctx_id, uint64_t target_id, float x, f
     VkImageMemoryBarrier bars[2];
     memset(bars, 0, sizeof(bars));
     bars[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bars[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bars[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     bars[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     bars[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     bars[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -2744,6 +2752,8 @@ int32_t vein_vk_capture_and_blur(uint64_t ctx_id, uint64_t target_id, float x, f
     bars[0].subresourceRange.layerCount = 1;
 
     bars[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bars[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bars[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     bars[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     bars[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     bars[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -3057,6 +3067,8 @@ static int32_t vein_vk_read_pixels_impl(
     VkImageMemoryBarrier bar;
     memset(&bar, 0, sizeof(bar));
     bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     bar.oldLayout = orig_layout;
     bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     bar.srcAccessMask = orig_access;
