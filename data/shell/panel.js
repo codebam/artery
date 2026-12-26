@@ -115,13 +115,6 @@ function rasterizeClone(clone, width, height) {
   });
 }
 
-/* Measure one element as it currently renders. */
-function sampleElement(el, width, height) {
-  const clone = el.cloneNode(true);
-  inlineComputedStyles(el, clone);
-  return rasterizeClone(clone, width, height);
-}
-
 /* The shell's own children that are not wallpaper: windows, the bar and the
  * rest of the furniture. Stripped from the sample so the measurement is the
  * background alone, not the windows drawn over it. The film element goes too —

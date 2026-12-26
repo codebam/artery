@@ -489,10 +489,6 @@ const reducedMotionQuery = {
       this.listeners = this.listeners.filter((f) => f !== fn);
     }
   },
-  addListener(fn) { this.listeners.push(fn); },
-  removeListener(fn) {
-    this.listeners = this.listeners.filter((f) => f !== fn);
-  },
 };
 global.matchMedia = (query) => ({
   ...reducedMotionQuery,
@@ -503,8 +499,6 @@ global.matchMedia = (query) => ({
   addEventListener: (type, fn) => reducedMotionQuery.addEventListener(type, fn),
   removeEventListener: (type, fn) =>
     reducedMotionQuery.removeEventListener(type, fn),
-  addListener: (fn) => reducedMotionQuery.addListener(fn),
-  removeListener: (fn) => reducedMotionQuery.removeListener(fn),
 });
 /* Flip the system setting and tell the shell its query changed, the way
    an engine does. */
@@ -6042,78 +6036,10 @@ if (mode === 'tiling') {
   }
 
   {
-    const capture = [...sent].reverse().find((m) => m.type === 'gesture.capture');
-    check('the canvas captures live two-finger pinches',
-      capture?.gestures?.length === 1
-        && capture.gestures[0].kind === 'pinch'
-        && capture.gestures[0].fingers === 2);
-
-    const workspace = globalThis.__shell.workspaceOfForTest(1);
-    emit({ type: 'shell.command', command: 'canvas.home', args: [] });
-    const start = { ...canvas.viewport(workspace) };
-    const centre = {
-      x: start.x + AREA.width / 2 / start.zoom,
-      y: start.y + AREA.height / 2 / start.zoom,
-    };
-    emit({ type: 'gesture.begin', kind: 'pinch', fingers: 2 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.8, rotation: 0 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.5, rotation: 0 });
-    const pinched = canvas.viewport(workspace);
-    check('a live pinch applies cumulative scale against its starting view',
-      pinched.zoom === 0.5);
-    check('and keeps the screen centre on the same world point',
-      near(pinched.x + AREA.width / 2 / pinched.zoom, centre.x)
-        && near(pinched.y + AREA.height / 2 / pinched.zoom, centre.y));
-    emit({ type: 'gesture.end', kind: 'pinch', cancelled: false });
-
-    emit({ type: 'shell.command', command: 'canvas.home', args: [] });
-    const restored = { ...canvas.viewport(workspace) };
-    emit({ type: 'gesture.begin', kind: 'pinch', fingers: 2 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.25, rotation: 0 });
-    emit({ type: 'gesture.end', kind: 'pinch', cancelled: true });
-    const cancelled = canvas.viewport(workspace);
-    check('a cancelled live pinch restores its whole starting viewport',
-      near(cancelled.x, restored.x) && near(cancelled.y, restored.y)
-        && cancelled.zoom === restored.zoom);
-
-    emit({ type: 'gesture.begin', kind: 'pinch', fingers: 2 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.4, rotation: 0 });
-    emit({ type: 'gesture.begin', kind: 'pinch', fingers: 2 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.8, rotation: 0 });
-    check('an interrupted begin cancels the old live pinch before replacing it',
-      canvas.viewport(workspace).zoom === restored.zoom * 0.8);
-    emit({ type: 'gesture.end', kind: 'pinch', cancelled: true });
-
-    const output = globalThis.__shell.outputs.get(globalThis.__shell.activeOutput);
-    let relayouts = 0;
-    const realReplace = output.windowsEl.replaceChildren.bind(output.windowsEl);
-    output.windowsEl.replaceChildren = (...nodes) => {
-      relayouts++;
-      return realReplace(...nodes);
-    };
-    const realTimeout = global.setTimeout;
-    const realClearTimeout = global.clearTimeout;
-    let idle = null;
-    global.setTimeout = (fn, ms) => {
-      if (ms === 120) idle = fn;
-      return 1;
-    };
-    global.clearTimeout = () => {};
-    emit({ type: 'gesture.begin', kind: 'pinch', fingers: 2 });
-    emit({ type: 'gesture.update', kind: 'pinch', dx: 0, dy: 0,
-      scale: 0.5, rotation: 0 });
-    idle();
-    relayouts = 0;
-    emit({ type: 'gesture.end', kind: 'pinch', cancelled: true });
-    check('a delayed live cancellation redraws the restored viewport', relayouts === 1);
-    global.setTimeout = realTimeout;
-    global.clearTimeout = realClearTimeout;
-    delete output.windowsEl.replaceChildren;
+    /* Trackpad gestures are unwired in the compositor, so the shell no longer
+       claims live pinch ownership. */
+    check('the canvas layout does not capture live touchpad pinches',
+      !sent.some((m) => m.type === 'gesture.capture'));
   }
 
   {
@@ -7990,55 +7916,10 @@ if (mode === 'scrolling') {
 }
 
 if (mode === 'scrolling') {
-  /* A three-finger swipe scrolls the strip under the fingers, then settles on
-   * whichever column it was left on — without that last step the next relayout
-   * would scroll straight back to wherever focus happened to be. */
-  const outs = globalThis.__shell.outputs;
-  const ws = outs.get(globalThis.__shell.activeOutput).workspace;
-  const offsets = globalThis.__shell.scrollOffsets;
-
-  const capture = [...sent].reverse().find((m) => m.type === 'gesture.capture');
-  check('the scrolling layout captures live three-finger swipes',
-    capture?.gestures?.length === 1
-      && capture.gestures[0].kind === 'swipe'
-      && capture.gestures[0].fingers === 3);
-
-  emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
-  const liveStart = offsets.get(ws) ?? 0;
-  emit({ type: 'gesture.begin', kind: 'swipe', fingers: 3 });
-  emit({ type: 'gesture.update', kind: 'swipe', dx: -125.5, dy: 0 });
-  check('a live swipe tracks fractional screen pixels one for one',
-    Math.abs((offsets.get(ws) ?? 0) - (liveStart + 125.5)) < 1e-9);
-  emit({ type: 'gesture.update', kind: 'swipe', dx: -200, dy: 0 });
-  check('live swipe updates are cumulative rather than compounded',
-    Math.abs((offsets.get(ws) ?? 0) - (liveStart + 200)) < 1e-9);
-  emit({ type: 'gesture.end', kind: 'swipe', cancelled: true });
-  check('a cancelled live swipe restores its starting offset',
-    (offsets.get(ws) ?? 0) === liveStart);
-
-  const liveFocus = sent.length;
-  emit({ type: 'gesture.begin', kind: 'swipe', fingers: 3 });
-  emit({ type: 'gesture.update', kind: 'swipe', dx: -600, dy: 0 });
-  emit({ type: 'gesture.end', kind: 'swipe', cancelled: false });
-  check('a completed live swipe settles onto a column',
-    sent.slice(liveFocus).some((m) => m.type === 'view.focus'));
-
-  emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
-  const before = offsets.get(ws) ?? 0;
-
-  emit({ type: 'shell.command', command: 'gesture.scroll', args: ['600'] });
-  check('a swipe moves the strip', (offsets.get(ws) ?? 0) > before);
-
-  const focusBefore = sent.length;
-  emit({ type: 'shell.command', command: 'gesture.settle', args: [] });
-  check('and settles onto a column',
-    sent.slice(focusBefore).some((m) => m.type === 'view.focus'));
-
-  /* Scrolling left of the first column is not a thing. */
-  emit({ type: 'shell.command', command: 'gesture.scroll', args: ['-99999'] });
-  check('the strip does not scroll past its start',
-    (offsets.get(ws) ?? 0) === 0);
-  emit({ type: 'shell.command', command: 'gesture.settle', args: [] });
+  /* Trackpad gestures are unwired in the compositor, so the shell no longer
+     claims live three-finger swipes. */
+  check('the scrolling layout does not capture live touchpad swipes',
+    !sent.some((m) => m.type === 'gesture.capture'));
 }
 
 /* Pressing the switch for the workspace you are already on goes back to the
@@ -17618,10 +17499,8 @@ if (mode === 'tiling') {
 }
 
 if (mode === 'scrolling') {
-  /* Three half-width columns on a scrolling workspace place the divider gap
-     between column 0 and column 1 dead-centre at scroll=0; settling a swipe at
-     scroll=0 must land on a visible column rather than falling off the loop to
-     the last column in the strip. */
+  /* Put a few columns on workspace 7 for the overview thumbnail and scroll
+     offset checks that follow. */
   emit({ type: 'shell.command', command: 'workspace.switch', args: ['7'] });
   for (const id of [901, 902, 903]) {
     emit({
@@ -17631,14 +17510,6 @@ if (mode === 'scrolling') {
     });
   }
   emit({ type: 'view.focused', id: 901 });
-  globalThis.__shell.scrollOffsetsForTest.set(7, 0);
-  const beforeSwipe = sent.length;
-  emit({ type: 'gesture.begin', kind: 'swipe', fingers: 3 });
-  emit({ type: 'gesture.update', kind: 'swipe', fingers: 3, dx: 0, dy: 0 });
-  emit({ type: 'gesture.end', kind: 'swipe', fingers: 3, cancelled: false });
-  const settledFocus = sent.slice(beforeSwipe).find((m) => m.type === 'view.focus');
-  check('settling a swipe on the central divider gap does not jump to the last column',
-    settledFocus?.id === 901 || settledFocus?.id === 902);
 
   /* Changing layout.model on another workspace must not wipe workspace 7's
      saved scroll offset. */
@@ -18372,8 +18243,8 @@ emit({ type: 'view.removed', id: 4 });
     emit({ type: 'view.removed', id: 1964 });
     emit({ type: 'config', layout: mode, rules: HARNESS_RULES, workspaces: [] });
 
-    /* 2f. Non-finite resize/drag/scroll deltas leave weights, rects, and
-     * scrollOffsets finite and clean. */
+    /* 2f. Non-finite resize/drag deltas leave weights and rects finite and
+     * clean, and scroll offsets stay finite. */
     const nA = { weight: 1 };
     const nB = { weight: 1 };
     const weightRes = sh.resizeForTest.shift(nA, nB, Number.NaN);
@@ -18385,10 +18256,9 @@ emit({ type: 'view.removed', id: 4 });
     const beforeFl = { ...sh.floatingForTest(1965) };
     emit({ type: 'shell.command', command: 'layout.move.delta', args: ['1965', 'NaN', '10'] });
     emit({ type: 'shell.command', command: 'layout.resize.delta', args: ['1965', 'Infinity', '10', 'right'] });
-    emit({ type: 'shell.command', command: 'gesture.scroll', args: ['NaN'] });
     const afterFl = sh.floatingForTest(1965);
     const allFiniteScrolls = [...sh.scrollOffsetsForTest.values()].every((v) => Number.isFinite(v));
-    check('non-finite weight, move, resize, and scroll deltas are rejected cleanly',
+    check('non-finite weight, move, and resize deltas are rejected cleanly',
       weightRes === false && nA.weight === 1 && nB.weight === 1
       && afterFl.x === beforeFl.x && afterFl.width === beforeFl.width
       && allFiniteScrolls);

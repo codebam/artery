@@ -1154,26 +1154,6 @@ function applyBarConfig(widgets, items, { force = false } = {}) {
   return true;
 }
 
-/* Called when the compositor sends them with the config. The elements are
- * built on the next chrome render, which every output hits when it is laid
- * out; the weather fetch is kicked off here because it owes nothing to any
- * output. */
-function applyBarWidgets(widgets) {
-  if (!setBarWidgets(widgets)) return false;
-  renderBars();
-  refreshWeather();
-  return true;
-}
-
-/* A full bar override, or the default bar when `items` is absent. Present but
- * empty draws nothing on the right — the user asked for no contents at all. */
-function applyBarItems(items) {
-  if (!setBarItems(items)) return false;
-  renderBars();
-  refreshWeather();
-  return true;
-}
-
 /* A widget definition's options, never null: the contract hands the ctx an
  * object even when the config omitted `options`, and a widget that reached for
  * `ctx.options.foo` should get `undefined` rather than a throw. */

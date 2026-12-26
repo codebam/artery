@@ -170,22 +170,6 @@ function syncOutputWallpaper(output) {
   }
 }
 
-/* Every media element currently drawing a film: one per output desktop, plus
- * the page-level element a custom shell may have kept. The output elements are
- * the real ones; the id is a fallback for a shell that has not moved to the
- * per-output markup. */
-function wallpaperMediaElements() {
-  const elements = [];
-  for (const output of outputs.values()) {
-    if (output.wallpaperEl && !elements.includes(output.wallpaperEl)) {
-      elements.push(output.wallpaperEl);
-    }
-  }
-  const page = document.getElementById('wallpaper-media');
-  if (page && !elements.includes(page)) elements.push(page);
-  return elements;
-}
-
 /* Apply one film URL to every output without an active wallpaper extension, or
  * unload every element when it is null or suppressed by an extension. The
  * still-picture half of the config is CSS and needs no equivalent: each

@@ -1372,7 +1372,6 @@ function relayoutAll() {
     send({ type: 'shell.overview', active: false });
   }
 
-  syncGestureCapture();
   arrangeAll();
 
   const modesInUse = new Set([...outputs.values()].map(
@@ -1426,16 +1425,6 @@ function relayoutAll() {
   }
 }
 
-/* Claim only what the active layout can consume. Repeated relayouts are the
- * common case, so the whole-list request leaves only when that answer changes. */
-function syncGestureCapture() {
-  const output = outputs.get(activeOutputName());
-  const mode = layoutModeOf(output?.workspace ?? activeWorkspace());
-  const gestures = mode === 'scrolling'
-    ? [{ kind: 'swipe', fingers: 3 }]
-    : mode === 'canvas' ? [{ kind: 'pinch', fingers: 2 }] : [];
-  const declaration = JSON.stringify(gestures);
-  if (declaration === gestureCaptureDeclaration) return;
-  gestureCaptureDeclaration = declaration;
-  send({ type: 'gesture.capture', gestures });
-}
+/* Live touchpad gesture capture is gone; outputs.js still calls this when the
+ * active output changes, so it stays as a no-op. */
+function syncGestureCapture() {}

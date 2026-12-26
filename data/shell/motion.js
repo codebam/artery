@@ -516,9 +516,8 @@ function motionAllowed() {
    when it lifts. The layout itself is untouched either way; only durations
    move.
 
-   Registered once, at load, on the query this file already asks. Engines
-   without addEventListener on the list get the legacy addListener; an
-   engine with neither simply never re-applies, and reducedMotion() still
+   Registered once, at load, on the query this file already asks. An engine
+   without addEventListener simply never re-applies, and reducedMotion() still
    answers at every use. */
 if (typeof matchMedia === 'function') {
   const reducedMotionQuery = matchMedia('(prefers-reduced-motion: reduce)');
@@ -527,8 +526,6 @@ if (typeof matchMedia === 'function') {
   };
   if (typeof reducedMotionQuery.addEventListener === 'function') {
     reducedMotionQuery.addEventListener('change', onReducedMotionChange);
-  } else if (typeof reducedMotionQuery.addListener === 'function') {
-    reducedMotionQuery.addListener(onReducedMotionChange);
   }
 }
 
