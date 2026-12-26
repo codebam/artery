@@ -1162,6 +1162,77 @@ int32_t artery_sys_inotify_rm_watch(int32_t inotify_fd, int32_t wd) {
 
 /* ---- Child process spawn & lifecycle ---- */
 
+/* Build a heap-allocated environment vector with key=value overrides applied in
+ * the parent, so the post-fork child never calls setenv()/snprintf().
+ * Returns NULL on allocation failure. Caller must free via free_owned_envp(). */
+static char **build_envp_overrides(
+    const char *const *base_envp,
+    const char *const *keys,
+    const char *const *vals,
+    size_t n_overrides
+) {
+    const char *const *base = base_envp ? base_envp : (const char *const *)environ;
+    size_t base_count = 0;
+    if (base) {
+        while (base[base_count]) base_count++;
+    }
+    char **out = (char **)calloc(base_count + n_overrides + 1, sizeof(char *));
+    if (!out) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < base_count; i++) {
+        const char *entry = base[i];
+        if (!entry) continue;
+        const char *eq = strchr(entry, '=');
+        size_t key_len = eq ? (size_t)(eq - entry) : strlen(entry);
+        int overridden = 0;
+        for (size_t j = 0; j < n_overrides; j++) {
+            if (!keys[j] || !keys[j][0] || !vals[j]) continue;
+            size_t kl = strlen(keys[j]);
+            if (kl == key_len && strncmp(entry, keys[j], kl) == 0) {
+                overridden = 1;
+                break;
+            }
+        }
+        if (!overridden) {
+            char *copy = strdup(entry);
+            if (!copy) {
+                errno = ENOMEM;
+                for (size_t k = 0; k < count; k++) free(out[k]);
+                free(out);
+                return NULL;
+            }
+            out[count++] = copy;
+        }
+    }
+    for (size_t j = 0; j < n_overrides; j++) {
+        if (!keys[j] || !keys[j][0] || !vals[j]) continue;
+        size_t kl = strlen(keys[j]);
+        size_t vl = strlen(vals[j]);
+        char *kv = (char *)malloc(kl + 1 + vl + 1);
+        if (!kv) {
+            errno = ENOMEM;
+            for (size_t k = 0; k < count; k++) free(out[k]);
+            free(out);
+            return NULL;
+        }
+        memcpy(kv, keys[j], kl);
+        kv[kl] = '=';
+        memcpy(kv + kl + 1, vals[j], vl + 1);
+        out[count++] = kv;
+    }
+    out[count] = NULL;
+    return out;
+}
+
+static void free_owned_envp(char **envp) {
+    if (!envp) return;
+    for (size_t i = 0; envp[i]; i++) free(envp[i]);
+    free(envp);
+}
+
 int32_t artery_sys_spawn_child(
     const char *exec_path,
     const char *const *argv,
@@ -1182,9 +1253,31 @@ int32_t artery_sys_spawn_child(
         }
     }
 
+    char fd_str[32];
+    fd_str[0] = '\0';
+    const char *keys[1] = { NULL };
+    const char *vals[1] = { NULL };
+    size_t n_over = 0;
+    if (dup_fd >= 0 && inherit_env_key && inherit_env_key[0]) {
+        snprintf(fd_str, sizeof(fd_str), "%d", dup_fd);
+        keys[0] = inherit_env_key;
+        vals[0] = fd_str;
+        n_over = 1;
+    }
+    char **child_envp = NULL;
+    if (n_over > 0) {
+        child_envp = build_envp_overrides(envp, keys, vals, n_over);
+        if (!child_envp) {
+            int err = errno ? errno : ENOMEM;
+            close(dup_fd);
+            return -err;
+        }
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
         int err = errno;
+        if (child_envp) free_owned_envp(child_envp);
         if (dup_fd >= 0) {
             close(dup_fd);
         }
@@ -1195,19 +1288,21 @@ int32_t artery_sys_spawn_child(
         sigset_t empty_mask;
         sigemptyset(&empty_mask);
         sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        signal(SIGPIPE, SIG_DFL);
         /* Child process: unblock inherited socket fd and publish its number. */
         if (dup_fd >= 0) {
             int fl = fcntl(dup_fd, F_GETFD, 0);
             if (fl >= 0) {
                 fcntl(dup_fd, F_SETFD, fl & ~FD_CLOEXEC);
             }
-            if (inherit_env_key && inherit_env_key[0]) {
-                char fd_str[32];
-                snprintf(fd_str, sizeof(fd_str), "%d", dup_fd);
-                setenv(inherit_env_key, fd_str, 1);
-            }
         }
-        if (envp) {
+        if (child_envp) {
+            if (envp) {
+                execve(exec_path, (char *const *)argv, child_envp);
+            } else {
+                execvpe(exec_path, (char *const *)argv, child_envp);
+            }
+        } else if (envp) {
             execve(exec_path, (char *const *)argv, (char *const *)envp);
         } else {
             execvp(exec_path, (char *const *)argv);
@@ -1215,6 +1310,7 @@ int32_t artery_sys_spawn_child(
         _exit(127);
     }
 
+    if (child_envp) free_owned_envp(child_envp);
     if (dup_fd >= 0) {
         close(dup_fd);
     }
@@ -1338,9 +1434,44 @@ int32_t artery_sys_spawn_shell(
             return -errno;
         }
     }
+
+    char fd_str[32];
+    fd_str[0] = '\0';
+    const char *keys[12] = { 0 };
+    const char *vals[12] = { 0 };
+    size_t n = 0;
+    if (runtime_dir && runtime_dir[0]) {
+        keys[n] = "XDG_RUNTIME_DIR"; vals[n++] = runtime_dir;
+    }
+    if (wayland_display && wayland_display[0]) {
+        keys[n] = "WAYLAND_DISPLAY"; vals[n++] = wayland_display;
+    }
+    if (ipc_socket && ipc_socket[0]) {
+        keys[n] = "VIEWPORT_IPC_SOCKET"; vals[n++] = ipc_socket;
+        keys[n] = "ARTERY_IPC_SOCKET"; vals[n++] = ipc_socket;
+        keys[n] = "VIEWPORT_SOCKET"; vals[n++] = ipc_socket;
+        keys[n] = "ARTERY_SOCKET"; vals[n++] = ipc_socket;
+    }
+    if (shell_url && shell_url[0]) {
+        keys[n] = "VIEWPORT_SHELL_URL"; vals[n++] = shell_url;
+    }
+    keys[n] = "GDK_BACKEND"; vals[n++] = "wayland";
+    if (dup_fd >= 0) {
+        snprintf(fd_str, sizeof(fd_str), "%d", dup_fd);
+        keys[n] = "WAYLAND_SOCKET"; vals[n++] = fd_str;
+    }
+
+    char **child_envp = build_envp_overrides(NULL, keys, vals, n);
+    if (!child_envp) {
+        int err = errno ? errno : ENOMEM;
+        if (dup_fd >= 0) close(dup_fd);
+        return -err;
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
         int err = errno;
+        free_owned_envp(child_envp);
         if (dup_fd >= 0) {
             close(dup_fd);
         }
@@ -1350,35 +1481,18 @@ int32_t artery_sys_spawn_shell(
         sigset_t empty_mask;
         sigemptyset(&empty_mask);
         sigprocmask(SIG_SETMASK, &empty_mask, NULL);
-        if (runtime_dir && runtime_dir[0]) {
-            setenv("XDG_RUNTIME_DIR", runtime_dir, 1);
-        }
-        if (wayland_display && wayland_display[0]) {
-            setenv("WAYLAND_DISPLAY", wayland_display, 1);
-        }
-        if (ipc_socket && ipc_socket[0]) {
-            setenv("VIEWPORT_IPC_SOCKET", ipc_socket, 1);
-            setenv("ARTERY_IPC_SOCKET", ipc_socket, 1);
-            setenv("VIEWPORT_SOCKET", ipc_socket, 1);
-            setenv("ARTERY_SOCKET", ipc_socket, 1);
-        }
-        if (shell_url && shell_url[0]) {
-            setenv("VIEWPORT_SHELL_URL", shell_url, 1);
-        }
-        setenv("GDK_BACKEND", "wayland", 1);
+        signal(SIGPIPE, SIG_DFL);
         if (dup_fd >= 0) {
             int fl = fcntl(dup_fd, F_GETFD, 0);
             if (fl >= 0) {
                 fcntl(dup_fd, F_SETFD, fl & ~FD_CLOEXEC);
             }
-            char fd_str[32];
-            snprintf(fd_str, sizeof(fd_str), "%d", dup_fd);
-            setenv("WAYLAND_SOCKET", fd_str, 1);
         }
         char *argv[] = { (char *)exec_path, NULL };
-        execvp(exec_path, argv);
+        execvpe(exec_path, argv, child_envp);
         _exit(127);
     }
+    free_owned_envp(child_envp);
     if (dup_fd >= 0) {
         close(dup_fd);
     }
@@ -1476,6 +1590,7 @@ int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid) {
         sigset_t empty_mask;
         sigemptyset(&empty_mask);
         sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        signal(SIGPIPE, SIG_DFL);
         close_non_stdio_fds_child();
         char *argv[] = { (char *)"sh", (char *)"-c", (char *)cmd, NULL };
         execv("/bin/sh", argv);
@@ -2758,6 +2873,17 @@ static int spawn_capture_stdout(const char *const argv[], int *out_read_fd, pid_
     if (pipe2(fds, O_CLOEXEC) != 0) {
         return -errno;
     }
+    if (fds[0] <= 2) {
+        int hi = fcntl(fds[0], F_DUPFD_CLOEXEC, 3);
+        if (hi < 0) {
+            int err = errno;
+            close(fds[0]);
+            close(fds[1]);
+            return -err;
+        }
+        close(fds[0]);
+        fds[0] = hi;
+    }
     if (fds[1] <= 2) {
         int hi = fcntl(fds[1], F_DUPFD_CLOEXEC, 3);
         if (hi < 0) {
@@ -2790,8 +2916,13 @@ static int spawn_capture_stdout(const char *const argv[], int *out_read_fd, pid_
 
     sigset_t empty_mask;
     sigemptyset(&empty_mask);
-    int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+    sigset_t dfl_sigs;
+    sigemptyset(&dfl_sigs);
+    sigaddset(&dfl_sigs, SIGPIPE);
+    int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
     if (rc == 0) rc = posix_spawnattr_setsigmask(&attr, &empty_mask);
+    if (rc == 0) rc = posix_spawnattr_setsigdefault(&attr, &dfl_sigs);
+    if (rc == 0) rc = posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     if (rc == 0) rc = posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
     if (rc == 0) rc = posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     if (rc == 0 && fds[0] != STDOUT_FILENO && fds[0] != STDERR_FILENO) {
@@ -2832,12 +2963,14 @@ static int run_cmd_capture_timeout(const char *const argv[], char *out, size_t c
             kill(pid, SIGKILL);
             break;
         }
-        int rem_ms = (int)((deadline_ns - now_ns) / 1000000ULL);
+        uint64_t rem_ms_u64 = (deadline_ns - now_ns) / 1000000ULL;
+        int rem_ms = rem_ms_u64 > (uint64_t)INT_MAX ? INT_MAX : (int)rem_ms_u64;
         if (rem_ms < 1) rem_ms = 1;
         struct pollfd pfd = { .fd = read_fd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1, rem_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
+            kill(pid, SIGKILL);
             break;
         }
         if (pr == 0) {
@@ -2860,12 +2993,19 @@ static int run_cmd_capture_timeout(const char *const argv[], char *out, size_t c
             if (n == 0) break;
             if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
             if (errno == EINTR) continue;
+            kill(pid, SIGKILL);
             break;
         }
     }
     close(read_fd);
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    pid_t wpid = -1;
+    do {
+        wpid = waitpid(pid, &status, 0);
+    } while (wpid < 0 && errno == EINTR);
+    if (wpid < 0) {
+        return -errno;
+    }
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         return 0;
     }
