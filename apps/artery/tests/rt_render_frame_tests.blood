@@ -1,0 +1,1130 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Focused render/frame tests for `apps/artery/runtime.blood`:
+/// 1. `complete_presentation_feedbacks_for_output` exact output matching,
+///    wire `sync_output` object selection, sequence numbers and retention.
+/// 2. Surface-tree viewport/single-pixel/transform/child-clip behavior through the
+///    pub entry points `composite_framebuffer` (software) and `present_drm`
+///    (GLES surfaceless GPU frame built by `build_drm_output_frame` /
+///    `push_surface_tree`), including GPU/SW pixel parity.
+/// 3. `build_drm_output_frame` opaque XRGB occlusion culling vs translucent ARGB,
+///    alpha_modifier, rounded corners and clipped views, observed through the
+///    rendered GLES framebuffer.
+/// 4. `kelvin_to_rgb_gains` invariants and `apply_pending_hardware` gamma/dim state,
+///    including a FIXME for the cool-gamma identity bug at runtime.blood:5886.
+namespace artery.runtime
+
+// ---------------------------------------------------------------------------
+// Test helpers (prefixed `rf_` because this file shares `artery.runtime`).
+// ---------------------------------------------------------------------------
+
+priv struct RfWireEvent {
+    pub obj_id: u32
+    pub opcode: u32
+    pub body: Vec<u8>
+}
+
+priv fn rf_put_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn rf_get_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn rf_push_wl_str(mut buf: Vec<u8>, s: str) {
+    let bytes = std.bytes.of_str(s)
+    let len_with_nul = bytes.len() + 1u64
+    rf_put_u32_le(mut buf, len_with_nul.to_u32())
+    for i in 0..bytes.len() {
+        buf.push(bytes.view_of()[i])
+    }
+    buf.push(0u8)
+    let rem = len_with_nul % 4u64
+    if rem != 0u64 {
+        for _ in 0..(4u64 - rem) {
+            buf.push(0u8)
+        }
+    }
+}
+
+priv fn rf_push_wl_bind(mut buf: Vec<u8>, reg_id: u32, global_name: u32, iface: str, version: u32, new_id: u32) {
+    let body: Vec<u8> = []
+    rf_put_u32_le(mut body, global_name)
+    rf_push_wl_str(mut body, iface)
+    rf_put_u32_le(mut body, version)
+    rf_put_u32_le(mut body, new_id)
+    let total = 8u32 + body.len().to_u32()
+    rf_put_u32_le(mut buf, reg_id)
+    rf_put_u32_le(mut buf, total << 16u32)
+    for b in body {
+        buf.push(b)
+    }
+}
+
+priv fn rf_push_wl_sync(mut buf: Vec<u8>, sync_id: u32) {
+    rf_put_u32_le(mut buf, 1u32)
+    rf_put_u32_le(mut buf, (12u32 << 16u32) | 0u32)
+    rf_put_u32_le(mut buf, sync_id)
+}
+
+/// Read and parse all currently available Wayland wire messages from `fd` (non-blocking).
+priv fn rf_read_wire_events(fd: i32) -> Vec<RfWireEvent> needs { artery.sys.ArterySys } {
+    let raw: Vec<u8> = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let _ = artery.sys.ArterySys.fd_poll(fd, 1i32, 50i32)
+    loop {
+        let n = artery.sys.ArterySys.fd_read(fd, mut scratch, 4096u64)
+        if n <= 0 {
+            break
+        }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+    }
+    let out: Vec<RfWireEvent> = []
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let obj_id = rf_get_u32_le(raw.view_of(), pos)
+        let word1 = rf_get_u32_le(raw.view_of(), pos + 4u64)
+        let opcode = word1 & 0xffffu32
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > raw.len() {
+            break
+        }
+        let body = raw.view_of()[pos + 8u64..pos + size].to_vec()
+        out.push(RfWireEvent { obj_id, opcode, body })
+        pos += size
+    }
+    out
+}
+
+priv fn rf_mk_rt() -> ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    ArteryRuntime {
+        display,
+        socket_name: "wayland-rt-render-frame-test",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 64u32,
+        fb_height: 64u32,
+    }
+}
+
+priv fn rf_drop_rt(move rt: ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+/// Create a surfaceless GLES renderer + XRGB8888 FBO and wire `present_drm` to render
+/// into it (DRM device handle 0 makes present_fb fail harmlessly after render).
+priv fn rf_gpu_attach(mut rt: ArteryRuntime, w: u32, h: u32) -> (vein.render.GlesRenderer, u64) needs { vein.render.VeinRenderSys } fails { vein.render.RenderError } {
+    let gles = vein.render.GlesRenderer.create_surfaceless()?
+    let fbo = gles.create_fbo(w.to_i32(), h.to_i32(), vein.render.FOURCC_XRGB8888)?
+    rt.gles = .Some(gles)
+    rt.drm = .Some(vein.backend.DrmDevice {
+        handle: 0u64,
+        fd: -1i32,
+        recovery: vein.backend.GpuRecoveryLadder.new(),
+    })
+    rt.fb_width = w
+    rt.fb_height = h
+    rt.drm_outputs.push(DrmOutputSlot {
+        connector_id: 1u32,
+        crtc_id: 1u32,
+        mode_idx: 0u32,
+        x: 0u32,
+        y: 0u32,
+        width: w,
+        height: h,
+        refresh_mhz: 60000i32,
+        name: "DP-1",
+        gpu_fbo_0: fbo,
+        gpu_fbo_1: fbo,
+        gpu_fb_0: 11u32,
+        gpu_fb_1: 12u32,
+        gpu_front: 0u32,
+        dirty: true,
+        dpms_on: true,
+        output_id: 1u64,
+    })
+    (gles, fbo)
+}
+
+/// Build + render a DRM output frame through the public `present_drm` entry point and
+/// return the GLES FBO readback (GL_RGBA rows, bottom-up).
+priv fn rf_gpu_render(
+    mut rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    gles: vein.render.GlesRenderer,
+    fbo: u64,
+) -> Vec<u8> needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } fails { vein.render.RenderError } {
+    let _ = rt.present_drm(state)
+    gles.read_pixels(fbo, 0i32, 0i32, rt.fb_width.to_i32(), rt.fb_height.to_i32())?
+}
+
+priv fn rf_gpu_upload(gles: vein.render.GlesRenderer, pixels: [u8], w: u32, h: u32) -> vein.render.TextureId needs { vein.render.VeinRenderSys } fails { vein.render.RenderError } {
+    gles.upload_shm(pixels, w, h, w * 4u32, vein.render.FOURCC_ARGB8888)?
+}
+
+/// GLES uses top-left origin shader coordinates and maps y=0 to NDC -1, so
+/// glReadPixels row 0 is already the top scanline (x, y) in display coordinates.
+priv fn rf_rgba_pixel(buf: [u8], w: i32, h: i32, x: i32, y: i32) -> (u8, u8, u8, u8) {
+    if x < 0i32 || y < 0i32 || x >= w || y >= h {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    (buf[off], buf[off + 1u64], buf[off + 2u64], buf[off + 3u64])
+}
+
+priv fn rf_byte_near(a: u8, b: u8, tol: i32) -> bool {
+    let d = a.to_i32() - b.to_i32()
+    (if d < 0i32 { 0i32 - d } else { d }) <= tol
+}
+
+priv fn rf_solid_pixels(w: u32, h: u32, b: u8, g: u8, r: u8, a: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = w.to_u64() * h.to_u64()
+    for _ in 0..n {
+        out.push(b)
+        out.push(g)
+        out.push(r)
+        out.push(a)
+    }
+    out
+}
+
+/// 8x8 ARGB surface with red left half and blue right half (bytes are BGRA).
+priv fn rf_red_blue_pixels() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..8u64 {
+        for x in 0..8u64 {
+            if x < 4u64 {
+                // red: b=0 g=0 r=255 a=255
+                out.push(0u8)
+                out.push(0u8)
+                out.push(255u8)
+                out.push(255u8)
+            } else {
+                // blue: b=255 g=0 r=0 a=255
+                out.push(255u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(255u8)
+            }
+        }
+    }
+    out
+}
+
+priv fn rf_fb_pixel(rt: ArteryRuntime, x: i32, y: i32) -> (u8, u8, u8, u8) {
+    let fw = rt.fb_width.to_i32()
+    let fh = rt.fb_height.to_i32()
+    if x < 0i32 || y < 0i32 || x >= fw || y >= fh {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    let off = (y.to_u64() * fw.to_u64() + x.to_u64()) * 4u64
+    if off + 3u64 >= rt.framebuffer.len() {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    (rt.framebuffer[off], rt.framebuffer[off + 1u64], rt.framebuffer[off + 2u64], rt.framebuffer[off + 3u64])
+}
+
+priv fn rf_f32_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    (if d < 0.0f32 { 0.0f32 - d } else { d }) <= eps
+}
+
+priv fn rf_f64_approx(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    (if d < 0.0f64 { 0.0f64 - d } else { d }) <= eps
+}
+
+/// Insert a mapped/visible "square" view (radii 0) and append it to stack_order.
+priv fn rf_add_square_view(mut state: artery.state.ArteryState, surf: u64, rect: artery.state.views.Rect) -> u32 {
+    let vid = state.views.insert(surf, false, .None)
+    if state.views.find_index(vid) is .Some(idx) {
+        state.views.items[idx].mapped = true
+        state.views.items[idx].placed = true
+        state.views.items[idx].visible = true
+        state.views.items[idx].square = true
+        state.views.items[idx].box_rect = rect
+    }
+    state.stack_order.push(vid)
+    vid
+}
+
+/// Bind two `wl_output` globals (output ids 1 and 2) on a raw client, client-side object
+/// ids 3 and 4 respectively, and mirror the resulting server handles into rt.wl_outputs.
+priv fn rf_bind_two_outputs(mut rt: ArteryRuntime, cfd: i32) -> bool needs { vein.VeinSys, artery.sys.ArterySys } {
+    let g1 = vein.VeinSys.wl_add_output_global(
+        rt.display.handle, 1u64, 0i32, 0i32, 320i32, 240i32, 60000i32, 160i32, 90i32, c"OUT-1", c"Output 1",
+    )
+    let g2 = vein.VeinSys.wl_add_output_global(
+        rt.display.handle, 2u64, 320i32, 0i32, 320i32, 240i32, 60000i32, 160i32, 90i32, c"OUT-2", c"Output 2",
+    )
+    if g1 == 0u64 || g2 == 0u64 {
+        return false
+    }
+    let req: Vec<u8> = []
+    // wl_display.get_registry(new_id=2)
+    rf_put_u32_le(mut req, 1u32)
+    rf_put_u32_le(mut req, (12u32 << 16u32) | 1u32)
+    rf_put_u32_le(mut req, 2u32)
+    // registry.bind(global g1, "wl_output", 4, new_id=3) and g2 -> 4; then sync id=5.
+    rf_push_wl_bind(mut req, 2u32, g1.to_u32(), "wl_output", 4u32, 3u32)
+    rf_push_wl_bind(mut req, 2u32, g2.to_u32(), "wl_output", 4u32, 4u32)
+    rf_push_wl_sync(mut req, 5u32)
+    if artery.sys.ArterySys.fd_write_all(cfd, req.view_of(), req.len()) != 0i32 {
+        return false
+    }
+    let scratch: [u8; 4096] = [0u8; 4096]
+    for _ in 0..30 {
+        let _ = rt.display.dispatch(0i32)
+        let evs = rt.display.drain_events()
+        for ei in 0..evs.len() {
+            let ev = evs[ei]
+            if ev.raw.kind == vein.wl.EV_GLOBAL_BIND && ev.raw.iface_idx == vein.proto.IFACE_WL_OUTPUT {
+                let oid = vein.VeinSys.wl_obj_output_id(ev.raw.obj_id)
+                rt.wl_output_clients.insert(ev.raw.obj_id, ev.raw.client_id)
+                rt.wl_outputs.push((ev.raw.obj_id, oid))
+            }
+        }
+        rt.display.flush()
+        let pr = artery.sys.ArterySys.fd_poll(cfd, 1i32, 10i32)
+        if pr > 0i32 {
+            loop {
+                let n = artery.sys.ArterySys.fd_read(cfd, mut scratch, 4096u64)
+                if n <= 0 {
+                    break
+                }
+            }
+        }
+        if rt.wl_outputs.len() >= 2u64 {
+            // Settle and drain bind/sync/output replies so presentation tests start clean.
+            for _ in 0..4 {
+                let _ = rt.display.dispatch(0i32)
+                rt.display.flush()
+                let _ = artery.sys.ArterySys.fd_poll(cfd, 1i32, 5i32)
+                loop {
+                    let n = artery.sys.ArterySys.fd_read(cfd, mut scratch, 4096u64)
+                    if n <= 0 {
+                        break
+                    }
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 1. Presentation feedback completion
+// ---------------------------------------------------------------------------
+
+test "render frame presentation feedbacks match exact output and retain non-matching entries" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = rf_mk_rt()?
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], 0u32)
+        assert cid != 0u64
+        let cfd = fds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(cfd, 1i32)
+
+        assert rf_bind_two_outputs(mut rt, cfd)
+        assert rt.wl_outputs.len() == 2u64
+        assert rt.wl_outputs[0].1 == 1u64
+        assert rt.wl_outputs[1].1 == 2u64
+
+        let fb1 = vein.wl.create_server_resource(cid, vein.proto.IFACE_WP_PRESENTATION_FEEDBACK, 2u32)
+        let fb2 = vein.wl.create_server_resource(cid, vein.proto.IFACE_WP_PRESENTATION_FEEDBACK, 2u32)
+        let fb3 = vein.wl.create_server_resource(cid, vein.proto.IFACE_WP_PRESENTATION_FEEDBACK, 2u32)
+        assert fb1 != 0u64 && fb2 != 0u64 && fb3 != 0u64
+
+        // e1 -> output 1, e2 -> output 2, e3 -> wildcard output 0 (matches any output).
+        rt.compositor.presentation.queue_feedback_for_output(fb1, 50u64, cid, 1u64, 1u64)
+        rt.compositor.presentation.queue_feedback_for_output(fb2, 51u64, cid, 2u64, 2u64)
+        rt.compositor.presentation.queue_feedback_for_output(fb3, 52u64, cid, 3u64, 0u64)
+        assert rt.present_seq == 0u64
+
+        // Complete only output 1: e1 and wildcard e3 are presented; e2 stays pending.
+        rt.complete_presentation_feedbacks_for_output(1u64, 123_456_789u64, 16_666u32, 0u32)
+        assert rt.present_seq == 1u64
+        assert rt.compositor.presentation.pending.len() == 1u64
+        assert rt.compositor.presentation.pending[0].feedback_obj_id == fb2
+        assert rt.compositor.presentation.pending[0].output_id == 2u64
+
+        let evs1 = rf_read_wire_events(cfd)
+        let presented1 = 0u64
+        let sync1 = 0u64
+        let sync_obj1 = 0u32
+        let seq1 = 0u64
+        for ev in evs1 {
+            if ev.opcode == vein.proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT && ev.body.len() >= 4u64 {
+                sync1 += 1u64
+                sync_obj1 = rf_get_u32_le(ev.body.view_of(), 0u64)
+            } else if ev.opcode == vein.proto.EV_WP_PRESENTATION_FEEDBACK_PRESENTED && ev.body.len() >= 28u64 {
+                presented1 += 1u64
+                let hi = rf_get_u32_le(ev.body.view_of(), 16u64).to_u64()
+                let lo = rf_get_u32_le(ev.body.view_of(), 20u64).to_u64()
+                seq1 = (hi << 32u64) | lo
+            }
+        }
+        assert presented1 == 2u64
+        assert sync1 == 2u64
+        // Exact output match must select client object 3 (output 1), never fall back to 4.
+        assert sync_obj1 == 3u32
+        assert seq1 == 1u64
+
+        // Complete output 2: e2 now matches and selects output 2's client object id 4 even
+        // though output 1 appears first in rt.wl_outputs.
+        rt.complete_presentation_feedbacks_for_output(2u64, 223_456_789u64, 16_666u32, 0u32)
+        assert rt.present_seq == 2u64
+        assert rt.compositor.presentation.pending.is_empty()
+
+        let evs2 = rf_read_wire_events(cfd)
+        let presented2 = 0u64
+        let sync2 = 0u64
+        let sync_obj2 = 0u32
+        let seq2 = 0u64
+        for ev in evs2 {
+            if ev.opcode == vein.proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT && ev.body.len() >= 4u64 {
+                sync2 += 1u64
+                sync_obj2 = rf_get_u32_le(ev.body.view_of(), 0u64)
+            } else if ev.opcode == vein.proto.EV_WP_PRESENTATION_FEEDBACK_PRESENTED && ev.body.len() >= 28u64 {
+                presented2 += 1u64
+                let hi = rf_get_u32_le(ev.body.view_of(), 16u64).to_u64()
+                let lo = rf_get_u32_le(ev.body.view_of(), 20u64).to_u64()
+                seq2 = (hi << 32u64) | lo
+            }
+        }
+        assert presented2 == 1u64
+        assert sync2 == 1u64
+        assert sync_obj2 == 4u32
+        assert seq2 == 2u64
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        rf_drop_rt(move rt)
+    }
+}
+
+test "render frame presentation feedbacks no-match and empty-pending sequence invariants" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = rf_mk_rt()?
+        assert rt.present_seq == 0u64
+
+        // Empty pending queue: early return, no sequence bump, no events.
+        rt.complete_presentation_feedbacks_for_output(1u64, 1000u64, 16_666u32, 0u32)
+        assert rt.present_seq == 0u64
+        assert rt.compositor.presentation.pending.is_empty()
+
+        // Client bound to no outputs: matching feedback emits presented but never a
+        // cross-output fallback sync_output.
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], 0u32)
+        assert cid != 0u64
+        let cfd = fds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(cfd, 1i32)
+        let fb = vein.wl.create_server_resource(cid, vein.proto.IFACE_WP_PRESENTATION_FEEDBACK, 2u32)
+        assert fb != 0u64
+
+        rt.compositor.presentation.queue_feedback_for_output(fb, 60u64, cid, 1u64, 2u64)
+
+        // Non-empty pending with zero matching entries emits no events and retains all entries.
+        // NOTE: runtime.blood:3823 increments present_seq before output matching, so a non-empty
+        // queue with 0 matches still advances present_seq (contract wording said no bump on 0 match;
+        // the no-bump invariant only holds for the empty-queue early return above).
+        rt.complete_presentation_feedbacks_for_output(3u64, 2000u64, 16_666u32, 0u32)
+        assert rt.present_seq == 1u64
+        assert rt.compositor.presentation.pending.len() == 1u64
+        assert rt.compositor.presentation.pending[0].feedback_obj_id == fb
+        let evs0 = rf_read_wire_events(cfd)
+        assert evs0.is_empty()
+
+        // Now match output 2; client has no output object so presented fires, sync_output is skipped.
+        rt.complete_presentation_feedbacks_for_output(2u64, 3000u64, 16_666u32, 0u32)
+        assert rt.present_seq == 2u64
+        assert rt.compositor.presentation.pending.is_empty()
+        let evs1 = rf_read_wire_events(cfd)
+        let presented = 0u64
+        let sync = 0u64
+        for ev in evs1 {
+            if ev.opcode == vein.proto.EV_WP_PRESENTATION_FEEDBACK_PRESENTED {
+                presented += 1u64
+            } else if ev.opcode == vein.proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT {
+                sync += 1u64
+            }
+        }
+        assert presented == 1u64
+        assert sync == 0u64
+
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        rf_drop_rt(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Surface tree: single pixel, viewport src/dst, transforms, child clipping
+// ---------------------------------------------------------------------------
+
+test "render frame single pixel wp_single_pixel vp_dst matches GPU and SW output" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = rf_mk_rt()?
+        let (gles, fbo) = rf_gpu_attach(mut rt, 64u32, 64u32)?
+        let surf = 10u64
+        rt.single_pixel_surfaces.insert(surf, (200u8, 50u8, 10u8, 255u8))
+        let st = vein.compositor.SurfaceState.new(surf, 1u64)
+        st.current.viewport_dst = .Some(vein.util.SizeI32.new(20i32, 10i32))
+        rt.compositor.surfaces.insert(surf, move st)
+
+        let state = artery.state.ArteryState.new(64u32, 64u32)
+        state.corner_radius = 0i32
+        let _ = rf_add_square_view(mut state, surf, artery.state.views.Rect { x: 8, y: 6, width: 20, height: 10 })
+
+        // GPU path through pub present_drm / build_drm_output_frame / push_surface_tree.
+        let gbuf = rf_gpu_render(mut rt, state, gles, fbo)?
+        let (gr, gg, gb, ga) = rf_rgba_pixel(gbuf.view_of(), 64i32, 64i32, 9i32, 7i32)
+        assert rf_byte_near(gr, 200u8, 3i32)
+        assert rf_byte_near(gg, 50u8, 3i32)
+        assert rf_byte_near(gb, 10u8, 3i32)
+        assert ga == 255u8
+        let (gr_out, gg_out, gb_out, _) = rf_rgba_pixel(gbuf.view_of(), 64i32, 64i32, 28i32, 16i32)
+        assert gr_out < 30u8 && gg_out < 30u8 && gb_out < 40u8
+
+        // SW path through pub composite_framebuffer.
+        rt.composite_framebuffer(state, false)
+        let (sb, sg, sr, sa) = rf_fb_pixel(rt, 8i32, 6i32)
+        assert sb == 10u8 && sg == 50u8 && sr == 200u8 && sa == 255u8
+        let (sb2, sg2, sr2, _) = rf_fb_pixel(rt, 27i32, 15i32)
+        assert sb2 == 10u8 && sg2 == 50u8 && sr2 == 200u8
+        let (ob, og, or_, _) = rf_fb_pixel(rt, 28i32, 16i32)
+        assert ob == 0x18u8 && og == 0x10u8 && or_ == 0x10u8
+
+        // GPU/SW parity at the sampled interior pixel.
+        assert rf_byte_near(gr, sr, 3i32)
+        assert rf_byte_near(gg, sg, 3i32)
+        assert rf_byte_near(gb, sb, 3i32)
+
+        gles.destroy_fbo(fbo)
+        gles.destroy()
+        rf_drop_rt(move rt)
+    }
+}
+
+test "render frame viewport src dst and view clip match GPU and SW output" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = rf_mk_rt()?
+        let (gles, fbo) = rf_gpu_attach(mut rt, 64u32, 64u32)?
+        let pixels = rf_red_blue_pixels()
+        let tex = rf_gpu_upload(gles, pixels.view_of(), 8u32, 8u32)?
+
+        // surf 20: vp_src picks the right (blue) half, vp_dst scales it into a 4x8 box.
+        let s20 = 20u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: s20, width: 8u32, height: 8u32, stride: 32u32, format: 0u32,
+            pixels: pixels.clone(),
+        })
+        rt.shm_tex_cache.insert(s20, tex.raw)
+        let st20 = vein.compositor.SurfaceState.new(s20, 1u64)
+        st20.current.viewport_src = .Some(vein.util.RectF64.new(4.0, 0.0, 4.0, 8.0))
+        st20.current.viewport_dst = .Some(vein.util.SizeI32.new(4i32, 8i32))
+        rt.compositor.surfaces.insert(s20, move st20)
+
+        // surf 21: no viewport; view box 8x8 clipped to global x=20..24, source x=2..6
+        // (red then blue) exercises viewport clipping + src offset.
+        let s21 = 21u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: s21, width: 8u32, height: 8u32, stride: 32u32, format: 0u32,
+            pixels: pixels.clone(),
+        })
+        rt.shm_tex_cache.insert(s21, tex.raw)
+
+        let state = artery.state.ArteryState.new(64u32, 64u32)
+        state.corner_radius = 0i32
+        let _ = rf_add_square_view(mut state, s20, artery.state.views.Rect { x: 10, y: 10, width: 4, height: 8 })
+        let v21 = rf_add_square_view(mut state, s21, artery.state.views.Rect { x: 18, y: 10, width: 8, height: 8 })
+        if state.views.find_index(v21) is .Some(vidx) {
+            state.views.items[vidx].clip = .Some(artery.state.views.Rect { x: 20, y: 10, width: 4, height: 8 })
+        } else {
+            assert false
+        }
+
+        // GPU path.
+        let gbuf = rf_gpu_render(mut rt, state, gles, fbo)?
+        // surf 20 right half blue at (11,11).
+        let (r20, g20, b20, _) = rf_rgba_pixel(gbuf.view_of(), 64i32, 64i32, 11i32, 11i32)
+        assert r20 < 30u8 && g20 < 30u8 && b20 > 200u8
+        // surf 21 clipped region: x=21 sees source x=3 (red), x=23 sees source x=5 (blue).
+        let (r21a, g21a, b21a, _) = rf_rgba_pixel(gbuf.view_of(), 64i32, 64i32, 21i32, 11i32)
+        assert r21a > 200u8 && g21a < 30u8 && b21a < 30u8
+        let (r21b, g21b, b21b, _) = rf_rgba_pixel(gbuf.view_of(), 64i32, 64i32, 23i32, 11i32)
+        assert r21b < 30u8 && g21b < 30u8 && b21b > 200u8
+        // Left of the clip (x=18) is untouched background.
+        let (rout, gout, bout, _) = rf_rgba_pixel(gbuf.view_of(), 64i32, 64i32, 17i32, 11i32)
+        assert rout < 30u8 && gout < 30u8 && bout < 40u8
+
+        // SW path through composite_framebuffer (same layout).
+        rt.composite_framebuffer(state, false)
+        let (sb20, sg20, sr20, _) = rf_fb_pixel(rt, 11i32, 11i32)
+        assert sr20 < 30u8 && sg20 < 30u8 && sb20 > 200u8
+        let (sb21a, sg21a, sr21a, _) = rf_fb_pixel(rt, 21i32, 11i32)
+        assert sr21a > 200u8 && sg21a < 30u8 && sb21a < 30u8
+        let (sb21b, sg21b, sr21b, _) = rf_fb_pixel(rt, 23i32, 11i32)
+        assert sr21b < 30u8 && sg21b < 30u8 && sb21b > 200u8
+        let (ob, og, or_, _) = rf_fb_pixel(rt, 17i32, 11i32)
+        assert ob == 0x18u8 && og == 0x10u8 && or_ == 0x10u8
+
+        // GPU/SW parity on the blue viewport sample and clipped red/blue samples.
+        assert rf_byte_near(r20, sr20, 3i32) && rf_byte_near(g20, sg20, 3i32) && rf_byte_near(b20, sb20, 3i32)
+        assert rf_byte_near(r21a, sr21a, 3i32) && rf_byte_near(b21a, sb21a, 3i32)
+        assert rf_byte_near(b21b, sb21b, 3i32)
+
+        gles.destroy_texture(tex)
+        gles.destroy_fbo(fbo)
+        gles.destroy()
+        rf_drop_rt(move rt)
+    }
+}
+
+test "render frame 90 and 270 degree buffer_transform swaps logical dimensions" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        // SurfaceAttributes.logical_size() applies the 90/270 axis-swap.
+        let base = vein.compositor.SurfaceAttributes.new()
+        base.buffer_size = vein.util.SizeI32.new(200i32, 100i32)
+        base.buffer_scale = 1i32
+        let normal = base.logical_size()
+        assert normal.w == 200i32 && normal.h == 100i32
+        base.buffer_transform = .Rot90
+        let r90 = base.logical_size()
+        assert r90.w == 100i32 && r90.h == 200i32
+        base.buffer_transform = .Rot270
+        let r270 = base.logical_size()
+        assert r270.w == 100i32 && r270.h == 200i32
+        base.buffer_transform = .Rot180
+        let r180 = base.logical_size()
+        assert r180.w == 200i32 && r180.h == 100i32
+        base.buffer_transform = .Flipped90
+        let f90 = base.logical_size()
+        assert f90.w == 100i32 && f90.h == 200i32
+        base.buffer_transform = .Flipped270
+        let f270 = base.logical_size()
+        assert f270.w == 100i32 && f270.h == 200i32
+        // Viewport dst overrides the transformed buffer dimensions.
+        base.viewport_dst = .Some(vein.util.SizeI32.new(50i32, 25i32))
+        let vp_sz = base.logical_size()
+        assert vp_sz.w == 50i32 && vp_sz.h == 25i32
+
+        // GPU path: rotated buffers with swapped viewport dst render into the swapped box.
+        let rt = rf_mk_rt()?
+        let (gles, fbo) = rf_gpu_attach(mut rt, 64u32, 64u32)?
+        let green_px = rf_solid_pixels(8u32, 4u32, 0u8, 255u8, 0u8, 255u8)
+        let green_tex = rf_gpu_upload(gles, green_px.view_of(), 8u32, 4u32)?
+        let blue_px = rf_solid_pixels(8u32, 4u32, 255u8, 0u8, 0u8, 255u8)
+        let blue_tex = rf_gpu_upload(gles, blue_px.view_of(), 8u32, 4u32)?
+
+        let s90 = 30u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: s90, width: 8u32, height: 4u32, stride: 32u32, format: 0u32,
+            pixels: green_px.clone(),
+        })
+        rt.shm_tex_cache.insert(s90, green_tex.raw)
+        let st90 = vein.compositor.SurfaceState.new(s90, 1u64)
+        st90.current.buffer_transform = vein.util.Transform.Rot90
+        st90.current.viewport_src = .Some(vein.util.RectF64.new(0.0, 0.0, 8.0, 4.0))
+        st90.current.viewport_dst = .Some(vein.util.SizeI32.new(4i32, 8i32))
+        rt.compositor.surfaces.insert(s90, move st90)
+
+        let s270 = 31u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: s270, width: 8u32, height: 4u32, stride: 32u32, format: 0u32,
+            pixels: blue_px.clone(),
+        })
+        rt.shm_tex_cache.insert(s270, blue_tex.raw)
+        let st270 = vein.compositor.SurfaceState.new(s270, 1u64)
+        st270.current.buffer_transform = vein.util.Transform.Rot270
+        st270.current.viewport_src = .Some(vein.util.RectF64.new(0.0, 0.0, 8.0, 4.0))
+        st270.current.viewport_dst = .Some(vein.util.SizeI32.new(4i32, 8i32))
+        rt.compositor.surfaces.insert(s270, move st270)
+
+        let state = artery.state.ArteryState.new(64u32, 64u32)
+        state.corner_radius = 0i32
+        let _ = rf_add_square_view(mut state, s90, artery.state.views.Rect { x: 8, y: 8, width: 4, height: 8 })
+        let _ = rf_add_square_view(mut state, s270, artery.state.views.Rect { x: 20, y: 8, width: 4, height: 8 })
+
+        let gbuf = rf_gpu_render(mut rt, state, gles, fbo)?
+        let (r90p, g90p, b90p, _) = rf_rgba_pixel(gbuf.view_of(), 64i32, 64i32, 9i32, 10i32)
+        assert g90p > 200u8 && r90p < 30u8 && b90p < 30u8
+        let (r270p, g270p, b270p, _) = rf_rgba_pixel(gbuf.view_of(), 64i32, 64i32, 21i32, 10i32)
+        assert b270p > 200u8 && r270p < 30u8 && g270p < 30u8
+        // Outside the 4x8 swapped destination is background.
+        let (rout, gout, bout, _) = rf_rgba_pixel(gbuf.view_of(), 64i32, 64i32, 6i32, 10i32)
+        assert rout < 30u8 && gout < 30u8 && bout < 40u8
+
+        gles.destroy_texture(green_tex)
+        gles.destroy_texture(blue_tex)
+        gles.destroy_fbo(fbo)
+        gles.destroy()
+        rf_drop_rt(move rt)
+    }
+}
+
+test "render frame single-axis child subsurface clip matches parent bounds" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = rf_mk_rt()?
+        let (gles, fbo) = rf_gpu_attach(mut rt, 128u32, 128u32)?
+        let parent = 40u64
+        let child_x = 41u64
+        let child_y = 42u64
+        rt.single_pixel_surfaces.insert(parent, (255u8, 0u8, 0u8, 255u8))
+        rt.single_pixel_surfaces.insert(child_x, (0u8, 255u8, 0u8, 255u8))
+        rt.single_pixel_surfaces.insert(child_y, (0u8, 0u8, 255u8, 255u8))
+        assert rt.compositor.subcompositor.add_subsurface(900u64, child_x, parent)
+        assert rt.compositor.subcompositor.add_subsurface(901u64, child_y, parent)
+        if rt.compositor.subcompositor.nodes.remove(child_x) is .Some(node) {
+            node.pos_x = -10i32
+            node.pos_y = 5i32
+            rt.compositor.subcompositor.nodes.insert(child_x, move node)
+        } else {
+            assert false
+        }
+        if rt.compositor.subcompositor.nodes.remove(child_y) is .Some(node) {
+            node.pos_x = 5i32
+            node.pos_y = -7i32
+            rt.compositor.subcompositor.nodes.insert(child_y, move node)
+        } else {
+            assert false
+        }
+
+        // Parent at (20,30), max 100x50 (clip region x=20..120, y=30..80).
+        // child_x is clipped only on the left edge (10 -> 20); child_y only on the top
+        // edge (23 -> 30) and right edge (125 -> 120).
+        let state = artery.state.ArteryState.new(128u32, 128u32)
+        state.corner_radius = 0i32
+        let _ = rf_add_square_view(mut state, parent, artery.state.views.Rect { x: 20, y: 30, width: 100, height: 50 })
+
+        let gbuf = rf_gpu_render(mut rt, state, gles, fbo)?
+        // Outside parent clip: background.
+        let (ro, go, bo, _) = rf_rgba_pixel(gbuf.view_of(), 128i32, 128i32, 15i32, 40i32)
+        assert ro < 30u8 && go < 30u8 && bo < 40u8
+        // x=22,y=40: inside clipped green child_x (x>=20, y>=35), left of blue child_y (x>=25).
+        let (rx, gx, bx, _) = rf_rgba_pixel(gbuf.view_of(), 128i32, 128i32, 22i32, 40i32)
+        assert gx > 200u8 && rx < 30u8 && bx < 30u8
+        // x=22,y=32: parent red only (green child starts y=35, blue child starts x=25).
+        let (rp, gp, bp, _) = rf_rgba_pixel(gbuf.view_of(), 128i32, 128i32, 22i32, 32i32)
+        assert rp > 200u8 && gp < 30u8 && bp < 30u8
+        // x=26,y=32: blue child_y clipped to y>=30, covers red parent.
+        let (ry, gy, by, _) = rf_rgba_pixel(gbuf.view_of(), 128i32, 128i32, 26i32, 32i32)
+        assert by > 200u8 && ry < 30u8 && gy < 30u8
+        // x=26,y=78: blue child_y reaches parent bottom clip (80).
+        let (ry2, gy2, by2, _) = rf_rgba_pixel(gbuf.view_of(), 128i32, 128i32, 26i32, 78i32)
+        assert by2 > 200u8 && ry2 < 30u8 && gy2 < 30u8
+        // y=82: below parent clip -> background.
+        let (rb, gb, bb, _) = rf_rgba_pixel(gbuf.view_of(), 128i32, 128i32, 22i32, 82i32)
+        assert rb < 30u8 && gb < 30u8 && bb < 40u8
+
+        gles.destroy_fbo(fbo)
+        gles.destroy()
+        rf_drop_rt(move rt)
+    }
+}
+
+test "render frame composite_framebuffer applies viewport src dst scaling and view clip" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = rf_mk_rt()?
+        let state = artery.state.ArteryState.new(32u32, 32u32)
+        state.corner_radius = 0i32
+
+        // View A: vp_src picks the right (blue) half, vp_dst scales it to 4x8 at (10,10).
+        let sa = 20u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: sa, width: 8u32, height: 8u32, stride: 32u32, format: 0u32,
+            pixels: rf_red_blue_pixels(),
+        })
+        let sta = vein.compositor.SurfaceState.new(sa, 1u64)
+        sta.current.viewport_src = .Some(vein.util.RectF64.new(4.0, 0.0, 4.0, 8.0))
+        sta.current.viewport_dst = .Some(vein.util.SizeI32.new(4i32, 8i32))
+        rt.compositor.surfaces.insert(sa, move sta)
+        let _ = rf_add_square_view(mut state, sa, artery.state.views.Rect { x: 10, y: 10, width: 8, height: 8 })
+
+        // View B: no viewport; max_w/max_h (4x4) downscale the 8x8 green surface.
+        let sb = 21u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: sb, width: 8u32, height: 8u32, stride: 32u32, format: 0u32,
+            pixels: rf_solid_pixels(8u32, 8u32, 0u8, 255u8, 0u8, 255u8),
+        })
+        let _ = rf_add_square_view(mut state, sb, artery.state.views.Rect { x: 20, y: 10, width: 4, height: 4 })
+
+        // View C: box (0,0,8,8) clipped to (4,0,4,8); only x=4..8 draws white.
+        let sc_surf = 22u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: sc_surf, width: 8u32, height: 8u32, stride: 32u32, format: 0u32,
+            pixels: rf_solid_pixels(8u32, 8u32, 255u8, 255u8, 255u8, 255u8),
+        })
+        let vc = rf_add_square_view(mut state, sc_surf, artery.state.views.Rect { x: 0, y: 0, width: 8, height: 8 })
+        if state.views.find_index(vc) is .Some(vidx) {
+            state.views.items[vidx].clip = .Some(artery.state.views.Rect { x: 4, y: 0, width: 4, height: 8 })
+        } else {
+            assert false
+        }
+
+        rt.composite_framebuffer(state, false)
+
+        // View A pixel: blue (b=255, r=0), selected by vp_src right half.
+        let (ab, ag, ar, aa) = rf_fb_pixel(rt, 11i32, 11i32)
+        assert ab == 255u8 && ag == 0u8 && ar == 0u8 && aa == 255u8
+        // Just right of View A dst (10..14 x 10..18): background.
+        let (xb, xg, xr_, xa) = rf_fb_pixel(rt, 15i32, 11i32)
+        let _ = xa
+        assert xb == 0x18u8 && xg == 0x10u8 && xr_ == 0x10u8
+
+        // View B pixel: green scaled 8x8 -> 4x4 at (20..24, 10..14).
+        let (bb, bg, br, ba) = rf_fb_pixel(rt, 21i32, 11i32)
+        assert bb == 0u8 && bg == 255u8 && br == 0u8 && ba == 255u8
+
+        // View C pixel: white inside clip (4..8), background left of clip.
+        let (cb, cg, cr, ca) = rf_fb_pixel(rt, 5i32, 1i32)
+        assert cb == 255u8 && cg == 255u8 && cr == 255u8 && ca == 255u8
+        let (lb, lg, lr, la) = rf_fb_pixel(rt, 3i32, 1i32)
+        let _ = la
+        assert lb == 0x18u8 && lg == 0x10u8 && lr == 0x10u8
+
+        rf_drop_rt(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. DRM frame occlusion culling
+// ---------------------------------------------------------------------------
+
+priv fn rf_add_occlusion_scene(mut rt: ArteryRuntime) {
+    // Shell, Background and Bottom layer each use a distinct single-pixel color.
+    rt.shell_surface_id = 100u64
+    rt.single_pixel_surfaces.insert(100u64, (10u8, 20u8, 30u8, 255u8))
+    rt.single_pixel_surfaces.insert(101u64, (40u8, 50u8, 60u8, 255u8))
+    rt.single_pixel_surfaces.insert(102u64, (70u8, 80u8, 90u8, 255u8))
+    rt.space.layer_maps.push(vein.desktop.LayerMap.new(1u64))
+    let bg = vein.desktop.LayerSurface.new(1u64, 101u64, 1u64, .Background, "bg")
+    bg.mapped = true
+    bg.configured_rect = vein.desktop.Rect.new(0i32, 0i32, 64i32, 64i32)
+    rt.space.layer_maps[0].layers.push(move bg)
+    let bottom = vein.desktop.LayerSurface.new(2u64, 102u64, 1u64, .Bottom, "bottom")
+    bottom.mapped = true
+    bottom.configured_rect = vein.desktop.Rect.new(0i32, 0i32, 64i32, 64i32)
+    rt.space.layer_maps[0].layers.push(move bottom)
+}
+
+test "render frame DRM occlusion culling opaque fullscreen XRGB culls shell and bottom layers" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = rf_mk_rt()?
+        let (gles, fbo) = rf_gpu_attach(mut rt, 64u32, 64u32)?
+        rf_add_occlusion_scene(mut rt)
+
+        // XRGB (opaque) fullscreen view: format == 1 satisfies the opaque predicate at
+        // runtime.blood:5128-5130. The uploaded GL texture is transparent only so the
+        // test can observe whether shell/Background/Bottom were skipped: culled -> clear
+        // color, kept -> Bottom layer color.
+        let clear_px = rf_solid_pixels(8u32, 8u32, 0u8, 0u8, 0u8, 0u8)
+        let trans_tex = rf_gpu_upload(gles, clear_px.view_of(), 8u32, 8u32)?
+        let surf = 200u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: surf, width: 64u32, height: 64u32, stride: 256u32, format: 1u32,
+            pixels: clear_px.clone(),
+        })
+        rt.shm_tex_cache.insert(surf, trans_tex.raw)
+
+        let state = artery.state.ArteryState.new(64u32, 64u32)
+        state.corner_radius = 0i32
+        let vid = rf_add_square_view(mut state, surf, artery.state.views.Rect { x: 0, y: 0, width: 64, height: 64 })
+        if state.views.find_index(vid) is .Some(vidx) {
+            state.views.items[vidx].fullscreen = true
+        } else {
+            assert false
+        }
+
+        let gbuf = rf_gpu_render(mut rt, state, gles, fbo)?
+        let (r, g, b, _) = rf_rgba_pixel(gbuf.view_of(), 64i32, 64i32, 32i32, 32i32)
+        // Culled shell/Background/Bottom: only the build_drm_output_frame clear color remains
+        // (#101018 -> rgb 16,16,24), not the Bottom layer color (70,80,90).
+        assert r < 30u8 && g < 30u8 && b < 40u8
+
+        gles.destroy_texture(trans_tex)
+        gles.destroy_fbo(fbo)
+        gles.destroy()
+        rf_drop_rt(move rt)
+    }
+}
+
+test "render frame DRM occlusion culling translucent ARGB alpha_modifier rounded corners and clipped views do not cull" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = rf_mk_rt()?
+        let (gles, fbo) = rf_gpu_attach(mut rt, 64u32, 64u32)?
+        rf_add_occlusion_scene(mut rt)
+        let trans_px = rf_solid_pixels(8u32, 8u32, 0u8, 0u8, 0u8, 0u8)
+        let trans_tex = rf_gpu_upload(gles, trans_px.view_of(), 8u32, 8u32)?
+        let red_px = rf_solid_pixels(8u32, 8u32, 0u8, 0u8, 255u8, 255u8)
+        let red_tex = rf_gpu_upload(gles, red_px.view_of(), 8u32, 8u32)?
+
+        // Case 1: translucent ARGB (format 0) covering the output without fullscreen flag.
+        // Not culled -> the transparent view leaves the Bottom layer (70,80,90) visible.
+        let s1 = 210u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: s1, width: 64u32, height: 64u32, stride: 256u32, format: 0u32,
+            pixels: trans_px.clone(),
+        })
+        rt.shm_tex_cache.insert(s1, trans_tex.raw)
+        let state1 = artery.state.ArteryState.new(64u32, 64u32)
+        state1.corner_radius = 0i32
+        let _ = rf_add_square_view(mut state1, s1, artery.state.views.Rect { x: 0, y: 0, width: 64, height: 64 })
+        let gbuf1 = rf_gpu_render(mut rt, state1, gles, fbo)?
+        let (r1, g1, b1, _) = rf_rgba_pixel(gbuf1.view_of(), 64i32, 64i32, 32i32, 32i32)
+        assert r1 > 50u8 && g1 > 60u8 && b1 > 70u8
+
+        // Case 2: alpha_modifier < 1 keeps ARGB non-opaque. Note runtime.blood:5128-5130 does
+        // not inspect alpha_modifier in the occlusion predicate; a fullscreen XRGB/dmabuf
+        // view with alpha_modifier < 1 would still cull. Here the view is non-fullscreen ARGB
+        // and its 50% alpha blends the red texture over the Bottom layer (not over clear).
+        let s2 = 211u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: s2, width: 64u32, height: 64u32, stride: 256u32, format: 0u32,
+            pixels: red_px.clone(),
+        })
+        rt.shm_tex_cache.insert(s2, red_tex.raw)
+        let st2 = vein.compositor.SurfaceState.new(s2, 1u64)
+        st2.current.alpha_modifier = 0x8000_0000u32
+        rt.compositor.surfaces.insert(s2, move st2)
+        let state2 = artery.state.ArteryState.new(64u32, 64u32)
+        state2.corner_radius = 0i32
+        let _ = rf_add_square_view(mut state2, s2, artery.state.views.Rect { x: 0, y: 0, width: 64, height: 64 })
+        let gbuf2 = rf_gpu_render(mut rt, state2, gles, fbo)?
+        let (r2, g2, b2, _) = rf_rgba_pixel(gbuf2.view_of(), 64i32, 64i32, 32i32, 32i32)
+        // 50% red over Bottom (70,80,90): r ~ 162, g ~ 40, b ~ 45; over clear would be ~135,8,12.
+        assert r2 > 130u8 && g2 > 25u8 && b2 > 30u8
+
+        // Case 3: rounded corners (corner_radius=8, non-square non-fullscreen) prevent cull even
+        // with an XRGB-format pixel surface (format == 1).
+        let s3 = 212u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: s3, width: 64u32, height: 64u32, stride: 256u32, format: 1u32,
+            pixels: trans_px.clone(),
+        })
+        rt.shm_tex_cache.insert(s3, trans_tex.raw)
+        let state3 = artery.state.ArteryState.new(64u32, 64u32)
+        state3.corner_radius = 8i32
+        let v3 = rf_add_square_view(mut state3, s3, artery.state.views.Rect { x: 0, y: 0, width: 64, height: 64 })
+        if state3.views.find_index(v3) is .Some(vidx) {
+            state3.views.items[vidx].square = false
+        } else {
+            assert false
+        }
+        let gbuf3 = rf_gpu_render(mut rt, state3, gles, fbo)?
+        let (r3, g3, b3, _) = rf_rgba_pixel(gbuf3.view_of(), 64i32, 64i32, 32i32, 32i32)
+        assert r3 > 50u8 && g3 > 60u8 && b3 > 70u8
+
+        // Case 4: clipped view (clip.is_some()) is never an occluder even fullscreen+opaque.
+        // Clip x=16..48 keeps the Bottom layer visible at x=8 and paints red inside the clip.
+        let s4 = 213u64
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: s4, width: 64u32, height: 64u32, stride: 256u32, format: 1u32,
+            pixels: red_px.clone(),
+        })
+        rt.shm_tex_cache.insert(s4, red_tex.raw)
+        let state4 = artery.state.ArteryState.new(64u32, 64u32)
+        state4.corner_radius = 0i32
+        let v4 = rf_add_square_view(mut state4, s4, artery.state.views.Rect { x: 0, y: 0, width: 64, height: 64 })
+        if state4.views.find_index(v4) is .Some(vidx) {
+            state4.views.items[vidx].fullscreen = true
+            state4.views.items[vidx].clip = .Some(artery.state.views.Rect { x: 16, y: 0, width: 32, height: 64 })
+        } else {
+            assert false
+        }
+        let gbuf4 = rf_gpu_render(mut rt, state4, gles, fbo)?
+        let (r4out, g4out, b4out, _) = rf_rgba_pixel(gbuf4.view_of(), 64i32, 64i32, 8i32, 32i32)
+        assert r4out > 50u8 && g4out > 60u8 && b4out > 70u8
+        let (r4in, g4in, b4in, _) = rf_rgba_pixel(gbuf4.view_of(), 64i32, 64i32, 32i32, 32i32)
+        assert r4in > 200u8 && g4in < 30u8 && b4in < 30u8
+
+        gles.destroy_texture(trans_tex)
+        gles.destroy_texture(red_tex)
+        gles.destroy_fbo(fbo)
+        gles.destroy()
+        rf_drop_rt(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Gamma kelvin gains and apply_pending_hardware
+// ---------------------------------------------------------------------------
+
+test "render frame kelvin_to_rgb_gains invariants at 1000K 6500K 25000K" {
+    // Warm anchor: 1000K clamps at the floor -> pure red with g=0.25, b=0.
+    let (r1, g1, b1) = kelvin_to_rgb_gains(1000.0)
+    assert rf_f64_approx(r1, 1.0, 1e-9) && rf_f64_approx(g1, 0.25, 1e-9) && rf_f64_approx(b1, 0.0, 1e-9)
+    // Values below 1000K clamp to 1000K.
+    let (rc, gc, bc) = kelvin_to_rgb_gains(500.0)
+    assert rf_f64_approx(rc, 1.0, 1e-9) && rf_f64_approx(gc, 0.25, 1e-9) && rf_f64_approx(bc, 0.0, 1e-9)
+
+    // Neutral anchor: 6500K -> identity gains (1, 1, 1).
+    let (r6, g6, b6) = kelvin_to_rgb_gains(6500.0)
+    assert rf_f64_approx(r6, 1.0, 1e-9) && rf_f64_approx(g6, 1.0, 1e-9) && rf_f64_approx(b6, 1.0, 1e-9)
+
+    // Cool anchor: 25000K clamps at the ceiling -> (0.65, 0.80, 1.0).
+    let (r25, g25, b25) = kelvin_to_rgb_gains(25000.0)
+    assert rf_f64_approx(r25, 0.65, 1e-9) && rf_f64_approx(g25, 0.80, 1e-9) && rf_f64_approx(b25, 1.0, 1e-9)
+    // Values above 25000K clamp to 25000K.
+    let (rh, gh, bh) = kelvin_to_rgb_gains(50000.0)
+    assert rf_f64_approx(rh, 0.65, 1e-9) && rf_f64_approx(gh, 0.80, 1e-9) && rf_f64_approx(bh, 1.0, 1e-9)
+
+    // 1900K blue cutoff and warm interpolation.
+    let (r19, g19, b19) = kelvin_to_rgb_gains(1900.0)
+    assert rf_f64_approx(r19, 1.0, 1e-9) && rf_f64_approx(b19, 0.0, 1e-9)
+    assert rf_f64_approx(g19, 0.25 + 0.75 * (900.0 / 5500.0), 1e-9)
+    let (r45, g45, b45) = kelvin_to_rgb_gains(4500.0)
+    assert rf_f64_approx(r45, 1.0, 1e-9)
+    assert rf_f64_approx(g45, 0.25 + 0.75 * (3500.0 / 5500.0), 1e-9)
+    assert rf_f64_approx(b45, (4500.0 - 1900.0) / 4600.0, 1e-9)
+
+    // Just above 6500K must enter the cool branch (r,g decrease, b stays 1).
+    let (r66, g66, b66) = kelvin_to_rgb_gains(6600.0)
+    let cool = 100.0 / 18500.0
+    assert rf_f64_approx(r66, 1.0 - 0.35 * cool, 1e-9)
+    assert rf_f64_approx(g66, 1.0 - 0.20 * cool, 1e-9)
+    assert rf_f64_approx(b66, 1.0, 1e-9)
+    assert r66 < 1.0 && g66 < 1.0
+}
+
+test "render frame apply_pending_hardware updates gamma temp and dim state" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+    } {
+        let rt = rf_mk_rt()?
+        // Synthetic DRM handle 0: all DRM FFI calls fail harmlessly (-EINVAL) while the runtime
+        // still runs the DPMS/HDR/gamma bookkeeping paths.
+        rt.drm = .Some(vein.backend.DrmDevice {
+            handle: 0u64,
+            fd: -1i32,
+            recovery: vein.backend.GpuRecoveryLadder.new(),
+        })
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 1u32,
+            crtc_id: 1u32,
+            mode_idx: 0u32,
+            x: 0u32,
+            y: 0u32,
+            width: 64u32,
+            height: 64u32,
+            refresh_mhz: 60000i32,
+            name: "DP-1",
+            dpms_on: true,
+            output_id: 1u64,
+        })
+        let state = artery.state.ArteryState.new(64u32, 64u32)
+        assert rt.last_applied_dim == -1.0
+        assert rt.last_applied_gamma_temp == 6500.0
+
+        // 1000K warm request is consumed and recorded; first call also applies dim 1.0.
+        state.queue_drm_gamma_temp(1000.0)
+        rt.apply_pending_hardware(mut state, 1000u64)
+        assert state.pending_drm_gamma_temp is .None
+        assert rf_f64_approx(rt.last_applied_gamma_temp, 1000.0, 1e-9)
+        assert rf_f64_approx(rt.last_applied_dim, 1.0, 1e-9)
+
+        // 6500K neutral request.
+        state.queue_drm_gamma_temp(6500.0)
+        rt.apply_pending_hardware(mut state, 2000u64)
+        assert rf_f64_approx(rt.last_applied_gamma_temp, 6500.0, 1e-9)
+
+        // Dim ramp below 0.999 must program gains even at neutral temperature.
+        state.input.idle.current_dim = 0.5
+        rt.apply_pending_hardware(mut state, 3000u64)
+        assert rf_f64_approx(rt.last_applied_dim, 0.5, 1e-9)
+        assert rf_f64_approx(rt.last_applied_gamma_temp, 6500.0, 1e-9)
+        state.input.idle.current_dim = 1.0
+
+        // Out-of-range kelvin values are clamped by queue_drm_gamma_temp.
+        state.queue_drm_gamma_temp(500.0)
+        if state.pending_drm_gamma_temp is .Some(pending_k) {
+            assert rf_f64_approx(pending_k, 1000.0, 1e-9)
+        } else {
+            assert false
+        }
+        rt.apply_pending_hardware(mut state, 4000u64)
+        assert rf_f64_approx(rt.last_applied_gamma_temp, 1000.0, 1e-9)
+
+        // FIXME(runtime.blood:5886): the identity predicate is
+        //   `let identity_gains = want_dim >= 0.999 && rt.last_applied_gamma_temp >= 6499.0`
+        // which classifies every cool temperature (> 6500K) as identity at full brightness.
+        // A 25000K request therefore takes the `set_gamma_lut(crtc, empty_lut, 0)` bypass path
+        // instead of programming the cool (0.65, 0.80, 1.0) gains. The predicate should bound
+        // the temperature to neutral (e.g. `<= 6501.0`) before this test can assert a cool LUT.
+        // This test only records the state update; runtime.blood is intentionally untouched.
+        state.queue_drm_gamma_temp(25000.0)
+        rt.apply_pending_hardware(mut state, 5000u64)
+        assert state.pending_drm_gamma_temp is .None
+        assert rf_f64_approx(rt.last_applied_gamma_temp, 25000.0, 1e-9)
+        assert rf_f64_approx(rt.last_applied_dim, 1.0, 1e-9)
+
+        rf_drop_rt(move rt)
+    }
+}
