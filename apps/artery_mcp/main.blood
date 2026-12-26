@@ -519,10 +519,10 @@ pub struct ToolAction {
 }
 
 priv fn extract_json_str(json: str, key: str) -> Option<str> {
-    let trimmed = json.trim()
-    if !trimmed.starts_with("{") {
+    if !is_json_object_text(json) {
         return .None
     }
+    let trimmed = json.trim()
     let bytes = std.bytes.of_str(trimmed)
     let cur = std.json.Cursor.new(bytes.view_of())
     cur.opt_str(key) catch { std.json.Bad { .. } => .None }
@@ -658,6 +658,11 @@ priv fn write_all_fd(fd: i32, data: [u8], deadline_ns: u64) -> Result<(), str> n
     .Ok(())
 }
 
+/// Returns true iff `req` is a single NDJSON payload with no raw LF, CR, or NUL bytes.
+pub fn valid_ndjson_request(req: str) -> bool {
+    !req.contains("\n") && !req.contains("\r") && !has_nul(req)
+}
+
 /// Exchange one NDJSON request on an already-connected non-blocking socket fd.
 pub fn exchange_fd(
     fd: i32,
@@ -665,6 +670,9 @@ pub fn exchange_fd(
     mode: ReplyMode,
     timeout_ms: i32,
 ) -> Result<str, str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    if !valid_ndjson_request(req_json) {
+        return .Err("IPC request must be a single NDJSON line (no newline, carriage return, or NUL bytes)")
+    }
     let effective_timeout_ms = std.num.clamp(timeout_ms, 1, MAX_TIMEOUT_MS)
     let budget_ns = std.u64.saturating_mul(effective_timeout_ms.to_u64(), 1_000_000u64)
     let deadline_ns = std.u64.saturating_add(std.sys.Clock.now(), budget_ns)
@@ -772,6 +780,9 @@ pub fn send_to_socket(
 ) -> Result<str, str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
     if req_json.len() > MAX_MCP_REQUEST_BYTES {
         return .Err("IPC request exceeds maximum size ($MAX_MCP_REQUEST_BYTES bytes)")
+    }
+    if !valid_ndjson_request(req_json) {
+        return .Err("IPC request must be a single NDJSON line (no newline, carriage return, or NUL bytes)")
     }
     if socket_path.is_empty() || has_nul(socket_path) {
         return .Err("failed to connect to compositor socket: invalid or NUL-containing socket path")
@@ -1099,4 +1110,77 @@ test "mcp_socket_validate_and_peer_live" {
         // Nonexistent explicit path still resolves (path resolution only).
         assert resolve_socket_path(.Some("$base/missing.sock")) == .Ok("$base/missing.sock")
     }
+}
+
+test "mcp_rejects_ndjson_frame_injection_in_requests" {
+    assert valid_ndjson_request("{\"type\":\"view.query\"}")
+    assert !valid_ndjson_request("{\"type\":\"view.query\"}\n")
+    assert !valid_ndjson_request("{\"type\":\"a\"}\n{\"type\":\"b\"}")
+    assert !valid_ndjson_request("{\"type\":\"a\"}\r{\"type\":\"b\"}")
+    assert !valid_ndjson_request("{\"type\":\"a\"}\r\n{\"type\":\"b\"}")
+    assert !valid_ndjson_request("{\"type\":\"a\"}\0{\"type\":\"b\"}")
+
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        let (client_fd, server_fd) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(client_fd)
+        defer artery.bridge.close_fd(server_fd)
+        let buf: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+        let got_n = std.ffi.CSize.from_u64(0u64)
+
+        let bad_reqs: Vec<str> = [
+            "{\"type\":\"view.query\"}\n",
+            "{\"type\":\"view.focus\",\"id\":1}\n{\"type\":\"session.lock\"}",
+            "{\"type\":\"view.focus\"}\r\n{\"type\":\"session.lock\"}",
+            "{\"type\":\"view.focus\"}\r{\"type\":\"session.lock\"}",
+            "{\"type\":\"view.foc\0us\"}",
+        ]
+        for bad in bad_reqs {
+            let r = exchange_fd(client_fd, bad, reply_mode_for("view.focus"), 100)
+            assert r is .Err(m) && m.contains("single NDJSON line")
+            // Nothing may be written to the socket before validation fails.
+            assert artery.bridge.read_fd_chunk(server_fd, mut buf, mut got_n) == artery.bridge.LINE_AGAIN
+        }
+
+        // A valid request on the same socketpair still exchanges normally.
+        let barrier_echo = "{\"type\":\"error\",\"context\":\"artery.msg.barrier\",\"message\":\"barrier\"}\n"
+        let _ = artery.bridge.write_fd(server_fd, barrier_echo)
+        let ok_r = exchange_fd(client_fd, "{\"type\":\"view.focus\"}", reply_mode_for("view.focus"), 500)
+        assert ok_r == .Ok("{\"ok\":true,\"type\":\"view.focus\"}")
+
+        // send_to_socket rejects before attempting to connect.
+        for bad in bad_reqs {
+            let s = send_to_socket("/tmp/artery-mcp-ndjson-inject-must-not-connect.sock", bad, reply_mode_for("view.focus"), 100)
+            assert s is .Err(m) && m.contains("single NDJSON line") && !m.contains("failed to connect")
+        }
+    }
+}
+
+test "mcp_rejects_trailing_garbage_in_tool_args_and_json_fields" {
+    let q_bad1 = parse_tool_action("artery_query", "{\"target\":\"views\"} trailing")
+    assert q_bad1 is .Err(_)
+    let q_bad2 = parse_tool_action("artery_query", "{\"target\":\"views\"}{\"extra\":1}")
+    assert q_bad2 is .Err(_)
+    let q_bad3 = parse_tool_action("artery_query", "{\"target\":\"views\"} null")
+    assert q_bad3 is .Err(_)
+    let q_ws = parse_tool_action("artery_query", "  {\"target\":\"views\"} \r\n\t ")
+    assert q_ws is .Ok(a) && a.req_json == "{\"type\":\"view.query\"}"
+
+    let s_bad1 = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\"}} {}", true)
+    assert s_bad1 is .Err(_)
+    let s_bad2 = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\"}}\n{\"type\":\"other\"}", true)
+    assert s_bad2 is .Err(_)
+    let s_ws = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\"}}   \n", true)
+    assert s_ws is .Ok(_)
+
+    assert extract_json_str("{\"type\":\"view.query\"} trailing", "type") is .None
+    assert extract_json_str("{\"type\":\"view.query\"}{\"type\":\"error\"}", "type") is .None
+    assert extract_json_str("{\"a\":1,\"type\":\"ok\"}false", "type") is .None
+    assert extract_json_str("{\"a\":1,\"type\":\"ok\"} [1,2]", "type") is .None
+    assert extract_json_str("{\"type\":\"view.query\"} \r\n\t ", "type") == .Some("view.query")
+    assert extract_json_str("{\"type\":\"view.query\"", "type") is .None
 }
