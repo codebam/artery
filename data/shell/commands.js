@@ -756,16 +756,6 @@ function sanitizeInbound(message) {
       return out;
     }
 
-    case 'extensions.list':
-    case 'extensions.changed': {
-      if (!Array.isArray(message.extensions)) return null;
-      if (!inboundOptional(message, 'changed', Array.isArray)
-          || !inboundOptional(message, 'removed', Array.isArray)) {
-        return null;
-      }
-      return message;
-    }
-
     /* The session file is text the page parses; anything else is not a file. */
     case 'session.restore':
       return typeof message.state === 'string' ? message : null;
@@ -870,6 +860,9 @@ let initialConfigReady = false;
    for the `view.query` that follows an output.layout. See the config case. */
 let sessionRestored = false;
 let layoutLoadGeneration = 0;
+/* state.js's registerWidget / registerNotification still read these two
+   generations for in-page registration validation; config no longer loads
+   widget or notification extension scripts. */
 let widgetLoadGeneration = 0;
 let wallpaperLoadGeneration = 0;
 let notificationLoadGeneration = 0;
@@ -885,7 +878,7 @@ let lastConfigSignature = null;
 /* Per-block signatures so an identical (or mostly identical) Config does not
  * re-run the expensive apply pipeline: writing every theme/motion property on
  * the root, clearing the clock cache and rebuilding an open calendar, or
- * restarting extension pipelines. `shellConfig` is still replaced on every
+ * restarting layout/wallpaper pipelines. `shellConfig` is still replaced on every
  * Config, and async extension callbacks already in flight are left alone by
  * not bumping their generations when their manifest has not changed. */
 let lastThemeSignature = null;
@@ -895,9 +888,7 @@ let lastWorkspaceRulesSignature = null;
 let lastBorderSignature = null;
 let lastClockSignature = null;
 let lastDocumentFlagsSignature = null;
-let lastWidgetExtensionsSignature = null;
 let lastWallpaperExtensionsSignature = null;
-let lastNotificationExtensionsSignature = null;
 let keybindsRawSignature = null;
 
 /* A stable signature for one Config block. Undefined is its own value rather
@@ -917,26 +908,12 @@ const EXTENSION_SPECS = {
     getGeneration: () => layoutLoadGeneration,
     bumpGeneration: () => ++layoutLoadGeneration,
   },
-  widget: {
-    kind: 'widget',
-    registry: widgetRegistry,
-    sources: widgetSources,
-    getGeneration: () => widgetLoadGeneration,
-    bumpGeneration: () => ++widgetLoadGeneration,
-  },
   wallpaper: {
     kind: 'wallpaper',
     registry: wallpaperRegistry,
     sources: wallpaperSources,
     getGeneration: () => wallpaperLoadGeneration,
     bumpGeneration: () => ++wallpaperLoadGeneration,
-  },
-  notification: {
-    kind: 'notification',
-    registry: notificationRegistry,
-    sources: notificationSources,
-    getGeneration: () => notificationLoadGeneration,
-    bumpGeneration: () => ++notificationLoadGeneration,
   },
 };
 
@@ -1053,8 +1030,8 @@ function loadExtensionManifest(spec, entries, generation) {
 /* Bump the load generation for `spec`, fetch any pending manifest scripts,
  * and run `applyFn(ok)` once ready (synchronously when nothing needs to be
  * fetched, or after the manifest resolves if still the latest generation).
- * When `applyNow` is true (widgets), `applyFn(true)` also runs immediately so
- * built-in items render while custom scripts are in flight. */
+ * When `applyNow` is true (layouts), `applyFn(true)` also runs immediately so
+ * the built-in layout applies while custom scripts are in flight. */
 function runExtensionConfig(spec, entries, applyFn, errorContext, { applyNow = false } = {}) {
   const generation = spec.bumpGeneration();
   const loading = loadExtensionManifest(spec, entries, generation);
@@ -1078,56 +1055,6 @@ function runExtensionConfig(spec, entries, applyFn, errorContext, { applyNow = f
   } else {
     run(true, false);
   }
-}
-
-function loadLayoutScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.layout, entry, generation);
-}
-
-function loadLayoutExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.layout, entries, generation);
-}
-
-function loadWidgetScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.widget, entry, generation);
-}
-
-function loadWidgetExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.widget, entries, generation);
-}
-
-function loadWallpaperScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.wallpaper, entry, generation);
-}
-
-function loadWallpaperExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.wallpaper, entries, generation);
-}
-
-function loadNotificationScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.notification, entry, generation);
-}
-
-function loadNotificationExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.notification, entries, generation);
-}
-
-/* Which notification extension is selected, or null for the shell's own
- * popups. Unlike a wallpaper there is nothing to apply now: the descriptor's
- * filter/render are called per notification as it arrives. */
-let activeNotificationExtension = null;
-function applyNotificationExtension(name) {
-  const wanted = typeof name === 'string' && name.trim() !== '' ? name.trim() : null;
-  if (wanted !== null && !notificationRegistry.has(wanted)) {
-    console.error(`notification extension: ${wanted} is not registered`);
-  }
-  activeNotificationExtension = wanted;
-}
-
-/* The selected notification descriptor, or null. Read per notification. */
-function activeNotificationDescriptor() {
-  return activeNotificationExtension === null
-    ? null : notificationRegistry.get(activeNotificationExtension) ?? null;
 }
 
 /* Game mode: strip shell animations, hide the bar and pause the wallpaper
@@ -1285,32 +1212,14 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
      is what a config file that says nothing has always got. */
   applyBarBlur(message.bar_blur);
   applyBarMode(message.bar);
-  /* Widget, wallpaper and notification extensions share the same generation-
-     guarded manifest loader. Widgets also render built-ins immediately while
-     any custom scripts are still in flight. Each pipeline is skipped when its
-     manifest and selection are unchanged: an in-flight async load from the
-     previous Config keeps its generation and still runs its callback. */
-  const widgetExtensionsSignature = configSignatureOf([
-    message.widget_extensions,
-    message.bar_widgets,
-    message.bar_items,
-  ]);
-  if (widgetExtensionsSignature !== lastWidgetExtensionsSignature) {
-    lastWidgetExtensionsSignature = widgetExtensionsSignature;
-    runExtensionConfig(
-      EXTENSION_SPECS.widget,
-      message.widget_extensions,
-      (ok, afterLoad) => {
-        applyBarConfig(message.bar_widgets, message.bar_items,
-          { force: afterLoad === true });
-      },
-      'bar widgets',
-      { applyNow: true },
-    );
-  }
-  /* The OLED drive-budget guard mode, read before the extension is applied
-     so the first sample already honours it. */
+  /* Bar widgets and items render from built-ins alone. */
+  applyBarConfig(message.bar_widgets, message.bar_items);
+  /* The OLED drive-budget guard mode, read before the wallpaper extension is
+     applied so the first sample already honours it. */
   applyWallpaperOledGuard(message.wallpaper_oled_guard);
+  /* Live wallpaper scripts load through the generation-guarded manifest
+     loader and apply once ready. Skipped when unchanged so a duplicate Config
+     does not remount the running wallpaper. */
   const wallpaperExtensionsSignature = configSignatureOf([
     message.wallpaper_extensions,
     message.wallpaper_extension,
@@ -1325,19 +1234,6 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
       message.wallpaper_extensions,
       () => refreshWallpaperExtensions(message),
       'wallpaper',
-    );
-  }
-  const notificationExtensionsSignature = configSignatureOf([
-    message.notification_extensions,
-    message.notification_extension,
-  ]);
-  if (notificationExtensionsSignature !== lastNotificationExtensionsSignature) {
-    lastNotificationExtensionsSignature = notificationExtensionsSignature;
-    runExtensionConfig(
-      EXTENSION_SPECS.notification,
-      message.notification_extensions,
-      () => applyNotificationExtension(message.notification_extension),
-      'notification',
     );
   }
   /* How the clock is written, and with it the calendar under it: the
@@ -1514,7 +1410,6 @@ function dispatchViewport(message) {
         syncWindowTitle(view);
         reapplyWindowRule(message.id);
         renderBars();
-        notifyShellExtensionsState();
       }
       break;
     }
@@ -1608,7 +1503,6 @@ function dispatchViewport(message) {
       lastStatus = message;
       renderBarsModules();
       if (message.osd) showStatusOsd(message);
-      notifyShellExtensionsState();
       break;
 
     case 'ai.usage':
@@ -1674,12 +1568,10 @@ function dispatchViewport(message) {
          the widgets and nothing else: a track starting cannot move a window. */
       mprisPlayer = message.player ?? null;
       renderBarsWidgets();
-      notifyShellExtensionsState();
       break;
 
     case 'power.update':
       applyPower(message);
-      notifyShellExtensionsState();
       break;
 
     /* The lock screen. Nothing here decides any of it: whether the session is
@@ -1749,20 +1641,8 @@ function dispatchViewport(message) {
       /* Most commands rearrange something; saving is debounced, so asking on
          every one of them costs a timer reset. */
       saveSession();
-      notifyShellExtensionsState();
       break;
 
-    case 'extensions.list':
-      applyShellExtensions(message.extensions ?? []);
-      break;
-
-    case 'extensions.changed':
-      applyShellExtensions(
-        message.extensions ?? [],
-        message.changed ?? [],
-        message.removed ?? [],
-      );
-      break;
 
     case 'error':
       console.error(`viewport: ${message.context}: ${message.message}`);
@@ -1801,7 +1681,7 @@ function dispatchViewport(message) {
  * — may go straight on to the next message.
  *
  * The config case is the one where containment is not enough. It runs
- * third-party widget extension code inline, and if it throws before
+ * extension or apply code inline, and if it throws before
  * finishLayoutConfig then the initial-config gate never opens — every later
  * view message would queue in pendingViewReplay forever, the desktop would
  * come up with no windows, and the next config would throw at the same place.
