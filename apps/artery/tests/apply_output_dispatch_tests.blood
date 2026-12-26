@@ -1,0 +1,589 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for `apply/output.blood`: query unicast vs mutation broadcast,
+/// configure guards (last-enabled, mirror, icc), test_add/test_remove list invariants,
+/// active/vrr/hdr/power validation, gamma/night_light clamping, confirm/revert snapshots,
+/// and `format_output_layout` parity.
+namespace artery.tests
+
+test "apply_output query is unicast while mutations broadcast to all clients" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let other = add_mock_ipc_client(mut state, false, false)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.query\"}")
+        let q = take_client_lines(mut state, shell)
+        assert q.len() == 1
+        assert q[0].contains("\"type\":\"output.layout\"")
+        assert q[0].contains("\"name\":\"HEADLESS-1\"")
+        assert q[0].contains("\"width\":1920")
+        assert q[0].contains("\"height\":1080")
+        assert q[0].contains("\"vrr\":\"off\"")
+        assert q[0].contains("\"hdr\":false")
+        assert q[0].contains("\"enabled\":true")
+        assert q[0].contains("\"active\":true")
+        assert q[0].contains("\"primary\":true")
+        assert q[0].contains("\"power\":true")
+        assert take_client_lines(mut state, other).is_empty()
+
+        // `output.layout` is accepted as a query alias and is also unicast only.
+        dispatch_json(mut state, shell, "{\"type\":\"output.layout\"}")
+        assert take_client_lines(mut state, shell).len() == 1
+        assert take_client_lines(mut state, other).is_empty()
+
+        // Mutation broadcasts to every connected client (including untrusted read-only ones).
+        dispatch_json(mut state, shell, "{\"type\":\"output.vrr\",\"name\":\"HEADLESS-1\",\"vrr\":\"always\"}")
+        let s_lines = take_client_lines(mut state, shell)
+        let o_lines = take_client_lines(mut state, other)
+        assert s_lines.len() == 1
+        assert o_lines.len() == 1
+        assert s_lines[0].contains("\"type\":\"output.layout\"")
+        assert s_lines[0].contains("\"vrr\":\"always\"")
+        assert o_lines[0].contains("\"vrr\":\"always\"")
+    }
+}
+
+test "apply_output configure guards last-enabled output mirror roles and icc updates" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        state.needs_render = false
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\"}")
+        assert take_client_lines(mut state, shell).is_empty()
+        assert state.outputs.provisional.is_empty()
+        assert !state.needs_render
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"NOPE\",\"enabled\":true}")
+        let e1 = take_client_lines(mut state, shell)
+        assert e1.len() == 1
+        assert e1[0].contains("\"context\":\"output.configure\"")
+        assert e1[0].contains("unknown output NOPE")
+        assert state.outputs.provisional.is_empty()
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"enabled\":false}")
+        let e2 = take_client_lines(mut state, shell)
+        assert e2.len() == 1
+        assert e2[0].contains("cannot disable the last enabled output")
+        assert state.outputs.list[0].enabled
+        assert state.outputs.provisional.is_empty()
+        assert !state.needs_render
+
+        // Hotplug a second output: disabling it is allowed and starts a provisional change.
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":2560,\"height\":1440,\"refresh\":60}")
+        assert state.outputs.list.len() == 2
+        let _ = take_client_lines(mut state, shell)
+        assert state.auto_hdr_pending
+        assert state.needs_render
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"enabled\":false}")
+        assert !state.outputs.list[1].enabled
+        assert !state.outputs.list[1].power
+        assert state.outputs.enabled_count() == 1
+        assert state.outputs.provisional.len() == 1
+        assert state.pending_drm_power.len() == 1
+        assert state.pending_drm_power[0].0 == "DP-2"
+        assert !state.pending_drm_power[0].1
+        let _ = take_client_lines(mut state, shell)
+
+        // HEADLESS-1 is now the last non-mirror enabled output.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"enabled\":false}")
+        let e3 = take_client_lines(mut state, shell)
+        assert e3.len() == 1
+        assert e3[0].contains("cannot disable the last enabled output")
+        assert state.outputs.list[0].enabled
+        assert state.outputs.provisional.len() == 1
+
+        // Mirror outputs do not count toward enabled_count, so the source stays protected.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"enabled\":true,\"mirror\":\"HEADLESS-1\"}")
+        assert state.outputs.list[1].enabled
+        assert state.outputs.list[1].power
+        assert state.outputs.mirror_source_name("DP-2") == "HEADLESS-1"
+        assert state.outputs.enabled_count() == 1
+        assert state.outputs.provisional.len() == 2
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"enabled\":false}")
+        let e4 = take_client_lines(mut state, shell)
+        assert e4.len() == 1
+        assert e4[0].contains("cannot disable the last enabled output")
+        assert state.outputs.list[0].enabled
+
+        // Clearing the mirror restores a normal second enabled output.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"\"}")
+        assert state.outputs.list[1].mirror_of == .None
+        assert state.outputs.mirror_source_name("DP-2") == "DP-2"
+        assert state.outputs.enabled_count() == 2
+        let _ = take_client_lines(mut state, shell)
+
+        // ICC path updates bump the generation; empty path clears it and still bumps.
+        assert state.outputs.list[1].icc_generation == 0u64
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"icc\":\"/usr/share/icc/a.icc\"}")
+        assert state.outputs.list[1].icc_path == .Some("/usr/share/icc/a.icc")
+        assert state.outputs.list[1].icc_generation == 1u64
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"icc\":\"/usr/share/icc/b.icc\"}")
+        assert state.outputs.list[1].icc_path == .Some("/usr/share/icc/b.icc")
+        assert state.outputs.list[1].icc_generation == 2u64
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"icc\":\"\"}")
+        assert state.outputs.list[1].icc_path == .None
+        assert state.outputs.list[1].icc_generation == 3u64
+        let _ = take_client_lines(mut state, shell)
+    }
+}
+
+test "apply_output configure applies mode scale transform hdr and vrr with guards" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":1280,\"height\":720,\"refresh\":60}")
+        let _ = take_client_lines(mut state, shell)
+
+        // Non-positive scale and zero mode dimensions are ignored.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"scale\":0.0,\"x\":40,\"y\":-20,\"transform\":\"270\",\"mode\":{\"width\":0,\"height\":800,\"refresh\":0}}")
+        assert state.outputs.list[1].scale == 1.0
+        assert state.outputs.list[1].x == 40
+        assert state.outputs.list[1].y == -20
+        assert state.outputs.list[1].transform == "270"
+        assert state.outputs.list[1].width == 1280u32
+        assert state.outputs.list[1].height == 800u32
+        assert state.outputs.list[1].refresh_mhz == 60000u32
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"scale\":-2.0,\"mode\":{\"width\":1600,\"height\":900,\"refresh\":144}}")
+        assert state.outputs.list[1].scale == 1.0
+        assert state.outputs.list[1].width == 1600u32
+        assert state.outputs.list[1].height == 900u32
+        assert state.outputs.list[1].refresh_mhz == 144000u32
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"scale\":1.5,\"hdr\":true}")
+        assert state.outputs.list[1].scale == 1.5
+        assert state.outputs.list[1].hdr
+        assert state.pending_drm_hdr.len() == 1
+        assert state.pending_drm_hdr[0].0 == "DP-2"
+        assert state.pending_drm_hdr[0].1
+        let _ = take_client_lines(mut state, shell)
+
+        // String vrr takes precedence over adaptive_sync and sets pending sync flag.
+        state.vrr_sync_pending = false
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"vrr\":\"game-or-video\",\"adaptive_sync\":false}")
+        assert state.outputs.list[1].vrr == .GameOrVideo
+        assert state.vrr_sync_pending
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"adaptive_sync\":true}")
+        assert state.outputs.list[1].vrr == .Always
+        assert state.vrr_sync_pending
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"adaptive_sync\":false}")
+        assert state.outputs.list[1].vrr == .Off
+        assert state.vrr_sync_pending
+        let _ = take_client_lines(mut state, shell)
+        assert state.auto_hdr_pending
+        assert state.needs_render
+    }
+}
+
+test "apply_output test_add and test_remove enforce output list invariants" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        // Removing an unknown name or the only output is refused.
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_remove\",\"name\":\"NOPE\"}")
+        let e1 = take_client_lines(mut state, shell)
+        assert e1.len() == 1
+        assert e1[0].contains("no such output NOPE")
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_remove\",\"name\":\"HEADLESS-1\"}")
+        let e2 = take_client_lines(mut state, shell)
+        assert e2.len() == 1
+        assert e2[0].contains("cannot remove the last output")
+        assert state.outputs.list.len() == 1
+
+        state.needs_render = false
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":2560,\"height\":1440,\"refresh\":144}")
+        assert state.outputs.list.len() == 2
+        assert state.outputs.list[1].name == "DP-2"
+        assert state.outputs.list[1].x == 1920
+        assert state.outputs.list[1].y == 0
+        assert state.outputs.list[1].width == 2560u32
+        assert state.outputs.list[1].height == 1440u32
+        assert state.outputs.list[1].refresh_mhz == 144000u32
+        assert state.outputs.list[1].enabled
+        assert state.outputs.list[1].power
+        assert state.auto_hdr_pending
+        assert state.needs_render
+        let add_lines = take_client_lines(mut state, shell)
+        assert add_lines.len() == 1
+        assert add_lines[0].contains("\"name\":\"DP-2\"")
+        assert add_lines[0].contains("\"x\":1920")
+
+        // Defaults: generated name, 1080p@60, placed after rightmost logical rect.
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"width\":0,\"height\":0,\"refresh\":0}")
+        assert state.outputs.list.len() == 3
+        assert state.outputs.list[2].name == "HEADLESS-3"
+        assert state.outputs.list[2].x == 4480
+        assert state.outputs.list[2].width == 1920u32
+        assert state.outputs.list[2].height == 1080u32
+        assert state.outputs.list[2].refresh_mhz == 60000u32
+        let _ = take_client_lines(mut state, shell)
+
+        // Make DP-2 active then remove it: lookup is gone and broadcast excludes it.
+        dispatch_json(mut state, shell, "{\"type\":\"output.active\",\"name\":\"DP-2\"}")
+        let _ = take_client_lines(mut state, shell)
+        assert state.outputs.active_name() == .Some("DP-2")
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_remove\",\"name\":\"DP-2\"}")
+        assert state.outputs.list.len() == 2
+        assert state.outputs.find_index("DP-2") == .None
+        assert state.outputs.list[0].name == "HEADLESS-1"
+        assert state.outputs.list[1].name == "HEADLESS-3"
+        assert state.outputs.active_name() == .Some("HEADLESS-1")
+        let rm_lines = take_client_lines(mut state, shell)
+        assert rm_lines.len() == 1
+        assert !rm_lines[0].contains("DP-2")
+        assert rm_lines[0].contains("HEADLESS-3")
+        assert state.auto_hdr_pending
+        assert state.needs_render
+
+        // Re-removing the same name reports a missing output (no stale entry).
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_remove\",\"name\":\"DP-2\"}")
+        let e3 = take_client_lines(mut state, shell)
+        assert e3.len() == 1
+        assert e3[0].contains("no such output DP-2")
+    }
+}
+
+test "apply_output active vrr hdr and power dispatch update state and reject unknown outputs" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.active\",\"name\":\"NOPE\"}")
+        let e1 = take_client_lines(mut state, shell)
+        assert e1.len() == 1
+        assert e1[0].contains("output.active: no such output NOPE")
+        assert state.outputs.list[0].active
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":1920,\"height\":1080,\"refresh\":60}")
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.active\",\"name\":\"DP-2\"}")
+        assert state.outputs.list[1].active && state.outputs.list[1].primary
+        assert !state.outputs.list[0].active && !state.outputs.list[0].primary
+        let a_lines = take_client_lines(mut state, shell)
+        assert a_lines.len() == 1
+        assert a_lines[0].contains("\"name\":\"DP-2\"")
+        assert a_lines[0].contains("\"active\":true")
+
+        // vrr default name follows active output; absent args toggle the mode.
+        dispatch_json(mut state, shell, "{\"type\":\"output.vrr\"}")
+        assert state.outputs.list[1].vrr == .Always
+        assert state.outputs.list[0].vrr == .Off
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"output.vrr\"}")
+        assert state.outputs.list[1].vrr == .Off
+        let _ = take_client_lines(mut state, shell)
+
+        // Explicit spellings and capability-gated DRM queue updates.
+        state.outputs.list[1].vrr_capable = true
+        state.outputs.vrr_applied = Map.new()
+        dispatch_json(mut state, shell, "{\"type\":\"output.vrr\",\"name\":\"DP-2\",\"vrr\":\"always\"}")
+        assert state.outputs.list[1].vrr == .Always
+        assert state.pending_drm_vrr.len() == 1
+        assert state.pending_drm_vrr[0].0 == "DP-2"
+        assert state.pending_drm_vrr[0].1
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.vrr\",\"name\":\"DP-2\",\"mode\":\"fullscreen\"}")
+        assert state.outputs.list[1].vrr == .Fullscreen
+        assert state.pending_drm_vrr.len() == 1
+        assert !state.pending_drm_vrr[0].1
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.vrr\",\"name\":\"DP-2\",\"enabled\":true}")
+        assert state.outputs.list[1].vrr == .Always
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"output.vrr\",\"name\":\"DP-2\",\"vrr\":false}")
+        assert state.outputs.list[1].vrr == .Off
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"output.vrr\",\"name\":\"DP-2\",\"mode\":\"game-or-video\"}")
+        assert state.outputs.list[1].vrr == .GameOrVideo
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"output.vrr\",\"name\":\"DP-2\",\"vrr\":\"bogus\"}")
+        assert state.outputs.list[1].vrr == .Off
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.vrr\",\"name\":\"NOPE\",\"vrr\":\"always\"}")
+        let e2 = take_client_lines(mut state, shell)
+        assert e2.len() == 1
+        assert e2[0].contains("output.vrr: no such output NOPE")
+
+        // HDR toggle clears auto_hdr_tracked ownership and queues DRM HDR state.
+        state.outputs.auto_hdr_tracked.insert("DP-2", 77u32)
+        dispatch_json(mut state, shell, "{\"type\":\"output.hdr\",\"name\":\"DP-2\"}")
+        assert state.outputs.list[1].hdr
+        assert state.outputs.auto_hdr_tracked.get_cloned("DP-2") == .None
+        assert state.pending_drm_hdr.len() == 1
+        assert state.pending_drm_hdr[0].0 == "DP-2"
+        assert state.pending_drm_hdr[0].1
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.hdr\",\"name\":\"DP-2\",\"enabled\":false}")
+        assert !state.outputs.list[1].hdr
+        assert state.pending_drm_hdr.len() == 1
+        assert !state.pending_drm_hdr[0].1
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.hdr\",\"name\":\"DP-2\",\"hdr\":true}")
+        assert state.outputs.list[1].hdr
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.hdr\",\"name\":\"NOPE\"}")
+        let e3 = take_client_lines(mut state, shell)
+        assert e3.len() == 1
+        assert e3[0].contains("output.hdr: no such output NOPE")
+
+        // Power toggles and explicit spellings queue DRM power state.
+        dispatch_json(mut state, shell, "{\"type\":\"output.power\",\"name\":\"DP-2\"}")
+        assert !state.outputs.list[1].power
+        assert state.pending_drm_power.len() == 1
+        assert !state.pending_drm_power[0].1
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.power\",\"name\":\"DP-2\",\"on\":true}")
+        assert state.outputs.list[1].power
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.power\",\"name\":\"DP-2\",\"enabled\":false}")
+        assert !state.outputs.list[1].power
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.power\",\"name\":\"DP-2\",\"state\":\"on\"}")
+        assert state.outputs.list[1].power
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.power\",\"name\":\"DP-2\",\"state\":\"off\"}")
+        assert !state.outputs.list[1].power
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.power\",\"name\":\"DP-2\",\"state\":\"bogus\"}")
+        assert state.outputs.list[1].power
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.power\",\"name\":\"NOPE\",\"on\":true}")
+        let e4 = take_client_lines(mut state, shell)
+        assert e4.len() == 1
+        assert e4[0].contains("output.power: no such output NOPE")
+    }
+}
+
+test "apply_output gamma and night_light validate and clamp temperature" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.gamma\"}")
+        let e1 = take_client_lines(mut state, shell)
+        assert e1.len() == 1
+        assert e1[0].contains("output.gamma: missing temperature")
+
+        dispatch_json(mut state, shell, "{\"type\":\"night_light\"}")
+        let e2 = take_client_lines(mut state, shell)
+        assert e2.len() == 1
+        assert e2[0].contains("night_light: missing temperature")
+        assert state.pending_drm_gamma_temp == .None
+
+        state.needs_render = false
+        dispatch_json(mut state, shell, "{\"type\":\"night_light\",\"enabled\":true}")
+        assert state.outputs.list[0].gamma_temp == 4000.0
+        assert state.outputs.gamma_temp == 4000.0
+        assert state.pending_drm_gamma_temp == .Some(4000.0)
+        assert state.needs_render
+        dispatch_json(mut state, shell, "{\"type\":\"output.gamma\",\"enabled\":false}")
+        assert state.outputs.list[0].gamma_temp == 6500.0
+        assert state.pending_drm_gamma_temp == .Some(6500.0)
+        assert take_client_lines(mut state, shell).is_empty()
+
+        // Field aliases and clamping bounds.
+        dispatch_json(mut state, shell, "{\"type\":\"output.gamma\",\"temperature\":500}")
+        assert state.outputs.list[0].gamma_temp == 1000.0
+        assert state.pending_drm_gamma_temp == .Some(1000.0)
+        dispatch_json(mut state, shell, "{\"type\":\"output.gamma\",\"temp\":2700}")
+        assert state.outputs.list[0].gamma_temp == 2700.0
+        assert state.pending_drm_gamma_temp == .Some(2700.0)
+        dispatch_json(mut state, shell, "{\"type\":\"night_light\",\"kelvin\":30000}")
+        assert state.outputs.list[0].gamma_temp == 25000.0
+        assert state.pending_drm_gamma_temp == .Some(25000.0)
+        dispatch_json(mut state, shell, "{\"type\":\"output.gamma\",\"gamma\":4000}")
+        assert state.outputs.list[0].gamma_temp == 4000.0
+        assert state.pending_drm_gamma_temp == .Some(4000.0)
+        assert take_client_lines(mut state, shell).is_empty()
+
+        // Named output targets only that output; missing name is an error.
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":1920,\"height\":1080,\"refresh\":60}")
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"output.gamma\",\"name\":\"DP-2\",\"temperature\":3000}")
+        assert state.outputs.list[1].gamma_temp == 3000.0
+        assert state.outputs.list[0].gamma_temp == 4000.0
+        assert state.outputs.gamma_temp == 4000.0
+        assert state.pending_drm_gamma_temp == .Some(3000.0)
+        dispatch_json(mut state, shell, "{\"type\":\"output.gamma\",\"name\":\"NOPE\",\"temperature\":3000}")
+        let e3 = take_client_lines(mut state, shell)
+        assert e3.len() == 1
+        assert e3[0].contains("output.gamma: no such output NOPE")
+        assert state.outputs.list[0].gamma_temp == 4000.0
+        assert state.outputs.list[1].gamma_temp == 3000.0
+
+        // Empty name applies to every output.
+        dispatch_json(mut state, shell, "{\"type\":\"night_light\",\"name\":\"\",\"temperature\":5500}")
+        assert state.outputs.list[0].gamma_temp == 5500.0
+        assert state.outputs.list[1].gamma_temp == 5500.0
+        assert state.outputs.gamma_temp == 5500.0
+        assert state.pending_drm_gamma_temp == .Some(5500.0)
+        assert take_client_lines(mut state, shell).is_empty()
+    }
+}
+
+test "apply_output confirm and revert restore provisional snapshots" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        state.needs_render = false
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mode\":{\"width\":1280,\"height\":720,\"refresh\":75},\"scale\":1.25,\"transform\":\"90\",\"x\":10,\"y\":20,\"hdr\":true}")
+        assert state.outputs.list[0].width == 1280u32
+        assert state.outputs.list[0].height == 720u32
+        assert state.outputs.list[0].refresh_mhz == 75000u32
+        assert state.outputs.list[0].scale == 1.25
+        assert state.outputs.list[0].transform == "90"
+        assert state.outputs.list[0].x == 10
+        assert state.outputs.list[0].y == 20
+        assert state.outputs.list[0].hdr
+        assert state.outputs.provisional.len() == 1
+        let _ = take_client_lines(mut state, shell)
+
+        // Confirm for another output name is a no-op.
+        dispatch_json(mut state, shell, "{\"type\":\"output.confirm\",\"name\":\"OTHER\"}")
+        assert state.outputs.provisional.len() == 1
+        assert take_client_lines(mut state, shell).is_empty()
+
+        // Revert for another output name is a no-op and does not broadcast.
+        state.needs_render = false
+        state.auto_hdr_pending = false
+        dispatch_json(mut state, shell, "{\"type\":\"output.revert\",\"name\":\"OTHER\"}")
+        assert state.outputs.list[0].width == 1280u32
+        assert state.outputs.provisional.len() == 1
+        assert !state.auto_hdr_pending
+        assert !state.needs_render
+        assert take_client_lines(mut state, shell).is_empty()
+
+        // Explicit revert restores all snapshot fields, queues DRM state, and broadcasts.
+        state.pending_drm_hdr = []
+        state.pending_drm_power = []
+        dispatch_json(mut state, shell, "{\"type\":\"output.revert\",\"name\":\"HEADLESS-1\"}")
+        assert state.outputs.list[0].width == 1920u32
+        assert state.outputs.list[0].height == 1080u32
+        assert state.outputs.list[0].refresh_mhz == 60000u32
+        assert state.outputs.list[0].scale == 1.0
+        assert state.outputs.list[0].transform == "normal"
+        assert state.outputs.list[0].x == 0
+        assert state.outputs.list[0].y == 0
+        assert !state.outputs.list[0].hdr
+        assert state.outputs.list[0].enabled
+        assert state.outputs.provisional.is_empty()
+        assert state.auto_hdr_pending
+        assert state.needs_render
+        assert state.pending_drm_hdr.len() == 1
+        assert state.pending_drm_hdr[0].0 == "HEADLESS-1"
+        assert !state.pending_drm_hdr[0].1
+        assert state.pending_drm_power.len() == 1
+        assert state.pending_drm_power[0].0 == "HEADLESS-1"
+        assert state.pending_drm_power[0].1
+        let rv_lines = take_client_lines(mut state, shell)
+        assert rv_lines.len() == 1
+        assert rv_lines[0].contains("\"type\":\"output.layout\"")
+        assert rv_lines[0].contains("\"width\":1920")
+        assert rv_lines[0].contains("\"height\":1080")
+
+        // Empty-name revert restores all provisional outputs.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mode\":{\"width\":1600,\"height\":900,\"refresh\":60}}")
+        assert state.outputs.list[0].width == 1600u32
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"output.revert\"}")
+        assert state.outputs.list[0].width == 1920u32
+        assert state.outputs.list[0].height == 1080u32
+        assert state.outputs.provisional.is_empty()
+        let _ = take_client_lines(mut state, shell)
+
+        // Confirm keeps changes even past the provisional revert deadline.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mode\":{\"width\":2560,\"height\":1440,\"refresh\":120}}")
+        dispatch_json(mut state, shell, "{\"type\":\"output.confirm\"}")
+        assert state.outputs.provisional.is_empty()
+        let _ = state.outputs.tick_provisional(9_999_999_999u64)
+        assert state.outputs.list[0].width == 2560u32
+        assert state.outputs.list[0].height == 1440u32
+        assert state.outputs.list[0].refresh_mhz == 120000u32
+        let _ = take_client_lines(mut state, shell)
+    }
+}
+
+test "apply_output format layout parity and direct answer/broadcast dispatch" {
+    let state = new_test_state()
+    let a = add_mock_ipc_client(mut state, true, true)
+    let b = add_mock_ipc_client(mut state, false, false)
+    state.outputs.list.push(artery.state.outputs.OutputInfo {
+        name: "DP-2",
+        width: 2560,
+        height: 1440,
+        x: 1920,
+        y: 0,
+        scale: 1.5,
+        refresh_mhz: 144000,
+        transform: "90",
+        active: true,
+        power: false,
+        hdr: true,
+        hdr_capable: true,
+        vrr: .GameOrVideo,
+        vrr_capable: true,
+    })
+    state.outputs.list[0].active = false
+    state.outputs.list[0].primary = true
+
+    let json = artery.apply.output.format_output_layout(state)
+    assert json.contains("\"type\":\"output.layout\"")
+    assert json.contains("\"name\":\"HEADLESS-1\"")
+    assert json.contains("\"name\":\"DP-2\"")
+    assert json.contains("\"width\":2560")
+    assert json.contains("\"height\":1440")
+    assert json.contains("\"scale\":1.5")
+    assert json.contains("\"refresh\":144000")
+    assert json.contains("\"vrr\":\"game-or-video\"")
+    assert json.contains("\"vrr_capable\":true")
+    assert json.contains("\"hdr\":true")
+    assert json.contains("\"hdr_capable\":true")
+    assert json.contains("\"transform\":\"90\"")
+    assert json.contains("\"x\":1920")
+    assert json.contains("\"enabled\":true")
+    assert json.contains("\"active\":true")
+    assert json.contains("\"power\":false")
+    // `primary` is reported as `primary || active`, so both entries are primary.
+    assert !json.contains("\"primary\":false")
+    assert json.split("\"primary\":true").len() == 3
+
+    artery.apply.output.answer_output_layout(mut state, a)
+    let a_q = take_client_lines(mut state, a)
+    assert a_q.len() == 1
+    assert a_q[0].contains("\"name\":\"DP-2\"")
+    assert take_client_lines(mut state, b).is_empty()
+
+    artery.apply.output.broadcast_output_layout(mut state)
+    let a_b = take_client_lines(mut state, a)
+    let b_b = take_client_lines(mut state, b)
+    assert a_b.len() == 1
+    assert b_b.len() == 1
+    assert b_b[0].contains("\"type\":\"output.layout\"")
+    assert b_b[0].contains("\"vrr_capable\":true")
+}
