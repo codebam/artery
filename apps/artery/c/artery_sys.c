@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <locale.h>
 #include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
@@ -2031,6 +2032,12 @@ static int parse_desktop_file(
     if (icon_out && icon_cap > 0) icon_out[0] = '\0';
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
+        if (len > 0 && line[len - 1] != '\n' && !feof(f)) {
+            int ch;
+            while ((ch = fgetc(f)) != '\n' && ch != EOF) {
+                /* discard remainder of overlong physical line */
+            }
+        }
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
         if (len == 0 || line[0] == '#') continue;
         if (line[0] == '[') {
@@ -2131,7 +2138,7 @@ static void resolve_icon_url(const char *icon_name, char *out_url, size_t out_ca
         while (*p && nb < 16) {
             const char *c = strchr(p, ':');
             size_t len = c ? (size_t)(c - p) : strlen(p);
-            if (len > 0 && len < 480) snprintf(bases[nb++], 512, "%.*s", (int)len, p);
+            if (len > 0 && p[0] == '/' && len < 480) snprintf(bases[nb++], 512, "%.*s", (int)len, p);
             if (!c) break;
             p = c + 1;
         }
@@ -2174,7 +2181,7 @@ static size_t collect_app_dirs(char dirs[16][512]) {
         while (*p && n < 16) {
             const char *c = strchr(p, ':');
             size_t len = c ? (size_t)(c - p) : strlen(p);
-            if (len > 0 && len < 480) {
+            if (len > 0 && p[0] == '/' && len < 480) {
                 snprintf(dirs[n++], 512, "%.*s/applications", (int)len, p);
             }
             if (!c) break;
@@ -2197,8 +2204,9 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
 
     char dirs[16][512];
     size_t ndirs = collect_app_dirs(dirs);
-    char seen[128][128];
+    char **seen = NULL;
     size_t nseen = 0;
+    size_t seen_cap = 0;
     size_t emitted = 0;
 
     for (size_t di = 0; di < ndirs && emitted < 64; di++) {
@@ -2219,8 +2227,17 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
             if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd), icon_name, sizeof(icon_name)) != 0) {
                 continue;
             }
-            if (nseen < 128) {
-                snprintf(seen[nseen++], sizeof(seen[0]), "%s", ent->d_name);
+            if (nseen == seen_cap) {
+                size_t new_cap = (seen_cap == 0) ? 128u : seen_cap * 2u;
+                char **new_seen = (char **)realloc(seen, new_cap * sizeof(char *));
+                if (new_seen) {
+                    seen = new_seen;
+                    seen_cap = new_cap;
+                }
+            }
+            if (nseen < seen_cap) {
+                char *dup_name = strdup(ent->d_name);
+                if (dup_name) seen[nseen++] = dup_name;
             }
             if (filter && filter[0]) {
                 if (!str_contains_ci(name, filter) && !str_contains_ci(detail, filter) && !str_contains_ci(ent->d_name, filter)) {
@@ -2253,6 +2270,8 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
         closedir(d);
     }
 
+    for (size_t si = 0; si < nseen; si++) free(seen[si]);
+    free(seen);
     free(icon_url);
     if (pos + 2 <= out_cap) {
         dst[pos++] = ']';
@@ -2578,9 +2597,9 @@ static void sample_net_rates(double *out_rx, double *out_tx) {
         char *end = iface + strlen(iface);
         while (end > iface && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
         if (strcmp(iface, "lo") == 0 || iface[0] == '\0') continue;
-        unsigned long long rx = 0, tx = 0, d = 0;
-        if (sscanf(colon + 1, "%llu %llu %llu %llu %llu %llu %llu %llu %llu",
-                   &rx, &d, &d, &d, &d, &d, &d, &d, &tx) == 9) {
+        unsigned long long rx = 0, tx = 0;
+        if (sscanf(colon + 1, "%llu %*llu %*llu %*llu %*llu %*llu %*llu %*llu %llu",
+                   &rx, &tx) == 2) {
             sum_rx += (uint64_t)rx;
             sum_tx += (uint64_t)tx;
         }
@@ -2601,7 +2620,13 @@ static void sample_net_rates(double *out_rx, double *out_tx) {
     s_has_prev = 1;
 }
 
-static int32_t sample_status_impl(uint8_t *out_buf, size_t out_cap) {
+static unsigned long long statvfs_bytes_clamped(unsigned long long blocks, unsigned long long frsize) {
+    const unsigned long long cap = (unsigned long long)LLONG_MAX;
+    if (frsize != 0 && blocks > cap / frsize) return cap;
+    return blocks * frsize;
+}
+
+static int32_t sample_status_impl_c(uint8_t *out_buf, size_t out_cap) {
     if (!out_buf || out_cap < 32) return -EINVAL;
 
     double cpu = sample_cpu_pct();
@@ -2619,27 +2644,33 @@ static int32_t sample_status_impl(uint8_t *out_buf, size_t out_cap) {
     long long root_total = -1;
     double root_used_pct = 0.0;
     if (have_root) {
-        unsigned long long tot = (unsigned long long)vfs_root.f_blocks * (unsigned long long)vfs_root.f_frsize;
-        unsigned long long avail = (unsigned long long)vfs_root.f_bavail * (unsigned long long)vfs_root.f_frsize;
+        unsigned long long tot = statvfs_bytes_clamped((unsigned long long)vfs_root.f_blocks, (unsigned long long)vfs_root.f_frsize);
+        unsigned long long avail = statvfs_bytes_clamped((unsigned long long)vfs_root.f_bavail, (unsigned long long)vfs_root.f_frsize);
+        if (avail > tot) avail = tot;
         root_free = (long long)avail;
         root_total = (long long)tot;
         root_used_pct = tot > 0 ? (double)(tot - avail) * 100.0 / (double)tot : 0.0;
     }
 
-    struct stat st_games;
-    struct statvfs vfs_games;
-    int have_games = (have_root && stat("/games", &st_games) == 0
-                      && st_games.st_dev != st_root.st_dev
-                      && statvfs("/games", &vfs_games) == 0);
+    const char *probe_games_env = getenv("ARTERY_STATUS_PROBE_GAMES");
+    int probe_games = (probe_games_env && probe_games_env[0] &&
+                       strcmp(probe_games_env, "0") != 0 && strcmp(probe_games_env, "false") != 0);
+    int have_games = 0;
     long long games_free = 0;
     long long games_total = 0;
     double games_used_pct = 0.0;
-    if (have_games) {
-        unsigned long long tot = (unsigned long long)vfs_games.f_blocks * (unsigned long long)vfs_games.f_frsize;
-        unsigned long long avail = (unsigned long long)vfs_games.f_bavail * (unsigned long long)vfs_games.f_frsize;
-        games_free = (long long)avail;
-        games_total = (long long)tot;
-        games_used_pct = tot > 0 ? (double)(tot - avail) * 100.0 / (double)tot : 0.0;
+    if (probe_games && have_root) {
+        struct stat st_games;
+        struct statvfs vfs_games;
+        if (stat("/games", &st_games) == 0 && st_games.st_dev != st_root.st_dev && statvfs("/games", &vfs_games) == 0) {
+            unsigned long long tot = statvfs_bytes_clamped((unsigned long long)vfs_games.f_blocks, (unsigned long long)vfs_games.f_frsize);
+            unsigned long long avail = statvfs_bytes_clamped((unsigned long long)vfs_games.f_bavail, (unsigned long long)vfs_games.f_frsize);
+            if (avail > tot) avail = tot;
+            have_games = 1;
+            games_free = (long long)avail;
+            games_total = (long long)tot;
+            games_used_pct = tot > 0 ? (double)(tot - avail) * 100.0 / (double)tot : 0.0;
+        }
     }
 
     double vol = -1.0, mic_vol = -1.0;
@@ -2704,6 +2735,19 @@ static int32_t sample_status_impl(uint8_t *out_buf, size_t out_cap) {
     if (w < 0 || (size_t)w >= out_cap - pos) return -ENOSPC;
     pos += (size_t)w;
     return (int32_t)pos;
+}
+
+static int32_t sample_status_impl(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap < 32) return -EINVAL;
+    locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    locale_t prev_loc = (locale_t)0;
+    if (c_loc != (locale_t)0) prev_loc = uselocale(c_loc);
+    int32_t rc = sample_status_impl_c(out_buf, out_cap);
+    if (c_loc != (locale_t)0) {
+        uselocale(prev_loc);
+        freelocale(c_loc);
+    }
+    return rc;
 }
 
 int32_t artery_sys_sample_status(uint8_t *out_buf, size_t out_cap) {
