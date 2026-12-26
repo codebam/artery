@@ -217,10 +217,6 @@ function handleShellCommand(command, args) {
     case 'notifications':
       toggleNotificationCentre();
       break;
-    case 'notifications.dnd':
-      setNotificationDnd(arg === 'on' ? true
-        : arg === 'off' ? false : !notificationDndManual);
-      break;
     /* The two radios. Bound to Mod4+Shift+n and Mod4+Shift+t, and reachable
        by clicking the bar's network module — the same two ways in the
        clipboard and the power picker have between them. */
@@ -796,21 +792,6 @@ function sanitizeInbound(message) {
       return inboundOptional(message, 'osd', (v) => typeof v === 'string')
         ? message : null;
 
-    case 'ai.usage':
-      if (message.usage === undefined || message.usage === null) {
-        return { ...message, usage: [] };
-      }
-      return Array.isArray(message.usage) ? message : null;
-
-    case 'ai.auth': {
-      if (typeof message.provider !== 'string' || message.provider === '') return null;
-      if (!inboundOptional(message, 'state', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'url', (v) => typeof v === 'string')) {
-        return null;
-      }
-      return message;
-    }
-
     case 'clipboard.history':
       return !inboundOptional(message, 'entries', Array.isArray) ? null : message;
 
@@ -1016,7 +997,6 @@ let lastDocumentFlagsSignature = null;
 let lastWidgetExtensionsSignature = null;
 let lastWallpaperExtensionsSignature = null;
 let lastNotificationExtensionsSignature = null;
-let keybindsRawSignature = null;
 
 /* A stable signature for one Config block. Undefined is its own value rather
  * than the string "undefined" a JSON.stringify would already produce for the
@@ -1469,57 +1449,25 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
     lastClockSignature = clockSignature;
     applyClock(message.clock);
   }
-  /* Whether notification popups have been silenced by hand, as
-     `notifications.dnd` — the config file's, the runtime setter's, and what
-     `config.save` writes down. Read here rather than kept only in the session,
-     because the bar toggle is a switch and a switch that forgets it was on
-     after a restart is the bug this key exists to fix. */
-  applyNotificationConfig(message.notifications);
   /* 'auto', 'manual' or 'off' — see applyOskMode in osk.js for what
      changing it does to a keyboard already on screen. */
   applyOskMode(message.osk);
   const documentFlagsSignature = configSignatureOf([
     message.logo,
-    message.tutorial,
     message.background_terminal,
   ]);
   if (documentFlagsSignature !== lastDocumentFlagsSignature) {
     lastDocumentFlagsSignature = documentFlagsSignature;
-    /* Absent means on: a config file that says nothing should get the
-       explanation, and only someone who has read it once turns it off. */
+    /* Absent means on: a config file that says nothing should get the mark,
+       and only someone who has read it once turns it off. */
     document.documentElement.classList.toggle('no-logo',
       message.logo === false);
-    document.documentElement.classList.toggle('no-tutorial',
-      message.tutorial === false);
     /* Something is being drawn behind the page — a terminal, as the
        wallpaper — so the gradient in `body` has to go, or it is painted over
        the thing it is meant to reveal. Absent means nothing is back there,
        which is every desktop that has not asked for one. */
     document.documentElement.classList.toggle('behind',
       message.background_terminal === true);
-  }
-  /* The keymap as the compositor will really act on it, for the tutorial
-     on an empty desktop. Absent from an older compositor, which leaves the
-     two lines the markup ships with rather than emptying the box. A duplicate
-     Config skips the filter and serialise entirely; a non-duplicate whose
-     binds did not move skips them too. `renderKeybinds` still runs so a new
-     output's tutorial is filled even when the keymap is unchanged. */
-  if (Array.isArray(message.binds)) {
-    if (!configDuplicate) {
-      const rawSignature = configSignatureOf(message.binds);
-      if (rawSignature !== keybindsRawSignature) {
-        keybindsRawSignature = rawSignature;
-        const next = message.binds.filter(
-          (bind) => bind && typeof bind.chord === 'string'
-            && typeof bind.action === 'string');
-        const signature = JSON.stringify(next);
-        if (signature !== keybindsSignature) {
-          keybinds = next;
-          keybindsSignature = signature;
-        }
-      }
-    }
-    renderKeybinds();
   }
   applyWallpaperConfig(message);
   /* Absent means on, matching the compositor's own default: only an
@@ -1733,20 +1681,6 @@ function dispatchViewport(message) {
       renderBarsModules();
       if (message.osd) showStatusOsd(message);
       notifyShellExtensionsState();
-      break;
-
-    case 'ai.usage':
-      aiUsage = new Map((message.usage || []).map((usage) =>
-        [usage.provider, usage]));
-      renderBarsWidgets();
-      break;
-
-    case 'ai.auth':
-      aiAuth.set(message.provider, message);
-      if (message.state === 'pending' && message.url) {
-        send({ type: 'shell.exec', command: `xdg-open ${shQuote(message.url)}` });
-      }
-      renderBarsWidgets();
       break;
 
     case 'screencast.pick':
