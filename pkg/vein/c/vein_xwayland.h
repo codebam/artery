@@ -169,3 +169,5 @@ int32_t  vein_xw_wm_get_window_type_floating(uint64_t wm_id, uint32_t win);
 int32_t  vein_xw_wm_get_fullscreen_monitors(uint64_t wm_id, uint32_t win, uint32_t *out_top, uint32_t *out_bottom, uint32_t *out_left, uint32_t *out_right);
 int32_t  vein_xw_wm_set_active_window(uint64_t wm_id, uint32_t win);
 int32_t  vein_xw_wm_warp_pointer(uint64_t wm_id, uint32_t win, int32_t x, int32_t y);
+
+#include "vein_layout_static_checks.h"

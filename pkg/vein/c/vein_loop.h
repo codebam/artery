@@ -92,3 +92,5 @@ int32_t vein_loop_test_shm_client_attach(
     uint32_t height,
     uint32_t stride
 );
+
+#include "vein_layout_static_checks.h"

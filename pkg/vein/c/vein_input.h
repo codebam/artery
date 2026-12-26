@@ -115,3 +115,5 @@ int32_t  vein_xkb_create_test_memfd(const uint8_t *data, size_t len, uint64_t tr
 #ifdef __cplusplus
 }
 #endif
+
+#include "vein_layout_static_checks.h"

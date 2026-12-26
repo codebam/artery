@@ -101,3 +101,5 @@ int32_t  vein_gles_blur_region(
 // Readback & DMA-BUF export (screencopy / screenshots)
 int32_t  vein_gles_read_pixels(uint64_t ctx_id, uint64_t fbo_id, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out_rgba, size_t out_cap);
 int32_t  vein_gles_export_dmabuf(uint64_t ctx_id, uint64_t fbo_id, int32_t *out_fd, uint32_t *out_stride, uint32_t *out_fourcc, uint64_t *out_modifier);
+
+#include "vein_layout_static_checks.h"
