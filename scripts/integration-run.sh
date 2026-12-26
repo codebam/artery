@@ -11,8 +11,8 @@
 # Expects, in the caller's scope:
 #   failed — 0 or 1; set to 1 by a failing suite, and the script's exit status.
 
-# `foot`, which the view.configured clamp in view-ipc.test.sh needs, is in
-# `workstationShell` while CI runs under `nix develop .#rust`. A test that
+# `foot`, which the view.configured clamp in view-ipc.test.sh needs, is a
+# workstation tool and may be absent from a CI image. A test that
 # skips for a missing dependency therefore reports a green build over a check
 # nothing automated performs, so CI makes a missing dependency a failure.
 #
@@ -80,7 +80,7 @@ run() {
 	fi
 }
 
-# The verdict for a suite this script could not even start — a cargo example
+# The verdict for a suite this script could not even start — a helper binary
 # that is not built and cannot be built here. Same strictness as an exit-77
 # suite, and for the same reason: a build that never ran is not a pass.
 strict_skip() {
