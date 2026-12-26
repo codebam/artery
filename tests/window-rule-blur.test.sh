@@ -21,7 +21,7 @@
 #
 # Run it directly, or through scripts/integration.sh which compiles the
 # clients first.
-set -u
+set -uo pipefail
 
 viewport=$(realpath "${1:?usage: window-rule-blur.test.sh VIEWPORT PAINT-CLIENT CAPTURE-CLIENT}")
 paint_client=$(realpath "${2:?}")
@@ -56,7 +56,7 @@ glass_id=viewport-blur-glass
 width=600
 height=440
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 paint_pids=()
 
@@ -76,7 +76,7 @@ trap cleanup EXIT INT TERM
 # rect reaches every edge of the output, so wherever the backdrop's boundary
 # lands, the glass is over it — the sample point cannot miss for a reason the
 # test does not control.
-printf '{ "layout": "tiling", "rules": [ { "app_id": "%s", "blur": true, "floating": true, "x": 0, "y": 0, "width": 640, "height": 480 } ] }\n' \
+printf '{ "layout": "scrolling", "rules": [ { "app_id": "%s", "blur": true, "floating": true, "x": 0, "y": 0, "width": 640, "height": 480 } ] }\n' \
 	"$glass_id" >"$workdir/config.json"
 
 # Off whatever session is already running: this test starts its own compositor
@@ -104,7 +104,7 @@ viewport_pid=$!
 display=
 for _ in $(seq 1 100); do
 	display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' "$workdir/viewport.log" \
-		| head -1 | cut -d= -f2)
+		| head -1 | cut -d= -f2 || true)
 	[ -n "$display" ] && break
 	kill -0 "$viewport_pid" 2>/dev/null || break
 	sleep 0.1
@@ -139,9 +139,9 @@ backdrop_id_num=
 glass_id_num=
 for _ in $(seq 1 150); do
 	backdrop_id_num=$(grep -Eo "view [0-9]+: painted ${width}x${height}" \
-		"$workdir/viewport.log" | tail -1 | grep -Eo '[0-9]+' | head -1)
+		"$workdir/viewport.log" | tail -1 | grep -Eo '[0-9]+' | head -1 || true)
 	glass_id_num=$(grep -Eo "view [0-9]+: painted 640x480" \
-		"$workdir/viewport.log" | tail -1 | grep -Eo '[0-9]+' | head -1)
+		"$workdir/viewport.log" | tail -1 | grep -Eo '[0-9]+' | head -1 || true)
 	[ -n "$backdrop_id_num" ] && [ -n "$glass_id_num" ] && break
 	sleep 0.1
 done
@@ -160,7 +160,7 @@ echo "ok   backdrop is view $backdrop_id_num, glass is view $glass_id_num"
 placed=
 for _ in $(seq 1 150); do
 	placed=$(grep -E "view ${backdrop_id_num}: placed at [0-9]+x[0-9]+[+-][0-9]+[+-][0-9]+" \
-		"$workdir/viewport.log" | tail -1)
+		"$workdir/viewport.log" | tail -1 || true)
 	[ -n "$placed" ] && break
 	sleep 0.1
 done
@@ -189,7 +189,7 @@ echo "ok   backdrop placed at ${bx},${by}; its colour boundary is at x=$seam"
 glass_placed=
 for _ in $(seq 1 150); do
 	glass_placed=$(grep -Eo "view ${glass_id_num}: placed at [0-9]+x[0-9]+[+-][0-9]+[+-][0-9]+" \
-		"$workdir/viewport.log" | tail -1)
+		"$workdir/viewport.log" | tail -1 || true)
 	[ -n "$glass_placed" ] && break
 	sleep 0.1
 done
@@ -199,7 +199,7 @@ if [ -z "$glass_placed" ]; then
 	tail -10 "$workdir/glass.log" >&2
 	exit 2
 fi
-echo "ok   glass placed by the rule ($(echo "$glass_placed" | grep -Eo '[0-9]+x[0-9]+[+-][0-9]+[+-][0-9]+$'))"
+echo "ok   glass placed by the rule ($(echo "$glass_placed" | grep -Eo '[0-9]+x[0-9]+[+-][0-9]+[+-][0-9]+$' || true))"
 
 # The rule said blur, so the shell must have said so: the message is logged
 # with the filter raised above. Without it the compositor never draws the
@@ -256,7 +256,7 @@ fi
 # goes sharp again — the other half of what the feature promises, because a
 # rule that stopped matching must not leave its effect behind.
 blurs_before=$(grep -c '"type":"view.blur"' "$workdir/viewport.log" || true)
-printf '{ "layout": "tiling", "rules": [ { "app_id": "%s", "floating": true, "x": 0, "y": 0, "width": 640, "height": 480 } ] }\n' \
+printf '{ "layout": "scrolling", "rules": [ { "app_id": "%s", "floating": true, "x": 0, "y": 0, "width": 640, "height": 480 } ] }\n' \
 	"$glass_id" >"$workdir/config.json"
 # The watcher fires on the file's own change; an mtime-only touch is enough.
 sleep 1
