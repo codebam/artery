@@ -678,6 +678,8 @@ int32_t vein_drm_enum_plane_formats(
         uint64_t fmts_end = (uint64_t)hdr->formats_offset + (uint64_t)hdr->count_formats * sizeof(uint32_t);
         uint64_t mods_end = (uint64_t)hdr->modifiers_offset + (uint64_t)hdr->count_modifiers * sizeof(struct drm_format_modifier);
         if (hdr->version == FORMAT_BLOB_CURRENT
+            && hdr->formats_offset >= sizeof(struct drm_format_modifier_blob)
+            && hdr->modifiers_offset >= sizeof(struct drm_format_modifier_blob)
             && fmts_end <= (uint64_t)blob_len
             && mods_end <= (uint64_t)blob_len
             && (hdr->formats_offset % sizeof(uint32_t)) == 0u
@@ -697,9 +699,9 @@ int32_t vein_drm_enum_plane_formats(
                     }
                 }
             }
+            free(blob_data);
+            return (int32_t)count;
         }
-        free(blob_data);
-        return (int32_t)count;
     }
     if (blob_data) free(blob_data);
 
@@ -1177,7 +1179,14 @@ int32_t vein_drm_handle_events(uint64_t drm_id) {
     if (!ctx || ctx->fd < 0) return -EINVAL;
     struct pollfd pfd = { .fd = ctx->fd, .events = POLLIN, .revents = 0 };
     int prc = poll(&pfd, 1, 0);
-    if (prc <= 0 || !(pfd.revents & POLLIN)) return 0;
+    if (prc < 0) {
+        if (errno == EINTR) return 0;
+        return -(errno ? errno : EIO);
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        return -(errno ? errno : EIO);
+    }
+    if (prc == 0 || !(pfd.revents & POLLIN)) return 0;
 
     drmEventContext evctx;
     memset(&evctx, 0, sizeof(evctx));
@@ -1187,7 +1196,7 @@ int32_t vein_drm_handle_events(uint64_t drm_id) {
     int rc = drmHandleEvent(ctx->fd, &evctx);
     int err = errno;
     g_active_flip_ctx = NULL;
-    return rc < 0 ? drm_neg_err(rc, err) : 1;
+    return rc != 0 ? (rc < 0 ? drm_neg_err(rc, err) : rc) : 1;
 }
 
 int32_t vein_drm_pop_flip_event(uint64_t drm_id, VeinDrmFlipEvent *out_ev) {
@@ -1311,12 +1320,13 @@ int32_t vein_drm_present_dumb_region(
     uint32_t out_h
 ) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
-    if (!ctx || ctx->fd < 0 || !bgra || out_w == 0 || out_h == 0 ||
+    if (!ctx || ctx->fd < 0 || !bgra || fb_width == 0u || fb_height == 0u || out_w == 0 || out_h == 0 ||
         (uint64_t)fb_stride < (uint64_t)fb_width * 4u) {
         return -EINVAL;
     }
 
     DumbOutSlot *slot = NULL;
+    int claimed_new_slot = 0;
     for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
         if (ctx->dumb_outs[i].in_use && ctx->dumb_outs[i].connector_id == connector_id && ctx->dumb_outs[i].crtc_id == crtc_id) {
             slot = &ctx->dumb_outs[i];
@@ -1331,6 +1341,7 @@ int32_t vein_drm_present_dumb_region(
                 slot->in_use = 1u;
                 slot->connector_id = connector_id;
                 slot->crtc_id = crtc_id;
+                claimed_new_slot = 1;
                 break;
             }
         }
@@ -1341,7 +1352,10 @@ int32_t vein_drm_present_dumb_region(
         destroy_dumb_buf(ctx->fd, &slot->bufs[0]);
         destroy_dumb_buf(ctx->fd, &slot->bufs[1]);
         int rc0 = create_dumb_buf(ctx->fd, out_w, out_h, &slot->bufs[0]);
-        if (rc0 != 0) return rc0;
+        if (rc0 != 0) {
+            if (claimed_new_slot) slot->in_use = 0u;
+            return rc0;
+        }
         int rc1 = create_dumb_buf(ctx->fd, out_w, out_h, &slot->bufs[1]);
         if (rc1 != 0) {
             destroy_dumb_buf(ctx->fd, &slot->bufs[0]);
@@ -1349,6 +1363,7 @@ int32_t vein_drm_present_dumb_region(
             slot->height = 0u;
             slot->modeset_done = 0u;
             slot->cur_buf = 0u;
+            if (claimed_new_slot) slot->in_use = 0u;
             return rc1;
         }
         slot->width = out_w;
@@ -1408,13 +1423,19 @@ int32_t vein_drm_present_dumb_region(
     }
     /* Fallback to SetCrtc on drivers that reject async PageFlip without event */
     drmModeConnector *conn = drmModeGetConnector(ctx->fd, connector_id);
-    if (conn && conn->count_modes > 0) {
-        uint32_t mi = mode_index < (uint32_t)conn->count_modes ? mode_index : 0u;
-        uint32_t cid = connector_id;
-        (void)drmModeSetCrtc(ctx->fd, crtc_id, dst->fb_id, 0, 0, &cid, 1, &conn->modes[mi]);
-        slot->cur_buf = next;
+    if (!conn || conn->count_modes <= 0) {
+        if (conn) drmModeFreeConnector(conn);
+        return -ENODEV;
     }
-    if (conn) drmModeFreeConnector(conn);
+    uint32_t mi = mode_index < (uint32_t)conn->count_modes ? mode_index : 0u;
+    uint32_t cid = connector_id;
+    int src = drmModeSetCrtc(ctx->fd, crtc_id, dst->fb_id, 0, 0, &cid, 1, &conn->modes[mi]);
+    int serr = errno;
+    drmModeFreeConnector(conn);
+    if (src != 0) {
+        return drm_neg_err(src, serr);
+    }
+    slot->cur_buf = next;
     return 0;
 }
 
@@ -1710,7 +1731,9 @@ uint32_t vein_drm_add_fb_from_dmabuf_planes(
     uint64_t mods[4] = { 0u, 0u, 0u, 0u };
     int has_mod = 0;
 
+    uint64_t first_mod = 0u;
     for (uint32_t p = 0; p < plane_count; p++) {
+        if (strides[p] == 0u) goto fail_close;
         if (fds[p] < 0) goto fail_close;
         if (drmPrimeFDToHandle(ctx->fd, fds[p], &handles[p]) != 0 || handles[p] == 0u) {
             goto fail_close;
@@ -1720,6 +1743,13 @@ uint32_t vein_drm_add_fb_from_dmabuf_planes(
         mods[p] = modifiers[p];
         if (mods[p] != 0u && mods[p] != DRM_FORMAT_MOD_INVALID) {
             has_mod = 1;
+        }
+        if (p == 0u) first_mod = mods[p];
+    }
+
+    if (has_mod) {
+        for (uint32_t p = 0; p < plane_count; p++) {
+            if (mods[p] == DRM_FORMAT_MOD_INVALID || mods[p] != first_mod) goto fail_close;
         }
     }
 
@@ -1731,7 +1761,7 @@ uint32_t vein_drm_add_fb_from_dmabuf_planes(
             handles, pitches, offs, mods,
             &fb_id, DRM_MODE_FB_MODIFIERS
         );
-        if (rc != 0 && (errno == EOPNOTSUPP || errno == ENOSYS)) {
+        if (rc != 0 && mods[0] == DRM_FORMAT_MOD_LINEAR && (errno == EOPNOTSUPP || errno == ENOSYS)) {
             rc = drmModeAddFB2(
                 ctx->fd, width, height, fourcc,
                 handles, pitches, offs,
