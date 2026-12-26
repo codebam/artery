@@ -381,7 +381,21 @@ pub fn ArteryRuntime.clear_pointer_enter_serial(mut rt: ArteryRuntime, ptr_obj: 
     if client_id != 0u64 {
         rt.xw.last_ptr_enter_serial_by_client.insert(client_id, 0u32)
     }
-    rt.xw.pointer_enter_serial = 0u32
+    // Preserve another pointer/client's still-active serial instead of clobbering it to 0.
+    let remaining: u32 = 0u32
+    rt.xw.last_ptr_enter_serial_by_client.for_each { _, s =>
+        if s != 0u32 {
+            remaining = s
+        }
+    }
+    if remaining == 0u32 {
+        rt.xw.last_ptr_enter_serial_by_ptr.for_each { _, s =>
+            if s != 0u32 {
+                remaining = s
+            }
+        }
+    }
+    rt.xw.pointer_enter_serial = remaining
 }
 
 pub fn ArteryRuntime.set_overview_active(mut rt: ArteryRuntime, active: bool) {
@@ -1606,10 +1620,9 @@ priv fn ArteryRuntime.warp_serial_valid(rt: ArteryRuntime, ptr_obj: u64, client_
             return expected != 0u32 && enter_serial == expected
         }
     }
-    if rt.xw.pointer_enter_serial != 0u32 {
-        return enter_serial == rt.xw.pointer_enter_serial
-    }
-    true
+    // No per-pointer or per-client enter serial recorded: fail closed instead of
+    // accepting any non-zero guessed serial via the global fallback.
+    false
 }
 
 /// Resolve and bounds-check a surface-local cursor hint into clamped output layout coordinates.
@@ -2672,38 +2685,72 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
         return
     }
     if req_type == "view.focus" {
+        if rt.is_session_locked(state) {
+            return
+        }
         let .Some(vid) = msg.id else { return }
         if state.views.find_index(vid.to_u32()) is .Some(vidx) {
             let v = state.views.items[vidx]
-            rt.xw.last_focused_view_id = v.id
+            if !v.mapped || !v.visible || v.minimized {
+                return
+            }
+            let v_id = v.id
+            let v_is_x11 = v.is_x11
+            let v_x11_win = v.x11_win
+            let v_surface_id = v.surface_id
+            let v_app_id = v.app_id.clone()
+            let v_title = v.title.clone()
+            if v_is_x11 {
+                let wm_class = ""
+                if rt.x11wm is .Some(wm) {
+                    for wi in 0..wm.windows.len() {
+                        let xw = wm.windows[wi]
+                        if xw.x11_win == v_x11_win {
+                            wm_class = xw.wm_class.clone()
+                            break
+                        }
+                    }
+                }
+                if !x11_rule_allows_focus(state.config.rules.view_of(), v_app_id, wm_class, v_title) {
+                    return
+                }
+            }
+            rt.xw.last_focused_view_id = v_id
             if rt.x11wm.is_some() {
                 let taken = rt.x11wm.clone()
                 rt.x11wm = .None
                 if taken is .Some(wm_in) {
                     let wm = wm_in.clone()
-                    if v.is_x11 && v.x11_win != 0u32 {
-                        wm.set_focus(vein.xwayland.FocusTarget.X11 { window: v.x11_win }, 0u32)
+                    if v_is_x11 && v_x11_win != 0u32 {
+                        wm.set_focus(vein.xwayland.FocusTarget.X11 { window: v_x11_win }, 0u32)
                     } else {
                         wm.set_focus(vein.xwayland.FocusTarget.None, 0u32)
                     }
                     rt.x11wm = .Some(move wm)
                 }
             }
-            if v.is_x11 && v.x11_win != 0u32 && v.surface_id != 0u64 {
-                rt.send_wl_kbd_focus(v.surface_id)
-                rt.focused_wl_surface = v.surface_id
+            if v_is_x11 && v_x11_win != 0u32 && v_surface_id != 0u64 {
+                rt.send_wl_kbd_focus(v_surface_id)
+                rt.focused_wl_surface = v_surface_id
             }
         }
         return
     }
     if req_type == "input.pointer" {
+        if rt.is_session_locked(state) || rt.is_overview_active(state) {
+            return
+        }
         let .Some(px) = msg.x else { return }
         let .Some(py) = msg.y else { return }
+        if !is_finite_f64(px) || !is_finite_f64(py) {
+            return
+        }
         let old_x = state.input.pointer_x
         let old_y = state.input.pointer_y
-        state.input.move_pointer(px, py, now_ms)
-        let dx = px - old_x
-        let dy = py - old_y
+        let (cx, cy) = rt.clamp_pointer_with_constraints(state, px, py)
+        state.input.move_pointer(cx, cy, now_ms)
+        let dx = cx - old_x
+        let dy = cy - old_y
         if rt.xw.locked_pointer_active {
             // Forward relative motion only to the locked/focused client (never broadcast).
             let fsurf = if rt.xw.locked_pointer_surface != 0u64 {
@@ -2725,28 +2772,16 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
             }
             return
         }
-        // Hit-test topmost mapped view under pointer.
-        let hit_surf: u64 = 0u64
+        // Full compositor hit-testing: layer surfaces, shell overlays, override-redirect X11,
+        // popups, minimized and clipped views are all respected.
+        let hit_surf = rt.surface_under_point(state, cx, cy)
         let lx: f64 = 0.0
         let ly: f64 = 0.0
-        let si = state.stack_order.len()
-        while si > 0u64 {
-            si -= 1u64
-            let vid = state.stack_order[si]
-            if state.views.find_index(vid) is .Some(vidx) {
-                let v = state.views.items[vidx]
-                if v.mapped && v.visible && v.surface_id != 0u64 {
-                    let rx = v.box_rect.x.to_f64()
-                    let ry = v.box_rect.y.to_f64()
-                    let rw = v.box_rect.width.to_f64()
-                    let rh = v.box_rect.height.to_f64()
-                    if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
-                        hit_surf = v.surface_id
-                        lx = px - rx
-                        ly = py - ry
-                        break
-                    }
-                }
+        if hit_surf != 0u64 {
+            if rt.surface_layout_placement(state, hit_surf) is .Some((ox, oy, scale)) {
+                let sc = if is_finite_f64(scale) && scale > 0.0 { scale } else { 1.0 }
+                lx = (cx - ox) / sc
+                ly = (cy - oy) / sc
             }
         }
         rt.send_wl_ptr_enter_motion(hit_surf, lx, ly, now_ms)
