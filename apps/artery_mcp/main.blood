@@ -7,7 +7,10 @@ pub const SERVER_NAME: str = "artery-mcp"
 pub const SERVER_VERSION: str = "0.13.0"
 pub const PROTOCOL_VERSION: str = "2025-06-18"
 pub const DEFAULT_TIMEOUT_MS: i32 = 2000
+pub const MAX_TIMEOUT_MS: i32 = 60_000
 pub const MAX_MCP_REQUEST_BYTES: u64 = 1024 * 1024
+pub const MAX_SNAPSHOT_LINES: u64 = 65_536
+pub const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024
 pub const SERVER_NOT_INITIALIZED_CODE: i32 = -32002
 const TOOL_KEY_TARGET: u32 = 1u32
 const TOOL_KEY_REQUEST: u32 = 2u32
@@ -398,8 +401,9 @@ pub fn exchange_fd(
     mode: ReplyMode,
     timeout_ms: i32,
 ) -> Result<str, str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
-    let budget_ns = if timeout_ms > 0 { timeout_ms.to_u64() * 1_000_000u64 } else { 1_000_000u64 }
-    let deadline_ns = std.sys.Clock.now() + budget_ns
+    let effective_timeout_ms = std.num.clamp(timeout_ms, 1, MAX_TIMEOUT_MS)
+    let budget_ns = std.u64.saturating_mul(effective_timeout_ms.to_u64(), 1_000_000u64)
+    let deadline_ns = std.u64.saturating_add(std.sys.Clock.now(), budget_ns)
     let payload = std.bytes.Bytes.new()
     payload.push_str(req_json)
     payload.push_byte('\n')
@@ -410,14 +414,26 @@ pub fn exchange_fd(
 
     let reader = artery.bridge.LineReader.new()
     let collected: Vec<str> = []
+    let collected_bytes: u64 = 0u64
     let buf: Vec<u8> = std.Vec.filled(16384u64, 0u8)
     let got_n = std.ffi.CSize.from_u64(0u64)
     let eof = false
     loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            if mode is .UntilSnapshot && !collected.is_empty() {
+                return .Ok(join_json_array(collected.view_of()))
+            }
+            return .Err("timed out waiting for compositor reply (${effective_timeout_ms}ms)")
+        }
         if !eof {
             let rrc = artery.bridge.read_fd_chunk(fd, mut buf, mut got_n)
             if rrc == artery.bridge.LINE_OK {
                 let n = got_n.to_u64()
+                if n == 0u64 {
+                    // Guard against zero-byte LINE_OK busy-spin: sleep, then re-check deadline.
+                    std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS))
+                    continue
+                }
                 if !reader.feed(buf[0..n]) {
                     return .Err("compositor reply exceeded maximum line length")
                 }
@@ -425,11 +441,6 @@ pub fn exchange_fd(
                 eof = true
             } else if rrc == artery.bridge.LINE_ERR || rrc == artery.bridge.LINE_OVERRUN {
                 return .Err("socket read failed from compositor")
-            } else if std.sys.Clock.now() >= deadline_ns {
-                if mode is .UntilSnapshot && !collected.is_empty() {
-                    return .Ok(join_json_array(collected.view_of()))
-                }
-                return .Err("timed out waiting for compositor reply (${timeout_ms}ms)")
             } else {
                 std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS))
                 continue
@@ -460,6 +471,14 @@ pub fn exchange_fd(
                             }
                         }
                         .UntilSnapshot => {
+                            let line_len = line.len()
+                            if collected.len() >= MAX_SNAPSHOT_LINES {
+                                return .Err("compositor snapshot exceeded maximum line count ($MAX_SNAPSHOT_LINES)")
+                            }
+                            if line_len > MAX_SNAPSHOT_BYTES || collected_bytes > MAX_SNAPSHOT_BYTES - line_len {
+                                return .Err("compositor snapshot exceeded maximum size ($MAX_SNAPSHOT_BYTES bytes)")
+                            }
+                            collected_bytes = collected_bytes + line_len
                             collected.push(line.clone())
                             if msg_type == "artery.snapshot.complete" || msg_type == "viewport.snapshot.complete" {
                                 return .Ok(join_json_array(collected.view_of()))
@@ -567,7 +586,71 @@ priv fn handle_tools_call_req(
     out.into_str_lossy()
 }
 
-/// Handle one JSON-RPC 2.0 payload line. Live `tools/call` executes against `socket_path`.
+priv fn handle_tools_call_checked(
+    initialized: bool,
+    allow_write: bool,
+    request: jsonrpc.Request,
+    socket_path: str,
+    timeout_ms: i32,
+) -> str needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    if !initialized {
+        let out = std.bytes.Bytes.new()
+        jsonrpc.encode_error_into(request.id, jsonrpc.RpcError.new(SERVER_NOT_INITIALIZED_CODE, "Server not initialized"), mut out)
+        return out.into_str_lossy()
+    }
+    handle_tools_call_req(request, socket_path, timeout_ms, allow_write)
+}
+
+/// Extracts validated raw JSON element strings from a non-empty, well-formed batch array.
+/// Returns `.None` on malformed JSON, empty array, trailing data, or too many items.
+priv fn extract_batch_items(text: str) -> Option<Vec<str>> {
+    try {
+        let bytes = std.bytes.of_str(text)
+        let p = std.json.Pull.with_surrogates(bytes.view_of(), .Reject)
+        p.enter_array()?
+        let items: Vec<str> = []
+        loop {
+            let next_kind = p.next_elem_kind()?
+            if next_kind is .None {
+                break
+            }
+            if items.len() >= jsonrpc.DEFAULT_MAX_BATCH_LEN {
+                return .None
+            }
+            let raw = p.read_raw()?
+            items.push(std.bytes.to_str(raw) catch { std.Malformed { .. } => return .None })
+        }
+        if items.is_empty() || !p.at_end() {
+            return .None
+        }
+        .Some(items)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn handle_single_tools_call_line(
+    mut server: jsonrpc.Server<McpHandler>,
+    trimmed: str,
+    socket_path: str,
+    timeout_ms: i32,
+) -> Option<str> needs { artery.bridge.BridgeSys, std.sys.Clock } {
+    let parsed = try {
+        Result<jsonrpc.Incoming, ()>.Ok(jsonrpc.parse_incoming(trimmed)?)
+    } catch {
+        _ => Result<jsonrpc.Incoming, ()>.Err(())
+    }
+    if parsed is .Ok(.Single { item: .Request { request } }) {
+        if request.method == "tools/call" {
+            return .Some(handle_tools_call_checked(server.handler().initialized, server.handler().allow_write, request, socket_path, timeout_ms))
+        }
+    }
+    server.handle_str(trimmed)
+}
+
+/// Handle one JSON-RPC 2.0 payload line (single object or batch array).
+/// Live `tools/call` executes against `socket_path`; non-`tools/call` items are parsed
+/// once by `server.handle_str` so lifecycle state (`initialize`) stays consistent.
 pub fn handle_line(
     mut server: jsonrpc.Server<McpHandler>,
     line: str,
@@ -584,21 +667,47 @@ pub fn handle_line(
         return .Some(out.into_str_lossy())
     }
     if trimmed.starts_with("{") {
-        let parsed = try {
-            Result<jsonrpc.Incoming, ()>.Ok(jsonrpc.parse_incoming(trimmed)?)
-        } catch {
-            _ => Result<jsonrpc.Incoming, ()>.Err(())
+        if extract_json_str(trimmed, "method") != .Some("tools/call") {
+            return server.handle_str(trimmed)
         }
-        if parsed is .Ok(.Single { item: .Request { request } }) {
-            if request.method == "tools/call" {
-                if !server.handler().initialized {
-                    let out = std.bytes.Bytes.new()
-                    jsonrpc.encode_error_into(request.id, jsonrpc.RpcError.new(SERVER_NOT_INITIALIZED_CODE, "Server not initialized"), mut out)
-                    return .Some(out.into_str_lossy())
+        return handle_single_tools_call_line(mut server, trimmed, socket_path, timeout_ms)
+    }
+    if trimmed.starts_with("[") {
+        let batch = extract_batch_items(trimmed)
+        if batch is .None {
+            return server.handle_str(trimmed)
+        }
+        let items = batch.unwrap_or([])
+        let responses: Vec<str> = []
+        for item in items {
+            if item.trim().starts_with("{") && extract_json_str(item, "method") == .Some("tools/call") {
+                let parsed = try {
+                    Result<jsonrpc.Incoming, ()>.Ok(jsonrpc.parse_incoming(item)?)
+                } catch {
+                    _ => Result<jsonrpc.Incoming, ()>.Err(())
                 }
-                return .Some(handle_tools_call_req(request, socket_path, timeout_ms, server.handler().allow_write))
+                match parsed {
+                    .Ok(.Single { item: .Request { request } }) => {
+                        if request.method == "tools/call" {
+                            let resp = handle_tools_call_checked(server.handler().initialized, server.handler().allow_write, request, socket_path, timeout_ms)
+                            responses.push(move resp)
+                        }
+                    },
+                    .Ok(.Single { item: .Notification { .. } }) => (),
+                    _ => {
+                        if server.handle_str(item) is .Some(r) {
+                            responses.push(move r)
+                        }
+                    },
+                }
+            } else if server.handle_str(item) is .Some(r) {
+                responses.push(move r)
             }
         }
+        if responses.is_empty() {
+            return .None
+        }
+        return .Some(join_json_array(responses.view_of()))
     }
     server.handle_str(trimmed)
 }
@@ -626,7 +735,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
         let socket_path = match resolve_socket_path(opts.socket) {
             .Ok(s) => s
-            .Err(_) => ""
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("artery-mcp: $msg")
+                return 2
+            }
         }
         let limits = jsonrpc.Options { max_payload_bytes: MAX_MCP_REQUEST_BYTES }
         let server = jsonrpc.Server.with_config(McpHandler { allow_write: opts.allow_write }, jsonrpc.Server.Config { limits: limits })
@@ -636,7 +748,22 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         loop {
             if !eof {
                 chunk.clear()
-                let n = std.sys.Stdio.read_in(mut chunk) catch { std.sys.IoError { .. } => 0u64 }
+                let n_opt: Option<u64> = try {
+                    .Some(std.sys.Stdio.read_in(mut chunk)?)
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind is .Other { code } && code == std.os.EINTR {
+                            .None
+                        } else {
+                            std.sys.Stdio.eprintln("artery-mcp: stdin read failed")
+                            return 1
+                        }
+                    }
+                }
+                if n_opt is .None {
+                    continue
+                }
+                let n = n_opt.unwrap_or(0u64)
                 if n == 0u64 {
                     eof = true
                 } else if !reader.feed(chunk.view_of()) {
