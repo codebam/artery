@@ -94,7 +94,43 @@ function check(label, condition) {
   if (!condition) failures += 1;
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/* Poll `probe` until it returns a truthy value or the deadline passes. The
+ * first check yields on setImmediate and later checks back off to at most 50ms;
+ * a child exit is itself a poll condition, so a crashed process fails at once
+ * rather than at the next fixed tick. */
+async function poll(probe, deadline, child) {
+  let backoff = 1;
+  for (;;) {
+    const result = await probe();
+    if (result) return result;
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      return null;
+    }
+    if (Date.now() >= deadline) return (await probe()) || null;
+    if (backoff === 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    } else {
+      await new Promise((resolve) => setTimeout(resolve, backoff));
+    }
+    backoff = Math.min(backoff * 2, 50);
+  }
+}
+
+/* Resolve when `child` exits, or false after `limit` ms if it refuses to. */
+function exitWithin(child, limit) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    let timer;
+    const onExit = () => { clearTimeout(timer); resolve(true); };
+    timer = setTimeout(() => {
+      child.removeListener('exit', onExit);
+      resolve(false);
+    }, limit);
+    child.once('exit', onExit);
+  });
+}
 
 /* Long enough for a slow machine to start WebKit and lay a page out, short
  * enough that a shell which is never going to answer fails the run rather than
@@ -209,12 +245,11 @@ class Compositor {
 
   async waitForLog(needle, what) {
     const deadline = Date.now() + DEADLINE;
-    while (Date.now() < deadline) {
-      if (this.log().includes(needle)) return;
-      if (this.child.exitCode !== null) {
-        throw new Error(`the compositor exited before ${what}:\n${this.log()}`);
-      }
-      await sleep(50);
+    const seen = await poll(() => this.log().includes(needle) || null,
+      deadline, this.child);
+    if (seen) return;
+    if (this.child.exitCode !== null || this.child.signalCode !== null) {
+      throw new Error(`the compositor exited before ${what}:\n${this.log()}`);
     }
     throw new Error(`never saw ${what}:\n${this.log().slice(-4000)}`);
   }
@@ -289,18 +324,21 @@ class Compositor {
     const deadline = Date.now() + DEADLINE;
     let last = null;
     let since = Date.now();
-    while (Date.now() < deadline) {
-      const rects = this.rects();
-      const shot = JSON.stringify(ids.map((id) => rects.get(id) ?? null));
+    const rects = await poll(() => {
+      const current = this.rects();
+      const shot = JSON.stringify(ids.map((id) => current.get(id) ?? null));
       if (shot !== last) {
         last = shot;
         since = Date.now();
-      } else if (ids.every((id) => rects.has(id)) &&
-          Date.now() - since >= SETTLE) {
-        return rects;
+        return null;
       }
-      await sleep(50);
-    }
+      if (ids.every((id) => current.has(id)) &&
+          Date.now() - since >= SETTLE) {
+        return current;
+      }
+      return null;
+    }, deadline, this.child);
+    if (rects) return rects;
     throw new Error(`the layout never settled for ${what}: ${last}`);
   }
 }
@@ -309,7 +347,6 @@ class Compositor {
 
 class Control {
   constructor(socketPath) {
-    this.pending = [];
     this.seen = [];
     this.buffer = '';
     this.outputs = null;
@@ -324,17 +361,18 @@ class Control {
 
   static async connect(compositor) {
     const deadline = Date.now() + DEADLINE;
-    while (Date.now() < deadline) {
-      if (fs.existsSync(compositor.socket)) {
-        const control = new Control(compositor.socket);
-        await new Promise((resolve, reject) => {
-          control.stream.once('connect', resolve);
-          control.stream.once('error', reject);
-        }).catch(() => null);
-        if (!control.stream.destroyed) return control;
-      }
-      await sleep(50);
-    }
+    const control = await poll(async () => {
+      if (!fs.existsSync(compositor.socket)) return null;
+      const candidate = new Control(compositor.socket);
+      const connected = await new Promise((resolve) => {
+        candidate.stream.once('connect', () => resolve(true));
+        candidate.stream.once('error', () => resolve(false));
+      });
+      if (connected && !candidate.stream.destroyed) return candidate;
+      candidate.stream.destroy();
+      return null;
+    }, deadline, compositor.child);
+    if (control) return control;
     throw new Error(`the compositor never created ${compositor.socket}`);
   }
 
@@ -363,7 +401,6 @@ class Control {
         this.outputs = message.outputs;
       }
       this.seen.push(message);
-      for (const waiter of this.pending.splice(0)) waiter();
     }
   }
 
@@ -385,15 +422,13 @@ class Control {
   async waitFor(predicate, what) {
     const deadline = Date.now() + DEADLINE;
     let from = 0;
-    while (Date.now() < deadline) {
+    const found = await poll(() => {
       for (; from < this.seen.length; from++) {
         if (predicate(this.seen[from])) return this.seen[from];
       }
-      await new Promise((resolve) => {
-        this.pending.push(resolve);
-        setTimeout(resolve, 100);
-      });
-    }
+      return null;
+    }, deadline);
+    if (found) return found;
     throw new Error(`never saw ${what}`);
   }
 }
@@ -649,8 +684,11 @@ async function runLayout() {
   if (failures > 0) throw new Error(`${failures} layout check(s) failed`);
   reap();
   /* The compositor holds the log until it exits, and the socket file with it.
-     Left behind, the next run connects to a socket nobody is listening on. */
-  await sleep(200);
+     Wait for the child's exit event rather than a fixed sleep; if it ignores
+     SIGTERM, escalate once and discard anyway. */
+  if (!(await exitWithin(compositor.child, 5000))) {
+    try { compositor.child.kill('SIGKILL'); } catch { /* already gone */ }
+  }
   compositor.discard();
   console.log(`\nthe compositor's log is at ${compositor.logPath}`);
 }

@@ -19,6 +19,7 @@
  *   node tests/kiosk.test.js examples/kiosk
  */
 const fs = require('fs');
+const vm = require('vm');
 
 let failures = 0;
 
@@ -138,7 +139,8 @@ global.ResizeObserver = class {
 };
 
 const dir = process.argv[2];
-(0, eval)(fs.readFileSync(`${dir}/kiosk.js`, 'utf8'));
+vm.runInThisContext(fs.readFileSync(`${dir}/kiosk.js`, 'utf8'),
+  { filename: dir + '/kiosk.js' });
 
 function emit(message) {
   for (const fn of windowListeners.viewport ?? []) fn({ detail: message });
@@ -226,7 +228,7 @@ check('and the application stays on the first',
 /* Commands are ignored: there is nothing here for them to do. */
 sent.length = 0;
 emit({ type: 'shell.command', command: 'workspace.switch', args: ['3'] });
-emit({ type: 'shell.command', command: 'layout.overview', args: [] });
+emit({ type: 'shell.command', command: 'layout.column.width', args: [] });
 emit({ type: 'status.update', cpu: 50 });
 emit({ type: 'session.restore', state: '{"bogus":true}' });
 check('forwarded commands do nothing at all', sent.length === 0);
