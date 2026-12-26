@@ -34,6 +34,10 @@ pub fn FeedbackTranche.encode_indices_le(t: FeedbackTranche) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Maximum entries representable in a format table: u16 tranche indices cannot
+/// address an entry at or past index 65,535.
+pub const MAX_FORMAT_TABLE_ENTRIES: u64 = 65_535u64
+
 /// v4/v5 zwp_linux_dmabuf_feedback_v1 payload builder.
 pub struct DmabufFeedback {
     pub main_device: u64
@@ -44,25 +48,33 @@ pub struct DmabufFeedback {
 pub fn DmabufFeedback.build_default(main_device: u64, formats: [FormatModifier]) -> DmabufFeedback {
     let table: Vec<FormatTableEntry> = []
     let all_indices: Vec<u16> = []
+    let scanout_indices: Vec<u16> = []
     let linear_indices: Vec<u16> = []
-    for i in 0..formats.len() {
+    let limit = std.num.min(formats.len(), MAX_FORMAT_TABLE_ENTRIES)
+    for i in 0..limit {
         let fm = formats[i]
         table.push(FormatTableEntry { fourcc: fm.fourcc, modifier: fm.modifier })
         let idx = i.to_u16()
         all_indices.push(idx)
         if fm.modifier == MOD_LINEAR {
+            // Only linear modifiers are assumed scanout-capable without
+            // per-output primary-plane information; tiled formats stay
+            // sampling-only until a matching plane pair is known.
+            scanout_indices.push(idx)
             linear_indices.push(idx)
         }
     }
 
     let tranches: Vec<FeedbackTranche> = []
-    if !all_indices.is_empty() {
+    if !scanout_indices.is_empty() {
         tranches.push(FeedbackTranche.new(
             .NativeScanout,
             main_device,
             vein.proto.ENUM_ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
-            all_indices,
+            scanout_indices,
         ))
+    }
+    if !all_indices.is_empty() {
         tranches.push(FeedbackTranche.new(
             .NativeSampling,
             main_device,
@@ -96,8 +108,12 @@ pub fn DmabufFeedback.build_for_output(
     let table: Vec<FormatTableEntry> = []
     let scanout_indices: Vec<u16> = []
     let sampling_indices: Vec<u16> = []
+    let linear_indices: Vec<u16> = []
 
     for fm in render_pairs {
+        if table.len() >= MAX_FORMAT_TABLE_ENTRIES {
+            break
+        }
         let dup = for existing in table {
             if existing.fourcc == fm.fourcc && existing.modifier == fm.modifier {
                 break true
@@ -108,6 +124,9 @@ pub fn DmabufFeedback.build_for_output(
         if dup { continue }
         let idx = table.len().to_u16()
         table.push(FormatTableEntry { fourcc: fm.fourcc, modifier: fm.modifier })
+        if fm.modifier == MOD_LINEAR {
+            linear_indices.push(idx)
+        }
         let can_scanout = for pm in primary_plane_pairs {
             if pm.fourcc == fm.fourcc && pm.modifier == fm.modifier {
                 break true
@@ -137,6 +156,16 @@ pub fn DmabufFeedback.build_for_output(
             main_device,
             0u32,
             sampling_indices,
+        ))
+    }
+    // Without primary-plane information, offer linear formats through a
+    // portable-copy fallback so clients can still allocate copyable buffers.
+    if primary_plane_pairs.len() == 0u64 && !linear_indices.is_empty() {
+        tranches.push(FeedbackTranche.new(
+            .PortableCopy,
+            main_device,
+            0u32,
+            linear_indices,
         ))
     }
 
