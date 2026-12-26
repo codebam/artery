@@ -23,12 +23,12 @@
 #   * A shell that ignores the socket must be signalled rather than waited on
 #     for ever.
 #
-#   tests/shell-stop.test.sh target/debug/viewport
-set -u
+#   tests/shell-stop.test.sh build/artery
+set -uo pipefail
 
-viewport=${1:-target/debug/viewport}
+viewport=${1:-build/artery}
 if [ ! -x "$viewport" ]; then
-	echo "missing $viewport — build first" >&2
+	echo "missing $viewport — build first (blood build artery.main -o build/artery)" >&2
 	exit 2
 fi
 viewport=$(realpath "$viewport")
@@ -64,18 +64,23 @@ if ! command -v python3 >/dev/null; then
 	skip_or_fail "no python3 to stand in for the shell"
 fi
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
+cleanup_done=
 
 # By PID, and only the one this test started: pattern matching on "viewport"
 # has killed a live session more than once and this runs on the same machine
 # as one.
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
 	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {
