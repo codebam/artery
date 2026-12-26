@@ -23,6 +23,18 @@ pub const MAX_SECURITY_CONTEXT_ACCEPTS_PER_TICK: u64 = 32u64
 
 pub const MAX_XDG_ICON_CACHE: u64 = 64u64
 
+/// Outcome of a single DRM presentation attempt.
+@derive(Copy, Eq)
+pub enum DrmPresentResult {
+    /// All dirty awake outputs presented cleanly (or no DRM / seat inactive).
+    Done
+    /// At least one output has a normal page flip already in flight (`EBUSY` / rc == 1)
+    /// and no output suffered an actual render or modeset/present error.
+    Busy
+    /// At least one output failed to render or failed DRM present (`rc < 0` or missing target).
+    Failed
+}
+
 pub struct ShmSurfacePixels {
     pub surface_id: u64
     pub width: u32
@@ -5479,6 +5491,9 @@ pub fn ArteryRuntime.output_wants_tearing(
         }
         let v = state.views.items[vidx]
         if !v.mapped || !v.visible || v.minimized { continue }
+        if v.clip is .Some(cr) {
+            if cr.width <= 0 || cr.height <= 0 { continue }
+        }
         let vx = v.box_rect.x
         let vy = v.box_rect.y
         let vw = v.box_rect.width
@@ -5541,13 +5556,13 @@ priv fn ArteryRuntime.try_flip_with_tearing(
     rc
 }
 
-pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.ArteryState) -> bool needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.ArteryState) -> DrmPresentResult needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
     if rt.drm is .None {
-        return true
+        return .Done
     }
     if rt.seat is .Some(s) {
         if !s.active {
-            return true
+            return .Done
         }
     }
     let _ = rt.syncobj_wait_pending_acquires()
@@ -5591,7 +5606,8 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
             }
         }
     }
-    let all_ok = true
+    let has_busy = false
+    let has_error = false
     if rt.drm is .Some(d) {
         for oi in 0..rt.drm_outputs.len() {
             let o = rt.drm_outputs[oi]
@@ -5609,11 +5625,13 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                 o.height
             )
             if rc == 1i32 {
-                all_ok = false
+                has_busy = true
+            } else if rc < 0i32 {
+                has_error = true
             }
         }
     }
-    if all_ok {
+    if !has_busy && !has_error {
         rt.syncobj_complete_all_pending_releases()
         if !rt.compositor.presentation.pending.is_empty() {
             let pns = artery.sys.ArterySys.monotonic_ns()
@@ -5621,8 +5639,13 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
             let r_ns = (1_000_000_000_000u64 / r_mhz).to_u32()
             rt.complete_presentation_feedbacks(pns, r_ns, vein.proto.ENUM_WP_PRESENTATION_FEEDBACK_KIND_VSYNC)
         }
+        return .Done
     }
-    all_ok
+    if has_error {
+        .Failed
+    } else {
+        .Busy
+    }
 }
 
 priv fn ArteryRuntime.prepare_dirty_drm_outputs(mut rt: ArteryRuntime) {
@@ -5765,6 +5788,9 @@ priv fn ArteryRuntime.try_direct_scanout_output(
         }
         let v = state.views.items[vidx]
         if !v.mapped || !v.visible || v.minimized { continue }
+        if v.clip is .Some(cr) {
+            if cr.width <= 0 || cr.height <= 0 { continue }
+        }
         let vx = v.box_rect.x
         let vy = v.box_rect.y
         let vw = v.box_rect.width
@@ -6149,10 +6175,11 @@ priv fn ArteryRuntime.present_drm_gpu(
     state: artery.state.ArteryState,
     d: vein.backend.DrmDevice,
     use_vk: bool,
-) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+) -> DrmPresentResult needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
     let dev = d
     rt.prepare_dirty_drm_outputs()
-    let all_ok = true
+    let has_busy = false
+    let has_error = false
     let flipped_outputs: Vec<(u64, u32)> = []
     let busy_outputs: Vec<u64> = []
     let locked = state.lock_power.outputs_blanked || rt.handlers.session_lock.locked || state.lock_power.locked
@@ -6175,7 +6202,7 @@ priv fn ArteryRuntime.present_drm_gpu(
         let o_mode = rt.drm_outputs[oi].mode_idx
         if d.present_fb(o_conn, o_crtc, o_mode, 0u32) == 1i32 {
             busy_outputs.push(oi)
-            all_ok = false
+            has_busy = true
             continue
         }
         if use_vk && rt.drm_outputs[oi].active_direct_fb != rt.drm_outputs[oi].pending_direct_fb {
@@ -6202,13 +6229,13 @@ priv fn ArteryRuntime.present_drm_gpu(
                 continue
             } else if direct_rc == 1i32 {
                 busy_outputs.push(oi)
-                all_ok = false
+                has_busy = true
                 continue
             }
         }
         if target_id == 0u64 || drm_fb == 0u32 {
             rt.drm_outputs[oi].dirty = true
-            all_ok = false
+            has_error = true
             continue
         }
         let frame = rt.build_drm_output_frame(state, oi, ox, oy, ow, oh, rt.drm_outputs[oi].hdr_active, locked, logo_held)
@@ -6238,7 +6265,7 @@ priv fn ArteryRuntime.present_drm_gpu(
         if !rendered {
             let _ = rt.drm_recovery_ladder.on_failure()
             busy_outputs.push(oi)
-            all_ok = false
+            has_error = true
             continue
         }
         let rc = d.present_fb(o_conn, o_crtc, o_mode, drm_fb)
@@ -6251,7 +6278,7 @@ priv fn ArteryRuntime.present_drm_gpu(
             flipped_outputs.push((oi, o_crtc))
         } else if rc == 1i32 {
             busy_outputs.push(oi)
-            all_ok = false
+            has_busy = true
         } else {
             let _ = rt.drm_recovery_ladder.on_failure()
             if !rt.drm_present_err_logged {
@@ -6263,7 +6290,7 @@ priv fn ArteryRuntime.present_drm_gpu(
             rt.drm_outputs[oi].dirty = true
             rt.gamma_reapply_after_wake = true
             busy_outputs.push(oi)
-            all_ok = false
+            has_error = true
         }
     }
     rt.syncobj_reconcile_retired_releases(state, flipped_outputs.view_of(), busy_outputs.view_of())
@@ -6273,7 +6300,13 @@ priv fn ArteryRuntime.present_drm_gpu(
     if rt.drm is .Some(_) {
         rt.drm = .Some(dev)
     }
-    all_ok
+    if has_error {
+        .Failed
+    } else if has_busy {
+        .Busy
+    } else {
+        .Done
+    }
 }
 
 priv fn gamma_lut_is_identity(want_dim: f64, temp_k: f64) -> bool {
@@ -7445,18 +7478,22 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
             || rt.single_pixel_surfaces.get_cloned(surf_id).is_some()
         // Recognize the out-of-process desktop shell window and keep it fullscreen
         // underneath normal views instead of registering it as a tiled client view.
-        // Require the owning Wayland client PID to match a non-zero shell_pid so
+        // Require the owning Wayland client PID to be shell_pid or a live descendant
+        // (e.g. artery-shell-chromium spawning Chromium as a child process) so
         // untrusted clients cannot hijack shell status via a spoofed app_id.
+        let looks_like_shell = rt.handlers.xdg.toplevels[ti].app_id.contains("viewport_shell_index.html")
+            || rt.handlers.xdg.toplevels[ti].app_id.contains("shell_index.html")
+            || (rt.shell_surface_id != 0u64 && surf_id == rt.shell_surface_id)
         let shell_pid_matches = false
-        if state.ipc.shell_pid != 0 && surf_id != 0u64 {
-            if vein.wl.client_creds(rt.surface_client_id(surf_id)) is .Some(creds) {
-                shell_pid_matches = creds.pid == state.ipc.shell_pid
+        if looks_like_shell && state.ipc.shell_pid > 0 && surf_id != 0u64 {
+            let cid = rt.surface_client_id(surf_id)
+            if rt.shell_surface_id != 0u64 && surf_id == rt.shell_surface_id && rt.shell_client_id == cid {
+                shell_pid_matches = true
+            } else if vein.wl.client_creds(cid) is .Some(creds) {
+                shell_pid_matches = artery.sys.ArterySys.pid_is_same_or_descendant(creds.pid, state.ipc.shell_pid) != 0i32
             }
         }
-        let is_shell_win = (rt.handlers.xdg.toplevels[ti].app_id.contains("viewport_shell_index.html")
-            || rt.handlers.xdg.toplevels[ti].app_id.contains("shell_index.html")
-            || (rt.shell_surface_id != 0u64 && surf_id == rt.shell_surface_id))
-            && shell_pid_matches
+        let is_shell_win = looks_like_shell && shell_pid_matches
         if is_shell_win {
             let newly_bound = rt.shell_surface_id != surf_id
             rt.shell_surface_id = surf_id
@@ -13706,6 +13743,25 @@ test "shell_surface_id binds only to owning shell_pid client and ignores app_id 
         assert rt.shell_toplevel_obj_id == want_tl
         assert rt.shell_xdg_surface_obj_id == want_xdg
         assert !sec_test_has_view_for_surface(state, ps.surf_id)
+
+        // Positive descendant match: Chromium shell bridge (state.ipc.shell_pid = parent PID)
+        // spawns browser child (client_pid) -> child must bind as shell while reverse fails.
+        let parent_pid = artery.sys.ArterySys.getppid()
+        if parent_pid > 1i32 && parent_pid != client_pid {
+            assert artery.sys.ArterySys.pid_is_same_or_descendant(client_pid, parent_pid) != 0i32
+            assert artery.sys.ArterySys.pid_is_same_or_descendant(parent_pid, client_pid) == 0i32
+            rt.shell_surface_id = 0u64
+            rt.shell_client_id = 0u64
+            rt.shell_toplevel_obj_id = 0u64
+            rt.shell_xdg_surface_obj_id = 0u64
+            rt.handlers.xdg.toplevels.clear()
+            rt.handlers.xdg.surfaces.clear()
+            state.ipc.shell_pid = parent_pid
+            sec_test_add_xdg_toplevel(mut rt, ps, "chrome-__nix_store_share_viewport_shell_index.html-Default")
+            rt.sync_views(mut state, 400u64)
+            assert rt.shell_surface_id == ps.surf_id
+            assert !sec_test_has_view_for_surface(state, ps.surf_id)
+        }
 
         let _ = artery.sys.ArterySys.fd_close(pe.client_fd)
         let _ = artery.sys.ArterySys.fd_close(ps.client_fd)

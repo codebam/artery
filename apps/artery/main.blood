@@ -340,6 +340,32 @@ pub fn drm_present_retry_delay_ms(step: artery.state.multigpu.RecoveryStep) -> u
     }
 }
 
+/// Pure transition for the main loop's DRM present recovery & retry state.
+/// Returns `(next_recovery, next_retry_at_ms, next_needs_render, log_backoff_delay_ms)`.
+/// Normal page-flip-in-flight (`.Busy` / EBUSY) never triggers recovery backoff;
+/// only actual present errors (`.Failed`) step the recovery ladder.
+pub fn step_drm_present_outcome(
+    outcome: artery.runtime.DrmPresentResult,
+    recovery: artery.state.multigpu.RecoveryStep,
+    now_ms: u64,
+    in_wake_retry: bool,
+) -> (artery.state.multigpu.RecoveryStep, u64, bool, Option<u64>) {
+    match outcome {
+        .Done => (.Healthy, 0u64, false, .None),
+        .Busy => (.Healthy, 0u64, !in_wake_retry, .None),
+        .Failed => {
+            if in_wake_retry {
+                (recovery, 0u64, false, .None)
+            } else {
+                let next_rec = artery.state.multigpu.next_recovery_step(recovery)
+                let delay = drm_present_retry_delay_ms(next_rec)
+                let log_delay: Option<u64> = if next_rec != recovery { .Some(delay) } else { .None }
+                (next_rec, now_ms + delay, false, log_delay)
+            }
+        }
+    }
+}
+
 priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
     for i in 0..args.len() {
         if args[i] == "--help" || args[i] == "-h" {
@@ -1283,33 +1309,25 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             if rt.nested.is_some() {
                 rt.present_nested(state)
             }
-            let drm_done = rt.present_drm(state)
-            if drm_done {
-                state.needs_render = false
-                drm_recovery = .Healthy
-                drm_present_retry_at_ms = 0u64
+            let drm_res = rt.present_drm(state)
+            let in_wake_retry = rt.drm_wake_retry_until_ms > now_ms
+            let (next_rec, next_retry_at, next_needs_render, log_delay) =
+                step_drm_present_outcome(drm_res, drm_recovery, now_ms, in_wake_retry)
+            drm_recovery = next_rec
+            drm_present_retry_at_ms = next_retry_at
+            state.needs_render = next_needs_render
+            if log_delay is .Some(retry_delay_ms) {
+                artery.sys.log_err("drm: present failed; backing off ${retry_delay_ms}ms")
+            }
+            if drm_res == .Done {
                 if !rt.has_dirty_awake_drm_output() {
                     rt.drm_wake_retry_until_ms = 0u64
                 }
-            } else if rt.drm_wake_retry_until_ms > now_ms {
-                // Paced at 50ms by wake_retry_due so a slow-training DP monitor retries cleanly without spinning.
-                state.needs_render = false
-            } else {
-                // Present failed outside the DPMS wake-retry window: step the GPU
-                // recovery ladder and back off instead of re-arming a 4ms poll.
-                let prev_recovery = drm_recovery
-                drm_recovery = artery.state.multigpu.next_recovery_step(drm_recovery)
-                let retry_delay_ms = drm_present_retry_delay_ms(drm_recovery)
-                drm_present_retry_at_ms = now_ms + retry_delay_ms
-                state.needs_render = false
-                if drm_recovery != prev_recovery {
-                    artery.sys.log_err("drm: present failed; backing off ${retry_delay_ms}ms")
+                if rt.gamma_reapply_after_wake {
+                    rt.gamma_reapply_after_wake = false
+                    rt.last_applied_dim = -1.0
+                    rt.apply_pending_hardware(mut state, now_ms)
                 }
-            }
-            if drm_done && rt.gamma_reapply_after_wake {
-                rt.gamma_reapply_after_wake = false
-                rt.last_applied_dim = -1.0
-                rt.apply_pending_hardware(mut state, now_ms)
             }
         }
         if state.ipc.has_pending_tx() {
@@ -1464,4 +1482,16 @@ test "DRM present failures back off on the recovery ladder with a capped delay" 
     step = artery.state.multigpu.next_recovery_step(step)
     assert step == .Lost
     assert drm_present_retry_delay_ms(step) == d5
+
+    // Normal flip-in-flight (.Busy / EBUSY) must NOT back off or step recovery.
+    let (b_rec, b_at, b_nr, b_log) = step_drm_present_outcome(.Busy, .Healthy, 1000u64, false)
+    assert b_rec == .Healthy && b_at == 0u64 && b_nr && b_log is .None
+
+    // Real failure (.Failed) outside wake-retry steps recovery and sets retry deadline.
+    let (f_rec, f_at, f_nr, f_log) = step_drm_present_outcome(.Failed, .Healthy, 1000u64, false)
+    assert f_rec == .RetryAtomic && f_at == 1016u64 && !f_nr && f_log == .Some(16u64)
+
+    // .Done clears recovery and needs_render.
+    let (d_rec, d_at, d_nr, d_log) = step_drm_present_outcome(.Done, f_rec, 1020u64, false)
+    assert d_rec == .Healthy && d_at == 0u64 && !d_nr && d_log is .None
 }

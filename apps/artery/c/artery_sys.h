@@ -144,6 +144,13 @@ int32_t artery_sys_peer_exe(int32_t pid, char *out_buf, size_t out_cap);
 /* Read /proc/self/exe canonical link into out_buf. Returns length >= 0 or -errno. */
 int32_t artery_sys_self_exe(char *out_buf, size_t out_cap);
 
+/* Return parent process ID of the calling process. */
+int32_t artery_sys_getppid(void);
+
+/* Return 1 if pid == ancestor_pid or pid is a live descendant of ancestor_pid
+ * (walking /proc/<pid>/stat ppid with monotonic starttime check), else 0. */
+int32_t artery_sys_pid_is_same_or_descendant(int32_t pid, int32_t ancestor_pid);
+
 /* Create an inotify instance (IN_NONBLOCK | IN_CLOEXEC). Returns fd >= 0 or -errno. */
 int32_t artery_sys_inotify_init(void);
 

@@ -1097,6 +1097,99 @@ int32_t artery_sys_self_exe(char *out_buf, size_t out_cap) {
     return read_canonical_link("/proc/self/exe", out_buf, out_cap);
 }
 
+int32_t artery_sys_getppid(void) {
+    return (int32_t)getppid();
+}
+
+static int read_proc_ppid_and_starttime(int32_t pid, int32_t *out_ppid, uint64_t *out_start) {
+    if (pid <= 0 || !out_ppid || !out_start) {
+        return -1;
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return -1;
+    }
+    buf[n] = '\0';
+    /* comm is enclosed in parens and may contain spaces or ')'. Locate the last ") ". */
+    const char *rparen = strrchr(buf, ')');
+    if (!rparen || rparen[1] != ' ') {
+        return -1;
+    }
+    const char *p = rparen + 2;
+    /* Field 3: state. */
+    while (*p == ' ') p++;
+    if (!*p) return -1;
+    while (*p && *p != ' ') p++;
+    /* Field 4: ppid. */
+    while (*p == ' ') p++;
+    if (!*p) return -1;
+    char *end = NULL;
+    long ppid_val = strtol(p, &end, 10);
+    if (end == p || ppid_val < 0 || ppid_val > INT32_MAX) {
+        return -1;
+    }
+    p = end;
+    /* Skip fields 5..21 to reach field 22 (starttime). */
+    for (int f = 5; f <= 21; f++) {
+        while (*p == ' ') p++;
+        if (!*p) return -1;
+        while (*p && *p != ' ') p++;
+    }
+    while (*p == ' ') p++;
+    if (!*p) return -1;
+    unsigned long long st_val = strtoull(p, &end, 10);
+    if (end == p) {
+        return -1;
+    }
+    *out_ppid = (int32_t)ppid_val;
+    *out_start = (uint64_t)st_val;
+    return 0;
+}
+
+int32_t artery_sys_pid_is_same_or_descendant(int32_t pid, int32_t ancestor_pid) {
+    if (pid <= 0 || ancestor_pid <= 0) {
+        return 0;
+    }
+    if (pid == ancestor_pid) {
+        return 1;
+    }
+    int32_t cur = pid;
+    int32_t cur_ppid = 0;
+    uint64_t cur_start = 0;
+    if (read_proc_ppid_and_starttime(cur, &cur_ppid, &cur_start) != 0) {
+        return 0;
+    }
+    for (int depth = 0; depth < 16; depth++) {
+        if (cur_ppid <= 1 || cur_ppid == cur) {
+            return 0;
+        }
+        int32_t parent_ppid = 0;
+        uint64_t parent_start = 0;
+        if (read_proc_ppid_and_starttime(cur_ppid, &parent_ppid, &parent_start) != 0) {
+            return 0;
+        }
+        /* Reject PID-reuse edge cases: a child cannot predate its parent. */
+        if (cur_start < parent_start) {
+            return 0;
+        }
+        if (cur_ppid == ancestor_pid) {
+            return 1;
+        }
+        cur = cur_ppid;
+        cur_ppid = parent_ppid;
+        cur_start = parent_start;
+    }
+    return 0;
+}
+
 /* ---- inotify config/shell watcher ---- */
 
 int32_t artery_sys_inotify_init(void) {
