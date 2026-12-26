@@ -2,13 +2,14 @@
  *
  * The servoshell bridge pump, run in a Node vm against a fake window.
  *
- * The script is injected into the page by `viewport-shell-servoshell`
- * (`crates/viewport-shell-servoshell/src/script.rs`). Its long-poll `/events`
- * pump is the only place `shell.reload` reaches the page, so the batch it
- * receives has to stop at the reload item: the items after it belong to the
- * page the navigation is creating, and polling again from the old page would
- * race the new page for them. The test extracts the `tail` raw string straight
- * from `script.rs` so it executes the real generated pump rather than a copy.
+ * The script is injected into the page by the servoshell bridge
+ * (`apps/artery_shell_servoshell/main.blood`, `bridge_script`). Its long-poll
+ * `/events` pump is the only place `shell.reload` reaches the page, so the
+ * batch it receives has to stop at the reload item: the items after it belong
+ * to the page the navigation is creating, and polling again from the old page
+ * would race the new page for them. The test concatenates the `tail_b`
+ * `push_str` chunks straight from `main.blood` so it executes the real
+ * generated pump rather than a copy.
  *
  *   node tests/servoshell-script.test.js
  *
@@ -24,16 +25,36 @@ function check(label, ok, detail = '') {
   if (!ok) failures++;
 }
 
-const scriptRs = fs.readFileSync(
-  path.join(__dirname, '..', 'crates', 'viewport-shell-servoshell', 'src', 'script.rs'),
+const mainBlood = fs.readFileSync(
+  path.join(__dirname, '..', 'apps', 'artery_shell_servoshell', 'main.blood'),
   'utf8',
 );
-const tailMatch = scriptRs.match(/let tail = r#"([\s\S]*?)"#;/);
-if (!tailMatch) {
-  console.error('FAIL could not find `let tail = r#"..."#;` in script.rs');
+const pumpStart = mainBlood.indexOf('let tail_b = std.bytes.Bytes.new()');
+const pumpEnd = mainBlood.indexOf('let tail = tail_b.to_str()', pumpStart);
+if (pumpStart === -1 || pumpEnd === -1) {
+  console.error('FAIL could not find the `tail_b` pump in main.blood');
   process.exit(1);
 }
-const tail = tailMatch[1];
+const pumpSrc = mainBlood.slice(pumpStart, pumpEnd);
+const pushRe = /tail_b\.push_str\("((?:[^"\\]|\\.)*)"\)/g;
+const chunks = [];
+for (const match of pumpSrc.matchAll(pushRe)) {
+  let chunk;
+  try {
+    chunk = JSON.parse(`"${match[1]}"`);
+  } catch (err) {
+    console.error(`FAIL could not decode a tail_b.push_str literal: ${err.message}`);
+    process.exit(1);
+  }
+  chunks.push(chunk);
+}
+const tail = chunks.join('');
+if (chunks.length === 0
+    || !tail.includes("fetch(ORIGIN + '/events?after=' + after + '&fresh=' + fresh")
+    || !tail.includes('pump();')) {
+  console.error('FAIL extracted tail_b pump is missing the /events?after= loop');
+  process.exit(1);
+}
 
 /* Run the extracted pump with a fetch whose first response is `batch` and
    whose second request never settles (so a pump loop stops instead of
