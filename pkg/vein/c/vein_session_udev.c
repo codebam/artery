@@ -371,6 +371,39 @@ int32_t vein_seat_fd_write(int32_t fd, const uint8_t *buf, size_t len) {
     return (int32_t)n;
 }
 
+int32_t vein_seat_fd_write_with_fd(int32_t fd, const uint8_t *buf, size_t len, int32_t attach_fd) {
+    if (fd < 0 || (!buf && len > 0)) return -EINVAL;
+    if (attach_fd < 0) return vein_seat_fd_write(fd, buf, len);
+    if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
+
+    struct iovec iov;
+    iov.iov_base = (void *)buf;
+    iov.iov_len = len;
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    char cmsg_buf[CMSG_SPACE(sizeof(int))];
+    memset(cmsg_buf, 0, sizeof(cmsg_buf));
+    msg.msg_control = cmsg_buf;
+    msg.msg_controllen = sizeof(cmsg_buf);
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &attach_fd, sizeof(int));
+
+    ssize_t n;
+    do {
+        n = sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        return -errno;
+    }
+    return (int32_t)n;
+}
+
 void vein_seat_fd_close(int32_t fd) {
     if (fd >= 0) close(fd);
 }
