@@ -21,6 +21,96 @@ priv fn read_ndjson_line(fd: i32, mut reader: artery.bridge.LineReader) -> str n
     ""
 }
 
+priv fn bytes_of_str(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(s)
+    for b in bytes.view_of() {
+        out.push(b)
+    }
+    out
+}
+
+priv fn open_pair() -> (i32, i32) needs { artery.bridge.BridgeSys } {
+    try {
+        artery.bridge.socketpair()?
+    } catch {
+        artery.bridge.BridgeError.MissingUrl => (-1i32, -1i32)
+        artery.bridge.BridgeError.MissingSocket => (-1i32, -1i32)
+        artery.bridge.BridgeError.DisallowedOrigin { .. } => (-1i32, -1i32)
+        artery.bridge.BridgeError.IoFailure { .. } => (-1i32, -1i32)
+    }
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    let removed: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    removed
+}
+
+priv fn start_socket_server(script_path: str, socket_path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let script = r#"import os
+import socket
+import sys
+path = sys.argv[1]
+try:
+    os.unlink(path)
+except OSError:
+    pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path)
+s.listen(4)
+pid = os.fork()
+if pid != 0:
+    s.close()
+    os._exit(0)
+devnull = os.open(os.devnull, os.O_RDWR)
+os.dup2(devnull, 0)
+os.dup2(devnull, 1)
+os.dup2(devnull, 2)
+conn, _ = s.accept()
+data = b''
+while b'artery.msg.barrier' not in data:
+    chunk = conn.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+conn.sendall(b'{"type":"error","context":"viewport.msg.barrier","message":"barrier"}' + bytes([10]))
+conn.close()
+s.close()
+try:
+    os.unlink(path)
+except OSError:
+    pass
+os._exit(0)
+"#
+    let wrote: bool = try {
+        std.sys.Fs.write(script_path, bytes_of_str(script))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        return false
+    }
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exec python3 \"$1\" \"$2\"")
+    std.sys.arg(mut cmd, "artery-mcp-test-server")
+    std.sys.arg(mut cmd, script_path)
+    std.sys.arg(mut cmd, socket_path)
+    let ran: bool = try {
+        let _ = std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ran
+}
+
 test "query_target_name_round_trip" {
     let all: [QueryTarget; 5] = [.Views, .Outputs, .Config, .Lock, .Session]
     let expected: [str; 5] = ["views", "outputs", "config", "lock", "session"]
@@ -32,6 +122,23 @@ test "query_target_name_round_trip" {
     }
     let bad: Option<QueryTarget> = std.FromName.from_name("unknown")
     assert bad is .None
+
+    assert QueryTarget.Views.request_json() == r#"{"type":"view.query"}"#
+    assert QueryTarget.Outputs.request_json() == r#"{"type":"output.query"}"#
+    assert QueryTarget.Config.request_json() == r#"{"type":"config.query"}"#
+    assert QueryTarget.Lock.request_json() == r#"{"type":"session.lock.query"}"#
+    assert QueryTarget.Session.request_json() == r#"{"type":"session.query"}"#
+
+    assert QueryTarget.Views.reply_mode() == .UntilSnapshot
+    assert QueryTarget.Outputs.reply_mode() == .First("output.layout")
+    assert QueryTarget.Config.reply_mode() == .First("config")
+    assert QueryTarget.Lock.reply_mode() == .First("session.lock.state")
+    assert QueryTarget.Session.reply_mode() == .First("session.restore")
+
+    assert reply_mode_for("view.query") == .UntilSnapshot
+    assert reply_mode_for("config.save") == .First("config.saved")
+    assert reply_mode_for("clipboard.query") == .First("clipboard.history")
+    assert reply_mode_for("view.focus") == .Barrier("view.focus")
 }
 
 test "cli_parsing" {
@@ -57,6 +164,16 @@ test "cli_parsing" {
     let args5: Vec<str> = ["--allow-write", "--socket", "/tmp/c.sock"]
     let o5 = parse_cli(args5.view_of())
     assert o5 is .Ok(v) && v.allow_write && v.socket == .Some("/tmp/c.sock")
+
+    let args6: Vec<str> = ["--bogus"]
+    assert parse_cli(args6.view_of()) is .Err(m) && m.contains("unknown argument: --bogus")
+
+    let args7: Vec<str> = ["--socket", "/tmp/a.sock", "-x"]
+    assert parse_cli(args7.view_of()) is .Err(m) && m.contains("unknown argument: -x")
+
+    let args8: Vec<str> = ["--socket=/tmp/c.sock", "--help"]
+    let o8 = parse_cli(args8.view_of())
+    assert o8 is .Ok(v) && v.help && v.socket == .Some("/tmp/c.sock")
 }
 
 test "socket_path_precedence" {
@@ -79,25 +196,109 @@ test "socket_path_precedence" {
 test "mcp_initialize_ping_list_unknown" {
     let server = jsonrpc.Server.new(McpHandler {})
 
-    let init_resp = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}")
+    let init_resp = server.handle_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#)
     assert init_resp is .Some(s) && s.contains("\"protocolVersion\":\"2025-06-18\"") && s.contains("\"name\":\"artery-mcp\"") && s.contains("\"version\":\"0.13.0\"")
 
-    let ping_resp = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
-    assert ping_resp == .Some("{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":2}")
+    let ping_resp = server.handle_str(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+    assert ping_resp == .Some(r#"{"jsonrpc":"2.0","result":{},"id":2}"#)
 
-    let list_resp = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")
+    let list_resp = server.handle_str(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
     assert list_resp is .Some(s) && s.contains("\"artery_query\"") && !s.contains("\"artery_send\"")
+    assert list_resp is .Some(s) && s.contains("\"additionalProperties\":false") && s.contains("\"required\":[\"target\"]") && !s.contains("\"required\":[\"request\"]")
 
     let write_server = jsonrpc.Server.new(McpHandler { allow_write: true })
     let _ = write_server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"initialize\"}")
     let write_list = write_server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\"}")
     assert write_list is .Some(s) && s.contains("\"artery_query\"") && s.contains("\"artery_send\"")
+    assert write_list is .Some(s) && s.contains("\"additionalProperties\":false") && s.contains("\"required\":[\"target\"]") && s.contains("\"required\":[\"request\"]")
 
-    let notif = server.handle_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let notif = server.handle_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
     assert notif is .None
 
-    let unknown = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope/method\"}")
-    assert unknown is .Some(s) && s.contains("-32601")
+    let unknown = server.handle_str(r#"{"jsonrpc":"2.0","id":4,"method":"nope/method"}"#)
+    assert unknown is .Some(s) && s.contains("-32601") && s.contains("Method not found: nope/method")
+
+    let malformed = server.handle_str("not json")
+    assert malformed is .Some(s) && s.contains("-32700") && s.contains("\"id\":null")
+}
+
+test "mcp_pre_initialize_state_and_requests" {
+    // The handler records `initialized` and gates `tools/list` and `tools/call`
+    // on it, while `ping` is served before initialization.
+    let server = jsonrpc.Server.new(McpHandler {})
+    assert !server.handler().initialized
+
+    let pre_ping = server.handle_str(r#"{"jsonrpc":"2.0","id":30,"method":"ping"}"#)
+    assert pre_ping == .Some(r#"{"jsonrpc":"2.0","result":{},"id":30}"#)
+
+    let pre_list = server.handle_str(r#"{"jsonrpc":"2.0","id":31,"method":"tools/list"}"#)
+    assert pre_list is .Some(s) && s.contains("-32002") && s.contains("Server not initialized")
+
+    let init = server.handle_str(r#"{"jsonrpc":"2.0","id":32,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#)
+    assert init is .Some(s) && s.contains("\"protocolVersion\":\"2025-06-18\"")
+    assert server.handler().initialized
+    let post_list = server.handle_str(r#"{"jsonrpc":"2.0","id":33,"method":"tools/list"}"#)
+    assert post_list is .Some(s) && s.contains("\"artery_query\"")
+
+    let notify_server = jsonrpc.Server.new(McpHandler {})
+    assert !notify_server.handler().initialized
+    let notify = notify_server.handle_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    assert notify is .None
+    assert notify_server.handler().initialized
+}
+
+test "mcp_batch_with_tools_call" {
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        let server = jsonrpc.Server.new(McpHandler {})
+        let batch = handle_line(mut server, r#"[{"jsonrpc":"2.0","id":20,"method":"initialize","params":{"protocolVersion":"2025-06-18"}},{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"artery_query","arguments":{"target":"lock"}}},{"jsonrpc":"2.0","id":22,"method":"ping"}]"#, "/nonexistent.sock", 200)
+        assert batch is .Some(s) && s.starts_with("[") && s.ends_with("]") && s.contains("\"id\":20") && s.contains("\"protocolVersion\":\"2025-06-18\"")
+        assert batch is .Some(s) && s.contains("\"id\":21") && s.contains("\"isError\":true") && s.contains("failed to connect") && !s.contains("-32601")
+        assert batch is .Some(s) && s.contains("\"id\":22") && s.contains("\"result\":{}")
+
+        let notifications_only = handle_line(mut server, r#"[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","method":"notifications/cancelled"}]"#, "/nonexistent.sock", 200)
+        assert notifications_only is .None
+    }
+}
+
+test "tool_action_validation" {
+    let query_ok = parse_tool_action("artery_query", r#"{"target":"lock"}"#)
+    assert query_ok is .Ok(a) && a.req_json == r#"{"type":"session.lock.query"}"#
+
+    let send_denied = parse_tool_action("artery_send", r#"{"request":{"type":"config.save","revision":3}}"#)
+    assert send_denied is .Err(m) && m.contains("--allow-write")
+
+    let send_ok = parse_tool_action("artery_send", r#"{"request":{"type":"config.save","revision":3}}"#, true)
+    assert send_ok is .Ok(a) && a.req_json == r#"{"type":"config.save","revision":3}"#
+    assert send_ok is .Ok(a) && a.mode == .First("config.saved")
+
+    // Top-level extra keys are rejected per additionalProperties:false.
+    let extra_query = parse_tool_action("artery_query", r#"{"target":"lock","extra":1}"#)
+    assert extra_query is .Err(m) && m.contains("additionalProperties: false")
+
+    let extra_send = parse_tool_action("artery_send", r#"{"request":{"type":"view.focus"},"extra":true}"#, true)
+    assert extra_send is .Err(m) && m.contains("additionalProperties: false")
+
+    // Non-object top-level arguments fail schema object validation.
+    let array_query = parse_tool_action("artery_query", "[]")
+    assert array_query is .Err(m) && m.contains("must be a JSON object")
+
+    let scalar_query = parse_tool_action("artery_query", "\"lock\"")
+    assert scalar_query is .Err(m) && m.contains("must be a JSON object")
+
+    let array_send = parse_tool_action("artery_send", "[]", true)
+    assert array_send is .Err(m) && m.contains("must be a JSON object")
+
+    let non_object_request = parse_tool_action("artery_send", r#"{"request":"view.focus"}"#, true)
+    assert non_object_request is .Err(m) && m.contains("must be a JSON object")
+
+    let non_string_type = parse_tool_action("artery_send", r#"{"request":{"type":7}}"#, true)
+    assert non_string_type is .Err(m) && m.contains("non-empty string field")
+
+    let empty_type = parse_tool_action("artery_send", r#"{"request":{"type":""}}"#, true)
+    assert empty_type is .Err(m) && m.contains("non-empty string field")
+
+    let bad_tool = parse_tool_action("nope", "{}")
+    assert bad_tool is .Err(m) && m.contains("unknown tool")
 }
 
 test "tool_call_invalid_args_returns_is_error" {
@@ -105,28 +306,71 @@ test "tool_call_invalid_args_returns_is_error" {
         let server = jsonrpc.Server.new(McpHandler { allow_write: true })
         let _ = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\"}")
 
-        let bad_target = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"artery_query\",\"arguments\":{\"target\":\"bogus\"}}}", "/nonexistent.sock", 200)
+        let bad_target = handle_line(mut server, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"artery_query","arguments":{"target":"bogus"}}}"#, "/nonexistent.sock", 200)
         assert bad_target is .Some(s) && s.contains("\"isError\":true") && s.contains("unknown target")
 
-        let missing_type = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"artery_send\",\"arguments\":{\"request\":{}}}}", "/nonexistent.sock", 200)
+        let missing_type = handle_line(mut server, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"artery_send","arguments":{"request":{}}}}"#, "/nonexistent.sock", 200)
         assert missing_type is .Some(s) && s.contains("\"isError\":true") && s.contains("type")
 
-        let unknown_tool = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}", "/nonexistent.sock", 200)
+        let unknown_tool = handle_line(mut server, r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"does_not_exist","arguments":{}}}"#, "/nonexistent.sock", 200)
         assert unknown_tool is .Some(s) && s.contains("\"isError\":true") && s.contains("unknown tool")
 
-        let disconnected = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"artery_query\",\"arguments\":{\"target\":\"lock\"}}}", "/tmp/artery-mcp-does-not-exist-test.sock", 200)
+        let disconnected = handle_line(mut server, r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"artery_query","arguments":{"target":"lock"}}}"#, "/tmp/artery-mcp-does-not-exist-test.sock", 200)
         assert disconnected is .Some(s) && s.contains("\"isError\":true") && s.contains("failed to connect")
+
+        let non_object_query_args = handle_line(mut server, r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"artery_query","arguments":[]}}"#, "/nonexistent.sock", 200)
+        assert non_object_query_args is .Some(s) && s.contains("\"code\":-32602") && s.contains("\"id\":14")
+
+        let non_object_send_args = handle_line(mut server, r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"artery_send","arguments":[]}}"#, "/nonexistent.sock", 200)
+        assert non_object_send_args is .Some(s) && s.contains("\"code\":-32602") && s.contains("\"id\":15")
+
+        let non_object_params = handle_line(mut server, r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":[]}"#, "/nonexistent.sock", 200)
+        assert non_object_params is .Some(s) && s.contains("\"code\":-32602") && s.contains("\"id\":16")
+
+        let non_string_name = handle_line(mut server, r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":123}}"#, "/nonexistent.sock", 200)
+        assert non_string_name is .Some(s) && s.contains("\"code\":-32602") && s.contains("\"id\":17")
+
+        let missing_params = handle_line(mut server, r#"{"jsonrpc":"2.0","id":18,"method":"tools/call"}"#, "/nonexistent.sock", 200)
+        assert missing_params is .Some(s) && s.contains("\"code\":-32602") && s.contains("\"id\":18")
+    }
+}
+
+test "mcp_oversized_payload_and_batch_rejection" {
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        let limits = jsonrpc.Options { max_payload_bytes: 512u64, max_batch_len: 2u64 }
+        let server = jsonrpc.Server.with_config(McpHandler {}, jsonrpc.Server.Config { limits })
+
+        let big = std.bytes.Bytes.new()
+        big.push_str(r#"{"jsonrpc":"2.0","id":40,"method":"ping","params":{"pad":""#)
+        for _ in 0..600 {
+            big.push_byte('a')
+        }
+        big.push_str(r#""}}"#)
+        let big_resp = handle_line(mut server, big.into_str_lossy(), "/nonexistent.sock", 200)
+        assert big_resp is .Some(s) && s.contains("\"code\":-32600") && s.contains("payload exceeds maximum size") && s.contains("\"id\":null")
+
+        let batch = std.bytes.Bytes.new()
+        batch.push_byte('[')
+        for i in 0..3u64 {
+            if i > 0u64 {
+                batch.push_byte(',')
+            }
+            batch.push_str(r#"{"jsonrpc":"2.0","id":"#)
+            batch.push_u64(40u64 + i)
+            batch.push_str(r#","method":"ping"}"#)
+        }
+        batch.push_byte(']')
+        // server.handle_str enforces the configured max_batch_len on the raw array.
+        let batch_str = batch.to_str() catch { std.Malformed { .. } => "" }
+        let batch_resp = server.handle_str(batch_str)
+        assert batch_resp is .Some(s) && s.contains("\"code\":-32600") && s.contains("batch exceeds maximum length") && s.contains("\"id\":null")
     }
 }
 
 test "live_socketpair_query_and_send" {
     provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
-        let (client_fd, server_fd) = artery.bridge.socketpair() catch {
-            _ => {
-                assert false
-                return
-            }
-        }
+        let (client_fd, server_fd) = open_pair()
+        assert client_fd >= 0 && server_fd >= 0
         defer artery.bridge.close_fd(client_fd)
         defer artery.bridge.close_fd(server_fd)
         let srv_reader = artery.bridge.LineReader.new()
@@ -152,5 +396,119 @@ test "live_socketpair_query_and_send" {
         assert got_ack == .Ok("{\"ok\":true,\"type\":\"view.focus\"}")
         assert read_ndjson_line(server_fd, mut srv_reader) == "{\"type\":\"view.focus\",\"id\":7}"
         assert read_ndjson_line(server_fd, mut srv_reader) == "{\"type\":\"artery.msg.barrier\"}"
+
+        // viewport.msg.barrier is accepted as the same barrier ack.
+        let viewport_barrier = "{\"type\":\"error\",\"context\":\"viewport.msg.barrier\",\"message\":\"barrier\"}\n"
+        let _ = artery.bridge.write_fd(server_fd, viewport_barrier)
+        let got_viewport_ack = exchange_fd(client_fd, "{\"type\":\"view.focus\",\"id\":8}", reply_mode_for("view.focus"), 500)
+        assert got_viewport_ack == .Ok("{\"ok\":true,\"type\":\"view.focus\"}")
+        assert read_ndjson_line(server_fd, mut srv_reader) == "{\"type\":\"view.focus\",\"id\":8}"
+        assert read_ndjson_line(server_fd, mut srv_reader) == "{\"type\":\"artery.msg.barrier\"}"
+    }
+}
+
+test "exchange_fd_timeout_eof_overrun_and_error_replies" {
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        // Timeout with no reply.
+        let (c1, s1) = open_pair()
+        assert c1 >= 0 && s1 >= 0
+        defer artery.bridge.close_fd(c1)
+        defer artery.bridge.close_fd(s1)
+        let r1 = artery.bridge.LineReader.new()
+        let timed = exchange_fd(c1, QueryTarget.Views.request_json(), QueryTarget.Views.reply_mode(), 20)
+        assert timed is .Err(m) && m.contains("timed out waiting for compositor reply (20ms)")
+        assert read_ndjson_line(s1, mut r1) == QueryTarget.Views.request_json()
+
+        // UntilSnapshot timeout returns the partial lines already collected.
+        let (c2, s2) = open_pair()
+        assert c2 >= 0 && s2 >= 0
+        defer artery.bridge.close_fd(c2)
+        defer artery.bridge.close_fd(s2)
+        let _ = artery.bridge.write_fd(s2, "{\"type\":\"view.open\",\"id\":2}\n")
+        let partial = exchange_fd(c2, QueryTarget.Views.request_json(), QueryTarget.Views.reply_mode(), 20)
+        assert partial == .Ok("[{\"type\":\"view.open\",\"id\":2}]")
+
+        // EOF before any reply.
+        let (c3, s3) = open_pair()
+        assert c3 >= 0 && s3 >= 0
+        defer artery.bridge.close_fd(c3)
+        defer artery.bridge.close_fd(s3)
+        artery.bridge.shutdown_write(s3)
+        let eof_res = exchange_fd(c3, QueryTarget.Lock.request_json(), QueryTarget.Lock.reply_mode(), 100)
+        assert eof_res is .Err(m) && m.contains("compositor closed control socket before replying")
+
+        // EOF after partial UntilSnapshot lines still returns the collected array.
+        let (c4, s4) = open_pair()
+        assert c4 >= 0 && s4 >= 0
+        defer artery.bridge.close_fd(c4)
+        defer artery.bridge.close_fd(s4)
+        let _ = artery.bridge.write_fd(s4, "{\"type\":\"view.open\",\"id\":4}\n")
+        artery.bridge.shutdown_write(s4)
+        let eof_snap = exchange_fd(c4, QueryTarget.Views.request_json(), QueryTarget.Views.reply_mode(), 100)
+        assert eof_snap == .Ok("[{\"type\":\"view.open\",\"id\":4}]")
+
+        // viewport.snapshot.complete also terminates UntilSnapshot.
+        let (c5, s5) = open_pair()
+        assert c5 >= 0 && s5 >= 0
+        defer artery.bridge.close_fd(c5)
+        defer artery.bridge.close_fd(s5)
+        let _ = artery.bridge.write_fd(s5, "{\"type\":\"view.open\",\"id\":5}\n{\"type\":\"viewport.snapshot.complete\"}\n")
+        let vp_snap = exchange_fd(c5, QueryTarget.Views.request_json(), QueryTarget.Views.reply_mode(), 100)
+        assert vp_snap == .Ok("[{\"type\":\"view.open\",\"id\":5},{\"type\":\"viewport.snapshot.complete\"}]")
+
+        // Plain error reply is returned verbatim.
+        let (c6, s6) = open_pair()
+        assert c6 >= 0 && s6 >= 0
+        defer artery.bridge.close_fd(c6)
+        defer artery.bridge.close_fd(s6)
+        let _ = artery.bridge.write_fd(s6, "{\"type\":\"error\",\"context\":\"other.failure\",\"message\":\"boom\"}\n")
+        let err_res = exchange_fd(c6, QueryTarget.Config.request_json(), QueryTarget.Config.reply_mode(), 200)
+        assert err_res == .Err(r#"{"type":"error","context":"other.failure","message":"boom"}"#)
+
+        // A barrier on a First-mode query errors instead of returning an ack.
+        let (c7, s7) = open_pair()
+        assert c7 >= 0 && s7 >= 0
+        defer artery.bridge.close_fd(c7)
+        defer artery.bridge.close_fd(s7)
+        let _ = artery.bridge.write_fd(s7, "{\"type\":\"error\",\"context\":\"artery.msg.barrier\",\"message\":\"barrier\"}\n")
+        let barrier_first = exchange_fd(c7, QueryTarget.Config.request_json(), QueryTarget.Config.reply_mode(), 200)
+        assert barrier_first == .Err("compositor did not reply before barrier")
+
+        // Non-matching lines are skipped by First mode until the wanted type arrives.
+        let (c8, s8) = open_pair()
+        assert c8 >= 0 && s8 >= 0
+        defer artery.bridge.close_fd(c8)
+        defer artery.bridge.close_fd(s8)
+        let _ = artery.bridge.write_fd(s8, "{\"type\":\"view.added\",\"id\":1}\n{\"type\":\"config\",\"revision\":2}\n")
+        let config_res = exchange_fd(c8, QueryTarget.Config.request_json(), QueryTarget.Config.reply_mode(), 200)
+        assert config_res == .Ok("{\"type\":\"config\",\"revision\":2}")
+
+        // Invalid UTF-8 closes the line reader (InvalidUtf8 -> Eof), which
+        // exchange_fd surfaces as the compositor-closed-before-reply error.
+        let (c9, s9) = open_pair()
+        assert c9 >= 0 && s9 >= 0
+        defer artery.bridge.close_fd(c9)
+        defer artery.bridge.close_fd(s9)
+        let bad: Vec<u8> = [0xffu8, 10u8]
+        let _ = artery.bridge.write_fd(s9, bad.view_of())
+        let invalid_utf8 = exchange_fd(c9, QueryTarget.Config.request_json(), QueryTarget.Config.reply_mode(), 200)
+        assert invalid_utf8 == .Err("compositor closed control socket before replying")
+    }
+}
+
+test "handle_line_artery_send_round_trip" {
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        let pid = std.sys.Process.pid()
+        let script_path = "/tmp/artery-mcp-test-server-$pid.py"
+        let socket_path = "/tmp/artery-mcp-test-$pid.sock"
+        assert start_socket_server(script_path, socket_path)
+
+        let server = jsonrpc.Server.new(McpHandler { allow_write: true })
+        let init = handle_line(mut server, r#"{"jsonrpc":"2.0","id":49,"method":"initialize"}"#, socket_path, 500)
+        assert init is .Some(s) && s.contains("\"id\":49")
+        let resp = handle_line(mut server, r#"{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"artery_send","arguments":{"request":{"type":"view.focus","id":9}}}}"#, socket_path, 500)
+        assert resp is .Some(s) && s.contains("\"id\":50") && s.contains("\"isError\":false")
+        assert resp is .Some(s) && s.contains(r#"{\"ok\":true,\"type\":\"view.focus\"}"#)
+        assert remove_quiet(script_path)
     }
 }
