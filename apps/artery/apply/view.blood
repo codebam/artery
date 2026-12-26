@@ -1,6 +1,27 @@
 /// SPDX-License-Identifier: GPL-3.0-or-later
 namespace artery.apply.view
 
+@derive(std.Json)
+priv struct ErrorMsg {
+    @std.Json(rename: "type")
+    pub kind: str = "error"
+    pub context: str
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct SnapshotCompleteMsg {
+    @std.Json(rename: "type")
+    pub kind: str = "viewport.snapshot.complete"
+    pub seq: u64
+    pub focused: u32
+    pub full: bool
+}
+
+priv fn send_err(mut state: artery.state.ArteryState, client_id: u64, context: str, message: str) {
+    state.ipc.send_to(client_id, std.json.encode(ErrorMsg { context: context.clone(), message: message.clone() }))
+}
+
 /// Apply `view.layout` (coalesced: defers restack until `ipc.settle.settle()`).
 /// Sets `auto_hdr_pending` (transition path: `view.layout`).
 pub fn apply_layout(mut state: artery.state.ArteryState, cur: std.json.Cursor, now_ms: u64) needs { artery.sys.ArterySys } {
@@ -32,7 +53,7 @@ pub fn apply_layout(mut state: artery.state.ArteryState, cur: std.json.Cursor, n
         let ch = state.views.items[idx].box_rect.height
         state.ipc.broadcast("{\"type\":\"view.configured\",\"id\":$id,\"width\":$cw,\"height\":$ch}", false)
     }
-    if (cur.opt_f64("scale") catch { std.json.Bad { .. } => .None }) is .Some(sc) { if sc > 0.0 && !sc.is_nan() { state.views.items[idx].scale = sc } }
+    if (cur.opt_f64("scale") catch { std.json.Bad { .. } => .None }) is .Some(sc) { if sc > 0.0 && !sc.is_nan() && !sc.is_infinite() { state.views.items[idx].scale = sc } }
     if (cur.opt_bool("floating") catch { std.json.Bad { .. } => .None }) is .Some(fl) { state.views.items[idx].floating = fl }
     if (cur.opt_bool("square") catch { std.json.Bad { .. } => .None }) is .Some(sq) { state.views.items[idx].square = sq }
     if (cur.opt_field("clip") catch { std.json.Bad { .. } => .None }) is .Some(c) {
@@ -40,13 +61,29 @@ pub fn apply_layout(mut state: artery.state.ArteryState, cur: std.json.Cursor, n
         let cy = (c.opt_i64("y") catch { std.json.Bad { .. } => .None }) ?? state.views.items[idx].box_rect.y.to_i64()
         let cw = (c.opt_i64("width") catch { std.json.Bad { .. } => .None }) ?? state.views.items[idx].box_rect.width.to_i64()
         let ch = (c.opt_i64("height") catch { std.json.Bad { .. } => .None }) ?? state.views.items[idx].box_rect.height.to_i64()
-        let cr = artery.state.views.Rect {
-            x: cx.to_i32(), y: cy.to_i32(), width: cw.to_i32(), height: ch.to_i32()
-        }
         let br = state.views.items[idx].box_rect
-        if cr.width > 0 && cr.height > 0 && br.width > 0 && br.height > 0 {
-            let misses = cr.x >= br.x + br.width || cr.x + cr.width <= br.x || cr.y >= br.y + br.height || cr.y + cr.height <= br.y
-            let covers_all = cr.x <= br.x && cr.y <= br.y && cr.x + cr.width >= br.x + br.width && cr.y + cr.height >= br.y + br.height
+        if cw <= 0 || ch <= 0 || br.width <= 0 || br.height <= 0 {
+            state.views.items[idx].clip = .None
+            if cw <= 0 || ch <= 0 {
+                artery.sys.log_err("view $id: crop ${cw}x${ch}+${cx}+${cy} is empty; dropping")
+            }
+        } else {
+            let cr = artery.state.views.Rect {
+                x: artery.state.views.clamp_i32(cx),
+                y: artery.state.views.clamp_i32(cy),
+                width: artery.state.views.clamp_i32(cw),
+                height: artery.state.views.clamp_i32(ch)
+            }
+            let cx1 = cr.x.to_i64()
+            let cy1 = cr.y.to_i64()
+            let cx2 = cx1 + cr.width.to_i64()
+            let cy2 = cy1 + cr.height.to_i64()
+            let bx1 = br.x.to_i64()
+            let by1 = br.y.to_i64()
+            let bx2 = bx1 + br.width.to_i64()
+            let by2 = by1 + br.height.to_i64()
+            let misses = cx1 >= bx2 || cx2 <= bx1 || cy1 >= by2 || cy2 <= by1
+            let covers_all = cx1 <= bx1 && cy1 <= by1 && cx2 >= bx2 && cy2 >= by2
             if misses {
                 state.views.items[idx].clip = .None
                 artery.sys.log_err("view $id: crop ${cr.width}x${cr.height}+${cr.x}+${cr.y} does not meet it; dropping")
@@ -55,21 +92,26 @@ pub fn apply_layout(mut state: artery.state.ArteryState, cur: std.json.Cursor, n
             } else {
                 state.views.items[idx].clip = .Some(cr)
             }
-        } else {
-            state.views.items[idx].clip = .Some(cr)
         }
     } else {
         state.views.items[idx].clip = .None
     }
+    let next_frame: Option<artery.state.views.Rect> = .None
     if (cur.opt_field("frame") catch { std.json.Bad { .. } => .None }) is .Some(f) {
         let fx = (f.opt_i64("x") catch { std.json.Bad { .. } => .None }) ?? 0
         let fy = (f.opt_i64("y") catch { std.json.Bad { .. } => .None }) ?? 0
         let fw = (f.opt_i64("width") catch { std.json.Bad { .. } => .None }) ?? 0
         let fh = (f.opt_i64("height") catch { std.json.Bad { .. } => .None }) ?? 0
-        state.views.items[idx].frame = .Some(artery.state.views.Rect {
-            x: fx.to_i32(), y: fy.to_i32(), width: fw.to_i32(), height: fh.to_i32()
-        })
+        if fw > 0 && fh > 0 {
+            next_frame = .Some(artery.state.views.Rect {
+                x: artery.state.views.clamp_i32(fx),
+                y: artery.state.views.clamp_i32(fy),
+                width: artery.state.views.clamp_i32(fw),
+                height: artery.state.views.clamp_i32(fh)
+            })
+        }
     }
+    state.views.items[idx].frame = next_frame
     let was_placed = state.views.items[idx].placed
     state.views.items[idx].placed = true
     state.views.items[idx].visible = true
@@ -149,7 +191,11 @@ pub fn dispatch(
                     state.ipc.send_to(client_id, "{\"type\":\"shell.command\",\"command\":\"window.minimized.set\",\"args\":[\"${v.id}\",\"1\"]}")
                 }
             }
-            state.ipc.send_to(client_id, "{\"type\":\"artery.snapshot.complete\"}")
+            state.ipc.send_to(client_id, std.json.encode(SnapshotCompleteMsg {
+                seq: artery.sys.ArterySys.monotonic_ns(),
+                focused: state.focused_view_id,
+                full: true
+            }))
         }
         "view.layout" => apply_layout(mut state, cur, now_ms)
         "view.visible" => {
@@ -164,11 +210,11 @@ pub fn dispatch(
         "view.fullscreen" => {
             let id = ((cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) ?? 0).to_u32()
             if state.views.find_index(id) is .Some(idx) {
-                let fs = (cur.opt_bool("fullscreen") catch { std.json.Bad { .. } => .None }) ?? true
+                let fs = (cur.opt_bool("fullscreen") catch { std.json.Bad { .. } => .None }) ?? false
                 state.views.items[idx].fullscreen = fs
                 state.views.items[idx].acked_fullscreen = fs
-                let fstr = if fs { "true" } else { "false" }
-                state.ipc.broadcast("{\"type\":\"window.fullscreen.set\",\"id\":$id,\"fullscreen\":$fstr}", false)
+                let fstr = if fs { "1" } else { "0" }
+                state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.fullscreen.set\",\"args\":[\"$id\",\"$fstr\"]}", false)
                 // Transition path: `view.fullscreen`
                 state.auto_hdr_pending = true
                 state.needs_render = true
@@ -177,20 +223,20 @@ pub fn dispatch(
         "view.maximized" => {
             let id = ((cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) ?? 0).to_u32()
             if state.views.find_index(id) is .Some(idx) {
-                let mx = (cur.opt_bool("maximized") catch { std.json.Bad { .. } => .None }) ?? true
+                let mx = (cur.opt_bool("maximized") catch { std.json.Bad { .. } => .None }) ?? false
                 state.views.items[idx].maximized = mx
-                let mstr = if mx { "true" } else { "false" }
-                state.ipc.broadcast("{\"type\":\"window.maximized.set\",\"id\":$id,\"maximized\":$mstr}", false)
+                let mstr = if mx { "1" } else { "0" }
+                state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.maximized.set\",\"args\":[\"$id\",\"$mstr\"]}", false)
                 state.needs_render = true
             }
         }
         "view.minimized" => {
             let id = ((cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) ?? 0).to_u32()
             if state.views.find_index(id) is .Some(idx) {
-                let mn = (cur.opt_bool("minimized") catch { std.json.Bad { .. } => .None }) ?? true
+                let mn = (cur.opt_bool("minimized") catch { std.json.Bad { .. } => .None }) ?? false
                 state.views.items[idx].minimized = mn
-                let nstr = if mn { "true" } else { "false" }
-                state.ipc.broadcast("{\"type\":\"window.minimized.set\",\"id\":$id,\"minimized\":$nstr}", false)
+                let nstr = if mn { "1" } else { "0" }
+                state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.minimized.set\",\"args\":[\"$id\",\"$nstr\"]}", false)
                 if mn && state.focused_view_id == id {
                     state.focused_view_id = 0
                     state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":0}", false)
@@ -203,6 +249,9 @@ pub fn dispatch(
         "view.focus" => {
             let id = ((cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) ?? 0).to_u32()
             if state.views.find_index(id) is .Some(idx) {
+                if !state.views.items[idx].mapped || state.views.items[idx].minimized {
+                    return
+                }
                 state.focused_view_id = id
                 if state.views.items[idx].is_x11 {
                     let xwin = if state.views.items[idx].x11_win != 0u32 { state.views.items[idx].x11_win } else { id }
@@ -297,13 +346,27 @@ pub fn dispatch(
         }
         "view.anr_resolve" => {
             let id = ((cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) ?? 0).to_u32()
-            let act = (cur.opt_str("action") catch { std.json.Bad { .. } => .None }) ?? "wait"
-            if state.input.anr.resolve(id, act == "kill") {
+            let act = match (cur.opt_str("action") catch { std.json.Bad { .. } => .None }) {
+                .Some(a) => a,
+                .None => {
+                    send_err(mut state, client_id, "view.anr_resolve", "view.anr_resolve: missing action")
+                    return
+                }
+            }
+            let kill = if act == "quit" || act == "kill" {
+                true
+            } else if act == "wait" {
+                false
+            } else {
+                send_err(mut state, client_id, "view.anr_resolve", "view.anr_resolve: unknown action '$act'")
+                return
+            }
+            if state.input.anr.resolve(id, kill) {
                 artery.handlers.policy.on_view_closed(mut state, id, now_ms)
             }
         }
         _ => {
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"unknown request type\"}")
+            send_err(mut state, client_id, req_type, "unknown request type")
         }
     }
 }
