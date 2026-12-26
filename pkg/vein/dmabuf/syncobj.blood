@@ -1,5 +1,15 @@
 namespace vein.dmabuf
 
+pub const MAX_TIMELINES_PER_CLIENT: u64 = 1024u64
+
+priv fn has_owned_timeline(m: SyncobjManager, tl_id: u64, client_id: u64) -> bool {
+    if m.timelines.get_view(tl_id) is .Some(tl) {
+        tl.client_id == client_id
+    } else {
+        false
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub struct SyncPoint {
     pub timeline_id: u64
@@ -150,6 +160,22 @@ pub fn SyncobjManager.validate_commit(
     if !has_acq && !has_rel {
         return .None
     }
+    if st.acquire is .Some(acq) {
+        if !has_owned_timeline(m, acq.timeline_id, st.client_id) {
+            return .Some((
+                vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                "syncobj acquire timeline missing or belongs to another client",
+            ))
+        }
+    }
+    if st.release is .Some(rel) {
+        if !has_owned_timeline(m, rel.timeline_id, st.client_id) {
+            return .Some((
+                vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                "syncobj release timeline missing or belongs to another client",
+            ))
+        }
+    }
     if !has_buffer {
         return .Some((
             vein.proto.ENUM_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_BUFFER,
@@ -239,13 +265,18 @@ pub fn SyncobjManager.handle_request(mut m: SyncobjManager, ev: vein.wl.WlEvent)
     let r = ev.raw
     if r.iface_idx == vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_GET_SURFACE {
+            if r.arg_count < 2u32 {
+                return true
+            }
             let sync_obj_id = r.new_obj_id
             let surf_id = r.args[1].obj_id
-            if surf_id == 0u64 {
+            // wl_obj_client is 0 for synthetic test objects absent from the C object table.
+            let surf_owner = vein.VeinSys.wl_obj_client(surf_id)
+            if surf_id == 0u64 || (surf_owner != 0u64 && surf_owner != r.client_id) {
                 vein.wl.post_error(
                     r.obj_id,
-                    vein.proto.ENUM_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_SURFACE,
-                    "syncobj surface missing",
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "syncobj surface missing or belongs to another client",
                 )
             } else if m.surface_to_obj.contains(surf_id) {
                 vein.wl.post_error(
@@ -259,6 +290,9 @@ pub fn SyncobjManager.handle_request(mut m: SyncobjManager, ev: vein.wl.WlEvent)
             }
             return true
         } else if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE {
+            if r.arg_count < 2u32 {
+                return true
+            }
             let tl_id = r.new_obj_id
             let fd = r.args[1].fd
             if fd < 0i32 {
@@ -268,6 +302,30 @@ pub fn SyncobjManager.handle_request(mut m: SyncobjManager, ev: vein.wl.WlEvent)
                     "invalid syncobj timeline fd",
                 )
             } else {
+                let other_count = 0u64
+                for k in m.timelines.keys_view() {
+                    if k != tl_id {
+                        if m.timelines.get_view(k) is .Some(existing_tl) {
+                            if existing_tl.client_id == r.client_id {
+                                other_count = other_count + 1u64
+                            }
+                        }
+                    }
+                }
+                if other_count >= MAX_TIMELINES_PER_CLIENT {
+                    vein.VeinSys.wl_close_fd(fd)
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_INVALID_TIMELINE,
+                        "per-client syncobj timeline limit exceeded",
+                    )
+                    return true
+                }
+                if m.timelines.remove(tl_id) is .Some(prev) {
+                    if prev.fd >= 0i32 {
+                        vein.VeinSys.wl_close_fd(prev.fd)
+                    }
+                }
                 m.timelines.insert(tl_id, SyncobjTimeline {
                     obj_id: tl_id,
                     client_id: r.client_id,
@@ -299,7 +357,18 @@ pub fn SyncobjManager.handle_request(mut m: SyncobjManager, ev: vein.wl.WlEvent)
             m.remove_object(r.obj_id)
             return true
         } else if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_ACQUIRE_POINT {
+            if r.arg_count < 3u32 {
+                return true
+            }
             let tl_id = r.args[0].obj_id
+            if !has_owned_timeline(m, tl_id, r.client_id) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "syncobj acquire timeline missing or belongs to another client",
+                )
+                return true
+            }
             let pt = SyncPoint.new(tl_id, r.args[1].u, r.args[2].u)
             if m.surfaces.get_cloned(r.obj_id) is .Some(st) {
                 let next = st
@@ -314,7 +383,18 @@ pub fn SyncobjManager.handle_request(mut m: SyncobjManager, ev: vein.wl.WlEvent)
             }
             return true
         } else if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_RELEASE_POINT {
+            if r.arg_count < 3u32 {
+                return true
+            }
             let tl_id = r.args[0].obj_id
+            if !has_owned_timeline(m, tl_id, r.client_id) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "syncobj release timeline missing or belongs to another client",
+                )
+                return true
+            }
             let pt = SyncPoint.new(tl_id, r.args[1].u, r.args[2].u)
             if m.surfaces.get_cloned(r.obj_id) is .Some(st) {
                 let next = st
@@ -333,4 +413,142 @@ pub fn SyncobjManager.handle_request(mut m: SyncobjManager, ev: vein.wl.WlEvent)
     }
 
     false
+}
+
+priv fn syncobj_test_event(iface_idx: u32, opcode: u32, client_id: u64, obj_id: u64, new_obj_id: u64, args: [vein.wl.RawArg]) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.version = 1u32
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+test "syncobj request guards reject short args missing and cross-client timelines" {
+    provide { vein.VeinSys } {
+        let mgr = SyncobjManager.new()
+        let surf_id: u64 = 10u64
+        let so_id: u64 = 200u64
+        let tl_other: u64 = 300u64
+        mgr.surfaces.insert(so_id, SyncobjSurfaceState.new_for_client(so_id, surf_id, 1u64))
+        mgr.surface_to_obj.insert(surf_id, so_id)
+        mgr.register_external_timeline(tl_other, 2u64)
+
+        // Short GET_SURFACE / IMPORT_TIMELINE never touch state.
+        assert mgr.handle_request(syncobj_test_event(
+            vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1,
+            vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_GET_SURFACE,
+            1u64, 1u64, 201u64, [vein.wl.RawArg.obj(so_id + 1u64)],
+        ))
+        assert mgr.surfaces.len() == 1u64
+        assert mgr.handle_request(syncobj_test_event(
+            vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1,
+            vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE,
+            1u64, 1u64, 202u64, [vein.wl.RawArg.obj(202u64)],
+        ))
+        assert !mgr.timelines.contains(202u64)
+
+        // Cross-client surface (surf_id 0 invalid object path) is rejected on manager.
+        assert mgr.handle_request(syncobj_test_event(
+            vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1,
+            vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_GET_SURFACE,
+            1u64, 1u64, 203u64, [vein.wl.RawArg.obj(203u64), vein.wl.RawArg.obj(0u64)],
+        ))
+        assert !mgr.surface_to_obj.contains(0u64)
+
+        // Short SET_ACQUIRE_POINT and cross-client / missing timelines rejected.
+        assert mgr.handle_request(syncobj_test_event(
+            vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1,
+            vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_ACQUIRE_POINT,
+            1u64, so_id, 0u64, [vein.wl.RawArg.obj(tl_other), vein.wl.RawArg.uint(0u32)],
+        ))
+        assert mgr.handle_request(syncobj_test_event(
+            vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1,
+            vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_ACQUIRE_POINT,
+            1u64, so_id, 0u64, [vein.wl.RawArg.obj(tl_other), vein.wl.RawArg.uint(0u32), vein.wl.RawArg.uint(5u32)],
+        ))
+        assert mgr.handle_request(syncobj_test_event(
+            vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1,
+            vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_RELEASE_POINT,
+            1u64, so_id, 0u64, [vein.wl.RawArg.obj(999u64), vein.wl.RawArg.uint(0u32), vein.wl.RawArg.uint(6u32)],
+        ))
+        if mgr.surfaces.get_view(so_id) is .Some(st) {
+            assert st.acquire.is_none()
+            assert st.release.is_none()
+        } else { assert false }
+
+        // validate_commit rejects missing / cross-client timeline references.
+        if mgr.surfaces.get_cloned(so_id) is .Some(st) {
+            let bad = st
+            bad.acquire = .Some(SyncPoint.new(tl_other, 0u32, 1u32))
+            bad.release = .Some(SyncPoint.new(tl_other, 0u32, 2u32))
+            mgr.surfaces.insert(so_id, bad)
+        }
+        assert mgr.validate_commit(surf_id, true, true).is_some()
+        if mgr.surfaces.get_cloned(so_id) is .Some(st) {
+            let missing = st
+            missing.acquire = .Some(SyncPoint.new(777u64, 0u32, 1u32))
+            mgr.surfaces.insert(so_id, missing)
+        }
+        assert mgr.validate_commit(surf_id, true, true).is_some()
+
+        mgr.register_external_timeline(301u64, 1u64)
+        mgr.register_external_timeline(302u64, 1u64)
+        if mgr.surfaces.get_cloned(so_id) is .Some(st) {
+            let ok_st = st
+            ok_st.acquire = .Some(SyncPoint.new(301u64, 0u32, 1u32))
+            ok_st.release = .Some(SyncPoint.new(302u64, 0u32, 2u32))
+            mgr.surfaces.insert(so_id, ok_st)
+        }
+        assert mgr.validate_commit(surf_id, true, true).is_none()
+    }
+}
+
+test "syncobj import_timeline overwrites existing entry and enforces per-client cap" {
+    provide { vein.VeinSys } {
+        let mgr = SyncobjManager.new()
+        let data: [u8] = [1u8]
+        let fd1 = vein.VeinSys.wl_create_memfd_with_bytes(data, std.ffi.CSize.from_u64(1u64))
+        let fd2 = vein.VeinSys.wl_create_memfd_with_bytes(data, std.ffi.CSize.from_u64(1u64))
+        assert fd1 >= 0i32 && fd2 >= 0i32
+        assert mgr.handle_request(syncobj_test_event(
+            vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1,
+            vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE,
+            1u64, 1u64, 400u64, [vein.wl.RawArg.obj(400u64), vein.wl.RawArg.fd(fd1)],
+        ))
+        assert mgr.handle_request(syncobj_test_event(
+            vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1,
+            vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE,
+            1u64, 1u64, 400u64, [vein.wl.RawArg.obj(400u64), vein.wl.RawArg.fd(fd2)],
+        ))
+        assert mgr.timelines.len() == 1u64
+        if mgr.timelines.get_view(400u64) is .Some(tl) {
+            assert tl.fd == fd2
+        } else { assert false }
+
+        // Fill client 2 up to the cap; overflow must reject without inserting new id.
+        for i in 0..MAX_TIMELINES_PER_CLIENT {
+            mgr.timelines.insert(1000u64 + i, SyncobjTimeline {
+                obj_id: 1000u64 + i, client_id: 2u64, fd: -1i32, signaled_point: 0u64,
+            })
+        }
+        let fd_over = vein.VeinSys.wl_create_memfd_with_bytes(data, std.ffi.CSize.from_u64(1u64))
+        assert fd_over >= 0i32
+        assert mgr.handle_request(syncobj_test_event(
+            vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1,
+            vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE,
+            2u64, 1u64, 9999u64, [vein.wl.RawArg.obj(9999u64), vein.wl.RawArg.fd(fd_over)],
+        ))
+        assert !mgr.timelines.contains(9999u64)
+        assert mgr.timelines.len() == MAX_TIMELINES_PER_CLIENT + 1u64
+        mgr.on_client_disconnect(1u64)
+        mgr.on_client_disconnect(2u64)
+    }
 }
