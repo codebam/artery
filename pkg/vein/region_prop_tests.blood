@@ -1,0 +1,398 @@
+namespace vein
+
+/// Deterministic xorshift64 PRNG used by the region property tests.
+struct RptRng {
+    state: u64
+}
+
+priv fn RptRng.new(seed: u64) -> RptRng {
+    let s = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    RptRng { state: s }
+}
+
+priv fn RptRng.next_u64(mut rng: RptRng) -> u64 {
+    let x0 = rng.state
+    let x1 = x0 ^ (x0 << 13u64)
+    let x2 = x1 ^ (x1 >> 7u64)
+    let x3 = x2 ^ (x2 << 17u64)
+    rng.state = x3
+    x3
+}
+
+priv fn RptRng.next_i32(mut rng: RptRng, lo: i32, hi: i32) -> i32 {
+    let span = (hi.to_i64() - lo.to_i64() + 1i64).to_u64()
+    let r = rng.next_u64() % span
+    (lo.to_i64() + r.to_i64()).to_i32()
+}
+
+priv fn rpt_pairwise_disjoint(rects: Vec<vein.util.RectI32>) -> bool {
+    let i: u64 = 0u64
+    while i < rects.len() {
+        let j: u64 = i + 1u64
+        while j < rects.len() {
+            if rects[i].intersects(rects[j]) {
+                return false
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rpt_bounds_cover(reg: vein.compositor.WlRegion) -> bool {
+    if reg.rects.is_empty() {
+        return reg.bounds().is_empty()
+    }
+    let bb = reg.bounds()
+    if bb.is_empty() {
+        return false
+    }
+    for r in reg.rects {
+        if r.is_empty() {
+            return false
+        }
+        if !bb.contains_rect(r) {
+            return false
+        }
+    }
+    true
+}
+
+test "region property random add subtract preserves disjointness bounds and grid oracle" {
+    let reg = compositor.WlRegion.new()
+    let rng = RptRng.new(0x1234_5678_9ABC_DEF0u64)
+    let gw: u64 = 24u64
+    let gh: u64 = 24u64
+    let grid: Vec<u8> = []
+    for _i in 0..(gw * gh) {
+        grid.push(0u8)
+    }
+
+    for _step in 0..60u64 {
+        let x = rng.next_i32(0i32, 20i32)
+        let y = rng.next_i32(0i32, 20i32)
+        let rw = rng.next_i32(1i32, 6i32)
+        let rh = rng.next_i32(1i32, 6i32)
+        let do_add = (rng.next_u64() & 1u64) == 0u64
+        if do_add {
+            reg.add(x, y, rw, rh)
+        } else {
+            reg.subtract(x, y, rw, rh)
+        }
+        assert !reg.overflowed
+
+        for gy in 0..gh {
+            for gx in 0..gw {
+                let px = gx.to_i32()
+                let py = gy.to_i32()
+                let inside = px >= x && py >= y && px < x + rw && py < y + rh
+                if inside {
+                    let v: u8 = 0u8
+                    if do_add {
+                        v = 1u8
+                    }
+                    grid[gy * gw + gx] = v
+                }
+                let want = grid[gy * gw + gx] != 0u8
+                assert reg.contains_point(px, py) == want
+            }
+        }
+        assert rpt_pairwise_disjoint(reg.rects)
+        assert rpt_bounds_cover(reg)
+    }
+
+    // A second deterministic seed exercises a different sequence shape.
+    let reg2 = compositor.WlRegion.new()
+    let rng2 = RptRng.new(0xDEAD_BEEF_CAFE_F00Du64)
+    for _step in 0..45u64 {
+        let x = rng2.next_i32(-4i32, 18i32)
+        let y = rng2.next_i32(-4i32, 18i32)
+        let rw = rng2.next_i32(1i32, 8i32)
+        let rh = rng2.next_i32(1i32, 8i32)
+        if (rng2.next_u64() & 1u64) == 0u64 {
+            reg2.add(x, y, rw, rh)
+        } else {
+            reg2.subtract(x, y, rw, rh)
+        }
+        assert !reg2.overflowed
+        assert rpt_pairwise_disjoint(reg2.rects)
+        assert rpt_bounds_cover(reg2)
+    }
+}
+
+test "region property duplicate adds are idempotent and non-positive rects are no-ops" {
+    let reg = compositor.WlRegion.new()
+    // Non-positive operations on an empty region leave every counter untouched.
+    reg.add(0i32, 0i32, 0i32, 10i32)
+    reg.add(0i32, 0i32, 10i32, 0i32)
+    reg.add(0i32, 0i32, -5i32, 10i32)
+    reg.add(0i32, 0i32, 10i32, -5i32)
+    reg.subtract(0i32, 0i32, 0i32, 10i32)
+    reg.subtract(0i32, 0i32, -1i32, 10i32)
+    assert reg.is_empty()
+    assert reg.rect_count() == 0u64
+    assert reg.op_count == 0u64
+    assert reg.work_count == 0u64
+    assert !reg.overflowed
+    assert reg.bounds().is_empty()
+
+    reg.add(10i32, 20i32, 30i32, 40i32)
+    assert reg.rect_count() == 1u64
+    assert reg.op_count == 1u64
+    assert reg.contains_point(10i32, 20i32)
+    assert reg.contains_point(39i32, 59i32)
+    assert !reg.contains_point(40i32, 60i32)
+
+    // Duplicate and contained adds leave geometry unchanged.
+    reg.add(10i32, 20i32, 30i32, 40i32)
+    assert reg.rect_count() == 1u64
+    assert reg.op_count == 2u64
+    reg.add(15i32, 25i32, 10i32, 10i32)
+    assert reg.rect_count() == 1u64
+    assert reg.contains_point(15i32, 25i32)
+    assert reg.contains_point(24i32, 34i32)
+    assert reg.contains_point(39i32, 59i32)
+
+    // Non-positive ops after a populated region change neither geometry nor counters.
+    let op_before = reg.op_count
+    let work_before = reg.work_count
+    let count_before = reg.rect_count()
+    reg.add(0i32, 0i32, 0i32, 0i32)
+    reg.add(0i32, 0i32, -3i32, 4i32)
+    reg.subtract(0i32, 0i32, 4i32, -3i32)
+    reg.subtract(0i32, 0i32, 0i32, 0i32)
+    assert reg.op_count == op_before
+    assert reg.work_count == work_before
+    assert reg.rect_count() == count_before
+    assert reg.contains_point(39i32, 59i32)
+
+    // from_rect ignores empty rects and stores valid ones.
+    let empty_rect = compositor.WlRegion.from_rect(util.RectI32.new(0i32, 0i32, 0i32, 5i32))
+    assert empty_rect.is_empty()
+    assert empty_rect.op_count == 0u64
+    let neg_rect = compositor.WlRegion.from_rect(util.RectI32.new(0i32, 0i32, 5i32, -5i32))
+    assert neg_rect.is_empty()
+    let one = compositor.WlRegion.from_rect(util.RectI32.new(1i32, 2i32, 3i32, 4i32))
+    assert !one.is_empty()
+    assert one.rect_count() == 1u64
+    assert one.contains_point(3i32, 5i32)
+    assert !one.contains_point(4i32, 5i32)
+}
+
+test "region property clone_region independence and clear reset" {
+    let reg = compositor.WlRegion.new()
+    reg.add(10i32, 10i32, 20i32, 20i32)
+    reg.add(100i32, 50i32, 30i32, 40i32)
+    reg.subtract(15i32, 15i32, 5i32, 5i32)
+    let snap_count = reg.rect_count()
+    let snap_ops = reg.op_count
+    let snap_work = reg.work_count
+    let snap_bounds = reg.bounds()
+    assert snap_count > 1u64
+
+    let cloned = reg.clone_region()
+    assert cloned.rect_count() == snap_count
+    assert cloned.op_count == snap_ops
+    assert cloned.work_count == snap_work
+    assert !cloned.overflowed
+    assert cloned.bounds().x == snap_bounds.x
+    assert cloned.bounds().y == snap_bounds.y
+    assert cloned.bounds().w == snap_bounds.w
+    assert cloned.bounds().h == snap_bounds.h
+    assert cloned.contains_point(10i32, 10i32)
+    assert !cloned.contains_point(17i32, 17i32)
+    assert cloned.contains_point(110i32, 60i32)
+
+    // Mutating the clone does not touch the original.
+    cloned.add(200i32, 200i32, 10i32, 10i32)
+    cloned.subtract(110i32, 60i32, 5i32, 5i32)
+    assert reg.rect_count() == snap_count
+    assert reg.op_count == snap_ops
+    assert reg.work_count == snap_work
+    assert reg.contains_point(110i32, 60i32)
+    assert !reg.contains_point(205i32, 205i32)
+    assert cloned.rect_count() != snap_count
+    assert cloned.contains_point(205i32, 205i32)
+    assert !cloned.contains_point(111i32, 61i32)
+
+    // Clearing the original leaves the clone intact.
+    let clone_count = cloned.rect_count()
+    let clone_ops = cloned.op_count
+    reg.clear()
+    assert reg.is_empty()
+    assert reg.op_count == 0u64
+    assert reg.work_count == 0u64
+    assert !reg.overflowed
+    assert reg.bounds().is_empty()
+    assert !reg.contains_point(10i32, 10i32)
+    assert cloned.rect_count() == clone_count
+    assert cloned.op_count == clone_ops
+    assert cloned.contains_point(10i32, 10i32)
+
+    // A cleared region is reusable.
+    reg.add(0i32, 0i32, 5i32, 5i32)
+    assert reg.rect_count() == 1u64
+    assert reg.op_count == 1u64
+    assert reg.contains_point(0i32, 0i32)
+}
+
+test "region property i32 boundary rects do not wrap" {
+    let min_reg = compositor.WlRegion.new()
+    min_reg.add(std.i32.MIN, std.i32.MIN, 20i32, 20i32)
+    assert !min_reg.overflowed
+    assert min_reg.rect_count() == 1u64
+    assert min_reg.contains_point(std.i32.MIN, std.i32.MIN)
+    assert min_reg.contains_point(std.i32.MIN + 19i32, std.i32.MIN + 19i32)
+    assert !min_reg.contains_point(std.i32.MIN + 20i32, std.i32.MIN)
+
+    // Subtracting a corner at i32::MIN keeps the remainder non-overlapping and valid.
+    min_reg.subtract(std.i32.MIN, std.i32.MIN, 5i32, 5i32)
+    assert !min_reg.overflowed
+    assert !min_reg.contains_point(std.i32.MIN, std.i32.MIN)
+    assert min_reg.contains_point(std.i32.MIN + 5i32, std.i32.MIN)
+    assert min_reg.contains_point(std.i32.MIN, std.i32.MIN + 5i32)
+    assert min_reg.contains_point(std.i32.MIN + 19i32, std.i32.MIN + 5i32)
+    assert rpt_pairwise_disjoint(min_reg.rects)
+    assert rpt_bounds_cover(min_reg)
+    let min_bounds = min_reg.bounds()
+    assert min_bounds.x == std.i32.MIN
+    assert min_bounds.y == std.i32.MIN
+    assert min_bounds.w == 20i32
+    assert min_bounds.h == 20i32
+
+    // A rect anchored near i32::MAX may extend past i32::MAX in i64 arithmetic.
+    let max_reg = compositor.WlRegion.new()
+    max_reg.add(std.i32.MAX - 5i32, std.i32.MAX - 5i32, 10i32, 10i32)
+    assert !max_reg.overflowed
+    assert max_reg.contains_point(std.i32.MAX, std.i32.MAX)
+    assert max_reg.contains_point(std.i32.MAX - 5i32, std.i32.MAX - 5i32)
+    assert !max_reg.contains_point(std.i32.MAX - 6i32, std.i32.MAX - 5i32)
+    assert max_reg.bounds().w == 10i32
+    assert max_reg.bounds().h == 10i32
+
+    max_reg.subtract(std.i32.MAX - 5i32, std.i32.MAX - 3i32, 5i32, 10i32)
+    assert !max_reg.overflowed
+    assert max_reg.contains_point(std.i32.MAX - 5i32, std.i32.MAX - 5i32)
+    assert max_reg.contains_point(std.i32.MAX, std.i32.MAX)
+    assert !max_reg.contains_point(std.i32.MAX - 5i32, std.i32.MAX)
+    assert rpt_pairwise_disjoint(max_reg.rects)
+    assert rpt_bounds_cover(max_reg)
+
+    // Width/height at i32::MAX must stay in i64 space: right/bottom = MIN + MAX = -1.
+    let huge = compositor.WlRegion.new()
+    huge.add(std.i32.MIN, std.i32.MIN, std.i32.MAX, std.i32.MAX)
+    assert !huge.overflowed
+    assert huge.rect_count() == 1u64
+    assert huge.contains_point(std.i32.MIN, std.i32.MIN)
+    assert huge.contains_point(-2i32, -2i32)
+    assert !huge.contains_point(-1i32, -1i32)
+    assert !huge.contains_point(0i32, 0i32)
+    assert huge.bounds().w == std.i32.MAX
+    assert huge.bounds().h == std.i32.MAX
+
+    let high = compositor.WlRegion.new()
+    high.add(1i32, 1i32, std.i32.MAX, std.i32.MAX)
+    assert !high.overflowed
+    assert high.contains_point(std.i32.MAX, std.i32.MAX)
+    assert !high.contains_point(0i32, 0i32)
+}
+
+test "region overflow ops cap fails closed" {
+    let reg = compositor.WlRegion.new()
+    for _i in 0..compositor.MAX_REGION_OPS {
+        reg.add(0i32, 0i32, 10i32, 10i32)
+    }
+    assert reg.op_count == compositor.MAX_REGION_OPS
+    assert !reg.overflowed
+    assert reg.rect_count() == 1u64
+    assert reg.contains_point(5i32, 5i32)
+
+    // The op after the cap collapses the whole region rather than keeping a bbox.
+    reg.add(0i32, 0i32, 10i32, 10i32)
+    assert reg.op_count == compositor.MAX_REGION_OPS + 1u64
+    assert reg.overflowed
+    assert reg.is_empty()
+    assert reg.bounds().is_empty()
+    assert !reg.contains_point(5i32, 5i32)
+
+    // Once overflowed, further positive ops stay fail-closed.
+    reg.subtract(0i32, 0i32, 1i32, 1i32)
+    assert reg.overflowed
+    assert reg.is_empty()
+    assert !reg.contains_point(5i32, 5i32)
+
+    // clear() resets the overflow latch and counters.
+    reg.clear()
+    assert !reg.overflowed
+    assert reg.is_empty()
+    assert reg.op_count == 0u64
+    assert reg.work_count == 0u64
+    reg.add(1i32, 1i32, 2i32, 2i32)
+    assert reg.rect_count() == 1u64
+    assert reg.contains_point(1i32, 1i32)
+}
+
+test "region overflow rects cap fails closed" {
+    let reg = compositor.WlRegion.new()
+    reg.add(0i32, 0i32, 70i32, 70i32)
+
+    // 31 vertical stripes split the base into 32 full-height columns.
+    for i in 0..31u64 {
+        let x = (1i64 + (i.to_i64() * 2i64)).to_i32()
+        reg.subtract(x, 0i32, 1i32, 70i32)
+    }
+    assert !reg.overflowed
+    assert reg.rect_count() == 32u64
+
+    // 32 horizontal stripes multiply each column into 33 pieces: 32 * 33 = 1056 > MAX_REGION_RECTS.
+    for i in 0..32u64 {
+        let y = (1i64 + (i.to_i64() * 2i64)).to_i32()
+        reg.subtract(0i32, y, 70i32, 1i32)
+    }
+    assert reg.overflowed
+    assert reg.is_empty()
+    assert reg.rect_count() == 0u64
+    assert reg.bounds().is_empty()
+    assert !reg.contains_point(0i32, 0i32)
+    // It must have tripped the rect cap, not the op or work caps.
+    assert reg.op_count <= compositor.MAX_REGION_OPS
+    assert reg.work_count <= compositor.MAX_REGION_WORK
+    assert reg.rect_count() <= compositor.MAX_REGION_RECTS
+}
+
+test "region overflow work cap fails closed" {
+    let reg = compositor.WlRegion.new()
+    reg.add(0i32, 0i32, 100i32, 100i32)
+
+    // 24 vertical stripes -> 25 full-height columns.
+    for i in 0..24u64 {
+        let x = (1i64 + (i.to_i64() * 2i64)).to_i32()
+        reg.subtract(x, 0i32, 1i32, 100i32)
+    }
+    // 39 horizontal stripes -> 25 * 40 = 1000 rects (under MAX_REGION_RECTS).
+    for i in 0..39u64 {
+        let y = (1i64 + (i.to_i64() * 2i64)).to_i32()
+        reg.subtract(0i32, y, 100i32, 1i32)
+    }
+    assert !reg.overflowed
+    assert reg.rect_count() == 1000u64
+    assert reg.op_count == 64u64
+    let work_before = reg.work_count
+    assert work_before > 0u64
+    assert work_before < compositor.MAX_REGION_WORK
+
+    // Subtracting far outside still charges work for every existing rect.
+    for _i in 0..50u64 {
+        reg.subtract(100000i32, 100000i32, 1i32, 1i32)
+    }
+    assert reg.overflowed
+    assert reg.is_empty()
+    assert reg.rect_count() == 0u64
+    assert reg.bounds().is_empty()
+    assert !reg.contains_point(1i32, 1i32)
+    // It tripped the work cap while still under the op and rect caps.
+    assert reg.op_count <= compositor.MAX_REGION_OPS
+    assert reg.op_count >= 100u64
+    assert reg.work_count < compositor.MAX_REGION_WORK
+}
