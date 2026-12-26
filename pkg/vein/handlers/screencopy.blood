@@ -282,7 +282,7 @@ priv fn ScreencopyState.pending_wlr_for_output(s: ScreencopyState, resolved_oid:
 priv fn ScreencopyState.pending_copy_for_client(s: ScreencopyState, client_id: u64) -> u64 {
     let count: u64 = 0u64
     for f in s.copy_frames {
-        if f.captured && f.client_id == client_id {
+        if f.captured && f.buffer_id != 0u64 && f.client_id == client_id {
             count += 1u64
         }
     }
@@ -292,7 +292,7 @@ priv fn ScreencopyState.pending_copy_for_client(s: ScreencopyState, client_id: u
 priv fn ScreencopyState.pending_copy_total(s: ScreencopyState) -> u64 {
     let count: u64 = 0u64
     for f in s.copy_frames {
-        if f.captured {
+        if f.captured && f.buffer_id != 0u64 {
             count += 1u64
         }
     }
@@ -372,11 +372,17 @@ pub fn ScreencopyState.complete_wlr_frame_with_flags(
     let with_dmg = false
     let fw: u32 = 0u32
     let fh: u32 = 0u32
-    for f in s.wlr_frames {
-        if f.obj_id == frame_obj {
-            with_dmg = f.with_damage
-            fw = f.width
-            fh = f.height
+    for i in 0..s.wlr_frames.len() {
+        if s.wlr_frames[i].obj_id == frame_obj {
+            with_dmg = s.wlr_frames[i].with_damage
+            fw = s.wlr_frames[i].width
+            fh = s.wlr_frames[i].height
+            // Retire in place: `used` blocks reuse with ALREADY_USED and
+            // `buffer_id == 0` drops the frame from pending quotas. Must not
+            // remove from the Vec here because callers (artery runtime) iterate
+            // it by index while calling this function.
+            s.wlr_frames[i].used = true
+            s.wlr_frames[i].buffer_id = 0u64
             break
         }
     }
@@ -409,6 +415,17 @@ pub fn ScreencopyState.complete_wlr_frame_with_flags(
 }
 
 pub fn ScreencopyState.complete_copy_frame(mut s: ScreencopyState, frame_obj: u64, ok: bool, reason: u32, sec: u64, nsec: u32) needs { vein.VeinSys } {
+    // Retire the frame in place so undestroyed objects stop counting against
+    // MAX_PENDING_CAPTURE_FRAMES(_PER_CLIENT) while keeping `captured` set to
+    // reject late ATTACH_BUFFER/CAPTURE requests. Do not remove from the Vec
+    // here: artery runtime iterates copy_frames by index while completing.
+    for i in 0..s.copy_frames.len() {
+        if s.copy_frames[i].obj_id == frame_obj {
+            s.copy_frames[i].captured = true
+            s.copy_frames[i].buffer_id = 0u64
+            break
+        }
+    }
     let sess_transform: u32 = vein.proto.ENUM_WL_OUTPUT_TRANSFORM_NORMAL
     let sess_w: u32 = 0u32
     let sess_h: u32 = 0u32
@@ -904,56 +921,20 @@ pub fn ScreencopyState.handle_event(
             let overlay = arg_bool(r.args[1])
             let out_id = r.args[2].obj_id
             let .Some(info) = resolve_output_in_space(out_id, space) else {
-                s.wlr_frames.push(ScreencopyFrame {
-                    obj_id: r.new_obj_id,
-                    output_id: out_id,
-                    r#region: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
-                    width: 0u32,
-                    height: 0u32,
-                    used: true,
-                    with_damage: false,
-                    buffer_id: 0u64,
-                    client_id: r.client_id,
-                    resolved_output_id: 0u64,
-                    overlay_cursor: overlay,
-                })
                 vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED, [], [])
                 return true
             }
             let .Some(layout) = shm_buffer_layout_valid(info.1, info.2) else {
-                s.wlr_frames.push(ScreencopyFrame {
-                    obj_id: r.new_obj_id,
-                    output_id: out_id,
-                    r#region: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
-                    width: 0u32,
-                    height: 0u32,
-                    used: true,
-                    with_damage: false,
-                    buffer_id: 0u64,
-                    client_id: r.client_id,
-                    resolved_output_id: info.0,
-                    overlay_cursor: overlay,
-                })
                 vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED, [], [])
                 return true
             }
             if s.pending_wlr_for_output(info.0) >= MAX_PENDING_COPIES_PER_OUTPUT {
-                s.wlr_frames.push(ScreencopyFrame {
-                    obj_id: r.new_obj_id,
-                    output_id: out_id,
-                    r#region: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
-                    width: 0u32,
-                    height: 0u32,
-                    used: true,
-                    with_damage: false,
-                    buffer_id: 0u64,
-                    client_id: r.client_id,
-                    resolved_output_id: info.0,
-                    overlay_cursor: overlay,
-                })
                 vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED, [], [])
                 return true
             }
+            // Drop previously completed/failed tombstones before recording the
+            // new pending frame so dead entries cannot accumulate unboundedly.
+            s.wlr_frames.retain { f => !f.used || f.buffer_id != 0u64 }
             s.wlr_frames.push(ScreencopyFrame {
                 obj_id: r.new_obj_id,
                 output_id: out_id,
@@ -972,73 +953,22 @@ pub fn ScreencopyState.handle_event(
             let overlay = arg_bool(r.args[1])
             let out_id = r.args[2].obj_id
             let .Some(info) = resolve_output_in_space(out_id, space) else {
-                s.wlr_frames.push(ScreencopyFrame {
-                    obj_id: r.new_obj_id,
-                    output_id: out_id,
-                    r#region: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
-                    width: 0u32,
-                    height: 0u32,
-                    used: true,
-                    with_damage: false,
-                    buffer_id: 0u64,
-                    client_id: r.client_id,
-                    resolved_output_id: 0u64,
-                    overlay_cursor: overlay,
-                })
                 vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED, [], [])
                 return true
             }
             let .Some(clamped) = clamp_capture_region(r.args[3].i, r.args[4].i, r.args[5].i, r.args[6].i, info.1, info.2) else {
-                s.wlr_frames.push(ScreencopyFrame {
-                    obj_id: r.new_obj_id,
-                    output_id: out_id,
-                    r#region: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
-                    width: 0u32,
-                    height: 0u32,
-                    used: true,
-                    with_damage: false,
-                    buffer_id: 0u64,
-                    client_id: r.client_id,
-                    resolved_output_id: info.0,
-                    overlay_cursor: overlay,
-                })
                 vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED, [], [])
                 return true
             }
             let .Some(layout) = shm_buffer_layout_valid(clamped.width, clamped.height) else {
-                s.wlr_frames.push(ScreencopyFrame {
-                    obj_id: r.new_obj_id,
-                    output_id: out_id,
-                    r#region: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
-                    width: 0u32,
-                    height: 0u32,
-                    used: true,
-                    with_damage: false,
-                    buffer_id: 0u64,
-                    client_id: r.client_id,
-                    resolved_output_id: info.0,
-                    overlay_cursor: overlay,
-                })
                 vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED, [], [])
                 return true
             }
             if s.pending_wlr_for_output(info.0) >= MAX_PENDING_COPIES_PER_OUTPUT {
-                s.wlr_frames.push(ScreencopyFrame {
-                    obj_id: r.new_obj_id,
-                    output_id: out_id,
-                    r#region: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
-                    width: 0u32,
-                    height: 0u32,
-                    used: true,
-                    with_damage: false,
-                    buffer_id: 0u64,
-                    client_id: r.client_id,
-                    resolved_output_id: info.0,
-                    overlay_cursor: overlay,
-                })
                 vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED, [], [])
                 return true
             }
+            s.wlr_frames.retain { f => !f.used || f.buffer_id != 0u64 }
             s.wlr_frames.push(ScreencopyFrame {
                 obj_id: r.new_obj_id,
                 output_id: out_id,
@@ -1060,6 +990,11 @@ pub fn ScreencopyState.handle_event(
     }
 
     if r.iface_idx == vein.proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_DESTROY {
+            s.wlr_frames.retain { f => f.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+            return true
+        }
         for i in 0..s.wlr_frames.len() {
             if s.wlr_frames[i].obj_id != r.obj_id { continue }
             if r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY
@@ -1080,9 +1015,6 @@ pub fn ScreencopyState.handle_event(
                 }
                 s.wlr_frames[i].buffer_id = buf_id
                 s.wlr_frames[i].with_damage = r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE
-            } else if r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_DESTROY {
-                s.wlr_frames.retain { f => f.obj_id != r.obj_id }
-                vein.wl.destroy_resource(r.obj_id)
             }
             return true
         }
@@ -1295,6 +1227,9 @@ pub fn ScreencopyState.handle_event(
                 }
                 s.copy_frames.retain { f => f.obj_id != 0u64 }
                 s.sessions[i].active_frame = r.new_obj_id
+                // Compact retired copy frames whose completion happened via a
+                // direct caller; they no longer count against pending quotas.
+                s.copy_frames.retain { f => !f.captured || f.buffer_id != 0u64 }
                 s.copy_frames.push(CopyCaptureFrame {
                     obj_id: r.new_obj_id,
                     session_obj_id: r.obj_id,
@@ -1324,6 +1259,16 @@ pub fn ScreencopyState.handle_event(
     }
 
     if r.iface_idx == vein.proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1 {
+        if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DESTROY {
+            for si in 0..s.sessions.len() {
+                if s.sessions[si].active_frame == r.obj_id {
+                    s.sessions[si].active_frame = 0u64
+                }
+            }
+            s.copy_frames.retain { f => f.obj_id != r.obj_id && f.obj_id != 0u64 }
+            vein.wl.destroy_resource(r.obj_id)
+            return true
+        }
         for i in 0..s.copy_frames.len() {
             if s.copy_frames[i].obj_id != r.obj_id || s.copy_frames[i].obj_id == 0u64 { continue }
             if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER {
@@ -1413,14 +1358,6 @@ pub fn ScreencopyState.handle_event(
                     return true
                 }
                 s.copy_frames[i].captured = true
-            } else if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DESTROY {
-                for si in 0..s.sessions.len() {
-                    if s.sessions[si].active_frame == r.obj_id {
-                        s.sessions[si].active_frame = 0u64
-                    }
-                }
-                s.copy_frames.retain { f => f.obj_id != r.obj_id && f.obj_id != 0u64 }
-                vein.wl.destroy_resource(r.obj_id)
             }
             return true
         }
