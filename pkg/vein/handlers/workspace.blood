@@ -7,6 +7,7 @@ namespace vein.handlers
 //   mutating local workspace state; `commit` flushes them into `committed_requests`.
 
 pub const MAX_PENDING_ASKS: u64 = 256u64
+pub const MAX_WORKSPACE_NAME_LEN: u64 = 128u64
 
 pub struct WorkspaceItem {
     pub id: u64
@@ -84,12 +85,39 @@ pub struct WorkspaceState {
     pub groups: Vec<WorkspaceGroupItem>
     pub workspaces: Vec<WorkspaceItem>
     pub shell_workspaces: Vec<ShellWorkspaceItem>
+    pub last_outputs: Vec<(u64, str, Vec<(u64, u64)>)> = []
     pub committed_requests: Vec<WorkspaceClientRequest>
     pub dirty: bool
 }
 
 pub fn WorkspaceState.new() -> WorkspaceState {
     std.Default.default()
+}
+
+priv fn ws_bound_name(name: str) -> str {
+    if name.len() <= MAX_WORKSPACE_NAME_LEN {
+        return name.clone()
+    }
+    let end = name.floor_char_boundary(MAX_WORKSPACE_NAME_LEN)
+    let part: view str = name[..end]
+    part.to_owned()
+}
+
+priv fn ws_filter_outputs(
+    outputs: [(u64, str, Vec<(u64, u64)>)],
+    client_id: u64,
+) -> Vec<(u64, str, Vec<u64>)> {
+    let out: Vec<(u64, str, Vec<u64>)> = []
+    for o in outputs {
+        let client_wlos: Vec<u64> = []
+        for pair in o.2 {
+            if pair.0 == client_id {
+                client_wlos.push(pair.1)
+            }
+        }
+        out.push((o.0, o.1.clone(), move client_wlos))
+    }
+    out
 }
 
 priv fn ws_state_bits(active: bool, urgent: bool, hidden: bool) -> u32 {
@@ -228,6 +256,11 @@ priv fn ws_reconcile_mgr(
         }
         let gobj = mgr.groups[gidx].obj_id
         for prev_wlo in mgr.groups[gidx].entered_wl_outputs {
+            // A destroyed wl_output no longer exists: drop it from membership
+            // without emitting OUTPUT_LEAVE for a dead object.
+            if vein.VeinSys.wl_obj_iface(prev_wlo) != vein.proto.IFACE_WL_OUTPUT {
+                continue
+            }
             if !want_wl_outs.contains(prev_wlo) {
                 vein.wl.post_event(
                     gobj,
@@ -379,18 +412,10 @@ pub fn WorkspaceState.reconcile_from_shell(
     outputs: Vec<(u64, str, Vec<(u64, u64)>)>,
 ) needs { vein.VeinSys } {
     s.shell_workspaces = items.clone()
+    s.last_outputs = outputs.clone()
     for mr in mut s.manager_records {
         let cid = mr.client_id
-        let filtered_outs: Vec<(u64, str, Vec<u64>)> = []
-        for o in outputs {
-            let client_wlos: Vec<u64> = []
-            for pair in o.2 {
-                if pair.0 == cid {
-                    client_wlos.push(pair.1)
-                }
-            }
-            filtered_outs.push((o.0, o.1.clone(), move client_wlos))
-        }
+        let filtered_outs = ws_filter_outputs(outputs.view_of(), cid)
         let did_change = ws_reconcile_mgr(mut mr, s.shell_workspaces.view_of(), filtered_outs.view_of())
         if did_change {
             vein.wl.post_event(mr.obj_id, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE, [], [])
@@ -449,8 +474,8 @@ pub fn WorkspaceState.send_snapshot(mut s: WorkspaceState, mgr_obj: u64, client_
     }
 
     if !s.shell_workspaces.is_empty() {
-        let empty_outs: Vec<(u64, str, Vec<u64>)> = []
-        let _ = ws_reconcile_mgr(mut s.manager_records[m_idx], s.shell_workspaces.view_of(), empty_outs.view_of())
+        let client_outs = ws_filter_outputs(s.last_outputs.view_of(), client_id)
+        let _ = ws_reconcile_mgr(mut s.manager_records[m_idx], s.shell_workspaces.view_of(), client_outs.view_of())
         vein.wl.post_event(mgr_obj, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE, [], [])
         return
     }
@@ -564,6 +589,7 @@ priv fn ws_forget_manager(mut s: WorkspaceState, mgr_obj: u64) {
 }
 
 priv fn ws_cleanup_client(mut s: WorkspaceState, client_id: u64) {
+    s.committed_requests.retain { req => req.client_id != client_id }
     let dead_mgrs: Vec<u64> = []
     for mgr in s.manager_records {
         if mgr.client_id == client_id {
@@ -572,6 +598,22 @@ priv fn ws_cleanup_client(mut s: WorkspaceState, client_id: u64) {
     }
     for dm in dead_mgrs {
         ws_forget_manager(mut s, dm)
+    }
+    // Drop manager IDs that no longer have a backing manager record.
+    let live_mgrs: Vec<u64> = []
+    for mr in s.manager_records {
+        live_mgrs.push(mr.obj_id)
+    }
+    s.managers.retain { m => live_mgrs.contains(m) }
+    // Forget wl_output objects owned by the disconnected client.
+    for out_entry in mut s.last_outputs {
+        let kept: Vec<(u64, u64)> = []
+        for pair in out_entry.2 {
+            if pair.0 != client_id {
+                kept.push((pair.0, pair.1))
+            }
+        }
+        out_entry.2 = move kept
     }
 }
 
@@ -587,6 +629,12 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
         for mr in mut s.manager_records {
             mr.groups.retain { g => g.obj_id != r.obj_id }
             mr.handles.retain { h => h.obj_id != r.obj_id }
+            for g in mut mr.groups {
+                g.entered_wl_outputs.retain { w => w != r.obj_id }
+            }
+        }
+        for out_entry in mut s.last_outputs {
+            out_entry.2.retain { pair => pair.1 != r.obj_id }
         }
         for gi in 0..s.groups.len() {
             s.groups[gi].handles.retain { h => h != r.obj_id }
@@ -598,7 +646,9 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
     }
 
     if r.kind == vein.wl.EV_GLOBAL_BIND && r.iface_idx == vein.proto.IFACE_EXT_WORKSPACE_MANAGER_V1 {
-        s.managers.push(r.obj_id)
+        if !s.managers.contains(r.obj_id) {
+            s.managers.push(r.obj_id)
+        }
         s.send_snapshot(r.obj_id, r.client_id)
         return true
     }
@@ -616,6 +666,9 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
                     }
                     let batch = std.mem.take(mut s.manager_records[mi].pending)
                     for req in move batch {
+                        if s.committed_requests.len() >= MAX_PENDING_ASKS {
+                            break
+                        }
                         s.committed_requests.push(move req)
                     }
                     break
@@ -640,7 +693,8 @@ pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1 {
         if r.opcode == vein.proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_CREATE_WORKSPACE {
-            let name = ev.arg_str(0u64)
+            let raw_name = ev.arg_str(0u64)
+            let name = ws_bound_name(raw_name)
             for mi in 0..s.manager_records.len() {
                 if s.manager_records[mi].client_id != r.client_id {
                     continue
