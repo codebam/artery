@@ -153,6 +153,8 @@ function renderLauncher() {
   input.setAttribute('role', 'combobox');
   input.setAttribute('aria-label', 'Filter applications');
   input.setAttribute('aria-expanded', 'true');
+  input.setAttribute('aria-controls', 'launcher-list');
+  input.setAttribute('aria-autocomplete', 'list');
   input.addEventListener('input', () => {
     const filter = String(input.value ?? '');
     if (filter === launcherFilter) return;
@@ -167,6 +169,7 @@ function renderLauncher() {
 
   const list = document.createElement('div');
   list.className = 'launcher-list';
+  list.id = 'launcher-list';
   list.setAttribute('role', 'listbox');
   list.setAttribute('aria-label', 'Applications');
   launcherListEl = list;
