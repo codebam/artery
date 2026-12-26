@@ -8,6 +8,8 @@
 #include <libseat.h>
 #include <libudev.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -118,7 +120,11 @@ static void on_disable_seat(struct libseat *seat, void *userdata) {
     ctx->active = 0;
     seat_push_event(ctx, VEIN_SEAT_EV_DISABLE);
     if (seat) {
-        libseat_disable_seat(seat);
+        int rc = libseat_disable_seat(seat);
+        if (rc < 0) {
+            int err = errno;
+            fprintf(stderr, "vein_session_udev: libseat_disable_seat failed (rc=%d, errno=%d)\n", rc, err);
+        }
     }
     tables_unlock();
 }
@@ -210,19 +216,31 @@ int32_t vein_seat_get_fd(uint64_t seat_id) {
 int32_t vein_seat_dispatch(uint64_t seat_id, int32_t timeout_ms) {
     tables_lock();
     VeinSeatCtx *ctx = seat_lookup_locked(seat_id);
-    int32_t rc = -1;
-    if (ctx && ctx->seat) rc = (int32_t)libseat_dispatch(ctx->seat, timeout_ms);
+    if (!ctx || !ctx->seat) {
+        tables_unlock();
+        return -1;
+    }
+    errno = 0;
+    int rc = libseat_dispatch(ctx->seat, timeout_ms);
+    int err = errno;
     tables_unlock();
-    return rc;
+    if (rc < 0) return -(err ? err : EIO);
+    return (int32_t)rc;
 }
 
 int32_t vein_seat_switch_session(uint64_t seat_id, int32_t session) {
     tables_lock();
     VeinSeatCtx *ctx = seat_lookup_locked(seat_id);
-    int32_t rc = -1;
-    if (ctx && ctx->seat) rc = (int32_t)libseat_switch_session(ctx->seat, session);
+    if (!ctx || !ctx->seat) {
+        tables_unlock();
+        return -1;
+    }
+    errno = 0;
+    int rc = libseat_switch_session(ctx->seat, session);
+    int err = errno;
     tables_unlock();
-    return rc;
+    if (rc < 0) return -(err ? err : EIO);
+    return (int32_t)rc;
 }
 
 int32_t vein_seat_open_device(uint64_t seat_id, const char *path, int32_t *out_fd) {
@@ -250,9 +268,16 @@ int32_t vein_seat_close_device(uint64_t seat_id, int32_t device_id) {
     if (device_id < 0) return -EINVAL;
     tables_lock();
     VeinSeatCtx *ctx = seat_lookup_locked(seat_id);
-    int32_t rc = (ctx && ctx->seat) ? (int32_t)libseat_close_device(ctx->seat, device_id) : -EINVAL;
+    if (!ctx || !ctx->seat) {
+        tables_unlock();
+        return -EINVAL;
+    }
+    errno = 0;
+    int rc = libseat_close_device(ctx->seat, device_id);
+    int err = errno;
     tables_unlock();
-    return rc;
+    if (rc < 0) return -(err ? err : EIO);
+    return (int32_t)rc;
 }
 
 int32_t vein_seat_pop_event(uint64_t seat_id, VeinSeatEvent *out_ev) {
@@ -326,9 +351,16 @@ int32_t vein_seat_close_restricted_internal(uint64_t seat_id, int32_t dev_id) {
     if (dev_id < 0) return -EINVAL;
     tables_lock();
     VeinSeatCtx *ctx = seat_lookup_locked(seat_id);
-    int32_t rc = (ctx && ctx->seat) ? (int32_t)libseat_close_device(ctx->seat, dev_id) : -EINVAL;
+    if (!ctx || !ctx->seat) {
+        tables_unlock();
+        return -EINVAL;
+    }
+    errno = 0;
+    int rc = libseat_close_device(ctx->seat, dev_id);
+    int err = errno;
     tables_unlock();
-    return rc;
+    if (rc < 0) return -(err ? err : EIO);
+    return (int32_t)rc;
 }
 
 int32_t vein_seat_socketpair_unix(int32_t *out_fd0, int32_t *out_fd1) {
@@ -427,11 +459,23 @@ static int32_t enum_subsystem(const char *subsystem, uint32_t kind, const char *
         udev_unref(udev);
         return -1;
     }
-    udev_enumerate_add_match_subsystem(en, subsystem);
-    if (sysname_prefix) {
-        udev_enumerate_add_match_sysname(en, sysname_prefix);
+    if (udev_enumerate_add_match_subsystem(en, subsystem) < 0) {
+        udev_enumerate_unref(en);
+        udev_unref(udev);
+        return -1;
     }
-    udev_enumerate_scan_devices(en);
+    if (sysname_prefix) {
+        if (udev_enumerate_add_match_sysname(en, sysname_prefix) < 0) {
+            udev_enumerate_unref(en);
+            udev_unref(udev);
+            return -1;
+        }
+    }
+    if (udev_enumerate_scan_devices(en) < 0) {
+        udev_enumerate_unref(en);
+        udev_unref(udev);
+        return -1;
+    }
 
     uint32_t count = 0;
     struct udev_list_entry *entries = udev_enumerate_get_list_entry(en);
