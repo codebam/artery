@@ -5,6 +5,8 @@ pub const MAX_CONFIG_VALUE_BYTES: u64 = 1_048_576
 pub const MAX_CONFIG_VALUE_DEPTH: u64 = 32
 /// Maximum number of per-output entries accepted from the `outputs` object.
 pub const MAX_OUTPUT_CONFIGS: u64 = 64
+pub const MAX_BINDS_OVERRIDE: u64 = 512
+pub const MAX_WALLPAPER_EXTENSIONS: u64 = 256
 
 /// Clamp a JSON integer to a non-negative i32 range (saturating at 0 / i32::MAX).
 priv fn clamp_non_negative_i32(v: i64) -> i32 {
@@ -305,6 +307,17 @@ priv fn parse_output_config_entry(cur: std.json.Cursor) -> OutputConfig {
     out
 }
 
+/// Insert or replace a key/value pair in place so each key appears at most once.
+priv fn upsert_kv_pair(mut pairs: Vec<(str, str)>, k: str, v: str) {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == k {
+            pairs[i] = (k.clone(), v.clone())
+            return
+        }
+    }
+    pairs.push((k.clone(), v.clone()))
+}
+
 /// Parse bootstrap config JSON string. Unknown keys are ignored for forward compat.
 pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     if text.len() > MAX_CONFIG_VALUE_BYTES {
@@ -516,14 +529,16 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     // Parse outputs object ("outputs": { "DP-1": { "hdr": true }, ... }).
     if (root.opt_field("outputs") catch { std.json.Bad { .. } => .None }) is .Some(ocur) {
         let obj = ocur
-        let out_count = 0u64
+        let seen_outputs: Set<str> = Set.new()
         loop {
-            if out_count >= MAX_OUTPUT_CONFIGS { break }
+            if seen_outputs.len() >= MAX_OUTPUT_CONFIGS { break }
             match (obj.next_field() catch { std.json.Bad { .. } => .None }) {
                 .Some(f) => {
-                    out_count = out_count + 1
                     if (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(oname) {
                         if oname.is_empty() { continue }
+                        if !seen_outputs.contains(oname) {
+                            seen_outputs.insert(oname.clone())
+                        }
                         let vcur = f.value
                         let oc = parse_output_config_entry(vcur)
                         if oc.hdr is .Some(hval) {
@@ -547,11 +562,18 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     if (root.opt_field("binds_override") catch { std.json.Bad { .. } => .None }) is .Some(bcur) {
         let obj = bcur
         loop {
+            if cfg.binds.len() >= MAX_BINDS_OVERRIDE { break }
             match (obj.next_field() catch { std.json.Bad { .. } => .None }) {
                 .Some(f) => {
                     if (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(k) {
+                        if k.is_empty() {
+                            continue
+                        }
                         if (try { Option<str>.Some(f.value.as_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                            cfg.binds.push((k, v))
+                            if v.is_empty() {
+                                continue
+                            }
+                            upsert_kv_pair(mut cfg.binds, k, v)
                         }
                     }
                 }
@@ -563,11 +585,18 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     if (root.opt_field("wallpaper_extensions") catch { std.json.Bad { .. } => .None }) is .Some(wcur) {
         let obj = wcur
         loop {
+            if cfg.wallpaper_extensions.len() >= MAX_WALLPAPER_EXTENSIONS { break }
             match (obj.next_field() catch { std.json.Bad { .. } => .None }) {
                 .Some(f) => {
                     if (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(k) {
+                        if k.is_empty() {
+                            continue
+                        }
                         if (try { Option<str>.Some(f.value.as_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                            cfg.wallpaper_extensions.push((k, v))
+                            if v.is_empty() {
+                                continue
+                            }
+                            upsert_kv_pair(mut cfg.wallpaper_extensions, k, v)
                         }
                     }
                 }
@@ -719,4 +748,84 @@ test "parse_config_json enforces MAX_CONFIG_VALUE_DEPTH on mixed arrays and stri
     let closes = repeat_config_token("]", 20000)?
     let huge = "${opens}${closes}"
     assert parse_config_json(huge) is .Err
+}
+
+test "parse_config_json caps outputs and rejects empty output names" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"outputs\":{\"\":{\"hdr\":true,\"vrr\":\"always\"},\"*\":{\"hdr\":true,\"vrr\":true}")
+    for i in 0..(MAX_OUTPUT_CONFIGS + 50) {
+        buf.push_str(",\"OUT-$i\":{\"hdr\":true,\"vrr\":\"\"}")
+    }
+    buf.push_str("}}")
+    let text = buf.to_str()?
+    let .Ok(cfg) = parse_config_json(text) else { assert false; return }
+    assert !cfg.output_hdr.contains("")
+    assert !cfg.output_vrr.contains("")
+    assert cfg.output_hdr.contains("*")
+    assert cfg.output_hdr.len() == MAX_OUTPUT_CONFIGS
+    assert cfg.output_vrr.len() == 1
+
+    // Duplicate output keys must not consume the unique-output budget.
+    let dupbuf = std.bytes.Bytes.new()
+    dupbuf.push_str("{\"outputs\":{")
+    for i in 0..200 {
+        if i > 0 { dupbuf.push_str(",") }
+        dupbuf.push_str("\"DUP\":{\"hdr\":true}")
+    }
+    for i in 0..MAX_OUTPUT_CONFIGS {
+        dupbuf.push_str(",\"U$i\":{\"hdr\":true}")
+    }
+    dupbuf.push_str("}}")
+    let dtext = dupbuf.to_str()?
+    let .Ok(dcfg) = parse_config_json(dtext) else { assert false; return }
+    assert dcfg.output_hdr.len() == MAX_OUTPUT_CONFIGS
+    assert dcfg.output_hdr.contains("DUP")
+    let last_u = "U${MAX_OUTPUT_CONFIGS - 2}"
+    assert dcfg.output_hdr.contains(last_u)
+    let over_u = "U${MAX_OUTPUT_CONFIGS - 1}"
+    assert !dcfg.output_hdr.contains(over_u)
+}
+
+test "parse_config_json dedups and validates binds_override and caps count" {
+    let .Ok(cfg) = parse_config_json("{\"binds_override\":{\"\":\"exec empty\",\"Mod4+a\":\"\",\"Mod4+b\":\"exec one\",\"Mod4\\u002bb\":\"exec two\",\"Mod4+c\":\"exec three\"}}") else { assert false; return }
+    assert cfg.binds.len() == 2
+    assert cfg.binds[0].0 == "Mod4+b"
+    assert cfg.binds[0].1 == "exec two"
+    assert cfg.binds[1].0 == "Mod4+c"
+    assert cfg.binds[1].1 == "exec three"
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"binds_override\":{\"\":\"x\"")
+    for i in 0..(MAX_BINDS_OVERRIDE + 100) {
+        buf.push_str(",\"Chord$i\":\"act$i\"")
+    }
+    buf.push_str("}}")
+    let text = buf.to_str()?
+    let .Ok(capped) = parse_config_json(text) else { assert false; return }
+    assert capped.binds.len() == MAX_BINDS_OVERRIDE
+    assert capped.binds[0].0 == "Chord0"
+    let last_chord = "Chord${MAX_BINDS_OVERRIDE - 1}"
+    assert capped.binds[MAX_BINDS_OVERRIDE - 1].0 == last_chord
+}
+
+test "parse_config_json dedups and validates wallpaper_extensions and caps count" {
+    let .Ok(cfg) = parse_config_json("{\"wallpaper_extensions\":{\"\":\"wallpapers/a.js\",\"oled-snake\":\"\",\"oled-snake\":\"wallpapers/one.js\",\"oled-snake\":\"wallpapers/two.js\",\"clock\":\"wallpapers/clock.js\"}}") else { assert false; return }
+    assert cfg.wallpaper_extensions.len() == 2
+    assert cfg.wallpaper_extensions[0].0 == "oled-snake"
+    assert cfg.wallpaper_extensions[0].1 == "wallpapers/two.js"
+    assert cfg.wallpaper_extensions[1].0 == "clock"
+    assert cfg.wallpaper_extensions[1].1 == "wallpapers/clock.js"
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"wallpaper_extensions\":{\"\":\"x.js\",\"a\":\"\"")
+    for i in 0..(MAX_WALLPAPER_EXTENSIONS + 100) {
+        buf.push_str(",\"ext$i\":\"wallpapers/$i.js\"")
+    }
+    buf.push_str("}}")
+    let text = buf.to_str()?
+    let .Ok(capped) = parse_config_json(text) else { assert false; return }
+    assert capped.wallpaper_extensions.len() == MAX_WALLPAPER_EXTENSIONS
+    assert capped.wallpaper_extensions[0].0 == "ext0"
+    let last_ext = "ext${MAX_WALLPAPER_EXTENSIONS - 1}"
+    assert capped.wallpaper_extensions[MAX_WALLPAPER_EXTENSIONS - 1].0 == last_ext
 }
