@@ -646,7 +646,10 @@ function adjacentOutput(direction) {
   const current = outputs.get(activeOutputName());
   if (!current) return null;
 
-  const from = current.el.getBoundingClientRect();
+  const from = current.rect;
+  if (!from || !Number.isFinite(from.x) || !Number.isFinite(from.y)
+      || !Number.isFinite(from.width) || !Number.isFinite(from.height)
+      || from.width <= 0 || from.height <= 0) return null;
   const axis = (direction === 'left' || direction === 'right') ? 'x' : 'y';
   const forward = direction === 'right' || direction === 'down';
 
@@ -656,8 +659,11 @@ function adjacentOutput(direction) {
   for (const [name, output] of outputs) {
     if (output === current) continue;
 
-    const rect = output.el.getBoundingClientRect();
-    const delta = axis === 'x' ? rect.left - from.left : rect.top - from.top;
+    const rect = output.rect;
+    if (!rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.y)
+        || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)
+        || rect.width <= 0 || rect.height <= 0) continue;
+    const delta = axis === 'x' ? rect.x - from.x : rect.y - from.y;
     if (forward ? delta <= 0 : delta >= 0) continue;
 
     const distance = Math.abs(delta);
@@ -714,12 +720,17 @@ function moveViewToOutput(id, direction) {
      which workspace it is on. */
   const from = workspaceOf(id);
 
-  removeLeaf(id);
-  const leaf = newLeaf(id);
-  leaf.width = COLUMN_WIDTHS[1];
-  const root = workspaceRoot(output.workspace);
-  root.dir = 'horizontal';
-  root.children.push(leaf);
+  const floating = floatingOf(id);
+  if (floating) {
+    floating.workspace = output.workspace;
+  } else {
+    removeLeaf(id);
+    const leaf = newLeaf(id);
+    leaf.width = COLUMN_WIDTHS[1];
+    const root = workspaceRoot(output.workspace);
+    root.dir = 'horizontal';
+    root.children.push(leaf);
+  }
 
   /* Fullscreen is recorded per workspace, and carrying a window to the next
      monitor carries it onto that monitor's workspace — so the record has to
@@ -739,6 +750,7 @@ function moveViewToOutput(id, direction) {
 
   setActiveOutput(target);
   relayoutAll();
+  saveSession();
   /* Focus follows the window, as it does when moving within a workspace. */
   send({ type: 'view.focus', id });
   return true;
