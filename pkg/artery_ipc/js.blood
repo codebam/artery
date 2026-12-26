@@ -212,15 +212,18 @@ pub fn is_local_shell_url(url: str) -> bool {
     }
     let scheme: str = ascii_lower(scheme_raw)
     if scheme == "file" {
-        if rest.starts_with("//") {
-            let after: str = rest[2..rest.len()].clone()
-            let authority: str = split_authority(after)
-            if authority.is_empty() {
-                return !after.starts_with("//")
-            }
-            return authority_is_loopback(authority)
+        // Require the explicit `file://` authority delimiter. Single-slash
+        // `file:/path` (and `file:path`) is rejected so non-standard URL
+        // parsers cannot disagree about where authority ends and path begins.
+        if !rest.starts_with("//") {
+            return false
         }
-        return rest.starts_with("/")
+        let after: str = rest[2..rest.len()].clone()
+        let authority: str = split_authority(after)
+        if authority.is_empty() {
+            return !after.starts_with("//")
+        }
+        return authority_is_loopback(authority)
     }
     if scheme == "http" || scheme == "https" {
         let after: str = if rest.starts_with("//") { rest[2..rest.len()].clone() } else { "" }
@@ -230,15 +233,43 @@ pub fn is_local_shell_url(url: str) -> bool {
     false
 }
 
+/// Narrow legacy exception for the compositor's canonical installed shell
+/// directory written with a single slash (`file:/usr/share/viewport/...`).
+/// Arbitrary local paths such as `file:/etc/passwd` are never accepted.
+priv fn legacy_installed_shell_url(url: str) -> bool {
+    for i in 0..url.len() {
+        let b: u8 = url.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    let trimmed: str = url.trim()
+    if trimmed.contains("\\") || trimmed.contains("@") {
+        return false
+    }
+    let .Some((scheme_raw, rest)) = split_once_byte(trimmed, ':') else {
+        return false
+    }
+    if ascii_lower(scheme_raw) != "file" {
+        return false
+    }
+    if !rest.starts_with("/usr/share/viewport/") {
+        return false
+    }
+    let lowered: str = ascii_lower(rest)
+    !lowered.contains("..") && !lowered.contains("%2e")
+}
+
 /// Pure default origin check (`allow_remote = false`). Pass the runtime env
 /// flag to [[shell_url_allowed_with]] when `VIEWPORT_ALLOW_REMOTE_SHELL=1`.
 pub fn shell_url_allowed(url: str) -> bool {
-    is_local_shell_url(url)
+    if is_local_shell_url(url) {
+        return true
+    }
+    legacy_installed_shell_url(url)
 }
 
 /// Origin check with explicit caller-supplied remote-shell override.
 pub fn shell_url_allowed_with(url: str, allow_remote: bool) -> bool {
-    allow_remote || is_local_shell_url(url)
+    allow_remote || shell_url_allowed(url)
 }
 
 /// Quotes `text` as a JavaScript string literal, escaping quotes, backslashes,
@@ -435,4 +466,35 @@ test "viewport_send_drops_raw_multiline_messages" {
     assert sender_body.contains("if (message.indexOf('\\n') !== -1)")
     assert sender_body.contains("if (message.indexOf('\\r') !== -1)")
     assert !sender_body.contains("post(message")
+}
+
+test "is_local_shell_url_requires_double_slash_file_urls_and_nonzero_ports" {
+    let rejected: [str; 5] = [
+        "file:/etc/passwd",
+        "file:/usr/share/viewport/shell/index.html",
+        "file:/",
+        "FILE:/etc/passwd",
+        "file:etc/passwd",
+    ]
+    for i in 0..5 {
+        assert !is_local_shell_url(rejected[i])
+    }
+    let port_zero: [str; 4] = [
+        "http://127.0.0.1:0/",
+        "http://localhost:00/",
+        "https://[::1]:0/",
+        "file://127.0.0.1:0/shell.html",
+    ]
+    for i in 0..4 {
+        assert !is_local_shell_url(port_zero[i])
+        assert !shell_url_allowed(port_zero[i])
+    }
+    assert is_local_shell_url("file:///usr/share/viewport/shell/index.html")
+    assert is_local_shell_url("file://localhost/usr/share/viewport/shell/index.html")
+    assert is_local_shell_url("http://127.0.0.1:8080/")
+    assert !shell_url_allowed("file:/etc/passwd")
+    assert !shell_url_allowed("file:/usr/share/viewport/../../etc/passwd")
+    assert !shell_url_allowed("file:/usr/share/viewport/%2e%2e/etc/passwd")
+    assert !shell_url_allowed("file:/usr/share/viewport_evil/shell.html")
+    assert shell_url_allowed("file:/usr/share/viewport/shell/index.html")
 }
