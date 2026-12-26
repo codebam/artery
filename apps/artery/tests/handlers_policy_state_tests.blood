@@ -1,0 +1,705 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Covers `artery.handlers.policy`, `artery.handlers`, and `artery.state.ArteryState`
+/// policy/state helpers: `_NET_WM_STATE` diffs, X11 dimension clamping, map-time rule
+/// application, fullscreen commit transitions, layer map rule application, restack MRU
+/// ordering, pending DRM queue coalescing, and housekeeping ticks.
+namespace artery.tests
+
+test "handlers_policy diff_net_wm_state reports only changed flags" {
+    let base = artery.handlers.policy.NetWmStateFlags {}
+    let same = artery.handlers.policy.diff_net_wm_state(base, base)
+    assert same.fullscreen == .None
+    assert same.maximized == .None
+    assert same.hidden == .None
+
+    let fs_on = artery.handlers.policy.NetWmStateFlags { fullscreen: true }
+    let d1 = artery.handlers.policy.diff_net_wm_state(base, fs_on)
+    assert d1.fullscreen == .Some(true)
+    assert d1.maximized == .None
+    assert d1.hidden == .None
+
+    let d2 = artery.handlers.policy.diff_net_wm_state(fs_on, base)
+    assert d2.fullscreen == .Some(false)
+    assert d2.maximized == .None
+    assert d2.hidden == .None
+
+    let mx_on = artery.handlers.policy.NetWmStateFlags { fullscreen: true, maximized: true }
+    let d3 = artery.handlers.policy.diff_net_wm_state(fs_on, mx_on)
+    assert d3.fullscreen == .None
+    assert d3.maximized == .Some(true)
+    assert d3.hidden == .None
+
+    let hid_on = artery.handlers.policy.NetWmStateFlags { fullscreen: true, maximized: true, hidden: true }
+    let d4 = artery.handlers.policy.diff_net_wm_state(mx_on, hid_on)
+    assert d4.fullscreen == .None
+    assert d4.maximized == .None
+    assert d4.hidden == .Some(true)
+
+    let d5 = artery.handlers.policy.diff_net_wm_state(hid_on, base)
+    assert d5.fullscreen == .Some(false)
+    assert d5.maximized == .Some(false)
+    assert d5.hidden == .Some(false)
+}
+
+test "handlers_policy clamp_x11_dim handles zero, normal, max and overflow" {
+    assert artery.handlers.policy.clamp_x11_dim(0u32) == 1
+    assert artery.handlers.policy.clamp_x11_dim(1u32) == 1
+    assert artery.handlers.policy.clamp_x11_dim(1920u32) == 1920
+    assert artery.handlers.policy.clamp_x11_dim(3840u32) == 3840
+    assert artery.handlers.policy.clamp_x11_dim(artery.handlers.policy.MAX_X11_CONFIGURE_DIMENSION) == artery.handlers.policy.MAX_X11_CONFIGURE_DIMENSION.to_i32()
+    assert artery.handlers.policy.clamp_x11_dim(artery.handlers.policy.MAX_X11_CONFIGURE_DIMENSION + 1u32) == artery.handlers.policy.MAX_X11_CONFIGURE_DIMENSION.to_i32()
+    assert artery.handlers.policy.clamp_x11_dim(999_999u32) == artery.handlers.policy.MAX_X11_CONFIGURE_DIMENSION.to_i32()
+    assert artery.handlers.policy.clamp_x11_dim(4_294_967_295u32) == 32768
+}
+
+test "handlers_policy on_xdg_toplevel_mapped applies matching window rule fields" {
+    let state = new_test_state()
+    state.needs_render = false
+    state.config.rules.push(artery.config.rules.WindowRule {
+        app_id_pattern: .Some("^org.editor."),
+        title_pattern: .Some("Editor$"),
+        opacity: .Some(0.65f32),
+        capture_allowed: .Some(false),
+        tearing: .Some(true),
+        blur: .Some(true),
+        idle_inhibit: .Some(true),
+        confine_pointer: .Some(true),
+        decorate: .Some(false),
+        floating: .Some(true),
+    })
+    let proc_id = artery.state.views.ProcessIdentity { pid: 4242, start_time: 99 }
+    let vid = artery.handlers.on_xdg_toplevel_mapped(mut state, 2000, "org.editor.App", "My Editor", .Some(proc_id))
+    assert state.needs_render
+    assert state.views.id_for_surface(2000) == .Some(vid)
+    if state.views.find_index(vid) is .Some(idx) {
+        assert state.views.items[idx].app_id == "org.editor.App"
+        assert state.views.items[idx].title == "My Editor"
+        assert state.views.items[idx].mapped
+        assert state.views.items[idx].process == .Some(proc_id)
+        assert state.views.items[idx].rule_opacity > 0.64 && state.views.items[idx].rule_opacity < 0.66
+        assert !state.views.items[idx].capture_allowed
+        assert state.views.items[idx].rule_tearing
+        assert state.views.items[idx].rule_blur
+        assert state.views.items[idx].rule_idle_inhibit
+        assert state.views.items[idx].rule_confine_pointer
+        assert state.views.items[idx].rule_decorate == .Some(false)
+        assert state.views.items[idx].floating
+    }
+
+    // A view that matches neither pattern keeps all rule defaults.
+    state.needs_render = false
+    let vid2 = artery.handlers.on_xdg_toplevel_mapped(mut state, 2001, "unrelated.app", "Other", .None)
+    assert state.needs_render
+    if state.views.find_index(vid2) is .Some(idx) {
+        assert state.views.items[idx].app_id == "unrelated.app"
+        assert state.views.items[idx].title == "Other"
+        assert state.views.items[idx].mapped
+        assert state.views.items[idx].process is .None
+        assert state.views.items[idx].rule_opacity == 1.0
+        assert state.views.items[idx].capture_allowed
+        assert !state.views.items[idx].rule_tearing
+        assert !state.views.items[idx].rule_blur
+        assert !state.views.items[idx].rule_idle_inhibit
+        assert !state.views.items[idx].rule_confine_pointer
+        assert state.views.items[idx].rule_decorate is .None
+        assert !state.views.items[idx].floating
+    }
+}
+
+test "handlers_policy on_xdg_toplevel_mapped uses first matching rule and title matching" {
+    let state = new_test_state()
+    state.config.rules.push(artery.config.rules.WindowRule {
+        app_id_pattern: .Some("^first$"),
+        opacity: .Some(0.2f32),
+        blur: .Some(true),
+    })
+    state.config.rules.push(artery.config.rules.WindowRule {
+        app_id_pattern: .Some("^first$"),
+        opacity: .Some(0.9f32),
+        blur: .Some(false),
+        capture_allowed: .Some(false),
+    })
+    state.config.rules.push(artery.config.rules.WindowRule {
+        title_pattern: .Some("^Special$"),
+        opacity: .Some(0.4f32),
+        floating: .Some(true),
+    })
+
+    // First rule wins; later matching rule is ignored.
+    let vid = artery.handlers.on_xdg_toplevel_mapped(mut state, 2100, "first", "Plain Title", .None)
+    if state.views.find_index(vid) is .Some(idx) {
+        assert state.views.items[idx].rule_opacity > 0.19 && state.views.items[idx].rule_opacity < 0.21
+        assert state.views.items[idx].rule_blur
+        assert state.views.items[idx].capture_allowed
+    }
+
+    // Title-only rule matches when app_id does not match earlier rules.
+    let vid2 = artery.handlers.on_xdg_toplevel_mapped(mut state, 2101, "other", "Special", .None)
+    if state.views.find_index(vid2) is .Some(idx) {
+        assert state.views.items[idx].rule_opacity > 0.39 && state.views.items[idx].rule_opacity < 0.41
+        assert state.views.items[idx].floating
+    }
+
+    // No matching rule leaves defaults untouched.
+    let vid3 = artery.handlers.on_xdg_toplevel_mapped(mut state, 2102, "other", "Plain", .None)
+    if state.views.find_index(vid3) is .Some(idx) {
+        assert state.views.items[idx].rule_opacity == 1.0
+        assert !state.views.items[idx].floating
+        assert state.views.items[idx].capture_allowed
+    }
+}
+
+test "handlers_policy on_layer_surface_mapped applies blur rule and appends layer entries" {
+    let state = new_test_state()
+    state.config.layer_rules.push(artery.config.rules.LayerRule {
+        namespace_pattern: "^waybar$",
+        blur: true,
+        ignore_alpha: 0.5,
+    })
+    state.config.layer_rules.push(artery.config.rules.LayerRule {
+        namespace_pattern: "^clear$",
+        blur: false,
+    })
+    state.needs_render = false
+
+    artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 3000,
+        output_name: "HEADLESS-1",
+        namespace_name: "waybar",
+        level: 2,
+        rect: artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 32 },
+        blur: false,
+        mapped: true,
+    })
+    assert state.needs_render
+    assert state.layers.len() == 1
+    assert state.layers[0].surface_id == 3000
+    assert state.layers[0].namespace_name == "waybar"
+    assert state.layers[0].level == 2
+    assert state.layers[0].mapped
+    assert state.layers[0].blur
+
+    // A matching blur=false rule overrides caller blur=true.
+    artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 3001,
+        output_name: "HEADLESS-1",
+        namespace_name: "clear",
+        level: 3,
+        rect: artery.state.views.Rect { x: 10, y: 10, width: 100, height: 100 },
+        blur: true,
+        mapped: true,
+    })
+    assert state.layers.len() == 2
+    assert !state.layers[1].blur
+
+    // Unmatched namespace preserves caller blur.
+    artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 3002,
+        output_name: "HEADLESS-1",
+        namespace_name: "other",
+        level: 1,
+        rect: artery.state.views.Rect { x: 0, y: 1000, width: 1920, height: 80 },
+        blur: true,
+        mapped: true,
+    })
+    assert state.layers.len() == 3
+    assert state.layers[2].blur
+
+    // Current handler appends per map event; it does not replace by surface_id.
+    artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 3002,
+        output_name: "HEADLESS-1",
+        namespace_name: "other",
+        level: 1,
+        rect: artery.state.views.Rect { x: 0, y: 1000, width: 1920, height: 80 },
+        blur: false,
+        mapped: true,
+    })
+    assert state.layers.len() == 4
+    assert !state.layers[3].blur
+    assert state.layers[2].surface_id == 3002
+    assert state.layers[3].surface_id == 3002
+}
+
+test "handlers_policy on_client_fullscreen_commit no-op vs transition" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 800, height: 600 }
+    let vid = add_placed_view(mut state, 4000, "app", "FS", rect, false)
+    state.auto_hdr_pending = false
+    state.needs_render = false
+
+    // Default acked_fullscreen is false: committing false is a no-op.
+    artery.handlers.policy.on_client_fullscreen_commit(mut state, vid, false)
+    assert !state.auto_hdr_pending
+    assert !state.needs_render
+    if state.views.find_index(vid) is .Some(idx) {
+        assert !state.views.items[idx].acked_fullscreen
+        assert !state.views.items[idx].fullscreen
+    }
+
+    // false -> true transition acknowledges and arms auto-HDR.
+    artery.handlers.policy.on_client_fullscreen_commit(mut state, vid, true)
+    assert state.auto_hdr_pending
+    assert state.needs_render
+    if state.views.find_index(vid) is .Some(idx) {
+        assert state.views.items[idx].acked_fullscreen
+        assert !state.views.items[idx].fullscreen
+    }
+
+    // Repeating true is a no-op.
+    state.auto_hdr_pending = false
+    state.needs_render = false
+    artery.handlers.policy.on_client_fullscreen_commit(mut state, vid, true)
+    assert !state.auto_hdr_pending
+    assert !state.needs_render
+
+    // true -> false transition acknowledges and arms auto-HDR again.
+    artery.handlers.policy.on_client_fullscreen_commit(mut state, vid, false)
+    assert state.auto_hdr_pending
+    assert state.needs_render
+    if state.views.find_index(vid) is .Some(idx) {
+        assert !state.views.items[idx].acked_fullscreen
+    }
+
+    // Unknown view id is a no-op.
+    state.auto_hdr_pending = false
+    state.needs_render = false
+    artery.handlers.policy.on_client_fullscreen_commit(mut state, 9999, true)
+    assert !state.auto_hdr_pending
+    assert !state.needs_render
+}
+
+test "handlers_policy on_x11_net_wm_state applies fullscreen, maximized and hidden diffs" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 1024, height: 768 }
+    let vid = add_placed_view(mut state, 4100, "x11.app", "X11", rect, true)
+    let all_off = artery.handlers.policy.NetWmStateFlags {}
+    state.auto_hdr_pending = false
+    state.needs_render = false
+
+    // Equal prev/next flags are a full no-op.
+    artery.handlers.policy.on_x11_net_wm_state(mut state, vid, all_off, all_off)
+    assert !state.auto_hdr_pending
+    assert !state.needs_render
+    if state.views.find_index(vid) is .Some(idx) {
+        assert !state.views.items[idx].acked_fullscreen
+        assert !state.views.items[idx].maximized
+        assert !state.views.items[idx].minimized
+    }
+
+    // Fullscreen-only diff routes through on_client_fullscreen_commit.
+    let fs_on = artery.handlers.policy.NetWmStateFlags { fullscreen: true }
+    artery.handlers.policy.on_x11_net_wm_state(mut state, vid, all_off, fs_on)
+    assert state.auto_hdr_pending
+    assert state.needs_render
+    if state.views.find_index(vid) is .Some(idx) {
+        assert state.views.items[idx].acked_fullscreen
+        assert !state.views.items[idx].maximized
+        assert !state.views.items[idx].minimized
+    }
+
+    // Maximized-only diff updates maximized and marks render without arming auto-HDR.
+    let fs_mx = artery.handlers.policy.NetWmStateFlags { fullscreen: true, maximized: true }
+    state.auto_hdr_pending = false
+    state.needs_render = false
+    artery.handlers.policy.on_x11_net_wm_state(mut state, vid, fs_on, fs_mx)
+    assert !state.auto_hdr_pending
+    assert state.needs_render
+    if state.views.find_index(vid) is .Some(idx) {
+        assert state.views.items[idx].maximized
+        assert !state.views.items[idx].minimized
+    }
+
+    // Hidden(iconified) diff sets minimized and arms auto-HDR.
+    let all_on = artery.handlers.policy.NetWmStateFlags { fullscreen: true, maximized: true, hidden: true }
+    state.auto_hdr_pending = false
+    state.needs_render = false
+    artery.handlers.policy.on_x11_net_wm_state(mut state, vid, fs_mx, all_on)
+    assert state.auto_hdr_pending
+    assert state.needs_render
+    if state.views.find_index(vid) is .Some(idx) {
+        assert state.views.items[idx].minimized
+    }
+
+    // Unhiding clears minimized and arms auto-HDR.
+    state.auto_hdr_pending = false
+    state.needs_render = false
+    artery.handlers.policy.on_x11_net_wm_state(mut state, vid, all_on, fs_mx)
+    assert state.auto_hdr_pending
+    assert state.needs_render
+    if state.views.find_index(vid) is .Some(idx) {
+        assert !state.views.items[idx].minimized
+    }
+
+    // Unknown view id is a no-op.
+    state.auto_hdr_pending = false
+    state.needs_render = false
+    artery.handlers.policy.on_x11_net_wm_state(mut state, 9999, all_off, all_on)
+    assert !state.auto_hdr_pending
+    assert !state.needs_render
+}
+
+test "handlers_policy on_foreign_toplevel_state and on_output_hotplug arm auto_hdr" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 640, height: 480 }
+    let vid = add_placed_view(mut state, 4200, "app", "Toplevel", rect, false)
+    state.auto_hdr_pending = false
+    state.needs_render = false
+
+    artery.handlers.policy.on_foreign_toplevel_state(mut state, vid, .Some(true), .Some(true))
+    assert state.auto_hdr_pending
+    assert state.needs_render
+    if state.views.find_index(vid) is .Some(idx) {
+        assert state.views.items[idx].fullscreen
+        assert state.views.items[idx].acked_fullscreen
+        assert state.views.items[idx].minimized
+    }
+
+    // Unknown view id is a no-op.
+    state.auto_hdr_pending = false
+    state.needs_render = false
+    artery.handlers.policy.on_foreign_toplevel_state(mut state, 9999, .Some(true), .None)
+    assert !state.auto_hdr_pending
+    assert !state.needs_render
+
+    // Adding an output appends it and arms auto-HDR.
+    state.auto_hdr_pending = false
+    state.needs_render = false
+    artery.handlers.policy.on_output_hotplug(
+        mut state,
+        .Some(artery.state.outputs.OutputInfo { name: "DP-2", width: 2560, height: 1440, x: 1920, y: 0 }),
+        .None,
+    )
+    assert state.auto_hdr_pending
+    assert state.needs_render
+    assert state.outputs.list.len() == 2
+    assert state.outputs.list[1].name == "DP-2"
+
+    // Removing an output by name drops only that output.
+    state.auto_hdr_pending = false
+    state.needs_render = false
+    artery.handlers.policy.on_output_hotplug(mut state, .None, .Some("HEADLESS-1"))
+    assert state.auto_hdr_pending
+    assert state.needs_render
+    assert state.outputs.list.len() == 1
+    assert state.outputs.list[0].name == "DP-2"
+}
+
+test "handlers_policy ArteryState.restack orders tiled below floating preserving MRU" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 400, height: 300 }
+    let t1 = add_placed_view(mut state, 5000, "a", "Tile 1", rect, false)
+    let f1 = add_placed_view(mut state, 5001, "b", "Float 1", rect, false)
+    let t2 = add_placed_view(mut state, 5002, "c", "Tile 2", rect, false)
+    let f2 = add_placed_view(mut state, 5003, "d", "Float 2", rect, false)
+    if state.views.find_index(f1) is .Some(idx) {
+        state.views.items[idx].floating = true
+    }
+    if state.views.find_index(f2) is .Some(idx) {
+        state.views.items[idx].floating = true
+    }
+    // Stale id not present in the views registry must be dropped by restack.
+    state.stack_order.push(9999u32)
+    assert state.stack_order.len() == 5
+
+    assert state.layer_of(t1) == .Tiled
+    assert state.layer_of(t2) == .Tiled
+    assert state.layer_of(f1) == .Floating
+    assert state.layer_of(f2) == .Floating
+    assert state.layer_of(9999u32) == .Tiled
+
+    state.restack_pending = true
+    state.needs_render = false
+    state.restack()
+    assert !state.restack_pending
+    assert state.needs_render
+    assert state.stack_order.len() == 4
+    assert state.stack_order[0] == t1
+    assert state.stack_order[1] == t2
+    assert state.stack_order[2] == f1
+    assert state.stack_order[3] == f2
+
+    // Raising a tiled view puts it at the MRU end of its own layer after restack.
+    state.raise_view(t1)
+    assert state.restack_pending
+    state.restack()
+    assert state.stack_order.len() == 4
+    assert state.stack_order[0] == t2
+    assert state.stack_order[1] == t1
+    assert state.stack_order[2] == f1
+    assert state.stack_order[3] == f2
+
+    // Raising a floating view reorders only within the floating layer.
+    state.raise_view(f1)
+    state.restack()
+    assert state.stack_order[0] == t2
+    assert state.stack_order[1] == t1
+    assert state.stack_order[2] == f2
+    assert state.stack_order[3] == f1
+
+    // Empty stack stays empty while clearing pending and marking render.
+    let empty = new_test_state()
+    empty.restack_pending = true
+    empty.needs_render = false
+    empty.restack()
+    assert empty.stack_order.is_empty()
+    assert !empty.restack_pending
+    assert empty.needs_render
+}
+
+test "handlers_policy queue_drm_* coalesces per output and clamps gamma temp" {
+    let state = new_test_state()
+
+    // VRR: repeated queueing for the same output updates in place.
+    state.queue_drm_vrr("DP-1", true)
+    state.queue_drm_vrr("DP-2", true)
+    state.queue_drm_vrr("DP-1", false)
+    assert state.pending_drm_vrr.len() == 2
+    assert state.pending_drm_vrr[0].0 == "DP-1"
+    assert !state.pending_drm_vrr[0].1
+    assert state.pending_drm_vrr[1].0 == "DP-2"
+    assert state.pending_drm_vrr[1].1
+    state.queue_drm_vrr("DP-2", false)
+    assert state.pending_drm_vrr.len() == 2
+    assert !state.pending_drm_vrr[1].1
+
+    // HDR: coalesces per output, preserving first-insert order.
+    state.queue_drm_hdr("DP-1", true)
+    state.queue_drm_hdr("DP-1", false)
+    state.queue_drm_hdr("DP-2", true)
+    assert state.pending_drm_hdr.len() == 2
+    assert state.pending_drm_hdr[0].0 == "DP-1"
+    assert !state.pending_drm_hdr[0].1
+    assert state.pending_drm_hdr[1].0 == "DP-2"
+    assert state.pending_drm_hdr[1].1
+
+    // Power: coalesces per output.
+    state.queue_drm_power("eDP-1", true)
+    state.queue_drm_power("eDP-1", false)
+    state.queue_drm_power("HDMI-A-1", true)
+    assert state.pending_drm_power.len() == 2
+    assert state.pending_drm_power[0].0 == "eDP-1"
+    assert !state.pending_drm_power[0].1
+    assert state.pending_drm_power[1].0 == "HDMI-A-1"
+    assert state.pending_drm_power[1].1
+
+    // Gamma temp is clamped into [1000, 25000] and NaN falls back to 6500.
+    assert state.pending_drm_gamma_temp is .None
+    state.queue_drm_gamma_temp(500.0)
+    let gt_low = match state.pending_drm_gamma_temp {
+        .Some(t) => t
+        .None => -1.0
+    }
+    assert gt_low == 1000.0
+    state.queue_drm_gamma_temp(40_000.0)
+    let gt_high = match state.pending_drm_gamma_temp {
+        .Some(t) => t
+        .None => -1.0
+    }
+    assert gt_high == 25000.0
+    state.queue_drm_gamma_temp(10_000.0)
+    let gt_mid = match state.pending_drm_gamma_temp {
+        .Some(t) => t
+        .None => -1.0
+    }
+    assert gt_mid == 10_000.0
+    state.queue_drm_gamma_temp(0.0 / 0.0)
+    let gt_nan = match state.pending_drm_gamma_temp {
+        .Some(t) => t
+        .None => -1.0
+    }
+    assert gt_nan == 6500.0
+
+    // Cursor warp keeps a single latest pending warp.
+    assert state.pending_cursor_warp is .None
+    state.queue_cursor_warp(10.0, 20.0)
+    state.queue_cursor_warp(30.5, -40.5)
+    let warp = state.pending_cursor_warp
+    assert warp is .Some(_)
+    if warp is .Some(p) {
+        assert p.0 == 30.5 && p.1 == -40.5
+    }
+}
+
+test "handlers_policy tick_housekeeping reverts provisional output and broadcasts layout" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        state.auto_hdr_pending = false
+        state.needs_render = false
+        state.outputs.begin_provisional("HEADLESS-1", 1_000)
+        state.outputs.list[0].width = 1280
+        state.outputs.list[0].height = 720
+        state.outputs.list[0].scale = 2.0
+        state.outputs.list[0].transform = "90"
+
+        // Just before the 15s deadline nothing reverts.
+        state.tick_housekeeping(15_999)
+        assert state.outputs.list[0].width == 1280
+        assert state.outputs.list[0].height == 720
+        assert state.outputs.list[0].scale == 2.0
+        assert state.outputs.provisional.len() == 1
+        assert !state.auto_hdr_pending
+        assert take_client_lines(mut state, shell).is_empty()
+
+        // At the deadline the snapshot is restored and output.layout is broadcast.
+        state.tick_housekeeping(16_000)
+        assert state.outputs.list[0].width == 1920
+        assert state.outputs.list[0].height == 1080
+        assert state.outputs.list[0].scale == 1.0
+        assert state.outputs.list[0].transform == "normal"
+        assert state.outputs.provisional.is_empty()
+        assert state.auto_hdr_pending
+        assert state.needs_render
+        let lines = take_client_lines(mut state, shell)
+        assert lines.len() == 1
+        assert lines[0].contains("\"type\":\"output.layout\"")
+    }
+}
+
+test "handlers_policy tick_housekeeping prunes ghosts, popup fades, captures and barriers" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let rect = artery.state.views.Rect { x: 20, y: 20, width: 400, height: 300 }
+        let vid = add_placed_view(mut state, 5100, "foot", "Ghost", rect, false)
+        artery.handlers.policy.on_view_closed(mut state, vid, 1_000)
+        assert state.fade.ghosts.len() == 1
+
+        state.fade.popup_fades.push(artery.state.ghost.PopupFade {
+            surface_id: 77,
+            output_name: "HEADLESS-1",
+            started_ms: 1_000,
+            duration_ms: 150,
+            curve: .Linear,
+        })
+        let cap = state.capture.enqueue(.Screencopy, "HEADLESS-1", rect, 1_000, false)
+        assert cap is .Some(_)
+        state.frame_clock.enqueue_barrier(artery.state.frame_clock.FrameBarrier {
+            surface_id: 88,
+            output_name: "HEADLESS-1",
+            queued_ms: 1_000,
+            target_present_ms: 999_999,
+            is_fifo: false,
+        })
+
+        // 100ms in: ghost (200ms) and popup (150ms) remain, capture queued, barrier too young.
+        state.tick_housekeeping(1_100)
+        assert state.fade.ghosts.len() == 1
+        assert state.fade.popup_fades.len() == 1
+        assert state.capture.pending.len() == 1
+        assert state.frame_clock.barriers.len() == 1
+        assert state.frame_clock.released_count == 0
+
+        // 1.1s in: ghost and popup pruned; 1s safety tick drains the barrier; capture still young.
+        state.tick_housekeeping(2_100)
+        assert state.fade.ghosts.is_empty()
+        assert state.fade.popup_fades.is_empty()
+        assert state.frame_clock.barriers.is_empty()
+        assert state.frame_clock.released_count == 1
+        assert state.capture.pending.len() == 1
+
+        // 10s after enqueue: capture request expires.
+        state.tick_housekeeping(11_000)
+        assert state.capture.pending.is_empty()
+    }
+}
+
+test "handlers_policy tick_housekeeping honors lock delay, idle lock and idle blank" {
+    provide { artery.sys.ArterySys } {
+        // Armed lock delay waits for its deadline before locking.
+        let state = new_test_state()
+        state.lock_power.lock_delay_ms = 500
+        state.lock_power.request_lock(1_000)
+        assert !state.lock_power.locked
+        assert state.lock_power.outputs_blanked
+        state.needs_render = false
+        state.tick_housekeeping(1_499)
+        assert !state.lock_power.locked
+        assert state.lock_power.outputs_blanked
+        state.tick_housekeeping(1_500)
+        assert state.lock_power.locked
+        assert state.lock_power.lock_owned_by_shell
+        assert state.lock_power.lock_delay_deadline_ms is .None
+        assert state.needs_render
+
+        // Idle lock deadline requests an immediate lock and stays blanked.
+        let s2 = new_test_state()
+        s2.input.idle.lock_after_ms = 1_000
+        s2.input.idle.notify_activity(1_000)
+        s2.tick_housekeeping(1_999)
+        assert !s2.lock_power.locked
+        assert !s2.lock_power.outputs_blanked
+        s2.tick_housekeeping(2_000)
+        assert s2.lock_power.locked
+        assert s2.lock_power.lock_owned_by_shell
+        assert s2.lock_power.outputs_blanked
+
+        // Idle blank deadline blanks outputs without locking.
+        let s3 = new_test_state()
+        s3.input.idle.blank_after_ms = 1_000
+        s3.input.idle.notify_activity(1_000)
+        s3.needs_render = false
+        s3.tick_housekeeping(1_999)
+        assert !s3.lock_power.outputs_blanked
+        s3.tick_housekeeping(2_000)
+        assert s3.lock_power.outputs_blanked
+        assert !s3.lock_power.locked
+        assert s3.needs_render
+    }
+}
+
+test "handlers_policy handler callbacks route cursor, pong and session lock state" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 300, height: 200 }
+
+    // Cursor callbacks update cursor state and mark render dirty.
+    state.needs_render = false
+    artery.handlers.on_seat_cursor_image(mut state, .Hidden)
+    assert state.input.cursor.status is .Hidden
+    assert state.needs_render
+    state.needs_render = false
+    artery.handlers.on_tablet_tool_image(mut state, .Hidden)
+    assert state.input.cursor.tablet_status is .Some(_)
+    assert state.needs_render
+
+    // Pong clears both pending and flagged ANR entries for the view.
+    state.input.anr.pending.insert(33u32, 1_000u64)
+    state.input.anr.flagged.insert(33u32, 2_000u64)
+    artery.handlers.on_xdg_client_pong(mut state, 33)
+    assert state.input.anr.pending.lookup(33u32) == .None
+    assert state.input.anr.flagged.lookup(33u32) == .None
+
+    // External session lock surface creation reaps queued captures and releases grabs.
+    let cap = state.capture.enqueue(.Screenshot, "HEADLESS-1", rect, 1_000, false)
+    assert cap is .Some(_)
+    state.input.grab_active = true
+    state.needs_render = false
+    artery.handlers.on_session_lock_surface_created(mut state, 777)
+    assert state.lock_power.locked
+    assert !state.lock_power.lock_owned_by_shell
+    assert state.lock_power.external_lock_surface_id == .Some(777u64)
+    assert state.capture.pending.is_empty()
+    assert !state.input.grab_active
+    assert state.needs_render
+
+    // Finishing the external lock unlocks and clears the lock surface.
+    state.needs_render = false
+    artery.handlers.on_session_lock_finished(mut state)
+    assert !state.lock_power.locked
+    assert state.lock_power.external_lock_surface_id is .None
+    assert state.needs_render
+}
+
+test "handlers_policy state.layer_of and Layer.rank classify stacking layers" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 100, height: 100 }
+    let vid = add_placed_view(mut state, 6000, "app", "Layer", rect, false)
+    assert state.layer_of(vid) == .Tiled
+    if state.views.find_index(vid) is .Some(idx) {
+        state.views.items[idx].floating = true
+    }
+    assert state.layer_of(vid) == .Floating
+    assert artery.state.Layer.Tiled.rank() == 0
+    assert artery.state.Layer.Floating.rank() == 1
+    assert artery.state.Layer.Override.rank() == 2
+}
