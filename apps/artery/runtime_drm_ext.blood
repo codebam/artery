@@ -82,6 +82,26 @@ pub fn find_drm_mode_index(modes: [vein.backend.DrmMode], width: i32, height: i3
     best
 }
 
+priv fn lease_connector_active(
+    om: vein.handlers.OutputMgmtState,
+    card_index: u32,
+    connector_id: u32,
+) -> bool {
+    for lci in 0..om.lease_cards.len() {
+        let lc = om.lease_cards[lci]
+        if lc.card_index != card_index {
+            continue
+        }
+        for li in 0..lc.connectors.len() {
+            let conn = lc.connectors[li]
+            if conn.connector_id == connector_id && !conn.withdrawn {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Poll udev monitor for DRM connector hotplug events, re-enumerate connectors
 /// on `rt.drm`, update `state.outputs.list`, broadcast `output.layout`, and
 /// mark `state.needs_render = true`.
@@ -134,8 +154,12 @@ pub fn poll_drm_hotplug(
             }
             let oname = vein.backend.drm_connector_name(c.connector_type, c.connector_type_id, c.connector_id)
             if c.non_desktop {
-                connected_lease_ids.push(c.connector_id)
-                rt.handlers.output_mgmt.add_lease_connector(0u32, c.connector_id, oname, oname)
+                if !connected_lease_ids.contains(c.connector_id) {
+                    connected_lease_ids.push(c.connector_id)
+                    if !lease_connector_active(rt.handlers.output_mgmt, 0u32, c.connector_id) {
+                        rt.handlers.output_mgmt.add_lease_connector(0u32, c.connector_id, oname, oname)
+                    }
+                }
                 continue
             }
             let modes = d.connector_modes(c.connector_id)
@@ -351,6 +375,37 @@ pub fn poll_drm_hotplug(
                 rt.handlers.output_mgmt.output_gone(old_oid)
                 rt.handlers.screencopy.notify_output_removed(old_oid)
                 rt.handlers.layer.close_output(old_oid, mut rt.space)
+                let _ = rt.last_synced_output_scales.remove(old_oid)
+                let entered_keys: Vec<u64> = []
+                for entry in rt.surface_entered_outputs.entries() {
+                    entered_keys.push(entry.0)
+                }
+                for ski in 0..entered_keys.len() {
+                    let sid = entered_keys[ski]
+                    let prev_oids = rt.surface_entered_outputs.get_cloned(sid) ?? []
+                    if !prev_oids.contains(old_oid) {
+                        continue
+                    }
+                    let kept_oids: Vec<u64> = []
+                    for pi in 0..prev_oids.len() {
+                        if prev_oids[pi] != old_oid {
+                            kept_oids.push(prev_oids[pi])
+                        }
+                    }
+                    if kept_oids.is_empty() {
+                        let _ = rt.surface_entered_outputs.remove(sid)
+                    } else {
+                        rt.surface_entered_outputs.insert(sid, move kept_oids)
+                    }
+                }
+                let stale_wl_objs: Vec<u64> = []
+                for wi in 0..rt.wl_outputs.len() {
+                    if rt.wl_outputs[wi].1 == old_oid {
+                        stale_wl_objs.push(rt.wl_outputs[wi].0)
+                    }
+                }
+                rt.wl_outputs.retain { pair => pair.1 != old_oid }
+                rt.xdg_outputs.retain { pair => pair.1 != old_oid && !stale_wl_objs.contains(pair.1) }
             }
         }
         rt.space.outputs = move next_space_outputs
@@ -391,10 +446,14 @@ pub fn poll_drm_hotplug(
             out.tearing_fail_strikes = 0u32
             out.tearing_disabled = false
             if out.dpms_on {
-                let _ = d.set_dpms(out.connector_id, out.crtc_id, true)
+                let dpms_rc = d.set_dpms(out.connector_id, out.crtc_id, true)
+                if dpms_rc != 0i32 {
+                    artery.sys.log_err("drm hotplug: ${out.name} set_dpms on failed (rc=$dpms_rc)")
+                }
                 out.active_direct_fb = 0u32
                 out.pending_direct_fb = 0u32
                 if out.hdr_active {
+                    out.hdr_active = false
                     state.queue_drm_hdr(out.name.clone(), true)
                 }
                 if out.vrr_active {
@@ -418,6 +477,39 @@ pub fn poll_drm_hotplug(
         return true
     }
     false
+}
+
+/// Clamp a DRM vblank timestamp to the valid presentation window around `now_ns`:
+/// zero/invalid timestamps and timestamps more than 50ms in the past or future map to `now_ns`.
+pub fn clamp_vblank_timestamp_ns(sec: u32, usec: u32, now_ns: u64) -> u64 {
+    if sec == 0u32 && usec == 0u32 {
+        return now_ns
+    }
+    let raw_ns = sec.to_u64() * 1_000_000_000u64 + usec.to_u64() * 1_000u64
+    let past_limit = if now_ns > 50_000_000u64 { now_ns - 50_000_000u64 } else { 0u64 }
+    let future_limit = now_ns.wrapping_add(50_000_000u64)
+    let too_old = raw_ns < past_limit
+    let too_far = future_limit > now_ns && raw_ns > future_limit
+    if too_old || too_far {
+        now_ns
+    } else {
+        raw_ns
+    }
+}
+
+/// Convert a refresh rate expressed in milli-Hz to a u32 nanosecond period.
+/// Rates below 233 mHz would overflow `u32` when narrowing `1e12 / mhz`, so fall back to 60Hz.
+pub fn vblank_refresh_ns(refresh_mhz: i32) -> u32 {
+    if refresh_mhz < 233i32 {
+        return 16_666_666u32
+    }
+    let mhz = refresh_mhz.to_u64()
+    let ns = 1_000_000_000_000u64 / mhz
+    if ns > 4_294_967_295u64 {
+        16_666_666u32
+    } else {
+        ns.to_u32()
+    }
 }
 
 /// Drain DRM page-flip events and complete pending `wp_presentation` feedbacks.
@@ -445,14 +537,21 @@ pub fn poll_drm_flips(
                 rt.drm_trace_last_flip_ns = now_ns
             }
             let _ = rt.compositor.tick_barriers(now_ns, true)
+            let flipped_output_indices: Vec<u64> = []
+            let flush_all_outputs = false
             for fi in 0..count {
                 let f = flips[fi]
                 let f_crtc = f.crtc_id
                 let presenting_oid: u64 = 0u64
                 let refresh_ns: u32 = 16_666_666u32
                 let is_zero_copy = false
+                let matched_output = false
                 for oi in 0..rt.drm_outputs.len() {
                     if rt.drm_outputs[oi].crtc_id == f_crtc {
+                        matched_output = true
+                        if !flipped_output_indices.contains(oi) {
+                            flipped_output_indices.push(oi)
+                        }
                         rt.drm_outputs[oi].active_direct_fb = rt.drm_outputs[oi].pending_direct_fb
                         is_zero_copy = rt.drm_outputs[oi].active_direct_fb != 0u32
                         presenting_oid = if rt.drm_outputs[oi].output_id != 0u64 {
@@ -460,23 +559,17 @@ pub fn poll_drm_flips(
                         } else {
                             oi + 1u64
                         }
-                        if rt.drm_outputs[oi].refresh_mhz > 0i32 {
-                            let hz = rt.drm_outputs[oi].refresh_mhz.to_u64()
-                            refresh_ns = (1_000_000_000_000u64 / hz).to_u32()
-                        }
+                        refresh_ns = vblank_refresh_ns(rt.drm_outputs[oi].refresh_mhz)
                     }
+                }
+                if !matched_output {
+                    // Unknown CRTC: cannot scope to an output, so fall back to flushing all.
+                    flush_all_outputs = true
                 }
                 // Signal explicit syncobj release points only after DRM scanout flip completes.
                 rt.syncobj_complete_flip_releases(f_crtc)
                 if rt.compositor.presentation.pending_count() > 0u64 && presenting_oid != 0u64 {
-                    let raw_ns = f.sec.to_u64() * 1_000_000_000u64 + f.usec.to_u64() * 1_000u64
-                    let when_ns = if f.sec == 0u32 && f.usec == 0u32 {
-                        now_ns
-                    } else if raw_ns + 50_000_000u64 < now_ns {
-                        now_ns
-                    } else {
-                        raw_ns
-                    }
+                    let when_ns = clamp_vblank_timestamp_ns(f.sec, f.usec, now_ns)
                     let flags = vein.proto.ENUM_WP_PRESENTATION_FEEDBACK_KIND_VSYNC
                         | vein.proto.ENUM_WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION
                         | (if is_zero_copy { vein.proto.ENUM_WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY } else { 0u32 })
@@ -484,8 +577,13 @@ pub fn poll_drm_flips(
                 }
             }
             rt.gc_retired_drm_fbs()
-            rt.flush_frame_callbacks(now_ns / 1_000_000u64)
-            rt.release_fifo_barriers(mut state, now_ns, false)
+            if flush_all_outputs || flipped_output_indices.is_empty() {
+                rt.flush_frame_callbacks(now_ns / 1_000_000u64)
+                rt.release_fifo_barriers(mut state, now_ns, false)
+            } else {
+                rt.flush_frame_callbacks_for_outputs(state, now_ns / 1_000_000u64, flipped_output_indices.view_of())
+                rt.release_fifo_barriers_for_outputs(mut state, now_ns, flipped_output_indices.view_of(), false)
+            }
             rt.display.flush()
         }
         return count
@@ -671,24 +769,91 @@ pub fn apply_wlr_output_configs(
 }
 
 /// Find the first connected `non_desktop` DRM connector (e.g. VR headset)
-/// and create a DRM lease via `DrmDevice.create_lease`.
+/// and create a DRM lease via `DrmDevice.create_lease`, including a free compatible
+/// CRTC and its primary plane while excluding active outputs and already-leased CRTCs.
 pub fn create_vr_lease_for_non_desktop(
     rt: artery.runtime.ArteryRuntime,
 ) -> Option<(i32, u32)> needs { vein.backend.VeinBackendSys } {
     if rt.drm is .Some(d) {
         let conns = d.connectors()
+        let crtcs = artery.runtime.enum_drm_crtcs_for_lease(d)
+        let planes = artery.runtime.enum_drm_planes_for_lease(d)
+        let busy_crtcs: Vec<u32> = []
+        for oi in 0..rt.drm_outputs.len() {
+            let cid = rt.drm_outputs[oi].crtc_id
+            if cid != 0u32 && !busy_crtcs.contains(cid) {
+                busy_crtcs.push(cid)
+            }
+        }
+        let leased_crtcs: Vec<u32> = []
+        for li in 0..rt.active_lease_crtcs.len() {
+            leased_crtcs.push(rt.active_lease_crtcs[li].1)
+        }
         for i in 0..conns.len() {
             let c = conns[i]
             if c.connected && c.non_desktop {
-                if c.crtc_id != 0u32 {
-                    let objs: [u32; 2] = [c.connector_id, c.crtc_id]
-                    return d.create_lease(objs)
-                } else {
-                    let objs: [u32; 1] = [c.connector_id]
-                    return d.create_lease(objs)
+                let picked = artery.runtime.select_drm_lease_crtc_plane(
+                    crtcs.view_of(),
+                    planes.view_of(),
+                    busy_crtcs.view_of(),
+                    leased_crtcs.view_of(),
+                    c.crtc_id,
+                )
+                if picked is .Some((crtc_id, plane_id)) {
+                    let objs: [u32; 3] = [c.connector_id, crtc_id, plane_id]
+                    let res = d.create_lease(objs)
+                    if res.is_some() {
+                        return res
+                    }
                 }
             }
         }
     }
     .None
+}
+
+test "DRM hotplug lease connector dedupe helper detects active connectors" {
+    let om = vein.handlers.OutputMgmtState.new(false)
+    let conns: Vec<vein.handlers.LeaseConnectorInfo> = []
+    conns.push(vein.handlers.LeaseConnectorInfo {
+        connector_id: 77u32,
+        name: "DP-VR",
+        description: "DP-VR",
+        withdrawn: false,
+    })
+    om.lease_cards.push(vein.handlers.LeaseCardRecord {
+        global_id: 12u32,
+        card_index: 0u32,
+        drm_fd: -1i32,
+        connectors: move conns,
+    })
+    assert lease_connector_active(om, 0u32, 77u32)
+    assert !lease_connector_active(om, 0u32, 78u32)
+    assert !lease_connector_active(om, 1u32, 77u32)
+    om.lease_cards[0u32].connectors[0u32].withdrawn = true
+    assert !lease_connector_active(om, 0u32, 77u32)
+}
+
+test "DRM vblank timestamps clamp past and future and guard refresh_ns overflow" {
+    let now_ns: u64 = 10_000_000_000u64
+    assert clamp_vblank_timestamp_ns(0u32, 0u32, now_ns) == now_ns
+    assert clamp_vblank_timestamp_ns(10u32, 0u32, now_ns) == now_ns
+    // Within +/-50ms window passes through unchanged.
+    assert clamp_vblank_timestamp_ns(10u32, 20_000u32, now_ns) == now_ns + 20_000_000u64
+    assert clamp_vblank_timestamp_ns(9u32, 980_000u32, now_ns) == now_ns - 20_000_000u64
+    assert clamp_vblank_timestamp_ns(10u32, 50_000u32, now_ns) == now_ns + 50_000_000u64
+    assert clamp_vblank_timestamp_ns(9u32, 950_000u32, now_ns) == now_ns - 50_000_000u64
+    // Far future and far past timestamps are clamped to now.
+    assert clamp_vblank_timestamp_ns(10u32, 100_000u32, now_ns) == now_ns
+    assert clamp_vblank_timestamp_ns(9u32, 900_000u32, now_ns) == now_ns
+
+    assert vblank_refresh_ns(60000i32) == 16_666_666u32
+    assert vblank_refresh_ns(24000i32) == 41_666_666u32
+    assert vblank_refresh_ns(30000i32) == 33_333_333u32
+    assert vblank_refresh_ns(240000i32) == 4_166_666u32
+    assert vblank_refresh_ns(233i32) == 4_291_845_493u32
+    // Values below 233 mHz would overflow u32 on narrowing and fall back to 60Hz.
+    assert vblank_refresh_ns(232i32) == 16_666_666u32
+    assert vblank_refresh_ns(0i32) == 16_666_666u32
+    assert vblank_refresh_ns(-5i32) == 16_666_666u32
 }
