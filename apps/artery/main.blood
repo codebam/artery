@@ -233,6 +233,113 @@ pub fn build_session_portal_sync_cmd(has_display: bool, has_xcursor_theme: bool,
     "{ ${unset_step}systemctl --user import-environment ${vars} 2>/dev/null || true; dbus-update-activation-environment --systemd ${vars} 2>/dev/null || true; systemctl --user start viewport-session.target 2>/dev/null || true; systemctl --user try-restart xdg-desktop-portal.service xdg-desktop-portal-wlr.service xdg-desktop-portal-gtk.service 2>/dev/null || true; } >/dev/null 2>&1"
 }
 
+// ---------------------------------------------------------------------------
+// Main loop hardening helpers
+// ---------------------------------------------------------------------------
+
+/// Cap for transient epoll poll error backoff (ms).
+pub const EPOLL_ERROR_BACKOFF_CAP_MS: u64 = 160u64
+
+/// Cap for DRM present retry backoff (ms).
+pub const DRM_PRESENT_BACKOFF_CAP_MS: u64 = 250u64
+
+/// True for epoll_wait errnos that cannot be recovered without rebuilding the
+/// event loop (EBADF, EINVAL, EFAULT, ENOMEM).
+pub fn is_fatal_epoll_error(errno_neg: i32) -> bool {
+    let err = 0i32 - errno_neg
+    err == 9i32 || err == 22i32 || err == 14i32 || err == 12i32
+}
+
+/// Next sleep interval after a transient epoll poll error; doubles up to the cap.
+pub fn next_epoll_error_backoff_ms(prev_ms: u64) -> u64 {
+    if prev_ms == 0u64 {
+        return 10u64
+    }
+    let doubled = prev_ms * 2u64
+    if doubled > EPOLL_ERROR_BACKOFF_CAP_MS {
+        EPOLL_ERROR_BACKOFF_CAP_MS
+    } else {
+        doubled
+    }
+}
+
+/// Extract the top-level string `type` from an IPC JSON line using std.json.Cursor.
+/// Returns None for malformed JSON or a non-string/missing type; payload strings cannot spoof it.
+pub fn ipc_request_type(line: str) -> Option<str> {
+    let raw = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(raw.view_of())
+    cur.opt_str("type") catch { std.json.Bad { .. } => .None }
+}
+
+/// Read a top-level boolean field from an IPC JSON line.
+pub fn ipc_request_bool(line: str, key: str) -> Option<bool> {
+    let raw = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(raw.view_of())
+    cur.opt_bool(key) catch { std.json.Bad { .. } => .None }
+}
+
+/// Parse the toggle value of a top-level `shell.overview` request (`active` or `open`).
+/// Returns None when the request is not a `shell.overview` message or carries neither bool.
+pub fn ipc_overview_toggle(line: str) -> Option<bool> {
+    if ipc_request_type(line) != .Some("shell.overview") {
+        return .None
+    }
+    let active = ipc_request_bool(line, "active")
+    let open = ipc_request_bool(line, "open")
+    if active == .Some(true) || open == .Some(true) {
+        .Some(true)
+    } else if active == .Some(false) || open == .Some(false) {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Whether the idle loop must run `apply_pending_hardware`.
+/// Deliberately excludes the 1ms `ipc_due` cadence: only a non-empty IPC batch
+/// or a real dirty hardware flag may schedule hardware re-application.
+priv fn pending_hardware_due(
+    woke_input: bool,
+    pending_ipc: bool,
+    pending_hdr: bool,
+    pending_power: bool,
+    pending_vrr: bool,
+    pending_gamma_temp: bool,
+    outputs_blanked_changed: bool,
+    dim_delta: f64,
+    pending_move_resize: bool,
+    pending_cursor_warp: bool,
+    pending_input_config: bool,
+    hardware_protocol_dirty: bool,
+) -> bool {
+    woke_input
+        || pending_ipc
+        || pending_hdr
+        || pending_power
+        || pending_vrr
+        || pending_gamma_temp
+        || outputs_blanked_changed
+        || dim_delta >= 0.005
+        || pending_move_resize
+        || pending_cursor_warp
+        || pending_input_config
+        || hardware_protocol_dirty
+}
+
+/// Retry delay (ms) for a failed DRM present on a given recovery ladder step.
+/// Every rung is > 4ms and capped at DRM_PRESENT_BACKOFF_CAP_MS so a persistent
+/// failure never re-polls at 250Hz.
+pub fn drm_present_retry_delay_ms(step: artery.state.multigpu.RecoveryStep) -> u64 {
+    match step {
+        .Healthy => 8u64,
+        .RetryAtomic => 16u64,
+        .ReimportBuffers => 32u64,
+        .RebuildPipeline => 64u64,
+        .SoftReset => 128u64,
+        .Lost => DRM_PRESENT_BACKOFF_CAP_MS,
+    }
+}
+
 priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
     for i in 0..args.len() {
         if args[i] == "--help" || args[i] == "-h" {
@@ -536,6 +643,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     let last_aux_ms: u64 = 0u64
     let last_housekeeping_ms: u64 = 0u64
     let last_ipc_ms: u64 = 0u64
+    let epoll_error_backoff_ms: u64 = 0u64
+    let drm_recovery: artery.state.multigpu.RecoveryStep = .Healthy
+    let drm_present_retry_at_ms: u64 = 0u64
     rt.lc.last_activity_ms = start_ms
     state.input.idle.notify_activity(start_ms)
     loop {
@@ -552,6 +662,10 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
 
         let wake_retrying = rt.drm_wake_retry_until_ms > now_ms && rt.has_dirty_awake_drm_output()
+        // A failed DRM present outside the DPMS wake-retry window backs off on the
+        // GPU recovery ladder; while backing off, suppress the 4ms render cadence.
+        let present_backing_off = drm_present_retry_at_ms > now_ms && rt.drm_wake_retry_until_ms <= now_ms
+        let present_retry_due = drm_present_retry_at_ms > 0u64 && now_ms >= drm_present_retry_at_ms && rt.drm_wake_retry_until_ms <= now_ms
         let commit_dl_ms: Option<i32> = if rt.compositor.blockers.next_deadline_ns() is .Some(dl_ns) {
             let delta_ns = if dl_ns > now_ns { dl_ns - now_ns } else { 0u64 }
             let dms = (delta_ns + 999_999u64) / 1_000_000u64
@@ -559,9 +673,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         } else {
             .None
         }
-        let poll_ms: i32 = if (state.needs_render && !wake_retrying)
-            || !rt.pending_frame_cbs.is_empty() && !rt.all_drm_outputs_blanked()
-            || !rt.fifo_deferred.is_empty() && !rt.all_drm_outputs_blanked()
+        let poll_ms: i32 = if (state.needs_render && !wake_retrying && !present_backing_off)
+            || (!present_backing_off && !rt.pending_frame_cbs.is_empty() && !rt.all_drm_outputs_blanked())
+            || (!present_backing_off && !rt.fifo_deferred.is_empty() && !rt.all_drm_outputs_blanked())
             || !rt.dbus_state.pw_streams.is_empty()
             || !state.fade.ghosts.is_empty()
             || !state.fade.popup_fades.is_empty()
@@ -571,6 +685,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         } else if state.lock_power.auth.in_flight() {
             20i32
         } else if wake_retrying
+            || present_backing_off
             || (state.input.idle.dim_after_ms > 0u64 && state.input.idle.current_dim < 1.0 && !state.lock_power.outputs_blanked)
         {
             50i32
@@ -589,8 +704,39 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             }
             if rem_ms < poll_ms { poll_ms = rem_ms }
         }
-        let loop_events = rt.event_loop.poll(poll_ms) catch {
-            _ => []
+        if present_backing_off {
+            let rem_ms = if drm_present_retry_at_ms > now_ms {
+                let d = drm_present_retry_at_ms - now_ms
+                if d > 250u64 { 250i32 } else { d.to_i32() }
+            } else {
+                0i32
+            }
+            if rem_ms < poll_ms { poll_ms = rem_ms }
+        }
+        let poll_failed = false
+        let loop_events: Vec<vein.loop.LoopEvent> = rt.event_loop.poll(poll_ms) catch {
+            vein.loop.LoopError.InvalidFd => {
+                poll_failed = true
+                artery.sys.log_err("event loop: invalid epoll descriptor; aborting")
+                state.quit_requested = true
+                []
+            }
+            vein.loop.LoopError.SyscallFailed { op, errno_neg } => {
+                poll_failed = true
+                let err = 0i32 - errno_neg
+                if is_fatal_epoll_error(errno_neg) {
+                    artery.sys.log_err("event loop: fatal $op error (errno $err); aborting")
+                    state.quit_requested = true
+                } else {
+                    epoll_error_backoff_ms = next_epoll_error_backoff_ms(epoll_error_backoff_ms)
+                    artery.sys.log_err("event loop: $op failed (errno $err); backing off ${epoll_error_backoff_ms}ms")
+                    artery.sys.ArterySys.sleep_ms(epoll_error_backoff_ms.to_u32())
+                }
+                []
+            }
+        }
+        if !poll_failed {
+            epoll_error_backoff_ms = 0u64
         }
         let woke_x11 = false
         let woke_dbus = false
@@ -708,7 +854,13 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                     }
                 }
             }
-            if pair.1.contains("\"shell.focus\"") {
+            // Parse the top-level JSON `type` once so payload strings (window titles,
+            // commands, annotations) can never spoof hook dispatch.
+            let req_type = match ipc_request_type(pair.1) {
+                .Some(t) => t,
+                .None => ""
+            }
+            if req_type == "shell.focus" {
                 if rt.shell_surface_id != 0u64 {
                     rt.focus_wl_surface(rt.shell_surface_id)
                 }
@@ -721,7 +873,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                 }
                 rt.refresh_pointer_constraints(mut state)
             }
-            if pair.1.contains("\"view.focus\"") {
+            if req_type == "view.focus" {
                 if state.focused_view_id > 0u32 {
                     if state.views.find_index(state.focused_view_id) is .Some(fidx) {
                         let fsurf = state.views.items[fidx].surface_id
@@ -732,25 +884,23 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                 }
                 rt.refresh_pointer_constraints(mut state)
             }
-            if pair.1.contains("\"shell.overview\"") {
-                if pair.1.contains("\"active\":true") || pair.1.contains("\"open\":true") {
-                    rt.set_overview_active(true)
-                } else if pair.1.contains("\"active\":false") || pair.1.contains("\"open\":false") {
-                    rt.set_overview_active(false)
+            if req_type == "shell.overview" {
+                if ipc_overview_toggle(pair.1) is .Some(on) {
+                    rt.set_overview_active(on)
                 }
                 rt.refresh_pointer_constraints(mut state)
             }
-            if pair.1.contains("\"output.") {
+            if req_type.starts_with("output.") {
                 artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
             }
-            if pair.1.contains("\"config.") {
+            if req_type.starts_with("config.") {
                 rt.sync_portal_cursor_from_config(state)
             }
-            if pair.1.contains("\"launcher.launch\"") {
+            if req_type == "launcher.launch" {
                 rt.shell_overlay_open = false
                 state.needs_render = true
             }
-            if pair.1.contains("\"workspace.list\"") {
+            if req_type == "workspace.list" {
                 rt.apply_workspace_list(pair.1)
             }
             artery.runtime_dbus.handle_service_ipc(mut rt, mut state, pair.0, pair.1)
@@ -1073,23 +1223,42 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         } else {
             rt.last_applied_dim - state.input.idle.current_dim
         }
-        if woke_input
-            || ipc_due
-            || !pending.is_empty()
-            || !state.pending_drm_hdr.is_empty()
-            || !state.pending_drm_power.is_empty()
-            || !state.pending_drm_vrr.is_empty()
-            || state.pending_drm_gamma_temp.is_some()
-            || state.lock_power.outputs_blanked != rt.last_blanked_state
-            || dim_delta >= 0.005
-        {
+        let pending_move_resize = !rt.handlers.xdg.pending_move_requests.is_empty()
+            || !rt.handlers.xdg.pending_resize_requests.is_empty()
+        let hardware_protocol_dirty = !rt.handlers.output_mgmt.pending_power_modes.is_empty()
+            || !rt.handlers.output_mgmt.pending_gamma_fds.is_empty()
+            || !rt.handlers.output_mgmt.pending_gamma_fd_records.is_empty()
+            || !rt.handlers.output_mgmt.pending_gamma_resets.is_empty()
+            || rt.handlers.input_ext.cursor_shape_dirty
+            || rt.handlers.input_ext.tablet_cursor_dirty
+            || rt.handlers.input_ext.tablet_cursor_shape_dirty
+            || !rt.pending_gamma_reads.is_empty()
+        if pending_hardware_due(
+            woke_input,
+            !pending.is_empty(),
+            !state.pending_drm_hdr.is_empty(),
+            !state.pending_drm_power.is_empty(),
+            !state.pending_drm_vrr.is_empty(),
+            state.pending_drm_gamma_temp.is_some(),
+            state.lock_power.outputs_blanked != rt.last_blanked_state,
+            dim_delta,
+            pending_move_resize,
+            state.pending_cursor_warp.is_some(),
+            state.pending_input_config_dirty,
+            hardware_protocol_dirty,
+        ) {
             rt.apply_pending_hardware(mut state, now_ms)
         }
         artery.ipc.settle.settle(mut state)
         let wake_retry_due = rt.drm_wake_retry_until_ms > now_ms
             && rt.has_dirty_awake_drm_output()
             && (rt.last_drm_wake_retry_ms == 0u64 || now_ms >= rt.last_drm_wake_retry_ms + 50u64)
-        if state.needs_render || wake_retry_due {
+        let drm_present_attempt = present_retry_due
+            || ((state.needs_render || wake_retry_due) && !present_backing_off)
+        if drm_present_attempt {
+            if present_retry_due {
+                drm_present_retry_at_ms = 0u64
+            }
             if wake_retry_due {
                 rt.last_drm_wake_retry_ms = now_ms
             }
@@ -1116,6 +1285,8 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             let drm_done = rt.present_drm(state)
             if drm_done {
                 state.needs_render = false
+                drm_recovery = .Healthy
+                drm_present_retry_at_ms = 0u64
                 if !rt.has_dirty_awake_drm_output() {
                     rt.drm_wake_retry_until_ms = 0u64
                 }
@@ -1123,7 +1294,16 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                 // Paced at 50ms by wake_retry_due so a slow-training DP monitor retries cleanly without spinning.
                 state.needs_render = false
             } else {
-                state.needs_render = true
+                // Present failed outside the DPMS wake-retry window: step the GPU
+                // recovery ladder and back off instead of re-arming a 4ms poll.
+                let prev_recovery = drm_recovery
+                drm_recovery = artery.state.multigpu.next_recovery_step(drm_recovery)
+                let retry_delay_ms = drm_present_retry_delay_ms(drm_recovery)
+                drm_present_retry_at_ms = now_ms + retry_delay_ms
+                state.needs_render = false
+                if drm_recovery != prev_recovery {
+                    artery.sys.log_err("drm: present failed; backing off ${retry_delay_ms}ms")
+                }
             }
             if drm_done && rt.gamma_reapply_after_wake {
                 rt.gamma_reapply_after_wake = false
@@ -1172,4 +1352,115 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         artery.sys.ArterySys.exit_now(code)
         code.to_u8()
     }
+}
+
+test "epoll poll fatal errors are classified and transient failures back off" {
+    assert is_fatal_epoll_error(-9i32)
+    assert is_fatal_epoll_error(-22i32)
+    assert is_fatal_epoll_error(-14i32)
+    assert is_fatal_epoll_error(-12i32)
+    assert !is_fatal_epoll_error(-4i32)
+    assert !is_fatal_epoll_error(-11i32)
+
+    let b0 = next_epoll_error_backoff_ms(0u64)
+    assert b0 == 10u64
+    let b1 = next_epoll_error_backoff_ms(b0)
+    let b2 = next_epoll_error_backoff_ms(b1)
+    let b3 = next_epoll_error_backoff_ms(b2)
+    let b4 = next_epoll_error_backoff_ms(b3)
+    let b5 = next_epoll_error_backoff_ms(b4)
+    assert b1 > b0 && b2 > b1 && b3 > b2 && b4 > b3
+    assert b4 == EPOLL_ERROR_BACKOFF_CAP_MS
+    assert b5 == EPOLL_ERROR_BACKOFF_CAP_MS
+}
+
+test "IPC hook parsing rejects payload spoofing of type and overview fields" {
+    assert ipc_request_type("{\"type\":\"shell.focus\"}") == .Some("shell.focus")
+    assert ipc_request_type("{\"type\":\"shell.overview\",\"active\":true}") == .Some("shell.overview")
+    assert ipc_request_bool("{\"type\":\"shell.overview\",\"active\":true}", "active") == .Some(true)
+    assert ipc_request_bool("{\"type\":\"shell.overview\",\"open\":false}", "open") == .Some(false)
+    assert ipc_overview_toggle("{\"type\":\"shell.overview\",\"active\":true}") == .Some(true)
+    assert ipc_overview_toggle("{\"type\":\"shell.overview\",\"open\":false}") == .Some(false)
+    assert ipc_overview_toggle("{\"type\":\"shell.overview\"}") == .None
+
+    // A payload string containing a fake type or active field must not spoof hooks.
+    let title = "{\"type\":\"view.title\",\"title\":\"say \\\"shell.overview\\\" and \\\"active\\\":true\"}"
+    assert ipc_request_type(title) == .Some("view.title")
+    assert ipc_request_bool(title, "active") == .None
+    assert ipc_overview_toggle(title) == .None
+
+    // Nested objects with hook-like keys must not be mistaken for top-level fields.
+    let nested = "{\"type\":\"view.title\",\"meta\":{\"type\":\"shell.overview\",\"active\":true}}"
+    assert ipc_request_type(nested) == .Some("view.title")
+    assert ipc_request_bool(nested, "active") == .None
+    assert ipc_overview_toggle(nested) == .None
+
+    // Malformed / missing type must never dispatch hooks.
+    assert ipc_request_type("not json") == .None
+    assert ipc_request_type("{\"active\":true}") == .None
+    assert ipc_overview_toggle("{\"active\":true}") == .None
+}
+
+test "idle loop does not run apply_pending_hardware on the 1ms IPC tick" {
+    // Idle: no input wake, no pending IPC batch, no dirty hardware flags.
+    assert !pending_hardware_due(
+        false, false, false, false, false, false, false, 0.0,
+        false, false, false, false
+    )
+    // A non-empty IPC batch still triggers hardware application.
+    assert pending_hardware_due(
+        false, true, false, false, false, false, false, 0.0,
+        false, false, false, false
+    )
+    // Real dirty flags trigger independent of IPC.
+    assert pending_hardware_due(false, false, true, false, false, false, false, 0.0, false, false, false, false)
+    assert pending_hardware_due(false, false, false, true, false, false, false, 0.0, false, false, false, false)
+    assert pending_hardware_due(false, false, false, false, true, false, false, 0.0, false, false, false, false)
+    assert pending_hardware_due(false, false, false, false, false, true, false, 0.0, false, false, false, false)
+    assert pending_hardware_due(false, false, false, false, false, false, true, 0.0, false, false, false, false)
+    assert pending_hardware_due(false, false, false, false, false, false, false, 0.01, false, false, false, false)
+    assert pending_hardware_due(false, false, false, false, false, false, false, 0.0, true, false, false, false)
+    assert pending_hardware_due(false, false, false, false, false, false, false, 0.0, false, true, false, false)
+    assert pending_hardware_due(false, false, false, false, false, false, false, 0.0, false, false, true, false)
+    assert pending_hardware_due(false, false, false, false, false, false, false, 0.0, false, false, false, true)
+    assert pending_hardware_due(true, false, false, false, false, false, false, 0.0, false, false, false, false)
+    // Tiny dim delta under threshold is not dirty.
+    assert !pending_hardware_due(false, false, false, false, false, false, false, 0.001, false, false, false, false)
+}
+
+test "DRM present failures back off on the recovery ladder with a capped delay" {
+    let step: artery.state.multigpu.RecoveryStep = .Healthy
+    let d_healthy = drm_present_retry_delay_ms(step)
+    assert d_healthy > 4u64
+
+    step = artery.state.multigpu.next_recovery_step(step)
+    assert step == .RetryAtomic
+    let d1 = drm_present_retry_delay_ms(step)
+    assert d1 > 4u64 && d1 > d_healthy
+
+    step = artery.state.multigpu.next_recovery_step(step)
+    assert step == .ReimportBuffers
+    let d2 = drm_present_retry_delay_ms(step)
+    assert d2 > d1
+
+    step = artery.state.multigpu.next_recovery_step(step)
+    assert step == .RebuildPipeline
+    let d3 = drm_present_retry_delay_ms(step)
+    assert d3 > d2
+
+    step = artery.state.multigpu.next_recovery_step(step)
+    assert step == .SoftReset
+    let d4 = drm_present_retry_delay_ms(step)
+    assert d4 > d3
+
+    step = artery.state.multigpu.next_recovery_step(step)
+    assert step == .Lost
+    let d5 = drm_present_retry_delay_ms(step)
+    assert d5 == DRM_PRESENT_BACKOFF_CAP_MS
+    assert d5 >= d4 && d5 <= 250u64 && d5 > 4u64
+
+    // Saturated ladder keeps the same capped delay forever.
+    step = artery.state.multigpu.next_recovery_step(step)
+    assert step == .Lost
+    assert drm_present_retry_delay_ms(step) == d5
 }
