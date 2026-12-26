@@ -216,6 +216,56 @@ pub fn build_vk_push(
     p
 }
 
+priv fn vk_scale_rect(rect: vein.desktop.Rect, dx: i32, dy: i32, sx: f32, sy: f32) -> vein.desktop.Rect {
+    let rw = rect.width.to_f32() * sx
+    let rh = rect.height.to_f32() * sy
+    let w = if rw > 0.0f32 { rw.round().to_i32() } else { 0i32 }
+    let h = if rh > 0.0f32 { rh.round().to_i32() } else { 0i32 }
+    vein.desktop.Rect.new(rect.x + dx, rect.y + dy, w, h)
+}
+
+priv fn vk_apply_clip(rect: vein.desktop.Rect, clip: Option<vein.desktop.Rect>) -> Option<vein.desktop.Rect> {
+    if rect.width <= 0i32 || rect.height <= 0i32 {
+        return .None
+    }
+    match clip {
+        .Some(c) => vein.desktop.Rect.intersection(rect, c),
+        .None => .Some(rect),
+    }
+}
+
+priv fn vk_nested_clip(
+    outer: Option<vein.desktop.Rect>,
+    crop: vein.desktop.Rect,
+    dx: i32,
+    dy: i32,
+) -> Option<vein.desktop.Rect> {
+    let shifted = vein.desktop.Rect.new(crop.x + dx, crop.y + dy, crop.width, crop.height)
+    match outer {
+        .None => .Some(shifted),
+        .Some(o) => .Some(vein.desktop.Rect.intersection(o, shifted) ?? vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32)),
+    }
+}
+
+// Remap normalized source rect after the destination rect was clipped so
+// texture content stays aligned (equivalent to a scissor on the original quad).
+priv fn vk_crop_uv(
+    dst: vein.desktop.Rect,
+    visible: vein.desktop.Rect,
+    src_x: f32,
+    src_y: f32,
+    src_w: f32,
+    src_h: f32,
+) -> (f32, f32, f32, f32) {
+    let dw = dst.width.to_f32()
+    let dh = dst.height.to_f32()
+    let u0 = if dw > 0.0f32 { (visible.x - dst.x).to_f32() / dw } else { 0.0f32 }
+    let v0 = if dh > 0.0f32 { (visible.y - dst.y).to_f32() / dh } else { 0.0f32 }
+    let u1 = if dw > 0.0f32 { ((visible.x - dst.x) + visible.width).to_f32() / dw } else { 1.0f32 }
+    let v1 = if dh > 0.0f32 { ((visible.y - dst.y) + visible.height).to_f32() / dh } else { 1.0f32 }
+    (src_x + u0 * src_w, src_y + v0 * src_h, (u1 - u0) * src_w, (v1 - v0) * src_h)
+}
+
 priv fn vk_draw_element(
     r: VulkanRenderer,
     target_id: u64,
@@ -223,59 +273,84 @@ priv fn vk_draw_element(
     elem: RenderElement,
     dx: i32,
     dy: i32,
+    sx: f32,
+    sy: f32,
+    radii_override: Option<CornerRadii>,
+    clip: Option<vein.desktop.Rect>,
 ) needs { VeinRenderSys } fails { RenderError } {
     match elem {
-        .Solid { rect, color, alpha, .. } => {
-            let shifted = vein.desktop.Rect.new(rect.x + dx, rect.y + dy, rect.width, rect.height)
-            let push = build_vk_push(shifted, ctx.width, ctx.height, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color, alpha, false, ctx.output_color, ctx.output_color, .Off)
-            if VeinRenderSys.vk_draw_solid(r.handle, push) != 0i32 {
-                fail RenderError.DrawFailed { msg: "vk_draw_solid failed" }
+        .Solid { rect, color, radii, alpha } => {
+            // VeinVkPush has no corner-radius slot (fixed 128-byte shader ABI);
+            // resolve the effective radii for parity with gles_draw_element.
+            let _rad = radii_override ?? radii
+            let shifted = vk_scale_rect(rect, dx, dy, sx, sy)
+            if vk_apply_clip(shifted, clip) is .Some(vis) {
+                let push = build_vk_push(vis, ctx.width, ctx.height, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color, alpha, false, ctx.output_color, ctx.output_color, .Off)
+                if VeinRenderSys.vk_draw_solid(r.handle, push) != 0i32 {
+                    fail RenderError.DrawFailed { msg: "vk_draw_solid failed" }
+                }
             }
         }
-        .Texture { tex, dst, src_x, src_y, src_w, src_h, alpha, opaque, color_desc, .. } => {
-            let shifted = vein.desktop.Rect.new(dst.x + dx, dst.y + dy, dst.width, dst.height)
-            let push = build_vk_push(shifted, ctx.width, ctx.height, src_x, src_y, src_w, src_h, Color4.rgb(1.0f32, 1.0f32, 1.0f32), alpha, opaque, color_desc, ctx.output_color, ctx.tonemap)
-            if VeinRenderSys.vk_draw_texture(r.handle, tex.raw, push) != 0i32 {
-                fail RenderError.DrawFailed { msg: "vk_draw_texture failed" }
+        .Texture { tex, dst, src_x, src_y, src_w, src_h, radii, alpha, opaque, color_desc, .. } => {
+            let _rad = radii_override ?? radii
+            let shifted = vk_scale_rect(dst, dx, dy, sx, sy)
+            if vk_apply_clip(shifted, clip) is .Some(vis) {
+                let (ux, uy, uw, uh) = vk_crop_uv(shifted, vis, src_x, src_y, src_w, src_h)
+                let push = build_vk_push(vis, ctx.width, ctx.height, ux, uy, uw, uh, Color4.rgb(1.0f32, 1.0f32, 1.0f32), alpha, opaque, color_desc, ctx.output_color, ctx.tonemap)
+                if VeinRenderSys.vk_draw_texture(r.handle, tex.raw, push) != 0i32 {
+                    fail RenderError.DrawFailed { msg: "vk_draw_texture failed" }
+                }
             }
         }
-        .Blur { rect, alpha, .. } => {
-            let rc = VeinRenderSys.vk_capture_and_blur(
-                r.handle,
-                target_id,
-                (rect.x + dx).to_f32(),
-                (rect.y + dy).to_f32(),
-                rect.width.to_f32(),
-                rect.height.to_f32(),
-                alpha,
-                ctx.width,
-                ctx.height,
-            )
-            if rc != 0i32 {
-                fail RenderError.DrawFailed { msg: "vk_capture_and_blur failed" }
+        .Blur { rect, radii, alpha, radius } => {
+            // vk_capture_and_blur has no radii/radius parameters in the shim.
+            let _rad = radii_override ?? radii
+            let _radius = radius
+            let shifted = vk_scale_rect(rect, dx, dy, sx, sy)
+            if vk_apply_clip(shifted, clip) is .Some(vis) {
+                let rc = VeinRenderSys.vk_capture_and_blur(
+                    r.handle,
+                    target_id,
+                    vis.x.to_f32(),
+                    vis.y.to_f32(),
+                    vis.width.to_f32(),
+                    vis.height.to_f32(),
+                    alpha,
+                    ctx.width,
+                    ctx.height,
+                )
+                if rc != 0i32 {
+                    fail RenderError.DrawFailed { msg: "vk_capture_and_blur failed" }
+                }
             }
         }
         .Memory { pixels, width, height, stride, fourcc, dst, alpha } => {
-            let tex = r.upload_shm(pixels.view_of(), width, height, stride, fourcc)?
-            let shifted = vein.desktop.Rect.new(dst.x + dx, dst.y + dy, dst.width, dst.height)
-            let push = build_vk_push(shifted, ctx.width, ctx.height, 0.0f32, 0.0f32, 1.0f32, 1.0f32, Color4.rgb(1.0f32, 1.0f32, 1.0f32), alpha, fourcc_is_opaque(fourcc), .Srgb, ctx.output_color, ctx.tonemap)
-            let rc = VeinRenderSys.vk_draw_texture(r.handle, tex.raw, push)
-            r.destroy_texture(tex)
-            if rc != 0i32 {
-                fail RenderError.DrawFailed { msg: "vk memory draw failed" }
+            let _rad = radii_override ?? CornerRadii.zero()
+            let shifted = vk_scale_rect(dst, dx, dy, sx, sy)
+            if vk_apply_clip(shifted, clip) is .Some(vis) {
+                let tex = r.upload_shm(pixels.view_of(), width, height, stride, fourcc)?
+                let (ux, uy, uw, uh) = vk_crop_uv(shifted, vis, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+                // Raw memory pixels pass through unchanged like the GLES path.
+                let push = build_vk_push(vis, ctx.width, ctx.height, ux, uy, uw, uh, Color4.rgb(1.0f32, 1.0f32, 1.0f32), alpha, fourcc_is_opaque(fourcc), ctx.output_color, ctx.output_color, .Off)
+                let rc = VeinRenderSys.vk_draw_texture(r.handle, tex.raw, push)
+                r.destroy_texture(tex)
+                if rc != 0i32 {
+                    fail RenderError.DrawFailed { msg: "vk memory draw failed" }
+                }
             }
         }
-        .Crop { inner, .. } => {
-            vk_draw_element(r, target_id, ctx, inner, dx, dy)?
+        .Crop { clip: crop, inner } => {
+            let next_clip = vk_nested_clip(clip, crop, dx, dy)
+            vk_draw_element(r, target_id, ctx, inner, dx, dy, sx, sy, radii_override, next_clip)?
         }
-        .Rounded { inner, .. } => {
-            vk_draw_element(r, target_id, ctx, inner, dx, dy)?
+        .Rounded { radii, inner } => {
+            vk_draw_element(r, target_id, ctx, inner, dx, dy, sx, sy, .Some(radii), clip)?
         }
-        .Rescale { inner, .. } => {
-            vk_draw_element(r, target_id, ctx, inner, dx, dy)?
+        .Rescale { scale_x, scale_y, inner } => {
+            vk_draw_element(r, target_id, ctx, inner, dx, dy, sx * scale_x, sy * scale_y, radii_override, clip)?
         }
         .Relocate { dx: ox, dy: oy, inner } => {
-            vk_draw_element(r, target_id, ctx, inner, dx + ox, dy + oy)?
+            vk_draw_element(r, target_id, ctx, inner, dx + ox, dy + oy, sx, sy, radii_override, clip)?
         }
     }
 }
@@ -286,7 +361,7 @@ pub fn VulkanRenderer.render_frame_fast(r: VulkanRenderer, target_id: u64, frame
         fail RenderError.DrawFailed { msg: "vk_begin_frame failed" }
     }
     for elem in frame.elements {
-        vk_draw_element(r, target_id, frame.ctx, elem, 0i32, 0i32)?
+        vk_draw_element(r, target_id, frame.ctx, elem, 0i32, 0i32, 1.0f32, 1.0f32, .None, .None)?
     }
     if VeinRenderSys.vk_end_frame_nosync(r.handle, target_id, -1i32) != 0i32 {
         fail RenderError.DrawFailed { msg: "vk_end_frame_nosync failed" }
@@ -310,7 +385,7 @@ pub fn VulkanRenderer.render_frame(r: VulkanRenderer, target_id: u64, frame: Out
         fail RenderError.DrawFailed { msg: "vk_begin_frame failed" }
     }
     for elem in frame.elements {
-        vk_draw_element(r, target_id, frame.ctx, elem, 0i32, 0i32)?
+        vk_draw_element(r, target_id, frame.ctx, elem, 0i32, 0i32, 1.0f32, 1.0f32, .None, .None)?
     }
     let sig_fd: i32 = -1i32
     if VeinRenderSys.vk_end_frame(r.handle, target_id, wait_sync_fd, mut sig_fd) != 0i32 {
