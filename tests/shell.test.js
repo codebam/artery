@@ -249,15 +249,7 @@ function buildDesktop() {
   for (const c of ['windows', 'empty', 'notifications', 'status-osd']) {
     const el = new El('div');
     el.className = `${c} module`;
-    /* The empty desktop's tutorial holds the keymap, which the shell fills in
-       from what the compositor sent. Nested as index.html nests it: the shell
-       finds it with querySelector under `.empty`, so a flat desktop here would
-       leave that code running against nothing. */
-    if (c === 'empty') {
-      const keys = new El('pre');
-      keys.className = 'keys';
-      el.append(keys);
-    } else if (c === 'status-osd') {
+    if (c === 'status-osd') {
       el.hidden = true;
       for (const childClass of ['status-osd-icon', 'status-osd-meter',
         'status-osd-value']) {
@@ -297,13 +289,9 @@ function buildDesktop() {
   barEnd.className = 'bar-end';
   const barRight = new El('div');
   barRight.className = 'bar-right';
-  for (const c of ['mode', 'tray', 'dnd', 'clock', 'cpu', 'memory', 'load',
+  for (const c of ['mode', 'tray', 'clock', 'cpu', 'memory', 'load',
     'disk', 'net']) {
-    /* The shipped dnd toggle is a `<button>` in index.html — the one bar
-       module that is — and `wireDndToggle` keys its keyboard handling off
-       that, so the stub has to build the same tag or the test would wire a
-       keydown handler onto a div the real page never shows. */
-    const child = new El(c === 'dnd' ? 'button' : 'div');
+    const child = new El('div');
     child.className = `${c} module`;
     barRight.append(child);
   }
@@ -675,9 +663,7 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      answer a test can state exactly: everything else it draws is text
      handed to it. */
   + ' notificationAgeForTest: notificationAge,'
-  + ' get notificationDndForTest() { return notificationDndManual; },'
   + ' batteryTimeRemainingForTest: typeof batteryTimeRemaining !== "undefined" ? batteryTimeRemaining : undefined,'
-  + ' get dndAnnouncerForTest() { return dndAnnouncerEl; },'
   /* The clock's text for a given moment and config, which is a pure function
      of the two and the one part of the bar a test can state exactly. */
   + ' statusOsdForTest: () => ({ timer: statusOsdTimer, output: statusOsdOutput }),'
@@ -729,9 +715,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      that widget reachable without a network: the fetch is stubbed nowhere and
      the line it composes is what the bar shows. */
   + ' weatherLineForTest: weatherLine,'
-  /* The keymap the compositor sent, which is the only thing the tutorial on
-     an empty desktop is drawn from. */
-  + ' keybindsForTest: () => keybinds,'
   /* Wallpaper extensions registered by a user script, and the registry and
      manifest that hold them. */
   + ' registerWallpaper: typeof registerWallpaper !== "undefined" ? registerWallpaper : undefined,'
@@ -1093,11 +1076,9 @@ if (sessionTest) {
     };
 
     /* A colliding restore over live windows is refused whole — tree,
-     * catalog, homes, output assignment, floating slots and the DND flag
-     * alike (the flag is applied only after both refusals; see below) — so
+     * catalog, homes, output assignment and floating slots alike — so
      * the layout assertions below are what "refused" means. */
     globalThis.__shell.views.clear();
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
     open(1201, 'foot');
     open(1202, 'firefox');
     const liveWs = ws(1201);
@@ -1160,52 +1141,33 @@ if (sessionTest) {
           && new RegExp(`\\b${openCount} windows?\\b`).test(line)));
     }
 
-    /* DND is applied only after both refusals: a refused restore must not
-     * toggle it as a side effect. (Before item 1 of this bundle it flipped
-     * first, so the colliding restore above — `notification_dnd: true` —
-     * turned DND on in the running session even though nothing landed.) */
-    globalThis.__shell.views.clear();
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-    open(1204, 'foot');
-    emit({ type: 'session.restore', state: JSON.stringify({
-      version: 1, notification_dnd: true, workspaces: {}, outputs: {}, floating: [] }) });
-    check('a restore refused over open windows does not flip DND',
-      globalThis.__shell.notificationDndForTest === false);
-    emit({ type: 'session.restore', state: '{"version":2,"notification_dnd":true,"workspaces":{}}' });
-    check('a wrong-version restore does not flip DND either',
-      globalThis.__shell.notificationDndForTest === false);
-    /* The other side: with no windows open the same flag still lands. */
-    globalThis.__shell.views.clear();
-    emit({ type: 'session.restore', state: JSON.stringify({
-      version: 1, notification_dnd: true, workspaces: {}, outputs: {}, floating: [] }) });
-    check('an accepted restore still applies its DND flag',
-      globalThis.__shell.notificationDndForTest === true);
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-
     /* Version and shape validation runs on the `JSON.parse` result directly:
      * standard last-wins for duplicate keys and numeric 1 for 1.0/1e0, while
      * non-objects, wrong versions and non-object `workspaces` are refused. */
     {
       const plant = (state) => {
         globalThis.__shell.views.clear();
-        emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+        globalThis.__shell.workspaces.delete(470);
+        globalThis.__shell.workspaceCatalog.delete(470);
         emit({ type: 'session.restore', state });
-        return globalThis.__shell.notificationDndForTest;
+        return treeLeaves(470) !== null;
       };
-      const withDnd = (fields) => JSON.stringify({ notification_dnd: true, ...fields });
+      const mark = '{"470":{"type":"leaf","app":"foot"}}';
+      const accepted = (version) => `{"version":${version},"workspaces":${mark}}`;
+      const withFields = (fields) => JSON.stringify(fields);
 
       check('a duplicate "version" key takes the last value (2 then 1 restores)',
-        plant('{"version":2,"version":1,"notification_dnd":true,"workspaces":{}}') === true);
+        plant(`{"version":2,"version":1,"workspaces":${mark}}`) === true);
       check('a duplicate "version" key takes the last value (1 then 2 refuses)',
-        plant('{"version":1,"version":2,"notification_dnd":true,"workspaces":{}}') === false);
-      plant('{"version":1,"notification_dnd":true,"workspaces":{},"workspaces":{"473":{"type":"leaf","app":"foot"}}}');
+        plant(`{"version":1,"version":2,"workspaces":${mark}}`) === false);
+      plant('{"version":1,"workspaces":{},"workspaces":{"473":{"type":"leaf","app":"foot"}}}');
       check('a duplicate "workspaces" key takes the last object',
         treeLeaves(473) !== null);
       globalThis.__shell.workspaces.delete(473);
 
       check('1.0 and 1e0 parse to integer version 1 and restore',
-        plant('{"version":1.0,"notification_dnd":true,"workspaces":{}}') === true
-          && plant('{"version":1e0,"notification_dnd":true,"workspaces":{}}') === true);
+        plant(accepted('1.0')) === true
+          && plant(accepted('1e0')) === true);
 
       check('non-object documents are refused',
         plant('null') === false
@@ -1213,21 +1175,20 @@ if (sessionTest) {
           && plant('42') === false
           && plant('"hi"') === false);
       check('missing or non-integer versions are refused',
-        plant(withDnd({ workspaces: {} })) === false
-          && plant(withDnd({ version: '1', workspaces: {} })) === false
-          && plant(withDnd({ version: 1.5, workspaces: {} })) === false
-          && plant(withDnd({ version: 0, workspaces: {} })) === false);
+        plant(withFields({ workspaces: {} })) === false
+          && plant(withFields({ version: '1', workspaces: {} })) === false
+          && plant(withFields({ version: 1.5, workspaces: {} })) === false
+          && plant(withFields({ version: 0, workspaces: {} })) === false);
       check('missing, array or primitive workspaces is refused',
-        plant(withDnd({ version: 1 })) === false
-          && plant(withDnd({ version: 1, workspaces: [] })) === false
-          && plant(withDnd({ version: 1, workspaces: null })) === false
-          && plant(withDnd({ version: 1, workspaces: 'x' })) === false);
+        plant(withFields({ version: 1 })) === false
+          && plant(withFields({ version: 1, workspaces: [] })) === false
+          && plant(withFields({ version: 1, workspaces: null })) === false
+          && plant(withFields({ version: 1, workspaces: 'x' })) === false);
       check('malformed JSON is refused without throwing',
         plant('{"version":1,"workspaces":') === false);
 
       /* Restore one real workspace tree cleanly, then drop it so the next
        * block's foot slots are the only ones available. */
-      emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
       globalThis.__shell.views.clear();
       emit({ type: 'session.restore',
         state: '{"version":1,"workspaces":{"476":{"type":"leaf","app":"foot"}}}' });
@@ -2501,74 +2462,15 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
 {
   const strip = () => globalThis.__shell.outputs.get('DP-1').notificationsEl;
 
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: [] });
-  emit({ type: 'notification.add', id: 5, app_name: 'test',
-    summary: 'quiet', body: '', urgency: 1, timeout: 0, actions: [] });
-  check('manual DND suppresses notification popups', strip().children.length === 0);
-  check('the manual DND command exposes its current state to the shell',
-    globalThis.__shell.notificationDndForTest === true);
-  const dndSession = globalThis.__shell.sessionForTest.serialise();
-  check('manual DND is written into the shell session',
-    dndSession.notification_dnd === true);
   emit({ type: 'notification.history', entries: [{ id: 5, app_name: 'test',
     summary: 'quiet', body: '', urgency: 1, timeout: 0, actions: [], at: 1 }] });
   emit({ type: 'shell.command', command: 'notifications', args: [] });
   const centreRows = globalThis.__shell.notificationCentreEl.children[0]
     ?.children[0]?.children ?? [];
-  check('a manually suppressed notification remains in history',
+  check('a notification in history is shown in the centre',
     centreRows.some((el) => el._classes.has('notification-centre-row')
       && el.children[1]?.textContent === 'quiet'));
   emit({ type: 'shell.command', command: 'notifications', args: [] });
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-  check('turning manual DND off does not replay an old popup', strip().children.length === 0);
-
-  /* A restore is refused outright over windows already open — the layout
-     part of it, anyway. The DND adoption goes through the same door: it is
-     part of the layout being restored, so a refused restore must not flip
-     it either way, and must not answer the compositor with a setter of its
-     own. Both directions are pinned below: refused while off leaves it off,
-     refused while on leaves it on.
-
-     The accepted half needs an empty `views` to get past the refusal, and
-     the session-mode cases' own shape — clear the map, restore, put the
-     windows back — is the one that keeps the live trees: a restore into an
-     empty session rebuilds the workspaces from the file, and this test
-     restores a file with no windows in it, so the real windows' records are
-     put back over the rebuilt (empty) trees and the trees swapped back in
-     after. */
-  const openViews = [...globalThis.__shell.views.entries()];
-  const openTrees = [...globalThis.__shell.workspaces.entries()];
-  const focusedBefore = globalThis.__shell.focusedIdForTest;
-
-  /* Off (the chord above turned it off), so a refused restore must leave it
-     off — the toggle the user set is not replaced by a file that never
-     landed, on the reload any more than in a running session. */
-  const beforeRefused = sent.length;
-  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
-  check('a restore refused over open windows does not flip DND on a reload',
-    globalThis.__shell.notificationDndForTest === false
-    && !sent.slice(beforeRefused).some((m) => m.type === 'config.notifications'));
-
-  /* On, through the one door an accepted restore opens: an empty session. */
-  globalThis.__shell.views.clear();
-  const beforeRestore = sent.length;
-  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
-  check('manual DND survives a shell reload',
-    globalThis.__shell.notificationDndForTest === true);
-  check('and adopting it at restore sends no setter back',
-    !sent.slice(beforeRestore).some((m) => m.type === 'config.notifications'));
-  for (const [id, view] of openViews) globalThis.__shell.views.set(id, view);
-  for (const [n, tree] of openTrees) globalThis.__shell.workspaces.set(n, tree);
-  if (focusedBefore != null) emit({ type: 'view.focused', id: focusedBefore });
-
-  /* And the other direction, now that it is on: a restore refused over open
-     windows cannot turn it back off either. */
-  const beforeRefusedOn = sent.length;
-  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
-  check('a restore refused over open windows does not flip DND either',
-    globalThis.__shell.notificationDndForTest === true
-    && !sent.slice(beforeRefusedOn).some((m) => m.type === 'config.notifications'));
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
 
   emit({ type: 'notification.add', id: 4, app_name: 'test',
     summary: 'already visible', body: '', urgency: 1, timeout: 0, actions: [] });
@@ -2653,163 +2555,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     summary: 'critical', body: '', urgency: 2, timeout: -1, actions: [] });
   check('a critical notification is kept', true);
   emit({ type: 'notification.close', id: 8 });
-}
-
-/* The bar's do-not-disturb switch, and the config key behind it.
- *
- * The chord existed before this; what these cases hold is the part that was
- * missing: a control on the bar that shows the state without being asked, a
- * `config` answer that survives a restart, and a change that is said in words
- * rather than only drawn. The suppression itself is checked above — what is
- * checked here is that both ways into it arrive at the same state, and that
- * neither the history nor the centre is any of a popup's business. */
-{
-  const out = () => globalThis.__shell.outputs.get('DP-1');
-  const toggle = () => out().modules.dnd;
-  const strip = () => out().notificationsEl;
-  const centreRows = () => globalThis.__shell.notificationCentreEl.children[0]
-    ?.children[0]?.children ?? [];
-
-  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
-    disk_free: 0, net_rx: 0, net_tx: 0 });
-
-  check('the bar carries a do-not-disturb toggle', !!toggle());
-  check('and draws it as off, named and unpressed',
-    toggle().attrs['aria-pressed'] === 'false'
-    && toggle().attrs['aria-label'] === 'Do not disturb, off');
-
-  const before = sent.length;
-  toggle().click();
-  check('clicking the bar toggle turns manual DND on',
-    globalThis.__shell.notificationDndForTest === true);
-  check('the drawn toggle says it is on',
-    toggle().attrs['aria-pressed'] === 'true'
-    && toggle().attrs['aria-label'] === 'Do not disturb, on'
-    && toggle()._classes.has('active'));
-
-  emit({ type: 'notification.add', id: 91, app_name: 'test',
-    summary: 'bar quiet', body: '', urgency: 1, timeout: 0, actions: [] });
-  check('a popup raised while the bar toggle is on is suppressed',
-    strip().children.length === 0);
-
-  check('the bar toggle writes the runtime config key that config.save persists',
-    sent.slice(before).some((m) => m.type === 'config.notifications'
-      && m.dnd === true));
-  check('and says the state out loud for a reader that is not on the button',
-    globalThis.__shell.dndAnnouncerForTest?.textContent === 'Do not disturb on');
-
-  emit({ type: 'notification.history', entries: [{ id: 91, app_name: 'test',
-    summary: 'bar quiet', body: '', urgency: 1, timeout: 0, actions: [], at: 1 }] });
-  emit({ type: 'shell.command', command: 'notifications', args: [] });
-  check('a suppressed notification is still kept in the centre',
-    centreRows().some((el) => el._classes.has('notification-centre-row')
-      && el.children[1]?.textContent === 'bar quiet'));
-  check('and the centre itself is intact', !globalThis.__shell.notificationCentreEl.hidden);
-  emit({ type: 'shell.command', command: 'notifications', args: [] });
-
-  /* The compositor's answer: a reload or the next start hands the same key
-     back. Adopting it is the state moving, not the shell deciding — so it must
-     not be echoed at the compositor as a setter, which on a reload would be a
-     message arriving from each page it just sent one to. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    notifications: { dnd: true } });
-  check('a config carrying the key turns the toggle on',
-    globalThis.__shell.notificationDndForTest === true
-    && toggle().attrs['aria-pressed'] === 'true');
-
-  const adopting = sent.length;
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    notifications: { dnd: false } });
-  check('a later config turns it off again',
-    globalThis.__shell.notificationDndForTest === false
-    && toggle().attrs['aria-pressed'] === 'false');
-  check('and adopting the compositor\'s own answer sends no setter back',
-    !sent.slice(adopting).some((m) => m.type === 'config.notifications'));
-
-  /* Absent is a compositor that does not know the key — an older one, or a
-     config file that never set it — and it must leave the session's answer
-     alone rather than silently turning the switch off. The session's answer
-     here is put there by the restore just below: taking it from a restore
-     rather than from the chord is the stricter setup, because a restore is
-     exactly what must not clobber a choice it was not asked about. A restore
-     over open windows is refused whole (above), so the map is cleared first
-     and the live records are put back over the rebuilt, windowless trees. */
-  const openViews2 = [...globalThis.__shell.views.entries()];
-  const openTrees2 = [...globalThis.__shell.workspaces.entries()];
-  const focusedBefore2 = globalThis.__shell.focusedIdForTest;
-  globalThis.__shell.views.clear();
-  globalThis.__shell.sessionForTest.restore(JSON.stringify({ version: 1,
-    notification_dnd: true, workspaces: {} }));
-  for (const [id, view] of openViews2) globalThis.__shell.views.set(id, view);
-  for (const [n, tree] of openTrees2) globalThis.__shell.workspaces.set(n, tree);
-  if (focusedBefore2 != null) emit({ type: 'view.focused', id: focusedBefore2 });
-  check('the accepted restore is what put the standing answer there',
-    globalThis.__shell.notificationDndForTest === true);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  check('a config without the key leaves the session\'s choice standing',
-    globalThis.__shell.notificationDndForTest === true);
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-  check('and the chord still turns it off', globalThis.__shell.notificationDndForTest === false);
-  check('the toggle is drawn off again', toggle().attrs['aria-pressed'] === 'false');
-
-  /* The `bar_items` override builds the toggle as a span and `updateDndToggle`
-     gives it `role="button"` and `tabindex="0"`, so a reader announces a button
-     and the keyboard can land on it — but a span has no native activation, so
-     without a key handler Enter and Space would do nothing while the shipped
-     `<button>` toggles. The span must answer the keys the way the button does. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['dnd', 'clock'] });
-  const spanToggle = () => out().modules.dnd;
-  check('a bar_items override draws the toggle as a span named a button',
-    spanToggle() !== undefined
-    && spanToggle().tagName === 'span'
-    && spanToggle().attrs.role === 'button'
-    && spanToggle().attrs.tabindex === '0');
-  const keyOn = (el, key, extra = {}) => {
-    let prevented = false;
-    (el.listeners.keydown ?? []).forEach((fn) =>
-      fn({ key, preventDefault: () => { prevented = true; },
-        stopPropagation() {}, ...extra }));
-    return prevented;
-  };
-  keyOn(spanToggle(), 'Enter');
-  check('Enter on the override span toggles DND on',
-    globalThis.__shell.notificationDndForTest === true);
-  keyOn(spanToggle(), ' ');
-  check('and Space on it toggles DND back off',
-    globalThis.__shell.notificationDndForTest === false);
-  keyOn(spanToggle(), 'x');
-  check('an unrelated key on the override span does nothing',
-    globalThis.__shell.notificationDndForTest === false);
-  keyOn(spanToggle(), 'Enter', { repeat: true });
-  check('and a held Enter (auto-repeat) does not toggle again',
-    globalThis.__shell.notificationDndForTest === false);
-
-  /* An element wired as the toggle can be standing for another module by
-     the next click: the override keeps its elements by position, so moving
-     `dnd` off this one and putting `net` (or `clock`) on it reuses the same
-     node — and `wireDndToggle`'s bound-once guard means the toggle handler
-     is still on it. Without the module gate, every click on the reused
-     element would toggle DND. */
-  const reused = spanToggle();
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['net', 'clock'] });
-  check('the reused element now stands for the network module',
-    out().modules.net === reused && reused._module === 'net');
-  reused.click();
-  check('clicking the reused element does not toggle DND',
-    globalThis.__shell.notificationDndForTest === false);
-  keyOn(reused, 'Enter');
-  check('and Enter on the reused element does not toggle DND either',
-    globalThis.__shell.notificationDndForTest === false);
-
-  /* Back to the shipped markup: its toggle is a real `<button>`, whose
-     activation the engine supplies, so it must not also carry a keydown
-     toggle — the keydown would toggle on the press and the engine's click
-     on the release, landing back where it started. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  check('the shipped toggle carries no keydown toggle of its own',
-    (toggle().listeners.keydown ?? []).length === 0);
 }
 
 /* The disk module draws the root filesystem's free space from `disk_free`. A
@@ -5328,53 +5073,6 @@ if (mode === 'scrolling') {
     global.clearTimeout = realClearTimeout;
   }
 
-  /* AI usage arrives independently of the two-second machine status sample.
-     Credentials never enter this page; only normalized windows and balances
-     do. */
-  emit({ type: 'config', layout: mode, bar_widgets: [
-    { type: 'ai', provider: 'claude' },
-    { type: 'ai', provider: 'openai' },
-    { type: 'ai', provider: 'openrouter' },
-  ] });
-  emit({ type: 'ai.usage', usage: [
-    { provider: 'claude', primary: 42.5, secondary: 18,
-      primary_seconds: 18000, secondary_seconds: 604800,
-      primary_reset: '2026-08-26T12:00:00Z' },
-    { provider: 'openai', primary: 30, primary_seconds: 604800 },
-    { provider: 'openrouter', remaining: 12.75 },
-  ] });
-  check('Claude usage shows both subscription windows',
-    wout.widgetsEls[0].textContent === 'Claude 5h 43% 7d 18%');
-  check('OpenAI uses the window duration reported by the account',
-    wout.widgetsEls[1].textContent === 'OpenAI 7d 30%');
-  check('OpenRouter shows credits left',
-    wout.widgetsEls[2].textContent === 'OpenRouter $12.75');
-  check('AI reset times stay in the tooltip rather than crowding the bar',
-    wout.widgetsEls[0].title.includes('5h resets'));
-  let aiBefore = sent.length;
-  wout.widgetsEls[1].listeners.click.forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-  check('clicking authenticated OpenAI does not replace its login',
-    !sent.slice(aiBefore).some((m) => m.type === 'ai.login'));
-  emit({ type: 'ai.usage', usage: [] });
-  check('unavailable passive providers collapse while OpenAI offers login',
-    wout.widgetsEls[0].textContent === '' &&
-    wout.widgetsEls[1].textContent === 'OpenAI sign in' &&
-    wout.widgetsEls[2].textContent === '');
-  aiBefore = sent.length;
-  wout.widgetsEls[1].listeners.click.forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-  check('clicking signed-out OpenAI starts OAuth',
-    sent.slice(aiBefore).some((m) => m.type === 'ai.login' && m.provider === 'openai'));
-  emit({ type: 'ai.auth', provider: 'openai', state: 'pending',
-    url: 'https://auth.openai.com/codex/device', code: 'ABCD-EFGH' });
-  check('device OAuth leaves its one-time code visible on the bar',
-    wout.widgetsEls[1].textContent === 'OpenAI ABCD-EFGH');
-  check('and opens the verification page only after a requested login',
-    sent.some((m) => m.type === 'shell.exec' &&
-      m.command.includes('https://auth.openai.com/codex/device')));
-  emit({ type: 'config', layout: mode });
-
   /* A mic widget mirrors the volume widget but aims at the default audio
      source. It reads the mic half of the sample, and muting must switch its
      glyph without hiding it — a muted node keeps its percentage. */
@@ -5614,18 +5312,6 @@ if (mode === 'scrolling') {
        not the state a warning is for, discharged or not. */
     power(4, 'charging', 600);
     check('a low battery that is charging warns about nothing',
-      cards().length === 0);
-
-    /* Under Do Not Disturb the warning is kept off screen, and lifting DND
-       does not replay it: the threshold was spent when it fired. */
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['on'] });
-    power(90, 'charging');
-    power(10, 'discharging', 1800);
-    check('Do Not Disturb keeps the low battery toast off screen',
-      cards().length === 0);
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-    power(9, 'discharging', 1740);
-    check('and lifting DND does not replay the spent warning',
       cards().length === 0);
 
     /* No battery at all forgets every threshold even while a threshold is
@@ -6090,54 +5776,6 @@ if (mode === 'scrolling') {
     wout.barItemsEls[0].textContent.includes('10B/s')
     && wout.barItemsEls[0].textContent.includes('20B/s'));
 
-  /* The keys on an empty desktop, drawn from what the compositor says is
-     really bound.
-     From the compositor and not from a table here, because the keymap is not
-     knowable from this side: a few chords exist only in one layout and a
-     config file may add or shadow any of them, so a list written in the shell
-     would be describing a keyboard nobody has — and would be wrong in exactly
-     the case someone is most likely to be reading it. */
-  {
-    const bindList = [
-      { chord: 'Mod4+Return', action: 'exec foot', description: 'open a terminal' },
-      { chord: 'Mod4+Shift+q', action: 'close' },
-      { chord: 'Mod4+bracketleft', action: 'shell canvas.pan left' },
-      { chord: 'h', action: 'shell layout.column.width', mode: 'resize' },
-    ];
-    emit({ type: 'config', layout: mode, binds: bindList });
-    check('the shell keeps the keymap it was sent',
-      globalThis.__shell.keybindsForTest().length === 4);
-
-    const keys = globalThis.__shell.outputs.get('DP-1')
-      .emptyEl.querySelector('.keys');
-    const rows = keys.children;
-    check('and draws one row per chord in the ordinary keymap',
-      rows.length === 3);
-    check('with the chord and what it does, both as a config file spells them',
-      rows[0].children[0].textContent === 'Mod4+Return'
-      && rows[0].children[1].textContent === 'open a terminal');
-    check('a binding with no description still shows its action',
-      rows[1].children[1].textContent === 'close');
-    check('a binding mode is left out: its keys are not live right now',
-      [...rows].every((row) =>
-        row.children[0].textContent !== 'h'));
-
-    /* Every Config after a layer-shell change carries the same keymap; an
-       unchanged list must not rebuild (and rebind) every tutorial row. */
-    const firstRow = rows[0];
-    emit({ type: 'config', layout: mode, binds: bindList });
-    check('an unchanged keymap reuses the tutorial rows',
-      keys.children.length === 3 && keys.children[0] === firstRow);
-
-    /* A compositor that sends no keymap leaves the two lines the markup ships
-       with, rather than emptying the box: a shell that cannot say what the
-       keys are should still say the two that start a terminal and a menu. */
-    const before = keys.children.length;
-    emit({ type: 'config', layout: mode });
-    check('and a config with no keymap changes nothing',
-      keys.children.length === before);
-  }
-
   /* The engine's own right-click menu, turned off.
      The shell is drawn by a browser and a browser offers back, reload, view
      source and save image on a right-click. On a desktop background that menu
@@ -6214,19 +5852,16 @@ if (mode === 'scrolling') {
 
   emit({ type: 'config', layout: mode });
 
-  /* The empty desktop's two parts, switched from the config file. */
+  /* The empty desktop's mark, switched from the config file. */
   const root = document.documentElement.classList;
-  emit({ type: 'config', layout: mode, logo: false, tutorial: false });
+  emit({ type: 'config', layout: mode, logo: false });
   check('logo: false hides the mark', root.contains('no-logo'));
-  check('tutorial: false hides the note', root.contains('no-tutorial'));
 
-  emit({ type: 'config', layout: mode, logo: true, tutorial: true });
-  check('turning them back on shows them again',
-    !root.contains('no-logo') && !root.contains('no-tutorial'));
+  emit({ type: 'config', layout: mode, logo: true });
+  check('turning it back on shows it again', !root.contains('no-logo'));
 
   emit({ type: 'config', layout: mode });
-  check('a config that says nothing leaves them on',
-    !root.contains('no-logo') && !root.contains('no-tutorial'));
+  check('a config that says nothing leaves it on', !root.contains('no-logo'));
 
   /* A terminal drawn behind the page.
    *
@@ -8453,34 +8088,8 @@ if (mode === 'scrolling') {
     empty.className = 'empty';
     check('the empty state lays out with flexbox',
       sheet.value(empty, 'display') === 'flex');
-
-    /* The keymap on a full config is fifty chords or more, which is taller
-       than the box it is drawn in. That box has been bounded since it was
-       written, and until now nothing could scroll it:
-
-       `.empty` is inert so a click on an empty desktop reaches the desktop,
-       and `pointer-events` is inherited -- so the wheel went through the list
-       to the page behind it. And a `columns: 2` box with a bounded height does
-       not scroll at all: it lays out a third column to the right, which with
-       `overflow-y` computing the other axis to `auto` put the rest of the
-       chords behind a horizontal scrollbar instead.
-
-       A wrapping flex row overflows downwards, which is what a bounded box
-       wants. Flex and not grid for the reason the sweep below exists: Servo
-       has no grid, and this is drawn by Servo. */
-    const keys = new El('pre');
-    keys.className = 'keys';
-    empty.append(keys);
-    check('the keymap wraps into rows rather than into columns',
-      sheet.value(keys, 'display') === 'flex'
-      && sheet.value(keys, 'flex-wrap') === 'wrap'
-      && sheet.value(keys, 'columns') === '');
-    check('and a keymap taller than its box scrolls',
-      sheet.value(keys, 'overflow-y') === 'auto'
-      && sheet.value(keys, 'max-height') !== '');
-    check('and takes the wheel, which the empty state around it does not',
-      sheet.value(keys, 'pointer-events') === 'auto'
-      && sheet.value(empty, 'pointer-events') === 'none');
+    check('the empty state is inert so clicks reach the desktop',
+      sheet.value(empty, 'pointer-events') === 'none');
 
     /* The focus ring.
      *
@@ -9831,12 +9440,11 @@ if (mode === 'scrolling') {
   const sh = globalThis.__shell;
   const strip = sh.outputs.get('DP-1').notificationsEl;
   emit({ type: 'shell.command', command: 'workspace.switch', args: ['390'] });
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
   emit({ type: 'screencast.active', active: false });
   /* A live popup from an earlier check would be rehomed rather than counted
      against this one; clear the strip through the real path first. */
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['on'] });
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+  emit({ type: 'screencast.active', active: true });
+  emit({ type: 'screencast.active', active: false });
   check('the popup strip is empty before the flood', strip.children.length === 0);
 
   const realTo = global.gsap.to;
@@ -10515,10 +10123,10 @@ emit({ type: 'view.removed', id: 4 });
     check('output.layout with no outputs list leaves the desktop alone',
       sh.outputs.size === outputsBefore && sh.outputs.has('DP-1'));
 
-    /* A usage report is a list of per-provider samples; a string is not one. */
-    const usage = quiet(() => emit({ type: 'ai.usage', usage: 'not-a-list' }));
+    /* Notification history entries are a list; a string is not one. */
+    const history = quiet(() => emit({ type: 'notification.history', entries: 'not-a-list' }));
     check('a known type with a wrong-typed member is dropped, not thrown',
-      usage.errors.length === 0);
+      history.errors.length === 0);
 
     /* A window id is an identity, so an object is not one: it must not become
        the focus, where every later layout would look it up and find nothing. */
