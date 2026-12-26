@@ -20,6 +20,7 @@
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1615,6 +1616,134 @@ int32_t artery_sys_write_file_exclusive(const char *path, const uint8_t *buf, si
     if (close(fd) != 0 && rc == 0) rc = -errno;
     if (rc != 0) (void)unlink(path);
     return rc;
+}
+
+/* Fill out_buf with cryptographically secure random bytes from getrandom(2),
+ * falling back to /dev/urandom when getrandom is unavailable or fails.
+ * Returns 0 only when every byte was filled, or -errno. */
+int32_t artery_sys_random_bytes(uint8_t *out_buf, size_t len) {
+    if (len == 0) return 0;
+    if (!out_buf) return -EINVAL;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = getrandom(out_buf + off, len - off, 0);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (off == len) return 0;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -errno;
+    while (off < len) {
+        ssize_t n = read(fd, out_buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        int err = n < 0 ? errno : EIO;
+        (void)close(fd);
+        return -err;
+    }
+    (void)close(fd);
+    return 0;
+}
+
+/* Atomically persist buf to path as a private 0600 file.
+ * Writes a same-directory temp file opened O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC
+ * mode 0600, fsyncs it, then rename(2)s over path. On any failure the temp file
+ * is unlinked and the pre-existing path (if any) is left untouched.
+ * Returns 0 on success or -errno. */
+int32_t artery_sys_write_private_file(const char *path, const uint8_t *buf, size_t len) {
+    if (!path || !path[0]) return -EINVAL;
+    if (!buf && len > 0) return -EINVAL;
+    size_t path_len = strlen(path);
+    if (path[path_len - 1u] == '/') return -EISDIR;
+    if (path_len + 48u >= PATH_MAX) return -ENAMETOOLONG;
+
+    char tmp[PATH_MAX];
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        uint8_t rnd[8];
+        int32_t rrc = artery_sys_random_bytes(rnd, sizeof(rnd));
+        if (rrc != 0) return rrc;
+        int n = snprintf(
+            tmp,
+            sizeof(tmp),
+            "%s.tmp-%ld-%02x%02x%02x%02x%02x%02x%02x%02x",
+            path,
+            (long)getpid(),
+            rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]
+        );
+        if (n < 0 || (size_t)n >= sizeof(tmp)) return -ENAMETOOLONG;
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return -errno;
+    }
+    if (fd < 0) return -EEXIST;
+
+    int err = 0;
+    if (fchmod(fd, 0600) != 0) {
+        err = errno;
+        goto fail;
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        err = n < 0 ? errno : EIO;
+        goto fail;
+    }
+    if (fsync(fd) != 0) {
+        err = errno;
+        goto fail;
+    }
+    {
+        int cerr = 0;
+        if (close(fd) != 0) cerr = errno;
+        fd = -1;
+        if (cerr != 0) {
+            err = cerr;
+            goto fail;
+        }
+    }
+    if (rename(tmp, path) != 0) {
+        err = errno;
+        (void)unlink(tmp);
+        return -err;
+    }
+    /* Best-effort parent directory fsync so the rename survives power loss. */
+    char dir[PATH_MAX];
+    const char *slash = strrchr(path, '/');
+    if (!slash) {
+        dir[0] = '.';
+        dir[1] = '\0';
+    } else if (slash == path) {
+        dir[0] = '/';
+        dir[1] = '\0';
+    } else {
+        size_t dlen = (size_t)(slash - path);
+        memcpy(dir, path, dlen);
+        dir[dlen] = '\0';
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        (void)close(dfd);
+    }
+    return 0;
+
+fail:
+    if (fd >= 0) (void)close(fd);
+    (void)unlink(tmp);
+    return -err;
 }
 
 void artery_sys_blit_surface_alpha(

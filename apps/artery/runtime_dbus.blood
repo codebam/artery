@@ -153,7 +153,6 @@ pub struct DbusRuntimeState {
     pub open_submenus: Map<str, Vec<i32>> = Map.new()
     pub mpris_players: Vec<artery.services.MprisPlayer> = []
     pub active_mpris_bus: str = ""
-    pub next_restore_seq: u64 = 1u64
     pub restore_entries: Vec<RestoreEntry> = []
     pub restore_dirty: bool = false
     pub cast_sessions: Map<str, CastSession> = Map.new()
@@ -759,13 +758,39 @@ priv fn write_state_json(rel_path: str, json: str) needs { std.sys.Env, std.sys.
         return
     }
     let bytes = std.bytes.of_str(json)
-    let _ = provide { std.mem.Arena } {
-        let cpath = try { std.ffi.CStr.from_str(full)? } catch { std.Malformed { .. } => return }
-        let _ = artery.sys.ArterySys.write_file(cpath, bytes.view_of(), bytes.len())
+    match artery.sys.write_private_file(full, bytes.view_of()) {
+        .Ok(()) => {}
+        .Err(rc) => artery.sys.log_err("portal state: failed to write $full (rc=$rc)")
     }
 }
 
-priv fn load_persisted_state(mut d: DbusRuntimeState) needs { std.sys.Env, std.sys.Fs } {
+priv fn contains_restore_token(entries: [RestoreEntry], token: str) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].token == token {
+            return true
+        }
+    }
+    false
+}
+
+/// Generate a fresh 128-bit CSPRNG restore token (`tok-<32 lowercase hex>`)
+/// that does not collide with any token in `a` or `b`. Never embeds counters,
+/// PIDs, or target names; returns .None if the kernel CSPRNG fails.
+priv fn fresh_restore_token(a: [RestoreEntry], b: [RestoreEntry]) -> Option<str> needs { artery.sys.ArterySys } {
+    let tries: u64 = 0u64
+    while tries < 16u64 {
+        if artery.sys.random_hex(16u64) is .Some(hex) {
+            let token = "tok-$hex"
+            if !contains_restore_token(a, token) && !contains_restore_token(b, token) {
+                return .Some(token)
+            }
+        }
+        tries += 1u64
+    }
+    .None
+}
+
+priv fn load_persisted_state(mut d: DbusRuntimeState) needs { std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
     let .Some(base) = state_home_dir() else { return }
     let sc_path = "$base/${artery.services.SHORTCUTS_STATE_REL_PATH}"
     if (try { std.sys.Fs.exists(sc_path)? } catch { std.sys.IoError { .. } => false }) {
@@ -779,11 +804,16 @@ priv fn load_persisted_state(mut d: DbusRuntimeState) needs { std.sys.Env, std.s
             let parsed = artery.services.parse_restore_tokens_json(raw)
             let rebuilt: Vec<RestoreEntry> = []
             for r in parsed {
-                let seq = d.next_restore_seq
-                d.next_restore_seq += 1u64
+                let token = match fresh_restore_token(rebuilt.view_of(), d.restore_entries.view_of()) {
+                    .Some(t) => t,
+                    .None => {
+                        artery.sys.log_err("portal screencast: CSPRNG restore token generation failed while loading persisted state")
+                        continue
+                    }
+                }
                 let _ = d.rd_portal.remember_source(r)
                 rebuilt.push(RestoreEntry {
-                    token: "tok-$seq-${r.source_type}-${r.target_name}",
+                    token,
                     app_id: r.app_id.clone(),
                     source_type: r.source_type,
                     target_name: r.target_name.clone(),
@@ -3425,6 +3455,23 @@ priv fn finish_screencast_start(
             return
         }
     }
+    let token = if cs.persist_mode != 0u32 {
+        if restored && !restored_token.is_empty() {
+            restored_token.clone()
+        } else {
+            let no_entries: Vec<RestoreEntry> = []
+            match fresh_restore_token(rt.dbus_state.restore_entries.view_of(), no_entries.view_of()) {
+                .Some(t) => t,
+                .None => {
+                    artery.sys.log_err("portal screencast: CSPRNG restore token generation failed")
+                    reply_portal_result_raw(dc, dest, serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+                    return
+                }
+            }
+        }
+    } else {
+        ""
+    }
     let pw_node = open_pw_stream_for_source(mut rt, sess_path, src, cs.cursor_mode)
     if pw_node == 0u32 {
         reply_portal_result_raw(dc, dest, serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
@@ -3442,13 +3489,6 @@ priv fn finish_screencast_start(
     push_dict_u32(mut results, "persist_mode", cs.persist_mode)
 
     if cs.persist_mode != 0u32 {
-        let token = if restored && !restored_token.is_empty() {
-            restored_token.clone()
-        } else {
-            let seq = rt.dbus_state.next_restore_seq
-            rt.dbus_state.next_restore_seq += 1u64
-            "tok-$seq-${artery.sys.ArterySys.getpid()}-${src.source_type}-${src.target_name}"
-        }
         let keep_all: Vec<RestoreEntry> = []
         for i in 0..rt.dbus_state.restore_entries.len() {
             if rt.dbus_state.restore_entries[i].app_id != cs.app_id {
@@ -7498,5 +7538,64 @@ test "system bus logind NameOwnerChanged checks dbus sender and refreshes inhibi
         d.power_state.inhibitor_fd = 42i32
         assert !apply_logind_name_owner(mut d, "org.freedesktop.DBus", s4.buf.view_of().to_vec())
         assert d.power_state.inhibitor_fd == 42i32
+    }
+}
+
+test "screencast restore tokens use 128-bit CSPRNG hex and avoid collisions" {
+    provide { artery.sys.ArterySys } {
+        let existing: Vec<RestoreEntry> = [RestoreEntry {
+            token: "tok-00000000000000000000000000000000",
+            app_id: "org.test.App",
+            source_type: 1u32,
+            target_name: "DP-1",
+            width: 1920u32,
+            height: 1080u32,
+        }]
+        let empty: Vec<RestoreEntry> = []
+        let seen: Vec<str> = []
+        for _ in 0..64u64 {
+            let tok = fresh_restore_token(existing.view_of(), empty.view_of()) ?? ""
+            assert tok.len() == 36u64
+            assert tok.starts_with("tok-")
+            let hex = tok[4u64..]
+            assert hex.len() == 32u64
+            for j in 0..hex.len() {
+                let b = hex.byte(j)
+                assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            }
+            assert tok != existing[0].token
+            let dup = false
+            for k in 0..seen.len() {
+                if seen[k] == tok {
+                    dup = true
+                }
+            }
+            assert !dup
+            seen.push(move tok)
+        }
+    }
+}
+
+test "write_private_file atomically replaces private state without corruption" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let pid = artery.sys.ArterySys.getpid()
+        let dir = "/tmp/artery-state-test-$pid"
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        assert made
+        let path = "$dir/screencast-restore.json"
+        let first = std.bytes.of_str("{\"entries\":[{\"app_id\":\"org.test.App\"}]}")
+        assert artery.sys.write_private_file(path, first.view_of()) is .Ok(())
+        assert read_text_opt(path) is .Some("{\"entries\":[{\"app_id\":\"org.test.App\"}]}")
+
+        let second = std.bytes.of_str("{\"entries\":[]}")
+        assert artery.sys.write_private_file(path, second.view_of()) is .Ok(())
+        assert read_text_opt(path) is .Some("{\"entries\":[]}")
+
+        // Bad parent path fails without disturbing the previously written file.
+        assert artery.sys.write_private_file("$dir/missing/state.json", second.view_of()) is .Err(_)
+        assert read_text_opt(path) is .Some("{\"entries\":[]}")
+
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
