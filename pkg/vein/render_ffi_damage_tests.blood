@@ -224,13 +224,16 @@ test "damage tracker age zero full rect clipping and transitive merge" {
     assert mt.pending.len() == 1u64
     assert mt.pending[0] == desktop.Rect.new(10i32, 10i32, 40i32, 40i32)
 
-    // Disjoint damage stays separate; edge-touching rects do not overlap.
+    // Disjoint damage stays separate; edge-touching rects merge across the edge.
     mt.add_damage(desktop.Rect.new(100i32, 100i32, 10i32, 10i32))
     assert mt.pending.len() == 2u64
     mt.add_damage(desktop.Rect.new(110i32, 100i32, 10i32, 10i32))
+    assert mt.pending.len() == 2u64
+    assert mt.pending[1] == desktop.Rect.new(100i32, 100i32, 20i32, 10i32)
+    // A rect separated by a gap remains a distinct pending entry.
+    mt.add_damage(desktop.Rect.new(130i32, 100i32, 10i32, 10i32))
     assert mt.pending.len() == 3u64
-    assert mt.pending[1] == desktop.Rect.new(100i32, 100i32, 10i32, 10i32)
-    assert mt.pending[2] == desktop.Rect.new(110i32, 100i32, 10i32, 10i32)
+    assert mt.pending[2] == desktop.Rect.new(130i32, 100i32, 10i32, 10i32)
 }
 
 test "damage tracker history rollover and age lookback" {
@@ -259,10 +262,11 @@ test "damage tracker history rollover and age lookback" {
     let c2 = dt.commit_frame()
     assert c2.len() == 1u64
     assert c2[0].x == 50i32
-    // max_age == 2 rolls over: the oldest (full) frame is evicted.
+    // max_age == 2 rolls over: the oldest (full) frame is evicted. Ring
+    // storage keeps `head` pointing at the oldest retained frame.
     assert dt.history.len() == 2u64
-    assert dt.history[0][0].x == 1i32
-    assert dt.history[1][0].x == 50i32
+    assert dt.history[dt.head][0].x == 1i32
+    assert dt.history[(dt.head + 1u64) % dt.history.len()][0].x == 50i32
 
     dt.add_damage(desktop.Rect.new(100i32, 100i32, 10i32, 10i32))
     let d1 = dt.damage_for_age(1u64)
@@ -329,7 +333,7 @@ test "mock renderer nested crop rescale rounded relocate and alpha" {
             },
         },
     })
-    // Rounded overrides the inner radii and multiplies alpha into pixel alpha.
+    // Rounded overrides the inner radii and src-over blends the translucent solid.
     frame.push(render.RenderElement.Rounded {
         radii: r1,
         inner: render.RenderElement.Solid {
@@ -339,7 +343,7 @@ test "mock renderer nested crop rescale rounded relocate and alpha" {
             alpha: 0.5f32,
         },
     })
-    // Relocate shifts, Rescale is record-only, and the outer Rounded radius wins.
+    // Relocate shifts, Rescale scales emitted rect geometry, and the outer Rounded radius wins.
     frame.push(render.RenderElement.Crop {
         clip: desktop.Rect.new(1i32, 1i32, 10i32, 10i32),
         inner: render.RenderElement.Relocate {
@@ -407,16 +411,17 @@ test "mock renderer nested crop rescale rounded relocate and alpha" {
         .Solid => {}
         _ => assert false,
     }
-    assert m.ops[6].rect == desktop.Rect.new(7i32, 9i32, 4i32, 5i32)
+    assert m.ops[6].rect == desktop.Rect.new(7i32, 9i32, 8i32, 3i32)
     assert ff_radii_eq(m.ops[6].radii, r2)
     assert m.ops[6].alpha == 0.75f32
 
-    // Solid alpha 0.5 * layer alpha 0.5 -> 0.25 * 255 + 0.5 -> 64.
+    // Solid alpha 0.5 * layer alpha 0.5 -> 0.25 over opaque black clear:
+    // src-over keeps dst alpha at 1 and blends channel to 0.25 * 255 = 64.
     let (pr, pg, pb, pa) = m.read_pixel(0i32, 0i32)
-    assert pr == 255u8 && pg == 0u8 && pb == 0u8 && pa == 64u8
-    // Relocated/rescaled green solid at (7,9,4,5), alpha 0.75 -> 191.
+    assert pr == 64u8 && pg == 0u8 && pb == 0u8 && pa == 255u8
+    // Relocated/rescaled green solid at (7,9,8,3), alpha 0.75 over black -> 191.
     let (gr, gg, gb, ga) = m.read_pixel(8i32, 10i32)
-    assert gr == 0u8 && gg == 255u8 && gb == 0u8 && ga == 191u8
+    assert gr == 0u8 && gg == 191u8 && gb == 0u8 && ga == 255u8
 }
 
 test "mock renderer NaN and out-of-range color bounds and bounds read" {
@@ -426,20 +431,31 @@ test "mock renderer NaN and out-of-range color bounds and bounds read" {
     let frame = render.OutputFrame.new(2u64, ctx)
     frame.push(render.RenderElement.Solid {
         rect: desktop.Rect.new(1i32, 1i32, 2i32, 2i32),
-        color: render.Color4.rgba(std.f32.NAN, -0.5f32, 2.0f32, std.f32.NAN),
+        color: render.Color4.rgba(std.f32.NAN, -0.5f32, 2.0f32, 1.0f32),
+        radii: render.CornerRadii.zero(),
+        alpha: 1.0f32,
+    })
+    // A NaN alpha channel is a fully transparent source: dst stays untouched.
+    frame.push(render.RenderElement.Solid {
+        rect: desktop.Rect.new(4i32, 4i32, 2i32, 2i32),
+        color: render.Color4.rgba(1.0f32, 1.0f32, 1.0f32, std.f32.NAN),
         radii: render.CornerRadii.zero(),
         alpha: 1.0f32,
     })
     m.render_frame(frame)
 
-    // NaN channels quantize to zero; out-of-range channels clamp to 0 / 255.
+    // NaN RGB channels quantize to zero; out-of-range channels clamp to 0 / 255.
     let (r, g, b, a) = m.read_pixel(1i32, 1i32)
     assert r == 0u8
     assert g == 0u8
     assert b == 255u8
-    assert a == 0u8
+    assert a == 255u8
 
-    // Pixels outside the solid keep the clear color.
+    // NaN alpha leaves the opaque clear color showing through.
+    let (nr, ng, nb, na) = m.read_pixel(4i32, 4i32)
+    assert nr == 0u8 && ng == 0u8 && nb == 0u8 && na == 255u8
+
+    // Pixels outside the solids keep the clear color.
     let (cr, cg, cb, ca) = m.read_pixel(0i32, 0i32)
     assert cr == 0u8 && cg == 0u8 && cb == 0u8 && ca == 255u8
 
