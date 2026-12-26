@@ -250,10 +250,46 @@ pub struct XdgShellState {
     pub pending_tag_changes: Vec<PendingTagChange>
     pub pending_bells: Vec<u64>
     pub pending_popup_grabs: Vec<u64>
+    pub last_error_obj_id: u64 = 0u64
+    pub last_error_code: u32 = 0u32
+    pub last_error_count: u32 = 0u32
 }
 
 pub fn XdgShellState.new() -> XdgShellState {
     std.Default.default()
+}
+
+priv fn XdgShellState.post_protocol_error(
+    mut s: XdgShellState,
+    obj_id: u64,
+    code: u32,
+    msg: str,
+) needs { vein.VeinSys } {
+    s.last_error_obj_id = obj_id
+    s.last_error_code = code
+    s.last_error_count += 1u32
+    vein.wl.post_error(obj_id, code, msg)
+}
+
+priv fn XdgShellState.surface_belongs_to_client(s: XdgShellState, surf_id: u64, client_id: u64) -> bool needs { vein.VeinSys } {
+    if surf_id == 0u64 || client_id == 0u64 {
+        return false
+    }
+    let live_cid = vein.VeinSys.wl_obj_client(surf_id)
+    if live_cid != 0u64 {
+        return live_cid == client_id
+    }
+    for sf in s.surfaces {
+        if sf.surface_id == surf_id {
+            return sf.client_id == client_id
+        }
+    }
+    for tl in s.toplevels {
+        if tl.surface_id == surf_id {
+            return tl.client_id == client_id
+        }
+    }
+    false
 }
 
 priv fn push_u32_ring(mut ring: Vec<u32>, val: u32, max_len: u64) {
@@ -2076,7 +2112,7 @@ pub fn XdgShellState.handle_event(
             }
             for d in s.dialogs {
                 if d.toplevel_obj_id == tl_obj {
-                    vein.wl.post_error(
+                    s.post_protocol_error(
                         r.obj_id,
                         vein.proto.ENUM_XDG_WM_DIALOG_V1_ERROR_ALREADY_USED,
                         "xdg_dialog_v1 already created for toplevel",
@@ -2174,12 +2210,17 @@ pub fn XdgShellState.handle_event(
                 }
             } else { false }
             if !tl_found || tl_client != r.client_id {
+                s.post_protocol_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ORPHANED,
+                    "toplevel decoration requested for a missing, orphaned, or foreign toplevel",
+                )
                 return true
             }
             for d in s.decorations {
                 if d.toplevel_obj_id == tl_obj {
-                    vein.wl.post_error(
-                        r.new_obj_id,
+                    s.post_protocol_error(
+                        r.obj_id,
                         vein.proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ALREADY_CONSTRUCTED,
                         "toplevel already has a decoration object",
                     )
@@ -2626,6 +2667,14 @@ pub fn XdgShellState.handle_event(
             if s.icons[ii].client_id != r.client_id {
                 return true
             }
+            if s.icons[ii].buffers.is_empty() || s.icons[ii].buffer_count == 0u32 {
+                s.post_protocol_error(
+                    icon_id,
+                    vein.proto.ENUM_XDG_TOPLEVEL_ICON_V1_ERROR_NO_BUFFER,
+                    "toplevel icon has no buffer",
+                )
+                return true
+            }
             s.icons[ii].immutable = true
             let icon_name = s.icons[ii].name.clone()
             let first_buf = if !s.icons[ii].buffers.is_empty() {
@@ -2645,13 +2694,16 @@ pub fn XdgShellState.handle_event(
     if r.iface_idx == vein.proto.IFACE_XDG_TOPLEVEL_ICON_V1 {
         for i in 0..s.icons.len() {
             if s.icons[i].obj_id == r.obj_id {
+                if s.icons[i].client_id != r.client_id {
+                    return true
+                }
                 if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_ICON_V1_DESTROY {
                     s.icons.retain { ic => ic.obj_id != r.obj_id }
                     vein.wl.destroy_resource(r.obj_id)
                     return true
                 }
                 if s.icons[i].immutable {
-                    vein.wl.post_error(
+                    s.post_protocol_error(
                         r.obj_id,
                         vein.proto.ENUM_XDG_TOPLEVEL_ICON_V1_ERROR_IMMUTABLE,
                         "toplevel icon is immutable",
@@ -2663,9 +2715,10 @@ pub fn XdgShellState.handle_event(
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_ICON_V1_ADD_BUFFER {
                     let buf_obj = r.args[0].obj_id
                     let scale = r.args[1].i
+                    let buf_client = vein.VeinSys.wl_obj_client(buf_obj)
                     let sz = vein.VeinSys.wl_shm_buffer_size(buf_obj)
-                    if sz == 0u32 || scale <= 0i32 {
-                        vein.wl.post_error(
+                    if (buf_client != 0u64 && buf_client != r.client_id) || sz == 0u32 || scale <= 0i32 {
+                        s.post_protocol_error(
                             r.obj_id,
                             vein.proto.ENUM_XDG_TOPLEVEL_ICON_V1_ERROR_INVALID_BUFFER,
                             "invalid shm icon buffer",
@@ -2690,6 +2743,9 @@ pub fn XdgShellState.handle_event(
             let tag = ev.arg_str(1u64)
             for i in 0..s.toplevels.len() {
                 if s.toplevels[i].obj_id == tl_id {
+                    if s.toplevels[i].client_id != r.client_id {
+                        return true
+                    }
                     s.toplevels[i].tag = tag.clone()
                     s.toplevels[i].tag_dirty = true
                     let wid = s.toplevels[i].window_id
@@ -2712,6 +2768,9 @@ pub fn XdgShellState.handle_event(
             let desc = ev.arg_str(1u64)
             for i in 0..s.toplevels.len() {
                 if s.toplevels[i].obj_id == tl_id {
+                    if s.toplevels[i].client_id != r.client_id {
+                        return true
+                    }
                     s.toplevels[i].description = desc.clone()
                     s.toplevels[i].tag_dirty = true
                     let wid = s.toplevels[i].window_id
@@ -2738,6 +2797,14 @@ pub fn XdgShellState.handle_event(
     if r.iface_idx == vein.proto.IFACE_XDG_SYSTEM_BELL_V1 {
         if r.opcode == vein.proto.REQ_XDG_SYSTEM_BELL_V1_RING {
             let surf_id = r.args[0].obj_id
+            if surf_id != 0u64 && !s.surface_belongs_to_client(surf_id, r.client_id) {
+                s.post_protocol_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "system bell surface is not owned by this client",
+                )
+                return true
+            }
             s.bell_count += 1u64
             s.last_bell_surface = surf_id
             s.pending_bells.push(surf_id)
@@ -3103,5 +3170,305 @@ test "xdg_toplevel min and max size reject min greater than max" {
             }
         }
         assert found_win
+    }
+}
+
+priv fn xdg_sec_str_req(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    tl_obj: u64,
+    s: str,
+) -> vein.wl.WlEvent {
+    let payload: Vec<u8> = []
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a_str = vein.wl.RawArg.empty()
+    a_str.kind = vein.wl.ARG_STR
+    a_str.offset = off
+    a_str.len = payload.len().to_u32() - off
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.arg_count = 2u32
+    raw.args[0] = vein.wl.RawArg.obj(tl_obj)
+    raw.args[1] = a_str
+    vein.wl.WlEvent { raw, payload }
+}
+
+test "xdg_decoration decoration error target is manager for ALREADY_CONSTRUCTED and ORPHANED" {
+    provide { vein.VeinSys } {
+        let xdg = XdgShellState.new()
+        let space = vein.desktop.Space.new()
+        xdg_tl_spawn(mut xdg, mut space, 1u64, 10u64, 100u64, 200u64, 300u64)
+        xdg_tl_spawn(mut xdg, mut space, 2u64, 20u64, 110u64, 210u64, 310u64)
+
+        // Unknown toplevel -> ORPHANED on r.obj_id (manager), never new_obj_id.
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 1000u64, vein.proto.IFACE_ZXDG_DECORATION_MANAGER_V1, vein.proto.REQ_ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, 1001u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(9999u64)]),
+            mut space,
+        )
+        assert xdg.decorations.is_empty()
+        assert xdg.last_error_code == vein.proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ORPHANED
+        assert xdg.last_error_obj_id == 1000u64
+
+        // Foreign toplevel -> ORPHANED on manager, no decoration created.
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 1000u64, vein.proto.IFACE_ZXDG_DECORATION_MANAGER_V1, vein.proto.REQ_ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, 1001u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(310u64)]),
+            mut space,
+        )
+        assert xdg.decorations.is_empty()
+        assert xdg.last_error_code == vein.proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ORPHANED
+        assert xdg.last_error_obj_id == 1000u64
+
+        // Valid creation, then duplicate -> ALREADY_CONSTRUCTED on manager (r.obj_id).
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 1000u64, vein.proto.IFACE_ZXDG_DECORATION_MANAGER_V1, vein.proto.REQ_ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, 1001u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(300u64)]),
+            mut space,
+        )
+        assert xdg.decorations.len() == 1u64
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 1000u64, vein.proto.IFACE_ZXDG_DECORATION_MANAGER_V1, vein.proto.REQ_ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, 1002u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(300u64)]),
+            mut space,
+        )
+        assert xdg.decorations.len() == 1u64
+        assert xdg.last_error_code == vein.proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ALREADY_CONSTRUCTED
+        assert xdg.last_error_obj_id == 1000u64
+
+        // Destroy toplevel then request decoration -> ORPHANED on manager.
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 300u64, vein.proto.IFACE_XDG_TOPLEVEL, vein.proto.REQ_XDG_TOPLEVEL_DESTROY, 0u64, []),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 1000u64, vein.proto.IFACE_ZXDG_DECORATION_MANAGER_V1, vein.proto.REQ_ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, 1003u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(300u64)]),
+            mut space,
+        )
+        assert xdg.last_error_code == vein.proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ORPHANED
+        assert xdg.last_error_obj_id == 1000u64
+    }
+}
+
+test "xdg extension client_id ownership and icon NO_BUFFER rejection" {
+    provide { vein.VeinSys } {
+        let xdg = XdgShellState.new()
+        let space = vein.desktop.Space.new()
+        xdg_tl_spawn(mut xdg, mut space, 1u64, 10u64, 100u64, 200u64, 300u64)
+        xdg_tl_spawn(mut xdg, mut space, 2u64, 20u64, 110u64, 210u64, 310u64)
+
+        // Dialog: foreign toplevel rejected, owner succeeds.
+        let _ = xdg.handle_event(
+            xdg_tl_req(2u64, 400u64, vein.proto.IFACE_XDG_WM_DIALOG_V1, vein.proto.REQ_XDG_WM_DIALOG_V1_GET_XDG_DIALOG, 401u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(300u64)]),
+            mut space,
+        )
+        assert xdg.dialogs.is_empty()
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 400u64, vein.proto.IFACE_XDG_WM_DIALOG_V1, vein.proto.REQ_XDG_WM_DIALOG_V1_GET_XDG_DIALOG, 402u64, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(300u64)]),
+            mut space,
+        )
+        assert xdg.dialogs.len() == 1u64
+
+        // Icons 901 (client 1) and 921 (client 2).
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 900u64, vein.proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1, vein.proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_CREATE_ICON, 901u64, []),
+            mut space,
+        )
+        let _ = xdg.handle_event(
+            xdg_tl_req(2u64, 920u64, vein.proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1, vein.proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_CREATE_ICON, 921u64, []),
+            mut space,
+        )
+
+        // Cross-client SET_ICON rejected (both foreign toplevel and foreign icon).
+        let _ = xdg.handle_event(
+            xdg_tl_req(2u64, 920u64, vein.proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1, vein.proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_SET_ICON, 0u64, [vein.wl.RawArg.obj(300u64), vein.wl.RawArg.obj(921u64)]),
+            mut space,
+        )
+        assert !xdg.icons[1].immutable
+        assert !xdg.toplevels[0].pending_icon_dirty
+        let _ = xdg.handle_event(
+            xdg_tl_req(2u64, 920u64, vein.proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1, vein.proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_SET_ICON, 0u64, [vein.wl.RawArg.obj(310u64), vein.wl.RawArg.obj(901u64)]),
+            mut space,
+        )
+        assert !xdg.icons[0].immutable
+        assert !xdg.toplevels[1].pending_icon_dirty
+
+        // Empty-buffer icon rejected with NO_BUFFER on the icon object, no state mutation.
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 900u64, vein.proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1, vein.proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_SET_ICON, 0u64, [vein.wl.RawArg.obj(300u64), vein.wl.RawArg.obj(901u64)]),
+            mut space,
+        )
+        assert xdg.last_error_code == vein.proto.ENUM_XDG_TOPLEVEL_ICON_V1_ERROR_NO_BUFFER
+        assert xdg.last_error_obj_id == 901u64
+        assert !xdg.icons[0].immutable
+        assert !xdg.toplevels[0].pending_icon_dirty
+
+        // Cross-client ADD_BUFFER on client 1's icon rejected by client 2.
+        let _ = xdg.handle_event(
+            xdg_tl_req(2u64, 901u64, vein.proto.IFACE_XDG_TOPLEVEL_ICON_V1, vein.proto.REQ_XDG_TOPLEVEL_ICON_V1_ADD_BUFFER, 0u64, [vein.wl.RawArg.obj(7777u64), vein.wl.RawArg.int(1i32)]),
+            mut space,
+        )
+        assert xdg.icons[0].buffer_count == 0u32
+
+        // Valid icon with a buffer succeeds for owner.
+        xdg.icons[0].buffers.push(IconBufferRecord { buffer_obj_id: 555u64, scale: 1i32 })
+        xdg.icons[0].buffer_count = 1u32
+        let errs = xdg.last_error_count
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 900u64, vein.proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1, vein.proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_SET_ICON, 0u64, [vein.wl.RawArg.obj(300u64), vein.wl.RawArg.obj(901u64)]),
+            mut space,
+        )
+        assert xdg.last_error_count == errs
+        assert xdg.icons[0].immutable
+        assert xdg.toplevels[0].pending_icon_dirty
+
+        // Cross-client tag/description rejected; same-client tag accepted.
+        let _ = xdg.handle_event(
+            xdg_sec_str_req(2u64, 950u64, vein.proto.IFACE_XDG_TOPLEVEL_TAG_MANAGER_V1, vein.proto.REQ_XDG_TOPLEVEL_TAG_MANAGER_V1_SET_TOPLEVEL_TAG, 300u64, "evil"),
+            mut space,
+        )
+        assert xdg.toplevels[0].tag == ""
+        assert xdg.pending_tag_changes.is_empty()
+        let _ = xdg.handle_event(
+            xdg_sec_str_req(2u64, 950u64, vein.proto.IFACE_XDG_TOPLEVEL_TAG_MANAGER_V1, vein.proto.REQ_XDG_TOPLEVEL_TAG_MANAGER_V1_SET_TOPLEVEL_DESCRIPTION, 300u64, "evil desc"),
+            mut space,
+        )
+        assert xdg.toplevels[0].description == ""
+        assert xdg.pending_tag_changes.is_empty()
+        let _ = xdg.handle_event(
+            xdg_sec_str_req(1u64, 950u64, vein.proto.IFACE_XDG_TOPLEVEL_TAG_MANAGER_V1, vein.proto.REQ_XDG_TOPLEVEL_TAG_MANAGER_V1_SET_TOPLEVEL_TAG, 300u64, "scratchpad"),
+            mut space,
+        )
+        assert xdg.toplevels[0].tag == "scratchpad"
+        assert xdg.pending_tag_changes.len() == 1u64
+
+        // Cross-client bell rejected; NULL and owner bell accepted; pending_bells bounded.
+        let _ = xdg.handle_event(
+            xdg_tl_req(2u64, 960u64, vein.proto.IFACE_XDG_SYSTEM_BELL_V1, vein.proto.REQ_XDG_SYSTEM_BELL_V1_RING, 0u64, [vein.wl.RawArg.obj(100u64)]),
+            mut space,
+        )
+        assert xdg.bell_count == 0u64
+        assert xdg.pending_bells.is_empty()
+        let _ = xdg.handle_event(
+            xdg_tl_req(2u64, 960u64, vein.proto.IFACE_XDG_SYSTEM_BELL_V1, vein.proto.REQ_XDG_SYSTEM_BELL_V1_RING, 0u64, [vein.wl.RawArg.obj(0u64)]),
+            mut space,
+        )
+        assert xdg.bell_count == 1u64
+        for i in 0..(MAX_PENDING_EVENTS + 20u64) {
+            let _ = xdg.handle_event(
+                xdg_tl_req(1u64, 960u64, vein.proto.IFACE_XDG_SYSTEM_BELL_V1, vein.proto.REQ_XDG_SYSTEM_BELL_V1_RING, 0u64, [vein.wl.RawArg.obj(100u64)]),
+                mut space,
+            )
+        }
+        assert xdg.pending_bells.len() == MAX_PENDING_EVENTS
+    }
+}
+
+test "xdg_toplevel destroy clears child parent links and disconnect purges queues and rings" {
+    provide { vein.VeinSys } {
+        let xdg = XdgShellState.new()
+        let space = vein.desktop.Space.new()
+        xdg_tl_spawn(mut xdg, mut space, 1u64, 10u64, 100u64, 200u64, 300u64)
+        xdg_tl_spawn(mut xdg, mut space, 1u64, 10u64, 101u64, 201u64, 301u64)
+        xdg_tl_spawn(mut xdg, mut space, 2u64, 20u64, 110u64, 210u64, 310u64)
+
+        // Same-client child via SET_PARENT and cross-client foreign child link to 300.
+        xdg_tl_set_parent(mut xdg, 1u64, 301u64, 300u64, mut space)
+        assert xdg.toplevels[1].parent_toplevel_id == 300u64
+        assert xdg.toplevels[1].parent_surface_id == 100u64
+        xdg.toplevels[2].parent_toplevel_id = 300u64
+        xdg.toplevels[2].parent_surface_id = 100u64
+        xdg.toplevels[2].parent_is_foreign = true
+        let child_wid = xdg.toplevels[1].window_id
+
+        let _ = xdg.handle_event(
+            xdg_tl_req(1u64, 300u64, vein.proto.IFACE_XDG_TOPLEVEL, vein.proto.REQ_XDG_TOPLEVEL_DESTROY, 0u64, []),
+            mut space,
+        )
+        assert xdg.toplevels.len() == 2u64
+        for tl in xdg.toplevels {
+            assert tl.parent_toplevel_id == 0u64
+            assert tl.parent_surface_id == 0u64
+            assert !tl.parent_is_foreign
+        }
+        for w in space.windows {
+            if w.id == child_wid {
+                assert w.parent_id == 0u64
+            }
+        }
+
+        // Ping ring bounded by MAX_PENDING_PINGS.
+        for i in 0..(MAX_PENDING_PINGS + 10u64) {
+            let _ = xdg.send_ping(10u64)
+        }
+        assert xdg.pending_pings.len() == MAX_PENDING_PINGS
+
+        // Populate pending queues and acked pongs for client 1 and surviving client 2.
+        xdg.pending_move_requests.clear()
+        xdg.pending_resize_requests.clear()
+        xdg.pending_window_menu_requests.clear()
+        xdg.pending_parent_changes.clear()
+        xdg.pending_modal_changes.clear()
+        xdg.pending_activations.clear()
+        xdg.pending_icon_changes.clear()
+        xdg.pending_tag_changes.clear()
+        xdg.pending_bells.clear()
+        xdg.pending_pings.clear()
+        xdg.acked_pong_clients.clear()
+        xdg.acked_pong_serials.clear()
+        let wid1 = xdg.toplevels[0].window_id
+        let wid2 = xdg.toplevels[1].window_id
+        xdg.pending_move_requests.push((wid1, 1u32))
+        xdg.pending_move_requests.push((wid2, 2u32))
+        xdg.pending_resize_requests.push((wid1, 1u32, 1u32))
+        xdg.pending_resize_requests.push((wid2, 2u32, 2u32))
+        xdg.pending_window_menu_requests.push(PendingWindowMenu { window_id: wid1, seat_id: 1u64, serial: 1u32, x: 0i32, y: 0i32 })
+        xdg.pending_window_menu_requests.push(PendingWindowMenu { window_id: wid2, seat_id: 1u64, serial: 2u32, x: 0i32, y: 0i32 })
+        xdg.pending_parent_changes.push(PendingParentChange { child_surface_id: 101u64, parent_surface_id: 0u64 })
+        xdg.pending_parent_changes.push(PendingParentChange { child_surface_id: 110u64, parent_surface_id: 0u64 })
+        xdg.pending_modal_changes.push(PendingModalChange { surface_id: 101u64, modal: true })
+        xdg.pending_modal_changes.push(PendingModalChange { surface_id: 110u64, modal: true })
+        xdg.pending_activations.push(PendingActivation { target_surface_id: 101u64, app_id: "a", token: "t1" })
+        xdg.pending_activations.push(PendingActivation { target_surface_id: 110u64, app_id: "b", token: "t2" })
+        xdg.pending_icon_changes.push(PendingIconChange { surface_id: 101u64, icon_name: "i1", shm_buffer_obj_id: 0u64 })
+        xdg.pending_icon_changes.push(PendingIconChange { surface_id: 110u64, icon_name: "i2", shm_buffer_obj_id: 0u64 })
+        xdg.pending_tag_changes.push(PendingTagChange { surface_id: 101u64, tag: "t1", description: "" })
+        xdg.pending_tag_changes.push(PendingTagChange { surface_id: 110u64, tag: "t2", description: "" })
+        xdg.pending_bells.push(101u64)
+        xdg.pending_bells.push(110u64)
+        xdg.acked_pong_clients.push(1u64)
+        xdg.acked_pong_clients.push(2u64)
+        xdg.acked_pong_serials.push(11u32)
+        xdg.acked_pong_serials.push(22u32)
+
+        assert xdg.on_client_disconnect(1u64, mut space)
+
+        assert xdg.pending_move_requests.len() == 1u64
+        assert xdg.pending_move_requests[0].0 == wid2
+        assert xdg.pending_resize_requests.len() == 1u64
+        assert xdg.pending_window_menu_requests.len() == 1u64
+        assert xdg.pending_window_menu_requests[0].window_id == wid2
+        assert xdg.pending_parent_changes.len() == 1u64
+        assert xdg.pending_parent_changes[0].child_surface_id == 110u64
+        assert xdg.pending_modal_changes.len() == 1u64
+        assert xdg.pending_modal_changes[0].surface_id == 110u64
+        assert xdg.pending_activations.len() == 1u64
+        assert xdg.pending_activations[0].target_surface_id == 110u64
+        assert xdg.pending_icon_changes.len() == 1u64
+        assert xdg.pending_icon_changes[0].surface_id == 110u64
+        assert xdg.pending_tag_changes.len() == 1u64
+        assert xdg.pending_tag_changes[0].surface_id == 110u64
+        assert xdg.pending_bells.len() == 1u64
+        assert xdg.pending_bells[0] == 110u64
+        assert xdg.acked_pong_clients.len() == 1u64
+        assert xdg.acked_pong_clients[0] == 2u64
+        assert xdg.acked_pong_serials.len() == 1u64
+        assert xdg.acked_pong_serials[0] == 22u32
+        for p in xdg.pending_pings {
+            assert p.client_id != 1u64
+        }
     }
 }
