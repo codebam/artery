@@ -139,7 +139,6 @@ function redockOpenOverlays() {
     if (typeof closeClipboard === 'function') closeClipboard();
     if (typeof closeLauncher === 'function') closeLauncher();
     if (typeof closeNotificationCentre === 'function') closeNotificationCentre();
-    if (typeof closeSettings === 'function') closeSettings();
     if (typeof hideScreencastPicker === 'function' && typeof screencastPick !== 'undefined'
         && screencastPick) {
       hideScreencastPicker();
@@ -163,7 +162,6 @@ function redockOpenOverlays() {
     [clipboardEl, 'clipboard'],
     [launcherEl, 'launcher'],
     [notificationCentreEl, 'notifications-centre'],
-    [settingsEl, 'settings'],
     [screencastEl, 'screencast'],
   ]) {
     if (!el || el.hidden) continue;
@@ -187,31 +185,6 @@ function redockOpenOverlays() {
   }
 }
 
-/* What the settings panel's Displays section draws from `physicalOutputs`,
- * including mirrors and switched-off heads. Stable across the layer-shell
- * announcements that leave every display alone. */
-function physicalOutputsSignature(list) {
-  const rawList = Array.isArray(list) ? list : [];
-  const entries = [];
-  for (const info of rawList) {
-    if (!info || typeof info.name !== 'string' || info.name === '') continue;
-    entries.push([
-      info.name, info.model ?? null, info.enabled !== false,
-      info.role ?? null, info.mirror_source ?? null, info.vrr ?? null,
-      info.scale ?? null, info.transform ?? null,
-      info.x, info.y, info.width, info.height,
-      info.pixel_width ?? null, info.pixel_height ?? null,
-      info.physical_width_mm ?? null, info.physical_height_mm ?? null,
-      info.hdr === true, info.hdr_capable === true, info.active === true,
-      Array.isArray(info.modes) ? info.modes.map((mode) => [
-        mode?.width, mode?.height, mode?.refresh,
-        mode?.preferred === true, mode?.current === true,
-      ]) : null,
-    ]);
-  }
-  return JSON.stringify(entries);
-}
-
 function setInlineStyle(style, name, value) {
   if (style[name] !== value) style[name] = value;
 }
@@ -222,12 +195,6 @@ function setInlineProperty(style, name, value) {
 
 function syncOutputs(list) {
   const rawList = Array.isArray(list) ? list : [];
-  physicalOutputs.clear();
-  for (const info of rawList) {
-    if (info && typeof info.name === 'string' && info.name !== '') {
-      physicalOutputs.set(info.name, { name: info.name, info });
-    }
-  }
   list = rawList.filter((info) => info && typeof info.name === 'string' && info.name !== ''
     && info.enabled !== false && info.role !== 'mirror-sink'
     && Number.isFinite(info.x) && Number.isFinite(info.y)
@@ -325,10 +292,9 @@ function syncOutputs(list) {
 
     /* The whole of what the compositor said about this monitor, kept as it
        arrived. The fields below are the ones the desktop lays out from; this
-       is for the settings panel, which needs the mode list, the scale, the
-       rotation and the model name — none of which the layout has any use for,
-       and all of which would otherwise be dropped on the floor between the
-       message arriving and the desktop being drawn. */
+       keeps the rest (including the active flag) available to other consumers
+       rather than dropping them between the message arriving and the desktop
+       being drawn. */
     output.info = info;
 
     /* Kept as numbers as well as CSS: anything that has to report a position
