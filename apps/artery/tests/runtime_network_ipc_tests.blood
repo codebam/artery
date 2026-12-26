@@ -59,7 +59,8 @@ test "network ipc: decode_ssid_bytes handles empty, 32-byte max, oversized drain
     let bad_bytes: Vec<u8> = [0xffu8, 0xfeu8]
     bad_utf8.push_byte_array(bad_bytes.view_of())
     let bad_dec = artery_dbus.TlvDecoder.new(bad_utf8.buf.view_of().to_vec())
-    assert artery.runtime_dbus.decode_ssid_bytes(mut bad_dec) == ""
+    // Non-UTF-8 SSID bytes decode lossily (U+FFFD replacement) rather than being dropped.
+    assert artery.runtime_dbus.decode_ssid_bytes(mut bad_dec) != ""
     assert bad_dec.remaining() == 0u64
 }
 
@@ -93,7 +94,7 @@ test "network ipc: scan with sys_conn == .None broadcasts unavailable update" {
     }
 }
 
-test "network ipc: connect rejects invalid SSID and silently no-ops on valid SSID with sys_conn == .None" {
+test "network ipc: connect rejects invalid SSID/passphrase and errors when sys_conn == .None" {
     provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery_dbus.ArteryDbusSys } {
         let rt = net_new_rt()?
         let state = new_test_state()
@@ -113,9 +114,20 @@ test "network ipc: connect rejects invalid SSID and silently no-ops on valid SSI
         assert long_err[0].contains("\"context\":\"network.connect\"")
         assert long_err[0].contains("SSID exceeds 32 bytes")
 
-        // Valid SSID reaches the sys_conn check and returns without an IPC error or broadcast.
-        artery.runtime_dbus.handle_network_connect(mut rt, mut state, client, "HomeWiFi", "secret")
-        assert take_client_lines(mut state, client).is_empty()
+        // Weak WPA-PSK passphrase is refused with a contextual IPC error before touching D-Bus.
+        artery.runtime_dbus.handle_network_connect(mut rt, mut state, client, "HomeWiFi", "short")
+        let pass_err = take_client_lines(mut state, client)
+        assert pass_err.len() == 1u64
+        assert pass_err[0].contains("\"type\":\"error\"")
+        assert pass_err[0].contains("\"context\":\"network.connect\"")
+
+        // Valid SSID and passphrase reach the sys_conn check and report system D-Bus unavailability.
+        artery.runtime_dbus.handle_network_connect(mut rt, mut state, client, "HomeWiFi", "secret123")
+        let conn_err = take_client_lines(mut state, client)
+        assert conn_err.len() == 1u64
+        assert conn_err[0].contains("\"type\":\"error\"")
+        assert conn_err[0].contains("\"context\":\"network.connect\"")
+        assert conn_err[0].contains("system D-Bus is unavailable")
         assert rt.dbus_state.nm_wifi_device == ""
 
         net_drop_rt(move rt)

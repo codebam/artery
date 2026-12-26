@@ -5456,7 +5456,74 @@ pub fn decode_ssid_bytes(mut d: artery_dbus.TlvDecoder) -> str {
     for _ in cap..len.to_u64() {
         let _ = try { d.read_byte()? } catch { std.Malformed { .. } => break }
     }
-    bytes.to_str() ?? ""
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Validate a WPA-PSK passphrase before attaching `key-mgmt="wpa-psk"`:
+/// empty (open network), 8..=63 printable ASCII characters, or a 64-char hex key.
+priv fn validate_wpa_psk_passphrase(passphrase: str) -> Result<(), str> {
+    if passphrase.is_empty() {
+        return .Ok(())
+    }
+    let n = passphrase.len()
+    if n == 64 {
+        for i in 0..64u64 {
+            let b = passphrase.byte(i)
+            let hex = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+            if !hex {
+                return .Err("WPA-PSK 64-character key must be hexadecimal")
+            }
+        }
+        return .Ok(())
+    }
+    if n < 8 || n > 63 {
+        return .Err("WPA-PSK passphrase must be 8..63 ASCII characters or a 64-character hex key")
+    }
+    for i in 0..n {
+        let b = passphrase.byte(i)
+        if b < 0x20u8 || b > 0x7eu8 {
+            return .Err("WPA-PSK passphrase must be printable ASCII")
+        }
+    }
+    .Ok(())
+}
+
+/// Pure decision for whether a BlueZ discovery toggle is requested. The caller
+/// applies `target` only when StartDiscovery/StopDiscovery succeeds.
+priv fn bt_discovery_transition(discovering: bool, powered: bool, want_opt: Option<bool>) -> Option<bool> {
+    let .Some(want) = want_opt else { return .None }
+    if want && !discovering && powered {
+        return .Some(true)
+    }
+    if !want && discovering {
+        return .Some(false)
+    }
+    .None
+}
+
+/// A BlueZ device path is actionable only if it is a direct `/dev_*` child of the
+/// current adapter AND present in the cached GetManagedObjects device list.
+priv fn is_cached_bt_device_path(adapter_path: str, dev_path: str, cached: Vec<CachedBtDevice>) -> bool {
+    if adapter_path.is_empty() || !adapter_path.starts_with("/") || adapter_path.ends_with("/") {
+        return false
+    }
+    if dev_path.is_empty() {
+        return false
+    }
+    let prefix = "$adapter_path/dev_"
+    if !dev_path.starts_with(prefix) || dev_path.len() <= prefix.len() {
+        return false
+    }
+    let rest = dev_path[prefix.len()..]
+    if rest.is_empty() || rest.contains("/") {
+        return false
+    }
+    for c in cached {
+        if c.path == dev_path {
+            return true
+        }
+    }
+    false
 }
 
 pub fn handle_network_scan(
@@ -5617,12 +5684,20 @@ pub fn handle_network_connect(
         send_ipc_error(mut state, client_id, "network.connect", e)
         return
     }
+    if validate_wpa_psk_passphrase(passphrase) is .Err(e) {
+        send_ipc_error(mut state, client_id, "network.connect", e)
+        return
+    }
     let sc = match rt.dbus_state.sys_conn {
         .Some(c) => c
-        .None => return
+        .None => {
+            send_ipc_error(mut state, client_id, "network.connect", "system D-Bus is unavailable")
+            return
+        }
     }
     let _ = provide { std.mem.Arena } {
         if !name_has_owner(sc, artery.services.NM_BUS) {
+            send_ipc_error(mut state, client_id, "network.connect", "NetworkManager is unavailable")
             return
         }
         if rt.dbus_state.nm_wifi_device.is_empty() {
@@ -5655,6 +5730,8 @@ pub fn handle_network_connect(
         let v_wifi = artery_dbus.TlvEncoder.new(); v_wifi.push_array("{sv}", wifi_sec)
         outer.push_dict_entry(k_wifi, v_wifi)
 
+        // `wpa-psk` is emitted only after WPA-PSK bounds/encoding validation above;
+        // enterprise/SAE security is never silently coerced into invalid PSK params.
         if !passphrase.is_empty() {
             let sec_sec = artery_dbus.TlvEncoder.new()
             push_dict_str(mut sec_sec, "key-mgmt", "wpa-psk")
@@ -5788,13 +5865,10 @@ pub fn handle_bluetooth_scan(
         rt.dbus_state.bt_adapter_path = adapter_path.clone()
         rt.dbus_state.bt_devices = move cached
         if !adapter_path.is_empty() {
-            if enabled_opt is .Some(want) {
-                if want && !discovering && powered {
-                    let _ = dbus_call_opt(sc, artery.services.BLUEZ_BUS, adapter_path, "org.bluez.Adapter1", "StartDiscovery", artery_dbus.TlvEncoder.new(), 500i32)
-                    discovering = true
-                } else if !want && discovering {
-                    let _ = dbus_call_opt(sc, artery.services.BLUEZ_BUS, adapter_path, "org.bluez.Adapter1", "StopDiscovery", artery_dbus.TlvEncoder.new(), 500i32)
-                    discovering = false
+            if bt_discovery_transition(discovering, powered, enabled_opt) is .Some(target) {
+                let method = if target { "StartDiscovery" } else { "StopDiscovery" }
+                if dbus_call_opt(sc, artery.services.BLUEZ_BUS, adapter_path, "org.bluez.Adapter1", method, artery_dbus.TlvEncoder.new(), 500i32) is .Some(_) {
+                    discovering = target
                 }
             }
         }
@@ -5894,7 +5968,7 @@ pub fn handle_bluetooth_device(
             }
         }
     }
-    if dev_path.is_empty() || rt.dbus_state.bt_adapter_path.is_empty() {
+    if !is_cached_bt_device_path(rt.dbus_state.bt_adapter_path, dev_path, rt.dbus_state.bt_devices) {
         return
     }
     let _ = provide { std.mem.Arena } {
@@ -8414,4 +8488,103 @@ test "runtime_base_dir fails closed without XDG_RUNTIME_DIR and never falls back
         assert screenshot_dir() == .Some("/run/user/1000/artery-screenshots")
         assert resolve_pipewire_socket() == .Some("/run/user/1000/pipewire-0")
     }
+}
+
+test "decode_ssid_bytes decodes non-UTF-8 SSIDs lossily instead of dropping them" {
+    // Latin-1 "Caf\xe9" is a valid 802.11 SSID but invalid UTF-8.
+    let raw_latin1: Vec<u8> = [0x43u8, 0x61u8, 0x66u8, 0xe9u8, 0x73u8]
+    let enc1 = artery_dbus.TlvEncoder.new()
+    enc1.push_byte_array(raw_latin1.view_of())
+    let tlv1: Vec<u8> = []
+    for i in 0..enc1.buf.len() { tlv1.push(enc1.buf.view_of()[i]) }
+    let d1 = artery_dbus.TlvDecoder.new(move tlv1)
+    let ssid1 = decode_ssid_bytes(mut d1)
+    assert !ssid1.is_empty()
+    assert ssid1.contains("Caf")
+    assert ssid1 != "Caf"
+
+    let utf8 = std.bytes.of_str("CaféNet")
+    let enc2 = artery_dbus.TlvEncoder.new()
+    enc2.push_byte_array(utf8.view_of())
+    let tlv2: Vec<u8> = []
+    for i in 0..enc2.buf.len() { tlv2.push(enc2.buf.view_of()[i]) }
+    let d2 = artery_dbus.TlvDecoder.new(move tlv2)
+    assert decode_ssid_bytes(mut d2) == "CaféNet"
+
+    let long_parts: Vec<str> = ["0123456789", "0123456789", "0123456789", "0123456789"]
+    let long_raw = std.bytes.of_str(std.text.join(long_parts, ""))
+    let enc3 = artery_dbus.TlvEncoder.new()
+    enc3.push_byte_array(long_raw.view_of())
+    let tlv3: Vec<u8> = []
+    for i in 0..enc3.buf.len() { tlv3.push(enc3.buf.view_of()[i]) }
+    let d3 = artery_dbus.TlvDecoder.new(move tlv3)
+    assert decode_ssid_bytes(mut d3) == "01234567890123456789012345678901"
+}
+
+test "validate_wpa_psk_passphrase enforces 8..63 ASCII or 64 hex bounds" {
+    assert validate_wpa_psk_passphrase("") is .Ok(())
+    assert validate_wpa_psk_passphrase("12345678") is .Ok(())
+    assert validate_wpa_psk_passphrase("correct horse battery staple") is .Ok(())
+
+    let b63 = std.bytes.Bytes.new()
+    for _ in 0..63u64 { b63.push_byte(97u8) }
+    let p63 = b63.to_str() ?? ""
+    assert p63.len() == 63
+    assert validate_wpa_psk_passphrase(p63) is .Ok(())
+
+    let hex_parts: Vec<str> = []
+    for _ in 0..4u64 { hex_parts.push("0123456789abcdef") }
+    let hex64 = std.text.join(hex_parts, "")
+    assert hex64.len() == 64
+    assert validate_wpa_psk_passphrase(hex64) is .Ok(())
+    assert validate_wpa_psk_passphrase("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF") is .Ok(())
+
+    // Too short, too long, 64-char non-hex, non-ASCII, and control characters fail.
+    assert validate_wpa_psk_passphrase("1234567") is .Err(_)
+    let b65 = std.bytes.Bytes.new()
+    for _ in 0..65u64 { b65.push_byte(97u8) }
+    assert validate_wpa_psk_passphrase(b65.to_str() ?? "") is .Err(_)
+
+    let g64 = std.bytes.Bytes.new()
+    for _ in 0..64u64 { g64.push_byte(103u8) }
+    assert validate_wpa_psk_passphrase(g64.to_str() ?? "") is .Err(_)
+
+    assert validate_wpa_psk_passphrase("pässwörter123") is .Err(_)
+    assert validate_wpa_psk_passphrase("1234\t6789") is .Err(_)
+}
+
+test "bt_discovery_transition and is_cached_bt_device_path gate BlueZ state changes" {
+    assert bt_discovery_transition(false, true, .Some(true)) == .Some(true)
+    assert bt_discovery_transition(false, false, .Some(true)) is .None
+    assert bt_discovery_transition(true, true, .Some(true)) is .None
+    assert bt_discovery_transition(true, true, .Some(false)) == .Some(false)
+    assert bt_discovery_transition(false, true, .Some(false)) is .None
+    assert bt_discovery_transition(false, true, .None) is .None
+
+    let cached: Vec<CachedBtDevice> = [CachedBtDevice {
+        path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF",
+        address: "AA:BB:CC:DD:EE:FF",
+    }]
+    assert is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", cached)
+    // Wrong adapter, malformed prefixes, nested paths, and uncached devices are refused.
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0evil/dev_AA_BB_CC_DD_EE_FF", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0/device_AA_BB_CC_DD_EE_FF", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0/dev_", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/extra", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0/dev_11_22_33_44_55_66", cached)
+    assert !is_cached_bt_device_path("", "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0/", "/org/bluez/hci0//dev_AA_BB_CC_DD_EE_FF", cached)
+}
+
+test "send_ipc_error delivers context and message to target client tx_buf" {
+    let state = artery.state.ArteryState.new(1920u32, 1080u32)
+    state.ipc.clients.push(artery.ipc.server.IpcClient { id: 7u64, fd: -1i32 })
+    state.ipc.clients.push(artery.ipc.server.IpcClient { id: 9u64, fd: -1i32 })
+    send_ipc_error(mut state, 7u64, "network.connect", "NetworkManager is unavailable")
+    let delivered = std.text.from_utf8_lossy(state.ipc.clients[0].tx_buf.view_of())
+    assert delivered.contains("\"type\":\"error\"")
+    assert delivered.contains("\"context\":\"network.connect\"")
+    assert delivered.contains("NetworkManager is unavailable")
+    assert state.ipc.clients[1].tx_buf.len() == 0
 }
