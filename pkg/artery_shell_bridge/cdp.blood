@@ -117,6 +117,15 @@ priv struct GetTargetsState {
     attempts: u32
 }
 
+priv fn non_blank_target(id: Option<str>) -> Option<str> {
+    match id {
+        .Some(v) => {
+            if v.trim().is_empty() { .None } else { .Some(v.clone()) }
+        }
+        .None => .None
+    }
+}
+
 priv fn page_target_from_created(json: str) -> Option<str> {
     if json_method(json) != .Some("Target.targetCreated") {
         return .None
@@ -124,7 +133,7 @@ priv fn page_target_from_created(json: str) -> Option<str> {
     let p_type: Vec<str> = ["params", "targetInfo", "type"]
     let p_id: Vec<str> = ["params", "targetInfo", "targetId"]
     if json_path_str(json, p_type.view_of()) == .Some("page") {
-        return json_path_str(json, p_id.view_of())
+        return non_blank_target(json_path_str(json, p_id.view_of()))
     }
     .None
 }
@@ -138,7 +147,7 @@ priv fn page_target_from_list(json: str) -> Option<str> {
         let .Some(item) = next else { break }
         let t = item.opt_str("type") catch { std.json.Bad { .. } => .None }
         if t == .Some("page") {
-            let tid = item.opt_str("targetId") catch { std.json.Bad { .. } => .None }
+            let tid = non_blank_target(item.opt_str("targetId") catch { std.json.Bad { .. } => .None })
             if tid.is_some() {
                 return tid
             }
@@ -166,7 +175,7 @@ priv fn detached_session(json: str) -> Option<(str, Option<str>)> {
     let p_sid: Vec<str> = ["params", "sessionId"]
     let p_tid: Vec<str> = ["params", "targetId"]
     let .Some(sid) = json_path_str(json, p_sid.view_of()) else { return .None }
-    .Some((sid, json_path_str(json, p_tid.view_of())))
+    .Some((sid, non_blank_target(json_path_str(json, p_tid.view_of()))))
 }
 
 priv fn binding_called(json: str) -> Option<(str, i64)> {
@@ -583,12 +592,13 @@ pub fn CdpSession.handle_cdp(mut s: CdpSession, mut actions: CdpActions, json: s
     let is_get_targets_reply = match s.get_targets {
         .Some(ask) => {
             let p: Vec<str> = ["result", "targetInfos"]
-            answered_id == .Some(ask.id) && json_cursor_at(json, p.view_of()).is_some()
+            answered_id == .Some(ask.id) && answered == .Some("Target.getTargets") && json_cursor_at(json, p.view_of()).is_some()
         }
         .None => false
     }
 
-    match page_target(json) {
+    let candidate = if is_get_targets_reply { page_target(json) } else { page_target_from_created(json) }
+    match candidate {
         .Some(target) => {
             if is_get_targets_reply {
                 s.get_targets = .None
@@ -740,4 +750,69 @@ test "attach reply requires active attach command id" {
     // Genuine attach reply for id 2 is still accepted (attach state was not cleared).
     sess2.handle_cdp(mut acts2, "{\"id\":2,\"result\":{\"sessionId\":\"S2\"}}")
     assert sess2.session_id() == .Some("S2")
+}
+
+test "page target helpers reject empty and whitespace target ids" {
+    assert page_target("{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"\",\"type\":\"page\"}}}") == .None
+    assert page_target("{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"   \",\"type\":\"page\"}}}") == .None
+    assert page_target("{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}") == .Some("T1")
+
+    // List helper skips blank page targetIds and keeps scanning later entries.
+    assert page_target("{\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"\"},{\"type\":\"page\",\"targetId\":\"  \"},{\"type\":\"page\",\"targetId\":\"T2\"}]}}") == .Some("T2")
+    assert page_target("{\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"\"}]}}") == .None
+}
+
+test "detached_session drops blank targetId and falls back to getTargets" {
+    let raw = "{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":\"S1\",\"targetId\":\"  \"}}"
+    match detached_session(raw) {
+        .Some((sid, tid)) => {
+            assert sid == "S1"
+            assert tid.is_none()
+        }
+        .None => assert false
+    }
+
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"sessionId\":\"S1\"}}")
+    assert sess.session_id() == .Some("S1")
+    sess.handle_cdp(mut acts, raw)
+    assert sess.session_id().is_none()
+    assert acts.commands.len() > 0
+    let last = acts.commands[acts.commands.len() - 1]
+    assert last.contains("Target.getTargets")
+    assert !last.contains("Target.attachToTarget")
+}
+
+test "targetInfos attach requires active getTargets reply" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+
+    // Unsolicited or wrong-id targetInfos must not trigger an attach.
+    sess.handle_cdp(mut acts, "{\"id\":999,\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"T9\"}]}}")
+    assert acts.commands.len() == 0
+
+    // Open an active Target.getTargets request (command id 1).
+    sess.handle_loss(mut acts, LOSS_PAGE_ANNOUNCEMENT)
+    assert acts.commands.len() == 1
+    assert acts.commands[0].contains("Target.getTargets")
+
+    // A reply with the wrong id cannot consume the pending getTargets or attach.
+    sess.handle_cdp(mut acts, "{\"id\":999,\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"T9\"}]}}")
+    assert acts.commands.len() == 1
+
+    // Genuine reply attaches to the listed page target.
+    sess.handle_cdp(mut acts, "{\"id\":1,\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"T1\"}]}}")
+    assert acts.commands.len() == 2
+    assert acts.commands[1].contains("Target.attachToTarget")
+    assert acts.commands[1].contains("\"targetId\":\"T1\"")
+
+    // Active getTargets reply containing only blank page targetIds must not attach.
+    let sess2 = CdpSession.new()
+    let acts2 = CdpActions.new()
+    sess2.handle_loss(mut acts2, LOSS_PAGE_ANNOUNCEMENT)
+    sess2.handle_cdp(mut acts2, "{\"id\":1,\"result\":{\"targetInfos\":[{\"type\":\"page\",\"targetId\":\"\"},{\"type\":\"page\",\"targetId\":\" \"}]}}")
+    assert acts2.commands.len() == 1
+    assert sess2.attach_exhausted()
 }
