@@ -20,7 +20,7 @@
 # without X11 and this is not the test to make it a requirement.
 #
 #   tests/xwayland-grab.test.sh build/viewport
-set -u
+set -uo pipefail
 
 viewport=${1:-build/viewport}
 
@@ -69,20 +69,25 @@ if ! command -v Xwayland >/dev/null 2>&1; then
 fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-workdir=${VIEWPORT_WORK:-$(mktemp -d)}
+workdir=${VIEWPORT_WORK:-$(mktemp -d)} || exit 2
 viewport_pid=
 target_pid=
 background_pid=
 subscriber_pid=
+cleanup_done=
 
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	for pid in "$target_pid" "$background_pid" "$subscriber_pid" "$viewport_pid"; do
 		[ -n "$pid" ] && kill "$pid" 2>/dev/null
 	done
 	wait 2>/dev/null
 	[ -z "${VIEWPORT_KEEP_WORK:-}" ] && rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # A private runtime dir: this starts its own compositor and must not join,
 # or be joined to, the one the developer is sitting in — and a private config
@@ -117,7 +122,7 @@ focused=$workdir/focused.jsonl
 # window that already holds the seat. `focus: false` is the window-rule way
 # to keep a new window from taking the keyboard — a launcher or a
 # picture-in-picture window opens through the same door.
-printf '{ "layout": "tiling", "tray": false, "rules": [ { "app_id": "viewportgrab", "focus": false } ] }\n' >"$config"
+printf '{ "layout": "scrolling", "tray": false, "rules": [ { "app_id": "viewportgrab", "focus": false } ] }\n' >"$config"
 "$viewport" --headless --socket "$socket" --config "$config" >"$log" 2>&1 &
 viewport_pid=$!
 
@@ -170,6 +175,27 @@ check() {
 	fi
 }
 
+# `msg -t subscribe` prints nothing until the first event arrives, so the
+# only sign it is attached is its own open control socket. Bounded wait
+# rather than a fixed sleep: a loaded machine can take longer to connect.
+await_subscriber() {
+	local pid=$1
+	for _ in $(seq 1 100); do
+		if ls -l "/proc/$pid/fd" 2>/dev/null | grep 'socket:\[' >/dev/null; then
+			return 0
+		fi
+		# Exited children stay visible to kill -0 as zombies; /proc/stat's
+		# state field is what distinguishes a dead subscriber.
+		if [ ! -r "/proc/$pid/stat" ]; then
+			return 1
+		fi
+		state=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1)
+		[ "$state" = Z ] && return 1
+		sleep 0.05
+	done
+	return 1
+}
+
 # Waits for a line in a file without a fixed wait length on any one of them.
 await_line() {
 	local file=$1 needle=$2 timeout=${3:-100}
@@ -218,7 +244,11 @@ echo "ok: the target window is up as view $id"
 "$viewport" msg --socket "$socket" --timeout 0 -t subscribe view.focused \
 	>"$focused" 2>&1 &
 subscriber_pid=$!
-sleep 0.3
+if ! await_subscriber "$subscriber_pid"; then
+	echo "FAIL: the view.focused subscriber never attached" >&2
+	cat "$focused" >&2
+	exit 1
+fi
 
 msg -t view.focus --id "$id"
 if await_line "$focused" "\"id\":$id" 100; then
@@ -259,11 +289,38 @@ check "a grab from a window that was never focused is refused" \
 	"$( [ -n "$bg_grab" ] && [ "$bg_grab" != 0 ] && echo yes || echo no )"
 
 # Nothing about the refusal may have handed the seat over: no focus event
-# for a window the test never focused. One second is longer than the ask
-# takes to be answered either way.
-sleep 1
-check "and no focus event names the background window" \
-	"$( grep "\"id\":$bg_id" "$focused" | grep -q '"type":"view.focused"' && echo no || echo yes )"
+# for a window the test never focused. The background client holds its grab
+# for one second and then exits on its own, so waiting for that exit bounds
+# the observation on the event rather than on a fixed sleep.
+bg_exited=no
+for _ in $(seq 1 150); do
+	# kill -0 still sees an exited child until it is reaped (a zombie), so
+	# the state field of /proc/<pid>/stat is what says it has exited.
+	if [ ! -r "/proc/$background_pid/stat" ]; then
+		bg_exited=yes
+		break
+	fi
+	state=$(sed 's/^.*) //' "/proc/$background_pid/stat" 2>/dev/null | cut -d' ' -f1)
+	if [ "$state" = Z ]; then
+		bg_exited=yes
+		break
+	fi
+	sleep 0.1
+done
+if [ "$bg_exited" = yes ]; then
+	wait "$background_pid" 2>/dev/null
+else
+	kill "$background_pid" 2>/dev/null
+	wait "$background_pid" 2>/dev/null
+fi
+background_pid=
+quiet=yes
+if awk -v id="\"id\":$bg_id" \
+	'index($0, id) && index($0, "\"type\":\"view.focused\"") { seen = 1 } END { exit !seen }' \
+	"$focused" 2>/dev/null; then
+	quiet=no
+fi
+check "and no focus event names the background window" "$quiet"
 
 # --- the keys, still on the focused window ---------------------------------
 # One press and release of a key with no binding on it, exactly as
@@ -296,6 +353,8 @@ if [ "$status" -ne 0 ]; then
 	tail -30 "$log" >&2
 fi
 
-kill "$target_pid" "$background_pid" 2>/dev/null
+kill "$target_pid" 2>/dev/null
+wait "$target_pid" 2>/dev/null
+target_pid=
 
 exit "$status"

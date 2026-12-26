@@ -166,16 +166,18 @@ Artery uses thin C11 shims in `pkg/vein/c/*.c` (`vein_*`) and `apps/artery/c/*.c
 
 - `workspace.blood`: workspace root (`toolchain: "0.0.21"`).
 - `pkg/vein/`: Wayland server core (`wl/`, `compositor/`, `desktop/`, `dmabuf/`, `handlers/`, `seat/`, `xwayland/`), DRM/GBM/Vulkan/GLES/nested backends (`backend/`, `render/`), C shims (`c/vein_*.c`).
-- `pkg/artery_ipc/`, `pkg/artery_web/`, `pkg/artery_shell_bridge/`: IPC schema, web/CDP bridge, shell helpers.
+- `pkg/artery_ipc/`, `pkg/artery_dbus/`, `pkg/artery_web/`, `pkg/artery_shell_bridge/`: IPC schema, shared D-Bus shim/typed wrapper, web/CDP bridge, shell helpers.
 - `apps/artery/`:
   - `main.blood`: CLI entry & main event loop.
   - `runtime.blood` & `runtime_drm_ext.blood`: live DRM/Vulkan/GLES/Wayland/XWayland runtime loop, input routing, hardware apply (`apply_pending_hardware`).
   - `config/config.blood`: JSON config parser (`parse_config_json`).
-  - `state/`: pure compositor state (`mod.blood`, `outputs.blood`, `views.blood`, `idle.blood`, `cursor.blood`, `session_lock.blood`, etc.).
+  - `state/`: pure compositor state (`mod.blood`, `outputs.blood`, `views.blood`, `lock_power.blood`, etc.).
+  - `input/`: input state and bindings (`mod.blood`, `idle.blood`, `cursor.blood`, etc.).
   - `apply/`: IPC/config mutation handlers (`config.blood`, `output.blood`, `view.blood`, etc.).
   - `msg/table.blood`: **Every `artery msg -t <type>` command must be registered here** (even `--raw` validates against this table).
-  - `c/artery_sys.c`, `artery_dbus.c`, `artery_pipewire.c`: PAM, PipeWire ScreenCast, D-Bus portals, SHM blitters.
+  - `c/artery_sys.c`, `artery_pipewire.c`: PAM, PipeWire ScreenCast, D-Bus portals, SHM blitters; the D-Bus shim lives at `pkg/artery_dbus/c/artery_dbus.c`.
   - `tests/*.blood`: Blood unit tests.
+- `apps/artery_mcp/`: standalone MCP stdio JSON-RPC 2.0 server exposing live compositor control.
 - `data/shell/`: HTML/JS/CSS Chromium desktop shell + `tests/shell.test.js`.
 
 ### Repo-Specific Hardware Invariants

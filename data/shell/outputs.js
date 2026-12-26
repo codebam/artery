@@ -124,26 +124,17 @@ function setActiveOutput(name) {
   syncGestureCapture();
 }
 
-/* Re-dock page-level singleton overlays (and the calendar) onto the surviving
- * active output or updated output coordinates after an output layout change. */
+/* Re-dock page-level singleton overlays onto the surviving active output or
+ * updated output coordinates after an output layout change. */
 function redockOpenOverlays() {
   if (outputs.size === 0) {
     if (typeof closeTrayMenu === 'function' && typeof trayMenuOpen !== 'undefined'
         && trayMenuOpen !== null) {
       closeTrayMenu();
     }
-    if (typeof calendarOpen !== 'undefined' && calendarOpen
-        && typeof closeCalendar === 'function') {
-      closeCalendar();
-    }
     if (typeof closeClipboard === 'function') closeClipboard();
     if (typeof closeLauncher === 'function') closeLauncher();
     if (typeof closeNotificationCentre === 'function') closeNotificationCentre();
-    if (typeof closePowerPicker === 'function') closePowerPicker();
-    if (typeof closeNetworkPicker === 'function') closeNetworkPicker();
-    if (typeof closeBluetoothPicker === 'function') closeBluetoothPicker();
-    if (typeof closeSettings === 'function') closeSettings();
-    if (typeof hideOsk === 'function') hideOsk();
     if (typeof hideScreencastPicker === 'function' && typeof screencastPick !== 'undefined'
         && screencastPick) {
       hideScreencastPicker();
@@ -152,33 +143,17 @@ function redockOpenOverlays() {
         && shortcutsPick) {
       hideShortcutsPicker();
     }
-    if (typeof hideAnrDialog === 'function' && typeof anrId !== 'undefined'
-        && (anrId !== 0
-          || (typeof anrQueue !== 'undefined' && anrQueue.length > 0))) {
-      hideAnrDialog();
-    }
     return;
   }
   if (typeof redockTrayMenu === 'function') {
     redockTrayMenu();
-  }
-  if (typeof calendarOpen !== 'undefined' && calendarOpen
-      && typeof positionCalendar === 'function') {
-    positionCalendar();
-    setOverlay('calendar', calendarEl);
   }
   if (typeof dockToOutput !== 'function') return;
   for (const [el, key] of [
     [clipboardEl, 'clipboard'],
     [launcherEl, 'launcher'],
     [notificationCentreEl, 'notifications-centre'],
-    [powerEl, 'power'],
-    [networkEl, 'network'],
-    [bluetoothEl, 'bluetooth'],
-    [settingsEl, 'settings'],
-    [oskEl, 'osk'],
     [screencastEl, 'screencast'],
-    [anrEl, 'anr'],
   ]) {
     if (!el || el.hidden) continue;
     dockToOutput(el);
@@ -201,31 +176,6 @@ function redockOpenOverlays() {
   }
 }
 
-/* What the settings panel's Displays section draws from `physicalOutputs`,
- * including mirrors and switched-off heads. Stable across the layer-shell
- * announcements that leave every display alone. */
-function physicalOutputsSignature(list) {
-  const rawList = Array.isArray(list) ? list : [];
-  const entries = [];
-  for (const info of rawList) {
-    if (!info || typeof info.name !== 'string' || info.name === '') continue;
-    entries.push([
-      info.name, info.model ?? null, info.enabled !== false,
-      info.role ?? null, info.mirror_source ?? null, info.vrr ?? null,
-      info.scale ?? null, info.transform ?? null,
-      info.x, info.y, info.width, info.height,
-      info.pixel_width ?? null, info.pixel_height ?? null,
-      info.physical_width_mm ?? null, info.physical_height_mm ?? null,
-      info.hdr === true, info.hdr_capable === true, info.active === true,
-      Array.isArray(info.modes) ? info.modes.map((mode) => [
-        mode?.width, mode?.height, mode?.refresh,
-        mode?.preferred === true, mode?.current === true,
-      ]) : null,
-    ]);
-  }
-  return JSON.stringify(entries);
-}
-
 function setInlineStyle(style, name, value) {
   if (style[name] !== value) style[name] = value;
 }
@@ -236,12 +186,6 @@ function setInlineProperty(style, name, value) {
 
 function syncOutputs(list) {
   const rawList = Array.isArray(list) ? list : [];
-  physicalOutputs.clear();
-  for (const info of rawList) {
-    if (info && typeof info.name === 'string' && info.name !== '') {
-      physicalOutputs.set(info.name, { name: info.name, info });
-    }
-  }
   list = rawList.filter((info) => info && typeof info.name === 'string' && info.name !== ''
     && info.enabled !== false && info.role !== 'mirror-sink'
     && Number.isFinite(info.x) && Number.isFinite(info.y)
@@ -299,31 +243,6 @@ function syncOutputs(list) {
          one, and the record reads the longer spelling of what it is. */
       output.wallpaperMediaEl = output.wallpaperEl;
       el.dataset.output = info.name;
-      /* The network module answers a click by opening the network picker, the
-         way the battery widget opens the profile list. Wired here because this
-         is the shipped markup's own element — a `bar_items` override builds its
-         own and wires them through `wireWidget`, which does the same thing.
-         The click is stopped so that the document listener that closes every
-         picker does not close the one it just opened. */
-      if (output.modules.net) {
-        output.modules.net.addEventListener('click', (e) => {
-          e.stopPropagation?.();
-          toggleNetworkPicker();
-        });
-      }
-      /* And the clock answers a click by opening the calendar under itself,
-         wired here for the same reason and on the same terms — a `bar_items`
-         override builds its own clock and wires it through `wireWidget`. The
-         element goes with the call so the panel hangs off this output's clock:
-         the shell is one page across every monitor, and "the clock" is not a
-         single thing on a desk with two of them. */
-      if (output.modules.clock) {
-        output.modules.clock.title = 'calendar';
-        output.modules.clock.addEventListener('click', (e) => {
-          e.stopPropagation?.();
-          toggleCalendar(output.modules.clock);
-        });
-      }
       el.addEventListener('mouseenter', () => setActiveOutput(info.name));
       outputsEl.append(el);
       outputs.set(info.name, output);
@@ -351,10 +270,9 @@ function syncOutputs(list) {
 
     /* The whole of what the compositor said about this monitor, kept as it
        arrived. The fields below are the ones the desktop lays out from; this
-       is for the settings panel, which needs the mode list, the scale, the
-       rotation and the model name — none of which the layout has any use for,
-       and all of which would otherwise be dropped on the floor between the
-       message arriving and the desktop being drawn. */
+       keeps the rest (including the active flag) available to other consumers
+       rather than dropping them between the message arriving and the desktop
+       being drawn. */
     output.info = info;
 
     /* Kept as numbers as well as CSS: anything that has to report a position
@@ -423,24 +341,15 @@ function syncOutputs(list) {
     /* And so does every custom widget mounted on its bar. The element is
        about to be removed, and destroy is the only hook a widget gets to
        stop what mount started — a timer, an observer, a live subscription,
-       the contract's own words. The wallpaper extension, the film and the
-       calendar in this same loop are each cleared for exactly this reason;
-       without this, an unplugged monitor leaves every widget it carried
-       running whatever mount left behind, and a replug mounts a fresh
-       instance beside it. `widgetsEls` is the bar's widget-slot list, which
-       covers the bar_widgets placement and the custom entries of a
-       bar_items override alike. */
+       the contract's own words. The wallpaper extension and the film in this
+       same loop are each cleared for exactly this reason; without this, an
+       unplugged monitor leaves every widget it carried running whatever mount
+       left behind, and a replug mounts a fresh instance beside it. `widgetsEls`
+       is the bar's widget-slot list, which covers the bar_widgets placement
+       and the custom entries of a bar_items override alike. */
     if (typeof clearCustomWidget === 'function') {
       for (const el of output.widgetsEls ?? []) clearCustomWidget(el);
     }
-    /* A calendar hanging off this output's clock has to come down with it.
-       closeCalendarOff is otherwise only reached from the per-output relayout
-       in geometry.js, and that never visits an output this loop has dropped:
-       the calendar, its overlay rectangle and its detached anchor would
-       outlive the screen and go on being painted over the windows. Before
-       `outputs.delete` so the active-output fallback inside it still sees this
-       name. */
-    closeCalendarOff(output);
     output.el.remove();
     /* Remembered before the record and its workspace field are dropped: the
        name comes back on the next wake and with it the desk that was here. */
@@ -570,7 +479,7 @@ function focusFirstOn(name) {
 
 /* The workspaces are the shell's: nothing else knows how many there are, which
  * is showing or what is on them. `ext-workspace-v1` is a client — waybar's
- * `ext/workspaces` module, an overview panel, anything — asking to be told, and
+ * `ext/workspaces` module, a workspace switcher panel, anything — asking to be told, and
  * the compositor can only relay what arrives here as `workspace.list`. A shell
  * that never sends it publishes an empty world, which is what a bar with no
  * workspace buttons on it looks like.
@@ -641,8 +550,6 @@ function removeWorkspace(n) {
   scrollOffsets.delete(n);
   fullscreens.delete(n);
   maximized.delete(n);
-  canvasViewports.delete(n);
-  canvasSlots = canvasSlots.filter((slot) => slot.workspace !== n);
   for (const output of outputs.values()) {
     if (output.previous === n) output.previous = null;
   }
@@ -739,7 +646,10 @@ function adjacentOutput(direction) {
   const current = outputs.get(activeOutputName());
   if (!current) return null;
 
-  const from = current.el.getBoundingClientRect();
+  const from = current.rect;
+  if (!from || !Number.isFinite(from.x) || !Number.isFinite(from.y)
+      || !Number.isFinite(from.width) || !Number.isFinite(from.height)
+      || from.width <= 0 || from.height <= 0) return null;
   const axis = (direction === 'left' || direction === 'right') ? 'x' : 'y';
   const forward = direction === 'right' || direction === 'down';
 
@@ -749,8 +659,11 @@ function adjacentOutput(direction) {
   for (const [name, output] of outputs) {
     if (output === current) continue;
 
-    const rect = output.el.getBoundingClientRect();
-    const delta = axis === 'x' ? rect.left - from.left : rect.top - from.top;
+    const rect = output.rect;
+    if (!rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.y)
+        || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)
+        || rect.width <= 0 || rect.height <= 0) continue;
+    const delta = axis === 'x' ? rect.x - from.x : rect.y - from.y;
     if (forward ? delta <= 0 : delta >= 0) continue;
 
     const distance = Math.abs(delta);
@@ -807,9 +720,17 @@ function moveViewToOutput(id, direction) {
      which workspace it is on. */
   const from = workspaceOf(id);
 
-  removeLeaf(id);
-  const leaf = newLeaf(id);
-  workspaceRoot(output.workspace).children.push(leaf);
+  const floating = floatingOf(id);
+  if (floating) {
+    floating.workspace = output.workspace;
+  } else {
+    removeLeaf(id);
+    const leaf = newLeaf(id);
+    leaf.width = COLUMN_WIDTHS[1];
+    const root = workspaceRoot(output.workspace);
+    root.dir = 'horizontal';
+    root.children.push(leaf);
+  }
 
   /* Fullscreen is recorded per workspace, and carrying a window to the next
      monitor carries it onto that monitor's workspace — so the record has to
@@ -829,6 +750,7 @@ function moveViewToOutput(id, direction) {
 
   setActiveOutput(target);
   relayoutAll();
+  saveSession();
   /* Focus follows the window, as it does when moving within a workspace. */
   send({ type: 'view.focus', id });
   return true;
@@ -837,12 +759,10 @@ function moveViewToOutput(id, direction) {
 /* Mod4+Shift+N. Defers to moveViewToWorkspace() rather than moving the leaf
  * itself.
  *
- * It used to find the window with findLeaf(), which only walks the tiling tree
+ * It used to find the window with findLeaf(), which only walks the layout tree
  * — so for a floating window it found nothing and returned, and the binding
- * did nothing at all. Dragging the same window between thumbnails in the
- * overview worked, because that path already called moveViewToWorkspace().
- * Two ways to move a window to a workspace, one of which handled half the
- * windows. Now there is one. */
+ * did nothing at all. Now both floating and tiled windows go through the same
+ * path. */
 function moveToWorkspace(n) {
   if (selectedIds.size > 0) {
     const ids = Array.from(selectedIds);

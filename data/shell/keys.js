@@ -68,7 +68,7 @@ const KEY_CHORD_MODIFIERS = [
 ];
 const KEY_CHORD_MODIFIER_NAMES = new Map([
   ...KEY_CHORD_MODIFIERS.map(([flag, name]) => [name.toLowerCase(), name]),
-  ['mod4', 'Mod4'], ['super', 'Mod4'], ['command', 'Mod4'], ['win', 'Mod4'],
+  ['mod4', 'Mod4'], ['meta', 'Mod4'], ['super', 'Mod4'], ['command', 'Mod4'], ['win', 'Mod4'],
   ['control', 'Ctrl'],
 ]);
 
@@ -108,8 +108,8 @@ function normalizeChord(input) {
 
 /* Whether two chords — either side an event or a string — are the same
  * chord. The comparison every surface that matches a chord by hand should
- * be making (and the one the network passphrase box, the settings field
- * boxes and the lock box make below, through `isKeyChord`): so a binding
+ * be making (and the one the network passphrase box and the lock box make
+ * below, through `isKeyChord`): so a binding
  * written "Shift+Ctrl+x" fires on the same press as one written
  * "Ctrl+Shift+x", whichever way round the user was holding them. */
 function chordsEqual(a, b) {
@@ -148,8 +148,8 @@ function isRepeatKeydown(event) {
  * should take down. Escape at the document level (commands.js) asks this
  * stack which surface is topmost instead of closing the one surface it
  * happens to know about, so a press closes exactly one surface: the last
- * one opened, never the settings panel underneath a picker that opened
- * after it, and never every open surface at once. */
+ * one opened, never a picker underneath another that opened after it, and
+ * never every open surface at once. */
 const keyNavStack = [];
 function keyNavTop() {
   return keyNavStack.length ? keyNavStack[keyNavStack.length - 1] : null;
@@ -236,7 +236,9 @@ function keyNavRows(root) {
     for (const child of el.children ?? []) {
       if (child.hidden) continue;
       if (child.classList?.contains?.(KEY_NAV_ROW)
-        && !child.classList.contains('disabled')) {
+        && !child.classList.contains('disabled')
+        && child.disabled !== true
+        && child.getAttribute?.('aria-disabled') !== 'true') {
         found.push(child);
       }
       walk(child);
@@ -464,8 +466,8 @@ function keyNavTabField(state, backwards) {
   walk(root);
   if (tabbables.length === 0) return;
   const active = typeof document !== 'undefined' ? document.activeElement : null;
-  let i = tabbables.findIndex((el) => el === active || el._focused
-    || el === state.on?.focus);
+  let i = tabbables.findIndex((el) => el === active || el._focused);
+  if (i === -1) i = tabbables.indexOf(state.on?.focus);
   if (i === -1) i = backwards ? 0 : -1;
   const next = tabbables[
     (i + (backwards ? -1 : 1) + tabbables.length) % tabbables.length];
@@ -555,10 +557,17 @@ function keyNavKey(name, e) {
       keyNavRefresh(name);
       return;
     case 'Enter':
-    case ' ':
       e.preventDefault?.();
       keyNavActivate(name);
       return;
+    case ' ': {
+      const field = typeof state.on?.field === 'function'
+        ? state.on.field() : state.on?.field;
+      if (field) return;
+      e.preventDefault?.();
+      keyNavActivate(name);
+      return;
+    }
     case 'Delete':
     case 'Backspace': {
       const remove = state.on?.remove;
@@ -648,4 +657,113 @@ function dockToOutput(el, output = outputs.get(activeOutputName())) {
     height: `${output.rect.height}px`,
   });
   return true;
+}
+
+/* ------------------------------------------------------------------------
+ * Overlay picker lifecycle
+ *
+ * The clipboard history, the launcher and the notification centre are the
+ * same overlay three times: a docking box hidden until its chord opens it, a
+ * dialog built inside, the keyboard taken on the way up and handed back on
+ * the way down, Escape bound to the same closer the chord calls, and every
+ * competing picker taken down first. This is that shape once; a picker that
+ * registers here does not keep its own copy of the rules.
+ * --------------------------------------------------------------------- */
+
+/* Close functions for the competing pickers, keyed by the surface name that
+ * keys.js and setOverlay already use. Registered as each picker's file
+ * loads, so opening one can close every other without each picker naming
+ * the others and turning the load order into a dependency cycle. */
+const pickerClosers = new Map();
+
+/* Take down every registered picker except `except`. Two dialogs over the
+ * same windows are two answers to one question — and both would be drawing
+ * into the same output with the keyboard belonging to only the newest. */
+function closeOtherPickers(except) {
+  for (const [name, close] of pickerClosers) {
+    if (name !== except) close?.();
+  }
+}
+
+/* Build and wire one competing picker's open/close lifecycle.
+ *
+ *   name     surface name shared with bindKeyNav and setOverlay
+ *   host     the docking box (#clipboard, #launcher, #notification-centre)
+ *   isOpen   () => whether the picker is up
+ *   setOpen  (flag) => record that on the picker's own state variable
+ *   onOpen   ask the compositor for the list and draw the dialog
+ *   onClose  drop state that only belongs to an open picker (the filter,
+ *            cached dialog children)
+ *
+ * `open` closes every competing picker first, records the open state, asks
+ * for the keyboard (which remembers the window to restore) and renders.
+ * `close` clears the open state, hands the keyboard back through
+ * keyNavClose, drops open-only state and empties the docking box, and clears
+ * the picker's rectangle through setOverlay. `toggle` is what the shell
+ * command calls; `close` is what bindKeyNav binds to Escape and what the
+ * document click handler and output teardown call. */
+function createPicker({ name, host, isOpen, setOpen, onOpen, onClose }) {
+  const close = () => {
+    if (!isOpen()) return;
+    setOpen(false);
+    keyNavClose(name);
+    onClose?.();
+    host.replaceChildren();
+    host.hidden = true;
+    setOverlay(name, null);
+  };
+  const open = () => {
+    closeOtherPickers(name);
+    setOpen(true);
+    keyNavOpen(name);
+    onOpen?.();
+  };
+  const toggle = () => {
+    if (isOpen()) close();
+    else open();
+  };
+  pickerClosers.set(name, close);
+  return { open, close, toggle };
+}
+
+/* Build the modal dialog every picker wraps: role, modal flag, accessible
+ * name and a click stopper. The stopper keeps a click inside the dialog from
+ * reaching the document listener in commands.js that dismisses pickers on a
+ * click that missed one — including a click on a filter field, which is how
+ * somebody puts the caret back. */
+function createPickerDialog(className, label) {
+  const dialog = document.createElement('div');
+  dialog.className = className;
+  dialog.setAttribute('role', 'dialog');
+  dialog.setAttribute('aria-modal', 'true');
+  if (label !== undefined) dialog.setAttribute('aria-label', label);
+  dialog.addEventListener('click', (e) => e.stopPropagation?.());
+  return dialog;
+}
+
+/* The muted, centred line every picker draws when it has nothing to list. */
+function createPickerEmpty(className, text) {
+  const empty = document.createElement('div');
+  empty.className = className;
+  empty.textContent = text;
+  return empty;
+}
+
+/* Show one page-level dialog over the active output, or empty and hide the
+ * host when `dialog` is null. Returns whether the host was already showing
+ * before the call, so a caller whose entrance is animated can play it only
+ * on the transition rather than on every redraw. */
+function showPickerSurface(host, name, dialog) {
+  const wasUp = !host.hidden;
+  host.replaceChildren();
+  if (!dialog) {
+    host.hidden = true;
+    setOverlay(name, null);
+    return false;
+  }
+  host.hidden = false;
+  dockToOutput(host);
+  host.append(dialog);
+  setOverlay(name, dialog);
+  return wasUp;
 }

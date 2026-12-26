@@ -1,0 +1,458 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for `apply/config.blood`: default tiling vs scrolling binds,
+/// user override replacement, `allow_locked` XF86 chords, bind action parsing,
+/// config field application, IPC `config.*` validation, and `config.query` compaction.
+namespace artery.tests
+
+priv fn cfg_action_str(act: artery.input.binding.Action) -> str {
+    match act {
+        .Exec(s) => "exec $s"
+        .Close => "close"
+        .Exit => "exit"
+        .Focus(s) => "focus $s"
+        .Reload => "reload"
+        .Mode(s) => "mode $s"
+        .Appearance => "appearance"
+        .Lock => "lock"
+        .Blank => "blank"
+        .LockBlank => "lock-blank"
+        .GameMode => "game-mode"
+        .Background => "background"
+        .MagnifyStep(d) => if d > 0.0 { "magnify-in" } else { "magnify-out" }
+        .Volume { source, delta, mute } => {
+            let src = if source { "src" } else { "sink" }
+            let mt = if mute { "mute" } else { "unmute" }
+            "volume $src $delta $mt"
+        }
+        .Brightness(d) => "brightness $d"
+        .Shell(s) => "shell $s"
+    }
+}
+
+priv fn cfg_bind_action(state: artery.state.ArteryState, chord: str, locked: bool) -> str {
+    let (mods, ks) = match artery.input.binding.parse_chord(chord) {
+        .Ok(pair) => pair
+        .Err(_) => return ""
+    }
+    match artery.input.binding.match_key(state.input.bindings.view_of(), "", mods, ks, locked) {
+        .Some(act) => cfg_action_str(act)
+        .None => ""
+    }
+}
+
+priv fn cfg_count_binds(state: artery.state.ArteryState, chord: str) -> u64 {
+    let (mods, ks) = match artery.input.binding.parse_chord(chord) {
+        .Ok(pair) => pair
+        .Err(_) => return 0u64
+    }
+    let n: u64 = 0
+    for i in 0..state.input.bindings.len() {
+        let b = state.input.bindings[i]
+        if b.modifiers == mods && artery.input.binding.keysym_matches(b.keysym, ks) && b.mode == "" {
+            n += 1
+        }
+    }
+    n
+}
+
+test "apply_config default binds differ between tiling and scrolling layouts" {
+    let tiling = new_test_state()
+    artery.apply.config.apply_config(mut tiling, artery.config.ConfigFile {})
+    assert tiling.active_layout == "tiling"
+    assert cfg_bind_action(tiling, "Mod4+Return", false) == "exec foot"
+    assert cfg_bind_action(tiling, "Mod4+d", false) == "shell launcher"
+    assert cfg_bind_action(tiling, "Mod4+Shift+c", false) == "reload"
+    assert cfg_bind_action(tiling, "Mod4+h", false) == "shell layout.focus left"
+    assert cfg_bind_action(tiling, "Mod4+Left", false) == "shell layout.focus left"
+    assert cfg_bind_action(tiling, "Mod4+1", false) == "shell workspace.switch 1"
+    assert cfg_bind_action(tiling, "Mod4+Shift+9", false) == "shell workspace.move 9"
+    assert cfg_bind_action(tiling, "Mod4+Shift+Return", false) == "background"
+    assert cfg_bind_action(tiling, "Mod4+Shift+x", false) == "lock"
+    assert cfg_bind_action(tiling, "Mod4+Shift+x", true) == ""
+    // Scrolling-only defaults stay absent in tiling mode.
+    assert cfg_bind_action(tiling, "Mod4+comma", false) == ""
+    assert cfg_bind_action(tiling, "Mod4+period", false) == ""
+    assert cfg_bind_action(tiling, "Mod4+r", false) == ""
+    assert cfg_bind_action(tiling, "Mod4+Shift+r", false) == ""
+    assert cfg_bind_action(tiling, "Mod4+Home", false) == ""
+    assert cfg_bind_action(tiling, "Mod4+End", false) == ""
+
+    // XF86 media/brightness chords are enabled while the session is locked.
+    assert cfg_bind_action(tiling, "XF86AudioRaiseVolume", true) == "volume sink 5 unmute"
+    assert cfg_bind_action(tiling, "XF86AudioLowerVolume", true) == "volume sink -5 unmute"
+    assert cfg_bind_action(tiling, "XF86AudioMute", true) == "volume sink 0 mute"
+    assert cfg_bind_action(tiling, "XF86AudioMicMute", true) == "volume src 0 mute"
+    assert cfg_bind_action(tiling, "XF86MonBrightnessUp", true) == "brightness 5"
+    assert cfg_bind_action(tiling, "XF86MonBrightnessDown", true) == "brightness -5"
+    assert cfg_bind_action(tiling, "XF86AudioRaiseVolume", false) == "volume sink 5 unmute"
+    assert cfg_bind_action(tiling, "Mod4+Shift+Return", true) == ""
+
+    let scrolling = new_test_state()
+    let scfg = artery.config.ConfigFile {
+        layout: .Some("scrolling"),
+        terminal: .Some("kitty"),
+        menu: .Some("rofi"),
+    }
+    artery.apply.config.apply_config(mut scrolling, scfg)
+    assert scrolling.active_layout == "scrolling"
+    assert cfg_bind_action(scrolling, "Mod4+Return", false) == "exec kitty"
+    assert cfg_bind_action(scrolling, "Mod4+d", false) == "exec rofi"
+    assert cfg_bind_action(scrolling, "Mod4+comma", false) == "shell layout.consume"
+    assert cfg_bind_action(scrolling, "Mod4+period", false) == "shell layout.expel"
+    assert cfg_bind_action(scrolling, "Mod4+r", false) == "shell layout.column.width"
+    assert cfg_bind_action(scrolling, "Mod4+Shift+r", false) == "shell layout.column.height"
+    assert cfg_bind_action(scrolling, "Mod4+Home", false) == "shell layout.focus first"
+    assert cfg_bind_action(scrolling, "Mod4+End", false) == "shell layout.focus last"
+    assert cfg_bind_action(scrolling, "Mod4+h", false) == "shell layout.focus left"
+
+    // Scrolling binds also derive from the existing state layout when cfg.layout is absent.
+    let inherited = new_test_state()
+    inherited.active_layout = "scrolling"
+    artery.apply.config.apply_config(mut inherited, artery.config.ConfigFile {})
+    assert inherited.active_layout == "scrolling"
+    assert cfg_bind_action(inherited, "Mod4+comma", false) == "shell layout.consume"
+}
+
+test "apply_config user overrides replace defaults and parse_bind_action vocabulary" {
+    let state = new_test_state()
+    let cfg = artery.config.ConfigFile {}
+    cfg.binds = [
+        ("Mod4+F1", "close"),
+        ("Mod4+F2", "exit"),
+        ("Mod4+F3", "quit"),
+        ("Mod4+F4", "reload"),
+        ("Mod4+F5", "lock"),
+        ("Mod4+F6", "blank"),
+        ("Mod4+F7", "lock-blank"),
+        ("Mod4+F8", "appearance"),
+        ("Mod4+F9", "game-mode"),
+        ("Mod4+F10", "background"),
+        ("Mod4+F11", "volume-up"),
+        ("Mod4+F12", "volume-down"),
+        ("Mod4+Shift+F1", "volume-mute"),
+        ("Mod4+Shift+F2", "mic-mute"),
+        ("Mod4+Shift+F3", "brightness-up"),
+        ("Mod4+Shift+F4", "brightness-down"),
+        ("Mod4+Shift+F5", "magnify-in"),
+        ("Mod4+Shift+F6", "magnify-out"),
+        ("Mod4+Shift+F7", "exec  /usr/bin/foo "),
+        ("Mod4+Shift+F8", "focus left"),
+        ("Mod4+Shift+F9", "mode resize"),
+        ("Mod4+Shift+F10", "shell notifications"),
+        ("Mod4+Shift+F11", "shell:clipboard"),
+        ("Mod4+Shift+F12", "raw-custom"),
+    ]
+    artery.apply.config.apply_config(mut state, cfg)
+    assert cfg_bind_action(state, "Mod4+F1", false) == "close"
+    assert cfg_bind_action(state, "Mod4+F2", false) == "exit"
+    assert cfg_bind_action(state, "Mod4+F3", false) == "exit"
+    assert cfg_bind_action(state, "Mod4+F4", false) == "reload"
+    assert cfg_bind_action(state, "Mod4+F5", false) == "lock"
+    assert cfg_bind_action(state, "Mod4+F6", false) == "blank"
+    assert cfg_bind_action(state, "Mod4+F7", false) == "lock-blank"
+    assert cfg_bind_action(state, "Mod4+F8", false) == "appearance"
+    assert cfg_bind_action(state, "Mod4+F9", false) == "game-mode"
+    assert cfg_bind_action(state, "Mod4+F10", false) == "background"
+    assert cfg_bind_action(state, "Mod4+F11", false) == "volume sink 5 unmute"
+    assert cfg_bind_action(state, "Mod4+F12", false) == "volume sink -5 unmute"
+    assert cfg_bind_action(state, "Mod4+Shift+F1", false) == "volume sink 0 mute"
+    assert cfg_bind_action(state, "Mod4+Shift+F2", false) == "volume src 0 mute"
+    assert cfg_bind_action(state, "Mod4+Shift+F3", false) == "brightness 5"
+    assert cfg_bind_action(state, "Mod4+Shift+F4", false) == "brightness -5"
+    assert cfg_bind_action(state, "Mod4+Shift+F5", false) == "magnify-in"
+    assert cfg_bind_action(state, "Mod4+Shift+F6", false) == "magnify-out"
+    assert cfg_bind_action(state, "Mod4+Shift+F7", false) == "exec /usr/bin/foo"
+    assert cfg_bind_action(state, "Mod4+Shift+F8", false) == "focus left"
+    assert cfg_bind_action(state, "Mod4+Shift+F9", false) == "mode resize"
+    assert cfg_bind_action(state, "Mod4+Shift+F10", false) == "shell notifications"
+    assert cfg_bind_action(state, "Mod4+Shift+F11", false) == "shell clipboard"
+    assert cfg_bind_action(state, "Mod4+Shift+F12", false) == "exec raw-custom"
+
+    // User overrides replace matching defaults exactly once; malformed chords are ignored.
+    let repl = new_test_state()
+    let rcfg = artery.config.ConfigFile {}
+    rcfg.binds = [
+        ("Mod4+Return", "close"),
+        ("Mod4+Return", "exec kitty"),
+        ("Mod4+Shift+q", "exec custom-close"),
+        ("Mod4", "close"),
+        ("Mod4+F12", "frobnicate"),
+    ]
+    artery.apply.config.apply_config(mut repl, rcfg)
+    assert cfg_count_binds(repl, "Mod4+Return") == 1
+    assert cfg_bind_action(repl, "Mod4+Return", false) == "exec kitty"
+    assert cfg_count_binds(repl, "Mod4+Shift+q") == 1
+    assert cfg_bind_action(repl, "Mod4+Shift+q", false) == "exec custom-close"
+    assert cfg_bind_action(repl, "Mod4+F12", false) == "exec frobnicate"
+    assert cfg_count_binds(repl, "Mod4") == 0
+    assert cfg_bind_action(repl, "Mod4+e", false) == "shell layout.toggle"
+}
+
+test "apply_config applies scalar state fields clamps values and propagates flags" {
+    let state = new_test_state()
+    state.needs_render = false
+    state.input.cursor.idle_hidden = true
+    state.outputs.adaptive_sync = false
+    state.outputs.cm_auto_hdr = true
+    let cfg = artery.config.ConfigFile {
+        layout: .Some("scrolling"),
+        adaptive_sync: .Some(true),
+        cm_auto_hdr: .Some(false),
+        enable_anr_dialog: .Some(false),
+        cursor_theme: .Some("Bibata"),
+        cursor_size: .Some(32u32),
+        cursor_hide_after_ms: .Some(0u64),
+        corner_radius: .Some(-7),
+        lid_action: .Some("suspend"),
+        cross_gpu: .Some("portable"),
+        idle: artery.config.IdleConfig {
+            blank_after: .Some(300u64),
+            lock_after: .Some(600u64),
+            lock_delay: .Some(5u64),
+            dim_after: .Some(120u64),
+            dim_floor: .Some(0.25),
+            lock_command: .Some("  swaylock -f  "),
+        },
+    }
+    artery.apply.config.apply_config(mut state, cfg)
+    assert state.active_layout == "scrolling"
+    assert state.outputs.adaptive_sync
+    assert state.vrr_sync_pending
+    assert !state.outputs.cm_auto_hdr
+    assert state.auto_hdr_pending
+    assert !state.input.anr.enabled
+    assert state.input.cursor.theme == "Bibata"
+    assert state.input.cursor.size == 32u32
+    assert state.input.cursor.hide_after_ms == 0u64
+    assert !state.input.cursor.idle_hidden
+    assert state.corner_radius == 0
+    assert state.lock_power.lid_action == .Suspend
+    assert state.input.idle.blank_after_ms == 300_000u64
+    assert state.input.idle.lock_after_ms == 600_000u64
+    assert state.lock_power.lock_enabled
+    assert state.lock_power.lock_delay_ms == 5_000u64
+    assert state.input.idle.dim_after_ms == 120_000u64
+    assert state.input.idle.dim_floor == 0.25
+    match state.lock_power.mode {
+        .Command(cmd) => assert cmd == "swaylock -f"
+        _ => assert false
+    }
+    assert state.multigpu.mode == .Portable
+    assert state.needs_render
+    assert state.config.layout == .Some("scrolling")
+    assert state.config.cursor_size == .Some(32u32)
+    assert state.config.idle.blank_after == .Some(300u64)
+
+    // Invalid cross_gpu keeps prior mode; lock_after=0 disables locking; None command is BuiltIn.
+    let cfg2 = artery.config.ConfigFile {
+        cross_gpu: .Some("bogus"),
+        corner_radius: .Some(12),
+        idle: artery.config.IdleConfig {
+            lock_after: .Some(0u64),
+            lock_command: .None,
+        },
+    }
+    artery.apply.config.apply_config(mut state, cfg2)
+    assert state.multigpu.mode == .Portable
+    assert state.corner_radius == 12
+    assert !state.lock_power.lock_enabled
+    assert state.lock_power.mode.is_built_in()
+}
+
+test "apply_config dispatch validates gaps border cursor and idle updates" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, false)
+        state.needs_render = false
+
+        dispatch_json(mut state, client, "{\"type\":\"config.gaps\",\"inner\":-1,\"outer\":7}")
+        let e1 = take_client_lines(mut state, client)
+        assert e1.len() == 1
+        assert e1[0].contains("\"type\":\"error\"")
+        assert e1[0].contains("\"context\":\"config.gaps\"")
+        assert e1[0].contains("inner must be an integer in 0..=2147483647")
+        assert state.config.gaps_inner == 0
+        assert state.config.gaps_outer == 0
+        assert !state.needs_render
+
+        dispatch_json(mut state, client, "{\"type\":\"config.gaps\",\"outer\":-2}")
+        let e2 = take_client_lines(mut state, client)
+        assert e2.len() == 1
+        assert e2[0].contains("outer must be an integer in 0..=2147483647")
+        assert state.config.gaps_outer == 0
+
+        dispatch_json(mut state, client, "{\"type\":\"config.gaps\",\"inner\":8,\"outer\":12,\"smart\":true}")
+        assert state.config.gaps_inner == 8
+        assert state.config.gaps_outer == 12
+        assert state.config.gaps_smart
+        assert state.needs_render
+        assert take_client_lines(mut state, client).is_empty()
+
+        state.needs_render = false
+        dispatch_json(mut state, client, "{\"type\":\"config.border\",\"radius\":-1,\"width\":4}")
+        let b1 = take_client_lines(mut state, client)
+        assert b1.len() == 1
+        assert b1[0].contains("radius must be an integer in 0..=2147483647")
+        assert state.corner_radius == 8
+        assert state.config.border_width == 0
+        assert !state.needs_render
+
+        dispatch_json(mut state, client, "{\"type\":\"config.border\",\"width\":-3}")
+        let b2 = take_client_lines(mut state, client)
+        assert b2.len() == 1
+        assert b2[0].contains("width must be an integer in 0..=2147483647")
+        assert state.config.border_width == 0
+
+        dispatch_json(mut state, client, "{\"type\":\"config.border\",\"radius\":14,\"width\":3,\"smart\":true}")
+        assert state.corner_radius == 14
+        assert state.config.corner_radius == .Some(14)
+        assert state.config.border_width == 3
+        assert state.config.border_smart
+        assert state.needs_render
+
+        state.needs_render = false
+        dispatch_json(mut state, client, "{\"type\":\"config.cursor\",\"hide_after_ms\":-5}")
+        let c1 = take_client_lines(mut state, client)
+        assert c1.len() == 1
+        assert c1[0].contains("hide_after_ms must be a non-negative integer")
+        assert state.input.cursor.hide_after_ms == 0u64
+        assert !state.needs_render
+
+        dispatch_json(mut state, client, "{\"type\":\"config.cursor\",\"hide_after_ms\":1200,\"theme\":\"Adwaita\",\"size\":28}")
+        assert state.input.cursor.hide_after_ms == 1200u64
+        assert state.config.cursor_hide_after_ms == .Some(1200u64)
+        assert state.input.cursor.theme == "Adwaita"
+        assert state.config.cursor_theme == .Some("Adwaita")
+        assert state.input.cursor.size == 28u32
+        assert state.config.cursor_size == .Some(28u32)
+        assert state.needs_render
+
+        // size must be >= 1: size=0 rejects atomically; hide_after_ms=0 alone clears idle_hidden.
+        state.input.cursor.idle_hidden = true
+        state.needs_render = false
+        dispatch_json(mut state, client, "{\"type\":\"config.cursor\",\"hide_after_ms\":0,\"size\":0}")
+        let c2 = take_client_lines(mut state, client)
+        assert c2.len() == 1
+        assert c2[0].contains("size must be an integer in 1..=4294967295")
+        assert state.input.cursor.hide_after_ms == 1200u64
+        assert state.input.cursor.size == 28u32
+        assert state.input.cursor.idle_hidden
+        assert !state.needs_render
+
+        dispatch_json(mut state, client, "{\"type\":\"config.cursor\",\"hide_after_ms\":0}")
+        assert state.input.cursor.hide_after_ms == 0u64
+        assert state.config.cursor_hide_after_ms == .Some(0u64)
+        assert state.input.cursor.size == 28u32
+        assert state.config.cursor_size == .Some(28u32)
+        assert !state.input.cursor.idle_hidden
+        assert state.needs_render
+        assert take_client_lines(mut state, client).is_empty()
+
+        dispatch_json(mut state, client, "{\"type\":\"config.idle\",\"dim_floor\":-0.1}")
+        let i1 = take_client_lines(mut state, client)
+        assert i1.len() == 1
+        assert i1[0].contains("dim_floor must be in 0..=1")
+        assert state.input.idle.dim_floor == 0.0
+
+        dispatch_json(mut state, client, "{\"type\":\"config.idle\",\"dim_floor\":1.5}")
+        let i2 = take_client_lines(mut state, client)
+        assert i2.len() == 1
+        assert i2[0].contains("dim_floor must be in 0..=1")
+        assert state.input.idle.dim_floor == 0.0
+
+        // Negative timings are refused with an error and apply nothing.
+        dispatch_json(mut state, client, "{\"type\":\"config.idle\",\"blank_after\":-5,\"lock_after\":-1,\"lock_delay\":-2,\"dim_after\":-3}")
+        let neg_idle = take_client_lines(mut state, client)
+        assert neg_idle.len() == 1
+        assert neg_idle[0].contains("blank_after must be")
+        assert state.input.idle.blank_after_ms == 0u64
+        assert state.input.idle.lock_after_ms == 0u64
+        assert state.lock_power.lock_delay_ms == 0u64
+        assert state.input.idle.dim_after_ms == 0u64
+
+        dispatch_json(mut state, client, "{\"type\":\"config.idle\",\"blank_after\":30,\"lock_after\":60,\"lock_delay\":4,\"dim_after\":15,\"dim_floor\":0.35}")
+        assert state.input.idle.blank_after_ms == 30_000u64
+        assert state.input.idle.lock_after_ms == 60_000u64
+        assert state.lock_power.lock_enabled
+        assert state.lock_power.lock_delay_ms == 4_000u64
+        assert state.input.idle.dim_after_ms == 15_000u64
+        assert state.input.idle.dim_floor == 0.35
+        assert state.config.idle.dim_floor == .Some(0.35)
+        assert state.config.idle.blank_after == .Some(30u64)
+
+        dispatch_json(mut state, client, "{\"type\":\"config.idle\",\"lock_after\":0}")
+        assert !state.lock_power.lock_enabled
+        assert state.input.idle.lock_after_ms == 0u64
+    }
+}
+
+test "apply_config dispatch wallpaper validates mode and paths" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, false)
+        let missing = "${make_runtime_dir_path("apply-config-wallpaper")}/missing.png"
+        state.needs_render = false
+
+        dispatch_json(mut state, client, "{\"type\":\"config.wallpaper\",\"path\":\"$missing\"}")
+        let e1 = take_client_lines(mut state, client)
+        assert e1.len() == 1
+        assert e1[0].contains("config.wallpaper: file not found")
+        assert state.config.wallpaper == .None
+        assert !state.needs_render
+
+        // Invalid mode aborts before mutating state even when the path is valid.
+        dispatch_json(mut state, client, "{\"type\":\"config.wallpaper\",\"path\":\"#aabbcc\",\"mode\":\"bogus\"}")
+        let e2 = take_client_lines(mut state, client)
+        assert e2.len() == 1
+        assert e2[0].contains("unknown mode: bogus")
+        assert state.config.wallpaper == .None
+        assert state.config.wallpaper_mode == .None
+        assert !state.needs_render
+
+        // Color path is accepted without touching the filesystem.
+        dispatch_json(mut state, client, "{\"type\":\"config.wallpaper\",\"path\":\"#aabbcc\",\"mode\":\"tile\"}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert state.config.wallpaper == .Some("#aabbcc")
+        assert state.config.wallpaper_mode == .Some("tile")
+        assert state.needs_render
+
+        let modes: Vec<str> = ["fill", "fit", "stretch", "center", "tile"]
+        for i in 0..modes.len() {
+            let m = modes[i]
+            dispatch_json(mut state, client, "{\"type\":\"config.wallpaper\",\"mode\":\"$m\"}")
+            match state.config.wallpaper_mode {
+                .Some(wm) => assert wm == m
+                _ => assert false
+            }
+            assert state.config.wallpaper == .Some("#aabbcc")
+        }
+
+        // Empty path clears the wallpaper while preserving a valid mode update.
+        dispatch_json(mut state, client, "{\"type\":\"config.wallpaper\",\"path\":\"\",\"mode\":\"center\"}")
+        assert state.config.wallpaper == .None
+        assert state.config.wallpaper_mode == .Some("center")
+    }
+}
+
+test "apply_config query compacts raw_json preserving spaces and escaping control bytes" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        state.config.raw_json = "{\n\t\"greeting\": \"hello   world\",\n  \"multiline\": \"first\\nsecond\\r\",\n  \"escaped\": \"keep \\\"quote\\\" here\"\n}"
+        let ev = artery.apply.config.format_config_event(state)
+        assert ev.contains("\"type\":\"config\"")
+        assert ev.contains("\"greeting\":\"hello   world\"")
+        assert ev.contains("\"multiline\":\"first\\nsecond\\r\"")
+        assert ev.contains("\"escaped\":\"keep \\\"quote\\\" here\"")
+        assert !ev.contains("\n")
+        assert !ev.contains("\r")
+        assert !ev.contains("\t")
+        assert ev.contains(",\"layout\":\"tiling\"")
+
+        dispatch_json(mut state, client, "{\"type\":\"config.query\"}")
+        let lines = take_client_lines(mut state, client)
+        assert lines.len() == 1
+        assert lines[0].contains("\"greeting\":\"hello   world\"")
+        assert lines[0].contains("\"multiline\":\"first\\nsecond\\r\"")
+    }
+}

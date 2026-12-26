@@ -7,6 +7,7 @@
 #include <GLES2/gl2ext.h>
 #include <GLES3/gl3.h>
 #include <drm_fourcc.h>
+#include <fcntl.h>
 #include <gbm.h>
 #include <math.h>
 #include <stdio.h>
@@ -103,6 +104,7 @@ typedef struct {
     uint8_t has_dmabuf_modifiers;
     uint8_t has_dmabuf_export;
     uint8_t has_oes_external;
+    uint8_t has_bgra_ext;
     uint8_t bg_effects_ok;
 
     FnEglCreateImageKHR             p_eglCreateImageKHR;
@@ -214,6 +216,23 @@ static int ext_has(const char *exts, const char *needle) {
         p += nlen;
     }
     return 0;
+}
+
+// Query GL extensions without using deprecated glGetString(GL_EXTENSIONS) on
+// GLES 3.0+ contexts (core profile rejects it with GL_INVALID_ENUM).
+static int gl_extension_supported(int32_t gl_major, const char *needle) {
+    if (gl_major >= 3) {
+        GLint num = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &num);
+        if (num < 0) num = 0;
+        for (GLint i = 0; i < num; i++) {
+            const char *ext = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+            if (ext_has(ext, needle)) return 1;
+        }
+        return 0;
+    }
+    const char *gl_exts = (const char *)glGetString(GL_EXTENSIONS);
+    return ext_has(gl_exts, needle);
 }
 
 static GLuint compile_shader(GLenum kind, const char *src) {
@@ -462,11 +481,31 @@ static const char *k_blur_comp_fs =
     "    out_color = texel * (u_alpha * cov);\n"
     "}\n";
 
+static void clear_program_objects(GlesCtx *c) {
+    if (c->prog_solid) glDeleteProgram(c->prog_solid);
+    if (c->prog_tex) glDeleteProgram(c->prog_tex);
+    if (c->prog_tex_ext) glDeleteProgram(c->prog_tex_ext);
+    if (c->prog_blur) glDeleteProgram(c->prog_blur);
+    if (c->prog_blur_comp) glDeleteProgram(c->prog_blur_comp);
+    if (c->vao) glDeleteVertexArrays(1, &c->vao);
+    c->prog_solid = 0;
+    c->prog_tex = 0;
+    c->prog_tex_ext = 0;
+    c->prog_blur = 0;
+    c->prog_blur_comp = 0;
+    c->vao = 0;
+    c->has_oes_external = 0;
+    c->bg_effects_ok = 0;
+}
+
 static int init_gles_programs(GlesCtx *c) {
     glGenVertexArrays(1, &c->vao);
 
     c->prog_solid = link_program(k_rect_vs, k_solid_fs);
-    if (!c->prog_solid) return -1;
+    if (!c->prog_solid) {
+        clear_program_objects(c);
+        return -1;
+    }
     c->u_solid_rect  = glGetUniformLocation(c->prog_solid, "u_rect");
     c->u_solid_fb    = glGetUniformLocation(c->prog_solid, "u_fb");
     c->u_solid_color = glGetUniformLocation(c->prog_solid, "u_color");
@@ -474,7 +513,10 @@ static int init_gles_programs(GlesCtx *c) {
     c->u_solid_alpha = glGetUniformLocation(c->prog_solid, "u_alpha");
 
     c->prog_tex = link_program(k_rect_vs, k_tex_fs);
-    if (!c->prog_tex) return -1;
+    if (!c->prog_tex) {
+        clear_program_objects(c);
+        return -1;
+    }
     c->u_tex_dst       = glGetUniformLocation(c->prog_tex, "u_rect");
     c->u_tex_src       = glGetUniformLocation(c->prog_tex, "u_src");
     c->u_tex_fb        = glGetUniformLocation(c->prog_tex, "u_fb");
@@ -484,8 +526,8 @@ static int init_gles_programs(GlesCtx *c) {
     c->u_tex_opaque    = glGetUniformLocation(c->prog_tex, "u_opaque");
     c->u_tex_sampler   = glGetUniformLocation(c->prog_tex, "u_tex");
 
-    const char *gl_exts = (const char *)glGetString(GL_EXTENSIONS);
-    if (ext_has(gl_exts, "GL_OES_EGL_image_external_essl3")) {
+    c->has_bgra_ext = (uint8_t)gl_extension_supported(c->gl_major, "GL_EXT_texture_format_BGRA8888");
+    if (gl_extension_supported(c->gl_major, "GL_OES_EGL_image_external_essl3")) {
         c->prog_tex_ext = link_program(k_rect_vs, k_tex_ext_fs);
         if (c->prog_tex_ext) {
             c->has_oes_external = 1;
@@ -513,17 +555,39 @@ static int init_gles_programs(GlesCtx *c) {
         c->u_bc_alpha   = glGetUniformLocation(c->prog_blur_comp, "u_alpha");
         c->u_bc_sampler = glGetUniformLocation(c->prog_blur_comp, "u_tex");
         c->bg_effects_ok = 1;
+    } else {
+        // Partial blur link (or non-ES3 context): do not leak the link that succeeded.
+        if (c->prog_blur) glDeleteProgram(c->prog_blur);
+        if (c->prog_blur_comp) glDeleteProgram(c->prog_blur_comp);
+        c->prog_blur = 0;
+        c->prog_blur_comp = 0;
+        c->bg_effects_ok = 0;
     }
 
     return 0;
 }
 
+// Release this context's reference to c->dpy and call eglTerminate only when no
+// other active GlesCtx slot still references the same (driver-cached) EGLDisplay.
+static void terminate_ctx_display(GlesCtx *c) {
+    if (!c || c->dpy == EGL_NO_DISPLAY) return;
+    EGLDisplay dpy = c->dpy;
+    c->dpy = EGL_NO_DISPLAY;
+    for (uint32_t i = 0; i < MAX_GLES_CTXS; i++) {
+        if (g_ctxs[i].in_use && g_ctxs[i].dpy == dpy) {
+            return;
+        }
+    }
+    eglTerminate(dpy);
+}
+
 static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
     if (!eglInitialize(c->dpy, NULL, NULL)) {
+        c->dpy = EGL_NO_DISPLAY;
         return 0u;
     }
     if (!eglBindAPI(EGL_OPENGL_ES_API)) {
-        eglTerminate(c->dpy);
+        terminate_ctx_display(c);
         return 0u;
     }
 
@@ -549,7 +613,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
             EGL_NONE
         };
         if (!eglChooseConfig(c->dpy, cfg_surfaceless, &cfg, 1, &num_cfg) || num_cfg < 1) {
-            eglTerminate(c->dpy);
+            terminate_ctx_display(c);
             return 0u;
         }
     }
@@ -560,7 +624,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
     };
     c->ctx = eglCreateContext(c->dpy, cfg, EGL_NO_CONTEXT, ctx_attribs);
     if (c->ctx == EGL_NO_CONTEXT) {
-        eglTerminate(c->dpy);
+        terminate_ctx_display(c);
         return 0u;
     }
 
@@ -571,7 +635,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
         c->surf = eglCreatePbufferSurface(c->dpy, cfg, pb_attribs);
         if (c->surf == EGL_NO_SURFACE) {
             eglDestroyContext(c->dpy, c->ctx);
-            eglTerminate(c->dpy);
+            terminate_ctx_display(c);
             return 0u;
         }
     }
@@ -579,7 +643,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
     if (!eglMakeCurrent(c->dpy, c->surf, c->surf, c->ctx)) {
         if (c->surf != EGL_NO_SURFACE) eglDestroySurface(c->dpy, c->surf);
         eglDestroyContext(c->dpy, c->ctx);
-        eglTerminate(c->dpy);
+        terminate_ctx_display(c);
         return 0u;
     }
 
@@ -592,7 +656,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
         eglMakeCurrent(c->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (c->surf != EGL_NO_SURFACE) eglDestroySurface(c->dpy, c->surf);
         eglDestroyContext(c->dpy, c->ctx);
-        eglTerminate(c->dpy);
+        terminate_ctx_display(c);
         return 0u;
     }
 
@@ -612,7 +676,8 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
         }
     }
     if (ext_has(egl_exts, "EGL_MESA_image_dma_buf_export") &&
-        c->p_eglCreateImageKHR && c->p_eglExportDMABUFImageQueryMESA && c->p_eglExportDMABUFImageMESA) {
+        c->p_eglCreateImageKHR && c->p_eglDestroyImageKHR &&
+        c->p_eglExportDMABUFImageQueryMESA && c->p_eglExportDMABUFImageMESA) {
         c->has_dmabuf_export = 1;
     }
 
@@ -620,7 +685,7 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
         eglMakeCurrent(c->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (c->surf != EGL_NO_SURFACE) eglDestroySurface(c->dpy, c->surf);
         eglDestroyContext(c->dpy, c->ctx);
-        eglTerminate(c->dpy);
+        terminate_ctx_display(c);
         return 0u;
     }
 
@@ -701,21 +766,29 @@ uint64_t vein_gles_create_gbm(int32_t drm_fd) {
 void vein_gles_destroy(uint64_t ctx_id) {
     GlesCtx *c = get_ctx(ctx_id);
     if (!c) return;
-    eglMakeCurrent(c->dpy, c->surf, c->surf, c->ctx);
+    // Only issue glDelete* from this context; a foreign context's objects must
+    // not be deleted when we cannot make ours current.
+    int current_ok = eglMakeCurrent(c->dpy, c->surf, c->surf, c->ctx) ? 1 : 0;
 
     for (uint32_t i = 0; i < MAX_GLES_TEXS; i++) {
         if (c->texs[i].in_use) {
-            if (c->texs[i].tex) glDeleteTextures(1, &c->texs[i].tex);
+            if (current_ok && c->texs[i].tex) glDeleteTextures(1, &c->texs[i].tex);
+            c->texs[i].tex = 0;
             if (c->texs[i].egl_image && c->p_eglDestroyImageKHR) {
                 c->p_eglDestroyImageKHR(c->dpy, c->texs[i].egl_image);
             }
+            c->texs[i].egl_image = EGL_NO_IMAGE_KHR;
             c->texs[i].in_use = 0;
         }
     }
     for (uint32_t i = 0; i < MAX_GLES_FBOS; i++) {
         if (c->fbos[i].in_use) {
-            if (c->fbos[i].fbo) glDeleteFramebuffers(1, &c->fbos[i].fbo);
-            if (c->fbos[i].tex) glDeleteTextures(1, &c->fbos[i].tex);
+            if (current_ok) {
+                if (c->fbos[i].fbo) glDeleteFramebuffers(1, &c->fbos[i].fbo);
+                if (c->fbos[i].tex) glDeleteTextures(1, &c->fbos[i].tex);
+            }
+            c->fbos[i].fbo = 0;
+            c->fbos[i].tex = 0;
             if (c->fbos[i].egl_image && c->p_eglDestroyImageKHR) {
                 c->p_eglDestroyImageKHR(c->dpy, c->fbos[i].egl_image);
             }
@@ -728,20 +801,36 @@ void vein_gles_destroy(uint64_t ctx_id) {
         }
     }
     for (int i = 0; i < 2; i++) {
-        if (c->blur_fbo[i]) glDeleteFramebuffers(1, &c->blur_fbo[i]);
-        if (c->blur_tex[i]) glDeleteTextures(1, &c->blur_tex[i]);
+        if (current_ok) {
+            if (c->blur_fbo[i]) glDeleteFramebuffers(1, &c->blur_fbo[i]);
+            if (c->blur_tex[i]) glDeleteTextures(1, &c->blur_tex[i]);
+        }
+        c->blur_fbo[i] = 0;
+        c->blur_tex[i] = 0;
     }
-    if (c->prog_solid) glDeleteProgram(c->prog_solid);
-    if (c->prog_tex) glDeleteProgram(c->prog_tex);
-    if (c->prog_tex_ext) glDeleteProgram(c->prog_tex_ext);
-    if (c->prog_blur) glDeleteProgram(c->prog_blur);
-    if (c->prog_blur_comp) glDeleteProgram(c->prog_blur_comp);
-    if (c->vao) glDeleteVertexArrays(1, &c->vao);
+    c->blur_w = 0;
+    c->blur_h = 0;
+    if (current_ok) {
+        if (c->prog_solid) glDeleteProgram(c->prog_solid);
+        if (c->prog_tex) glDeleteProgram(c->prog_tex);
+        if (c->prog_tex_ext) glDeleteProgram(c->prog_tex_ext);
+        if (c->prog_blur) glDeleteProgram(c->prog_blur);
+        if (c->prog_blur_comp) glDeleteProgram(c->prog_blur_comp);
+        if (c->vao) glDeleteVertexArrays(1, &c->vao);
+    }
+    c->prog_solid = 0;
+    c->prog_tex = 0;
+    c->prog_tex_ext = 0;
+    c->prog_blur = 0;
+    c->prog_blur_comp = 0;
+    c->vao = 0;
 
-    eglMakeCurrent(c->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (current_ok) {
+        eglMakeCurrent(c->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
     if (c->surf != EGL_NO_SURFACE) eglDestroySurface(c->dpy, c->surf);
     if (c->ctx != EGL_NO_CONTEXT) eglDestroyContext(c->dpy, c->ctx);
-    if (c->dpy != EGL_NO_DISPLAY) eglTerminate(c->dpy);
+    terminate_ctx_display(c);
     if (c->gbm) gbm_device_destroy(c->gbm);
     c->in_use = 0;
 }
@@ -1000,6 +1089,10 @@ uint64_t vein_gles_create_scanout_fbo(
         );
     }
     if (!bo) return 0u;
+    if (gbm_bo_get_plane_count(bo) != 1) {
+        gbm_bo_destroy(bo);
+        return 0u;
+    }
 
     int fd = gbm_bo_get_fd(bo);
     uint32_t stride = gbm_bo_get_stride(bo);
@@ -1040,20 +1133,40 @@ uint64_t vein_gles_create_scanout_fbo(
         return 0u;
     }
 
+    GLint prev_fbo = 0, prev_tex = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+
     GLuint tex = 0, fbo = 0;
     glGenTextures(1, &tex);
+    if (!tex) {
+        c->p_eglDestroyImageKHR(c->dpy, img);
+        close(fd);
+        gbm_bo_destroy(bo);
+        return 0u;
+    }
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    while (glGetError() != GL_NO_ERROR) {}
     c->p_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, img);
+    if (glGetError() != GL_NO_ERROR) {
+        glDeleteTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+        c->p_eglDestroyImageKHR(c->dpy, img);
+        close(fd);
+        gbm_bo_destroy(bo);
+        return 0u;
+    }
 
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
 
     if (status != GL_FRAMEBUFFER_COMPLETE) {
         glDeleteFramebuffers(1, &fbo);
@@ -1131,7 +1244,11 @@ int32_t vein_gles_bind_fbo(uint64_t ctx_id, uint64_t fbo_id, int32_t width, int3
 
 uint64_t vein_gles_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc) {
     GlesCtx *c = get_ctx(ctx_id);
-    if (!c || !pixels || width == 0u || height == 0u || stride < width * 4u) return 0u;
+    if (!c || !pixels || width == 0u || height == 0u) return 0u;
+    if (width > (uint32_t)INT32_MAX || height > (uint32_t)INT32_MAX) return 0u;
+    if ((uint64_t)stride < (uint64_t)width * 4ull) return 0u;
+    if ((uint64_t)(stride / 4u) > (uint64_t)INT32_MAX) return 0u;
+    if ((uint64_t)stride * (uint64_t)height > (uint64_t)SIZE_MAX) return 0u;
     if (vein_gles_make_current(ctx_id) != 0) return 0u;
 
     uint32_t idx = MAX_GLES_TEXS;
@@ -1151,7 +1268,7 @@ uint64_t vein_gles_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t w
 
     // Fast zero-swizzle direct upload via GL_BGRA_EXT / GL_RGBA when stride is 4-byte aligned.
     int uploaded = 0;
-    if ((stride & 3u) == 0u &&
+    if ((stride & 3u) == 0u && c->has_bgra_ext &&
         (fourcc == DRM_FORMAT_ARGB8888 || fourcc == DRM_FORMAT_XRGB8888)) {
         while (glGetError() != GL_NO_ERROR) {}
         glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(stride / 4u));
@@ -1160,8 +1277,7 @@ uint64_t vein_gles_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t w
         if (glGetError() == GL_NO_ERROR) {
             uploaded = 1;
         }
-    } else if ((stride & 3u) == 0u &&
-               (fourcc == DRM_FORMAT_ABGR8888 || fourcc == DRM_FORMAT_XBGR8888)) {
+    } else if ((stride & 3u) == 0u && fourcc == DRM_FORMAT_ABGR8888) {
         while (glGetError() != GL_NO_ERROR) {}
         glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(stride / 4u));
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
@@ -1172,7 +1288,17 @@ uint64_t vein_gles_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t w
     }
 
     if (!uploaded) {
+        if ((size_t)width > SIZE_MAX / 4u) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDeleteTextures(1, &tex);
+            return 0u;
+        }
         size_t row_bytes = (size_t)width * 4u;
+        if ((size_t)height > SIZE_MAX / row_bytes) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDeleteTextures(1, &tex);
+            return 0u;
+        }
         uint8_t *rgba = (uint8_t *)malloc(row_bytes * (size_t)height);
         if (!rgba) {
             glBindTexture(GL_TEXTURE_2D, 0);
@@ -1212,8 +1338,15 @@ uint64_t vein_gles_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t w
                 return 0u;
             }
         }
+        while (glGetError() != GL_NO_ERROR) {}
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        GLenum upload_err = glGetError();
         free(rgba);
+        if (upload_err != GL_NO_ERROR) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDeleteTextures(1, &tex);
+            return 0u;
+        }
     }
     glBindTexture(GL_TEXTURE_2D, 0);
 
@@ -1235,6 +1368,12 @@ uint64_t vein_gles_import_dmabuf(uint64_t ctx_id, const VeinGlesDmabuf *desc) {
     if (!c || !desc || !c->has_dmabuf_import) return 0u;
     if (desc->num_planes == 0u || desc->num_planes > VEIN_GLES_MAX_PLANES) return 0u;
     if (desc->width == 0u || desc->height == 0u) return 0u;
+    if (desc->width > (uint32_t)INT32_MAX || desc->height > (uint32_t)INT32_MAX) return 0u;
+    for (uint32_t p = 0; p < desc->num_planes; p++) {
+        if (desc->fds[p] < 0) return 0u;
+        if (desc->strides[p] == 0u || desc->strides[p] > (uint32_t)INT32_MAX) return 0u;
+        if (desc->offsets[p] > (uint32_t)INT32_MAX) return 0u;
+    }
     if (vein_gles_make_current(ctx_id) != 0) return 0u;
 
     uint32_t idx = MAX_GLES_TEXS;
@@ -1336,12 +1475,23 @@ uint64_t vein_gles_import_dmabuf(uint64_t ctx_id, const VeinGlesDmabuf *desc) {
 
     GLuint tex = 0;
     glGenTextures(1, &tex);
+    if (!tex) {
+        c->p_eglDestroyImageKHR(c->dpy, img);
+        return 0u;
+    }
     glBindTexture(target, tex);
     glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    while (glGetError() != GL_NO_ERROR) {}
     c->p_glEGLImageTargetTexture2DOES(target, img);
+    if (glGetError() != GL_NO_ERROR) {
+        glBindTexture(target, 0);
+        glDeleteTextures(1, &tex);
+        c->p_eglDestroyImageKHR(c->dpy, img);
+        return 0u;
+    }
     glBindTexture(target, 0);
 
     GlesTexSlot *s = &c->texs[idx];
@@ -1363,16 +1513,19 @@ void vein_gles_destroy_texture(uint64_t ctx_id, uint64_t tex_id) {
     if (!c || !s) return;
     if (vein_gles_make_current(ctx_id) == 0) {
         if (s->tex) glDeleteTextures(1, &s->tex);
-        if (s->egl_image && c->p_eglDestroyImageKHR) {
-            c->p_eglDestroyImageKHR(c->dpy, s->egl_image);
-        }
     }
+    s->tex = 0;
+    if (s->egl_image && s->egl_image != EGL_NO_IMAGE_KHR && c->p_eglDestroyImageKHR) {
+        c->p_eglDestroyImageKHR(c->dpy, s->egl_image);
+    }
+    s->egl_image = EGL_NO_IMAGE_KHR;
     s->in_use = 0;
 }
 
 void vein_gles_clear(uint64_t ctx_id, float r, float g, float b, float a) {
     GlesCtx *c = get_ctx(ctx_id);
     if (!c) return;
+    if (vein_gles_make_current(ctx_id) != 0) return;
     glClearColor(r, g, b, a);
     glClear(GL_COLOR_BUFFER_BIT);
 }
@@ -1381,6 +1534,7 @@ void vein_gles_set_scissor(uint64_t ctx_id, int32_t x, int32_t y, int32_t w, int
     (void)fb_h;
     GlesCtx *c = get_ctx(ctx_id);
     if (!c) return;
+    if (vein_gles_make_current(ctx_id) != 0) return;
     if (w < 0) w = 0;
     if (h < 0) h = 0;
     glEnable(GL_SCISSOR_TEST);
@@ -1390,6 +1544,7 @@ void vein_gles_set_scissor(uint64_t ctx_id, int32_t x, int32_t y, int32_t w, int
 void vein_gles_disable_scissor(uint64_t ctx_id) {
     GlesCtx *c = get_ctx(ctx_id);
     if (!c) return;
+    if (vein_gles_make_current(ctx_id) != 0) return;
     glDisable(GL_SCISSOR_TEST);
 }
 
@@ -1403,6 +1558,7 @@ int32_t vein_gles_draw_solid(
 ) {
     GlesCtx *c = get_ctx(ctx_id);
     if (!c || !c->prog_solid || fb_w <= 0 || fb_h <= 0) return -1;
+    if (vein_gles_make_current(ctx_id) != 0) return -1;
     glUseProgram(c->prog_solid);
     glBindVertexArray(c->vao);
     glUniform4f(c->u_solid_rect, x, y, w, h);
@@ -1429,15 +1585,21 @@ int32_t vein_gles_draw_texture(
     GlesCtx *c = get_ctx(ctx_id);
     GlesTexSlot *t = get_tex(c, tex_id);
     if (!c || !t || fb_w <= 0 || fb_h <= 0) return -1;
+    if (vein_gles_make_current(ctx_id) != 0) return -1;
 
-    int use_ext = t->is_external && c->has_oes_external && c->prog_tex_ext;
+    int use_ext = (t->is_external && c->has_oes_external && c->prog_tex_ext) ? 1 : 0;
+    if (t->is_external && !use_ext) return -1;
     GLuint prog = use_ext ? c->prog_tex_ext : c->prog_tex;
+    if (!prog) return -1;
     glUseProgram(prog);
     glBindVertexArray(c->vao);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(t->target, t->tex);
 
-    int eff_opaque = (opaque_override || t->fourcc == DRM_FORMAT_XRGB8888 || t->fourcc == DRM_FORMAT_XBGR8888) ? 1 : 0;
+    int eff_opaque = (opaque_override ||
+        t->fourcc == DRM_FORMAT_XRGB8888 || t->fourcc == DRM_FORMAT_XBGR8888 ||
+        t->fourcc == DRM_FORMAT_XRGB2101010 || t->fourcc == DRM_FORMAT_XBGR2101010 ||
+        t->fourcc == DRM_FORMAT_XBGR16161616F) ? 1 : 0;
     if (use_ext) {
         glUniform1i(c->u_ext_sampler, 0);
         glUniform4f(c->u_ext_dst, dst_x, dst_y, dst_w, dst_h);
@@ -1463,15 +1625,30 @@ int32_t vein_gles_draw_texture(
     return 0;
 }
 
+static void delete_blur_fbos(GlesCtx *c) {
+    for (int i = 0; i < 2; i++) {
+        if (c->blur_fbo[i]) glDeleteFramebuffers(1, &c->blur_fbo[i]);
+        if (c->blur_tex[i]) glDeleteTextures(1, &c->blur_tex[i]);
+        c->blur_fbo[i] = 0;
+        c->blur_tex[i] = 0;
+    }
+    c->blur_w = 0;
+    c->blur_h = 0;
+}
+
 static int ensure_blur_fbos(GlesCtx *c, int32_t qw, int32_t qh) {
     if (qw < 1) qw = 1;
     if (qh < 1) qh = 1;
     if (c->blur_w == qw && c->blur_h == qh && c->blur_fbo[0] && c->blur_fbo[1]) {
         return 0;
     }
+    GLint prev_fbo = 0;
+    GLint prev_tex = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+
+    delete_blur_fbos(c);
     for (int i = 0; i < 2; i++) {
-        if (c->blur_fbo[i]) glDeleteFramebuffers(1, &c->blur_fbo[i]);
-        if (c->blur_tex[i]) glDeleteTextures(1, &c->blur_tex[i]);
         glGenTextures(1, &c->blur_tex[i]);
         glBindTexture(GL_TEXTURE_2D, c->blur_tex[i]);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1484,6 +1661,9 @@ static int ensure_blur_fbos(GlesCtx *c, int32_t qw, int32_t qh) {
         glBindFramebuffer(GL_FRAMEBUFFER, c->blur_fbo[i]);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->blur_tex[i], 0);
         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            delete_blur_fbos(c);
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
+            glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
             return -1;
         }
     }
@@ -1505,10 +1685,17 @@ int32_t vein_gles_blur_region(
     GlesCtx *c = get_ctx(ctx_id);
     GlesFboSlot *src = get_fbo(c, src_fbo_id);
     if (!c || !src || !c->bg_effects_ok || fb_w <= 0 || fb_h <= 0) return -1;
+    if (vein_gles_make_current(ctx_id) != 0) return -1;
 
-    int32_t qw = (src->width + 3) / 4;
-    int32_t qh = (src->height + 3) / 4;
+    int64_t qw64 = ((int64_t)src->width + 3) / 4;
+    int64_t qh64 = ((int64_t)src->height + 3) / 4;
+    if (qw64 < 1) qw64 = 1;
+    if (qh64 < 1) qh64 = 1;
+    int32_t qw = (int32_t)qw64;
+    int32_t qh = (int32_t)qh64;
     if (ensure_blur_fbos(c, qw, qh) != 0) return -1;
+
+    if (!isfinite(radius) || radius <= 0.0f) radius = 1.5f;
 
     GLboolean had_scissor = glIsEnabled(GL_SCISSOR_TEST);
     glDisable(GL_SCISSOR_TEST);
@@ -1528,7 +1715,7 @@ int32_t vein_gles_blur_region(
     glBindTexture(GL_TEXTURE_2D, c->blur_tex[0]);
     glUniform1i(c->u_blur_sampler, 0);
     glUniform2f(c->u_blur_dir, 1.0f, 0.0f);
-    glUniform1f(c->u_blur_radius, radius > 0.0f ? radius : 1.5f);
+    glUniform1f(c->u_blur_radius, radius);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
     // 3) Vertical 9-tap Gaussian pass: blur_tex[1] -> blur_fbo[0]
@@ -1561,7 +1748,11 @@ int32_t vein_gles_blur_region(
 int32_t vein_gles_read_pixels(uint64_t ctx_id, uint64_t fbo_id, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out_rgba, size_t out_cap) {
     GlesCtx *c = get_ctx(ctx_id);
     if (!c || !out_rgba || w <= 0 || h <= 0) return -1;
-    size_t needed = (size_t)w * (size_t)h * 4u;
+    size_t px = (size_t)w * (size_t)h;
+    if (px / (size_t)w != (size_t)h) return -1;
+    if (px > SIZE_MAX / 4u) return -1;
+    size_t needed = px * 4u;
+    if (needed > (size_t)INT32_MAX) return -1;
     if (out_cap < needed) return -1;
     if (vein_gles_make_current(ctx_id) != 0) return -1;
 
@@ -1573,6 +1764,7 @@ int32_t vein_gles_read_pixels(uint64_t ctx_id, uint64_t fbo_id, int32_t x, int32
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    while (glGetError() != GL_NO_ERROR) {}
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out_rgba);
     return (glGetError() == GL_NO_ERROR) ? (int32_t)needed : -1;
 }
@@ -1593,21 +1785,36 @@ int32_t vein_gles_export_dmabuf(uint64_t ctx_id, uint64_t fbo_id, int32_t *out_f
 
     int fourcc = 0, num_planes = 0;
     EGLuint64KHR mod = DRM_FORMAT_MOD_INVALID;
-    if (!c->p_eglExportDMABUFImageQueryMESA(c->dpy, img, &fourcc, &num_planes, &mod) || num_planes < 1) {
+    if (!c->p_eglExportDMABUFImageQueryMESA(c->dpy, img, &fourcc, &num_planes, &mod) ||
+        num_planes < 1 || num_planes > 4) {
         c->p_eglDestroyImageKHR(c->dpy, img);
         return -1;
     }
 
-    int fd = -1;
-    EGLint stride = 0, offset = 0;
-    if (!c->p_eglExportDMABUFImageMESA(c->dpy, img, &fd, &stride, &offset) || fd < 0) {
+    // Pass full 4-plane arrays so multi-plane exports cannot overflow the stack.
+    // The caller API returns a single plane, so reject multi-plane images after
+    // closing every plane fd that EGL opened for us.
+    int fds[4] = { -1, -1, -1, -1 };
+    EGLint strides[4] = { 0, 0, 0, 0 }, offsets[4] = { 0, 0, 0, 0 };
+    EGLBoolean exported = c->p_eglExportDMABUFImageMESA(c->dpy, img, fds, strides, offsets);
+    if (!exported || num_planes != 1 || fds[0] < 0 || strides[0] < 0) {
+        for (int i = 0; i < num_planes; i++) {
+            if (fds[i] >= 0) close(fds[i]);
+        }
+        c->p_eglDestroyImageKHR(c->dpy, img);
+        return -1;
+    }
+
+    int fd_flags = fcntl(fds[0], F_GETFD);
+    if (fd_flags < 0 || fcntl(fds[0], F_SETFD, fd_flags | FD_CLOEXEC) != 0) {
+        close(fds[0]);
         c->p_eglDestroyImageKHR(c->dpy, img);
         return -1;
     }
 
     c->p_eglDestroyImageKHR(c->dpy, img);
-    *out_fd = fd;
-    *out_stride = (uint32_t)stride;
+    *out_fd = fds[0];
+    *out_stride = (uint32_t)strides[0];
     *out_fourcc = (uint32_t)fourcc;
     *out_modifier = (uint64_t)mod;
     return 0;

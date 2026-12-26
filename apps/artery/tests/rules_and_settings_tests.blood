@@ -1,0 +1,893 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit, edge-case and fuzz-style tests for `artery.config.rules`
+/// (WindowRule/LayerRule parsing, matching and pattern engine) and
+/// `artery.config.settings` (settings.json overlay parsing/merging/loading).
+namespace artery.tests
+
+// ---------------------------------------------------------------------------
+// Local helpers (prefixed to avoid colliding with other `artery.tests` files)
+// ---------------------------------------------------------------------------
+
+priv fn rs_tmp_path(tag: str) -> str needs { artery.sys.ArterySys } {
+    let pid = artery.sys.ArterySys.getpid()
+    let ns = artery.sys.ArterySys.monotonic_ns()
+    "/tmp/artery-rs-$tag-$pid-$ns"
+}
+
+priv fn rs_remove_file(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rs_overlay_is_empty(ov: artery.config.settings.SettingsOverlay) -> bool {
+    if ov.layout is .Some(_) { return false }
+    if ov.adaptive_sync is .Some(_) { return false }
+    if ov.cm_auto_hdr is .Some(_) { return false }
+    if ov.enable_anr_dialog is .Some(_) { return false }
+    if ov.wallpaper is .Some(_) { return false }
+    if ov.wallpaper_mode is .Some(_) { return false }
+    if ov.cursor_theme is .Some(_) { return false }
+    if ov.cursor_size is .Some(_) { return false }
+    if ov.corner_radius is .Some(_) { return false }
+    if ov.lid_action is .Some(_) { return false }
+    if ov.kb_layout is .Some(_) { return false }
+    if ov.kb_variant is .Some(_) { return false }
+    if ov.kb_repeat_rate is .Some(_) { return false }
+    if ov.kb_repeat_delay is .Some(_) { return false }
+    if ov.idle_blank_after is .Some(_) { return false }
+    if ov.idle_lock_after is .Some(_) { return false }
+    if ov.idle_lock_delay is .Some(_) { return false }
+    if ov.motion_enabled is .Some(_) { return false }
+    if ov.motion_duration_ms is .Some(_) { return false }
+    true
+}
+
+priv fn rs_repeat_byte(byte_val: u8, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count {
+        out.push_byte(byte_val)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn rs_motion_duration_of(json_text: str) -> Option<f64> {
+    match artery.config.settings.parse_overlay(json_text) {
+        .Ok(ov) => ov.motion_duration_ms,
+        .Err(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. WindowRule JSON aliases, matching semantics, precedence and MAX_RULES cap
+// ---------------------------------------------------------------------------
+
+test "WindowRule JSON decodes canonical and alias field names" {
+    let parsed = artery.config.parse_config_json(r##"{"rules":[
+        {"app_id":"^canon$","title":"Canon Title","opacity":0.75,"capture":false,"tearing":true,"blur":true,"idle_inhibit":true,"confine_pointer":true,"decorate":false,"floating":true,"focus":false,"no_auto_hdr":true,"x":10,"y":-20,"width":800,"height":600},
+        {"app_id_pattern":"^alias$","title_pattern":"^Alias","capture_allowed":true}
+    ]}"##)
+    assert parsed is .Ok(_)
+    if parsed is .Ok(cfg) {
+        assert cfg.rules.len() == 2
+
+        let canon = cfg.rules[0]
+        assert canon.app_id_pattern == .Some("^canon$")
+        assert canon.title_pattern == .Some("Canon Title")
+        assert canon.opacity == .Some(0.75f32)
+        assert canon.capture_allowed == .Some(false)
+        assert canon.tearing == .Some(true)
+        assert canon.blur == .Some(true)
+        assert canon.idle_inhibit == .Some(true)
+        assert canon.confine_pointer == .Some(true)
+        assert canon.decorate == .Some(false)
+        assert canon.floating == .Some(true)
+        assert canon.focus == .Some(false)
+        assert canon.no_auto_hdr == .Some(true)
+        assert canon.x == .Some(10)
+        assert canon.y == .Some(-20)
+        assert canon.width == .Some(800)
+        assert canon.height == .Some(600)
+
+        let alias = cfg.rules[1]
+        assert alias.app_id_pattern == .Some("^alias$")
+        assert alias.title_pattern == .Some("^Alias")
+        assert alias.capture_allowed == .Some(true)
+        assert alias.opacity == .None
+        assert alias.tearing == .None
+        assert alias.blur == .None
+        assert alias.floating == .None
+        assert alias.x == .None
+        assert alias.width == .None
+    }
+}
+
+test "window_rule_matches combines both patterns with AND semantics" {
+    let both = artery.config.rules.WindowRule {
+        app_id_pattern: .Some("^foo$"),
+        title_pattern: .Some("^Doc"),
+    }
+    assert artery.config.rules.window_rule_matches(both, "foo", "Doc 1")
+    assert !artery.config.rules.window_rule_matches(both, "foo", "Other")
+    assert !artery.config.rules.window_rule_matches(both, "bar", "Doc 1")
+    assert !artery.config.rules.window_rule_matches(both, "bar", "Other")
+
+    let app_only = artery.config.rules.WindowRule {
+        app_id_pattern: .Some("^foo$"),
+    }
+    assert artery.config.rules.window_rule_matches(app_only, "foo", "anything")
+    assert artery.config.rules.window_rule_matches(app_only, "foo", "")
+    assert !artery.config.rules.window_rule_matches(app_only, "bar", "anything")
+
+    let title_only = artery.config.rules.WindowRule {
+        title_pattern: .Some("Doc$"),
+    }
+    assert artery.config.rules.window_rule_matches(title_only, "anything", "My Doc")
+    assert artery.config.rules.window_rule_matches(title_only, "", "Doc")
+    assert !artery.config.rules.window_rule_matches(title_only, "anything", "DocX")
+
+    // Empty rule is a catch-all, as are explicitly empty patterns.
+    let catch_all = artery.config.rules.WindowRule {}
+    assert artery.config.rules.window_rule_matches(catch_all, "", "")
+    assert artery.config.rules.window_rule_matches(catch_all, "any.app", "Any Title")
+    let empty_patterns = artery.config.rules.WindowRule {
+        app_id_pattern: .Some(""),
+        title_pattern: .Some(""),
+    }
+    assert artery.config.rules.window_rule_matches(empty_patterns, "", "")
+    assert artery.config.rules.window_rule_matches(empty_patterns, "x", "y")
+}
+
+test "find_window_rule returns first matching rule and .None without a match" {
+    let rules = Vec.new<artery.config.rules.WindowRule>()
+    rules.push(artery.config.rules.WindowRule {
+        app_id_pattern: .Some("^foo$"),
+        opacity: .Some(0.25f32),
+    })
+    rules.push(artery.config.rules.WindowRule {
+        app_id_pattern: .Some("foo"),
+        opacity: .Some(0.5f32),
+    })
+    rules.push(artery.config.rules.WindowRule {
+        title_pattern: .Some("^Bar"),
+        blur: .Some(true),
+    })
+    rules.push(artery.config.rules.WindowRule {
+        opacity: .Some(0.9f32),
+    })
+    rules.push(artery.config.rules.WindowRule {
+        blur: .Some(true),
+    })
+
+    // Exact app_id rule wins over later substring rule.
+    let exact = artery.config.rules.find_window_rule(rules.view_of(), "foo", "anything")
+    assert exact is .Some(_)
+    if exact is .Some(r) {
+        assert r.opacity == .Some(0.25f32)
+        assert r.blur == .None
+    }
+
+    // Substring app_id rule wins over the title rule and catch-alls.
+    let substr = artery.config.rules.find_window_rule(rules.view_of(), "foobar", "anything")
+    assert substr is .Some(_)
+    if substr is .Some(r) {
+        assert r.opacity == .Some(0.5f32)
+        assert r.blur == .None
+    }
+
+    // Title rule matches when app_id does not.
+    let by_title = artery.config.rules.find_window_rule(rules.view_of(), "zzz", "Bar window")
+    assert by_title is .Some(_)
+    if by_title is .Some(r) {
+        assert r.blur == .Some(true)
+        assert r.opacity == .None
+    }
+
+    // First catch-all wins over the trailing catch-all.
+    let caught = artery.config.rules.find_window_rule(rules.view_of(), "zzz", "other")
+    assert caught is .Some(_)
+    if caught is .Some(r) {
+        assert r.opacity == .Some(0.9f32)
+        assert r.blur == .None
+    }
+
+    // Without a catch-all, non-matching values return .None.
+    let no_catch_all = Vec.new<artery.config.rules.WindowRule>()
+    no_catch_all.push(artery.config.rules.WindowRule { app_id_pattern: .Some("^only$") })
+    assert artery.config.rules.find_window_rule(no_catch_all.view_of(), "other", "other") is .None
+    assert artery.config.rules.find_window_rule(no_catch_all.view_of(), "", "") is .None
+
+    let empty_rules = Vec.new<artery.config.rules.WindowRule>()
+    assert artery.config.rules.find_window_rule(empty_rules.view_of(), "foo", "bar") is .None
+}
+
+test "parse_config_json caps window rules at MAX_RULES and drops extras" {
+    assert artery.config.rules.MAX_RULES == 512
+
+    // 511 empty rules, then a marked 512th rule, then a 513th rule that must be dropped.
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"rules\":[")
+    for i in 0..511 {
+        if i > 0 {
+            b.push_byte(',')
+        }
+        b.push_str("{}")
+    }
+    b.push_byte(',')
+    b.push_str("{\"blur\":true}")
+    b.push_byte(',')
+    b.push_str("{\"floating\":true}")
+    b.push_str("]}")
+    let text = b.to_str() ?? ""
+    let parsed = artery.config.parse_config_json(text)
+    assert parsed is .Ok(_)
+    if parsed is .Ok(cfg) {
+        assert cfg.rules.len() == 512
+        assert cfg.rules[511].blur == .Some(true)
+        let saw_floating = false
+        for i in 0..cfg.rules.len() {
+            if cfg.rules[i].floating == .Some(true) {
+                saw_floating = true
+            }
+        }
+        assert !saw_floating
+    }
+
+    // Far more than the cap still settles at exactly MAX_RULES.
+    let many = std.bytes.Bytes.new()
+    many.push_str("{\"rules\":[")
+    for i in 0..600 {
+        if i > 0 {
+            many.push_byte(',')
+        }
+        many.push_str("{}")
+    }
+    many.push_str("]}")
+    let many_text = many.to_str() ?? ""
+    let many_parsed = artery.config.parse_config_json(many_text)
+    assert many_parsed is .Ok(_)
+    if many_parsed is .Ok(cfg) {
+        assert cfg.rules.len() == 512
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. pattern_matches and layer_blur_for edge/fuzz cases
+// ---------------------------------------------------------------------------
+
+test "pattern_matches handles empty strings, wildcard and lone anchors" {
+    // Empty pattern and "*" are catch-alls.
+    assert artery.config.rules.pattern_matches("", "")
+    assert artery.config.rules.pattern_matches("", "anything")
+    assert artery.config.rules.pattern_matches("", "日本語")
+    assert artery.config.rules.pattern_matches("*", "")
+    assert artery.config.rules.pattern_matches("*", "anything")
+    assert artery.config.rules.pattern_matches("*", "line1\nline2")
+
+    // Lone anchors strip to an empty prefix/suffix, which matches everything.
+    assert artery.config.rules.pattern_matches("^", "")
+    assert artery.config.rules.pattern_matches("^", "abc")
+    assert artery.config.rules.pattern_matches("$", "")
+    assert artery.config.rules.pattern_matches("$", "abc")
+
+    // "^$" is the empty-string exact match only.
+    assert artery.config.rules.pattern_matches("^$", "")
+    assert !artery.config.rules.pattern_matches("^$", "a")
+    assert !artery.config.rules.pattern_matches("^$", " ")
+
+    // Exact, prefix, suffix and substring forms.
+    assert artery.config.rules.pattern_matches("^abc$", "abc")
+    assert !artery.config.rules.pattern_matches("^abc$", "abcd")
+    assert !artery.config.rules.pattern_matches("^abc$", "xabc")
+    assert !artery.config.rules.pattern_matches("^abc$", "")
+    assert artery.config.rules.pattern_matches("^abc", "abcdef")
+    assert !artery.config.rules.pattern_matches("^abc", "xabc")
+    assert artery.config.rules.pattern_matches("abc$", "xabc")
+    assert !artery.config.rules.pattern_matches("abc$", "abcx")
+    assert artery.config.rules.pattern_matches("abc", "xabcx")
+    assert !artery.config.rules.pattern_matches("abc", "xyz")
+    assert !artery.config.rules.pattern_matches("abc", "")
+
+    // Only one anchor byte is stripped per side; doubled anchors are literal.
+    // (Raw strings avoid Blood's `$$` = one-dollar string escape.)
+    assert artery.config.rules.pattern_matches("^^", "^abc")
+    assert !artery.config.rules.pattern_matches("^^", "abc")
+    assert artery.config.rules.pattern_matches(r#"$$"#, r#"abc$"#)
+    assert !artery.config.rules.pattern_matches(r#"$$"#, "abc")
+    // Inner `*` or `?` selects whole-value glob matching; `^`/`$` anchors are
+    // stripped before globbing and are redundant for globs.
+    assert artery.config.rules.pattern_matches("^*", "*foo")
+    assert artery.config.rules.pattern_matches("^*", "foo")
+    assert artery.config.rules.pattern_matches("foo*", "foobar")
+    assert !artery.config.rules.pattern_matches("foo*", "barfoo")
+    assert artery.config.rules.pattern_matches("^ab?c$", "abxc")
+    assert !artery.config.rules.pattern_matches("^ab?c$", "abc")
+}
+
+test "pattern_matches keeps UTF-8 boundaries intact for multibyte values" {
+    assert artery.config.rules.pattern_matches("日本語", "これは日本語です")
+    assert !artery.config.rules.pattern_matches("日本語", "にほんご")
+    assert artery.config.rules.pattern_matches("^日本語$", "日本語")
+    assert !artery.config.rules.pattern_matches("^日本語$", "日本語!")
+    assert !artery.config.rules.pattern_matches("^日本語$", "x日本語")
+    assert artery.config.rules.pattern_matches("^これ", "これは日本語")
+    assert !artery.config.rules.pattern_matches("^これ", "あれは日本語")
+    assert artery.config.rules.pattern_matches("語$", "日本語")
+    assert !artery.config.rules.pattern_matches("語$", "日本語です")
+
+    assert artery.config.rules.pattern_matches("^😀$", "😀")
+    assert !artery.config.rules.pattern_matches("^😀$", "😀😀")
+    assert !artery.config.rules.pattern_matches("^😀$", "x😀")
+    assert artery.config.rules.pattern_matches("😀", "a😀b")
+    assert artery.config.rules.pattern_matches("😀$", "hi😀")
+
+    assert artery.config.rules.pattern_matches("^é$", "é")
+    assert !artery.config.rules.pattern_matches("^é$", "e")
+    assert artery.config.rules.pattern_matches("é$", "café")
+    assert !artery.config.rules.pattern_matches("é$", "cafe")
+}
+
+test "pattern_matches handles long patterns and values" {
+    let long_a = rs_repeat_byte(97u8, 4096)
+    let long_b = rs_repeat_byte(98u8, 4096)
+    let half = rs_repeat_byte(97u8, 2048)
+    let longer = rs_repeat_byte(97u8, 8192)
+
+    assert artery.config.rules.pattern_matches("^${long_a}$", long_a)
+    assert !artery.config.rules.pattern_matches("^${long_a}$", long_b)
+    assert !artery.config.rules.pattern_matches("^${long_a}$", "${long_a}x")
+    assert !artery.config.rules.pattern_matches("^${long_a}$", "x${long_a}")
+    assert artery.config.rules.pattern_matches("^${half}", long_a)
+    assert artery.config.rules.pattern_matches("${half}$", long_a)
+    assert artery.config.rules.pattern_matches(half, long_a)
+    assert !artery.config.rules.pattern_matches(half, long_b)
+    assert !artery.config.rules.pattern_matches(long_b, long_a)
+    assert !artery.config.rules.pattern_matches(longer, long_a)
+    assert artery.config.rules.pattern_matches("*", long_a)
+    assert artery.config.rules.pattern_matches("^", long_a)
+    assert artery.config.rules.pattern_matches("$", long_a)
+    assert !artery.config.rules.pattern_matches("^$", long_a)
+}
+
+test "layer_blur_for resolves first match, wildcards, catch-alls and .None" {
+    // Precedence: anchored exact > substring > empty catch-all.
+    let rules = Vec.new<artery.config.rules.LayerRule>()
+    rules.push(artery.config.rules.LayerRule {
+        namespace_pattern: "^waybar$",
+        blur: true,
+        ignore_alpha: 0.25f32,
+        xray: true,
+    })
+    rules.push(artery.config.rules.LayerRule {
+        namespace_pattern: "dock",
+        blur: true,
+        ignore_alpha: 0.5f32,
+    })
+    rules.push(artery.config.rules.LayerRule {
+        namespace_pattern: "",
+        blur: true,
+        ignore_alpha: 1.0f32,
+    })
+
+    let exact = artery.config.rules.layer_blur_for(rules.view_of(), "waybar")
+    assert exact is .Some(_)
+    if exact is .Some(r) {
+        assert r.blur
+        assert r.ignore_alpha == 0.25f32
+        assert r.xray
+    }
+
+    let by_substr = artery.config.rules.layer_blur_for(rules.view_of(), "my-dock-1")
+    assert by_substr is .Some(_)
+    if by_substr is .Some(r) {
+        assert r.blur
+        assert r.ignore_alpha == 0.5f32
+        assert !r.xray
+    }
+
+    // Non-matching namespaces fall through to the empty catch-all.
+    let other = artery.config.rules.layer_blur_for(rules.view_of(), "something")
+    assert other is .Some(_)
+    if other is .Some(r) {
+        assert r.blur
+        assert r.ignore_alpha == 1.0f32
+        assert !r.xray
+    }
+    let second_other = artery.config.rules.layer_blur_for(rules.view_of(), "waybar2")
+    assert second_other is .Some(_)
+    if second_other is .Some(r) {
+        assert r.blur
+        assert r.ignore_alpha == 1.0f32
+    }
+
+    // Empty pattern catch-all matches even empty namespaces.
+    let catch_all = Vec.new<artery.config.rules.LayerRule>()
+    catch_all.push(artery.config.rules.LayerRule {
+        namespace_pattern: "",
+        blur: true,
+    })
+    let caught = artery.config.rules.layer_blur_for(catch_all.view_of(), "")
+    assert caught is .Some(_)
+    if caught is .Some(r) {
+        assert r.blur
+        assert r.ignore_alpha == 0.0f32
+        assert !r.xray
+    }
+
+    // Wildcard "*" alone matches every namespace, including empty.
+    let star = Vec.new<artery.config.rules.LayerRule>()
+    star.push(artery.config.rules.LayerRule {
+        namespace_pattern: "*",
+        blur: true,
+        ignore_alpha: 0.125f32,
+    })
+    let star_empty = artery.config.rules.layer_blur_for(star.view_of(), "")
+    assert star_empty is .Some(_)
+    if star_empty is .Some(r) {
+        assert r.blur
+        assert r.ignore_alpha == 0.125f32
+    }
+    let star_word = artery.config.rules.layer_blur_for(star.view_of(), "日本語")
+    assert star_word is .Some(_)
+    if star_word is .Some(r) {
+        assert r.blur
+    }
+
+    // Non-matching specific rules return .None; no rules also returns .None.
+    let specific = Vec.new<artery.config.rules.LayerRule>()
+    specific.push(artery.config.rules.LayerRule {
+        namespace_pattern: "^waybar$",
+        blur: true,
+    })
+    specific.push(artery.config.rules.LayerRule {
+        namespace_pattern: "dock",
+        blur: true,
+    })
+    assert artery.config.rules.layer_blur_for(specific.view_of(), "waybar2") is .None
+    assert artery.config.rules.layer_blur_for(specific.view_of(), "mako") is .None
+    assert artery.config.rules.layer_blur_for(specific.view_of(), "") is .None
+    let no_rules = Vec.new<artery.config.rules.LayerRule>()
+    assert artery.config.rules.layer_blur_for(no_rules.view_of(), "waybar") is .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. Settings overlay parsing, merging and loading
+// ---------------------------------------------------------------------------
+
+test "parse_overlay returns an empty patch for empty object and rejects invalid json" {
+    let empty_obj = artery.config.settings.parse_overlay("{}")
+    assert empty_obj is .Ok(_)
+    if empty_obj is .Ok(ov) {
+        assert rs_overlay_is_empty(ov)
+    }
+
+    assert artery.config.settings.parse_overlay("") is .Err(_)
+    assert artery.config.settings.parse_overlay("not json") is .Err(_)
+    assert artery.config.settings.parse_overlay("[1,2,3]") is .Err(_)
+    assert artery.config.settings.parse_overlay("null") is .Err(_)
+}
+
+test "parse_overlay parses partial top-level and nested keyboard/idle/motion patches" {
+    let partial = artery.config.settings.parse_overlay(
+        r##"{"layout":"dwindle","adaptive_sync":true,"cursor_size":32,"corner_radius":12,"wallpaper":"#000000"}"##
+    )
+    assert partial is .Ok(_)
+    if partial is .Ok(ov) {
+        assert ov.layout == .Some("dwindle")
+        assert ov.adaptive_sync == .Some(true)
+        assert ov.cursor_size == .Some(32u32)
+        assert ov.corner_radius == .Some(12)
+        assert ov.wallpaper == .Some("#000000")
+        // Unset fields stay .None.
+        assert ov.cm_auto_hdr is .None
+        assert ov.enable_anr_dialog is .None
+        assert ov.wallpaper_mode is .None
+        assert ov.cursor_theme is .None
+        assert ov.lid_action is .None
+        assert ov.kb_layout is .None
+        assert ov.idle_blank_after is .None
+        assert ov.motion_enabled is .None
+        assert ov.motion_duration_ms is .None
+    }
+
+    let nested = artery.config.settings.parse_overlay(r##"{
+        "keyboard":{"layout":"us","variant":"intl","repeat_rate":40,"repeat_delay":300},
+        "idle":{"blank_after":300,"lock_after":600,"lock_delay":5},
+        "motion":{"enabled":false,"duration":180.5}
+    }"##)
+    assert nested is .Ok(_)
+    if nested is .Ok(ov) {
+        assert ov.layout is .None
+        assert ov.kb_layout == .Some("us")
+        assert ov.kb_variant == .Some("intl")
+        assert ov.kb_repeat_rate == .Some(40)
+        assert ov.kb_repeat_delay == .Some(300)
+        assert ov.idle_blank_after == .Some(300u64)
+        assert ov.idle_lock_after == .Some(600u64)
+        assert ov.idle_lock_delay == .Some(5u64)
+        assert ov.motion_enabled == .Some(false)
+        assert ov.motion_duration_ms == .Some(180.5)
+    }
+}
+
+test "parse_overlay prefers motion.duration_ms and falls back to duration alias" {
+    // settings.json overlay reads "motion.duration" into motion_duration_ms as legacy fallback.
+    assert rs_motion_duration_of(r##"{"motion":{"duration":250.0}}"##) == .Some(250.0)
+    assert rs_motion_duration_of(r##"{"motion":{"duration":250}}"##) == .Some(250.0)
+    // "duration_ms" is the canonical settings.blood key.
+    assert rs_motion_duration_of(r##"{"motion":{"duration_ms":333.0}}"##) == .Some(333.0)
+    // When both exist, "duration_ms" takes precedence.
+    assert rs_motion_duration_of(r##"{"motion":{"duration":100.0,"duration_ms":200.0}}"##) == .Some(200.0)
+
+    // config.json accepts both duration_ms and its "duration" alias.
+    let cfg_alias = artery.config.parse_config_json(r##"{"motion":{"enabled":true,"duration":250}}"##)
+    assert cfg_alias is .Ok(_)
+    if cfg_alias is .Ok(cfg) {
+        assert cfg.motion.enabled == .Some(true)
+        assert cfg.motion.duration_ms == .Some(250.0)
+    }
+    let cfg_canon = artery.config.parse_config_json(r##"{"motion":{"duration_ms":333}}"##)
+    assert cfg_canon is .Ok(_)
+    if cfg_canon is .Ok(cfg) {
+        assert cfg.motion.duration_ms == .Some(333.0)
+    }
+}
+
+test "parse_overlay ignores wrong JSON field types per key" {
+    let all_wrong = artery.config.settings.parse_overlay(r##"{
+        "layout":42,
+        "adaptive_sync":"true",
+        "cm_auto_hdr":1,
+        "enable_anr_dialog":0,
+        "wallpaper":false,
+        "wallpaper_mode":null,
+        "cursor_theme":[],
+        "cursor_size":"32",
+        "corner_radius":true,
+        "lid_action":{},
+        "keyboard":"us",
+        "idle":123,
+        "motion":"fast"
+    }"##)
+    assert all_wrong is .Ok(_)
+    if all_wrong is .Ok(ov) {
+        assert rs_overlay_is_empty(ov)
+    }
+
+    let nested_wrong = artery.config.settings.parse_overlay(r##"{
+        "keyboard":{"layout":5,"variant":true,"repeat_rate":"fast","repeat_delay":-1},
+        "idle":{"blank_after":"x","lock_after":-5,"lock_delay":1.5},
+        "motion":{"enabled":"yes","duration":"slow"}
+    }"##)
+    assert nested_wrong is .Ok(_)
+    if nested_wrong is .Ok(ov) {
+        assert rs_overlay_is_empty(ov)
+    }
+
+    let non_object_nested = artery.config.settings.parse_overlay(r##"{
+        "keyboard":[],"idle":null,"motion":[]
+    }"##)
+    assert non_object_nested is .Ok(_)
+    if non_object_nested is .Ok(ov) {
+        assert rs_overlay_is_empty(ov)
+    }
+
+    // Valid keys are still parsed alongside invalid ones.
+    let mixed = artery.config.settings.parse_overlay(r##"{
+        "layout":123,
+        "adaptive_sync":true,
+        "keyboard":{"layout":true,"repeat_rate":"40","variant":"intl"},
+        "idle":{"blank_after":12.5,"lock_after":100},
+        "motion":{"enabled":1,"duration":100.0}
+    }"##)
+    assert mixed is .Ok(_)
+    if mixed is .Ok(ov) {
+        assert ov.layout is .None
+        assert ov.adaptive_sync == .Some(true)
+        assert ov.kb_layout is .None
+        assert ov.kb_repeat_rate is .None
+        assert ov.kb_variant == .Some("intl")
+        assert ov.idle_blank_after is .None
+        assert ov.idle_lock_after == .Some(100u64)
+        assert ov.motion_enabled is .None
+        assert ov.motion_duration_ms == .Some(100.0)
+    }
+}
+
+test "parse_overlay rejects negative, fractional, overflow and non-finite numbers" {
+    let negative = artery.config.settings.parse_overlay(r##"{
+        "cursor_size":-1,
+        "corner_radius":-12,
+        "keyboard":{"repeat_rate":-5,"repeat_delay":-1},
+        "idle":{"blank_after":-1,"lock_after":-2,"lock_delay":-3}
+    }"##)
+    assert negative is .Ok(_)
+    if negative is .Ok(ov) {
+        assert ov.cursor_size is .None
+        assert ov.corner_radius is .None
+        assert ov.kb_repeat_rate is .None
+        assert ov.kb_repeat_delay is .None
+        assert ov.idle_blank_after is .None
+        assert ov.idle_lock_after is .None
+        assert ov.idle_lock_delay is .None
+    }
+
+    let fractional = artery.config.settings.parse_overlay(r##"{
+        "cursor_size":32.5,
+        "corner_radius":2.5,
+        "keyboard":{"repeat_rate":1.5,"repeat_delay":2.25},
+        "idle":{"blank_after":1.5,"lock_after":2.5,"lock_delay":3.5}
+    }"##)
+    assert fractional is .Ok(_)
+    if fractional is .Ok(ov) {
+        assert ov.cursor_size is .None
+        assert ov.corner_radius is .None
+        assert ov.kb_repeat_rate is .None
+        assert ov.kb_repeat_delay is .None
+        assert ov.idle_blank_after is .None
+        assert ov.idle_lock_after is .None
+        assert ov.idle_lock_delay is .None
+    }
+
+    // u64 overflow (2^64 and larger) is rejected by as_u64.
+    let overflow = artery.config.settings.parse_overlay(r##"{
+        "cursor_size":18446744073709551616,
+        "corner_radius":18446744073709551616,
+        "keyboard":{"repeat_rate":18446744073709551616,"repeat_delay":99999999999999999999999},
+        "idle":{"blank_after":18446744073709551616,"lock_after":99999999999999999999999,"lock_delay":18446744073709551616}
+    }"##)
+    assert overflow is .Ok(_)
+    if overflow is .Ok(ov) {
+        assert ov.cursor_size is .None
+        assert ov.corner_radius is .None
+        assert ov.kb_repeat_rate is .None
+        assert ov.kb_repeat_delay is .None
+        assert ov.idle_blank_after is .None
+        assert ov.idle_lock_after is .None
+        assert ov.idle_lock_delay is .None
+    }
+
+    // Non-finite values: exponent overflow, NaN and Infinity tokens are rejected.
+    assert rs_motion_duration_of(r##"{"motion":{"duration":1e999}}"##) is .None
+    assert rs_motion_duration_of(r##"{"motion":{"duration":-1e999}}"##) is .None
+    assert rs_motion_duration_of(r##"{"motion":{"duration":1e309}}"##) is .None
+    assert rs_motion_duration_of(r##"{"motion":{"duration":NaN}}"##) is .None
+    assert rs_motion_duration_of(r##"{"motion":{"duration":Infinity}}"##) is .None
+    assert rs_motion_duration_of(r##"{"motion":{"duration":-Infinity}}"##) is .None
+    // Finite values at the f64 boundary still parse.
+    assert rs_motion_duration_of(r##"{"motion":{"duration":1e308}}"##) == .Some(1e308)
+}
+
+test "parse_overlay rejects values outside u32/i32 bounds instead of wrapping" {
+    // parse_overlay range-checks values before to_u32()/to_i32() so out-of-range
+    // values are ignored rather than silently wrapping.
+    let wide = artery.config.settings.parse_overlay(r##"{
+        "cursor_size":4294967296,
+        "corner_radius":4294967296,
+        "keyboard":{"repeat_rate":4294967297,"repeat_delay":18446744073709551615}
+    }"##)
+    assert wide is .Ok(_)
+    if wide is .Ok(ov) {
+        assert ov.cursor_size is .None
+        assert ov.corner_radius is .None
+        assert ov.kb_repeat_rate is .None
+        assert ov.kb_repeat_delay is .None
+    }
+
+    let max_u64 = artery.config.settings.parse_overlay(r##"{
+        "cursor_size":18446744073709551615,
+        "corner_radius":18446744073709551615,
+        "idle":{"blank_after":18446744073709551615}
+    }"##)
+    assert max_u64 is .Ok(_)
+    if max_u64 is .Ok(ov) {
+        assert ov.cursor_size is .None
+        assert ov.corner_radius is .None
+        // u64 fields are not narrowed.
+        assert ov.idle_blank_after == .Some(18446744073709551615u64)
+    }
+}
+
+test "apply_overlay maps every settings overlay field onto ConfigFile" {
+    let cfg = artery.config.ConfigFile {}
+    let ov_res = artery.config.settings.parse_overlay(r##"{
+        "layout":"scrolling",
+        "adaptive_sync":false,
+        "cm_auto_hdr":true,
+        "enable_anr_dialog":false,
+        "wallpaper":"/tmp/wall.png",
+        "wallpaper_mode":"fill",
+        "cursor_theme":"Bibata-Modern-Ice",
+        "cursor_size":32,
+        "corner_radius":14,
+        "lid_action":"lock",
+        "keyboard":{"layout":"us","variant":"intl","repeat_rate":40,"repeat_delay":300},
+        "idle":{"blank_after":120,"lock_after":300,"lock_delay":5},
+        "motion":{"enabled":true,"duration":180.5}
+    }"##)
+    assert ov_res is .Ok(_)
+    if ov_res is .Ok(ov) {
+        artery.config.settings.apply_overlay(mut cfg, ov)
+        assert cfg.layout == .Some("scrolling")
+        assert cfg.adaptive_sync == .Some(false)
+        assert cfg.cm_auto_hdr == .Some(true)
+        assert cfg.enable_anr_dialog == .Some(false)
+        assert cfg.wallpaper == .Some("/tmp/wall.png")
+        assert cfg.wallpaper_mode == .Some("fill")
+        assert cfg.cursor_theme == .Some("Bibata-Modern-Ice")
+        assert cfg.cursor_size == .Some(32u32)
+        assert cfg.corner_radius == .Some(14)
+        assert cfg.lid_action == .Some("lock")
+        assert cfg.keyboard.layout == .Some("us")
+        assert cfg.keyboard.variant == .Some("intl")
+        assert cfg.keyboard.repeat_rate == .Some(40)
+        assert cfg.keyboard.repeat_delay == .Some(300)
+        assert cfg.idle.blank_after == .Some(120u64)
+        assert cfg.idle.lock_after == .Some(300u64)
+        assert cfg.idle.lock_delay == .Some(5u64)
+        assert cfg.motion.enabled == .Some(true)
+        assert cfg.motion.duration_ms == .Some(180.5)
+        // Fields outside the overlay schema remain untouched.
+        assert cfg.terminal is .None
+        assert cfg.keyboard.options is .None
+        assert cfg.idle.lock_command is .None
+        assert cfg.idle.dim_after is .None
+        assert cfg.motion.style is .None
+        assert cfg.gaps_inner == 0
+        assert cfg.dark_mode is .None
+    }
+
+    // An empty overlay leaves a default ConfigFile entirely untouched.
+    let untouched = artery.config.ConfigFile {}
+    let empty_ov_res = artery.config.settings.parse_overlay("{}")
+    assert empty_ov_res is .Ok(_)
+    if empty_ov_res is .Ok(ov) {
+        artery.config.settings.apply_overlay(mut untouched, ov)
+        assert untouched.layout is .None
+        assert untouched.adaptive_sync is .None
+        assert untouched.cursor_size is .None
+        assert untouched.corner_radius is .None
+        assert untouched.keyboard.layout is .None
+        assert untouched.keyboard.repeat_rate is .None
+        assert untouched.idle.blank_after is .None
+        assert untouched.idle.lock_after is .None
+        assert untouched.motion.enabled is .None
+        assert untouched.motion.duration_ms is .None
+    }
+}
+
+test "apply_overlay preserves untouched ConfigFile fields on partial patch" {
+    let cfg_res = artery.config.parse_config_json(r##"{
+        "layout":"dwindle",
+        "terminal":"foot",
+        "adaptive_sync":true,
+        "wallpaper":"#111111",
+        "wallpaper_mode":"center",
+        "cursor_theme":"Adwaita",
+        "cursor_size":24,
+        "corner_radius":8,
+        "keyboard":{"layout":"us","variant":"intl","options":"ctrl:nocaps","repeat_rate":25,"repeat_delay":600},
+        "idle":{"blank_after":300,"lock_after":600,"lock_delay":10,"lock_command":"swaylock"},
+        "motion":{"enabled":true,"duration_ms":200.0,"style":"spring"},
+        "gaps":{"inner":5},
+        "dark_mode":true
+    }"##)
+    assert cfg_res is .Ok(_)
+    if cfg_res is .Ok(cfg) {
+        let ov_res = artery.config.settings.parse_overlay(r##"{
+            "layout":"master",
+            "cursor_size":32,
+            "keyboard":{"layout":"de"},
+            "idle":{"lock_after":900},
+            "motion":{"duration":150.5}
+        }"##)
+        assert ov_res is .Ok(_)
+        if ov_res is .Ok(ov) {
+            artery.config.settings.apply_overlay(mut cfg, ov)
+            // Changed by the overlay.
+            assert cfg.layout == .Some("master")
+            assert cfg.cursor_size == .Some(32u32)
+            assert cfg.keyboard.layout == .Some("de")
+            assert cfg.idle.lock_after == .Some(900u64)
+            assert cfg.motion.duration_ms == .Some(150.5)
+            // Preserved because the overlay did not mention them.
+            assert cfg.terminal == .Some("foot")
+            assert cfg.adaptive_sync == .Some(true)
+            assert cfg.cm_auto_hdr is .None
+            assert cfg.enable_anr_dialog is .None
+            assert cfg.wallpaper == .Some("#111111")
+            assert cfg.wallpaper_mode == .Some("center")
+            assert cfg.cursor_theme == .Some("Adwaita")
+            assert cfg.corner_radius == .Some(8)
+            assert cfg.lid_action is .None
+            assert cfg.keyboard.variant == .Some("intl")
+            assert cfg.keyboard.options == .Some("ctrl:nocaps")
+            assert cfg.keyboard.repeat_rate == .Some(25)
+            assert cfg.keyboard.repeat_delay == .Some(600)
+            assert cfg.idle.blank_after == .Some(300u64)
+            assert cfg.idle.lock_delay == .Some(10u64)
+            assert cfg.idle.lock_command == .Some("swaylock")
+            assert cfg.motion.enabled == .Some(true)
+            assert cfg.motion.style == .Some("spring")
+            assert cfg.gaps_inner == 5
+            assert cfg.dark_mode == .Some(true)
+        }
+    }
+}
+
+test "load_overlay reads valid files and reports missing or unreadable paths" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let base = rs_tmp_path("overlay")
+        let valid_path = "${base}.json"
+        let empty_path = "${base}-empty.json"
+        let bad_utf8_path = "${base}-badutf8.json"
+        let missing_path = "${base}-missing.json"
+        let dir_path = "${base}-dir"
+
+        let valid_written = try {
+            std.sys.Fs.write(valid_path, std.bytes.of_str(r##"{"layout":"master","motion":{"enabled":true,"duration":120.0}}"##).view_of().to_vec())?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert valid_written
+
+        let loaded = artery.config.settings.load_overlay(valid_path)
+        assert loaded is .Ok(_)
+        if loaded is .Ok(ov) {
+            assert ov.layout == .Some("master")
+            assert ov.motion_enabled == .Some(true)
+            assert ov.motion_duration_ms == .Some(120.0)
+            assert ov.cursor_size is .None
+        }
+
+        // Empty file is valid UTF-8 but rejected as empty JSON (not an object).
+        let empty_written = try {
+            std.sys.Fs.write(empty_path, std.bytes.of_str("").view_of().to_vec())?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert empty_written
+        let empty_loaded = artery.config.settings.load_overlay(empty_path)
+        assert empty_loaded is .Err(_)
+
+        // Invalid UTF-8 bytes are rejected with a Malformed-style error.
+        let bad_bytes = std.bytes.Bytes.new()
+        bad_bytes.push_byte(0xFFu8)
+        bad_bytes.push_byte(0xFEu8)
+        let bad_written = try {
+            std.sys.Fs.write(bad_utf8_path, bad_bytes.view_of().to_vec())?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert bad_written
+        let bad_loaded = artery.config.settings.load_overlay(bad_utf8_path)
+        assert bad_loaded is .Err(_)
+        if bad_loaded is .Err(msg) {
+            assert msg.contains("not valid UTF-8")
+        }
+
+        // Missing path reports the read failure.
+        let missing = artery.config.settings.load_overlay(missing_path)
+        assert missing is .Err(_)
+        if missing is .Err(msg) {
+            assert msg == "failed to read $missing_path"
+        }
+
+        // A directory path is unreadable as text and reports the read failure.
+        let made_dir = try {
+            std.sys.Fs.make_dir_all(dir_path)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert made_dir
+        let dir = artery.config.settings.load_overlay(dir_path)
+        assert dir is .Err(_)
+        if dir is .Err(msg) {
+            assert msg == "failed to read $dir_path"
+        }
+
+        // Ephemeral cleanup under /tmp only.
+        rs_remove_file(valid_path)
+        rs_remove_file(empty_path)
+        rs_remove_file(bad_utf8_path)
+        let removed_dir = try {
+            std.sys.Fs.remove_tree(dir_path)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert removed_dir
+    }
+}

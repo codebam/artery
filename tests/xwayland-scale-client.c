@@ -20,6 +20,9 @@
 // screen has to be that multiplied by the scale.
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,16 +139,45 @@ static int xsettings_integer(const unsigned char *data, unsigned long len, const
     return 0;
 }
 
+// Parses a strictly positive decimal int, rejecting trailing garbage,
+// non-numbers, and values that would overflow long or int. Returns 1 on
+// success and writes *out, 0 otherwise.
+static int parse_positive_int(const char *text, int *out) {
+    if (text == NULL || *text == '\0' || isspace((unsigned char)*text)) {
+        return 0;
+    }
+    errno = 0;
+    char *end = NULL;
+    const long value = strtol(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0' || value < 1 || value > INT_MAX) {
+        return 0;
+    }
+    *out = (int)value;
+    return 1;
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s SCALE LOGICAL_WIDTH LOGICAL_HEIGHT\n", argv[0]);
         return 2;
     }
-    const int scale = atoi(argv[1]);
-    const int logical_width = atoi(argv[2]);
-    const int logical_height = atoi(argv[3]);
-    if (scale < 1 || logical_width < 1 || logical_height < 1) {
-        fprintf(stderr, "the scale and the output size have to be positive\n");
+    int scale = 0;
+    int logical_width = 0;
+    int logical_height = 0;
+    if (!parse_positive_int(argv[1], &scale) ||
+        !parse_positive_int(argv[2], &logical_width) ||
+        !parse_positive_int(argv[3], &logical_height)) {
+        fprintf(stderr, "the scale and the output size have to be positive integers in range\n");
+        return 2;
+    }
+
+    // Check in 64-bit arithmetic before narrowing so hostile dimensions cannot
+    // wrap int in `logical_width * scale` (or in the expected DPI below).
+    const long long expected_width = (long long)logical_width * scale;
+    const long long expected_height = (long long)logical_height * scale;
+    const long long expected_dpi = 96LL * 1024LL * scale;
+    if (expected_width > INT_MAX || expected_height > INT_MAX || expected_dpi > INT32_MAX) {
+        fprintf(stderr, "scaled output dimensions or DPI overflow\n");
         return 2;
     }
 
@@ -160,9 +192,8 @@ int main(int argc, char **argv) {
 
     const int width = DisplayWidth(display, screen);
     const int height = DisplayHeight(display, screen);
-    printf("screen: %dx%d, wanted %dx%d\n", width, height, logical_width * scale,
-           logical_height * scale);
-    if (width != logical_width * scale || height != logical_height * scale) {
+    printf("screen: %dx%d, wanted %lldx%lld\n", width, height, expected_width, expected_height);
+    if (width != expected_width || height != expected_height) {
         failed = 1;
     }
 
@@ -222,7 +253,7 @@ int main(int argc, char **argv) {
     }
     // 1024ths of a point, and 96 is the density X11 assumes when nothing says
     // otherwise — so a scale of 2 is 192dpi and nothing else.
-    if (!have_dpi || xft_dpi != 96 * 1024 * scale) {
+    if (!have_dpi || xft_dpi != expected_dpi) {
         failed = 1;
     }
 

@@ -19,11 +19,15 @@ WS_CLIENT=${2:?}
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tests/support/ipc-trust.sh"
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 2
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 
 cleanup() {
+  if [ -n "${cleanup_done:-}" ]; then
+    return
+  fi
+  cleanup_done=1
   if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
     kill -TERM "$COMPOSITOR_PID" 2>/dev/null
     for _ in $(seq 20); do
@@ -34,7 +38,7 @@ cleanup() {
   fi
   rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # Off whatever session is already running: this starts its own compositor and
 # must not join, or be joined to, the one the developer is sitting in.
@@ -45,10 +49,9 @@ export XDG_RUNTIME_DIR="$WORK/runtime"
 
 # The control socket treats a same-UID process as untrusted unless it is the
 # shell this compositor started or the compositor binary itself. This test
-# drives the socket from python3, so name that executable as trusted, exactly
-# as the cargo test harness names its own. Debug builds honour the variable;
-# a release build refuses it, and require_ipc_trust_exe below skips (77) with
-# the reason named.
+# drives the socket from python3, so name that executable as trusted. Debug
+# builds honour the variable; a release build refuses it, and
+# require_ipc_trust_exe below skips (77) with the reason named.
 export VIEWPORT_IPC_TRUST_EXE="$(command -v python3)"
 
 "$VIEWPORT" --headless --timeout 1 >"$LOG" 2>&1 &

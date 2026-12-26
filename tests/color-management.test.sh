@@ -9,10 +9,10 @@
 # to "can this display do HDR at all", and attaches `windows_bt2100` to an
 # HDR10 swapchain. A mode whose correct behaviour is a fatal protocol error
 # passes when the connection dies, and fails when it does not.
-set -u
+set -uo pipefail
 
-viewport=${1:-build/viewport}
-client=${2:-build/viewport-test-color-management-client}
+viewport=${1:-build/artery}
+client=${2:-build/color-management-client}
 
 for binary in "$viewport" "$client"; do
 	if [ ! -x "$binary" ]; then
@@ -35,7 +35,7 @@ chmod 700 "$workdir/runtime"
 export XDG_RUNTIME_DIR="$workdir/runtime"
 unset WAYLAND_DISPLAY
 
-printf '{ "layout": "tiling" }\n' >"$workdir/config.json"
+printf '{ "layout": "scrolling" }\n' >"$workdir/config.json"
 "$viewport" --headless --width 640 --height 480 \
 	--config "$workdir/config.json" >"$workdir/viewport.log" 2>&1 &
 viewport_pid=$!
@@ -43,7 +43,7 @@ viewport_pid=$!
 display=
 for _ in $(seq 1 100); do
 	display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' \
-		"$workdir/viewport.log" | head -1 | cut -d= -f2)
+		"$workdir/viewport.log" | head -1 | cut -d= -f2 || true)
 	[ -n "$display" ] && break
 	kill -0 "$viewport_pid" 2>/dev/null || break
 	sleep 0.1

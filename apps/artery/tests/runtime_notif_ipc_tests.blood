@@ -1,0 +1,179 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for runtime_dbus notification list/expire/dismiss/action/forget IPC handlers.
+namespace artery.tests
+
+priv fn notif_new_rt() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-notif-ipc-test",
+        space: vein.desktop.Space.new(),
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1280u32,
+        fb_height: 720u32,
+    }
+}
+
+priv fn notif_drop_rt(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn notif_seed(mut rt: artery.runtime.ArteryRuntime) -> (u32, u32) {
+    let (id1, _) = rt.notifications.notify_at(
+        "app1", 0u32, "icon1", "First", "Body1", [], 5000i32, 1u8,
+        "", "", false, false, "/tmp/one.png", "app1.desktop", .Some(":1.10"), 1000u64,
+    )
+    let (id2, _) = rt.notifications.notify_at(
+        "app2", 0u32, "icon2", "Second", "Body2", [], 0i32, 2u8,
+        "", "", false, false, "", "", .Some(":1.20"), 2000u64,
+    )
+    rt.dbus_state.notif_times.insert(id1, 1700000001i64)
+    rt.dbus_state.notif_times.insert(id2, 1700000002i64)
+    (id1, id2)
+}
+
+priv fn notif_find_pos(s: str, needle: str) -> i64 {
+    try { s.find(needle)?.to_i64() } catch { std.NotFound { .. } => -1i64 }
+}
+
+test "notification ipc: list emits newest-first JSON history with notif_times timestamps" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = notif_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        let (id1, id2) = notif_seed(mut rt)
+
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.list\"}")
+        let lines = take_client_lines(mut state, client)
+        assert lines.len() == 1u64
+        let payload = lines[0]
+        assert payload.contains("\"type\":\"notification.history\"")
+        assert payload.contains("\"id\":$id1")
+        assert payload.contains("\"id\":$id2")
+        assert payload.contains("\"app\":\"app1\"")
+        assert payload.contains("\"summary\":\"First\"")
+        assert payload.contains("\"body\":\"Body1\"")
+        assert payload.contains("\"icon\":\"icon1\"")
+        assert payload.contains("\"urgency\":1")
+        assert payload.contains("\"at\":1700000001")
+        assert payload.contains("\"image_path\":\"/tmp/one.png\"")
+        assert payload.contains("\"desktop_entry\":\"app1.desktop\"")
+        assert payload.contains("\"summary\":\"Second\"")
+        assert payload.contains("\"at\":1700000002")
+        // Most recent notification (id2) appears before older id1.
+        let pos2 = notif_find_pos(payload, "\"id\":$id2")
+        let pos1 = notif_find_pos(payload, "\"id\":$id1")
+        assert pos2 >= 0i64
+        assert pos1 > pos2
+
+        notif_drop_rt(move rt)
+    }
+}
+
+test "notification ipc: expire and dismiss clean history, owners, notif_times, broadcast, and ignore id 0" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = notif_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        let (id1, id2) = notif_seed(mut rt)
+
+        // id=0 is a no-op for both expire and dismiss.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.expire\",\"id\":0}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.dismiss\",\"id\":0}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert rt.notifications.history.len() == 2u64
+        assert rt.dbus_state.notif_times.len() == 2u64
+
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.expire\",\"id\":$id1}")
+        let exp_lines = take_client_lines(mut state, client)
+        assert exp_lines.len() == 1u64
+        assert exp_lines[0].contains("\"type\":\"notification.close\"")
+        assert exp_lines[0].contains("\"id\":$id1")
+        assert rt.notifications.history.len() == 1u64
+        assert rt.notifications.history[0].id == id2
+        assert !rt.notifications.owners.contains(id1)
+        assert rt.notifications.owners.contains(id2)
+        assert !rt.dbus_state.notif_times.contains(id1)
+        assert rt.dbus_state.notif_times.contains(id2)
+
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.dismiss\",\"id\":$id2}")
+        let dis_lines = take_client_lines(mut state, client)
+        assert dis_lines.len() == 1u64
+        assert dis_lines[0].contains("\"type\":\"notification.close\"")
+        assert dis_lines[0].contains("\"id\":$id2")
+        assert rt.notifications.history.is_empty()
+        assert rt.notifications.owners.is_empty()
+        assert rt.dbus_state.notif_times.is_empty()
+
+        notif_drop_rt(move rt)
+    }
+}
+
+test "notification ipc: action dismisses target and cleans notif_times while id 0 is a no-op" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = notif_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        let (id1, id2) = notif_seed(mut rt)
+
+        // No dbus_session means no ActionInvoked signal; the notification is still dismissed.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.action\",\"id\":0,\"action\":\"open\"}")
+        assert rt.notifications.history.len() == 2u64
+        assert rt.dbus_state.notif_times.len() == 2u64
+
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.action\",\"id\":$id1,\"action\":\"default\"}")
+        assert rt.notifications.history.len() == 1u64
+        assert rt.notifications.history[0].id == id2
+        assert !rt.notifications.owners.contains(id1)
+        assert rt.notifications.owners.contains(id2)
+        assert !rt.dbus_state.notif_times.contains(id1)
+        assert rt.dbus_state.notif_times.contains(id2)
+        assert take_client_lines(mut state, client).is_empty()
+
+        // Missing action field still dismisses the targeted notification.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.action\",\"id\":$id2}")
+        assert rt.notifications.history.is_empty()
+        assert rt.notifications.owners.is_empty()
+        assert rt.dbus_state.notif_times.is_empty()
+
+        notif_drop_rt(move rt)
+    }
+}
+
+test "notification ipc: forget removes a single ID or clears all history when ID is omitted" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = notif_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        let (id1, id2) = notif_seed(mut rt)
+
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.forget\",\"id\":$id1}")
+        assert rt.notifications.history.len() == 1u64
+        assert rt.notifications.history[0].id == id2
+        assert !rt.notifications.owners.contains(id1)
+        assert rt.notifications.owners.contains(id2)
+        assert !rt.dbus_state.notif_times.contains(id1)
+        assert rt.dbus_state.notif_times.contains(id2)
+        assert take_client_lines(mut state, client).is_empty()
+
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.forget\"}")
+        assert rt.notifications.history.is_empty()
+        assert rt.notifications.owners.is_empty()
+        assert rt.dbus_state.notif_times.is_empty()
+        assert take_client_lines(mut state, client).is_empty()
+
+        // Empty history still serializes as an empty notification.history list.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.list\"}")
+        let empty_lines = take_client_lines(mut state, client)
+        assert empty_lines.len() == 1u64
+        assert empty_lines[0].contains("\"type\":\"notification.history\"")
+        assert !empty_lines[0].contains("\"id\":")
+
+        notif_drop_rt(move rt)
+    }
+}

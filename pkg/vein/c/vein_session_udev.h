@@ -69,6 +69,7 @@ int32_t  vein_seat_close_restricted_internal(uint64_t seat_id, int32_t dev_id);
 int32_t  vein_seat_socketpair_unix(int32_t *out_fd0, int32_t *out_fd1);
 int32_t  vein_seat_fd_read(int32_t fd, uint8_t *buf, size_t cap);
 int32_t  vein_seat_fd_write(int32_t fd, const uint8_t *buf, size_t len);
+int32_t  vein_seat_fd_write_with_fd(int32_t fd, const uint8_t *buf, size_t len, int32_t attach_fd);
 void     vein_seat_fd_close(int32_t fd);
 
 // libudev enumeration and hotplug monitor

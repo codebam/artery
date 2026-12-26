@@ -1,0 +1,1186 @@
+namespace vein
+
+// Focused negative/edge coverage for handlers/output_mgmt.blood:
+//   * zxdg_output_v1 v1/v2/v3 event gating + unknown wl_output rejection
+//   * zwlr_output_power_v1 invalid mode + ownership/headless/locked/notify/gone
+//   * zwlr_gamma_control_v1 invalid gamma + size/replacement/lock/destroy/fd cleanup
+//   * wp_drm_lease_* wrong-device / duplicate / empty / lock / withdrawn rejections
+//   * zwlr_output_configuration_v1 head mutation lock after apply
+
+priv fn wt_ev_req(
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    args: [wl.RawArg],
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn wt_ev_bind(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    version: u32,
+    global_id: u32,
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_GLOBAL_BIND
+    raw.iface_idx = iface_idx
+    raw.version = version
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.global_id = global_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn wt_ev_disconnect(client_id: u64) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_CLIENT_DISCONNECT
+    raw.client_id = client_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn wt_ev_obj_destroy(client_id: u64, obj_id: u64) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_OBJ_DESTROY
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn wt_space_one_output(id: u64, name: str, w: i32, h: i32) -> desktop.Space {
+    let space = desktop.Space.new()
+    let o = desktop.Output.new(id, name, "Test", "Panel", "SN123", 600i32, 340i32, w, h, 60000i32)
+    space.add_output(move o)
+    space
+}
+
+priv fn wt_mk_client(disp: vein.wl.Display) -> (u64, i32) needs { VeinSys, vein.loop.VeinLoopSys } {
+    let srv_fd: i32 = -1i32
+    let cli_fd: i32 = -1i32
+    let rc = vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd)
+    if rc != 0i32 {
+        return (0u64, -1i32)
+    }
+    let cid = VeinSys.wl_client_create_fd(disp.handle, srv_fd, wl.CAP_DEFAULT)
+    (cid, cli_fd)
+}
+
+priv fn wt_fd_open(fd: i32) -> bool needs { vein.loop.VeinLoopSys } {
+    if fd < 0i32 {
+        return false
+    }
+    vein.loop.VeinLoopSys.test_memfd_truncate(fd, 4u64) == 0i32
+}
+
+priv fn wt_set_nonblock(fd: i32) needs { std.os.Libc } {
+    let flags = std.os.Libc.fcntl(fd, 3i32, 0i32) ?? -1i32
+    if flags >= 0i32 {
+        let _ = std.os.Libc.fcntl(fd, 4i32, flags | 2048i32) ?? -1i32
+    }
+}
+
+// Flush server-side Wayland events to the test socketpair then drain every
+// available byte without ever blocking (client fd is O_NONBLOCK).
+priv fn wt_wire_read(disp: vein.wl.Display, cli_fd: i32) -> Vec<u8> needs { VeinSys, std.os.Libc } {
+    disp.flush()
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    loop {
+        let n = std.os.Libc.read(cli_fd, mut buf.slice_mut(0u64, 4096u64)) ?? -1i64
+        if n <= 0i64 {
+            break
+        }
+        let cnt = n.to_u64()
+        for i in 0..cnt {
+            out.push(buf[i])
+        }
+    }
+    out
+}
+
+priv fn wt_u32_le(bytes: [u8], off: u64) -> u32 {
+    if off + 4u64 > bytes.len() {
+        return 0u32
+    }
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+@derive(Copy)
+struct WtMsg {
+    obj: u32
+    opcode: u32
+    size: u32
+    offset: u64
+}
+
+// Decode Wayland wire messages: object id (u32), then (size<<16)|opcode (u32).
+priv fn wt_parse(bytes: [u8]) -> Vec<WtMsg> {
+    let out: Vec<WtMsg> = []
+    let pos = 0u64
+    while pos + 8u64 <= bytes.len() {
+        let obj = wt_u32_le(bytes, pos)
+        let hdr = wt_u32_le(bytes, pos + 4u64)
+        let opcode = hdr & 0xffffu32
+        let size = hdr >> 16u32
+        if size < 8u32 {
+            break
+        }
+        let sz64 = size.to_u64()
+        if pos + sz64 > bytes.len() {
+            break
+        }
+        out.push(WtMsg { obj, opcode, size, offset: pos })
+        pos = pos + sz64
+    }
+    out
+}
+
+priv fn wt_count_opcode(msgs: Vec<WtMsg>, opcode: u32) -> u64 {
+    let n = 0u64
+    for m in msgs {
+        if m.opcode == opcode {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn wt_count_obj_opcode(msgs: Vec<WtMsg>, obj: u32, opcode: u32) -> u64 {
+    let n = 0u64
+    for m in msgs {
+        if m.obj == obj && m.opcode == opcode {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn wt_obj_for_opcode(msgs: Vec<WtMsg>, opcode: u32) -> u32 {
+    for m in msgs {
+        if m.opcode == opcode {
+            return m.obj
+        }
+    }
+    0u32
+}
+
+// First wl_display.error code in the wire bytes, or -1 if none posted.
+priv fn wt_display_error_code(msgs: Vec<WtMsg>, bytes: [u8]) -> i64 {
+    for m in msgs {
+        if m.obj == 1u32 && m.opcode == 0u32 && m.size >= 20u32 {
+            return wt_u32_le(bytes, m.offset + 12u64).to_i64()
+        }
+    }
+    -1i64
+}
+
+// First wl_display.error target object id (wire id), or 0 if none.
+priv fn wt_display_error_target(msgs: Vec<WtMsg>, bytes: [u8]) -> u32 {
+    for m in msgs {
+        if m.obj == 1u32 && m.opcode == 0u32 && m.size >= 20u32 {
+            return wt_u32_le(bytes, m.offset + 8u64)
+        }
+    }
+    0u32
+}
+
+priv fn wt_cleanup_client(disp: vein.wl.Display, cli_fd: i32) needs { VeinSys, vein.loop.VeinLoopSys } {
+    if cli_fd >= 0i32 {
+        vein.loop.VeinLoopSys.close_fd(cli_fd)
+    }
+    disp.destroy()
+}
+
+priv fn wt_gamma_obj_for_output(om: handlers.OutputMgmtState, output_id: u64) -> u64 {
+    for g in om.gammas {
+        if g.output_id == output_id {
+            return g.obj_id
+        }
+    }
+    0u64
+}
+
+priv fn wt_gamma_size_for_output(om: handlers.OutputMgmtState, output_id: u64) -> u32 {
+    for g in om.gammas {
+        if g.output_id == output_id {
+            return g.gamma_size
+        }
+    }
+    0u32
+}
+
+priv fn wt_lease_conn_obj(om: handlers.OutputMgmtState, card_index: u32, connector_id: u32) -> u64 {
+    for h in om.lease_connectors {
+        if h.card_index == card_index && h.connector_id == connector_id {
+            return h.obj_id
+        }
+    }
+    0u64
+}
+
+priv fn wt_lease_bind(
+    mut om: handlers.OutputMgmtState,
+    mut space: desktop.Space,
+    cid: u64,
+    global_id: u32,
+    card_index: u32,
+    connector_id: u32,
+    name: str,
+) -> u64 needs { VeinSys } {
+    om.register_lease_card(global_id, card_index, -1i32)
+    om.add_lease_connector(card_index, connector_id, name, name)
+    let dev = VeinSys.wl_resource_create_server(cid, proto.IFACE_WP_DRM_LEASE_DEVICE_V1, 1u32)
+    let _ = om.handle_event(
+        wt_ev_bind(cid, dev, proto.IFACE_WP_DRM_LEASE_DEVICE_V1, 1u32, global_id),
+        mut space,
+    )
+    dev
+}
+
+priv fn wt_lease_create_request(
+    mut om: handlers.OutputMgmtState,
+    mut space: desktop.Space,
+    cid: u64,
+    dev: u64,
+    req: u64,
+) needs { VeinSys } {
+    let _ = om.handle_event(
+        wt_ev_req(cid, dev, req, proto.IFACE_WP_DRM_LEASE_DEVICE_V1, proto.REQ_WP_DRM_LEASE_DEVICE_V1_CREATE_LEASE_REQUEST, [wl.RawArg.empty()]),
+        mut space,
+    )
+}
+
+test "xdg_output v1 v2 v3 gates name description and done routing" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cli_fd >= 0i32
+        wt_set_nonblock(cli_fd)
+
+        let wl_out = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_OUTPUT, 4u32)
+        assert wl_out != 0u64
+        VeinSys.wl_set_surface_output(wl_out, 5u64)
+        let space = wt_space_one_output(5u64, "HDMI-A-1", 1920i32, 1080i32)
+        let om = handlers.OutputMgmtState.new(false)
+
+        // v1: logical_position + logical_size + xdg_output.done only (no name/description, no wl_output.done).
+        let xdg1 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZXDG_OUTPUT_V1, 1u32)
+        assert xdg1 != 0u64
+        assert VeinSys.wl_obj_version(xdg1) == 1u32
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, xdg1, proto.IFACE_ZXDG_OUTPUT_MANAGER_V1, proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT, [wl.RawArg.empty(), wl.RawArg.obj(wl_out)]),
+            mut space,
+        )
+        let wire1 = wt_wire_read(disp, cli_fd)
+        let m1 = wt_parse(wire1.view_of())
+        assert m1.len() == 3u64
+        let xobj1 = m1[0].obj
+        assert xobj1 != 0u32
+        assert m1[0].opcode == proto.EV_ZXDG_OUTPUT_V1_LOGICAL_POSITION
+        assert m1[1].opcode == proto.EV_ZXDG_OUTPUT_V1_LOGICAL_SIZE
+        assert m1[2].opcode == proto.EV_ZXDG_OUTPUT_V1_DONE
+        for m in m1 {
+            assert m.obj == xobj1
+        }
+        assert wt_count_opcode(m1, proto.EV_ZXDG_OUTPUT_V1_NAME) == 0u64
+        assert wt_count_opcode(m1, proto.EV_ZXDG_OUTPUT_V1_DESCRIPTION) == 0u64
+        assert wt_count_obj_opcode(m1, xobj1, proto.EV_ZXDG_OUTPUT_V1_DONE) == 1u64
+
+        // v2: name/description are added, but done still lives on xdg_output (no wl_output.done).
+        let xdg2 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZXDG_OUTPUT_V1, 2u32)
+        assert xdg2 != 0u64
+        assert VeinSys.wl_obj_version(xdg2) == 2u32
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, xdg2, proto.IFACE_ZXDG_OUTPUT_MANAGER_V1, proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT, [wl.RawArg.empty(), wl.RawArg.obj(wl_out)]),
+            mut space,
+        )
+        let wire2 = wt_wire_read(disp, cli_fd)
+        let m2 = wt_parse(wire2.view_of())
+        assert m2.len() == 5u64
+        let xobj2 = m2[0].obj
+        assert xobj2 != 0u32
+        assert xobj2 != xobj1
+        assert m2[0].opcode == proto.EV_ZXDG_OUTPUT_V1_LOGICAL_POSITION
+        assert m2[1].opcode == proto.EV_ZXDG_OUTPUT_V1_LOGICAL_SIZE
+        assert m2[2].opcode == proto.EV_ZXDG_OUTPUT_V1_NAME
+        assert m2[3].opcode == proto.EV_ZXDG_OUTPUT_V1_DESCRIPTION
+        assert m2[4].opcode == proto.EV_ZXDG_OUTPUT_V1_DONE
+        for m in m2 {
+            assert m.obj == xobj2
+        }
+        assert wt_count_obj_opcode(m2, xobj2, proto.EV_ZXDG_OUTPUT_V1_DONE) == 1u64
+        // No opcode-2 event on any object other than xdg_output (no wl_output.done).
+        assert wt_count_opcode(m2, proto.EV_WL_OUTPUT_DONE) == 1u64
+
+        // v3: name/description present, xdg_output.done dropped, wl_output.done emitted on wl_output.
+        let xdg3 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZXDG_OUTPUT_V1, 3u32)
+        assert xdg3 != 0u64
+        assert VeinSys.wl_obj_version(xdg3) == 3u32
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, xdg3, proto.IFACE_ZXDG_OUTPUT_MANAGER_V1, proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT, [wl.RawArg.empty(), wl.RawArg.obj(wl_out)]),
+            mut space,
+        )
+        let wire3 = wt_wire_read(disp, cli_fd)
+        let m3 = wt_parse(wire3.view_of())
+        assert m3.len() == 5u64
+        let xobj3 = m3[0].obj
+        assert xobj3 != 0u32
+        assert xobj3 != xobj2
+        assert m3[0].opcode == proto.EV_ZXDG_OUTPUT_V1_LOGICAL_POSITION
+        assert m3[1].opcode == proto.EV_ZXDG_OUTPUT_V1_LOGICAL_SIZE
+        assert m3[2].opcode == proto.EV_ZXDG_OUTPUT_V1_NAME
+        assert m3[3].opcode == proto.EV_ZXDG_OUTPUT_V1_DESCRIPTION
+        assert wt_count_obj_opcode(m3, xobj3, proto.EV_ZXDG_OUTPUT_V1_DONE) == 0u64
+        assert wt_count_opcode(m3, proto.EV_WL_OUTPUT_DONE) == 1u64
+        let done_obj = wt_obj_for_opcode(m3, proto.EV_WL_OUTPUT_DONE)
+        assert done_obj != 0u32
+        assert done_obj != xobj3
+        // The event stream has 5 messages total: 4 on xdg_output plus wl_output.done.
+        assert wt_count_obj_opcode(m3, xobj3, proto.EV_WL_OUTPUT_DONE) == 0u64
+        assert om.xdg_outputs.len() == 3u64
+        assert space.outputs[0].xdg_outputs.len() == 3u64
+
+        wt_cleanup_client(disp, cli_fd)
+    }
+}
+
+test "xdg_output rejects non-zero unknown and foreign wl_output ids" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid_a, cli_a) = wt_mk_client(disp)
+        let (cid_b, cli_b) = wt_mk_client(disp)
+        assert cid_a != 0u64
+        assert cid_b != 0u64
+        assert cid_a != cid_b
+        assert cli_a >= 0i32
+        assert cli_b >= 0i32
+        wt_set_nonblock(cli_a)
+
+        let wl_out_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_WL_OUTPUT, 4u32)
+        let wl_out_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_OUTPUT, 4u32)
+        assert wl_out_a != 0u64
+        assert wl_out_b != 0u64
+        VeinSys.wl_set_surface_output(wl_out_a, 5u64)
+        VeinSys.wl_set_surface_output(wl_out_b, 5u64)
+
+        let space = wt_space_one_output(5u64, "HDMI-A-1", 1920i32, 1080i32)
+        let om = handlers.OutputMgmtState.new(false)
+        let xdg_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_ZXDG_OUTPUT_V1, 3u32)
+        assert xdg_a != 0u64
+
+        // Unknown non-zero wl_output object must not fall back to outputs[0].
+        let _ = om.handle_event(
+            wt_ev_req(cid_a, 10u64, xdg_a, proto.IFACE_ZXDG_OUTPUT_MANAGER_V1, proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT, [wl.RawArg.empty(), wl.RawArg.obj(9999u64)]),
+            mut space,
+        )
+        assert om.xdg_outputs.is_empty()
+        assert space.outputs[0].xdg_outputs.is_empty()
+
+        // Raw numeric output id that is not mapped through a wl_output object is rejected too.
+        let _ = om.handle_event(
+            wt_ev_req(cid_a, 10u64, xdg_a, proto.IFACE_ZXDG_OUTPUT_MANAGER_V1, proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT, [wl.RawArg.empty(), wl.RawArg.obj(5u64)]),
+            mut space,
+        )
+        assert om.xdg_outputs.is_empty()
+        assert space.outputs[0].xdg_outputs.is_empty()
+
+        // Foreign client's wl_output object is rejected before resolving/emitting.
+        let _ = om.handle_event(
+            wt_ev_req(cid_a, 10u64, xdg_a, proto.IFACE_ZXDG_OUTPUT_MANAGER_V1, proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT, [wl.RawArg.empty(), wl.RawArg.obj(wl_out_b)]),
+            mut space,
+        )
+        assert om.xdg_outputs.is_empty()
+        assert space.outputs[0].xdg_outputs.is_empty()
+        let wire_rej = wt_wire_read(disp, cli_a)
+        assert wire_rej.is_empty()
+
+        // Own mapped wl_output registers normally.
+        let _ = om.handle_event(
+            wt_ev_req(cid_a, 10u64, xdg_a, proto.IFACE_ZXDG_OUTPUT_MANAGER_V1, proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT, [wl.RawArg.empty(), wl.RawArg.obj(wl_out_a)]),
+            mut space,
+        )
+        assert om.xdg_outputs.len() == 1u64
+        assert om.xdg_outputs[0].obj_id == xdg_a
+        assert om.xdg_outputs[0].output_id == 5u64
+        assert om.xdg_outputs[0].wl_output_obj_id == wl_out_a
+        assert space.outputs[0].xdg_outputs == [xdg_a]
+
+        // zxdg_output_v1.destroy unbinds and removes the record.
+        let _ = om.handle_event(
+            wt_ev_req(cid_a, xdg_a, 0u64, proto.IFACE_ZXDG_OUTPUT_V1, proto.REQ_ZXDG_OUTPUT_V1_DESTROY, []),
+            mut space,
+        )
+        assert om.xdg_outputs.is_empty()
+        assert space.outputs[0].xdg_outputs.is_empty()
+
+        // Client disconnect also removes xdg_output from handler and output.
+        let xdg_a2 = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_ZXDG_OUTPUT_V1, 3u32)
+        assert xdg_a2 != 0u64
+        let _ = om.handle_event(
+            wt_ev_req(cid_a, 10u64, xdg_a2, proto.IFACE_ZXDG_OUTPUT_MANAGER_V1, proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT, [wl.RawArg.empty(), wl.RawArg.obj(wl_out_a)]),
+            mut space,
+        )
+        assert om.xdg_outputs.len() == 1u64
+        assert !om.handle_event(wt_ev_disconnect(cid_a), mut space)
+        assert om.xdg_outputs.is_empty()
+        assert space.outputs[0].xdg_outputs.is_empty()
+
+        // Destroying the client's wl_output prunes matching xdg_output records.
+        let xdg_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_ZXDG_OUTPUT_V1, 3u32)
+        assert xdg_b != 0u64
+        let _ = om.handle_event(
+            wt_ev_req(cid_b, 10u64, xdg_b, proto.IFACE_ZXDG_OUTPUT_MANAGER_V1, proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT, [wl.RawArg.empty(), wl.RawArg.obj(wl_out_b)]),
+            mut space,
+        )
+        assert om.xdg_outputs.len() == 1u64
+        assert !om.handle_event(wt_ev_obj_destroy(cid_b, wl_out_b), mut space)
+        assert om.xdg_outputs.is_empty()
+
+        vein.loop.VeinLoopSys.close_fd(cli_a)
+        vein.loop.VeinLoopSys.close_fd(cli_b)
+        disp.destroy()
+    }
+}
+
+test "output power invalid mode posts INVALID_MODE error without state change" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cli_fd >= 0i32
+        wt_set_nonblock(cli_fd)
+
+        let wl_out = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_OUTPUT, 4u32)
+        assert wl_out != 0u64
+        VeinSys.wl_set_surface_output(wl_out, 5u64)
+        let space = wt_space_one_output(5u64, "eDP-1", 1920i32, 1080i32)
+        let om = handlers.OutputMgmtState.new(false)
+
+        let pow = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_POWER_V1, 1u32)
+        assert pow != 0u64
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, pow, proto.IFACE_ZWLR_OUTPUT_POWER_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_POWER_MANAGER_V1_GET_OUTPUT_POWER, [wl.RawArg.empty(), wl.RawArg.obj(wl_out)]),
+            mut space,
+        )
+        assert om.powers.len() == 1u64
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        // Initial MODE event identifies the power object on the wire.
+        let wire0 = wt_wire_read(disp, cli_fd)
+        let m0 = wt_parse(wire0.view_of())
+        assert m0.len() == 1u64
+        assert m0[0].opcode == proto.EV_ZWLR_OUTPUT_POWER_V1_MODE
+        assert wt_u32_le(wire0.view_of(), m0[0].offset + 8u64) == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        let pow_wire = m0[0].obj
+        assert pow_wire != 0u32
+
+        // Invalid mode 99 -> INVALID_MODE protocol error, no state mutation or MODE event.
+        let _ = om.handle_event(
+            wt_ev_req(cid, pow, 0u64, proto.IFACE_ZWLR_OUTPUT_POWER_V1, proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE, [wl.RawArg.uint(99u32)]),
+            mut space,
+        )
+        assert om.powers.len() == 1u64
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        assert om.pending_power_modes.is_empty()
+        assert space.outputs[0].power_on
+        let wire = wt_wire_read(disp, cli_fd)
+        let msgs = wt_parse(wire.view_of())
+        assert wt_display_error_code(msgs, wire.view_of()) == proto.ENUM_ZWLR_OUTPUT_POWER_V1_ERROR_INVALID_MODE.to_i64()
+        assert wt_display_error_target(msgs, wire.view_of()) == pow_wire
+        assert wt_count_obj_opcode(msgs, pow_wire, proto.EV_ZWLR_OUTPUT_POWER_V1_MODE) == 0u64
+
+        wt_cleanup_client(disp, cli_fd)
+    }
+}
+
+test "output power single owner headless locked notify and output_gone" {
+    provide { VeinSys } {
+        let space = wt_space_one_output(5u64, "eDP-1", 1920i32, 1080i32)
+        let om = handlers.OutputMgmtState.new(false)
+
+        // First client acquires the single power controller.
+        let _ = om.handle_event(
+            wt_ev_req(1u64, 10u64, 100u64, proto.IFACE_ZWLR_OUTPUT_POWER_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_POWER_MANAGER_V1_GET_OUTPUT_POWER, [wl.RawArg.empty(), wl.RawArg.obj(0u64)]),
+            mut space,
+        )
+        assert om.powers.len() == 1u64
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        assert om.pending_power_modes.is_empty()
+
+        // Second client requesting same output is refused (single owner, no record).
+        let _ = om.handle_event(
+            wt_ev_req(2u64, 11u64, 101u64, proto.IFACE_ZWLR_OUTPUT_POWER_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_POWER_MANAGER_V1_GET_OUTPUT_POWER, [wl.RawArg.empty(), wl.RawArg.obj(0u64)]),
+            mut space,
+        )
+        assert om.powers.len() == 1u64
+        assert om.powers[0].obj_id == 100u64
+
+        // Session locked: SET_MODE OFF is ignored and never toggles DPMS.
+        om.session_locked = true
+        let _ = om.handle_event(
+            wt_ev_req(1u64, 100u64, 0u64, proto.IFACE_ZWLR_OUTPUT_POWER_V1, proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE, [wl.RawArg.uint(proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF)]),
+            mut space,
+        )
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        assert space.outputs[0].power_on
+        assert om.pending_power_modes.is_empty()
+
+        // Headless guard also ignores SET_MODE on an existing controller.
+        om.session_locked = false
+        om.headless = true
+        let _ = om.handle_event(
+            wt_ev_req(1u64, 100u64, 0u64, proto.IFACE_ZWLR_OUTPUT_POWER_V1, proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE, [wl.RawArg.uint(proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF)]),
+            mut space,
+        )
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        assert space.outputs[0].power_on
+        assert om.pending_power_modes.is_empty()
+        om.headless = false
+
+        // Unlocked SET_MODE OFF updates watcher, output power_on, and queues pending DPMS.
+        let _ = om.handle_event(
+            wt_ev_req(1u64, 100u64, 0u64, proto.IFACE_ZWLR_OUTPUT_POWER_V1, proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE, [wl.RawArg.uint(proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF)]),
+            mut space,
+        )
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF
+        assert !space.outputs[0].power_on
+        assert om.pending_power_modes.len() == 1u64
+        assert om.pending_power_modes[0].0 == 5u64
+        assert !om.pending_power_modes[0].1
+
+        // External DPMS wake updates the watcher; unrelated output id is ignored.
+        om.notify_output_power_changed(5u64, true)
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        om.notify_output_power_changed(99u64, false)
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        om.notify_output_power_changed(5u64, false)
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF
+
+        // output_gone fails/removes only controllers bound to that output.
+        om.powers.push(handlers.OutputPowerRecord {
+            obj_id: 102u64,
+            client_id: 3u64,
+            output_id: 6u64,
+            mode: proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON,
+        })
+        om.output_gone(5u64)
+        assert om.powers.len() == 1u64
+        assert om.powers[0].obj_id == 102u64
+        assert om.powers[0].output_id == 6u64
+
+        // Headless manager refuses every GET_OUTPUT_POWER with no records created.
+        let om_h = handlers.OutputMgmtState.new(true)
+        let space_h = wt_space_one_output(7u64, "HEADLESS-1", 1920i32, 1080i32)
+        let _ = om_h.handle_event(
+            wt_ev_req(1u64, 10u64, 300u64, proto.IFACE_ZWLR_OUTPUT_POWER_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_POWER_MANAGER_V1_GET_OUTPUT_POWER, [wl.RawArg.empty(), wl.RawArg.obj(0u64)]),
+            mut space_h,
+        )
+        assert om_h.powers.is_empty()
+    }
+}
+
+test "gamma control invalid gamma fd posts INVALID_GAMMA error" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cli_fd >= 0i32
+        wt_set_nonblock(cli_fd)
+
+        let wl_out = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_OUTPUT, 4u32)
+        assert wl_out != 0u64
+        VeinSys.wl_set_surface_output(wl_out, 5u64)
+        let space = wt_space_one_output(5u64, "DP-1", 2560i32, 1440i32)
+        let om = handlers.OutputMgmtState.new(false)
+        om.set_output_gamma_size(5u64, 1024u32)
+
+        let gamma = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, 1u32)
+        assert gamma != 0u64
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, gamma, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(wl_out)]),
+            mut space,
+        )
+        assert om.gammas.len() == 1u64
+        assert om.gammas[0].gamma_size == 1024u32
+        let wire0 = wt_wire_read(disp, cli_fd)
+        let m0 = wt_parse(wire0.view_of())
+        assert m0.len() == 1u64
+        assert m0[0].opcode == proto.EV_ZWLR_GAMMA_CONTROL_V1_GAMMA_SIZE
+        assert wt_u32_le(wire0.view_of(), m0[0].offset + 8u64) == 1024u32
+        let gamma_wire = m0[0].obj
+        assert gamma_wire != 0u32
+
+        // Negative FD -> INVALID_GAMMA protocol error, controller remains intact.
+        let _ = om.handle_event(
+            wt_ev_req(cid, gamma, 0u64, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, proto.REQ_ZWLR_GAMMA_CONTROL_V1_SET_GAMMA, [wl.RawArg.fd(-1i32)]),
+            mut space,
+        )
+        assert om.gammas.len() == 1u64
+        assert om.pending_gamma_fds.is_empty()
+        assert om.pending_gamma_fd_records.is_empty()
+        let wire = wt_wire_read(disp, cli_fd)
+        let msgs = wt_parse(wire.view_of())
+        assert wt_display_error_code(msgs, wire.view_of()) == proto.ENUM_ZWLR_GAMMA_CONTROL_V1_ERROR_INVALID_GAMMA.to_i64()
+        assert wt_display_error_target(msgs, wire.view_of()) == gamma_wire
+
+        wt_cleanup_client(disp, cli_fd)
+    }
+}
+
+test "gamma control per-output size replacement lock destroy reset and pending fd cleanup" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        let (cid_b, cli_b) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cid_b != 0u64
+        assert cid != cid_b
+        assert cli_fd >= 0i32
+        assert cli_b >= 0i32
+
+        let wl5 = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_OUTPUT, 4u32)
+        let wl6 = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_OUTPUT, 4u32)
+        let wl7 = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_OUTPUT, 4u32)
+        let wl5_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_OUTPUT, 4u32)
+        assert wl5 != 0u64
+        assert wl6 != 0u64
+        assert wl7 != 0u64
+        assert wl5_b != 0u64
+        VeinSys.wl_set_surface_output(wl5, 5u64)
+        VeinSys.wl_set_surface_output(wl6, 6u64)
+        VeinSys.wl_set_surface_output(wl7, 7u64)
+        VeinSys.wl_set_surface_output(wl5_b, 5u64)
+
+        let space = desktop.Space.new()
+        space.add_output(desktop.Output.new(5u64, "DP-1", "Test", "Panel", "SN1", 600i32, 340i32, 2560i32, 1440i32, 60000i32))
+        space.add_output(desktop.Output.new(6u64, "DP-2", "Test", "Panel", "SN2", 600i32, 340i32, 1920i32, 1080i32, 60000i32))
+        space.add_output(desktop.Output.new(7u64, "DP-3", "Test", "Panel", "SN3", 600i32, 340i32, 1280i32, 720i32, 60000i32))
+
+        let om = handlers.OutputMgmtState.new(false)
+        om.set_output_gamma_size(5u64, 1024u32)
+        om.set_output_gamma_size(6u64, 512u32)
+        om.set_output_gamma_size(7u64, 0u32)
+        assert om.effective_gamma_size(5u64) == 1024u32
+        assert om.effective_gamma_size(6u64) == 512u32
+        assert om.effective_gamma_size(7u64) == 0u32
+        assert om.effective_gamma_size(99u64) == 256u32
+
+        // Per-output sizes honored; size 0 refuses control.
+        let g5 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, 1u32)
+        let g6 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, 1u32)
+        let g7 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, 1u32)
+        assert g5 != 0u64
+        assert g6 != 0u64
+        assert g7 != 0u64
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, g5, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(wl5)]),
+            mut space,
+        )
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, g6, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(wl6)]),
+            mut space,
+        )
+        assert om.gammas.len() == 2u64
+        assert wt_gamma_size_for_output(om, 5u64) == 1024u32
+        assert wt_gamma_size_for_output(om, 6u64) == 512u32
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, g7, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(wl7)]),
+            mut space,
+        )
+        assert om.gammas.len() == 2u64
+        assert wt_gamma_obj_for_output(om, 7u64) == 0u64
+
+        // Replacement policy fails previous controller without queueing a reset.
+        let g5b = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, 1u32)
+        assert g5b != 0u64
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, g5b, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(wl5)]),
+            mut space,
+        )
+        assert om.gammas.len() == 2u64
+        assert wt_gamma_obj_for_output(om, 5u64) == g5b
+        assert om.pending_gamma_resets.is_empty()
+
+        // Pending FD queued on the winning controller, then closed when replaced.
+        let payload: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let fd_a = VeinSys.wl_create_memfd_with_bytes(payload, std.ffi.CSize.from_u64(4u64))
+        assert fd_a >= 0i32
+        assert wt_fd_open(fd_a)
+        let _ = om.handle_event(
+            wt_ev_req(cid, g5b, 0u64, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, proto.REQ_ZWLR_GAMMA_CONTROL_V1_SET_GAMMA, [wl.RawArg.fd(fd_a)]),
+            mut space,
+        )
+        assert om.pending_gamma_fd_records.len() == 1u64
+        assert om.pending_gamma_fds.len() == 1u64
+        assert om.pending_gamma_fd_records[0].output_id == 5u64
+        assert om.pending_gamma_fd_records[0].expected_size == 1024u32
+
+        let g5c = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, 1u32)
+        assert g5c != 0u64
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, g5c, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(wl5)]),
+            mut space,
+        )
+        assert wt_gamma_obj_for_output(om, 5u64) == g5c
+        assert om.pending_gamma_fd_records.is_empty()
+        assert om.pending_gamma_fds.is_empty()
+        assert om.pending_gamma_resets.is_empty()
+        assert !wt_fd_open(fd_a)
+
+        // DESTROY request queues reset and closes the unconsumed pending FD.
+        let fd_b = VeinSys.wl_create_memfd_with_bytes(payload, std.ffi.CSize.from_u64(4u64))
+        assert fd_b >= 0i32
+        assert wt_fd_open(fd_b)
+        let _ = om.handle_event(
+            wt_ev_req(cid, g5c, 0u64, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, proto.REQ_ZWLR_GAMMA_CONTROL_V1_SET_GAMMA, [wl.RawArg.fd(fd_b)]),
+            mut space,
+        )
+        assert om.pending_gamma_fd_records.len() == 1u64
+        let _ = om.handle_event(
+            wt_ev_req(cid, g5c, 0u64, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, proto.REQ_ZWLR_GAMMA_CONTROL_V1_DESTROY, []),
+            mut space,
+        )
+        assert wt_gamma_obj_for_output(om, 5u64) == 0u64
+        assert wt_gamma_obj_for_output(om, 6u64) == g6
+        assert om.pending_gamma_fd_records.is_empty()
+        assert om.pending_gamma_fds.is_empty()
+        assert !wt_fd_open(fd_b)
+        assert om.take_pending_gamma_resets() == [5u64]
+
+        // Client disconnect closes unconsumed pending FD and queues reset.
+        let gdisc = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, 1u32)
+        assert gdisc != 0u64
+        let _ = om.handle_event(
+            wt_ev_req(cid_b, 20u64, gdisc, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(wl5_b)]),
+            mut space,
+        )
+        assert wt_gamma_obj_for_output(om, 5u64) == gdisc
+        let fd_c = VeinSys.wl_create_memfd_with_bytes(payload, std.ffi.CSize.from_u64(4u64))
+        assert fd_c >= 0i32
+        let _ = om.handle_event(
+            wt_ev_req(cid_b, gdisc, 0u64, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, proto.REQ_ZWLR_GAMMA_CONTROL_V1_SET_GAMMA, [wl.RawArg.fd(fd_c)]),
+            mut space,
+        )
+        assert om.pending_gamma_fd_records.len() == 1u64
+        assert !om.handle_event(wt_ev_disconnect(cid_b), mut space)
+        assert wt_gamma_obj_for_output(om, 5u64) == 0u64
+        assert om.pending_gamma_fd_records.is_empty()
+        assert om.pending_gamma_fds.is_empty()
+        assert !wt_fd_open(fd_c)
+        assert om.take_pending_gamma_resets() == [5u64]
+
+        // EV_OBJ_DESTROY closes pending FD and queues reset too.
+        let g5e = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, 1u32)
+        assert g5e != 0u64
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, g5e, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(wl5)]),
+            mut space,
+        )
+        let fd_d = VeinSys.wl_create_memfd_with_bytes(payload, std.ffi.CSize.from_u64(4u64))
+        assert fd_d >= 0i32
+        let _ = om.handle_event(
+            wt_ev_req(cid, g5e, 0u64, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, proto.REQ_ZWLR_GAMMA_CONTROL_V1_SET_GAMMA, [wl.RawArg.fd(fd_d)]),
+            mut space,
+        )
+        assert om.pending_gamma_fd_records.len() == 1u64
+        assert !om.handle_event(wt_ev_obj_destroy(cid, g5e), mut space)
+        assert wt_gamma_obj_for_output(om, 5u64) == 0u64
+        assert om.pending_gamma_fd_records.is_empty()
+        assert !wt_fd_open(fd_d)
+        assert om.take_pending_gamma_resets() == [5u64]
+
+        // Locked session closes the incoming FD and drops controller.
+        let g5f = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, 1u32)
+        assert g5f != 0u64
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, g5f, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(wl5)]),
+            mut space,
+        )
+        assert wt_gamma_obj_for_output(om, 5u64) == g5f
+        om.session_locked = true
+        let fd_lock = VeinSys.wl_create_memfd_with_bytes(payload, std.ffi.CSize.from_u64(4u64))
+        assert fd_lock >= 0i32
+        assert wt_fd_open(fd_lock)
+        let _ = om.handle_event(
+            wt_ev_req(cid, g5f, 0u64, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, proto.REQ_ZWLR_GAMMA_CONTROL_V1_SET_GAMMA, [wl.RawArg.fd(fd_lock)]),
+            mut space,
+        )
+        assert !wt_fd_open(fd_lock)
+        assert wt_gamma_obj_for_output(om, 5u64) == 0u64
+        assert om.pending_gamma_fd_records.is_empty()
+        assert om.pending_gamma_fds.is_empty()
+        om.session_locked = false
+
+        // output_gone closes queued pending FD and clears per-output gamma size.
+        let g5g = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, 1u32)
+        assert g5g != 0u64
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, g5g, proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1, proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL, [wl.RawArg.empty(), wl.RawArg.obj(wl5)]),
+            mut space,
+        )
+        let fd_e = VeinSys.wl_create_memfd_with_bytes(payload, std.ffi.CSize.from_u64(4u64))
+        assert fd_e >= 0i32
+        let _ = om.handle_event(
+            wt_ev_req(cid, g5g, 0u64, proto.IFACE_ZWLR_GAMMA_CONTROL_V1, proto.REQ_ZWLR_GAMMA_CONTROL_V1_SET_GAMMA, [wl.RawArg.fd(fd_e)]),
+            mut space,
+        )
+        assert om.pending_gamma_fd_records.len() == 1u64
+        om.output_gone(5u64)
+        assert !wt_fd_open(fd_e)
+        assert wt_gamma_obj_for_output(om, 5u64) == 0u64
+        assert wt_gamma_obj_for_output(om, 6u64) == g6
+        assert om.pending_gamma_fd_records.is_empty()
+        assert om.pending_gamma_fds.is_empty()
+        assert om.effective_gamma_size(5u64) == 256u32
+
+        vein.loop.VeinLoopSys.close_fd(cli_fd)
+        vein.loop.VeinLoopSys.close_fd(cli_b)
+        disp.destroy()
+    }
+}
+
+test "drm lease request rejects arbitrary connector with WRONG_DEVICE" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cli_fd >= 0i32
+        wt_set_nonblock(cli_fd)
+        let space = desktop.Space.new()
+        let om = handlers.OutputMgmtState.new(false)
+
+        let dev = wt_lease_bind(mut om, mut space, cid, 12u32, 0u32, 77u32, "DP-VR")
+        assert dev != 0u64
+        assert om.lease_devices.len() == 1u64
+        assert om.lease_connectors.len() == 1u64
+        let req = VeinSys.wl_resource_create_server(cid, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, 1u32)
+        assert req != 0u64
+        wt_lease_create_request(mut om, mut space, cid, dev, req)
+        assert om.lease_requests.len() == 1u64
+
+        // Arbitrary/unknown connector object id must be rejected with WRONG_DEVICE (code 0).
+        let _ = om.handle_event(
+            wt_ev_req(cid, req, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(999u64)]),
+            mut space,
+        )
+        assert om.lease_requests.len() == 1u64
+        assert om.lease_requests[0].connectors.is_empty()
+        let wire = wt_wire_read(disp, cli_fd)
+        let msgs = wt_parse(wire.view_of())
+        assert wt_display_error_code(msgs, wire.view_of()) == proto.ENUM_WP_DRM_LEASE_REQUEST_V1_ERROR_WRONG_DEVICE.to_i64()
+        assert wt_display_error_target(msgs, wire.view_of()) != 0u32
+
+        wt_cleanup_client(disp, cli_fd)
+    }
+}
+
+test "drm lease request rejects cross-device connector with WRONG_DEVICE" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cli_fd >= 0i32
+        wt_set_nonblock(cli_fd)
+        let space = desktop.Space.new()
+        let om = handlers.OutputMgmtState.new(false)
+
+        let dev0 = wt_lease_bind(mut om, mut space, cid, 12u32, 0u32, 77u32, "DP-0")
+        let dev1 = wt_lease_bind(mut om, mut space, cid, 13u32, 1u32, 88u32, "DP-1")
+        assert dev0 != 0u64
+        assert dev1 != 0u64
+        assert om.lease_devices.len() == 2u64
+        let conn_card1 = wt_lease_conn_obj(om, 1u32, 88u32)
+        assert conn_card1 != 0u64
+
+        let req = VeinSys.wl_resource_create_server(cid, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, 1u32)
+        assert req != 0u64
+        wt_lease_create_request(mut om, mut space, cid, dev0, req)
+        assert om.lease_requests.len() == 1u64
+        assert om.lease_requests[0].card_index == 0u32
+
+        // Connector handle from card 1 cannot be added to a card 0 request.
+        let _ = om.handle_event(
+            wt_ev_req(cid, req, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(conn_card1)]),
+            mut space,
+        )
+        assert om.lease_requests[0].connectors.is_empty()
+        let wire = wt_wire_read(disp, cli_fd)
+        let msgs = wt_parse(wire.view_of())
+        assert wt_display_error_code(msgs, wire.view_of()) == proto.ENUM_WP_DRM_LEASE_REQUEST_V1_ERROR_WRONG_DEVICE.to_i64()
+        assert wt_display_error_target(msgs, wire.view_of()) != 0u32
+
+        wt_cleanup_client(disp, cli_fd)
+    }
+}
+
+test "drm lease request rejects withdrawn connector with WRONG_DEVICE" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cli_fd >= 0i32
+        wt_set_nonblock(cli_fd)
+        let space = desktop.Space.new()
+        let om = handlers.OutputMgmtState.new(false)
+
+        let dev = wt_lease_bind(mut om, mut space, cid, 12u32, 0u32, 77u32, "DP-VR")
+        assert dev != 0u64
+        let conn = wt_lease_conn_obj(om, 0u32, 77u32)
+        assert conn != 0u64
+        let req = VeinSys.wl_resource_create_server(cid, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, 1u32)
+        assert req != 0u64
+        wt_lease_create_request(mut om, mut space, cid, dev, req)
+        assert om.lease_requests.len() == 1u64
+
+        // Hot-unplug withdraws the connector handle; stale handle must be rejected.
+        om.remove_lease_connector(0u32, 77u32)
+        assert om.lease_connectors[0].withdrawn
+        let _ = om.handle_event(
+            wt_ev_req(cid, req, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(conn)]),
+            mut space,
+        )
+        assert om.lease_requests[0].connectors.is_empty()
+        let wire = wt_wire_read(disp, cli_fd)
+        let msgs = wt_parse(wire.view_of())
+        assert wt_display_error_code(msgs, wire.view_of()) == proto.ENUM_WP_DRM_LEASE_REQUEST_V1_ERROR_WRONG_DEVICE.to_i64()
+        assert wt_display_error_target(msgs, wire.view_of()) != 0u32
+
+        wt_cleanup_client(disp, cli_fd)
+    }
+}
+
+test "drm lease request rejects duplicate connector with DUPLICATE_CONNECTOR" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cli_fd >= 0i32
+        wt_set_nonblock(cli_fd)
+        let space = desktop.Space.new()
+        let om = handlers.OutputMgmtState.new(false)
+
+        let dev = wt_lease_bind(mut om, mut space, cid, 12u32, 0u32, 77u32, "DP-VR")
+        assert dev != 0u64
+        let conn = wt_lease_conn_obj(om, 0u32, 77u32)
+        assert conn != 0u64
+        let req = VeinSys.wl_resource_create_server(cid, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, 1u32)
+        assert req != 0u64
+        wt_lease_create_request(mut om, mut space, cid, dev, req)
+
+        // First request accepted.
+        let _ = om.handle_event(
+            wt_ev_req(cid, req, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(conn)]),
+            mut space,
+        )
+        assert om.lease_requests[0].connectors == [77u32]
+
+        // Second request for the same connector is rejected with DUPLICATE_CONNECTOR (code 1).
+        let _ = om.handle_event(
+            wt_ev_req(cid, req, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(conn)]),
+            mut space,
+        )
+        assert om.lease_requests[0].connectors == [77u32]
+        let wire = wt_wire_read(disp, cli_fd)
+        let msgs = wt_parse(wire.view_of())
+        assert wt_display_error_code(msgs, wire.view_of()) == proto.ENUM_WP_DRM_LEASE_REQUEST_V1_ERROR_DUPLICATE_CONNECTOR.to_i64()
+        assert wt_display_error_target(msgs, wire.view_of()) != 0u32
+
+        wt_cleanup_client(disp, cli_fd)
+    }
+}
+
+test "drm lease submit rejects empty lease with EMPTY_LEASE" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cli_fd >= 0i32
+        wt_set_nonblock(cli_fd)
+        let space = desktop.Space.new()
+        let om = handlers.OutputMgmtState.new(false)
+
+        let dev = wt_lease_bind(mut om, mut space, cid, 12u32, 0u32, 77u32, "DP-VR")
+        assert dev != 0u64
+        let req = VeinSys.wl_resource_create_server(cid, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, 1u32)
+        assert req != 0u64
+        let lease = VeinSys.wl_resource_create_server(cid, proto.IFACE_WP_DRM_LEASE_V1, 1u32)
+        assert lease != 0u64
+        wt_lease_create_request(mut om, mut space, cid, dev, req)
+        assert om.lease_requests.len() == 1u64
+
+        // SUBMIT with zero requested connectors -> EMPTY_LEASE (code 2), nothing queued.
+        let _ = om.handle_event(
+            wt_ev_req(cid, req, lease, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_SUBMIT, []),
+            mut space,
+        )
+        assert om.pending_lease_requests.is_empty()
+        assert om.lease_submit_records.is_empty()
+        assert om.leases.is_empty()
+        let wire = wt_wire_read(disp, cli_fd)
+        let msgs = wt_parse(wire.view_of())
+        assert wt_display_error_code(msgs, wire.view_of()) == proto.ENUM_WP_DRM_LEASE_REQUEST_V1_ERROR_EMPTY_LEASE.to_i64()
+        assert wt_display_error_target(msgs, wire.view_of()) != 0u32
+
+        wt_cleanup_client(disp, cli_fd)
+    }
+}
+
+test "drm lease submit lock rejection finishes lease without pending grant" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cli_fd >= 0i32
+        wt_set_nonblock(cli_fd)
+        let space = desktop.Space.new()
+        let om = handlers.OutputMgmtState.new(false)
+
+        let dev = wt_lease_bind(mut om, mut space, cid, 12u32, 0u32, 77u32, "DP-VR")
+        assert dev != 0u64
+        let conn = wt_lease_conn_obj(om, 0u32, 77u32)
+        assert conn != 0u64
+        let req = VeinSys.wl_resource_create_server(cid, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, 1u32)
+        let lease = VeinSys.wl_resource_create_server(cid, proto.IFACE_WP_DRM_LEASE_V1, 1u32)
+        assert req != 0u64
+        assert lease != 0u64
+        wt_lease_create_request(mut om, mut space, cid, dev, req)
+        let _ = om.handle_event(
+            wt_ev_req(cid, req, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(conn)]),
+            mut space,
+        )
+        assert om.lease_requests[0].connectors == [77u32]
+
+        // While locked: submit is denied, request is dropped, FINISHED posted, no LEASE_FD.
+        om.session_locked = true
+        let _ = om.handle_event(
+            wt_ev_req(cid, req, lease, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_SUBMIT, []),
+            mut space,
+        )
+        assert om.session_locked
+        assert om.pending_lease_requests.is_empty()
+        assert om.lease_submit_records.is_empty()
+        assert om.lease_requests.is_empty()
+        assert om.leases.is_empty()
+        let wire = wt_wire_read(disp, cli_fd)
+        let msgs = wt_parse(wire.view_of())
+        let fin_obj = wt_obj_for_opcode(msgs, proto.EV_WP_DRM_LEASE_V1_FINISHED)
+        assert fin_obj != 0u32
+        // No lease_fd event (opcode 0) issued to the lease object.
+        assert wt_count_obj_opcode(msgs, fin_obj, proto.EV_WP_DRM_LEASE_V1_LEASE_FD) == 0u64
+
+        // After unlock, a fresh request submits normally.
+        om.session_locked = false
+        let req2 = VeinSys.wl_resource_create_server(cid, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, 1u32)
+        let lease2 = VeinSys.wl_resource_create_server(cid, proto.IFACE_WP_DRM_LEASE_V1, 1u32)
+        assert req2 != 0u64
+        assert lease2 != 0u64
+        wt_lease_create_request(mut om, mut space, cid, dev, req2)
+        let _ = om.handle_event(
+            wt_ev_req(cid, req2, 0u64, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR, [wl.RawArg.obj(conn)]),
+            mut space,
+        )
+        let _ = om.handle_event(
+            wt_ev_req(cid, req2, lease2, proto.IFACE_WP_DRM_LEASE_REQUEST_V1, proto.REQ_WP_DRM_LEASE_REQUEST_V1_SUBMIT, []),
+            mut space,
+        )
+        assert om.pending_lease_requests.len() == 1u64
+        assert om.pending_lease_requests[0].connector_ids == [77u32]
+        assert om.lease_submit_records.len() == 1u64
+
+        wt_cleanup_client(disp, cli_fd)
+    }
+}
+
+test "output configuration head mutation after apply posts ALREADY_USED" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cli_fd >= 0i32
+        wt_set_nonblock(cli_fd)
+
+        let space = wt_space_one_output(5u64, "DP-1", 1920i32, 1080i32)
+        let om = handlers.OutputMgmtState.new(false)
+        om.managers.push(500u64)
+        om.manager_records.push(handlers.WlrOutputMgrRecord { obj_id: 500u64, client_id: cid, version: 4u32 })
+        let head_obj = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_HEAD_V1, 4u32)
+        assert head_obj != 0u64
+        om.heads.push(handlers.OutputHeadRecord { head_obj_id: head_obj, mgr_obj_id: 500u64, client_id: cid, version: 4u32, output_id: 5u64 })
+        let cfg = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, 4u32)
+        let hcfg = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, 4u32)
+        assert cfg != 0u64
+        assert hcfg != 0u64
+
+        // CREATE_CONFIGURATION -> ENABLE_HEAD -> APPLY succeeds and marks config used.
+        let _ = om.handle_event(
+            wt_ev_req(cid, 500u64, cfg, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(1u32)]),
+            mut space,
+        )
+        assert om.configs.len() == 1u64
+        assert om.configs[0].obj_id == cfg
+        assert om.configs[0].client_id == cid
+        let _ = om.handle_event(
+            wt_ev_req(cid, cfg, hcfg, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [wl.RawArg.empty(), wl.RawArg.obj(head_obj)]),
+            mut space,
+        )
+        assert om.configs[0].heads.len() == 1u64
+        assert om.configs[0].heads[0].head_cfg_obj_id == hcfg
+        assert om.configs[0].heads[0].pending.enabled
+        let _ = om.handle_event(
+            wt_ev_req(cid, cfg, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, []),
+            mut space,
+        )
+        assert om.configs[0].used
+        assert om.config_serial == 2u32
+        assert om.pending_output_configs.len() == 1u64
+        assert om.pending_output_configs[0].output_id == 5u64
+
+        let wire_apply = wt_wire_read(disp, cli_fd)
+        let m_apply = wt_parse(wire_apply.view_of())
+        let cfg_wire = wt_obj_for_opcode(m_apply, proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED)
+        assert cfg_wire != 0u32
+        assert cfg_wire != 1u32
+
+        // Mutating the head after APPLY must post ALREADY_USED on the configuration object.
+        let _ = om.handle_event(
+            wt_ev_req(cid, hcfg, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_POSITION, [wl.RawArg.int(10i32), wl.RawArg.int(20i32)]),
+            mut space,
+        )
+        assert !om.configs[0].heads[0].has_position
+        assert om.configs[0].heads[0].pending.x == 0i32
+        assert om.configs[0].heads[0].pending.y == 0i32
+        assert om.pending_output_configs.len() == 1u64
+        assert om.config_serial == 2u32
+        let wire_mut = wt_wire_read(disp, cli_fd)
+        let m_mut = wt_parse(wire_mut.view_of())
+        assert wt_display_error_code(m_mut, wire_mut.view_of()) == proto.ENUM_ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_USED.to_i64()
+        assert wt_display_error_target(m_mut, wire_mut.view_of()) == cfg_wire
+
+        // Further head mutations remain locked out too (state-level check).
+        let _ = om.handle_event(
+            wt_ev_req(cid, hcfg, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_SCALE, [wl.RawArg.fixed_raw(512i32)]),
+            mut space,
+        )
+        assert !om.configs[0].heads[0].has_scale
+        assert om.configs[0].heads[0].pending.scale == 1.0
+
+        wt_cleanup_client(disp, cli_fd)
+    }
+}

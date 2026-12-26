@@ -1,0 +1,239 @@
+namespace vein
+
+priv fn bgsec_mk_req(
+    iface_idx: u32,
+    opcode: u32,
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    args: [wl.RawArg],
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.version = 1u32
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn bgsec_mk_lifecycle(kind: u32, client_id: u64, obj_id: u64) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = kind
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn bgsec_add_effect(client_id: u64, obj_id: u64, surf_id: u64) -> wl.WlEvent {
+    bgsec_mk_req(
+        proto.IFACE_EXT_BACKGROUND_EFFECT_MANAGER_V1,
+        proto.REQ_EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT,
+        client_id,
+        1u64,
+        obj_id,
+        [wl.RawArg.empty(), wl.RawArg.obj(surf_id)],
+    )
+}
+
+priv fn bgsec_set_region(client_id: u64, effect_obj_id: u64, region_id: u64) -> wl.WlEvent {
+    bgsec_mk_req(
+        proto.IFACE_EXT_BACKGROUND_EFFECT_SURFACE_V1,
+        proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION,
+        client_id,
+        effect_obj_id,
+        0u64,
+        [wl.RawArg.obj(region_id)],
+    )
+}
+
+priv fn bgsec_many_rect_region(n: u64) -> compositor.WlRegion {
+    let reg = compositor.WlRegion.new()
+    for i in 0..n {
+        reg.add(0i32, (i * 4u64).to_i32(), 100i32, 2i32)
+    }
+    reg
+}
+
+test "background effect dispatch cleans up on disconnect and object destroy" {
+    provide { VeinSys } {
+        let h = handlers.ProtocolHandlers.new(true)
+        let space = desktop.Space.new()
+
+        for round in 0..3 {
+            let base_obj = 1000u64 + round * 1000u64
+            let base_surf = 5000u64 + round * 1000u64
+            // Fill client 7's per-client quota via dispatch requests.
+            for i in 0..handlers.MAX_BG_EFFECTS_PER_CLIENT {
+                let obj_id = base_obj + i
+                let surf_id = base_surf + i
+                assert h.dispatch(bgsec_add_effect(7u64, obj_id, surf_id), mut space)
+            }
+            assert h.bg_effect.effects.len() == handlers.MAX_BG_EFFECTS_PER_CLIENT
+
+            // Effect surface (wl_surface) destroyed -> on_obj_destroy runs via dispatch broadcast.
+            h.dispatch(bgsec_mk_lifecycle(wl.EV_OBJ_DESTROY, 7u64, base_surf), mut space)
+            assert h.bg_effect.effects[0].inert
+            assert !h.bg_effect.effects[0].active
+
+            // Effect object itself destroyed -> entry removed via dispatch broadcast.
+            h.dispatch(bgsec_mk_lifecycle(wl.EV_OBJ_DESTROY, 7u64, base_obj), mut space)
+            assert h.bg_effect.effects.len() == handlers.MAX_BG_EFFECTS_PER_CLIENT - 1u64
+
+            // Disconnect frees every remaining effect owned by client 7.
+            h.dispatch(bgsec_mk_lifecycle(wl.EV_CLIENT_DISCONNECT, 7u64, 0u64), mut space)
+            assert h.bg_effect.effects.is_empty()
+            assert h.bg_effect.total_rects == 0u64
+        }
+    }
+}
+
+test "background effect per-client quota prevents one client starving others" {
+    provide { VeinSys } {
+        let bg = handlers.BackgroundEffectState.new()
+
+        // Client 1 floods well past its per-client quota and past the global cap.
+        for i in 0..handlers.MAX_BG_EFFECTS {
+            assert bg.handle_event(bgsec_add_effect(1u64, 100u64 + i, 200u64 + i))
+        }
+        assert bg.count_client_effects(1u64) == handlers.MAX_BG_EFFECTS_PER_CLIENT
+        assert bg.count_live_effects() == handlers.MAX_BG_EFFECTS_PER_CLIENT
+        assert !bg.can_add_effect_for_client(1u64)
+        assert bg.can_add_effect()
+
+        // Client 2 can still allocate effects despite client 1 flooding.
+        assert bg.handle_event(bgsec_add_effect(2u64, 900u64, 900u64))
+        assert bg.count_client_effects(2u64) == 1u64
+        assert bg.can_add_effect_for_client(2u64)
+    }
+}
+
+test "background effect inert slots do not starve new active clients" {
+    provide { VeinSys } {
+        let bg = handlers.BackgroundEffectState.new()
+        let regions: Map<u64, compositor.WlRegion> = Map.new()
+        let reg = compositor.WlRegion.new()
+        reg.add(0i32, 0i32, 64i32, 64i32)
+        regions.insert(777u64, move reg)
+
+        // Client 1 creates quota-full effects and then destroys all its wl_surfaces.
+        for i in 0..handlers.MAX_BG_EFFECTS_PER_CLIENT {
+            assert bg.handle_event(bgsec_add_effect(1u64, 100u64 + i, 200u64 + i))
+            bg.on_obj_destroy(200u64 + i)
+        }
+        assert bg.count_live_effects() == 0u64
+        assert bg.effects.len() <= 1u64
+
+        // New active effects from client 2 reclaim inert slots and render blur rects.
+        for i in 0..handlers.MAX_BG_EFFECTS_PER_CLIENT {
+            assert bg.handle_event(bgsec_add_effect(2u64, 500u64 + i, 600u64 + i))
+            assert bg.handle_event(bgsec_set_region(2u64, 500u64 + i, 777u64))
+            bg.commit_surface(600u64 + i, regions)
+            assert bg.effective_blur_rects(600u64 + i, 128i32, 128i32).len() == 1u64
+        }
+        assert bg.effects.len() == handlers.MAX_BG_EFFECTS_PER_CLIENT
+        assert bg.count_client_effects(1u64) == 0u64
+        assert bg.count_client_effects(2u64) == handlers.MAX_BG_EFFECTS_PER_CLIENT
+    }
+}
+
+test "background effect commit_surface enforces global total rect bound" {
+    provide { VeinSys } {
+        let bg = handlers.BackgroundEffectState.new()
+        let regions: Map<u64, compositor.WlRegion> = Map.new()
+        let rects_per_region: u64 = 128u64
+        regions.insert(42u64, move bgsec_many_rect_region(rects_per_region))
+
+        // Each surface requests 128 rects (128 ops <= MAX_BG_REGION_OPS); global sum must never exceed MAX_BG_TOTAL_RECTS.
+        let n_eff = handlers.MAX_BG_TOTAL_RECTS / rects_per_region + 4u64
+        for i in 0..n_eff {
+            assert bg.handle_event(bgsec_add_effect(1u64, 100u64 + i, 200u64 + i))
+            assert bg.handle_event(bgsec_set_region(1u64, 100u64 + i, 42u64))
+            bg.commit_surface(200u64 + i, regions)
+            assert bg.total_rects <= handlers.MAX_BG_TOTAL_RECTS
+        }
+        assert bg.total_rects == handlers.MAX_BG_TOTAL_RECTS
+    }
+}
+
+test "background effect SET_BLUR_REGION rejects region resource owned by another client" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp_id = vein.VeinSys.wl_display_create()
+        assert disp_id != 0u64
+        let fd_a: i32 = -1i32
+        let fd_b: i32 = -1i32
+        let fd_c: i32 = -1i32
+        let fd_d: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut fd_a, mut fd_b) == 0i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut fd_c, mut fd_d) == 0i32
+        let cid_a = vein.VeinSys.wl_client_create_fd(disp_id, fd_a, wl.CAP_DEFAULT)
+        let cid_b = vein.VeinSys.wl_client_create_fd(disp_id, fd_c, wl.CAP_DEFAULT)
+        assert cid_a != 0u64 && cid_b != 0u64
+
+        // Real wl_region handle owned by client B.
+        let reg_b = vein.VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_REGION, 1u32)
+        assert reg_b != 0u64
+        assert vein.VeinSys.wl_obj_client(reg_b) == cid_b
+
+        let bg = handlers.BackgroundEffectState.new()
+        assert bg.handle_event(bgsec_add_effect(cid_a, 500u64, 600u64))
+        assert bg.handle_event(bgsec_add_effect(cid_b, 700u64, 800u64))
+
+        // Client A cannot use client B's region handle on its own effect.
+        assert bg.handle_event(bgsec_set_region(cid_a, 500u64, reg_b))
+        assert !bg.effects[0].has_pending_blur
+
+        // Client B can use its own region handle on its own effect.
+        assert bg.handle_event(bgsec_set_region(cid_b, 700u64, reg_b))
+        assert bg.effects[1].has_pending_blur
+        assert bg.effects[1].pending_region_obj_id == reg_b
+
+        vein.VeinSys.wl_resource_destroy(reg_b)
+        vein.VeinSys.wl_client_destroy(cid_a)
+        vein.VeinSys.wl_client_destroy(cid_b)
+        vein.VeinSys.wl_close_fd(fd_b)
+        vein.VeinSys.wl_close_fd(fd_d)
+        vein.VeinSys.wl_display_destroy(disp_id)
+    }
+}
+
+test "background effect SET_BLUR_REGION enforces client ownership of effect and region" {
+    provide { VeinSys } {
+        let bg = handlers.BackgroundEffectState.new()
+
+        // Client 1 owns effect obj 50 (surface 100).
+        assert bg.handle_event(bgsec_add_effect(1u64, 50u64, 100u64))
+
+        // Client 2 cannot stage blur or destroy client 1's effect object.
+        assert bg.handle_event(bgsec_set_region(2u64, 50u64, 11u64))
+        assert !bg.effects[0].has_pending_blur
+        assert bg.handle_event(bgsec_mk_req(
+            proto.IFACE_EXT_BACKGROUND_EFFECT_SURFACE_V1,
+            proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY,
+            2u64,
+            50u64,
+            0u64,
+            [],
+        ))
+        assert bg.effects.len() == 1u64
+
+        // Owner client 1 can stage blur normally.
+        assert bg.handle_event(bgsec_set_region(1u64, 50u64, 11u64))
+        assert bg.effects[0].has_pending_blur
+        assert bg.effects[0].pending_region_obj_id == 11u64
+
+        // Direct handle_event on surface destroy marks inert.
+        assert !bg.handle_event(bgsec_mk_lifecycle(wl.EV_OBJ_DESTROY, 1u64, 100u64))
+        assert bg.effects[0].surface_id == 100u64
+        assert bg.effects[0].inert
+        // Direct handle_event on effect obj destroy removes entry.
+        assert !bg.handle_event(bgsec_mk_lifecycle(wl.EV_OBJ_DESTROY, 1u64, 50u64))
+        assert bg.effects.is_empty()
+    }
+}

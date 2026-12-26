@@ -1,0 +1,330 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Option parsing, argument splitting, and startup helper tests for `artery.bridge`.
+namespace artery.bridge;
+
+priv fn opt_env(pairs: Vec<(str, str)>) -> std.sys.EnvMap {
+    try {
+        std.sys.EnvMap.from(pairs.view_of())?
+    } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty()
+    }
+}
+
+priv fn opt_rejects_missing_url(args: [str]) -> bool needs { std.sys.Env } {
+    try {
+        let _ = parse_options(args)?
+        false
+    } catch {
+        BridgeError.MissingUrl {} => true
+        BridgeError.MissingSocket {} | BridgeError.DisallowedOrigin { .. } | BridgeError.IoFailure { .. } => false
+    }
+}
+
+priv fn opt_rejects_missing_socket(args: [str]) -> bool needs { std.sys.Env } {
+    try {
+        let _ = parse_options(args)?
+        false
+    } catch {
+        BridgeError.MissingSocket {} => true
+        BridgeError.MissingUrl {} | BridgeError.DisallowedOrigin { .. } | BridgeError.IoFailure { .. } => false
+    }
+}
+
+priv fn opt_split_eq(raw: str, want: Vec<str>) -> bool {
+    let got = split_args_whitespace(raw)
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if got[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_is_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_lower = b >= 97u8 && b <= 102u8
+        if !is_digit && !is_lower {
+            return false
+        }
+    }
+    true
+}
+
+test "options empty ARTERY env falls back to VIEWPORT env" {
+    let env = opt_env([
+        ("ARTERY_SHELL_URL", ""),
+        ("VIEWPORT_SHELL_URL", "file:///shell/index.html"),
+        ("ARTERY_IPC_SOCKET", ""),
+        ("VIEWPORT_IPC_SOCKET", "/tmp/legacy.sock"),
+        ("ARTERY_SHELL_INSPECTOR", ""),
+        ("VIEWPORT_SHELL_INSPECTOR", "1"),
+    ])
+    provide { std.sys.Env.Fixed(move env) } {
+        let args: Vec<str> = ["shell"]
+        let opts = try { parse_options(args.view_of())? } catch { e => { assert "$e" == ""; return } }
+        assert opts.url == "file:///shell/index.html"
+        assert opts.socket == "/tmp/legacy.sock"
+        assert opts.inspector
+    }
+}
+
+test "options non-empty ARTERY env overrides VIEWPORT env" {
+    let env = opt_env([
+        ("ARTERY_SHELL_URL", "file:///primary/index.html"),
+        ("VIEWPORT_SHELL_URL", "file:///legacy/index.html"),
+        ("ARTERY_IPC_SOCKET", "/tmp/primary.sock"),
+        ("VIEWPORT_IPC_SOCKET", "/tmp/legacy.sock"),
+        ("ARTERY_SHELL_INSPECTOR", "0"),
+        ("VIEWPORT_SHELL_INSPECTOR", "1"),
+    ])
+    provide { std.sys.Env.Fixed(move env) } {
+        let args: Vec<str> = ["shell"]
+        let opts = try { parse_options(args.view_of())? } catch { e => { assert "$e" == ""; return } }
+        assert opts.url == "file:///primary/index.html"
+        assert opts.socket == "/tmp/primary.sock"
+        assert !opts.inspector
+    }
+}
+
+test "options rejects empty url and socket flags and env" {
+    let env = opt_env([
+        ("ARTERY_SHELL_URL", ""),
+        ("VIEWPORT_SHELL_URL", ""),
+        ("ARTERY_IPC_SOCKET", ""),
+        ("VIEWPORT_IPC_SOCKET", ""),
+    ])
+    provide { std.sys.Env.Fixed(move env) } {
+        let empty_args: Vec<str> = ["shell"]
+        assert opt_rejects_missing_url(empty_args.view_of())
+
+        let url_short: Vec<str> = ["shell", "--url", "", "--socket", "/tmp/s.sock"]
+        assert opt_rejects_missing_url(url_short.view_of())
+        let url_eq: Vec<str> = ["shell", "--url=", "--socket", "/tmp/s.sock"]
+        assert opt_rejects_missing_url(url_eq.view_of())
+        let sock_short: Vec<str> = ["shell", "--url", "file:///x", "--socket", ""]
+        assert opt_rejects_missing_socket(sock_short.view_of())
+        let sock_eq: Vec<str> = ["shell", "--url", "file:///x", "--socket="]
+        assert opt_rejects_missing_socket(sock_eq.view_of())
+    }
+}
+
+test "options explicit empty flag rejects instead of falling back to env" {
+    let env = opt_env([
+        ("VIEWPORT_SHELL_URL", "file:///legacy/index.html"),
+        ("VIEWPORT_IPC_SOCKET", "/tmp/legacy.sock"),
+        ("VIEWPORT_SHELL_INSPECTOR", "1"),
+    ])
+    provide { std.sys.Env.Fixed(move env) } {
+        let a: Vec<str> = ["shell", "--url=", "--socket", "/tmp/x.sock"]
+        assert opt_rejects_missing_url(a.view_of())
+        let b: Vec<str> = ["shell", "--url", "file:///x", "--socket="]
+        assert opt_rejects_missing_socket(b.view_of())
+
+        let after: Vec<str> = ["shell", "--", "--url", "file:///x", "--socket", "/tmp/x.sock"]
+        let opts = try { parse_options(after.view_of())? } catch { e => { assert "$e" == ""; return } }
+        assert opts.url == "file:///legacy/index.html"
+        assert opts.socket == "/tmp/legacy.sock"
+        assert opts.inspector
+    }
+}
+
+test "options skips argv0 when scanning flags" {
+    provide { std.sys.Env.Empty } {
+        let a0_insp: Vec<str> = ["--inspector", "--url", "file:///x", "--socket", "/tmp/s.sock"]
+        let o1 = try { parse_options(a0_insp.view_of())? } catch { e => { assert "$e" == ""; return } }
+        assert !o1.inspector
+        assert o1.url == "file:///x"
+        assert o1.socket == "/tmp/s.sock"
+
+        let a0_url: Vec<str> = ["--url", "file:///x", "--socket", "/tmp/s.sock"]
+        assert opt_rejects_missing_url(a0_url.view_of())
+        let a0_sock: Vec<str> = ["--socket", "/tmp/s.sock", "--url", "file:///x"]
+        assert opt_rejects_missing_socket(a0_sock.view_of())
+    }
+}
+
+test "options stops flag scanning at double dash separator" {
+    let env = opt_env([
+        ("VIEWPORT_SHELL_URL", "file:///env/index.html"),
+        ("VIEWPORT_IPC_SOCKET", "/tmp/env.sock"),
+        ("VIEWPORT_SHELL_INSPECTOR", "0"),
+    ])
+    provide { std.sys.Env.Fixed(move env) } {
+        let all_after: Vec<str> = ["shell", "--", "--url", "file:///after", "--socket", "/tmp/after.sock", "--inspector"]
+        let o1 = try { parse_options(all_after.view_of())? } catch { e => { assert "$e" == ""; return } }
+        assert o1.url == "file:///env/index.html"
+        assert o1.socket == "/tmp/env.sock"
+        assert !o1.inspector
+
+        let before_dash: Vec<str> = ["shell", "--url", "file:///before", "--", "--socket", "/tmp/after.sock", "--inspector"]
+        let o2 = try { parse_options(before_dash.view_of())? } catch { e => { assert "$e" == ""; return } }
+        assert o2.url == "file:///before"
+        assert o2.socket == "/tmp/env.sock"
+        assert !o2.inspector
+    }
+}
+
+test "options computes socket with empty or missing XDG_RUNTIME_DIR" {
+    let env1 = opt_env([
+        ("VIEWPORT_SHELL_URL", "file:///x"),
+        ("XDG_RUNTIME_DIR", ""),
+        ("WAYLAND_DISPLAY", "wayland-1"),
+    ])
+    provide { std.sys.Env.Fixed(move env1) } {
+        let args: Vec<str> = ["shell"]
+        let o = try { parse_options(args.view_of())? } catch { e => { assert "$e" == ""; return } }
+        assert o.socket == "/tmp/viewport-wayland-1.sock"
+    }
+
+    let env2 = opt_env([
+        ("VIEWPORT_SHELL_URL", "file:///x"),
+        ("WAYLAND_DISPLAY", "wayland-2"),
+    ])
+    provide { std.sys.Env.Fixed(move env2) } {
+        let args: Vec<str> = ["shell"]
+        let o = try { parse_options(args.view_of())? } catch { e => { assert "$e" == ""; return } }
+        assert o.socket == "/tmp/viewport-wayland-2.sock"
+    }
+
+    let env3 = opt_env([
+        ("VIEWPORT_SHELL_URL", "file:///x"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("WAYLAND_DISPLAY", "wayland-0"),
+    ])
+    provide { std.sys.Env.Fixed(move env3) } {
+        let args: Vec<str> = ["shell"]
+        let o = try { parse_options(args.view_of())? } catch { e => { assert "$e" == ""; return } }
+        assert o.socket == "/run/user/1000/viewport-wayland-0.sock"
+    }
+
+    let env4 = opt_env([
+        ("VIEWPORT_SHELL_URL", "file:///x"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("WAYLAND_DISPLAY", ""),
+    ])
+    provide { std.sys.Env.Fixed(move env4) } {
+        let args: Vec<str> = ["shell"]
+        assert opt_rejects_missing_socket(args.view_of())
+    }
+
+    let env5 = opt_env([
+        ("VIEWPORT_SHELL_URL", "file:///x"),
+    ])
+    provide { std.sys.Env.Fixed(move env5) } {
+        let args: Vec<str> = ["shell"]
+        assert opt_rejects_missing_socket(args.view_of())
+    }
+}
+
+test "split_args_whitespace honors quotes and backslash escapes" {
+    let empty: Vec<str> = []
+    assert opt_split_eq("", empty)
+    let empty2: Vec<str> = []
+    assert opt_split_eq(" \t\n\r ", empty2)
+
+    let plain: Vec<str> = ["--one", "two", "--three=four"]
+    assert opt_split_eq("  --one\ttwo  --three=four \n", plain)
+
+    let dq1: Vec<str> = ["--flag=a b", "--other"]
+    assert opt_split_eq("--flag=\"a b\" --other", dq1)
+    let sq1: Vec<str> = ["--flag=a b", "--other"]
+    assert opt_split_eq("--flag='a b' --other", sq1)
+
+    let empties: Vec<str> = ["--a", "", "--b", "", "--c"]
+    assert opt_split_eq("--a \"\" --b '' --c", empties)
+
+    let adj: Vec<str> = ["foobar bazqux"]
+    assert opt_split_eq("foo\"bar baz\"qux", adj)
+
+    let escaped_space: Vec<str> = ["a b", "c"]
+    assert opt_split_eq("a\\ b c", escaped_space)
+
+    let escaped_quote: Vec<str> = ["--x=a\"b"]
+    assert opt_split_eq("--x=\"a\\\"b\"", escaped_quote)
+
+    let escaped_bs: Vec<str> = ["a\\b"]
+    assert opt_split_eq("\"a\\\\b\"", escaped_bs)
+
+    let escaped_bt: Vec<str> = ["a`b"]
+    assert opt_split_eq("\"a\\`b\"", escaped_bt)
+
+    let escaped_nl: Vec<str> = ["a\nb"]
+    assert opt_split_eq("\"a\\\nb\"", escaped_nl)
+
+    let sq_literal: Vec<str> = ["a\\b"]
+    assert opt_split_eq("'a\\b'", sq_literal)
+
+    let mixed: Vec<str> = ["a\"b", "a'b"]
+    assert opt_split_eq("'a\"b' \"a'b\"", mixed)
+
+    let nonspecial: Vec<str> = ["a\\zb"]
+    assert opt_split_eq("\"a\\zb\"", nonspecial)
+
+    let trail: Vec<str> = ["tail\\"]
+    assert opt_split_eq("tail\\", trail)
+
+    let cr: Vec<str> = ["a", "b"]
+    assert opt_split_eq("a\rb", cr)
+}
+
+test "random_hex zero, hex charset, and uniqueness" {
+    provide { BridgeSys } {
+        let zero = try { random_hex(0u64)? } catch { e => { assert "$e" == ""; return } }
+        assert zero == ""
+        let h1 = try { random_hex(1u64)? } catch { e => { assert "$e" == ""; return } }
+        assert h1.len() == 2u64
+        assert opt_is_hex(h1)
+        let a = try { random_hex(16u64)? } catch { e => { assert "$e" == ""; return } }
+        let b = try { random_hex(16u64)? } catch { e => { assert "$e" == ""; return } }
+        assert a.len() == 32u64
+        assert b.len() == 32u64
+        assert opt_is_hex(a)
+        assert opt_is_hex(b)
+        assert a != b
+        let c = try { random_hex(24u64)? } catch { e => { assert "$e" == ""; return } }
+        assert c.len() == 48u64
+        assert opt_is_hex(c)
+    }
+}
+
+test "PrivateDir cleanup removes a created directory" {
+    provide { BridgeSys, std.sys.SystemFs, std.sys.Env.Empty } {
+        let d = try { PrivateDir.new("artery-options-cleanup")? } catch { e => { assert "$e" == ""; return } }
+        let path = d.path.clone()
+        let existed = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        assert existed
+        assert PrivateDir.cleanup(move d)
+        let still_there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        assert !still_there
+    }
+}
+
+test "private_dir_in rejects invalid prefixes and creates safe ones" {
+    provide { BridgeSys, std.sys.SystemFs } {
+        let bad: Vec<str> = ["", "a/b", "/abs", "a\\b", "..", "a..b", "../x"]
+        for prefix in bad {
+            let rejected = try {
+                let _ = private_dir_in("/tmp", prefix)?
+                false
+            } catch {
+                BridgeError.IoFailure { .. } => true
+                BridgeError.MissingUrl {} | BridgeError.MissingSocket {} | BridgeError.DisallowedOrigin { .. } => false
+            }
+            assert rejected
+        }
+
+        // Prefix validation lives in the Blood wrapper (startup.blood) before the C
+        // helper formats "<base>/<prefix>-<hex>"; safe prefixes still create a dir.
+        let p = try { private_dir_in("/tmp", "artery-options-dir")? } catch { e => { assert "$e" == ""; return } }
+        assert p.starts_with("/tmp/artery-options-dir-")
+        assert p.len() > "/tmp/artery-options-dir-".len()
+        let dir = PrivateDir { path: move p }
+        assert PrivateDir.cleanup(move dir)
+    }
+}

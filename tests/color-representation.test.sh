@@ -5,10 +5,10 @@
 # format check. Each mode of the client asserts one behaviour and exits 0
 # when the compositor behaved; a mode whose correct behaviour is a fatal
 # protocol error passes when the connection dies, and fails when it does not.
-set -u
+set -uo pipefail
 
-viewport=${1:-build/viewport}
-representation_client=${2:-build/viewport-test-color-representation-client}
+viewport=${1:-build/artery}
+representation_client=${2:-build/color-representation-client}
 
 for binary in "$viewport" "$representation_client"; do
 	if [ ! -x "$binary" ]; then
@@ -17,7 +17,7 @@ for binary in "$viewport" "$representation_client"; do
 	fi
 done
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 cleanup() {
 	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
@@ -31,7 +31,7 @@ chmod 700 "$workdir/runtime"
 export XDG_RUNTIME_DIR="$workdir/runtime"
 unset WAYLAND_DISPLAY
 
-printf '{ "layout": "tiling" }\n' >"$workdir/config.json"
+printf '{ "layout": "scrolling" }\n' >"$workdir/config.json"
 "$viewport" --headless --width 640 --height 480 \
 	--config "$workdir/config.json" >"$workdir/viewport.log" 2>&1 &
 viewport_pid=$!
@@ -39,7 +39,7 @@ viewport_pid=$!
 display=
 for _ in $(seq 1 100); do
 	display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' \
-		"$workdir/viewport.log" | head -1 | cut -d= -f2)
+		"$workdir/viewport.log" | head -1 | cut -d= -f2 || true)
 	[ -n "$display" ] && break
 	kill -0 "$viewport_pid" 2>/dev/null || break
 	sleep 0.1

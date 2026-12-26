@@ -17,12 +17,12 @@
 # the name would break the session it was running in. The daemon is the same
 # argument plus one: a runner has none at all, and a share is carried on it.
 #
-#   tests/screencast-restore.test.sh target/debug/viewport \
-#     target/debug/examples/portal-frontend
-set -u
+#   tests/screencast-restore.test.sh build/artery \
+#     build/portal-frontend
+set -uo pipefail
 
-viewport=${1:-target/debug/viewport}
-frontend=${2:-target/debug/examples/portal-frontend}
+viewport=${1:-build/artery}
+frontend=${2:-build/portal-frontend}
 # Optional: without it the window cases are skipped, because a window to share
 # has to be a real client and this suite compiles those elsewhere.
 paint_client=${3:-}
@@ -88,7 +88,7 @@ if [ "${VIEWPORT_RESTORE_TEST_BUS:-}" != yes ]; then
 		"$0" "$viewport" "$frontend" "$paint_client"
 fi
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 client_pid=
 pipewire_pid=
@@ -112,7 +112,10 @@ stop_viewport() {
 }
 cleanup() {
 	stop_viewport
-	[ -n "$pipewire_pid" ] && kill "$pipewire_pid" 2>/dev/null
+	if [ -n "$pipewire_pid" ]; then
+		kill "$pipewire_pid" 2>/dev/null
+		wait "$pipewire_pid" 2>/dev/null
+	fi
 	pipewire_pid=
 	rm -rf "$workdir"
 }
@@ -133,7 +136,8 @@ export VIEWPORT_LOG="${VIEWPORT_LOG:-viewport=debug}"
 # that can draw the chooser, so opt into the otherwise-forbidden fallback for
 # these isolated compositor processes only. It is a debug-build-only escape
 # hatch (docs/debugging.md); a release build refuses it and this suite skips
-# (77) below rather than fail.
+# (77) below — or fails under strict mode — rather than report the documented
+# refusal as a compositor bug.
 export VIEWPORT_UNSAFE_NO_CONSENT=1
 
 # PipeWire, which is what a screen share is carried on: the portal's answer is
@@ -196,7 +200,7 @@ start_viewport() {
 window_app_id="viewport-restore-test"
 start_client() {
 	local log=$1 display before now
-	display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' "$log" | head -1 | cut -d= -f2)
+	display=$(grep -o 'WAYLAND_DISPLAY=[A-Za-z0-9_-]*' "$log" | head -1 | cut -d= -f2 || true)
 	if [ -z "$display" ]; then
 		echo "the compositor did not name its socket" >&2
 		exit 2
@@ -221,13 +225,13 @@ start_client() {
 }
 
 field() {
-	grep -o "^$2=.*" "$1" | tail -1 | cut -d= -f2-
+	grep -o "^$2=.*" "$1" | tail -1 | cut -d= -f2- || true
 }
 
 # Which monitor a run ended up sharing, as the compositor named it. The kind
 # alone is not the assertion — "a monitor" is true of the wrong monitor too.
 shared_name() {
-	grep -o "sharing [^ ]* as pipewire node" "$1" | tail -1 | awk '{print $2}'
+	grep -o "sharing [^ ]* as pipewire node" "$1" | tail -1 | awk '{print $2}' || true
 }
 
 # ---------------------------------------------------------------------------
@@ -239,12 +243,11 @@ start_viewport "$workdir/first.log"
 first_status=$?
 # A release build refuses VIEWPORT_UNSAFE_NO_CONSENT (debug-build-only), so
 # the headless no-UI share cannot start. Skip (77) with the build named rather
-# than report the documented refusal as a compositor bug.
+# than report the documented refusal as a compositor bug; under strict mode
+# skip_or_fail turns it into a failure instead of a green skip.
 if [ "$first_status" -ne 0 ] &&
 	grep -q "VIEWPORT_UNSAFE_NO_CONSENT=1: refused" "$workdir/first.log"; then
-	echo "SKIP: this compositor is a release build, which refuses VIEWPORT_UNSAFE_NO_CONSENT." >&2
-	echo "      This headless suite needs the debug-build no-consent fallback; run it against a debug build." >&2
-	exit 77
+	skip_or_fail "this compositor is a release build, which refuses VIEWPORT_UNSAFE_NO_CONSENT; run it against a debug build"
 fi
 check "the first share started" 0 "$first_status"
 check "it answered with a persist mode" 2 "$(field "$workdir/share.out" persist_mode)"

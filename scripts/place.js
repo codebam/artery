@@ -10,32 +10,35 @@
  *
  *   node scripts/place.js <socket-path>
  *
- * The path is required unless $VIEWPORT_SOCKET is set. It deliberately does
- * *not* fall back to $XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock: run from
- * a terminal in an existing Viewport session, that resolves to the compositor
+ * The path is required unless $ARTERY_SOCKET or $VIEWPORT_SOCKET is set. It
+ * deliberately does *not* fall back to $XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock:
+ * run from a terminal in an existing session, that resolves to the compositor
  * drawing the desktop you are sitting in front of, and this script would
  * cheerfully start relaying layout to it.
  */
 
 const net = require('node:net');
 
-const path = process.argv[2] || process.env.VIEWPORT_SOCKET;
+const path =
+  process.argv[2] || process.env.ARTERY_SOCKET || process.env.VIEWPORT_SOCKET;
 if (!path) {
   console.error(
     'usage: node scripts/place.js <socket-path>\n' +
       '\n' +
       'The compositor logs its path on startup:\n' +
-      '  INFO viewport::ipc: control socket at /run/user/1000/viewport-wayland-1.sock',
+      '  control socket at /run/user/1000/viewport-wayland-1.sock',
   );
   process.exit(2);
 }
 
 const GAP = 12;
+const MAX_LINE_BYTES = 1024 * 1024;
 
 let layout = { x: 0, y: 0, width: 1280, height: 720 };
 const order = [];
 
 const socket = net.createConnection(path);
+socket.setEncoding('utf8');
 let buffer = '';
 
 socket.on('connect', () => {
@@ -50,6 +53,10 @@ socket.on('data', (chunk) => {
   while ((index = buffer.indexOf('\n')) >= 0) {
     const line = buffer.slice(0, index);
     buffer = buffer.slice(index + 1);
+    if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
+      console.error(`dropping oversized line (${Buffer.byteLength(line, 'utf8')} bytes)`);
+      continue;
+    }
     if (line) {
       try {
         handle(JSON.parse(line));
@@ -57,6 +64,10 @@ socket.on('data', (chunk) => {
         console.error('bad line: ' + line, e.message);
       }
     }
+  }
+  if (buffer.length > MAX_LINE_BYTES) {
+    console.error('input line exceeded 1 MiB before newline; resetting buffer');
+    buffer = '';
   }
 });
 
@@ -72,6 +83,7 @@ function send(message) {
 function handle(message) {
   switch (message.type) {
     case 'output.layout': {
+      if (!Array.isArray(message.outputs)) break;
       const output = message.outputs[0];
       if (output) {
         layout = {
@@ -127,9 +139,11 @@ function handle(message) {
  * that is the point. */
 function retile() {
   if (order.length === 0) return;
-  const width = Math.floor(
-    (layout.width - GAP * (order.length + 1)) / order.length,
+  const width = Math.max(
+    1,
+    Math.floor((layout.width - GAP * (order.length + 1)) / order.length),
   );
+  const height = Math.max(1, layout.height - GAP * 2);
   order.forEach((id, i) => {
     send({
       type: 'view.layout',
@@ -137,7 +151,7 @@ function retile() {
       x: layout.x + GAP + i * (width + GAP),
       y: layout.y + GAP,
       width,
-      height: layout.height - GAP * 2,
+      height,
     });
   });
   console.log(`laid out ${order.length} view(s) at ${width}px wide`);

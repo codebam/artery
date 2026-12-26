@@ -1,0 +1,453 @@
+namespace vein
+
+test "blockers unit: empty defaults and disarmed tick" {
+    let q = compositor.CommitBlockerQueue.new()
+    assert q.entries.is_empty()
+    assert q.next_seq == 1u64
+    assert !q.barrier_tick_armed
+    assert q.last_frame_ns == 0u64
+    assert q.cleared_events.is_empty()
+    assert !q.is_surface_blocked(1u64)
+    assert q.pending_count() == 0u64
+    assert !q.has_fifo_barriers()
+    assert q.next_deadline_ns().is_none()
+    assert q.arm_barrier_tick(4_000u64).is_none()
+    assert !q.barrier_tick_armed
+    assert q.drain_cleared().is_empty()
+}
+
+test "blockers unit: enqueue sequence monotonicity and queries" {
+    let q = compositor.CommitBlockerQueue.new()
+
+    let b_fifo: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 10u64 },
+    ]
+    let s1 = q.enqueue_blocked(10u64, move b_fifo)
+
+    let b_time1: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.CommitTiming { target_ns: 500u64 },
+    ]
+    let s2 = q.enqueue_blocked(20u64, move b_time1)
+
+    let b_sync: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.SyncobjAcquire { timeline_id: 1u64, point: 2u64 },
+    ]
+    let s3 = q.enqueue_blocked(10u64, move b_sync)
+
+    let b_multi: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.CommitTiming { target_ns: 700u64 },
+        compositor.BlockerKind.CommitTiming { target_ns: 200u64 },
+        compositor.BlockerKind.CommitTiming { target_ns: 400u64 },
+    ]
+    let s4 = q.enqueue_blocked(30u64, move b_multi)
+
+    let b_empty: Vec<compositor.BlockerKind> = []
+    let s5 = q.enqueue_blocked(40u64, move b_empty)
+
+    assert s1 == 1u64
+    assert s2 == 2u64
+    assert s3 == 3u64
+    assert s4 == 4u64
+    assert s5 == 5u64
+    assert q.next_seq == 6u64
+
+    assert q.pending_count() == 5u64
+    assert q.entries.len() == 5u64
+    assert q.entries[0].surface_id == 10u64
+    assert q.entries[0].commit_seq == s1
+    assert q.entries[1].surface_id == 20u64
+    assert q.entries[1].commit_seq == s2
+    assert q.entries[2].surface_id == 10u64
+    assert q.entries[2].commit_seq == s3
+    assert q.entries[3].surface_id == 30u64
+    assert q.entries[3].commit_seq == s4
+    assert q.entries[4].surface_id == 40u64
+    assert q.entries[4].commit_seq == s5
+
+    assert q.is_surface_blocked(10u64)
+    assert q.is_surface_blocked(20u64)
+    assert q.is_surface_blocked(30u64)
+    assert !q.is_surface_blocked(40u64)
+    assert q.has_fifo_barriers()
+
+    let .Some(deadline) = q.next_deadline_ns() else {
+        assert false
+        return
+    }
+    assert deadline == 200u64
+}
+
+test "blockers unit: entry cap coalesces same surface and drops new surfaces" {
+    let q = compositor.CommitBlockerQueue.new()
+    let cap = compositor.MAX_BLOCKED_COMMITS
+    let i: u64 = 0u64
+    while i < cap {
+        let sid = 1000u64 + i
+        let blockers: Vec<compositor.BlockerKind> = [
+            compositor.BlockerKind.FifoBarrier { surface_id: sid },
+        ]
+        let seq = q.enqueue_blocked(sid, move blockers)
+        assert seq == i + 1u64
+        i = i + 1u64
+    }
+    assert q.pending_count() == cap
+    assert q.next_seq == cap + 1u64
+
+    // At capacity the newest existing entry for the same surface absorbs blockers.
+    let b_coal: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.CommitTiming { target_ns: 123u64 },
+    ]
+    let seq_coal = q.enqueue_blocked(1000u64 + cap - 1u64, move b_coal)
+    assert seq_coal == cap + 1u64
+    assert q.pending_count() == cap
+    assert q.entries[cap - 1u64].surface_id == 1000u64 + cap - 1u64
+    assert q.entries[cap - 1u64].blockers.len() == 2u64
+    assert q.entries[cap - 1u64].commit_seq == cap
+
+    // A new surface is dropped (fails closed) but still consumes a sequence number.
+    let b_drop: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 9999u64 },
+    ]
+    let seq_drop = q.enqueue_blocked(9999u64, move b_drop)
+    assert seq_drop == cap + 2u64
+    assert q.pending_count() == cap
+    assert q.entries[cap - 1u64].surface_id == 1000u64 + cap - 1u64
+    assert q.next_seq == cap + 3u64
+}
+
+test "blockers unit: release frame vs time vs syncobj thresholds" {
+    // Frame release clears FIFO and due commit-timing but preserves syncobj blockers.
+    let qf = compositor.CommitBlockerQueue.new()
+    let f_fifo: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 1u64 },
+    ]
+    let _ = qf.enqueue_blocked(1u64, move f_fifo)
+    let f_time: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.CommitTiming { target_ns: 1000u64 },
+    ]
+    let _ = qf.enqueue_blocked(2u64, move f_time)
+    let f_sync: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.SyncobjAcquire { timeline_id: 3u64, point: 4u64 },
+    ]
+    let _ = qf.enqueue_blocked(3u64, move f_sync)
+
+    let cleared_before = qf.release_frame_barriers(999u64)
+    assert cleared_before.len() == 1u64
+    assert cleared_before[0] == 1u64
+    assert !qf.is_surface_blocked(1u64)
+    assert qf.is_surface_blocked(2u64)
+    assert qf.is_surface_blocked(3u64)
+    assert qf.pending_count() == 2u64
+    assert !qf.has_fifo_barriers()
+
+    // Exact now_ns == target_ns clears commit timing.
+    let cleared_exact = qf.release_frame_barriers(1000u64)
+    assert cleared_exact.len() == 1u64
+    assert cleared_exact[0] == 2u64
+    assert !qf.is_surface_blocked(2u64)
+    assert qf.is_surface_blocked(3u64)
+    assert qf.pending_count() == 1u64
+
+    // Time release clears due commit-timing but preserves FIFO blockers.
+    let qt = compositor.CommitBlockerQueue.new()
+    let t_fifo: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 4u64 },
+    ]
+    let _ = qt.enqueue_blocked(4u64, move t_fifo)
+    let t_time: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.CommitTiming { target_ns: 2000u64 },
+    ]
+    let _ = qt.enqueue_blocked(5u64, move t_time)
+
+    let t_early = qt.release_time_barriers(1999u64)
+    assert t_early.is_empty()
+    assert qt.pending_count() == 2u64
+    assert qt.is_surface_blocked(4u64)
+    assert qt.is_surface_blocked(5u64)
+    assert qt.has_fifo_barriers()
+
+    let t_exact = qt.release_time_barriers(2000u64)
+    assert t_exact.len() == 1u64
+    assert t_exact[0] == 5u64
+    assert !qt.is_surface_blocked(5u64)
+    assert qt.is_surface_blocked(4u64)
+    assert qt.pending_count() == 1u64
+    assert qt.has_fifo_barriers()
+
+    // Syncobj requires the same timeline and signaled_point >= point.
+    let qs = compositor.CommitBlockerQueue.new()
+    let s_one: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.SyncobjAcquire { timeline_id: 9u64, point: 5u64 },
+    ]
+    let _ = qs.enqueue_blocked(6u64, move s_one)
+    let s_two: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.SyncobjAcquire { timeline_id: 9u64, point: 6u64 },
+    ]
+    let _ = qs.enqueue_blocked(7u64, move s_two)
+
+    let wrong_timeline = qs.signal_syncobj(8u64, 100u64)
+    assert wrong_timeline.is_empty()
+    assert qs.pending_count() == 2u64
+    assert qs.is_surface_blocked(6u64)
+    assert qs.is_surface_blocked(7u64)
+
+    let below_point = qs.signal_syncobj(9u64, 5u64)
+    assert below_point.len() == 1u64
+    assert below_point[0] == 6u64
+    assert !qs.is_surface_blocked(6u64)
+    assert qs.is_surface_blocked(7u64)
+    assert qs.pending_count() == 1u64
+
+    let still_below = qs.signal_syncobj(9u64, 5u64)
+    assert still_below.is_empty()
+    assert qs.is_surface_blocked(7u64)
+
+    let reached = qs.signal_syncobj(9u64, 6u64)
+    assert reached.len() == 1u64
+    assert reached[0] == 7u64
+    assert qs.pending_count() == 0u64
+    assert !qs.is_surface_blocked(7u64)
+}
+
+test "blockers unit: multi-blocker entry clears only after every blocker clears" {
+    let q = compositor.CommitBlockerQueue.new()
+    let blockers: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 9u64 },
+        compositor.BlockerKind.CommitTiming { target_ns: 5000u64 },
+        compositor.BlockerKind.SyncobjAcquire { timeline_id: 3u64, point: 4u64 },
+    ]
+    let seq = q.enqueue_blocked(9u64, move blockers)
+    assert seq == 1u64
+    assert q.is_surface_blocked(9u64)
+    assert q.has_fifo_barriers()
+    let .Some(deadline) = q.next_deadline_ns() else {
+        assert false
+        return
+    }
+    assert deadline == 5000u64
+
+    let frame_early = q.release_frame_barriers(2000u64)
+    assert frame_early.is_empty()
+    assert q.pending_count() == 1u64
+    assert q.is_surface_blocked(9u64)
+    assert !q.has_fifo_barriers()
+    assert q.entries[0].blockers.len() == 2u64
+
+    let time_early = q.release_time_barriers(4999u64)
+    assert time_early.is_empty()
+    assert q.pending_count() == 1u64
+    assert q.is_surface_blocked(9u64)
+    assert q.entries[0].blockers.len() == 2u64
+
+    let time_exact = q.release_time_barriers(5000u64)
+    assert time_exact.is_empty()
+    assert q.pending_count() == 1u64
+    assert q.is_surface_blocked(9u64)
+    assert q.entries[0].blockers.len() == 1u64
+
+    let sync_low = q.signal_syncobj(3u64, 3u64)
+    assert sync_low.is_empty()
+    assert q.pending_count() == 1u64
+    assert q.is_surface_blocked(9u64)
+
+    let sync_done = q.signal_syncobj(3u64, 4u64)
+    assert sync_done.len() == 1u64
+    assert sync_done[0] == 9u64
+    assert q.pending_count() == 0u64
+    assert !q.is_surface_blocked(9u64)
+}
+
+test "blockers unit: same-surface fifo ordering waits for all entries and dedups cleared" {
+    // FIFO entry clearing must not report the surface cleared while a newer entry
+    // for the same surface is still blocked.
+    let q = compositor.CommitBlockerQueue.new()
+    let first: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 5u64 },
+    ]
+    let s1 = q.enqueue_blocked(5u64, move first)
+    let second: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.SyncobjAcquire { timeline_id: 9u64, point: 1u64 },
+    ]
+    let s2 = q.enqueue_blocked(5u64, move second)
+    assert s1 == 1u64
+    assert s2 == 2u64
+    assert q.pending_count() == 2u64
+    assert q.entries[0].commit_seq == s1
+    assert q.entries[1].commit_seq == s2
+
+    let frame = q.release_frame_barriers(100u64)
+    assert frame.is_empty()
+    assert q.pending_count() == 1u64
+    assert q.is_surface_blocked(5u64)
+    assert q.cleared_events.is_empty()
+
+    let sync = q.signal_syncobj(9u64, 1u64)
+    assert sync.len() == 1u64
+    assert sync[0] == 5u64
+    assert q.pending_count() == 0u64
+    assert q.cleared_events.len() == 1u64
+    assert q.cleared_events[0] == 5u64
+
+    // Two entries for one surface clearing in the same sweep emit one cleared id/event.
+    let q2 = compositor.CommitBlockerQueue.new()
+    let a: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 6u64 },
+    ]
+    let _ = q2.enqueue_blocked(6u64, move a)
+    let b: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 6u64 },
+    ]
+    let _ = q2.enqueue_blocked(6u64, move b)
+    let dedup = q2.release_frame_barriers(100u64)
+    assert dedup.len() == 1u64
+    assert dedup[0] == 6u64
+    assert q2.cleared_events.len() == 1u64
+    assert q2.cleared_events[0] == 6u64
+    let drained = q2.drain_cleared()
+    assert drained.len() == 1u64
+    assert drained[0] == 6u64
+    assert q2.cleared_events.is_empty()
+    assert q2.drain_cleared().is_empty()
+}
+
+test "blockers unit: remove_surface disarms empty queue and drops cleared events" {
+    let q = compositor.CommitBlockerQueue.new()
+    let b3: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 3u64 },
+    ]
+    let _ = q.enqueue_blocked(3u64, move b3)
+    let b4: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 4u64 },
+    ]
+    let _ = q.enqueue_blocked(4u64, move b4)
+    let .Some(delay) = q.arm_barrier_tick(100u64) else {
+        assert false
+        return
+    }
+    assert delay == compositor.BARRIER_IDLE_INTERVAL_NS
+    assert q.barrier_tick_armed
+
+    // Removing one surface leaves another entry, so the tick stays armed.
+    q.remove_surface(3u64)
+    assert q.pending_count() == 1u64
+    assert !q.is_surface_blocked(3u64)
+    assert q.is_surface_blocked(4u64)
+    assert q.barrier_tick_armed
+
+    // Removing the last entry disarms the tick.
+    q.remove_surface(4u64)
+    assert q.pending_count() == 0u64
+    assert !q.barrier_tick_armed
+
+    // remove_surface also drops any pending cleared event for that surface.
+    let q2 = compositor.CommitBlockerQueue.new()
+    let b7: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 7u64 },
+    ]
+    let _ = q2.enqueue_blocked(7u64, move b7)
+    let .Some(_) = q2.arm_barrier_tick(100u64) else {
+        assert false
+        return
+    }
+    let cleared = q2.release_frame_barriers(200u64)
+    assert cleared.len() == 1u64
+    assert q2.cleared_events.len() == 1u64
+    assert q2.barrier_tick_armed
+    q2.remove_surface(7u64)
+    assert !q2.barrier_tick_armed
+    assert q2.cleared_events.is_empty()
+    assert q2.drain_cleared().is_empty()
+}
+
+test "blockers unit: arm_barrier_tick deadline vs fifo idle without 1ns spin" {
+    // Empty queue disarms.
+    let q0 = compositor.CommitBlockerQueue.new()
+    assert q0.arm_barrier_tick(123u64).is_none()
+    assert !q0.barrier_tick_armed
+
+    // Deadlines use exact remaining delta, and past/now deadlines clamp to 1ns.
+    let qd = compositor.CommitBlockerQueue.new()
+    let td: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.CommitTiming { target_ns: 10_000u64 },
+    ]
+    let _ = qd.enqueue_blocked(1u64, move td)
+    let .Some(d_future) = qd.arm_barrier_tick(4_000u64) else {
+        assert false
+        return
+    }
+    assert d_future == 6_000u64
+    assert qd.barrier_tick_armed
+    let .Some(d_now) = qd.arm_barrier_tick(10_000u64) else {
+        assert false
+        return
+    }
+    assert d_now == 1u64
+    let .Some(d_past) = qd.arm_barrier_tick(20_000u64) else {
+        assert false
+        return
+    }
+    assert d_past == 1u64
+
+    // First FIFO tick seeds last_frame_ns at now instead of spinning at 1ns.
+    let qf = compositor.CommitBlockerQueue.new()
+    let bf: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 2u64 },
+    ]
+    let _ = qf.enqueue_blocked(2u64, move bf)
+    let now = 5_000_000_000u64
+    let .Some(d_first) = qf.arm_barrier_tick(now) else {
+        assert false
+        return
+    }
+    assert d_first == compositor.BARRIER_IDLE_INTERVAL_NS
+    assert qf.last_frame_ns == now
+    assert qf.barrier_tick_armed
+    let .Some(d_same) = qf.arm_barrier_tick(now) else {
+        assert false
+        return
+    }
+    assert d_same == compositor.BARRIER_IDLE_INTERVAL_NS
+    let .Some(d_mid) = qf.arm_barrier_tick(now + 250_000_000u64) else {
+        assert false
+        return
+    }
+    assert d_mid == 750_000_000u64
+    let .Some(d_expired) = qf.arm_barrier_tick(now + compositor.BARRIER_IDLE_INTERVAL_NS) else {
+        assert false
+        return
+    }
+    assert d_expired == 1u64
+
+    // When both a deadline and FIFO idle clock are active, choose the smaller delay.
+    let qm = compositor.CommitBlockerQueue.new()
+    let bm_fifo: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 3u64 },
+    ]
+    let _ = qm.enqueue_blocked(3u64, move bm_fifo)
+    let bm_time: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.CommitTiming { target_ns: 10_000u64 },
+    ]
+    let _ = qm.enqueue_blocked(4u64, move bm_time)
+    let .Some(d_min) = qm.arm_barrier_tick(8_000u64) else {
+        assert false
+        return
+    }
+    assert d_min == 2_000u64
+    assert qm.last_frame_ns == 8_000u64
+
+    // Clearing the last blocker makes the next tick disarm.
+    let qc = compositor.CommitBlockerQueue.new()
+    let bc: Vec<compositor.BlockerKind> = [
+        compositor.BlockerKind.FifoBarrier { surface_id: 5u64 },
+    ]
+    let _ = qc.enqueue_blocked(5u64, move bc)
+    let .Some(_) = qc.arm_barrier_tick(1_000u64) else {
+        assert false
+        return
+    }
+    assert qc.barrier_tick_armed
+    let cleared = qc.release_frame_barriers(2_000u64)
+    assert cleared.len() == 1u64
+    assert qc.arm_barrier_tick(2_000u64).is_none()
+    assert !qc.barrier_tick_armed
+}

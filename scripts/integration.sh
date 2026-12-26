@@ -1,27 +1,34 @@
 #!/usr/bin/env bash
-# Run the Wayland integration tests against a compositor binary.
+# Run the Wayland integration tests against a Blood compositor binary.
 #
-#   cargo build --bin viewport
-#   scripts/integration.sh target/debug/viewport
-#   scripts/integration.sh result/bin/viewport
+#   nix develop
+#   blood build artery.main -o build/artery
+#   scripts/integration.sh build/artery
+#   scripts/integration.sh result/bin/artery
 #
 # The debug build matters to three of them. output-order, output-revert and
 # workspace drive the control socket from python3, which the compositor only
 # classifies as trusted through VIEWPORT_IPC_TRUST_EXE — a debug-build-only
 # variable (docs/ipc.md § Control-socket trust). A release binary refuses it,
 # so those three skip (77) against one and say they need a debug build; they
-# are not, and cannot be, exercised against `result/bin/viewport`. Under CI a
+# are not, and cannot be, exercised against `result/bin/artery`. Under CI a
 # skip is a failure (see strict_tests), which is why the CI job builds and
-# drives `target/debug/viewport` rather than the packaged release binary:
+# drives the dev-profile `build/artery` rather than `result/bin/artery`, the
+# packaged release binary:
 #
-#   cargo build --bin viewport --bin viewport-shell-gtk
-#   scripts/integration.sh target/debug/viewport
+#   blood build artery.main -o build/artery
+#   scripts/integration.sh build/artery
 #
-# These are the tests that define parity between the two compositors — see
-# "Parity, and when the C tree goes" in docs/RUST-REWRITE.md. They take the
-# binary as an argument and do not care which language wrote it: they start it
-# headless, drive it with real clients over a real socket, and look at what
-# comes back.
+# The D-Bus helpers the suite drives are built the same way:
+#
+#   blood build artery.test_helpers.main -o build/artery-test-helpers
+#
+# scripts/integration.sh builds `artery-test-helpers` on demand when `blood`
+# is on PATH.
+#
+# These are the tests that define parity with the packaged release. They take
+# the binary as an argument: they start it headless, drive it with real clients
+# over a real socket, and look at what comes back.
 #
 # These used to be meson targets, which is why this script compiles the clients
 # by hand: meson.build declared wlroots and wpe-webkit at the top level, so
@@ -43,7 +50,21 @@ export PATH="$root/build:$PATH"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
+missing_tools=0
+for tool in pkg-config wayland-scanner cc; do
+	if ! command -v "$tool" >/dev/null 2>&1; then
+		echo "preflight: required build tool '$tool' not found in PATH" >&2
+		missing_tools=1
+	fi
+done
+if [ "$missing_tools" -ne 0 ]; then
+	exit 2
+fi
+
+protocols=$(pkg-config --variable=pkgdatadir wayland-protocols) || {
+	echo "preflight: pkg-config could not find wayland-protocols" >&2
+	exit 2
+}
 
 # The same list meson.build builds these clients from. Client side, so both
 # halves: the header to compile against and the marshalling code to link.
@@ -111,6 +132,12 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
 	mkdir -p "$XDG_RUNTIME_DIR"
 	chmod 700 "$XDG_RUNTIME_DIR"
 	export XDG_RUNTIME_DIR
+elif [ ! -d "$XDG_RUNTIME_DIR" ]; then
+	echo "invalid XDG_RUNTIME_DIR '$XDG_RUNTIME_DIR': does not exist or is not a directory" >&2
+	exit 2
+elif [ ! -w "$XDG_RUNTIME_DIR" ]; then
+	echo "invalid XDG_RUNTIME_DIR '$XDG_RUNTIME_DIR': not writable" >&2
+	exit 2
 fi
 
 failed=0
@@ -121,8 +148,8 @@ failed=0
 . "$root/scripts/integration-run.sh"
 
 # CI is not a workstation shell: `foot`, which the view.configured clamp in
-# view-ipc.test.sh needs, is in `workstationShell` while the CI job runs under
-# `nix develop .#rust`. A test that skips for a missing dependency therefore
+# view-ipc.test.sh needs, is a workstation tool and may be absent from a CI
+# image. A test that skips for a missing dependency therefore
 # reports a green build over a check nothing automated performs, so under CI a
 # missing dependency is a failure. The tests read `CI` themselves; exporting
 # the policy here keeps it in one place for every suite this script runs.
@@ -132,8 +159,11 @@ failed=0
 # documented way out for a run that cannot have the package.
 if [ -z "${VIEWPORT_STRICT_TESTS:-}" ]; then
 	case "${CI:-}" in
-	""|0|false) ;;
-	*) export VIEWPORT_STRICT_TESTS=1 ;;
+	"") ;;
+	*) case "${CI,,}" in
+		0|false|no|off) ;;
+		*) export VIEWPORT_STRICT_TESTS=1 ;;
+		esac ;;
 	esac
 fi
 
@@ -153,7 +183,7 @@ run virtual-monitors "$root/tests/virtual-monitors.test.sh"
 # will not take, and the unit's own message when it cannot attach. Needs no
 # compositor, root or systemd.
 run stall-watch "$root/tests/stall-watch.test.sh"
-# Zero-Rust policy: no *.rs, Cargo.toml, or Cargo.lock files remain in the repo.
+# Zero-Rust policy: no Rust sources or package manifests remain in the repo.
 run zero-rust-policy "$root/tests/zero-rust-policy.test.sh"
 
 run capture-tiling "$root/tests/capture.test.sh" \
@@ -179,43 +209,28 @@ run color-management "$root/tests/color-management.test.sh" \
 run output-order "$root/tests/output-order.test.sh" "$VIEWPORT"
 run output-revert "$root/tests/output-revert.test.sh" "$VIEWPORT"
 
-# The screencast frontend is Rust — it speaks D-Bus rather than Wayland, so it
-# is a cargo example beside the compositor's own crate rather than one more
-# client compiled by hand up there. Skipped rather than failed where there is
-# no toolchain: this suite also runs against a binary built by nix on a machine
-# that has no cargo at all. A build that runs and fails is different, and is
-# reported as a failure rather than falling through to the skip — swallowing
-# it with `|| true` turned a broken example into a green run over a suite
-# that never ran, which is the same hole strict mode exists to close. The
+# The screencast frontend speaks D-Bus rather than Wayland, so it is a Blood
+# helper in the shared artery-test-helpers binary
+# (apps/artery_test_helpers/main.blood) beside the compositor rather than one
+# more client compiled by hand up there. Skipped rather than failed where there
+# is no toolchain: this suite also runs against a binary built by nix on a
+# machine that has no blood at all. A build that runs and fails is different,
+# and is reported as a failure rather than falling through to the skip —
+# swallowing it with `|| true` turned a broken helper into a green run over a
+# suite that never ran, which is the same hole strict mode exists to close. The
 # verdict for that case is strict_skip, in scripts/integration-run.sh.
 
-# Build a cargo example the suites below drive. Returns non-zero (and records
-# the failure under the suite's name) when cargo ran and the build failed, so
-# the caller can skip the suite without hiding why; a machine with no cargo
-# at all is not an error, it is the documented skip case strict_skip owns.
-# The example binary keeps its usual path either way.
-#
-# That path is where cargo was told to build, which is not necessarily
-# $root/target: an explicit CARGO_TARGET_DIR overrides the per-checkout default
-# (docs/worktrees.md). Looking in $root/target regardless reported "no
-# portal-frontend" for a toolchain that had just built one elsewhere, and every
-# D-Bus example suite then skipped — a failure under CI for a dependency that
-# was present.
-target_dir=${CARGO_TARGET_DIR:-$root/target}
-# A relative CARGO_TARGET_DIR is resolved by cargo against the directory it is
-# run from, and the build below runs in $root; resolve it the same way here so
-# the check reads where the build actually wrote rather than against whatever
-# directory this script happened to be started in.
-case "$target_dir" in
-/*) ;;
-*) target_dir="$root/$target_dir" ;;
-esac
-build_example() {
-	local name=$1 example=$2
-	local dest=$3
-	[ -x "$dest" ] && return 0
-	[ -x "$root/build/$example" ] && return 0
-	command -v blood >/dev/null || return 0
+# Build artery-test-helpers and a per-helper wrapper in $root/build that execs
+# it with --helper <name>. Returns non-zero (and records the failure under the
+# suite's name) when blood ran and the build failed, so the caller can skip the
+# suite without hiding why; a machine with no blood at all is not an error, it
+# is the documented skip case strict_skip owns. A prebuilt
+# $root/build/artery-test-helpers is used as-is.
+build_helper() {
+	local name=$1 helper=$2
+	local wrapper=$root/build/$helper
+	[ -x "$wrapper" ] && return 0
+	[ -x "$root/build/artery-test-helpers" ] || command -v blood >/dev/null || return 0
 	mkdir -p "$root/build"
 	if [ ! -x "$root/build/artery-test-helpers" ]; then
 		if ! (cd "$root" && blood build artery.test_helpers.main -o "$root/build/artery-test-helpers"); then
@@ -224,43 +239,41 @@ build_example() {
 			return 1
 		fi
 	fi
-	cat > "$root/build/$example" <<EOF
+	local tmp
+	tmp=$(mktemp "$root/build/.${helper}.XXXXXX") || return 1
+	if ! cat > "$tmp" <<EOF
 #!/bin/sh
-exec "\$(dirname "\$0")/artery-test-helpers" --helper $example "\$@"
+exec "\$(dirname "\$0")/artery-test-helpers" --helper "$helper" "\$@"
 EOF
-	chmod 755 "$root/build/$example"
-}
-
-resolve_helper() {
-	local example=$1 fallback=$2
-	if [ -x "$root/build/$example" ]; then
-		echo "$root/build/$example"
-	else
-		echo "$fallback"
+	then
+		rm -f "$tmp"
+		return 1
 	fi
+	if ! chmod 755 "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	mv -f "$tmp" "$wrapper"
 }
 
-frontend=$(resolve_helper portal-frontend "$target_dir/debug/examples/portal-frontend")
-build_example screencast-restore portal-frontend "$frontend" || true
-frontend=$(resolve_helper portal-frontend "$frontend")
+frontend=$root/build/portal-frontend
+build_helper screencast-restore portal-frontend || true
 if [ -x "$frontend" ]; then
 	run screencast-restore "$root/tests/screencast-restore.test.sh" \
 		"$VIEWPORT" "$frontend" "$work/paint-client"
 else
 	strict_skip screencast-restore "no portal-frontend to run it with"
 fi
-tray_item=$(resolve_helper tray-item "$target_dir/debug/examples/tray-item")
-build_example tray tray-item "$tray_item" || true
-tray_item=$(resolve_helper tray-item "$tray_item")
+tray_item=$root/build/tray-item
+build_helper tray tray-item || true
 if [ -x "$tray_item" ]; then
 	run tray "$root/tests/tray.test.sh" "$VIEWPORT" "$tray_item"
 else
 	strict_skip tray "no tray-item to run it with"
 fi
 
-mpris_player=$(resolve_helper mpris-player "$target_dir/debug/examples/mpris-player")
-build_example mpris mpris-player "$mpris_player" || true
-mpris_player=$(resolve_helper mpris-player "$mpris_player")
+mpris_player=$root/build/mpris-player
+build_helper mpris mpris-player || true
 if [ -x "$mpris_player" ]; then
 	run mpris "$root/tests/mpris.test.sh" "$VIEWPORT" "$mpris_player"
 else
@@ -271,14 +284,13 @@ fi
 run appearance "$root/tests/appearance.test.sh" "$VIEWPORT"
 
 # Needs gdbus and a private bus, and skips (77) without either. The holder is a
-# cargo example for the reason the frontend and the tray item are: it speaks
-# D-Bus rather than Wayland. Without it only the interface checks could run and
-# the two deadline checks — which need a connection that stays open — would be
-# skipped, so this is gated like the other example-backed suites rather than
-# handed an absent path and left to skip half its contract.
-inhibit_holder=$(resolve_helper inhibit-holder "$target_dir/debug/examples/inhibit-holder")
-build_example inhibit inhibit-holder "$inhibit_holder" || true
-inhibit_holder=$(resolve_helper inhibit-holder "$inhibit_holder")
+# helper in artery-test-helpers for the reason the frontend and the tray item
+# are: it speaks D-Bus rather than Wayland. Without it only the interface
+# checks could run and the two deadline checks — which need a connection that
+# stays open — would be skipped, so this is gated like the other helper-backed
+# suites rather than handed an absent path and left to skip half its contract.
+inhibit_holder=$root/build/inhibit-holder
+build_helper inhibit inhibit-holder || true
 if [ -x "$inhibit_holder" ]; then
 	run inhibit "$root/tests/inhibit.test.sh" "$VIEWPORT" "$inhibit_holder"
 else
@@ -309,9 +321,8 @@ run bench-shell-parse "$root/tests/bench-shell-parse.test.sh"
 # history read back the way the shell's centre reads it. The helper makes two
 # Notify calls on one connection so the second is allowed to replace the first;
 # two gdbus processes intentionally have different notification ownership.
-notification_sender=$(resolve_helper notification-sender "$target_dir/debug/examples/notification-sender")
-build_example notification-centre notification-sender "$notification_sender" || true
-notification_sender=$(resolve_helper notification-sender "$notification_sender")
+notification_sender=$root/build/notification-sender
+build_helper notification-centre notification-sender || true
 if [ -x "$notification_sender" ]; then
 	run notification-centre "$root/tests/notification-centre.test.sh" \
 		"$VIEWPORT" "$notification_sender"

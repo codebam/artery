@@ -1,0 +1,637 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Covers `artery.apply.view.dispatch` control-socket request handling:
+/// `view.layout` min clamping + `view.configured` broadcast, clip/frame policy,
+/// opacity clamps, minimize focus clear, idle inhibitor, confine-pointer flag,
+/// ANR wait/kill resolution, and unknown request errors.
+namespace artery.tests
+
+test "apply_view apply_layout clamps min dimensions and broadcasts view.configured" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let observer = add_mock_ipc_client(mut state, true, false)
+        let rect = artery.state.views.Rect { x: 10, y: 20, width: 400, height: 300 }
+        let vid = add_placed_view(mut state, 1000, "app", "Window", rect, false)
+        if state.views.find_index(vid) is .Some(idx) {
+            state.views.items[idx].min_width = 300
+            state.views.items[idx].min_height = 200
+        }
+
+        // Both dimensions below minimum: clamped, recorded, and broadcast to all clients.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"x\":40,\"y\":50,\"width\":120,\"height\":90}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].box_rect.x == 40
+            assert state.views.items[idx].box_rect.y == 50
+            assert state.views.items[idx].box_rect.width == 300
+            assert state.views.items[idx].box_rect.height == 200
+            assert state.views.items[idx].placed
+            assert state.views.items[idx].visible
+            assert state.views.items[idx].placed_at_ms is .Some(_)
+        }
+        assert state.stack_order.contains(vid)
+        assert state.auto_hdr_pending
+        assert state.restack_pending
+        assert state.needs_render
+        let shell_lines = take_client_lines(mut state, shell)
+        assert shell_lines.len() == 1
+        assert shell_lines[0].contains("\"type\":\"view.configured\"")
+        assert shell_lines[0].contains("\"id\":$vid")
+        assert shell_lines[0].contains("\"width\":300")
+        assert shell_lines[0].contains("\"height\":200")
+        let observer_lines = take_client_lines(mut state, observer)
+        assert observer_lines.len() == 1
+        assert observer_lines[0].contains("\"type\":\"view.configured\"")
+
+        // Only width clamps; height keeps the requested value.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"width\":100,\"height\":260}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].box_rect.width == 300
+            assert state.views.items[idx].box_rect.height == 260
+        }
+        let wlines = take_client_lines(mut state, shell)
+        assert wlines.len() == 1
+        assert wlines[0].contains("\"width\":300")
+        assert wlines[0].contains("\"height\":260")
+        let _ = take_client_lines(mut state, observer)
+
+        // Only height clamps.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"width\":500,\"height\":20}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].box_rect.width == 500
+            assert state.views.items[idx].box_rect.height == 200
+        }
+        let hlines = take_client_lines(mut state, shell)
+        assert hlines.len() == 1
+        assert hlines[0].contains("\"width\":500")
+        assert hlines[0].contains("\"height\":200")
+        let _ = take_client_lines(mut state, observer)
+
+        // Non-positive requested dimensions are ignored (not applied, not clamped).
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"width\":0,\"height\":-10}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].box_rect.width == 500
+            assert state.views.items[idx].box_rect.height == 200
+        }
+        assert take_client_lines(mut state, shell).is_empty()
+
+        // With min_width/min_height == 0 no clamp occurs and no configured event fires.
+        if state.views.find_index(vid) is .Some(idx) {
+            state.views.items[idx].min_width = 0
+            state.views.items[idx].min_height = 0
+        }
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"width\":10,\"height\":10}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].box_rect.width == 10
+            assert state.views.items[idx].box_rect.height == 10
+        }
+        assert take_client_lines(mut state, shell).is_empty()
+
+        // Unknown and malformed ids are no-ops that leave deferred flags untouched.
+        state.auto_hdr_pending = false
+        state.restack_pending = false
+        state.needs_render = false
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":9999,\"width\":50,\"height\":50}")
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"width\":50,\"height\":50}")
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":\"missing\"}")
+        assert !state.auto_hdr_pending
+        assert !state.restack_pending
+        assert !state.needs_render
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].box_rect.width == 10
+            assert state.views.items[idx].box_rect.height == 10
+        }
+    }
+}
+
+test "apply_view view.layout clip drop, full-cover collapse, frame, scale and toggles" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 100, y: 100, width: 400, height: 300 }
+        let vid = add_placed_view(mut state, 1100, "app", "Clipped", rect, false)
+
+        // Partial overlap is stored as the clip rect.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"x\":100,\"y\":100,\"width\":400,\"height\":300,\"clip\":{\"x\":150,\"y\":150,\"width\":100,\"height\":100}}")
+        if state.views.find_index(vid) is .Some(idx) {
+            let clip = state.views.items[idx].clip
+            assert clip is .Some(_)
+            if clip is .Some(c) {
+                assert c.x == 150 && c.y == 150 && c.width == 100 && c.height == 100
+            }
+        }
+
+        // Larger full-cover clip collapses to no clip.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"clip\":{\"x\":50,\"y\":50,\"width\":600,\"height\":500}}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].clip is .None
+        }
+
+        // Exact same rect also collapses to no clip.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"clip\":{\"x\":100,\"y\":100,\"width\":400,\"height\":300}}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].clip is .None
+        }
+
+        // Disjoint clips (touching edges count as misses) drop the clip.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"clip\":{\"x\":500,\"y\":100,\"width\":100,\"height\":100}}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].clip is .None
+        }
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"clip\":{\"x\":100,\"y\":400,\"width\":100,\"height\":100}}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].clip is .None
+        }
+
+        // Left-edge overlap keeps the partial clip.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"clip\":{\"x\":50,\"y\":100,\"width\":100,\"height\":300}}")
+        if state.views.find_index(vid) is .Some(idx) {
+            let clip = state.views.items[idx].clip
+            assert clip is .Some(_)
+            if clip is .Some(c) {
+                assert c.x == 50 && c.y == 100 && c.width == 100 && c.height == 300
+            }
+        }
+
+        // Non-positive clip dimensions are degenerate and drop the clip to .None.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"clip\":{\"x\":150,\"y\":150,\"width\":50,\"height\":50}}")
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"clip\":{\"x\":120,\"y\":130,\"width\":0,\"height\":50}}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].clip is .None
+        }
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"clip\":{\"x\":150,\"y\":150,\"width\":50,\"height\":50}}")
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"clip\":{\"x\":120,\"y\":130,\"width\":50,\"height\":-10}}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].clip is .None
+        }
+
+        // Omitting clip clears any existing clip.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"clip\":{\"x\":150,\"y\":150,\"width\":50,\"height\":50}}")
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"x\":100,\"y\":100,\"width\":400,\"height\":300}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].clip is .None
+        }
+
+        // Positive frame rects are stored; omitting frame clears the previous frame.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"frame\":{\"x\":10,\"y\":20,\"width\":200,\"height\":150}}")
+        let expected = artery.state.views.Rect { x: 10, y: 20, width: 200, height: 150 }
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].frame == .Some(expected)
+        }
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"width\":400,\"height\":300}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].frame is .None
+        }
+        // Non-positive frame dimensions are rejected and clear any prior frame.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"frame\":{\"x\":10,\"y\":20,\"width\":200,\"height\":150}}")
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"frame\":{\"x\":5,\"y\":6,\"width\":0,\"height\":20}}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].frame is .None
+        }
+        // Partial frame via direct dispatch defaults missing fields to zero (non-positive -> None),
+        // while positive width/height with omitted origin defaults x/y to zero.
+        let pframe_raw = std.bytes.of_str("{\"id\":$vid,\"frame\":{\"width\":50,\"height\":60}}")
+        let pframe_cur = std.json.Cursor.new(pframe_raw.view_of())
+        artery.apply.view.dispatch(mut state, "view.layout", pframe_cur, shell)
+        let partial_frame = artery.state.views.Rect { x: 0, y: 0, width: 50, height: 60 }
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].frame == .Some(partial_frame)
+        }
+        let zframe_raw = std.bytes.of_str("{\"id\":$vid,\"frame\":{\"x\":5}}")
+        let zframe_cur = std.json.Cursor.new(zframe_raw.view_of())
+        artery.apply.view.dispatch(mut state, "view.layout", zframe_cur, shell)
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].frame is .None
+        }
+
+        // Scale requires a positive finite value; zero/negative are ignored.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"scale\":1.5}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].scale == 1.5
+        }
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"scale\":0.0}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].scale == 1.5
+        }
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"scale\":-2.0}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].scale == 1.5
+        }
+
+        // Non-finite NaN scale is skipped without changing render state.
+        state.needs_render = false
+        let nan_raw = std.bytes.of_str("{\"id\":$vid,\"scale\":NaN}")
+        let nan_cur = std.json.Cursor.new(nan_raw.view_of())
+        artery.apply.view.dispatch(mut state, "view.layout", nan_cur, shell)
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].scale == 1.5
+        }
+
+        // Boolean toggles update independently; omitted fields keep previous values.
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"floating\":true,\"square\":true}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].floating
+            assert state.views.items[idx].square
+        }
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"floating\":false}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert !state.views.items[idx].floating
+            assert state.views.items[idx].square
+        }
+    }
+}
+
+test "apply_view view.opacity and view.opacity_rule clamp and skip non-finite values" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 0, y: 0, width: 640, height: 480 }
+        let vid = add_placed_view(mut state, 1200, "app", "Faded", rect, false)
+
+        // Valid opacity applied and marks dirty.
+        state.needs_render = false
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity\",\"id\":$vid,\"opacity\":0.5}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].opacity > 0.49 && state.views.items[idx].opacity < 0.51
+        }
+        assert state.needs_render
+
+        // Upper clamp to 1.0.
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity\",\"id\":$vid,\"opacity\":1.5}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].opacity == 1.0
+        }
+        // Lower clamp to 0.0.
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity\",\"id\":$vid,\"opacity\":-0.25}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].opacity == 0.0
+        }
+
+        // Non-numeric / null opacity is skipped and leaves needs_render untouched.
+        state.needs_render = false
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity\",\"id\":$vid,\"opacity\":null}")
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity\",\"id\":$vid,\"opacity\":\"boom\"}")
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity\",\"id\":$vid}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].opacity == 0.0
+        }
+        assert !state.needs_render
+
+        // NaN literal (whether parsed as NaN or rejected by the cursor) is skipped.
+        let nan_raw = std.bytes.of_str("{\"id\":$vid,\"opacity\":NaN}")
+        let nan_cur = std.json.Cursor.new(nan_raw.view_of())
+        artery.apply.view.dispatch(mut state, "view.opacity", nan_cur, shell)
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].opacity == 0.0
+        }
+        assert !state.needs_render
+
+        // Unknown view id is a no-op.
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity\",\"id\":9999,\"opacity\":0.4}")
+        assert !state.needs_render
+
+        // view.opacity_rule targets rule_opacity independently from base opacity.
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity_rule\",\"id\":$vid,\"opacity\":0.3}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].rule_opacity > 0.29 && state.views.items[idx].rule_opacity < 0.31
+            assert state.views.items[idx].opacity == 0.0
+        }
+        assert state.needs_render
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity_rule\",\"id\":$vid,\"opacity\":2.0}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].rule_opacity == 1.0
+        }
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity_rule\",\"id\":$vid,\"opacity\":-1.0}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].rule_opacity == 0.0
+        }
+
+        // Invalid rule opacity skips without marking dirty.
+        state.needs_render = false
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity_rule\",\"id\":$vid,\"opacity\":\"nope\"}")
+        let nan_rule_raw = std.bytes.of_str("{\"id\":$vid,\"opacity\":NaN}")
+        let nan_rule_cur = std.json.Cursor.new(nan_rule_raw.view_of())
+        artery.apply.view.dispatch(mut state, "view.opacity_rule", nan_rule_cur, shell)
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].rule_opacity == 0.0
+        }
+        assert !state.needs_render
+
+        // Unknown view id for opacity_rule is a no-op.
+        dispatch_json(mut state, shell, "{\"type\":\"view.opacity_rule\",\"id\":9999,\"opacity\":0.7}")
+        assert !state.needs_render
+    }
+}
+
+test "apply_view view.minimized clears focus only for the focused minimized view" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 20, y: 20, width: 500, height: 400 }
+        let vid = add_placed_view(mut state, 1300, "foot", "FocusMe", rect, false)
+        let other = add_placed_view(mut state, 1301, "foot", "Other", rect, false)
+
+        dispatch_json(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid}")
+        assert state.focused_view_id == vid
+        let _ = take_client_lines(mut state, shell)
+
+        // Minimizing the focused view clears focus and broadcasts both events.
+        dispatch_json(mut state, shell, "{\"type\":\"view.minimized\",\"id\":$vid,\"minimized\":true}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].minimized
+        }
+        assert state.focused_view_id == 0
+        assert state.auto_hdr_pending
+        assert state.needs_render
+        let lines = take_client_lines(mut state, shell)
+        assert lines.len() == 2
+        assert lines[0].contains("\"type\":\"shell.command\"")
+        assert lines[0].contains("\"command\":\"window.minimized.set\"")
+        assert lines[0].contains("\"$vid\"")
+        assert lines[1].contains("\"type\":\"view.focused\"")
+        assert lines[1].contains("\"id\":0")
+
+        // Focus on a minimized view is ignored; un-minimizing alone does not restore focus.
+        dispatch_json(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid}")
+        assert state.focused_view_id == 0
+        dispatch_json(mut state, shell, "{\"type\":\"view.minimized\",\"id\":$vid,\"minimized\":false}")
+        assert state.focused_view_id == 0
+        if state.views.find_index(vid) is .Some(idx) {
+            assert !state.views.items[idx].minimized
+        }
+        let restored = take_client_lines(mut state, shell)
+        assert restored.len() == 1
+        assert restored[0].contains("\"command\":\"window.minimized.set\"")
+
+        // Once un-minimized, focusing works and does not clear focus.
+        dispatch_json(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid}")
+        assert state.focused_view_id == vid
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"view.minimized\",\"id\":$vid,\"minimized\":false}")
+        assert state.focused_view_id == vid
+        let _ = take_client_lines(mut state, shell)
+
+        // Minimizing a non-focused view keeps focus on the focused view.
+        dispatch_json(mut state, shell, "{\"type\":\"view.focus\",\"id\":$other}")
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"view.minimized\",\"id\":$vid,\"minimized\":true}")
+        assert state.focused_view_id == other
+        let non_focused = take_client_lines(mut state, shell)
+        assert non_focused.len() == 1
+        assert non_focused[0].contains("\"command\":\"window.minimized.set\"")
+
+        // Omitted `minimized` defaults to false (does not minimize or clear focus).
+        dispatch_json(mut state, shell, "{\"type\":\"view.minimized\",\"id\":$other}")
+        assert state.focused_view_id == other
+        if state.views.find_index(other) is .Some(idx) {
+            assert !state.views.items[idx].minimized
+        }
+        let default_lines = take_client_lines(mut state, shell)
+        assert default_lines.len() == 1
+        assert default_lines[0].contains("\"command\":\"window.minimized.set\"")
+
+        // Explicit minimize of the focused other view clears focus and broadcasts both events.
+        dispatch_json(mut state, shell, "{\"type\":\"view.minimized\",\"id\":$other,\"minimized\":true}")
+        assert state.focused_view_id == 0
+        if state.views.find_index(other) is .Some(idx) {
+            assert state.views.items[idx].minimized
+        }
+        let min_lines = take_client_lines(mut state, shell)
+        assert min_lines.len() == 2
+        assert min_lines[1].contains("\"type\":\"view.focused\"")
+    }
+}
+
+test "apply_view view.idle_inhibit adds and removes per-view idle inhibitors" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 0, y: 0, width: 800, height: 600 }
+        let a = add_placed_view(mut state, 1400, "mpv", "Movie A", rect, false)
+        let b = add_placed_view(mut state, 1401, "mpv", "Movie B", rect, false)
+
+        dispatch_json(mut state, shell, "{\"type\":\"view.idle_inhibit\",\"id\":$a,\"inhibit\":true}")
+        if state.views.find_index(a) is .Some(idx) {
+            assert state.views.items[idx].rule_idle_inhibit
+        }
+        assert state.input.idle.inhibitors.contains(a.to_u64())
+        assert state.input.idle.inhibited
+
+        // Second view adds a second independent inhibitor.
+        dispatch_json(mut state, shell, "{\"type\":\"view.idle_inhibit\",\"id\":$b,\"inhibit\":true}")
+        assert state.input.idle.inhibitors.len() == 2
+        assert state.input.idle.inhibitors.contains(b.to_u64())
+        assert state.input.idle.inhibited
+
+        // Removing one inhibitor keeps idle inhibited by the remaining one.
+        dispatch_json(mut state, shell, "{\"type\":\"view.idle_inhibit\",\"id\":$a,\"inhibit\":false}")
+        if state.views.find_index(a) is .Some(idx) {
+            assert !state.views.items[idx].rule_idle_inhibit
+        }
+        assert state.input.idle.inhibitors.len() == 1
+        assert !state.input.idle.inhibitors.contains(a.to_u64())
+        assert state.input.idle.inhibited
+
+        // Omitted inhibit is rejected by the wire Request schema (inhibit is required)
+        // and leaves the remaining inhibitor in place.
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"view.idle_inhibit\",\"id\":$b}")
+        if state.views.find_index(b) is .Some(idx) {
+            assert state.views.items[idx].rule_idle_inhibit
+        }
+        assert state.input.idle.inhibitors.len() == 1
+        assert state.input.idle.inhibitors.contains(b.to_u64())
+        assert state.input.idle.inhibited
+        let inhibit_err = take_client_lines(mut state, shell)
+        assert inhibit_err.len() == 1
+        assert inhibit_err[0].contains("\"type\":\"error\"")
+
+        // Explicit inhibit=false releases the last inhibitor.
+        dispatch_json(mut state, shell, "{\"type\":\"view.idle_inhibit\",\"id\":$b,\"inhibit\":false}")
+        if state.views.find_index(b) is .Some(idx) {
+            assert !state.views.items[idx].rule_idle_inhibit
+        }
+        assert state.input.idle.inhibitors.is_empty()
+        assert !state.input.idle.inhibited
+
+        // Unknown view id does not touch inhibitor state.
+        dispatch_json(mut state, shell, "{\"type\":\"view.idle_inhibit\",\"id\":9999,\"inhibit\":true}")
+        assert state.input.idle.inhibitors.is_empty()
+        assert !state.input.idle.inhibited
+    }
+}
+
+test "apply_view view.confine_pointer toggles rule and arms deferred pointer refresh" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 30, y: 30, width: 400, height: 300 }
+        let vid = add_placed_view(mut state, 1500, "game", "Arena", rect, false)
+
+        state.input.constraints.pointer_refresh_pending = false
+        dispatch_json(mut state, shell, "{\"type\":\"view.confine_pointer\",\"id\":$vid,\"confine\":true}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].rule_confine_pointer
+        }
+        assert state.input.constraints.pointer_refresh_pending
+
+        // Omitted confine is rejected by the wire Request schema (confine is required)
+        // and neither changes the rule nor arms a refresh.
+        state.input.constraints.pointer_refresh_pending = false
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"view.confine_pointer\",\"id\":$vid}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].rule_confine_pointer
+        }
+        assert !state.input.constraints.pointer_refresh_pending
+        let conf_err = take_client_lines(mut state, shell)
+        assert conf_err.len() == 1
+        assert conf_err[0].contains("\"type\":\"error\"")
+
+        // Explicit confine=false clears the rule and still requests a refresh.
+        dispatch_json(mut state, shell, "{\"type\":\"view.confine_pointer\",\"id\":$vid,\"confine\":false}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert !state.views.items[idx].rule_confine_pointer
+        }
+        assert state.input.constraints.pointer_refresh_pending
+
+        // Unknown view id is a no-op.
+        state.input.constraints.pointer_refresh_pending = false
+        dispatch_json(mut state, shell, "{\"type\":\"view.confine_pointer\",\"id\":9999,\"confine\":true}")
+        assert !state.input.constraints.pointer_refresh_pending
+    }
+}
+
+test "apply_view view.anr_resolve wait clears flag while keeping view alive" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 0, y: 0, width: 500, height: 400 }
+        let vid = add_placed_view(mut state, 1600, "hang.app", "Frozen", rect, false)
+        dispatch_json(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid}")
+        let _ = take_client_lines(mut state, shell)
+
+        // Flag the silent window.
+        let _ = state.input.anr.tick(state.views.items.view_of(), false, 2_000)
+        let flagged = state.input.anr.tick(state.views.items.view_of(), false, 8_000)
+        assert flagged.len() == 1 && flagged[0] == vid
+        assert state.input.anr.flagged.lookup(vid) is .Some(_)
+
+        // Explicit `wait` clears the flag, restarts the pending ping timer from now_ms
+        // (snooze), and keeps the view intact.
+        dispatch_json(mut state, shell, "{\"type\":\"view.anr_resolve\",\"id\":$vid,\"action\":\"wait\"}")
+        assert state.input.anr.flagged.lookup(vid) == .None
+        let .Some(snooze_at) = state.input.anr.pending.lookup(vid) else { assert false; return }
+        assert snooze_at != 2_000
+        assert state.views.find_index(vid).is_some()
+        assert state.focused_view_id == vid
+        assert state.fade.ghosts.is_empty()
+
+        // Re-flag once the refreshed ANR timeout elapses.
+        let reflag1 = state.input.anr.tick(state.views.items.view_of(), false, snooze_at + 5_000)
+        assert reflag1.len() == 1 && reflag1[0] == vid
+
+        // Missing action is rejected at the envelope and leaves the flag set.
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"view.anr_resolve\",\"id\":$vid}")
+        assert state.input.anr.flagged.lookup(vid) is .Some(_)
+        assert state.views.find_index(vid).is_some()
+        let miss_env_err = take_client_lines(mut state, shell)
+        assert miss_env_err.len() == 1
+        assert miss_env_err[0].contains("\"type\":\"error\"")
+
+        // Direct dispatch without action also reports missing action and keeps the flag.
+        let noact_raw = std.bytes.of_str("{\"id\":$vid}")
+        let noact_cur = std.json.Cursor.new(noact_raw.view_of())
+        artery.apply.view.dispatch(mut state, "view.anr_resolve", noact_cur, shell)
+        assert state.input.anr.flagged.lookup(vid) is .Some(_)
+        let noact_lines = take_client_lines(mut state, shell)
+        assert noact_lines.len() == 1
+        assert noact_lines[0].contains("missing action")
+
+        // Unknown action is rejected with an error and treated as neither wait nor kill.
+        dispatch_json(mut state, shell, "{\"type\":\"view.anr_resolve\",\"id\":$vid,\"action\":\"dismiss\"}")
+        assert state.input.anr.flagged.lookup(vid) is .Some(_)
+        assert state.views.find_index(vid).is_some()
+        let unk_lines = take_client_lines(mut state, shell)
+        assert unk_lines.len() == 1
+        assert unk_lines[0].contains("unknown action")
+
+        // A subsequent `wait` still resolves cleanly after rejected actions.
+        dispatch_json(mut state, shell, "{\"type\":\"view.anr_resolve\",\"id\":$vid,\"action\":\"wait\"}")
+        assert state.input.anr.flagged.lookup(vid) == .None
+        assert state.input.anr.pending.lookup(vid) is .Some(_)
+        assert state.views.find_index(vid).is_some()
+
+        // Waiting on an unknown id is a safe no-op.
+        dispatch_json(mut state, shell, "{\"type\":\"view.anr_resolve\",\"id\":9999,\"action\":\"wait\"}")
+        assert state.fade.ghosts.is_empty()
+    }
+}
+
+test "apply_view view.anr_resolve kill removes view and cleans focus and inhibitors" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 10, y: 10, width: 640, height: 480 }
+        let vid = add_placed_view(mut state, 1700, "hang.app", "Frozen", rect, false)
+        state.input.idle.add_inhibitor(vid.to_u64())
+        dispatch_json(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid}")
+        let _ = take_client_lines(mut state, shell)
+        assert state.focused_view_id == vid
+
+        let _ = state.input.anr.tick(state.views.items.view_of(), false, 2_000)
+        let flagged = state.input.anr.tick(state.views.items.view_of(), false, 8_000)
+        assert flagged.len() == 1 && flagged[0] == vid
+
+        dispatch_json(mut state, shell, "{\"type\":\"view.anr_resolve\",\"id\":$vid,\"action\":\"kill\"}")
+        assert state.views.find_index(vid) == .None
+        assert state.input.anr.pending.lookup(vid) == .None
+        assert state.input.anr.flagged.lookup(vid) == .None
+        assert state.focused_view_id == 0
+        assert state.input.keyboard_focus is .None
+        assert !state.stack_order.contains(vid)
+        assert !state.input.idle.inhibitors.contains(vid.to_u64())
+        assert state.fade.ghosts.len() == 1
+        assert state.fade.ghosts[0].view_id == vid
+        assert state.auto_hdr_pending
+        assert state.needs_render
+
+        // Kill on a mapped view that is not currently flagged still closes it safely.
+        let other = add_placed_view(mut state, 1701, "app", "Other", rect, false)
+        assert state.views.find_index(other).is_some()
+        dispatch_json(mut state, shell, "{\"type\":\"view.anr_resolve\",\"id\":$other,\"action\":\"kill\"}")
+        assert state.views.find_index(other) == .None
+        assert state.fade.ghosts.len() == 2
+    }
+}
+
+test "apply_view dispatch unknown request type returns error" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, false)
+
+        dispatch_json(mut state, client, "{\"type\":\"view.does_not_exist\",\"id\":1}")
+        let lines = take_client_lines(mut state, client)
+        assert lines.len() == 1
+        assert lines[0].contains("\"type\":\"error\"")
+        assert lines[0].contains("\"context\":\"view.does_not_exist\"")
+        assert lines[0].contains("unknown request type")
+
+        // Direct dispatch also sends the unknown-type error to the requesting client.
+        let raw = std.bytes.of_str("{}")
+        let cur = std.json.Cursor.new(raw.view_of())
+        artery.apply.view.dispatch(mut state, "view.another_bogus", cur, client)
+        let lines2 = take_client_lines(mut state, client)
+        assert lines2.len() == 1
+        assert lines2[0].contains("\"type\":\"error\"")
+        assert lines2[0].contains("\"context\":\"view.another_bogus\"")
+        assert lines2[0].contains("unknown request type")
+
+        // Missing type field is rejected at the IPC envelope with `missing type`.
+        dispatch_json(mut state, client, "{\"id\":1}")
+        let lines3 = take_client_lines(mut state, client)
+        assert lines3.len() == 1
+        assert lines3[0].contains("\"type\":\"error\"")
+        assert lines3[0].contains("missing type")
+    }
+}

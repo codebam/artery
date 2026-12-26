@@ -20,9 +20,12 @@
 // GrabSuccess), then `focusout` and `keypress` lines while it serves events.
 //
 // Prints `mapped <win>` once the window is up, then stays for the window the
-// test needs. Exit 2 if there is no display to map into.
+// test needs. Exit 2 if there is no display to map into, 1 if the map never
+// completes.
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,19 +56,41 @@ static Window make_window(Display *d, const char *title) {
     return win;
 }
 
-static void wait_map(Display *d, Window win) {
+static int wait_map(Display *d, Window win) {
     XSelectInput(d, win, StructureNotifyMask);
     XMapWindow(d, win);
     XFlush(d);
+    const double deadline = now_seconds() + 10.0;
     for (;;) {
-        XEvent event;
-        XNextEvent(d, &event);
-        if (event.type == MapNotify) {
+        while (XPending(d) > 0) {
+            XEvent event;
+            XNextEvent(d, &event);
+            if (event.type == MapNotify) {
+                printf("mapped 0x%lx\n", (unsigned long)win);
+                fflush(stdout);
+                return 1;
+            }
+        }
+        const double remain_ms = (deadline - now_seconds()) * 1000.0;
+        if (remain_ms <= 0.0) {
+            break;
+        }
+        struct pollfd pfd = {.fd = ConnectionNumber(d), .events = POLLIN};
+        int timeout = remain_ms > 1000.0 ? 1000 : (int)remain_ms + 1;
+        int ready = poll(&pfd, 1, timeout);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            fprintf(stderr, "poll on the X connection failed: %s\n", strerror(errno));
+            return 0;
+        }
+        if (ready == 0 && now_seconds() >= deadline) {
             break;
         }
     }
-    printf("mapped 0x%lx\n", (unsigned long)win);
-    fflush(stdout);
+    fprintf(stderr, "timed out waiting for MapNotify on 0x%lx\n", (unsigned long)win);
+    return 0;
 }
 
 // Waits until the X server names this window as the input-focus holder, the
@@ -100,7 +125,10 @@ int main(int argc, char **argv) {
     }
 
     Window win = make_window(d, target ? "Grab Target" : "Background Grabber");
-    wait_map(d, win);
+    if (!wait_map(d, win)) {
+        XCloseDisplay(d);
+        return 1;
+    }
 
     if (target) {
         // The test focuses this window before asking for the grab; the

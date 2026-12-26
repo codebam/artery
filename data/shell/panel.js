@@ -35,48 +35,111 @@ function srgbToLinear(c) {
   return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
 
-/* The four metrics from raw RGBA bytes. */
+/* The four metrics from raw RGBA bytes. An empty or malformed frame is
+ * reported as invalid rather than as NaN metrics that would slip through a
+ * numeric comparison; callers fail closed on `invalid` or any non-finite
+ * metric. */
+function invalidPanelMetrics() {
+  return { apl: NaN, drive50: NaN, over25: NaN, max: NaN, invalid: true };
+}
+
 function measureImageData(data, width, height) {
+  const w = Number(width);
+  const h = Number(height);
+  const n = w * h;
+  if (!Number.isFinite(w) || !Number.isFinite(h) || !Number.isFinite(n) || n <= 0) {
+    return invalidPanelMetrics();
+  }
+  const total = n * 4;
+  if (!data || typeof data.length !== 'number' || !Number.isFinite(data.length)
+      || data.length < total) {
+    return invalidPanelMetrics();
+  }
   let sum = 0, over50 = 0, over25 = 0, max = 0;
-  const n = width * height;
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i], g = data[i + 1], b = data[i + 2];
+  for (let i = 0; i < total; i += 4) {
+    const r = data[i], g = data[i + 1], b = data[i + 2], a = data[i + 3];
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)
+        || !Number.isFinite(a)) {
+      return invalidPanelMetrics();
+    }
     const l = 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g)
       + 0.0722 * srgbToLinear(b);
+    if (!Number.isFinite(l)) return invalidPanelMetrics();
     sum += l;
     if (l > 0.5) over50++;
     if ((r + g + b) / 3 / 255 > 0.25) over25++;
     const mx = Math.max(r, g, b) / 255;
+    if (!Number.isFinite(mx)) return invalidPanelMetrics();
     if (mx > max) max = mx;
   }
-  return { apl: sum / n, drive50: over50 / n, over25: over25 / n, max };
+  const metrics = { apl: sum / n, drive50: over50 / n, over25: over25 / n, max };
+  if (!Number.isFinite(metrics.apl) || !Number.isFinite(metrics.drive50)
+      || !Number.isFinite(metrics.over25) || !Number.isFinite(metrics.max)) {
+    return invalidPanelMetrics();
+  }
+  return metrics;
 }
 
 /* Which budget lines a measurement crosses, as human-readable reasons. Empty
- * means the frame is within budget. */
+ * means the frame is within budget. Invalid or non-finite metrics fail closed
+ * as a violation rather than silently passing every `>=` comparison. */
 function oledBudgetViolations(m) {
   const v = [];
+  const aplBudget = `${+(OLED_BUDGETS.apl * 100).toFixed(1)}%`;
+  const drive50Budget = `${+(OLED_BUDGETS.drive50 * 100).toFixed(2)}%`;
+  const maxBudget = `${+OLED_BUDGETS.max.toFixed(2)}`;
+  const over25Budget = `${+(OLED_BUDGETS.over25 * 100).toFixed(0)}%`;
+  const valid = !!m && typeof m === 'object' && m.invalid !== true
+    && Number.isFinite(m.apl) && Number.isFinite(m.drive50)
+    && Number.isFinite(m.max) && Number.isFinite(m.over25);
+  if (!valid) {
+    return [
+      `invalid panel-drive measurement (fail closed): `
+      + `mean drive >= ${aplBudget}, pixels over half drive >= ${drive50Budget}, `
+      + `peak > ${maxBudget}, wash >= ${over25Budget}`,
+    ];
+  }
   if (m.apl >= OLED_BUDGETS.apl) {
-    v.push(`mean drive ${(m.apl * 100).toFixed(1)}% >= 8%`);
+    v.push(`mean drive ${(m.apl * 100).toFixed(1)}% >= ${aplBudget}`);
   }
   if (m.drive50 >= OLED_BUDGETS.drive50) {
-    v.push(`pixels over half drive ${(m.drive50 * 100).toFixed(2)}% >= 0.8%`);
+    v.push(`pixels over half drive ${(m.drive50 * 100).toFixed(2)}% >= ${drive50Budget}`);
   }
   if (m.max > OLED_BUDGETS.max) {
-    v.push(`peak ${m.max.toFixed(2)} > 0.95`);
+    v.push(`peak ${m.max.toFixed(2)} > ${maxBudget}`);
   }
   if (m.over25 >= OLED_BUDGETS.over25) {
-    v.push(`wash ${(m.over25 * 100).toFixed(0)}% >= 62%`);
+    v.push(`wash ${(m.over25 * 100).toFixed(0)}% >= ${over25Budget}`);
   }
   return v;
 }
 
 /* Copy the live computed styles onto a clone, property by property. The clone
  * is detached, so its own computed style is empty — the styles have to come
- * from the live element, matched by document order (cloneNode preserves it). */
-function inlineComputedStyles(liveEl, clone) {
-  const src = [liveEl, ...liveEl.querySelectorAll('*')];
-  const dst = [clone, ...clone.querySelectorAll('*')];
+ * from the live element, matched by document order (cloneNode preserves it).
+ * The optional `stripSelectors` are subtrees already removed from the clone;
+ * the live crawl skips them too, so no styling pass is spent on nodes that
+ * were stripped and the remaining live and clone nodes stay paired. */
+function inlineComputedStyles(liveEl, clone, stripSelectors) {
+  const skip = stripSelectors && stripSelectors.length > 0
+    ? stripSelectors.join(',') : null;
+  const src = [];
+  const dst = [];
+  const walk = (live, copy) => {
+    src.push(live);
+    dst.push(copy);
+    const liveKids = live.children ?? [];
+    const copyKids = copy.children ?? [];
+    let ci = 0;
+    for (const liveKid of liveKids) {
+      if (skip && typeof liveKid.matches === 'function'
+          && liveKid.matches(skip)) continue;
+      if (ci >= copyKids.length) break;
+      walk(liveKid, copyKids[ci]);
+      ci++;
+    }
+  };
+  walk(liveEl, clone);
   for (let i = 0; i < src.length; i++) {
     const cs = getComputedStyle(src[i]);
     for (const prop of cs) dst[i].style.setProperty(prop, cs.getPropertyValue(prop));
@@ -115,13 +178,6 @@ function rasterizeClone(clone, width, height) {
   });
 }
 
-/* Measure one element as it currently renders. */
-function sampleElement(el, width, height) {
-  const clone = el.cloneNode(true);
-  inlineComputedStyles(el, clone);
-  return rasterizeClone(clone, width, height);
-}
-
 /* The shell's own children that are not wallpaper: windows, the bar and the
  * rest of the furniture. Stripped from the sample so the measurement is the
  * background alone, not the windows drawn over it. The film element goes too —
@@ -130,15 +186,16 @@ const WALLPAPER_SAMPLE_STRIP = [
   '.windows', '.bar', '.notifications', '.empty', '.workspaces',
   '.taskbar', '.mode', '.status-osd', '.wallpaper-media',
 ];
+const WALLPAPER_SAMPLE_STRIP_SELECTOR = WALLPAPER_SAMPLE_STRIP.join(',');
 
 /* Find a live wallpaper <canvas> directly drawn by an extension (ignoring any
  * canvas inside shell furniture such as panel-drive sparklines). */
 function findWallpaperCanvas(rootEl) {
   if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return null;
-  const stripSel = WALLPAPER_SAMPLE_STRIP.join(',');
   for (const cv of rootEl.querySelectorAll('canvas')) {
     if (cv.width <= 0 || cv.height <= 0) continue;
-    if (typeof cv.closest === 'function' && cv.closest(stripSel)) continue;
+    if (typeof cv.closest === 'function'
+        && cv.closest(WALLPAPER_SAMPLE_STRIP_SELECTOR)) continue;
     return cv;
   }
   return null;
@@ -171,10 +228,10 @@ function sampleWallpaper(rootEl) {
     }
   }
   const clone = rootEl.cloneNode(true);
-  inlineComputedStyles(rootEl, clone);
-  for (const sel of WALLPAPER_SAMPLE_STRIP) {
-    for (const node of clone.querySelectorAll(sel)) node.remove();
+  for (const node of clone.querySelectorAll(WALLPAPER_SAMPLE_STRIP_SELECTOR)) {
+    node.remove();
   }
+  inlineComputedStyles(rootEl, clone, WALLPAPER_SAMPLE_STRIP);
   return rasterizeClone(clone, width, height);
 }
 
@@ -228,6 +285,7 @@ function resetPanelSparkline(output) {
  * PANEL_SPARKLINE_MAX of them. */
 function panelSparklinePush(output, apl) {
   if (!output || typeof output.name !== 'string') return;
+  if (!Number.isFinite(apl)) return;
   let ring = panelSparklineByOutput.get(output.name);
   if (!ring) {
     ring = [];
@@ -274,11 +332,11 @@ function panelSparklinePoints(samples) {
 function panelSparklineEl(moduleEl) {
   let svg = moduleEl._panelSparkline;
   if (!svg) {
-    svg = document.createElement('svg');
-    svg.className = 'panel-sparkline';
+    svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'panel-sparkline');
     svg.setAttribute('viewBox', `0 0 ${PANEL_SPARKLINE_WIDTH} ${PANEL_SPARKLINE_HEIGHT}`);
     svg.setAttribute('aria-hidden', 'true');
-    const line = document.createElement('polyline');
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
     line.setAttribute('fill', 'none');
     line.setAttribute('points', '');
     svg.append(line);
@@ -297,7 +355,9 @@ function panelSparklineEl(moduleEl) {
 function panelWidgetOutputs() {
   const list = [];
   for (const output of outputs.values()) {
-    if (output.modules && output.modules.panel) list.push(output);
+    if (!output.modules || !output.modules.panel) continue;
+    if (typeof barOnScreen === 'function' && !barOnScreen(output)) continue;
+    list.push(output);
   }
   return list;
 }
@@ -306,19 +366,23 @@ function panelWidgetOutputs() {
  * so it can be checked on its own. The module may have gone away while the
  * sample was in flight, so it is read back fresh. */
 function drawPanelReading(output, m) {
-  const el = output.modules && output.modules.panel;
+  const el = output?.modules && output.modules.panel;
   if (!el) return;
-  const apl = (m.apl * 100).toFixed(1);
+  const aplValue = m?.apl;
+  if (!Number.isFinite(aplValue)) return;
+  const pct = (value, digits) => (Number.isFinite(value)
+    ? (value * 100).toFixed(digits) : '—');
+  const apl = (aplValue * 100).toFixed(1);
   setModule(el, ` 󰍹 ${apl}%`);
   setModuleTitle(el,
-    `panel drive — mean ${apl}%, peak ${(m.max * 100).toFixed(0)}%, `
-    + `over half drive ${(m.drive50 * 100).toFixed(2)}%, `
-    + `wash ${(m.over25 * 100).toFixed(0)}%`);
+    `panel drive — mean ${apl}%, peak ${pct(m.max, 0)}%, `
+    + `over half drive ${pct(m.drive50, 2)}%, `
+    + `wash ${pct(m.over25, 0)}%`);
   /* The sparkline is the history the percentage has no room for: keep the
      sample, then move only the polyline. The percentage above is text, so
      setModule replaced the module's children and the SVG is rebuilt into
      the same module element — which is why this runs after it. */
-  panelSparklinePush(output, m.apl);
+  panelSparklinePush(output, aplValue);
   const svg = panelSparklineEl(el);
   const points = panelSparklinePoints(panelSparklineSamples(output));
   const line = svg.children[0];

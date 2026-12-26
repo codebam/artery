@@ -18,20 +18,45 @@
  * A URL interpolated into a shell line has to be quoted for the shell and not
  * for JSON: JSON.stringify leaves `$`, backticks and backslashes alone, and
  * `$(...)` is expanded inside double quotes. Single quotes are the one quoting
- * the shell cannot misread; a quote inside is closed, escaped and reopened. */
+ * the shell cannot misread; a quote inside is closed, escaped and reopened.
+ * Embedded NUL bytes are stripped first: `/bin/sh -c` truncates its command at
+ * the first NUL, which could cut off the closing quote. */
 function shQuote(word) {
-  return `'${String(word).replace(/'/g, "'\\''")}'`;
+  return `'${String(word).replace(/\u0000/g, '').replace(/'/g, "'\\''")}'`;
+}
+
+/* Strict numeric coercion for compositor arguments.
+ *
+ * Number('') is 0, Number(null) is 0, Number(false) is 0 and Number(true) is
+ * 1, so bare Number() lets a malformed or omitted argument masquerade as
+ * workspace 0 or a zero delta, and it also accepts fractional IDs. A string
+ * must be a non-empty decimal number; a number must already be finite.
+ * Anything else yields null. */
+function parseStrictNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (text.length === 0) return null;
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseStrictInt(value) {
+  const n = parseStrictNumber(value);
+  return n !== null && Number.isInteger(n) ? n : null;
 }
 
 function handleShellCommand(command, args) {
   const arg = args[0];
-  const n = Number(arg);
 
   switch (command) {
-    case 'workspace.switch':
+    case 'workspace.switch': {
+      const workspace = parseStrictInt(arg);
       clearSelection();
-      if (Number.isFinite(n)) switchWorkspace(activeOutputName(), n);
+      if (workspace !== null) switchWorkspace(activeOutputName(), workspace);
       break;
+    }
     case 'workspace.back':
       clearSelection();
       workspaceBack(activeOutputName());
@@ -44,9 +69,11 @@ function handleShellCommand(command, args) {
       clearSelection();
       stepWorkspace(activeOutputName(), -1);
       break;
-    case 'workspace.move':
-      if (Number.isFinite(n)) moveToWorkspace(n);
+    case 'workspace.move': {
+      const workspace = parseStrictInt(arg);
+      if (workspace !== null) moveToWorkspace(workspace);
       break;
+    }
     case 'window.fullscreen':
       toggleFullscreen();
       break;
@@ -81,19 +108,6 @@ function handleShellCommand(command, args) {
     case 'window.focus_parent':
       focusParent();
       break;
-    /* Lock the container the focused window is in against new arrivals, or
-       unlock it. Hyprland's `deny_from_group`, and the half of it that can be
-       a chord — the rule matcher is the other. Nothing happens on a plain
-       split, which has no tabs to protect. */
-    case 'group.lock': {
-      if (focusedId == null) break;
-      const parent = findLeaf(focusedId)?.parent;
-      if (isGroup(parent)) {
-        parent.locked = !parent.locked;
-        relayoutAll();
-      }
-      break;
-    }
     case 'rule.toggle': {
       const name = arg;
       if (!name) break;
@@ -122,71 +136,19 @@ function handleShellCommand(command, args) {
     case 'window.move': {
       if (focusedId == null && selectedIds.size === 0) break;
 
-      /* On the canvas a window is moved across the plane rather than through a
-         tree, and running off the edge of the screen is not running out of
-         workspace — the plane has no edge, and the view follows. Falling
-         through to moveViewToOutput would carry the window to the other
-         monitor the first time it reached the edge of this one, which is a
-         plane that is not infinite after all. */
-      if (layoutModeOf() === 'canvas') {
-        if (focusedId != null) canvasMoveFocused(arg);
-        break;
-      }
-
-      if (layoutModeOf() === 'scrolling') {
-        if (selectedIds.size > 0) {
-          if (!scrollMoveSelected(arg) && focusedId != null) {
-            moveViewToOutput(focusedId, arg);
-          }
-        } else if (focusedId != null) {
-          if (!scrollMove(arg, focusedId)) {
-            moveViewToOutput(focusedId, arg);
-          }
-        }
-        break;
-      }
-
-      if (selectedContainer != null && selectedContainer !== workspaces.get(activeWorkspace())) {
-        if (!moveContainer(selectedContainer, arg) && focusedId != null) {
+      if (selectedIds.size > 0) {
+        if (!scrollMoveSelected(arg) && focusedId != null) {
           moveViewToOutput(focusedId, arg);
         }
       } else if (focusedId != null) {
-        if (isFloating(focusedId)) {
-          const step = 40;
-          moveByDelta(focusedId,
-            arg === 'left' ? -step : arg === 'right' ? step : 0,
-            arg === 'up' ? -step : arg === 'down' ? step : 0);
-        } else if (!moveLeaf(focusedId, arg)) {
+        if (!scrollMove(arg, focusedId)) {
           moveViewToOutput(focusedId, arg);
-        } else {
-          relayoutAll();
         }
       }
       break;
     }
-    case 'layout.split':
-      pendingSplit = arg === 'vertical' ? 'vertical' : 'horizontal';
-      break;
-    /* Switch arrangement without editing the config file. No argument cycles,
-       which is what a single key wants to do; a name picks one outright. */
-    case 'layout.mode': {
-      const workspace = activeWorkspace();
-      const current = tilingModeOf(workspace);
-      const next = TILING_MODES.includes(arg)
-        ? arg
-        : TILING_MODES[(TILING_MODES.indexOf(current) + 1) % TILING_MODES.length];
-      if (next !== current) {
-        setWorkspaceRuntime(workspace, 'tiling_mode', next);
-        /* Nothing to invalidate: the next relayout works out what the shape
-           should be and compares it against what is there. */
-        relayoutAll();
-      }
-      break;
-    }
-    /* Switch layout model without editing the config file. No argument cycles,
-       which is what a single key wants to do; a name picks one outright. The
-       tree survives the switch — every model reads the same one — so this is a
-       change of presentation and not of what is open. */
+    /* Switch to or cycle layout presentation (built-in scrolling or a
+       registered layout extension). */
     case 'layout.model': {
       const workspace = activeWorkspace();
       const current = layoutModeOf(workspace);
@@ -217,54 +179,15 @@ function handleShellCommand(command, args) {
     case 'notifications':
       toggleNotificationCentre();
       break;
-    /* The two radios. Bound to Mod4+Shift+n and Mod4+Shift+t, and reachable
-       by clicking the bar's network module — the same two ways in the
-       clipboard and the power picker have between them. */
-    case 'network':
-      toggleNetworkPicker();
-      break;
-    case 'bluetooth':
-      toggleBluetoothPicker();
-      break;
-    /* The power picker: the profiles the daemon offers, then the rows that
-       are always there — suspend, power off, reboot, quit. A shell verb for
-       the same reason the clipboard and the network radios are: the
-       compositor keeps the list and the page draws it. */
-    case 'power':
-      togglePowerPicker();
-      break;
-    /* The calendar under the clock. A shell verb as well as a click on the
-       module, which is the pair the network picker and the power picker each
-       have: the pointer is the obvious way in, and a desk driven from the
-       keyboard should not have to reach for one to see what the date is. */
-    case 'calendar':
-      toggleCalendar();
-      break;
-    /* The on-screen keyboard. Bound to Mod4+Shift+k for a desk that has a
-       real keyboard and wants to raise it anyway; a touch-only desk never
-       needs the chord, because `osk.wanted` already brings it up. See
-       osk.js. */
-    case 'settings':
-      toggleSettings();
-      break;
-    case 'osk':
-      toggleOsk();
-      break;
 
     case 'bar.toggle':
       toggleBar();
       break;
-    case 'layout.toggle':
-      toggleLayout();
-      break;
-    case 'layout.resize':
-      resizeFocused(arg);
-      break;
     case 'window.fullscreen.set': {
       /* A client asked to go fullscreen itself, e.g. a video player. */
-      const id = Number(args[0]);
+      const id = parseStrictInt(args[0]);
       const on = args[1] === '1';
-      if (Number.isFinite(id) && views.has(id)) {
+      if (id !== null && views.has(id)) {
         if (isFullscreen(id) === on) break;
         /* The client asked for this itself, so it already knows — just lay it
          * out, without echoing the state back and starting a loop. */
@@ -297,79 +220,49 @@ function handleShellCommand(command, args) {
       break;
     }
     case 'window.maximized.set': {
-      const id = Number(args[0]);
-      if (Number.isFinite(id)) setMaximized(id, args[1] === '1', false);
+      const id = parseStrictInt(args[0]);
+      if (id !== null) setMaximized(id, args[1] === '1', false);
       break;
     }
     case 'window.minimized.set': {
-      const id = Number(args[0]);
-      if (Number.isFinite(id)) setMinimized(id, args[1] === '1', false);
+      const id = parseStrictInt(args[0]);
+      if (id !== null) setMinimized(id, args[1] === '1', false);
       break;
     }
     case 'layout.resize.delta': {
-      const dx = Number(args[0]);
-      const dy = Number(args[1]);
-      const amount = Number(args[2]);
-      if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(amount)) {
-        resizeByDelta(dx, dy, amount, args[3]);
+      const id = parseStrictInt(args[0]);
+      const dx = parseStrictNumber(args[1]);
+      const dy = parseStrictNumber(args[2]);
+      if (id !== null && dx !== null && dy !== null) {
+        resizeByDelta(id, dx, dy, args[3]);
       }
       break;
     }
     case 'layout.move.delta': {
-      const dx = Number(args[0]);
-      const dy = Number(args[1]);
-      const amount = Number(args[2]);
-      if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(amount)) {
-        moveByDelta(dx, dy, amount);
+      const id = parseStrictInt(args[0]);
+      const dx = parseStrictNumber(args[1]);
+      const dy = parseStrictNumber(args[2]);
+      if (id !== null && dx !== null && dy !== null) {
+        moveByDelta(id, dx, dy);
       }
       break;
     }
-    /* Mod4 + left drag on the desktop, where there is no window to take hold
-       of. Only the canvas has a view to move, so it is a no-op everywhere else
-       — the compositor cannot tell which layout is running and should not have
-       to guess. */
-    case 'canvas.pan.delta': {
-      const dx = Number(args[0]);
-      const dy = Number(args[1]);
-      if (Number.isFinite(dx) && Number.isFinite(dy)) canvasPanBy(dx, dy);
-      break;
-    }
-    /* The button that was driving any of the three above came up. Nothing
-       moves; what ends is the gesture, and with it the coalescing and the
-       suppressed animations. */
+
+    /* The button that was driving an active drag came up. Nothing moves;
+       what ends is the gesture, and with it the coalescing and the suppressed
+       animations. */
     case 'layout.drag.end':
-      /* Before the layout is settled: a window dropped on a group joins it
-         instead of staying where the hand left it. Hyprland's
-         `group:drag_into_group`; a no-op when nothing was dragged. */
-      finishWindowDrag();
       endGesture();
       break;
     case 'layout.float.toggle':
       toggleFloating(focusedId);
       break;
-    case 'layout.tabbed':
-      setContainerLayout('tabbed');
-      break;
-    case 'layout.stacked':
-      setContainerLayout('stacked');
-      break;
 
-    /* Scrolling layout, and the canvas for `next`/`prev`. Bound only when the
-       compositor is configured for one of them, but harmless to receive
-       otherwise.
-
-       Two layouts answer this because two layouts have windows the compositor
-       cannot see: a column scrolled off the strip and a window panned off the
-       plane are both reported as not on screen, and the compositor's own
-       cycle walks what is on screen. Everywhere else Mod4+Tab stays where it
-       has always been. */
+    /* A column scrolled off the strip is reported as not on screen, so the
+       shell walks the strip's focus order rather than only what is visible. */
     case 'layout.focus':
       clearSelection();
-      if (layoutModeOf() === 'canvas') {
-        canvasFocusStep(arg !== 'prev');
-      } else {
-        scrollFocus(arg);
-      }
+      scrollFocus(arg);
       break;
     case 'layout.consume':
       consumeWindow();
@@ -384,71 +277,19 @@ function handleShellCommand(command, args) {
       cycleWindowHeight();
       break;
 
-    /* Touchpad. The compositor keeps three-finger swipes for itself and sends
-       them here; everything else goes to the focused client. */
-    case 'gesture.scroll':
-      if (Number.isFinite(Number(arg))) gestureScroll(Number(arg));
-      break;
-    case 'gesture.settle':
-      gestureSettle();
-      endGesture();
-      break;
-    case 'layout.overview':
-      setOverview(!overviewActive);
-      break;
-
-    /* Solar. Bound only when the compositor is configured for it, and each of
-       these is a no-op in the other two layouts rather than an error: a chord
-       left over in someone's config file should do nothing, not log. */
-    case 'solar.ray':
-      if (layoutModeOf() === 'solar') {
-        clearSelection();
-        solarRay(arg);
-      }
-      break;
-    case 'solar.spin':
-      if (layoutModeOf() === 'solar') solarSpin(Number(arg) < 0 ? -1 : 1);
-      break;
-    case 'solar.slingshot':
-      if (layoutModeOf() === 'solar') solarSlingshot();
-      break;
-    case 'solar.mass':
-      if (layoutModeOf() === 'solar') solarMass(Number(arg) < 0 ? -1 : 1);
-      break;
-    case 'solar.field':
-      if (layoutModeOf() === 'solar') solarToggleField();
-      break;
-
-    /* Canvas. Bound only when the compositor is configured for it, and each of
-       these is a no-op in the other layouts rather than an error — the same
-       bargain solar's chords make. canvasTarget() is where that no-op lives,
-       so nothing here has to ask twice. */
-    case 'canvas.pan':
-      canvasPanDirection(arg);
-      break;
-    case 'canvas.zoom':
-      canvasZoom(arg);
-      break;
-    case 'canvas.fit':
-      canvasFit();
-      break;
-    case 'canvas.home':
-      canvasHome();
-      break;
-    case 'canvas.fill':
-      canvasFillFocused();
-      break;
     case 'output.hdr':
       /* No state of its own: the compositor owns whether an output is in HDR,
          and toggling is asking it to flip whatever it currently has. */
       send({ type: 'output.hdr', name: activeOutputName() });
       break;
-    case 'workspace.step':
+    case 'workspace.step': {
+      const step = parseStrictInt(arg);
       clearSelection();
-      if (Number.isFinite(Number(arg))) stepWorkspaceOnActive(Number(arg));
+      if (step !== null) stepWorkspaceOnActive(step);
       break;
+    }
     case 'mode.changed':
-      currentMode = arg || 'default';
+      currentMode = typeof arg === 'string' && arg.length > 0 ? arg : 'default';
       renderBars();
       break;
     case 'output.focus':
@@ -459,107 +300,84 @@ function handleShellCommand(command, args) {
   }
 }
 
-/* Live gesture ownership was declared before begin and stays on this record
- * until end, even if focus, output or layout changes under the fingers. */
-function handleLiveGesture(message) {
-  if (message.type === 'gesture.begin') {
-    /* A backend interruption can lose an end event. Restore the old sequence
-     * before accepting the next begin rather than applying new deltas to its
-     * frozen workspace. */
-    if (liveGesture !== null) cancelLiveGesture();
-    if (message.kind === 'swipe' && message.fingers === 3) {
-      const output = outputs.get(activeOutputName());
-      if (!output || layoutModeOf(output.workspace) !== 'scrolling') return;
-      liveGesture = {
-        kind: 'swipe', workspace: output.workspace,
-        start: scrollOffsets.get(output.workspace) ?? 0,
-      };
-      gestureWorkspace = output.workspace;
-      gestureRelayout();
-    } else if (message.kind === 'pinch' && message.fingers === 2) {
-      const pinch = canvasPinchBegin();
-      if (pinch) {
-        liveGesture = { kind: 'pinch', pinch };
-        gestureRelayout();
-      }
-    }
-    return;
-  }
-
-  if (liveGesture === null || message.kind !== liveGesture.kind) return;
-  if (message.type === 'gesture.update') {
-    if (liveGesture.kind === 'swipe') {
-      const dx = Number(message.dx);
-      if (Number.isFinite(dx)) {
-        gestureScroll(-dx, liveGesture.workspace, liveGesture.start);
-      }
-    } else {
-      canvasPinchUpdate(liveGesture.pinch, Number(message.scale));
-    }
-    return;
-  }
-
-  if (message.type !== 'gesture.end') return;
-  const gesture = liveGesture;
-  liveGesture = null;
-  if (gesture.kind === 'swipe') {
-    if (message.cancelled) {
-      scrollOffsets.set(gesture.workspace, gesture.start);
-      gestureWorkspace = null;
-      endGesture(true);
-    } else {
-      gestureSettle();
-      endGesture();
-    }
-  } else {
-    if (message.cancelled) canvasPinchCancel(gesture.pinch);
-    endGesture(message.cancelled);
-  }
-}
-
-function cancelLiveGesture() {
-  const gesture = liveGesture;
-  liveGesture = null;
-  if (!gesture) return;
-  if (gesture.kind === 'swipe') {
-    scrollOffsets.set(gesture.workspace, gesture.start);
-    gestureWorkspace = null;
-  } else {
-    canvasPinchCancel(gesture.pinch);
-  }
-  endGesture(true);
-}
-
 /* ------------------------------------------------------------------------
  * Inbound message checks
  *
  * The compositor is a peer on the other end of a socket, not this page: a
- * message can arrive that the shell's model of the protocol never described —
- * a newer compositor, a truncated line, a peer that got the shape wrong. None
- * of it may take the desktop down with it.
+ * message can arrive that the shell's protocol model never described. None of
+ * it may take the desktop down with it.
  *
- * Three rules, and the reason for each:
- *
- *  - A type the shell does not handle is ignored. A shell one release behind
- *    the compositor has to survive the first thing it has never heard of, and
- *    `dispatchViewport`'s default case does nothing for exactly that reason.
- *  - A message of a type the shell does handle, whose members are missing or
- *    of the wrong JSON type, is dropped before its handler runs — and dropped
- *    while it is still *queued*, before the config gate, so a bad message
- *    cannot be replayed later either. A throwing handler is already contained;
- *    a handler that half-applied something because `args` was a string has
- *    already damaged the desktop by the time the throw happens. `output.layout`
- *    with no list is the clearest of these: read as "no outputs", it tears
- *    every output down, and every window with them.
- *  - A number is snapped into the range it can mean, not trusted. Identities
- *    are the exception: rounding 7.4 onto window 7 would address a *different*
- *    window, so an id that is not a whole number the shell could have been
- *    given is refused rather than rounded.
+ *  - A type the shell does not handle is ignored; `sanitizeInbound` passes it
+ *    straight through and `dispatchViewport` drops what it does not know.
+ *  - A handled type whose members are missing or of the wrong JSON type is
+ *    dropped, before dispatch and before the queue, so a bad message cannot
+ *    be replayed later either.
+ *  - A number is snapped into the range it can mean. Identities are the
+ *    exception: rounding 7.4 onto window 7 would address a different window,
+ *    so an id that is not whole is refused rather than rounded.
  * --------------------------------------------------------------------- */
 
-/* Wider than any output anyone will plug in, and the bound for every
-   coordinate and length taken off the wire: 1 MiB is two 8K-wide screens. */
+/* 1 MiB is two 8K-wide screens: the bound for every coordinate off the wire. */
 const MAX_INBOUND_PX = 1 << 20;
+
+/* Cap for `session.restore.state`, matching the compositor's own state-file
+   cap. A restore is parsed as JSON here, so an unbounded string is a way for
+   a peer to make the page allocate and parse arbitrarily much data. */
+const MAX_SESSION_BYTES = 1 << 20;
+
+/* Length caps for fields of a notification, matching the notification
+   service (apps/artery/services/notification.blood). */
+const MAX_INBOUND_NOTIFICATION_APP_NAME = 256;
+const MAX_INBOUND_NOTIFICATION_SUMMARY = 1024;
+const MAX_INBOUND_NOTIFICATION_BODY = 16384;
+const MAX_INBOUND_NOTIFICATION_ICON = 2048;
+const MAX_INBOUND_NOTIFICATION_TIMEOUT_MS = 0x7fffffff;
+
+/* Caps for status mounts and the tray, matching services/tray.blood. */
+const MAX_INBOUND_STATUS_MOUNTS = 256;
+const MAX_INBOUND_MOUNT_PATH = 4096;
+const MAX_INBOUND_TRAY_ITEMS = 256;
+const MAX_INBOUND_TRAY_ID = 1024;
+const MAX_INBOUND_TRAY_TITLE = 1024;
+const MAX_INBOUND_TRAY_TOOLTIP = 4096;
+const MAX_INBOUND_TRAY_ICON_BYTES = 4 * 1024 * 1024;
+const MAX_INBOUND_TRAY_MENU_DEPTH = 16;
+const MAX_INBOUND_TRAY_MENU_ITEMS = 512;
+const TRAY_ITEM_STATUSES = new Set(['active', 'passive', 'needs-attention']);
+
+/* A finite number test shared by the telemetry and tray sanitizers. */
+function inboundFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/* A wire string for a text field: wrong types read as absent rather than
+   reaching textContent / keyNavRowEl as something they did not expect, and
+   overlong values are truncated to the field's documented cap. */
+function inboundBoundedText(value, maxLength) {
+  if (typeof value !== 'string') return '';
+  return value.length > maxLength ? value.slice(0, maxLength) : value;
+}
+
+/* UTF-8 byte length with an early exit once the cap is crossed. */
+function inboundUtf8BytesWithin(str, maxBytes) {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length
+        && str.charCodeAt(i + 1) >= 0xdc00 && str.charCodeAt(i + 1) <= 0xdfff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+    if (bytes > maxBytes) return false;
+  }
+  return true;
+}
 
 /* A u32 identity, or null. Never rounded; see above. */
 function inboundId(value) {
@@ -567,14 +385,9 @@ function inboundId(value) {
     && value >= 0 && value <= 0xffffffff ? value : null;
 }
 
-/* A signed identity the shell's own maps can hold, or null: the same
-   whole-number rule, with the magnitude bounded the same way a u32 is, so an
-   absurd number is still refused. A notification id is a popup key the page
-   holds for itself, and the shell's own toasts are negative
-   (`lowBatteryToastId` counts down from -1) exactly so they can never collide
-   with a compositor id, which starts at 1 and climbs; only the sign is allowed
-   to be negative. Never rounded, for the same reason — a fraction names nothing
-   anyone was handed. */
+/* A signed identity the shell's own maps can hold: the same whole-number
+   rule, bounded at a u32's magnitude. The shell's own toasts use negative ids
+   so they never collide with compositor ids, which start at 1. */
 function inboundSignedId(value) {
   return typeof value === 'number' && Number.isInteger(value)
     && Math.abs(value) <= 0xffffffff ? value : null;
@@ -586,33 +399,10 @@ function inboundAmount(value, min, max) {
   return Math.min(max, Math.max(min, Math.round(value)));
 }
 
-/* A delta or ratio in [min, max], where the fraction is the whole point. */
-function inboundRatio(value, min, max) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-  return Math.min(max, Math.max(min, value));
-}
-
-/* Whether an optional member is absent (fine) or of the given shape. */
-function inboundOptional(message, field, test) {
-  const value = message[field];
-  return value === undefined || value === null || test(value);
-}
-
-/* A workspace reference from an external bar: the protocol spells one as a
-   string, and a number is read the same way by `workspaceRequested`. */
-function inboundWorkspaceRef(value) {
-  if (typeof value === 'string') return true;
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
-}
-
-/* One notification's `actions` as its readers may see it: a list of rows the
-   popup and the centre draw and click. A row with no string `key` to name an
-   action or a (string) `label` to draw is dropped — a null row threw reading
-   `.key` off it, and a numeric one drew a button that sent back `undefined`
-   as the action. A non-array `actions` reads as no actions rather than
-   refusing the whole notification: the readers do `(actions ?? []).filter`
-   which throws on a string, and a notification with no buttons is still one
-   worth showing. Mirrors the radio-row rebuild below. */
+/* One notification's `actions`: a non-array reads as none; rows without a
+   string `key` are dropped and `label` is typed. A notification's `urgency`
+   is snapped into 0..2 (only those have styling; >= 2 never expires, so 255
+   was a permanent, unstyled popup). Non-objects are refused. */
 function inboundNotificationActions(value) {
   if (!Array.isArray(value)) return [];
   return value
@@ -627,332 +417,284 @@ function inboundNotificationActions(value) {
 /* One notification as its readers may see it: `urgency` snapped into the
    three values that mean something (0 low, 1 normal, 2 critical — the only
    ones with styling, and anything at or above 2 never expires, so 255 was a
-   permanent, unstyled popup), and `actions` rebuilt row by row. A
-   notification that is not an object at all is not one the page can draw. */
+   permanent, unstyled popup), `actions` rebuilt row by row, text fields
+   bounded to the notification service's own caps, and `timeout` accepted only
+   as a finite non-negative number in the signed-i32 range. A notification
+   that is not an object at all is not one the page can draw. */
 function inboundNotification(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const urgency = inboundAmount(value.urgency, 0, 2);
-  return {
+  const out = {
     ...value,
     urgency: urgency === null ? 1 : urgency,
     actions: inboundNotificationActions(value.actions),
   };
+  if (Object.hasOwn(value, 'app_name')) {
+    out.app_name = inboundBoundedText(value.app_name,
+      MAX_INBOUND_NOTIFICATION_APP_NAME);
+  }
+  if (Object.hasOwn(value, 'summary')) {
+    out.summary = inboundBoundedText(value.summary,
+      MAX_INBOUND_NOTIFICATION_SUMMARY);
+  }
+  if (Object.hasOwn(value, 'body')) {
+    out.body = inboundBoundedText(value.body, MAX_INBOUND_NOTIFICATION_BODY);
+  }
+  if (Object.hasOwn(value, 'icon')) {
+    out.icon = inboundBoundedText(value.icon, MAX_INBOUND_NOTIFICATION_ICON);
+  }
+  if (Object.hasOwn(value, 'timeout')) {
+    if (typeof value.timeout === 'number' && Number.isFinite(value.timeout)
+        && value.timeout >= 0) {
+      out.timeout = Math.min(MAX_INBOUND_NOTIFICATION_TIMEOUT_MS,
+        Math.round(value.timeout));
+    } else {
+      delete out.timeout;
+    }
+  }
+  return out;
 }
+
+/* One tray item from `tray.update`, rebuilt to the fields the bar reads. Every
+   string is bounded and `status` is restricted to the three StatusNotifier
+   values, so an item cannot inject classes or carry an unbounded payload. */
+function inboundTrayItem(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (typeof value.id !== 'string' || value.id.length === 0
+      || value.id.length > MAX_INBOUND_TRAY_ID) return null;
+  if (typeof value.icon !== 'string'
+      || value.icon.length > MAX_INBOUND_TRAY_ICON_BYTES) return null;
+  if (typeof value.title !== 'string'
+      || value.title.length > MAX_INBOUND_TRAY_TITLE) return null;
+  if (typeof value.tooltip !== 'string'
+      || value.tooltip.length > MAX_INBOUND_TRAY_TOOLTIP) return null;
+  if (typeof value.status !== 'string' || !TRAY_ITEM_STATUSES.has(value.status)) {
+    return null;
+  }
+  return {
+    id: value.id,
+    title: value.title,
+    status: value.status,
+    icon: value.icon,
+    tooltip: value.tooltip,
+    is_menu: value.is_menu === true,
+    has_menu: value.has_menu === true,
+  };
+}
+
+/* One tray menu row and its subtree, with the same depth/node bounds the
+   compositor's dbusmenu parser enforces. Malformed rows are dropped; a
+   non-array `children` is not a subtree. */
+function inboundTrayMenuRow(value, depth, budget) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (budget.nodes >= MAX_INBOUND_TRAY_MENU_ITEMS) return null;
+  const idValid = (inboundFiniteNumber(value.id) && Number.isInteger(value.id))
+    || (typeof value.id === 'string' && value.id.length > 0
+      && value.id.length <= MAX_INBOUND_TRAY_ID);
+  if (!idValid) return null;
+  budget.nodes += 1;
+  const row = {
+    id: value.id,
+    label: inboundBoundedText(value.label, MAX_INBOUND_TRAY_TITLE),
+    kind: value.kind === 'separator' ? 'separator' : 'standard',
+    enabled: value.enabled === true,
+    toggle: value.toggle === 'checkmark' || value.toggle === 'radio'
+      ? value.toggle : null,
+    checked: value.checked === true,
+    icon: typeof value.icon === 'string'
+      ? value.icon.slice(0, MAX_INBOUND_TRAY_ICON_BYTES) : '',
+  };
+  if (Array.isArray(value.children) && value.children.length > 0
+      && depth < MAX_INBOUND_TRAY_MENU_DEPTH) {
+    const children = [];
+    for (const child of value.children) {
+      if (budget.nodes >= MAX_INBOUND_TRAY_MENU_ITEMS) break;
+      const clean = inboundTrayMenuRow(child, depth + 1, budget);
+      if (clean !== null) children.push(clean);
+    }
+    if (children.length > 0) row.children = children;
+  }
+  return row;
+}
+
+/* Field cleaners: return the stored value, or null when unusable. Optional
+   members skip null/undefined before the cleaner; required ones must pass. */
+const INBOUND_STR = (v) => (typeof v === 'string' ? v : null);
+const INBOUND_NONEMPTY = (v) => (typeof v === 'string' && v !== '' ? v : null);
+const INBOUND_ARR = (v) => (Array.isArray(v) ? v : null);
+const INBOUND_OBJ = (v) => (v !== null && typeof v === 'object'
+  && !Array.isArray(v) ? v : null);
+const INBOUND_AMOUNT = (lo, hi) => (v) => inboundAmount(v, lo, hi);
+const INBOUND_PX = INBOUND_AMOUNT(0, MAX_INBOUND_PX);
+const INBOUND_POS = INBOUND_AMOUNT(-MAX_INBOUND_PX, MAX_INBOUND_PX);
+const INBOUND_GEN = INBOUND_AMOUNT(0, Number.MAX_SAFE_INTEGER);
+/* Numeric workspace references must be real workspace ids (state.js
+   `validWorkspaceId`: 1..0xffffffff, never 0 or a fraction), and string
+   references bounded so a peer cannot hand the parser an unbounded id. */
+const INBOUND_WS_REF = (v) => {
+  if (typeof v === 'string') return v.length > 0 && v.length <= 128 ? v : null;
+  return typeof v === 'number' && Number.isInteger(v) && v >= 1
+    && v <= 0xffffffff ? v : null;
+};
+const INBOUND_ARGS = (v) => {
+  if (!Array.isArray(v)) return null;
+  const args = v.filter((a) => typeof a === 'string'
+    || (typeof a === 'number' && Number.isFinite(a))
+    || typeof a === 'boolean');
+  return args.length === v.length ? args : null;
+};
+const INBOUND_SESSION_STATE = (v) => (typeof v === 'string'
+  && v.length <= MAX_SESSION_BYTES
+  && inboundUtf8BytesWithin(v, MAX_SESSION_BYTES) ? v : null);
+const INBOUND_TRAY_ID = (v) => (typeof v === 'string' && v.length > 0
+  && v.length <= MAX_INBOUND_TRAY_ID ? v : null);
+
+/* Whole-message post-cleaners for composite payloads whose members are
+   bounded together (telemetry rows, tray snapshots, menu trees). They run
+   after the per-field passes and return the cleaned message or null. */
+function cleanStatusUpdate(out) {
+  for (const field of ['cpu', 'memory', 'load', 'disk_free', 'disk_total',
+    'net_rx', 'net_tx', 'volume', 'mic_volume', 'brightness']) {
+    if (!Object.hasOwn(out, field)) continue;
+    if (!inboundFiniteNumber(out[field])) delete out[field];
+  }
+  if (out.mounts === undefined || out.mounts === null) {
+    delete out.mounts;
+  } else if (!Array.isArray(out.mounts)
+      || out.mounts.length > MAX_INBOUND_STATUS_MOUNTS) {
+    return null;
+  } else {
+    out.mounts = out.mounts
+      .filter((mount) => mount && typeof mount === 'object'
+        && !Array.isArray(mount)
+        && typeof mount.path === 'string'
+        && mount.path.length > 0
+        && mount.path.length <= MAX_INBOUND_MOUNT_PATH
+        && inboundFiniteNumber(mount.total)
+        && inboundFiniteNumber(mount.free))
+      .map((mount) => ({ ...mount }));
+  }
+  return out;
+}
+
+function cleanTrayUpdate(out) {
+  const rawItems = Array.isArray(out.items) ? out.items : [];
+  const items = [];
+  for (const item of rawItems.slice(0, MAX_INBOUND_TRAY_ITEMS)) {
+    const clean = inboundTrayItem(item);
+    if (clean !== null) items.push(clean);
+  }
+  out.items = items;
+  return out;
+}
+
+function cleanTrayMenu(out) {
+  const budget = { nodes: 0 };
+  const rawItems = Array.isArray(out.items) ? out.items : [];
+  const items = [];
+  for (const raw of rawItems) {
+    if (budget.nodes >= MAX_INBOUND_TRAY_MENU_ITEMS) break;
+    const row = inboundTrayMenuRow(raw, 0, budget);
+    if (row !== null) items.push(row);
+  }
+  out.items = items;
+  return out;
+}
+
+/* Per-type field schema. `id` is 'u32' or 'signed'; `idNullable` lets an
+   absent id through (`view.focused`). `default` fills missing members with a
+   fresh value; `required`/`optional`/`clamp` act on one member each; `drop`
+   snaps or removes size members; `ref`/`ids` check id references; `rows`
+   rebuilds list entries; `notification` cleans the whole message; `post`
+   runs a final whole-message cleaner. */
+const INBOUND_SCHEMA = {
+  'view.added': { id: 'u32', optional: { title: INBOUND_STR, app_id: INBOUND_STR, output: INBOUND_STR, tag: INBOUND_STR, content: INBOUND_STR }, drop: ['width', 'height', 'min_width', 'min_height'], ref: ['parent'], ids: ['ancestors'] },
+  'view.removed': { id: 'u32' },
+  'notification.close': { id: 'signed' },
+  'view.focused': { id: 'u32', idNullable: true },
+  'view.props': { id: 'u32', optional: { title: INBOUND_STR, app_id: INBOUND_STR, tag: INBOUND_STR, icon: INBOUND_STR, content: INBOUND_STR } },
+  'view.parent': { id: 'u32', ref: ['parent'] },
+  'view.configured': { id: 'u32', required: { width: INBOUND_PX, height: INBOUND_PX } },
+  'notification.add': { id: 'u32', notification: true },
+  'output.layout': { required: { outputs: INBOUND_ARR } },
+  'workspace.request': { required: { action: INBOUND_NONEMPTY }, optional: { id: INBOUND_WS_REF, name: INBOUND_STR, output: INBOUND_STR } },
+  'status.update': { optional: { osd: INBOUND_STR }, post: cleanStatusUpdate },
+  'clipboard.history': { optional: { entries: INBOUND_ARR } },
+  'notification.history': { optional: { entries: INBOUND_ARR }, rows: { entries: inboundNotification } },
+  'launcher.list': { optional: { apps: INBOUND_ARR }, clamp: { generation: INBOUND_GEN } },
+  'tray.update': { optional: { items: INBOUND_ARR }, post: cleanTrayUpdate },
+  'tray.menu': { required: { id: INBOUND_TRAY_ID }, optional: { items: INBOUND_ARR }, clamp: { x: INBOUND_POS, y: INBOUND_POS }, post: cleanTrayMenu },
+  'session.restore': { required: { state: INBOUND_SESSION_STATE } },
+  'session.lock': { required: { generation: INBOUND_GEN }, optional: { message: INBOUND_STR } },
+  'session.lock.error': { required: { generation: INBOUND_GEN }, optional: { message: INBOUND_STR } },
+  'shell.command': { required: { command: INBOUND_NONEMPTY }, default: { args: () => [] }, optional: { args: INBOUND_ARGS } },
+  /* `typeof [] === 'object'`, so player needs INBOUND_OBJ rather than a bare type check. */
+  'mpris.update': { optional: { player: INBOUND_OBJ } },
+};
 
 /* The message as the handlers may see it, or null when it is not one the page
  * can act on. A type this does not name is passed straight through: whether
  * the shell handles it is the dispatch's question, and the dispatch ignores
  * what it does not know. */
 function sanitizeInbound(message) {
-  switch (message.type) {
-    case 'view.added': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      if (!inboundOptional(message, 'title', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'app_id', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'output', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'tag', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'content', (v) => typeof v === 'string')) {
-        return null;
-      }
-      const out = { ...message, id };
-      /* A size or a minimum is a quantity: an absurd one is snapped into the
-         range it can mean, because the layout would carry it into every
-         rectangle computed from it. One that is not a number at all is not a
-         window's size either, so the field goes and `addView`'s own default
-         answers — the window is still a window, which is the difference
-         between a bad member and a bad message. */
-      for (const field of ['width', 'height', 'min_width', 'min_height']) {
-        if (out[field] === undefined) continue;
-        const amount = inboundAmount(out[field], 0, MAX_INBOUND_PX);
-        if (amount === null) delete out[field];
-        else out[field] = amount;
-      }
-      if (out.parent !== undefined && out.parent !== null) {
-        const parent = inboundId(out.parent);
-        if (parent === null) return null;
-        out.parent = parent;
-      }
-      if (out.ancestors !== undefined && out.ancestors !== null) {
-        if (!Array.isArray(out.ancestors)) return null;
-        const ancestors = out.ancestors.map(inboundId);
-        if (ancestors.includes(null)) return null;
-        out.ancestors = ancestors;
-      }
-      return out;
-    }
-
-    case 'view.removed':
-    case 'view.anr_resolved': {
-      const id = inboundId(message.id);
-      return id === null ? null : { ...message, id };
-    }
-
-    /* A notification identity is the one signed identity on the wire: the
-       compositor's D-Bus ids are u32 and climb from 1, but the shell draws
-       its own toasts — the low battery warning, from bar.js — under a
-       negative id so one can never be mistaken for an application's, and
-       they live in the same `notifications` map. `dropNotification` looks it
-       up in the page's own map, so the `>= 0` rule (there to stop a rounded
-       id addressing a neighbouring window) has nothing to protect here. A
-       close naming one is that toast being taken down; refusing the negative
-       id would leave a popup in the map that no message could ever remove. */
-    case 'notification.close': {
-      const id = inboundSignedId(message.id);
-      return id === null ? null : { ...message, id };
-    }
-
-    /* Focus is allowed to be cleared, which the wire spells as no id at all;
-       `dispatchViewport` reads that as null. */
-    case 'view.focused': {
-      if (message.id === undefined || message.id === null) return message;
-      const id = inboundId(message.id);
-      return id === null ? null : { ...message, id };
-    }
-
-    case 'view.props': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      if (!inboundOptional(message, 'title', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'app_id', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'tag', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'icon', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'content', (v) => typeof v === 'string')) {
-        return null;
-      }
-      return { ...message, id };
-    }
-
-    case 'view.parent': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      if (message.parent === undefined || message.parent === null) {
-        return { ...message, id };
-      }
-      const parent = inboundId(message.parent);
-      return parent === null ? null : { ...message, id, parent };
-    }
-
-    case 'view.configured': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      const width = inboundAmount(message.width, 0, MAX_INBOUND_PX);
-      const height = inboundAmount(message.height, 0, MAX_INBOUND_PX);
-      if (width === null || height === null) return null;
-      return { ...message, id, width, height };
-    }
-
-    case 'view.anr': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      if (!inboundOptional(message, 'app_id', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'title', (v) => typeof v === 'string')) {
-        return null;
-      }
-      return { ...message, id };
-    }
-
-    case 'notification.add': {
-      const id = inboundId(message.id);
-      if (id === null) return null;
-      /* The popup is drawn from this message, so its members are validated
-         here — the shape error that used to lose the popup: `actions`
-         arrived as anything but an array, and every reader after this did
-         `(actions ?? []).filter(...)` on it, which threw (a string has no
-         filter) and left no popup at all. A bad row is dropped and the
-         rest of the action list survives typed, the way the radio
-         snapshots below rebuild each row; a bad `actions` member itself
-         reads as no actions, which is still a notification worth showing.
-         `urgency` is snapped into 0..2 for the same reason: only those
-         three have styling, and anything at or above 2 never expires, so a
-         value like 255 was a permanent, unstyled popup.
-         `notification.history` entries carry exactly this shape and are
-         cleaned the same way in their own case below. */
-      return { ...inboundNotification(message), id };
-    }
-
-    /* The output list is what the desktop is built from: a message without one
-       empties the screen, so it is refused rather than read as "no outputs". */
-    case 'output.layout':
-      return Array.isArray(message.outputs) ? message : null;
-
-    case 'workspace.request':
-      if (typeof message.action !== 'string' || message.action === '') return null;
-      if (!inboundOptional(message, 'id', inboundWorkspaceRef)
-          || !inboundOptional(message, 'name', (v) => typeof v === 'string')
-          || !inboundOptional(message, 'output', (v) => typeof v === 'string')) {
-        return null;
-      }
-      return message;
-
-    case 'status.update':
-      /* The sample is drawn, not measured, and showStatusOsd already matches
-         `osd` against the three kinds it knows. A wrong-typed one is a sample
-         with no OSD in it, not a reason to throw. */
-      return inboundOptional(message, 'osd', (v) => typeof v === 'string')
-        ? message : null;
-
-    case 'clipboard.history':
-      return !inboundOptional(message, 'entries', Array.isArray) ? null : message;
-
-    /* History entries are shaped exactly like a `notification.add`, so they
-       are cleaned the same way: a non-array `actions` member used to reach
-       the centre's rows and throw there, taking the whole list with it, and
-       an urgency past critical styled nothing. A non-array `entries`
-       refuses the message whole (the centre keeps the last history), and a
-       row that is not an object at all is dropped rather than left to throw
-       on the next read of its fields. */
-    case 'notification.history': {
-      if (!inboundOptional(message, 'entries', Array.isArray)) return null;
-      if (!Array.isArray(message.entries)) return message;
-      return {
-        ...message,
-        entries: message.entries
-          .map(inboundNotification)
-          .filter((entry) => entry !== null),
-      };
-    }
-
-    case 'launcher.list': {
-      if (!inboundOptional(message, 'apps', Array.isArray)) return null;
-      if (message.generation === undefined) return message;
-      const generation = inboundAmount(message.generation, 0, Number.MAX_SAFE_INTEGER);
-      return generation === null ? null : { ...message, generation };
-    }
-
-    case 'tray.update':
-      return !inboundOptional(message, 'items', Array.isArray) ? null : message;
-
-    case 'tray.menu': {
-      if (!inboundOptional(message, 'items', Array.isArray)) return null;
-      const out = { ...message };
-      for (const field of ['x', 'y']) {
-        if (out[field] === undefined) continue;
-        const at = inboundAmount(out[field], -MAX_INBOUND_PX, MAX_INBOUND_PX);
-        if (at === null) return null;
-        out[field] = at;
-      }
-      return out;
-    }
-
-    case 'extensions.list':
-    case 'extensions.changed': {
-      if (!Array.isArray(message.extensions)) return null;
-      if (!inboundOptional(message, 'changed', Array.isArray)
-          || !inboundOptional(message, 'removed', Array.isArray)) {
-        return null;
-      }
-      return message;
-    }
-
-    /* The session file is text the page parses; anything else is not a file. */
-    case 'session.restore':
-      return typeof message.state === 'string' ? message : null;
-
-    case 'session.lock':
-    case 'session.lock.error': {
-      const generation = inboundAmount(message.generation, 0, Number.MAX_SAFE_INTEGER);
-      if (generation === null) return null;
-      if (!inboundOptional(message, 'message', (v) => typeof v === 'string')) {
-        return null;
-      }
-      return { ...message, generation };
-    }
-
-    /* A command is a verb and a list of arguments. `args` arriving as the
-       string "3" would otherwise be indexed as if it were an array — the
-       command runs with a character of it — so both members are checked. */
-    case 'shell.command': {
-      if (typeof message.command !== 'string' || message.command === '') return null;
-      if (message.args === undefined || message.args === null) {
-        return { ...message, args: [] };
-      }
-      if (!Array.isArray(message.args)) return null;
-      const args = message.args.filter((arg) => typeof arg === 'string'
-        || typeof arg === 'number' || typeof arg === 'boolean');
-      return args.length === message.args.length ? { ...message, args } : null;
-    }
-
-    case 'gesture.begin': {
-      if (typeof message.kind !== 'string') return null;
-      if (message.fingers === undefined) return message;
-      /* A finger count is a count: snapped, never rounded onto a gesture the
-         page would then run. */
-      return Number.isInteger(message.fingers) && message.fingers >= 0
-        && message.fingers <= 10 ? message : null;
-    }
-
-    case 'gesture.update': {
-      const out = { ...message };
-      for (const field of ['dx', 'dy', 'scale']) {
-        if (out[field] === undefined) continue;
-        const amount = inboundRatio(out[field], -MAX_INBOUND_PX, MAX_INBOUND_PX);
-        if (amount === null) return null;
-        out[field] = amount;
-      }
-      return out;
-    }
-
-    case 'mpris.update':
-      return inboundOptional(message, 'player', (v) => typeof v === 'object')
-        ? message : null;
-
-    /* A radio snapshot is a list of rows the picker draws verbatim, so each
-       row is rebuilt field by field rather than passed through: a
-       non-array list refuses the whole message (the picker keeps the last
-       good snapshot), a row with no ssid/address to name or act on is
-       dropped, and every other field is typed or clamped — strength into
-       0–100, rssi into i16 — so a bad number paints a real bar instead of
-       'undefined' and cannot be sent back as a connect address. */
-    case 'network.update': {
-      if (message.access_points !== undefined && message.access_points !== null
-          && !Array.isArray(message.access_points)) {
-        return null;
-      }
-      const out = { ...message };
-      out.access_points = (Array.isArray(message.access_points)
-        ? message.access_points : [])
-        .filter((point) => point && typeof point === 'object'
-          && !Array.isArray(point) && typeof point.ssid === 'string')
-        .map((point) => ({
-          ...point,
-          strength: inboundAmount(point.strength, 0, 100) ?? 0,
-          security: typeof point.security === 'string' ? point.security : '',
-          known: point.known === true,
-          active: point.active === true,
-        }));
-      return out;
-    }
-
-    case 'bluetooth.update': {
-      if (message.devices !== undefined && message.devices !== null
-          && !Array.isArray(message.devices)) {
-        return null;
-      }
-      const out = { ...message };
-      out.devices = (Array.isArray(message.devices) ? message.devices : [])
-        .filter((device) => device && typeof device === 'object'
-          && !Array.isArray(device) && typeof device.address === 'string')
-        .map((device) => {
-          const clean = {
-            ...device,
-            name: typeof device.name === 'string' ? device.name : '',
-            icon: typeof device.icon === 'string' ? device.icon : '',
-            paired: device.paired === true,
-            trusted: device.trusted === true,
-            connected: device.connected === true,
-          };
-          const rssi = inboundAmount(device.rssi, -32768, 32767);
-          if (rssi === null) delete clean.rssi;
-          else clean.rssi = rssi;
-          return clean;
-        });
-      return out;
-    }
-
-    default:
-      return message;
+  const schema = INBOUND_SCHEMA[message.type];
+  if (!schema) return message;
+  if (schema.idNullable && (message.id === undefined || message.id === null)) {
+    return message;
   }
+  let id = null;
+  if (schema.id) {
+    id = schema.id === 'signed' ? inboundSignedId(message.id) : inboundId(message.id);
+    if (id === null) return null;
+  }
+  const out = { ...message };
+  if (schema.id) out.id = id;
+  for (const [field, make] of Object.entries(schema.default ?? {})) {
+    if (out[field] === undefined || out[field] === null) out[field] = make();
+  }
+  for (const [field, clean] of Object.entries(schema.required ?? {})) {
+    const value = clean(out[field]);
+    if (value === null) return null;
+    out[field] = value;
+  }
+  for (const [field, clean] of Object.entries(schema.optional ?? {})) {
+    if (out[field] === undefined || out[field] === null) continue;
+    const value = clean(out[field]);
+    if (value === null) return null;
+    out[field] = value;
+  }
+  for (const [field, clean] of Object.entries(schema.clamp ?? {})) {
+    if (out[field] === undefined) continue;
+    const value = clean(out[field]);
+    if (value === null) return null;
+    out[field] = value;
+  }
+  for (const field of schema.drop ?? []) {
+    if (out[field] === undefined) continue;
+    const value = inboundAmount(out[field], 0, MAX_INBOUND_PX);
+    if (value === null) delete out[field];
+    else out[field] = value;
+  }
+  for (const field of schema.ref ?? []) {
+    if (out[field] === undefined || out[field] === null) continue;
+    const value = inboundId(out[field]);
+    if (value === null) return null;
+    out[field] = value;
+  }
+  for (const field of schema.ids ?? []) {
+    if (out[field] === undefined || out[field] === null) continue;
+    if (!Array.isArray(out[field])) return null;
+    const ids = out[field].map(inboundId);
+    if (ids.includes(null)) return null;
+    out[field] = ids;
+  }
+  for (const [field, clean] of Object.entries(schema.rows ?? {})) {
+    if (Array.isArray(out[field])) {
+      out[field] = out[field].map(clean).filter((row) => row !== null);
+    }
+  }
+  if (schema.post) return schema.post(out);
+  return schema.notification ? inboundNotification(out) : out;
 }
 
 /* ------------------------------------------------------------------------
@@ -969,22 +711,30 @@ let initialConfigReady = false;
    for the `view.query` that follows an output.layout. See the config case. */
 let sessionRestored = false;
 let layoutLoadGeneration = 0;
+/* state.js's registerWidget / registerNotification still read these two
+   generations for in-page registration validation; config no longer loads
+   widget or notification extension scripts. */
 let widgetLoadGeneration = 0;
 let wallpaperLoadGeneration = 0;
 let notificationLoadGeneration = 0;
 const pendingViewReplay = [];
+/* Front-of-first-config queue bound: a config that never arrives (or a peer
+   that sends a flood of view messages before it) must not be able to grow this
+   array without limit. Oldest entries are dropped on overflow, with a single
+   warning per queueing episode. */
+const MAX_PENDING_VIEW_REPLAY = 2048;
+let pendingViewReplayWarned = false;
 
 /* Set by `output.layout` when its own sync already ran relayoutAll() and a
  * `view.query` was sent. The immediate Config reply can skip its duplicate
- * relayout (and settings redraw) when it is identical to the previous Config;
- * any intervening message clears it, and a changed Config always runs the
- * pass. */
+ * relayout when it is identical to the previous Config; any intervening
+ * message clears it, and a changed Config always runs the pass. */
 let pendingOutputLayoutConfigSkip = false;
 let lastConfigSignature = null;
 /* Per-block signatures so an identical (or mostly identical) Config does not
  * re-run the expensive apply pipeline: writing every theme/motion property on
- * the root, clearing the clock cache and rebuilding an open calendar, or
- * restarting extension pipelines. `shellConfig` is still replaced on every
+ * the root, clearing the clock cache, or restarting layout/wallpaper
+ * pipelines. `shellConfig` is still replaced on every
  * Config, and async extension callbacks already in flight are left alone by
  * not bumping their generations when their manifest has not changed. */
 let lastThemeSignature = null;
@@ -994,9 +744,7 @@ let lastWorkspaceRulesSignature = null;
 let lastBorderSignature = null;
 let lastClockSignature = null;
 let lastDocumentFlagsSignature = null;
-let lastWidgetExtensionsSignature = null;
 let lastWallpaperExtensionsSignature = null;
-let lastNotificationExtensionsSignature = null;
 
 /* A stable signature for one Config block. Undefined is its own value rather
  * than the string "undefined" a JSON.stringify would already produce for the
@@ -1004,8 +752,6 @@ let lastNotificationExtensionsSignature = null;
 function configSignatureOf(value) {
   return value === undefined ? 'undefined' : JSON.stringify(value);
 }
-/* What the settings panel's Displays section last drew from. */
-let lastSettingsOutputsSignature = null;
 
 const EXTENSION_SPECS = {
   layout: {
@@ -1015,26 +761,12 @@ const EXTENSION_SPECS = {
     getGeneration: () => layoutLoadGeneration,
     bumpGeneration: () => ++layoutLoadGeneration,
   },
-  widget: {
-    kind: 'widget',
-    registry: widgetRegistry,
-    sources: widgetSources,
-    getGeneration: () => widgetLoadGeneration,
-    bumpGeneration: () => ++widgetLoadGeneration,
-  },
   wallpaper: {
     kind: 'wallpaper',
     registry: wallpaperRegistry,
     sources: wallpaperSources,
     getGeneration: () => wallpaperLoadGeneration,
     bumpGeneration: () => ++wallpaperLoadGeneration,
-  },
-  notification: {
-    kind: 'notification',
-    registry: notificationRegistry,
-    sources: notificationSources,
-    getGeneration: () => notificationLoadGeneration,
-    bumpGeneration: () => ++notificationLoadGeneration,
   },
 };
 
@@ -1048,36 +780,62 @@ const EXTENSION_SPECS = {
  * `VIEWPORT_ALLOW_REMOTE_SHELL=1` is honored only through the bridge's own
  * `ALLOW_REMOTE` flag (injected by the compositor; `window.ALLOW_REMOTE` /
  * `globalThis.ALLOW_REMOTE` when present), never inferred from the page's
- * own origin. */
-function extensionScriptUrlAllowed(rawUrl) {
+ * own origin. The remote flag is captured once when this file loads
+ * (`LOADED_ALLOW_REMOTE`); reading it live would let any script that can
+ * assign `window.ALLOW_REMOTE` / `globalThis.ALLOW_REMOTE` after load turn
+ * the gate off. */
+const LOADED_ALLOW_REMOTE = (() => {
+  try {
+    if (typeof ALLOW_REMOTE !== 'undefined') return ALLOW_REMOTE === true;
+    if (typeof window !== 'undefined' && window
+        && Object.hasOwn(window, 'ALLOW_REMOTE')) {
+      return window.ALLOW_REMOTE === true;
+    }
+    if (typeof globalThis !== 'undefined' && globalThis
+        && Object.hasOwn(globalThis, 'ALLOW_REMOTE')) {
+      return globalThis.ALLOW_REMOTE === true;
+    }
+  } catch (_) {
+    return false;
+  }
+  return false;
+})();
+
+/* The normalized URL when the gate allows it, or null. Returning the parsed
+ * `url.href` keeps the loader and the gate looking at the exact same URL. */
+function extensionScriptUrlNormalized(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return null;
   let url;
   try {
     const base = typeof location !== 'undefined' && location.href
       ? location.href : 'file:///';
     url = new URL(rawUrl, base);
-  } catch {
-    return false;
+  } catch (_) {
+    return null;
   }
   const protocol = url.protocol.toLowerCase();
   const host = (url.hostname || '').toLowerCase();
   const isLoopbackHost = host === '' || host === 'localhost'
     || host === '127.0.0.1' || host === '::1' || host === '[::1]';
   if (protocol === 'file:') {
-    if (!isLoopbackHost) return false;
-    if (url.username || url.password) return false;
-    return true;
+    if (!isLoopbackHost) return null;
+    if (url.username || url.password) return null;
+    return url.href;
   }
-  if (protocol !== 'http:' && protocol !== 'https:') return false;
-  if (url.username || url.password) return false;
+  if (protocol !== 'http:' && protocol !== 'https:') return null;
+  if (url.username || url.password) return null;
   if (host === 'localhost' || host === '127.0.0.1'
       || host === '::1' || host === '[::1]') {
-    return true;
+    return url.href;
   }
-  const allowRemote = typeof ALLOW_REMOTE !== 'undefined' ? ALLOW_REMOTE
-    : (typeof window !== 'undefined' ? window.ALLOW_REMOTE
-      : (typeof globalThis !== 'undefined' ? globalThis.ALLOW_REMOTE : undefined));
-  return allowRemote === true;
+  return LOADED_ALLOW_REMOTE === true ? url.href : null;
 }
+
+function extensionScriptUrlAllowed(rawUrl) {
+  return extensionScriptUrlNormalized(rawUrl) !== null;
+}
+
+const MAX_EXTENSION_SCRIPT_TIMEOUT_MS = 10000;
 
 function loadExtensionScript(spec, entry, generation) {
   const { kind, registry, sources, getGeneration } = spec;
@@ -1086,11 +844,14 @@ function loadExtensionScript(spec, entry, generation) {
       reject(new Error(`invalid ${kind} extension manifest entry`));
       return;
     }
-    if (!extensionScriptUrlAllowed(entry.url)) {
+    /* Gate and assignment both use the parsed `url.href`, so the string the
+       browser fetches is exactly the one that was validated. */
+    const scriptUrl = extensionScriptUrlNormalized(entry.url);
+    if (scriptUrl === null) {
       reject(new Error(`${kind} extension script URL is not local: ${entry.url}`));
       return;
     }
-    if (sources.get(entry.name) === entry.url) {
+    if (sources.get(entry.name) === scriptUrl) {
       resolve();
       return;
     }
@@ -1099,11 +860,32 @@ function loadExtensionScript(spec, entry, generation) {
       return;
     }
     const script = document.createElement('script');
-    script.src = entry.url;
+    script.src = scriptUrl;
     script.async = false;
     script.dataset[`${kind}Name`] = entry.name;
     script.dataset[`${kind}Generation`] = String(generation);
+    let settled = false;
+    let loadTimer = null;
+    const clearLoadTimer = () => {
+      if (loadTimer !== null) {
+        clearTimeout(loadTimer);
+        loadTimer = null;
+      }
+    };
+    /* A script element that never fires onload/onerror would otherwise hold
+       the manifest promise and the config gate open forever. */
+    loadTimer = setTimeout(() => {
+      loadTimer = null;
+      if (settled) return;
+      settled = true;
+      script.remove?.();
+      reject(new Error(`${kind} extension script timed out: ${scriptUrl}`));
+    }, MAX_EXTENSION_SCRIPT_TIMEOUT_MS);
+    if (loadTimer && typeof loadTimer.unref === 'function') loadTimer.unref();
     script.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearLoadTimer();
       if (generation !== getGeneration()) {
         reject(new Error(`stale load of ${entry.url}`));
         return;
@@ -1112,10 +894,15 @@ function loadExtensionScript(spec, entry, generation) {
         reject(new Error(`${entry.url} did not register ${kind} ${entry.name}`));
         return;
       }
-      sources.set(entry.name, entry.url);
+      sources.set(entry.name, scriptUrl);
       resolve();
     };
-    script.onerror = () => reject(new Error(`could not load ${entry.url}`));
+    script.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearLoadTimer();
+      reject(new Error(`could not load ${entry.url}`));
+    };
     document.head.append(script);
   });
 }
@@ -1123,7 +910,11 @@ function loadExtensionScript(spec, entry, generation) {
 function loadExtensionManifest(spec, entries, generation) {
   const manifest = Array.isArray(entries) ? entries : [];
   const pending = manifest.filter((entry) => {
-    if (spec.sources.get(entry?.name) === entry?.url) return false;
+    const scriptUrl = typeof entry?.url === 'string'
+      ? extensionScriptUrlNormalized(entry.url) : null;
+    if (scriptUrl !== null && spec.sources.get(entry?.name) === scriptUrl) {
+      return false;
+    }
     /* An extension already registered directly in-page without a script URL
        (custom shell markup or test harnesses) needs no fetch; one registered
        by a different script URL still runs through loadExtensionScript so the
@@ -1151,8 +942,8 @@ function loadExtensionManifest(spec, entries, generation) {
 /* Bump the load generation for `spec`, fetch any pending manifest scripts,
  * and run `applyFn(ok)` once ready (synchronously when nothing needs to be
  * fetched, or after the manifest resolves if still the latest generation).
- * When `applyNow` is true (widgets), `applyFn(true)` also runs immediately so
- * built-in items render while custom scripts are in flight. */
+ * When `applyNow` is true (layouts), `applyFn(true)` also runs immediately so
+ * the built-in layout applies while custom scripts are in flight. */
 function runExtensionConfig(spec, entries, applyFn, errorContext, { applyNow = false } = {}) {
   const generation = spec.bumpGeneration();
   const loading = loadExtensionManifest(spec, entries, generation);
@@ -1176,56 +967,6 @@ function runExtensionConfig(spec, entries, applyFn, errorContext, { applyNow = f
   } else {
     run(true, false);
   }
-}
-
-function loadLayoutScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.layout, entry, generation);
-}
-
-function loadLayoutExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.layout, entries, generation);
-}
-
-function loadWidgetScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.widget, entry, generation);
-}
-
-function loadWidgetExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.widget, entries, generation);
-}
-
-function loadWallpaperScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.wallpaper, entry, generation);
-}
-
-function loadWallpaperExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.wallpaper, entries, generation);
-}
-
-function loadNotificationScript(entry, generation) {
-  return loadExtensionScript(EXTENSION_SPECS.notification, entry, generation);
-}
-
-function loadNotificationExtensions(entries, generation) {
-  return loadExtensionManifest(EXTENSION_SPECS.notification, entries, generation);
-}
-
-/* Which notification extension is selected, or null for the shell's own
- * popups. Unlike a wallpaper there is nothing to apply now: the descriptor's
- * filter/render are called per notification as it arrives. */
-let activeNotificationExtension = null;
-function applyNotificationExtension(name) {
-  const wanted = typeof name === 'string' && name.trim() !== '' ? name.trim() : null;
-  if (wanted !== null && !notificationRegistry.has(wanted)) {
-    console.error(`notification extension: ${wanted} is not registered`);
-  }
-  activeNotificationExtension = wanted;
-}
-
-/* The selected notification descriptor, or null. Read per notification. */
-function activeNotificationDescriptor() {
-  return activeNotificationExtension === null
-    ? null : notificationRegistry.get(activeNotificationExtension) ?? null;
 }
 
 /* Game mode: strip shell animations, hide the bar and pause the wallpaper
@@ -1284,7 +1025,7 @@ function finishLayoutConfig(message, skipDuplicateConfig = false) {
     LAYOUT_MODES.splice(0, LAYOUT_MODES.length, ...availableModes);
     const available = BUILTIN_LAYOUT_MODES.includes(message.layout) || declared.has(message.layout);
     const next = available && layoutRegistry.has(message.layout)
-      ? message.layout : 'tiling';
+      ? message.layout : 'scrolling';
     if (next !== layoutMode) {
       layoutMode = next;
       normaliseForLayout();
@@ -1292,7 +1033,6 @@ function finishLayoutConfig(message, skipDuplicateConfig = false) {
     reapplyWindowRules();
     if (!skipDuplicateConfig) {
       relayoutAll();
-      settingsChanged();
     }
   } finally {
     if (!initialConfigReady) {
@@ -1311,14 +1051,13 @@ function finishLayoutConfig(message, skipDuplicateConfig = false) {
           console.error(`viewport: replay: ${error?.message ?? error}`);
         }
       }
+      pendingViewReplayWarned = false;
     }
   }
 }
 
 function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
-  /* The whole message, kept as it arrived, for the settings panel to draw
-     its switches from. Before anything below unpacks it: what the panel
-     needs is what the compositor *said*, not what the page did with it. */
+  /* The whole message, kept as it arrived. */
   const configSignature = JSON.stringify(message);
   const configDuplicate = configSignature === lastConfigSignature;
   lastConfigSignature = configSignature;
@@ -1365,9 +1104,6 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
     lastMotionSignature = motionSignature;
     applyMotion(effectiveMotion);
   }
-  /* Whether a new window joins the tabbed container it was opened from.
-     Absent leaves the shell's own axis rule. */
-  applyGroup(message.group);
   const workspaceRulesSignature = configSignatureOf(message.workspaces);
   if (workspaceRulesSignature !== lastWorkspaceRulesSignature) {
     lastWorkspaceRulesSignature = workspaceRulesSignature;
@@ -1383,32 +1119,14 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
      is what a config file that says nothing has always got. */
   applyBarBlur(message.bar_blur);
   applyBarMode(message.bar);
-  /* Widget, wallpaper and notification extensions share the same generation-
-     guarded manifest loader. Widgets also render built-ins immediately while
-     any custom scripts are still in flight. Each pipeline is skipped when its
-     manifest and selection are unchanged: an in-flight async load from the
-     previous Config keeps its generation and still runs its callback. */
-  const widgetExtensionsSignature = configSignatureOf([
-    message.widget_extensions,
-    message.bar_widgets,
-    message.bar_items,
-  ]);
-  if (widgetExtensionsSignature !== lastWidgetExtensionsSignature) {
-    lastWidgetExtensionsSignature = widgetExtensionsSignature;
-    runExtensionConfig(
-      EXTENSION_SPECS.widget,
-      message.widget_extensions,
-      (ok, afterLoad) => {
-        applyBarConfig(message.bar_widgets, message.bar_items,
-          { force: afterLoad === true });
-      },
-      'bar widgets',
-      { applyNow: true },
-    );
-  }
-  /* The OLED drive-budget guard mode, read before the extension is applied
-     so the first sample already honours it. */
+  /* Bar widgets and items render from built-ins alone. */
+  applyBarConfig(message.bar_widgets, message.bar_items);
+  /* The OLED drive-budget guard mode, read before the wallpaper extension is
+     applied so the first sample already honours it. */
   applyWallpaperOledGuard(message.wallpaper_oled_guard);
+  /* Live wallpaper scripts load through the generation-guarded manifest
+     loader and apply once ready. Skipped when unchanged so a duplicate Config
+     does not remount the running wallpaper. */
   const wallpaperExtensionsSignature = configSignatureOf([
     message.wallpaper_extensions,
     message.wallpaper_extension,
@@ -1425,33 +1143,16 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
       'wallpaper',
     );
   }
-  const notificationExtensionsSignature = configSignatureOf([
-    message.notification_extensions,
-    message.notification_extension,
-  ]);
-  if (notificationExtensionsSignature !== lastNotificationExtensionsSignature) {
-    lastNotificationExtensionsSignature = notificationExtensionsSignature;
-    runExtensionConfig(
-      EXTENSION_SPECS.notification,
-      message.notification_extensions,
-      () => applyNotificationExtension(message.notification_extension),
-      'notification',
-    );
-  }
-  /* How the clock is written, and with it the calendar under it: the
-     locale, the twelve-or-twenty-four-hour choice and an optional format
-     string. Absent is not en-US and not any other tag written down here —
-     it is the locale the engine is running under, which is what the
-     session already said with LANG. Guarded so a duplicate Config does not
-     clear the formatter cache or rebuild an open calendar. */
+  /* How the clock is written: the locale and the twelve-or-twenty-four-hour
+     choice. Absent is not en-US and not any other tag written down here — it
+     is the locale the engine is running under, which is what the session
+     already said with LANG. Guarded so a duplicate Config does not clear the
+     formatter cache. */
   const clockSignature = configSignatureOf(message.clock);
   if (clockSignature !== lastClockSignature) {
     lastClockSignature = clockSignature;
     applyClock(message.clock);
   }
-  /* 'auto', 'manual' or 'off' — see applyOskMode in osk.js for what
-     changing it does to a keyboard already on screen. */
-  applyOskMode(message.osk);
   const documentFlagsSignature = configSignatureOf([
     message.logo,
     message.background_terminal,
@@ -1473,16 +1174,6 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
   /* Absent means on, matching the compositor's own default: only an
      explicit false keeps focus on the monitor it is on. */
   focusCrossesOutputs = message.focus_crosses_outputs !== false;
-  /* Absent is manual: the tree of splits this has always built. A mode
-     arriving while windows are open rearranges them on the next relayout,
-     so switching it in the config file and reloading is enough. */
-  {
-    const next = TILING_MODES.includes(message.tiling_mode)
-      ? message.tiling_mode : 'manual';
-    if (next !== tilingMode) {
-      tilingMode = next;
-    }
-  }
   /* Load every explicitly declared extension before selecting one. The
    * initial session/view replay is gated in finishLayoutConfig above.
    *
@@ -1525,10 +1216,6 @@ function dispatchViewport(message) {
       break;
 
     case 'output.layout': {
-      const settingsSignature = physicalOutputsSignature(message.outputs);
-      const settingsOutputsChanged =
-        settingsSignature !== lastSettingsOutputsSignature;
-      lastSettingsOutputsSignature = settingsSignature;
       syncOutputs(message.outputs);
       /* A lock screen is built from the outputs that exist when it goes up,
          and nothing re-sends the lock when one comes or goes: Rust
@@ -1540,25 +1227,14 @@ function dispatchViewport(message) {
       refreshLockScreenForLayout();
       if (initialConfigReady) {
         /* `syncOutputs` has already relaid out; an identical Config reply to
-           the view.query below skips a second full pass and a settings redraw. */
+           the view.query below skips a second full pass. */
         pendingOutputLayoutConfigSkip = true;
         send({ type: 'view.query' });
       } else {
         pendingOutputLayoutConfigSkip = false;
       }
-      /* The panel's Displays section is drawn from these, so a monitor
-         unplugged — or a mode that has just been applied — redraws it. A
-         layer surface arriving leaves the heads identical and must not
-         rebuild an open panel (and lose typed field state). */
-      if (settingsOutputsChanged) settingsChanged();
       break;
     }
-
-    /* The runtime settings were written down. Only the panel cares, and only
-       so it can say so on the line along its bottom. */
-    case 'config.saved':
-      settingsWasSaved(message.path);
-      break;
 
     case 'view.added':
       addView(message);
@@ -1574,8 +1250,8 @@ function dispatchViewport(message) {
     case 'view.props': {
       const view = views.get(message.id);
       if (view) {
-        view.title = message.title;
-        view.app_id = message.app_id;
+        if (message.title !== undefined) view.title = message.title;
+        if (message.app_id !== undefined) view.app_id = message.app_id;
         if (message.tag !== undefined) view.tag = message.tag;
         /* `wp_content_type_v1` can change while a window is open — a video
            starts playing — and a rule that matches it is resolved again. */
@@ -1583,7 +1259,6 @@ function dispatchViewport(message) {
         syncWindowTitle(view);
         reapplyWindowRule(message.id);
         renderBars();
-        notifyShellExtensionsState();
       }
       break;
     }
@@ -1597,38 +1272,28 @@ function dispatchViewport(message) {
       const view = views.get(message.id);
       if (view) {
         view.parent = Number.isFinite(message.parent) ? message.parent : null;
-        /* The canvas placed it in the middle of the view for want of anything
-           better; now there is something better. A no-op in every other
-           layout, and for a window someone has since moved themselves. */
-        if (canvasReparented(message.id)) relayoutAll();
       }
       break;
     }
 
-    /* The client was configured at a different size from the one asked for,
-       because it would not go as small as the layout wanted. The canvas holds
-       a rectangle that *is* the client's size, so it has to take the correction
-       — otherwise everything measured against that rectangle, a dialog centred
-       on it most visibly, is out by the difference. */
     case 'view.configured': {
       const configuredWidth = Number(message.width);
       const configuredHeight = Number(message.height);
-      const canvasChanged = canvasConfigured(message.id, configuredWidth, configuredHeight);
-      const viewChanged = typeof handleViewConfigured === 'function'
-        && handleViewConfigured(message.id, configuredWidth, configuredHeight);
-      if (canvasChanged || viewChanged) relayoutAll();
+      if (typeof handleViewConfigured === 'function'
+          && handleViewConfigured(message.id, configuredWidth, configuredHeight)) {
+        relayoutAll();
+      }
       break;
     }
 
     case 'view.removed':
       selectedIds.delete(message.id);
       removeView(message.id);
-      /* A window that goes — force-quit or on its own — takes its
-         not-responding dialog with it. */
-      hideAnrDialog(message.id);
       break;
 
     case 'view.focused': {
+      /* View ids start at 1 (`NO_VIEW` is 0); a `view.focused` of 0 means the
+       * shell itself holds the keyboard, so it clears the focused window. */
       const nextId = message.id || null;
       if (nextId != null && !selectedIds.has(nextId)) {
         clearSelection();
@@ -1638,16 +1303,6 @@ function dispatchViewport(message) {
          that click looks like from here, and an open menu has to go with it. */
       closeTrayMenu();
       focusedId = nextId;
-      /* The whole state transition for the matrix layout: one splice, and the
-         relayout at the bottom of this case reads the array as it now stands.
-         Kept here rather than inside that layout's own plan because the
-         history is what was focused *in what order*, which a plan built from
-         the current focus alone cannot recover. */
-      matrixFocused(focusedId);
-      /* And the canvas pans to whatever was just focused, if it is not already
-         on screen. Here rather than in its own plan for the same reason: the
-         plan is a function of where the view is, and this is what moves it. */
-      canvasFocused(focusedId);
       const found = focusedId != null ? findLeaf(focusedId) : null;
       /* A floating window is not a tree leaf, but focusing it is still the
          user moving to the monitor hosting its workspace. Without this a
@@ -1663,7 +1318,7 @@ function dispatchViewport(message) {
         let host = hostOfWorkspace(workspace);
         if (host === null) {
           host = activeOutputName();
-          if (found) {
+          if (found || !views.get(focusedId)?.special) {
             const output = outputs.get(host);
             if (output) output.workspace = workspace;
           }
@@ -1680,7 +1335,6 @@ function dispatchViewport(message) {
       lastStatus = message;
       renderBarsModules();
       if (message.osd) showStatusOsd(message);
-      notifyShellExtensionsState();
       break;
 
     case 'screencast.pick':
@@ -1691,14 +1345,6 @@ function dispatchViewport(message) {
 
     case 'screencast.pick.done':
       hideScreencastPicker(message.id);
-      break;
-
-    case 'view.anr':
-      showAnrDialog(message);
-      break;
-
-    case 'view.anr_resolved':
-      hideAnrDialog(message.id);
       break;
 
     case 'screencast.active':
@@ -1740,16 +1386,10 @@ function dispatchViewport(message) {
          the widgets and nothing else: a track starting cannot move a window. */
       mprisPlayer = message.player ?? null;
       renderBarsWidgets();
-      notifyShellExtensionsState();
       break;
 
     case 'power.update':
       applyPower(message);
-      notifyShellExtensionsState();
-      break;
-
-    case 'osk.wanted':
-      applyOskWanted(message.wanted === true);
       break;
 
     /* The lock screen. Nothing here decides any of it: whether the session is
@@ -1766,17 +1406,6 @@ function dispatchViewport(message) {
 
     case 'session.unlock':
       applySessionUnlock();
-      break;
-
-    case 'network.update':
-      /* Sent whenever NetworkManager changes its mind, which while a scan is
-         running is several times a second. Drawn only while the picker is
-         open; see applyNetwork. */
-      applyNetwork(message);
-      break;
-
-    case 'bluetooth.update':
-      applyBluetooth(message);
       break;
 
     case 'tray.menu':
@@ -1819,41 +1448,11 @@ function dispatchViewport(message) {
       /* Most commands rearrange something; saving is debounced, so asking on
          every one of them costs a timer reset. */
       saveSession();
-      notifyShellExtensionsState();
       break;
 
-    case 'gesture.begin':
-    case 'gesture.update':
-    case 'gesture.end':
-      handleLiveGesture(message);
-      break;
-
-    case 'extensions.list':
-      applyShellExtensions(message.extensions ?? []);
-      break;
-
-    case 'extensions.changed':
-      applyShellExtensions(
-        message.extensions ?? [],
-        message.changed ?? [],
-        message.removed ?? [],
-      );
-      break;
 
     case 'error':
       console.error(`viewport: ${message.context}: ${message.message}`);
-      /* A refusal of something the panel asked for is not a console line: the
-         panel is where somebody is looking for the answer. `config.save` was
-         never written down; `output.configure` and `config.wallpaper` were
-         not applied, which used to look like success until the panel's own
-         mirror retired the Keep bar over a screen that never changed, or a
-         half-arranged desk stayed overlapped with no explanation. Other
-         errors stay in the log, as they have no surface of their own. */
-      if (message.context === 'config.save'
-          || message.context === 'output.configure'
-          || message.context === 'config.wallpaper') {
-        settingsRefused(message.context, message.message);
-      }
       break;
 
     default:
@@ -1877,7 +1476,7 @@ function dispatchViewport(message) {
  * — may go straight on to the next message.
  *
  * The config case is the one where containment is not enough. It runs
- * third-party widget extension code inline, and if it throws before
+ * extension or apply code inline, and if it throws before
  * finishLayoutConfig then the initial-config gate never opens — every later
  * view message would queue in pendingViewReplay forever, the desktop would
  * come up with no windows, and the next config would throw at the same place.
@@ -1900,6 +1499,13 @@ function deliverViewportMessage(message) {
   }
 
   if (!initialConfigReady && clean.type.startsWith('view.')) {
+    if (pendingViewReplay.length >= MAX_PENDING_VIEW_REPLAY) {
+      pendingViewReplay.shift();
+      if (!pendingViewReplayWarned) {
+        pendingViewReplayWarned = true;
+        console.warn(`viewport: pending view replay cap ${MAX_PENDING_VIEW_REPLAY} reached; dropping oldest messages`);
+      }
+    }
     pendingViewReplay.push(clean);
     return true;
   }
@@ -1911,7 +1517,7 @@ function deliverViewportMessage(message) {
     if (clean.type === 'config' && !initialConfigReady) {
       try {
         /* Loaded as if the extensions were all in: the ones that did load are
-           registered, and finishLayoutConfig falls back to tiling for a layout
+           registered, and finishLayoutConfig falls back to scrolling for a layout
            that never got as far as registering itself. */
         finishLayoutConfig(clean);
       } catch (recoveryError) {
@@ -1984,48 +1590,19 @@ document.addEventListener('click', () => {
      that act — forget, and an action button — so what reaches here is a click
      on the list's own background or beyond it. */
   closeNotificationCentre();
-  /* And the two radio pickers, on the same terms. Closing them is not only
-     tidiness: the network picker stops the scan and the Bluetooth one stops
-     the discovery, so one left open by a click that missed is a radio left
-     transmitting. The click that opens the network picker — on the bar's
-     network module — stops itself for exactly this reason. */
-  closeNetworkPicker();
-  closeBluetoothPicker();
-  /* And the power picker, on the same terms. Its rows stop the clicks that
-     act — a profile chosen, or suspend / power off / reboot / quit — so what
-     reaches here is a click that missed, and the battery widget that opens
-     it stops itself the same way the network module does. */
-  closePowerPicker();
-  /* And the calendar, on the same terms as the notification centre: it is
-     mostly text, so its panel stops the clicks that land on it rather than
-     leaving that to rows that mostly are not buttons. What reaches here is a
-     click past it — and the click on the clock that opens it stops itself, the
-     way the network module's does. */
-  closeCalendar();
-  /* And the settings panel. Its dialog stops the clicks that act — a switch,
-     a field clicked for the caret, Save — so what reaches here is a click on
-     the desktop beyond it. Closing it gives the keyboard back, and leaves any
-     unconfirmed display change to the compositor's own deadline, which is the
-     safe way for it to end. */
-  closeSettings();
 });
 
 /* Escape closes the topmost open surface.
  *
  * The only global key handler in the shell, and it is here rather than in
- * settings.js for the reason the click above is here: it is a rule about the
+ * keys.js for the reason the click above is here: it is a rule about the
  * document, not about one dialog, and a keydown that lands on the body reaches
  * no element's own listener. The topmost key-nav surface goes first — its
- * binding is on its dialog, which this press never reaches — and only when
- * no such surface is up does the settings panel close, which is the one
- * surface with several fields in it, so "get me out of this" has to work
- * from wherever the caret ended up — the fields' own Escape handlers stop
- * the event when they have something to undo, so the first press puts a
- * half-typed number back and the second closes the panel. One press, one
+ * binding is on its dialog, which this press never reaches. One press, one
  * surface, always: a held Escape's repeats close nothing, and a press while
- * a picker sits over the panel takes the picker down and leaves the panel.
+ * another surface sits over the topmost one takes only the topmost down.
  *
- * Every other picker is also dismissed by pressing its own chord again,
+ * Every picker is also dismissed by pressing its own chord again,
  * which works because the compositor routes bound chords before the page
  * sees them. */
 document.addEventListener('keydown', (event) => {
@@ -2034,10 +1611,8 @@ document.addEventListener('keydown', (event) => {
      surface down, and the repeat must not take the next one with it. */
   if (isRepeatKeydown(event)) return;
   /* The topmost key-nav surface first: its own binding is on its dialog,
-     which a keydown that landed on the body never reaches. Only when no
-     such surface is up does the settings panel — which binds no key-nav
-     of its own, because its fields are the keyboard — close here. One
-     press, one surface: never the panel and a picker together. */
+     which a keydown that landed on the body never reaches. One press, one
+     surface. */
   const top = typeof keyNavTop === 'function' ? keyNavTop() : null;
   const dismiss = top ? keyNavState.get(top)?.on?.dismiss : null;
   if (typeof dismiss === 'function') {
@@ -2045,9 +1620,6 @@ document.addEventListener('keydown', (event) => {
     dismiss();
     return;
   }
-  if (!settingsOpen) return;
-  event.preventDefault?.();
-  closeSettings();
 });
 
 send({ type: 'output.query' });

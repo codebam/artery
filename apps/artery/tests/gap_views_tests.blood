@@ -1,0 +1,248 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security-focused unit tests for state/views.blood:
+/// /proc/<pid>/stat starttime parsing, Rect intersection/clamping/clip_covers edge math,
+/// Configured.same_size, Views registry bookkeeping, and ViewStamp order independence.
+namespace artery.tests
+
+test "gap_views parse_process_stat_start_time handles spaces and closing parens in comm" {
+    // Standard comm.
+    let normal = artery.state.views.parse_process_stat_start_time("1234 (foot) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 4242")
+    assert normal is .Some(v) && v == 4242u64
+
+    // comm with spaces and embedded ") " sequences: must split at LAST ") ".
+    let tricky = artery.state.views.parse_process_stat_start_time("99 (evil ) comm (with) spaces) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 98765")
+    assert tricky is .Some(v) && v == 98765u64
+
+    // Extra whitespace between fields is tolerated (non_empty filter).
+    let spaced = artery.state.views.parse_process_stat_start_time("7 (a b)   S   1  2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18   555")
+    assert spaced is .Some(v) && v == 555u64
+
+    // u64::MAX is accepted.
+    let max_u64 = artery.state.views.parse_process_stat_start_time("1 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 18446744073709551615")
+    assert max_u64 is .Some(v) && v == 18_446_744_073_709_551_615u64
+}
+
+test "gap_views parse_process_stat_start_time rejects malformed and truncated stat" {
+    // Missing ") " delimiter entirely.
+    assert artery.state.views.parse_process_stat_start_time("") is .None
+    assert artery.state.views.parse_process_stat_start_time("123 (unterminated S 1 2 3") is .None
+    assert artery.state.views.parse_process_stat_start_time("123 )S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 99") is .None
+
+    // Truncated: fewer than 20 fields after comm (19 non-empty fields is still too short).
+    assert artery.state.views.parse_process_stat_start_time("1 (x) S 1 2 3") is .None
+    assert artery.state.views.parse_process_stat_start_time("1 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18") is .None
+
+    // Non-numeric starttime and negative starttime.
+    assert artery.state.views.parse_process_stat_start_time("1 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 notanum") is .None
+    assert artery.state.views.parse_process_stat_start_time("1 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 -5") is .None
+
+    // u64 overflow (u64::MAX + 1 and much larger).
+    assert artery.state.views.parse_process_stat_start_time("1 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 18446744073709551616") is .None
+    assert artery.state.views.parse_process_stat_start_time("1 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 99999999999999999999999999999") is .None
+}
+
+test "gap_views Rect.intersection commutativity disjoint empty and i32 extremes" {
+    let a = artery.state.views.Rect { x: -20, y: -20, width: 100, height: 80 }
+    let b = artery.state.views.Rect { x: 10, y: -40, width: 50, height: 50 }
+    let ab = a.intersection(b)
+    let ba = b.intersection(a)
+    assert ab is .Some(r) && r == artery.state.views.Rect { x: 10, y: -20, width: 50, height: 30 }
+    assert ab == ba
+
+    // Disjoint rects (touching edge only does not overlap).
+    let c = artery.state.views.Rect { x: 80, y: 0, width: 10, height: 10 }
+    assert a.intersection(c) is .None
+    assert c.intersection(a) is .None
+
+    // Empty / negative-size rects yield no intersection even inside non-empty ones.
+    let empty_w = artery.state.views.Rect { x: 0, y: 0, width: 0, height: 10 }
+    let neg_h = artery.state.views.Rect { x: 0, y: 0, width: 10, height: -5 }
+    assert empty_w.is_empty()
+    assert neg_h.is_empty()
+    assert a.intersection(empty_w) is .None
+    assert empty_w.intersection(a) is .None
+    assert a.intersection(neg_h) is .None
+    assert a.intersection(a) is .Some(r) && r == a
+
+    // i32::MAX + width must not overflow i32.
+    let max_edge = artery.state.views.Rect { x: 2_147_483_000, y: -5, width: 2_000, height: 10 }
+    let small_inside = artery.state.views.Rect { x: 2_147_483_500, y: 0, width: 20, height: 4 }
+    let inter = max_edge.intersection(small_inside)
+    assert inter is .Some(r) && r == small_inside && inter == small_inside.intersection(max_edge)
+
+    // Near i32::MIN.
+    let min_edge = artery.state.views.Rect { x: -2_147_483_648, y: -2_147_483_648, width: 100, height: 100 }
+    assert min_edge.intersection(min_edge) is .Some(r) && r == min_edge
+}
+
+test "gap_views clamp_i32 saturates across i64 range" {
+    assert artery.state.views.clamp_i32(0) == 0
+    assert artery.state.views.clamp_i32(-1) == -1
+    assert artery.state.views.clamp_i32(1) == 1
+    assert artery.state.views.clamp_i32(2_147_483_647) == 2_147_483_647i32
+    assert artery.state.views.clamp_i32(-2_147_483_648) == -2_147_483_648i32
+    assert artery.state.views.clamp_i32(2_147_483_648) == 2_147_483_647i32
+    assert artery.state.views.clamp_i32(-2_147_483_649) == -2_147_483_648i32
+
+    let i64_max: i64 = 9_223_372_036_854_775_807i64
+    let i64_min: i64 = -9_223_372_036_854_775_807i64 - 1i64
+    assert artery.state.views.clamp_i32(i64_max) == 2_147_483_647i32
+    assert artery.state.views.clamp_i32(i64_min) == -2_147_483_648i32
+}
+
+test "gap_views clip_covers overflow empty and partial coverage" {
+    // Rect extending past i32::MAX via width.
+    let clip_max = artery.state.views.Rect { x: 2_147_483_000, y: 0, width: 1_000, height: 100 }
+    let rect_inside = artery.state.views.Rect { x: 2_147_483_500, y: 10, width: 500, height: 50 }
+    assert artery.state.views.clip_covers(clip_max, rect_inside)
+    assert artery.state.views.clip_covers(clip_max, clip_max)
+
+    // i32::MIN + width near lower boundary.
+    let clip_min = artery.state.views.Rect { x: -2_147_483_648, y: -2_147_483_648, width: 100, height: 100 }
+    let rect_min_edge = artery.state.views.Rect { x: -2_147_483_648, y: -2_147_483_648, width: 50, height: 50 }
+    assert artery.state.views.clip_covers(clip_min, rect_min_edge)
+    assert !artery.state.views.clip_covers(rect_min_edge, clip_min)
+
+    // Partial coverage is false.
+    let partial = artery.state.views.Rect { x: 2_147_483_400, y: 10, width: 1_000, height: 50 }
+    assert !artery.state.views.clip_covers(clip_max, partial)
+
+    // Empty target rect is vacuously covered; empty clip cannot cover non-empty rect.
+    let empty_target = artery.state.views.Rect { x: 999, y: 999, width: 0, height: 10 }
+    let empty_clip = artery.state.views.Rect { x: 0, y: 0, width: 0, height: 100 }
+    assert artery.state.views.clip_covers(empty_clip, empty_target)
+    assert artery.state.views.clip_covers(empty_clip, artery.state.views.Rect { x: 0, y: 0, width: 10, height: -1 })
+    assert !artery.state.views.clip_covers(empty_clip, rect_min_edge)
+}
+
+test "gap_views Configured.same_size compares dimensions only" {
+    let c = artery.state.views.Configured { w: 800, h: 600, x: 120, y: 40 }
+    assert c.same_size(800, 600)
+    assert !c.same_size(801, 600)
+    assert !c.same_size(800, 599)
+    assert !c.same_size(-1, 600)
+
+    let neg = artery.state.views.Configured { w: -1, h: 0, x: 0, y: 0 }
+    assert neg.same_size(-1, 0)
+}
+
+test "gap_views Views insert remove id_for_surface get_view consistency" {
+    let vs = artery.state.views.Views.new()
+    assert vs.len() == 0
+    assert vs.next_id == 1u32
+
+    let proc_a = artery.state.views.ProcessIdentity { pid: 100u32, start_time: 1234u64 }
+    let id1 = vs.insert(101u64, false, .Some(proc_a))
+    let id2 = vs.insert(102u64, true, .None)
+    let id3 = vs.insert(103u64, false, .None)
+    assert id1 == 1u32 && id2 == 2u32 && id3 == 3u32
+    assert vs.next_id == 4u32
+    assert vs.len() == 3
+    assert vs.id_for_surface(101u64) is .Some(v) && v == id1
+    assert vs.id_for_surface(102u64) is .Some(v) && v == id2
+    assert vs.id_for_surface(999u64) is .None
+
+    assert vs.get_view(id2) is .Some(v) && v.surface_id == 102u64 && v.is_x11 && v.id == 2u32
+    assert vs.get_view(99u32) is .None
+    if vs.get_view(id1) is .Some(v) {
+        assert v.process is .Some(p) && p.start_time == 1234u64
+    } else {
+        assert false
+    }
+
+    // Remove middle element (triggers swap-remove with last element).
+    let removed = vs.remove(id2)
+    assert removed is .Some(v) && v.id == 2u32 && v.surface_id == 102u64
+    assert vs.len() == 2
+    assert vs.id_for_surface(102u64) is .None
+    assert vs.get_view(id2) is .None
+    assert vs.id_for_surface(103u64) is .Some(v) && v == id3
+    assert vs.get_view(id3) is .Some(v) && v.surface_id == 103u64
+
+    // Removing nonexistent id is a no-op returning None.
+    assert vs.remove(id2) is .None
+    assert vs.remove(9999u32) is .None
+    assert vs.len() == 2
+
+    // Removing first/last items keeps by_surface and items consistent.
+    let removed_first = vs.remove(id1)
+    assert removed_first is .Some(v) && v.id == 1u32
+    assert vs.len() == 1 && vs.id_for_surface(101u64) is .None
+    let removed_last = vs.remove(id3)
+    assert removed_last is .Some(v) && v.id == 3u32
+    assert vs.len() == 0 && vs.id_for_surface(103u64) is .None
+
+    // Ids remain monotonic across removals (no id reuse).
+    let id_next = vs.insert(104u64, false, .None)
+    assert id_next == 4u32 && vs.len() == 1
+}
+
+test "gap_views ViewStamp order independence and capture_allowed flips" {
+    // Different surface insert orders produce the same set of view ids (1,2,3).
+    let a = artery.state.views.Views.new()
+    let _ = a.insert(10u64, false, .None)
+    let _ = a.insert(20u64, false, .None)
+    let _ = a.insert(30u64, true, .None)
+
+    let b = artery.state.views.Views.new()
+    let _ = b.insert(30u64, true, .None)
+    let _ = b.insert(10u64, false, .None)
+    let _ = b.insert(20u64, false, .None)
+
+    let sa0 = a.stamp()
+    assert sa0.views == 3u64 && sa0.newest == 3u32 && sa0.private_count == 0u64
+    assert sa0.private_fingerprint == 0u64
+    assert a.stamp() == b.stamp()
+
+    // Permuting storage order after insert/remove permutations keeps stamp unchanged.
+    // a removes id 2 -> items ids [1, 3] (swap-remove); then insert another -> id 4.
+    let _ = a.remove(2u32)
+    let _ = b.remove(2u32)
+    assert a.stamp() == b.stamp()
+    // Reverse storage order of b.items manually to permute traversal order.
+    if b.items.len() == 2 {
+        let tmp = b.items[0].clone()
+        b.items[0] = b.items[1].clone()
+        b.items[1] = tmp
+    }
+    assert a.stamp() == b.stamp()
+
+    // capture_allowed flip changes stamp and sets private_count / fingerprint.
+    // Flip view id 1 to private in both views regardless of storage position.
+    let s_before_priv = a.stamp()
+    for i in 0..a.items.len() {
+        if a.items[i].id == 1u32 { a.items[i].capture_allowed = false }
+    }
+    for i in 0..b.items.len() {
+        if b.items[i].id == 1u32 { b.items[i].capture_allowed = false }
+    }
+    let sa_priv = a.stamp()
+    let sb_priv = b.stamp()
+    assert sa_priv == sb_priv
+    assert !(sa_priv == s_before_priv)
+    assert sa_priv.private_count == 1u64
+    assert sa_priv.private_fingerprint != 0u64
+
+    // Additional capture_allowed flip on id 3 increments count and changes fingerprint.
+    for i in 0..a.items.len() {
+        if a.items[i].id == 3u32 { a.items[i].capture_allowed = false }
+    }
+    for i in 0..b.items.len() {
+        if b.items[i].id == 3u32 { b.items[i].capture_allowed = false }
+    }
+    let sa_priv2 = a.stamp()
+    assert sa_priv2.private_count == 2u64
+    assert sa_priv2.private_fingerprint != sa_priv.private_fingerprint
+    assert sa_priv2 == b.stamp()
+
+    // Flipping back to capture_allowed=true restores fingerprint and private_count=0.
+    for i in 0..a.items.len() {
+        a.items[i].capture_allowed = true
+    }
+    for i in 0..b.items.len() {
+        b.items[i].capture_allowed = true
+    }
+    assert a.stamp().private_count == 0u64
+    assert a.stamp().private_fingerprint == 0u64
+    assert a.stamp() == b.stamp()
+}

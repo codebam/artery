@@ -1,0 +1,409 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Focused unit tests for `artery.state.capture`:
+/// `capture_region_servable`, `unscale_about`, `CaptureQueue.enqueue` fail-closed,
+/// `reap_on_lock`, `reap_expired` boundary, and `surface_under` stacking priority.
+namespace artery.tests
+
+test "capture_queue: capture_region_servable rejects 0-size, negative origin, 1px overflow, i32::MAX" {
+    let w = 1920u32
+    let h = 1080u32
+    let min_i32: i32 = -2_147_483_648
+    let max_i32: i32 = 2_147_483_647
+
+    // Zero and negative dimensions are never servable.
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: 0, width: 0, height: 100 }, w, h
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: 0, width: 100, height: 0 }, w, h
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: 0, width: -1, height: 100 }, w, h
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: 0, width: 100, height: -1 }, w, h
+    )
+
+    // Negative origins are rejected even when the far edge fits.
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: -1, y: 0, width: 100, height: 100 }, w, h
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: -1, width: 100, height: 100 }, w, h
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: -10, y: 0, width: 1920, height: 1080 }, w, h
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: min_i32, y: min_i32, width: max_i32, height: max_i32 }, w, h
+    )
+
+    // Exact fit and a 1x1 region touching the far corner are accepted.
+    assert artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }, w, h
+    )
+    assert artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 100, y: 100, width: 1820, height: 980 }, w, h
+    )
+    assert artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 1919, y: 1079, width: 1, height: 1 }, w, h
+    )
+
+    // One-pixel overflow on any edge is rejected.
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: 0, width: 1921, height: 1080 }, w, h
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1081 }, w, h
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 1, y: 0, width: 1920, height: 1080 }, w, h
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: 1, width: 1920, height: 1080 }, w, h
+    )
+
+    // i32::MAX arithmetic must be evaluated in i64 without wrapping/overflow.
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: 0, width: max_i32, height: max_i32 }, w, h
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: max_i32, y: max_i32, width: max_i32, height: max_i32 }, w, h
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: max_i32, y: 0, width: 1, height: 1 }, w, h
+    )
+}
+
+test "capture_queue: unscale_about handles 0, negative, NaN, 1.0, 2.0, and offsets" {
+    let nan64: f64 = 0.0 / 0.0
+
+    // Non-positive or NaN scales return the input point unchanged.
+    let (z0x, z0y) = artery.state.capture.unscale_about(123.5, -45.25, 100.0, 50.0, 0.0)
+    assert z0x == 123.5 && z0y == -45.25
+    let (znx, zny) = artery.state.capture.unscale_about(123.5, -45.25, 100.0, 50.0, -2.0)
+    assert znx == 123.5 && zny == -45.25
+    let (znanx, znany) = artery.state.capture.unscale_about(123.5, -45.25, 100.0, 50.0, nan64)
+    assert znanx == 123.5 && znany == -45.25
+
+    // Scale 1.0 is identity regardless of origin.
+    let (i1x, i1y) = artery.state.capture.unscale_about(200.0, 300.0, 100.0, 100.0, 1.0)
+    assert i1x == 200.0 && i1y == 300.0
+
+    // Scale 2.0 without origin offset divides coordinates.
+    let (s2x, s2y) = artery.state.capture.unscale_about(200.0, 100.0, 0.0, 0.0, 2.0)
+    assert s2x == 100.0 && s2y == 50.0
+
+    // Scale 2.0 about an origin scales only the offset from that origin.
+    let (ox, oy) = artery.state.capture.unscale_about(200.0, 300.0, 100.0, 100.0, 2.0)
+    assert ox == 150.0 && oy == 200.0
+
+    // Negative coordinates and fractional scales preserve signs.
+    let (fx, fy) = artery.state.capture.unscale_about(50.0, -50.0, 0.0, 0.0, 0.5)
+    assert fx == 100.0 && fy == -100.0
+    let (nx, ny) = artery.state.capture.unscale_about(-40.0, -20.0, 0.0, 0.0, 2.0)
+    assert nx == -20.0 && ny == -10.0
+}
+
+test "capture_queue: enqueue fail-closed while locked and reap_on_lock cancels all pending" {
+    let req_rect = artery.state.views.Rect { x: 10, y: 20, width: 100, height: 50 }
+    let q = artery.state.capture.CaptureQueue.new()
+
+    // Fail-closed while locked: no id allocated and nothing queued.
+    let refused = q.enqueue(.Screencopy, "DP-1", req_rect, 1000, true)
+    assert refused is .None
+    assert q.pending.is_empty()
+    assert q.next_id == 1u64
+
+    // Unlocked enqueue assigns monotonically increasing ids and records fields.
+    let first_opt = q.enqueue(.Screencopy, "DP-1", req_rect, 1000, false)
+    assert first_opt is .Some(_)
+    let first = first_opt ?? 0u64
+    assert first == 1u64
+    assert q.next_id == 2u64
+    assert q.pending.len() == 1
+    assert q.pending[0].id == 1u64
+    assert q.pending[0].kind == .Screencopy
+    assert q.pending[0].output_name == "DP-1"
+    assert q.pending[0].queued_ms == 1000u64
+    assert q.pending[0].r#region.x == 10 && q.pending[0].r#region.width == 100
+    assert q.pending[0].expected_w == 100u32 && q.pending[0].expected_h == 50u32
+
+    // Non-positive region dimensions clamp expected size to zero.
+    let empty_region = artery.state.views.Rect { x: 0, y: 0, width: 0, height: -5 }
+    let second_opt = q.enqueue(.ImageCopyCapture, "DP-2", empty_region, 2000, false)
+    assert second_opt is .Some(_)
+    let second = second_opt ?? 0u64
+    assert second == 2u64
+    assert q.pending.len() == 2
+    assert q.pending[1].expected_w == 0u32 && q.pending[1].expected_h == 0u32
+    assert q.pending[1].kind == .ImageCopyCapture
+
+    // Lock immediately cancels every pending request in FIFO id order.
+    let reaped = q.reap_on_lock()
+    assert reaped.len() == 2
+    assert reaped[0] == 1u64 && reaped[1] == 2u64
+    assert q.pending.is_empty()
+    assert q.next_id == 3u64
+    assert q.reap_on_lock().is_empty()
+
+    // Enqueue still refuses while locked after reaping.
+    assert q.enqueue(.Screenshot, "DP-1", req_rect, 3000, true) is .None
+    assert q.pending.is_empty()
+    assert q.next_id == 3u64
+}
+
+test "capture_queue: reap_expired boundary at timeout-1 vs timeout and clock skew" {
+    let timeout = artery.state.capture.CAPTURE_QUEUE_TIMEOUT_MS
+    let req_rect = artery.state.views.Rect { x: 0, y: 0, width: 64, height: 64 }
+    let q = artery.state.capture.CaptureQueue.new()
+    let queued_opt = q.enqueue(.Screenshot, "DP-1", req_rect, 5000, false)
+    assert queued_opt is .Some(_)
+    let queued_id = queued_opt ?? 0u64
+
+    // One millisecond before the timeout: still alive.
+    let just_before = q.reap_expired(5000u64 + timeout - 1u64)
+    assert just_before.is_empty()
+    assert q.pending.len() == 1
+
+    // Clock skew (now before queued_ms) must not expire or underflow.
+    let skewed = q.reap_expired(4000)
+    assert skewed.is_empty()
+    assert q.pending.len() == 1
+    let same_ms = q.reap_expired(5000)
+    assert same_ms.is_empty()
+    assert q.pending.len() == 1
+
+    // Exactly CAPTURE_QUEUE_TIMEOUT_MS elapsed expires the request.
+    let at_timeout = q.reap_expired(5000u64 + timeout)
+    assert at_timeout.len() == 1
+    assert at_timeout[0] == queued_id
+    assert q.pending.is_empty()
+
+    // Mixed backlog: only entries old enough expire, preserving order of survivors.
+    let q2 = artery.state.capture.CaptureQueue.new()
+    let old1 = q2.enqueue(.Screencopy, "DP-1", req_rect, 1000, false) ?? 0u64
+    let old2 = q2.enqueue(.Screencopy, "DP-1", req_rect, 2000, false) ?? 0u64
+    let fresh = q2.enqueue(.Screencopy, "DP-1", req_rect, 3000, false) ?? 0u64
+    let exp1 = q2.reap_expired(1000u64 + timeout)
+    assert exp1.len() == 1 && exp1[0] == old1
+    assert q2.pending.len() == 2
+    assert q2.pending[0].id == old2 && q2.pending[1].id == fresh
+    let exp2 = q2.reap_expired(2000u64 + timeout)
+    assert exp2.len() == 1 && exp2[0] == old2
+    assert q2.pending.len() == 1 && q2.pending[0].id == fresh
+    let exp3 = q2.reap_expired(3000u64 + timeout)
+    assert exp3.len() == 1 && exp3[0] == fresh
+    assert q2.pending.is_empty()
+}
+
+test "capture_queue: surface_under enforces 9-level stacking priority" {
+    let all = artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+
+    // Levels: 0=Background, 1=Bottom, 2=Top, 3=Overlay.
+    let layers: Vec<artery.state.render_frame.LayerSurfaceItem> = [
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 10u64, output_name: "DP-1", namespace_name: "bg", level: 0, rect: all,
+        },
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 11u64, output_name: "DP-1", namespace_name: "bottom", level: 1,
+            rect: artery.state.views.Rect { x: 5, y: 6, width: 200, height: 200 },
+        },
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 12u64, output_name: "DP-1", namespace_name: "top", level: 2,
+            rect: artery.state.views.Rect { x: 20, y: 10, width: 200, height: 200 },
+        },
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 13u64, output_name: "DP-1", namespace_name: "overlay", level: 3,
+            rect: artery.state.views.Rect { x: 40, y: 30, width: 200, height: 200 },
+        },
+    ]
+    let layers_no_overlay: Vec<artery.state.render_frame.LayerSurfaceItem> = [
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 10u64, output_name: "DP-1", namespace_name: "bg", level: 0, rect: all,
+        },
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 11u64, output_name: "DP-1", namespace_name: "bottom", level: 1,
+            rect: artery.state.views.Rect { x: 5, y: 6, width: 200, height: 200 },
+        },
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 12u64, output_name: "DP-1", namespace_name: "top", level: 2,
+            rect: artery.state.views.Rect { x: 20, y: 10, width: 200, height: 200 },
+        },
+    ]
+    let layers_low: Vec<artery.state.render_frame.LayerSurfaceItem> = [
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 10u64, output_name: "DP-1", namespace_name: "bg", level: 0, rect: all,
+        },
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 11u64, output_name: "DP-1", namespace_name: "bottom", level: 1,
+            rect: artery.state.views.Rect { x: 5, y: 6, width: 200, height: 200 },
+        },
+    ]
+    let layers_bg_only: Vec<artery.state.render_frame.LayerSurfaceItem> = [
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 10u64, output_name: "DP-1", namespace_name: "bg", level: 0, rect: all,
+        },
+    ]
+    let layers_unmapped_overlay: Vec<artery.state.render_frame.LayerSurfaceItem> = [
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 13u64, output_name: "DP-1", namespace_name: "overlay-hidden", level: 3,
+            rect: artery.state.views.Rect { x: 40, y: 30, width: 200, height: 200 }, mapped: false,
+        },
+        artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 12u64, output_name: "DP-1", namespace_name: "top", level: 2,
+            rect: artery.state.views.Rect { x: 20, y: 10, width: 200, height: 200 },
+        },
+    ]
+    let no_layers: Vec<artery.state.render_frame.LayerSurfaceItem> = []
+
+    let overlays: Vec<artery.state.render_frame.ShellOverlayRect> = [
+        artery.state.render_frame.ShellOverlayRect {
+            rect: artery.state.views.Rect { x: 10, y: 10, width: 200, height: 200 },
+            keep_focus: true,
+        },
+    ]
+    let no_overlays: Vec<artery.state.render_frame.ShellOverlayRect> = []
+
+    let views: Vec<artery.state.views.View> = [
+        artery.state.views.View {
+            id: 21u32, mapped: true, placed: true, visible: true,
+            box_rect: artery.state.views.Rect { x: 20, y: 20, width: 200, height: 200 },
+        },
+        artery.state.views.View {
+            id: 22u32, mapped: true, placed: true, visible: true,
+            box_rect: artery.state.views.Rect { x: 30, y: 30, width: 200, height: 200 },
+        },
+    ]
+    let no_views: Vec<artery.state.views.View> = []
+    let stack_order: Vec<u32> = [21u32, 22u32]
+    let stack_reversed: Vec<u32> = [22u32, 21u32]
+    let no_stack: Vec<u32> = []
+
+    let scaled_views: Vec<artery.state.views.View> = [
+        artery.state.views.View {
+            id: 30u32, mapped: true, placed: true, visible: true, scale: 2.0,
+            box_rect: artery.state.views.Rect { x: 100, y: 100, width: 200, height: 200 },
+        },
+    ]
+    let clipped_views: Vec<artery.state.views.View> = [
+        artery.state.views.View {
+            id: 31u32, mapped: true, placed: true, visible: true, scale: 2.0,
+            box_rect: artery.state.views.Rect { x: 100, y: 100, width: 200, height: 200 },
+            clip: .Some(artery.state.views.Rect { x: 100, y: 100, width: 100, height: 200 }),
+        },
+    ]
+    let hidden_views: Vec<artery.state.views.View> = [
+        artery.state.views.View {
+            id: 32u32, mapped: true, placed: true, visible: true, minimized: true,
+            box_rect: artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 },
+        },
+    ]
+    let stack_scaled: Vec<u32> = [30u32]
+    let stack_clipped: Vec<u32> = [31u32]
+    let stack_hidden: Vec<u32> = [32u32]
+
+    // Level 1: lock surface overrides everything when mapped; otherwise fail closed to .None.
+    let locked = artery.state.capture.surface_under(
+        50.0, 50.0, true, .Some(77u64),
+        layers.view_of(), overlays.view_of(), views.view_of(), stack_order.view_of()
+    )
+    assert locked.kind == .LockSurface
+    assert locked.id == 77u64
+    assert locked.local_x == 50.0 && locked.local_y == 50.0
+    let locked_none = artery.state.capture.surface_under(
+        50.0, 50.0, true, .None,
+        layers.view_of(), overlays.view_of(), views.view_of(), stack_order.view_of()
+    )
+    assert locked_none.kind == .None
+
+    // Level 2: Overlay layer beats Top layer, shell overlay, views, and lower layers.
+    let hit_overlay = artery.state.capture.surface_under(
+        50.0, 50.0, false, .None,
+        layers.view_of(), overlays.view_of(), views.view_of(), stack_order.view_of()
+    )
+    assert hit_overlay.kind == .LayerOverlay && hit_overlay.id == 13u64
+    assert hit_overlay.local_x == 10.0 && hit_overlay.local_y == 20.0
+
+    // Level 3: Top layer wins when no Overlay layer is mapped.
+    let hit_top = artery.state.capture.surface_under(
+        50.0, 50.0, false, .None,
+        layers_no_overlay.view_of(), overlays.view_of(), views.view_of(), stack_order.view_of()
+    )
+    assert hit_top.kind == .LayerTop && hit_top.id == 12u64
+    assert hit_top.local_x == 30.0 && hit_top.local_y == 40.0
+
+    // Unmapped Overlay layer is ignored in favor of mapped Top.
+    let hit_unmapped = artery.state.capture.surface_under(
+        50.0, 50.0, false, .None,
+        layers_unmapped_overlay.view_of(), no_overlays.view_of(), no_views.view_of(), no_stack.view_of()
+    )
+    assert hit_unmapped.kind == .LayerTop && hit_unmapped.id == 12u64
+
+    // Level 4: Shell overlay rects intercept before views.
+    let hit_shell_overlay = artery.state.capture.surface_under(
+        50.0, 50.0, false, .None,
+        no_layers.view_of(), overlays.view_of(), views.view_of(), stack_order.view_of()
+    )
+    assert hit_shell_overlay.kind == .ShellOverlay && hit_shell_overlay.id == 0u64
+    assert hit_shell_overlay.local_x == 40.0 && hit_shell_overlay.local_y == 40.0
+
+    // Level 5: Views are tested top-to-bottom in stacking order.
+    let hit_view_top = artery.state.capture.surface_under(
+        50.0, 50.0, false, .None,
+        no_layers.view_of(), no_overlays.view_of(), views.view_of(), stack_order.view_of()
+    )
+    assert hit_view_top.kind == .View && hit_view_top.id == 22u64
+    assert hit_view_top.local_x == 20.0 && hit_view_top.local_y == 20.0
+    let hit_view_reversed = artery.state.capture.surface_under(
+        50.0, 50.0, false, .None,
+        no_layers.view_of(), no_overlays.view_of(), views.view_of(), stack_reversed.view_of()
+    )
+    assert hit_view_reversed.kind == .View && hit_view_reversed.id == 21u64
+
+    // unscale_about expands the hit box: raw (350,350) is outside [100,300), but unscaled (225,225) hits.
+    let hit_scaled = artery.state.capture.surface_under(
+        350.0, 350.0, false, .None,
+        no_layers.view_of(), no_overlays.view_of(), scaled_views.view_of(), stack_scaled.view_of()
+    )
+    assert hit_scaled.kind == .View && hit_scaled.id == 30u64
+    assert hit_scaled.local_x == 125.0 && hit_scaled.local_y == 125.0
+
+    // Clip intersection rejects a hit that falls outside the clipped view area.
+    let hit_clipped = artery.state.capture.surface_under(
+        350.0, 350.0, false, .None,
+        no_layers.view_of(), no_overlays.view_of(), clipped_views.view_of(), stack_clipped.view_of()
+    )
+    assert hit_clipped.kind == .ShellBackdrop
+
+    // Minimized views are skipped.
+    let hit_minimized = artery.state.capture.surface_under(
+        50.0, 50.0, false, .None,
+        no_layers.view_of(), no_overlays.view_of(), hidden_views.view_of(), stack_hidden.view_of()
+    )
+    assert hit_minimized.kind == .ShellBackdrop
+
+    // Level 6: Bottom layer beats Background but loses to views/overlays.
+    let hit_bottom = artery.state.capture.surface_under(
+        50.0, 50.0, false, .None,
+        layers_low.view_of(), no_overlays.view_of(), no_views.view_of(), no_stack.view_of()
+    )
+    assert hit_bottom.kind == .LayerBottom && hit_bottom.id == 11u64
+    assert hit_bottom.local_x == 45.0 && hit_bottom.local_y == 44.0
+
+    // Level 7: Background layer is hit when nothing above is present.
+    let hit_bg = artery.state.capture.surface_under(
+        50.0, 50.0, false, .None,
+        layers_bg_only.view_of(), no_overlays.view_of(), no_views.view_of(), no_stack.view_of()
+    )
+    assert hit_bg.kind == .LayerBackground && hit_bg.id == 10u64
+    assert hit_bg.local_x == 50.0 && hit_bg.local_y == 50.0
+
+    // Level 8: With nothing to hit, the shell backdrop receives pointer events.
+    let hit_backdrop = artery.state.capture.surface_under(
+        50.0, 50.0, false, .None,
+        no_layers.view_of(), no_overlays.view_of(), no_views.view_of(), no_stack.view_of()
+    )
+    assert hit_backdrop.kind == .ShellBackdrop && hit_backdrop.id == 0u64
+    assert hit_backdrop.local_x == 50.0 && hit_backdrop.local_y == 50.0
+}

@@ -1,0 +1,1078 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit and adversarial tests for `apps/artery/config/config.blood`:
+/// `parse_pixel_format`, `parse_config_json`, `default_config_path`,
+/// `load_config_file`, and the `ConfigWatcher` inotify lifecycle.
+///
+/// All filesystem tests create ephemeral directories under `/tmp` via
+/// `common.blood` helpers and never inspect the live user config directory.
+///
+/// Some hardening cards (ConfigFile.env parsing, xwayland_scale precedence,
+/// output vrr string validation, nested depth rejection, malformed-root
+/// rejection, and ConfigWatcher path reset) are still pending upstream.
+/// Assertions below deliberately cover only invariants that hold both before
+/// and after those cards land, or assert "no trap" for adversarial input.
+namespace artery.tests
+
+priv fn cfg_test_approx(a: f64, b: f64) -> bool {
+    let d = if a >= b { a - b } else { b - a }
+    d < 0.000000001
+}
+
+priv fn cfg_kv_has(pairs: Vec<(str, str)>, k: str, v: str) -> bool {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == k && pairs[i].1 == v {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cfg_kv_has_key(pairs: Vec<(str, str)>, k: str) -> bool {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == k {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cfg_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+priv fn cfg_make_dirs(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+priv fn cfg_write_bytes(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+/// Append an interior NUL byte (plus a trailing suffix) to a path string.
+priv fn cfg_with_nul(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte(0u8)
+    b.push_str("tail")
+    b.to_str() ?? s.clone()
+}
+
+/// Build a syntactically valid JSON config larger than `MAX_CONFIG_VALUE_BYTES`.
+priv fn cfg_build_oversized(chunks: u64) -> str {
+    let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"layout\":\"")
+    let left = chunks
+    while left > 0 {
+        b.push_str(chunk)
+        left = left - 1
+    }
+    b.push_str("\"}")
+    b.to_str() ?? ""
+}
+
+priv fn cfg_build_deep_array(depth: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < depth {
+        b.push_str("[")
+        i = i + 1
+    }
+    b.push_str("1")
+    let j = 0u64
+    while j < depth {
+        b.push_str("]")
+        j = j + 1
+    }
+    b.to_str() ?? ""
+}
+
+priv fn cfg_build_deep_object(depth: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < depth {
+        b.push_str("{\"a\":")
+        i = i + 1
+    }
+    b.push_str("1")
+    let j = 0u64
+    while j < depth {
+        b.push_str("}")
+        j = j + 1
+    }
+    b.to_str() ?? ""
+}
+
+/// Parse config payload and discard result; asserting this returns proves the
+/// parser did not trap/panic on adversarial input.
+priv fn cfg_parse_no_crash(text: str) {
+    let _ = artery.config.parse_config_json(text)
+}
+
+priv fn cfg_parse_pixel_no_crash(s: str) {
+    let _ = artery.config.parse_pixel_format(s)
+}
+
+test "config parse_pixel_format accepts valid values and trims whitespace" {
+    let ok8 = artery.config.parse_pixel_format("8")
+    assert ok8 is .Ok(_)
+    if ok8 is .Ok(v) { assert v == "8" }
+
+    let ok10 = artery.config.parse_pixel_format("10")
+    assert ok10 is .Ok(_)
+    if ok10 is .Ok(v) { assert v == "10" }
+
+    let oka = artery.config.parse_pixel_format("auto")
+    assert oka is .Ok(_)
+    if oka is .Ok(v) { assert v == "auto" }
+
+    let ws1 = artery.config.parse_pixel_format("  8  ")
+    assert ws1 is .Ok(_)
+    if ws1 is .Ok(v) { assert v == "8" }
+
+    let ws2 = artery.config.parse_pixel_format("\t10\n")
+    assert ws2 is .Ok(_)
+    if ws2 is .Ok(v) { assert v == "10" }
+
+    let ws3 = artery.config.parse_pixel_format("  auto ")
+    assert ws3 is .Ok(_)
+    if ws3 is .Ok(v) { assert v == "auto" }
+}
+
+test "config parse_pixel_format rejects invalid values" {
+    let bad: Vec<str> = [
+        "",
+        "   ",
+        "16",
+        "8.0",
+        "10bit",
+        "auto extra",
+        "AUTO",
+        "8bit",
+        "auto\u{0}x",
+    ]
+    for i in 0..bad.len() {
+        let r = artery.config.parse_pixel_format(bad[i])
+        assert r is .Err(_)
+        if r is .Err(e) {
+            assert e.contains("unknown pixel_format")
+            assert e.contains("expected 8, 10, or auto")
+        }
+    }
+
+    let with_nul = cfg_with_nul("8")
+    let nul_res = artery.config.parse_pixel_format(with_nul)
+    assert nul_res is .Err(_)
+
+    // Fuzz safety: arbitrary payloads must never trap.
+    cfg_parse_pixel_no_crash("")
+    cfg_parse_pixel_no_crash("8 ")
+    cfg_parse_pixel_no_crash("é8")
+    cfg_parse_pixel_no_crash(cfg_build_deep_array(40))
+}
+
+test "config parse_config_json parses gaps border and cursor precedence" {
+    let g = artery.config.parse_config_json(r#"{"gaps":{"inner":12,"outer":8,"smart":true}}"#)
+    assert g is .Ok(_)
+    if g is .Ok(cfg) {
+        assert cfg.gaps_inner == 12
+        assert cfg.gaps_outer == 8
+        assert cfg.gaps_smart
+    }
+
+    let gp = artery.config.parse_config_json(r#"{"gaps":{"inner":3}}"#)
+    assert gp is .Ok(_)
+    if gp is .Ok(cfg) {
+        assert cfg.gaps_inner == 3
+        assert cfg.gaps_outer == 0
+        assert !cfg.gaps_smart
+    }
+
+    let b = artery.config.parse_config_json(r#"{"border":{"width":4,"radius":10,"smart":true}}"#)
+    assert b is .Ok(_)
+    if b is .Ok(cfg) {
+        assert cfg.border_width == 4
+        assert cfg.corner_radius == .Some(10)
+        assert cfg.border_smart
+    }
+
+    // Top-level corner_radius is parsed after border.radius and wins.
+    let bp = artery.config.parse_config_json(r#"{"border":{"radius":10,"width":2},"corner_radius":7}"#)
+    assert bp is .Ok(_)
+    if bp is .Ok(cfg) {
+        assert cfg.border_width == 2
+        assert cfg.corner_radius == .Some(7)
+    }
+
+    let top = artery.config.parse_config_json(r#"{"cursor_theme":"Adwaita","cursor_size":24,"cursor_hide_after_ms":1500}"#)
+    assert top is .Ok(_)
+    if top is .Ok(cfg) {
+        assert cfg.cursor_theme == .Some("Adwaita")
+        assert cfg.cursor_size == .Some(24)
+        assert cfg.cursor_hide_after_ms == .Some(1500)
+    }
+
+    // Nested cursor object is parsed after top-level fields and overrides them.
+    let nested = artery.config.parse_config_json(
+        r#"{"cursor_theme":"Top","cursor_size":20,"cursor_hide_after_ms":1000,"cursor":{"theme":"Obj","size":32,"hide_after_ms":2000}}"#
+    )
+    assert nested is .Ok(_)
+    if nested is .Ok(cfg) {
+        assert cfg.cursor_theme == .Some("Obj")
+        assert cfg.cursor_size == .Some(32)
+        assert cfg.cursor_hide_after_ms == .Some(2000)
+    }
+
+    let partial = artery.config.parse_config_json(r#"{"cursor":{"size":48}}"#)
+    assert partial is .Ok(_)
+    if partial is .Ok(cfg) {
+        assert cfg.cursor_theme == .None
+        assert cfg.cursor_size == .Some(48)
+        assert cfg.cursor_hide_after_ms == .None
+    }
+
+    // Negative hide delays are rejected (leave default None).
+    let neg_top = artery.config.parse_config_json(r#"{"cursor_hide_after_ms":-10}"#)
+    assert neg_top is .Ok(_)
+    if neg_top is .Ok(cfg) {
+        assert cfg.cursor_hide_after_ms == .None
+    }
+
+    let neg_nested = artery.config.parse_config_json(r#"{"cursor":{"hide_after_ms":-5}}"#)
+    assert neg_nested is .Ok(_)
+    if neg_nested is .Ok(cfg) {
+        assert cfg.cursor_hide_after_ms == .None
+    }
+}
+
+test "config parse_config_json parses render cm_auto_hdr bool int and precedence" {
+    let b = artery.config.parse_config_json(r#"{"render":{"cm_auto_hdr":true}}"#)
+    assert b is .Ok(_)
+    if b is .Ok(cfg) { assert cfg.cm_auto_hdr == .Some(true) }
+
+    let bf = artery.config.parse_config_json(r#"{"render":{"cm_auto_hdr":false}}"#)
+    assert bf is .Ok(_)
+    if bf is .Ok(cfg) { assert cfg.cm_auto_hdr == .Some(false) }
+
+    let one = artery.config.parse_config_json(r#"{"render":{"cm_auto_hdr":1}}"#)
+    assert one is .Ok(_)
+    if one is .Ok(cfg) { assert cfg.cm_auto_hdr == .Some(true) }
+
+    let zero = artery.config.parse_config_json(r#"{"render":{"cm_auto_hdr":0}}"#)
+    assert zero is .Ok(_)
+    if zero is .Ok(cfg) { assert cfg.cm_auto_hdr == .Some(false) }
+
+    let neg = artery.config.parse_config_json(r#"{"render":{"cm_auto_hdr":-2}}"#)
+    assert neg is .Ok(_)
+    if neg is .Ok(cfg) { assert cfg.cm_auto_hdr == .Some(false) }
+
+    let top = artery.config.parse_config_json(r#"{"cm_auto_hdr":true}"#)
+    assert top is .Ok(_)
+    if top is .Ok(cfg) { assert cfg.cm_auto_hdr == .Some(true) }
+
+    // render.cm_auto_hdr overrides top-level when it has a recognized kind.
+    let over = artery.config.parse_config_json(r#"{"cm_auto_hdr":true,"render":{"cm_auto_hdr":false}}"#)
+    assert over is .Ok(_)
+    if over is .Ok(cfg) { assert cfg.cm_auto_hdr == .Some(false) }
+
+    // Unrecognized render.cm_auto_hdr kind leaves the top-level value intact.
+    let bad_kind = artery.config.parse_config_json(r#"{"cm_auto_hdr":true,"render":{"cm_auto_hdr":"loud"}}"#)
+    assert bad_kind is .Ok(_)
+    if bad_kind is .Ok(cfg) { assert cfg.cm_auto_hdr == .Some(true) }
+
+    // Non-object render is ignored.
+    let bad_obj = artery.config.parse_config_json(r#"{"cm_auto_hdr":false,"render":42}"#)
+    assert bad_obj is .Ok(_)
+    if bad_obj is .Ok(cfg) { assert cfg.cm_auto_hdr == .Some(false) }
+}
+
+test "config parse_config_json parses xwayland scale numeric string and auto" {
+    let s_num = artery.config.parse_config_json(r#"{"xwayland":{"scale":2}}"#)
+    assert s_num is .Ok(_)
+    if s_num is .Ok(cfg) {
+        if cfg.xwayland_scale is .Some(v) { assert cfg_test_approx(v, 2.0) } else { assert false }
+        assert !cfg.xwayland_scale_auto
+    }
+
+    let s_str = artery.config.parse_config_json(r#"{"xwayland":{"scale":"2.5"}}"#)
+    assert s_str is .Ok(_)
+    if s_str is .Ok(cfg) {
+        if cfg.xwayland_scale is .Some(v) { assert cfg_test_approx(v, 2.5) } else { assert false }
+        assert !cfg.xwayland_scale_auto
+    }
+
+    let s_ws = artery.config.parse_config_json(r#"{"xwayland":{"scale":" 2.0 "}}"#)
+    assert s_ws is .Ok(_)
+    if s_ws is .Ok(cfg) {
+        if cfg.xwayland_scale is .Some(v) { assert cfg_test_approx(v, 2.0) } else { assert false }
+    }
+
+    let s_auto = artery.config.parse_config_json(r#"{"xwayland":{"scale":"auto"}}"#)
+    assert s_auto is .Ok(_)
+    if s_auto is .Ok(cfg) {
+        assert cfg.xwayland_scale_auto
+        assert cfg.xwayland_scale is .None
+    }
+
+    let s_auto_ws = artery.config.parse_config_json(r#"{"xwayland":{"scale":" auto "}}"#)
+    assert s_auto_ws is .Ok(_)
+    if s_auto_ws is .Ok(cfg) {
+        assert cfg.xwayland_scale_auto
+        assert cfg.xwayland_scale is .None
+    }
+
+    // Fractional positive scales are accepted (valid means finite and > 0).
+    let s_frac = artery.config.parse_config_json(r#"{"xwayland":{"scale":0.5}}"#)
+    assert s_frac is .Ok(_)
+    if s_frac is .Ok(cfg) {
+        if cfg.xwayland_scale is .Some(v) { assert cfg_test_approx(v, 0.5) } else { assert false }
+        assert !cfg.xwayland_scale_auto
+    }
+
+    // Non-positive / unparseable scales are ignored.
+    let s_low = artery.config.parse_config_json(r#"{"xwayland":{"scale":0}}"#)
+    assert s_low is .Ok(_)
+    if s_low is .Ok(cfg) {
+        assert cfg.xwayland_scale is .None
+        assert !cfg.xwayland_scale_auto
+    }
+
+    let s_neg = artery.config.parse_config_json(r#"{"xwayland":{"scale":-1}}"#)
+    assert s_neg is .Ok(_)
+    if s_neg is .Ok(cfg) {
+        assert cfg.xwayland_scale is .None
+        assert !cfg.xwayland_scale_auto
+    }
+
+    let s_bogus = artery.config.parse_config_json(r#"{"xwayland":{"scale":"bogus"}}"#)
+    assert s_bogus is .Ok(_)
+    if s_bogus is .Ok(cfg) {
+        assert cfg.xwayland_scale is .None
+        assert !cfg.xwayland_scale_auto
+    }
+
+    let top = artery.config.parse_config_json(r#"{"xwayland_scale":1.5}"#)
+    assert top is .Ok(_)
+    if top is .Ok(cfg) {
+        if cfg.xwayland_scale is .Some(v) { assert cfg_test_approx(v, 1.5) } else { assert false }
+    }
+
+    // Numeric xwayland.scale wins over top-level xwayland_scale.
+    let over_num = artery.config.parse_config_json(r#"{"xwayland_scale":2.0,"xwayland":{"scale":"2.5"}}"#)
+    assert over_num is .Ok(_)
+    if over_num is .Ok(cfg) {
+        if cfg.xwayland_scale is .Some(v) { assert cfg_test_approx(v, 2.5) } else { assert false }
+        assert !cfg.xwayland_scale_auto
+    }
+
+    // Pending t_7fca115d changes whether 'auto' clears top-level scale; only
+    // assert the invariant that auto mode is selected and any stored scale is
+    // the original top-level 2.0.
+    let over_auto = artery.config.parse_config_json(r#"{"xwayland_scale":2.0,"xwayland":{"scale":"auto"}}"#)
+    assert over_auto is .Ok(_)
+    if over_auto is .Ok(cfg) {
+        assert cfg.xwayland_scale_auto
+        let scale_ok = match cfg.xwayland_scale {
+            .Some(v) => cfg_test_approx(v, 2.0),
+            .None => true,
+        }
+        assert scale_ok
+    }
+
+    let bad_type = artery.config.parse_config_json(r#"{"xwayland":{"scale":[]}}"#)
+    assert bad_type is .Ok(_)
+    if bad_type is .Ok(cfg) {
+        assert cfg.xwayland_scale is .None
+        assert !cfg.xwayland_scale_auto
+    }
+}
+
+test "config parse_config_json parses bar_widgets keyboard and idle bounds" {
+    let bar_on = artery.config.parse_config_json(r#"{"bar_widgets":["clock","mpris","battery"]}"#)
+    assert bar_on is .Ok(_)
+    if bar_on is .Ok(cfg) { assert cfg.bar_has_mpris }
+
+    let bar_off = artery.config.parse_config_json(r#"{"bar_widgets":["clock","battery"]}"#)
+    assert bar_off is .Ok(_)
+    if bar_off is .Ok(cfg) { assert !cfg.bar_has_mpris }
+
+    let bar_mixed = artery.config.parse_config_json(r#"{"bar_widgets":[1,"mpris"]}"#)
+    assert bar_mixed is .Ok(_)
+    if bar_mixed is .Ok(cfg) { assert cfg.bar_has_mpris }
+
+    let bar_case = artery.config.parse_config_json(r#"{"bar_widgets":["MPRIS"]}"#)
+    assert bar_case is .Ok(_)
+    if bar_case is .Ok(cfg) { assert !cfg.bar_has_mpris }
+
+    let bar_empty = artery.config.parse_config_json(r#"{"bar_widgets":[]}"#)
+    assert bar_empty is .Ok(_)
+    if bar_empty is .Ok(cfg) { assert !cfg.bar_has_mpris }
+
+    // Non-array bar_widgets must not trap.
+    let bar_scalar = artery.config.parse_config_json(r#"{"bar_widgets":"mpris"}"#)
+    assert bar_scalar is .Ok(_)
+
+    let kb_full = artery.config.parse_config_json(
+        r#"{"keyboard":{"layout":"us","variant":"intl","options":"caps:escape","rules":"evdev","model":"pc105","repeat_rate":35,"repeat_delay":250,"numlock_by_default":true}}"#
+    )
+    assert kb_full is .Ok(_)
+    if kb_full is .Ok(cfg) {
+        assert cfg.keyboard.layout == .Some("us")
+        assert cfg.keyboard.variant == .Some("intl")
+        assert cfg.keyboard.options == .Some("caps:escape")
+        assert cfg.keyboard.rules == .Some("evdev")
+        assert cfg.keyboard.model == .Some("pc105")
+        assert cfg.keyboard.repeat_rate == .Some(35)
+        assert cfg.keyboard.repeat_delay == .Some(250)
+        assert cfg.keyboard.numlock_by_default == .Some(true)
+    }
+
+    let kb_partial = artery.config.parse_config_json(r#"{"keyboard":{"layout":"de"}}"#)
+    assert kb_partial is .Ok(_)
+    if kb_partial is .Ok(cfg) {
+        assert cfg.keyboard.layout == .Some("de")
+        assert cfg.keyboard.variant == .None
+        assert cfg.keyboard.repeat_rate == .None
+        assert cfg.keyboard.numlock_by_default == .None
+    }
+
+    // Wrong field type inside keyboard object falls back to defaults.
+    let kb_bad = artery.config.parse_config_json(r#"{"keyboard":{"layout":123}}"#)
+    assert kb_bad is .Ok(_)
+    if kb_bad is .Ok(cfg) {
+        assert cfg.keyboard.layout == .None
+    }
+
+    let idle_full = artery.config.parse_config_json(
+        r#"{"idle":{"blank_after":120,"lock_after":300,"lock_delay":10,"lock_command":"loginctl lock-session","dim_after":60,"dim_floor":0.25}}"#
+    )
+    assert idle_full is .Ok(_)
+    if idle_full is .Ok(cfg) {
+        assert cfg.idle.blank_after == .Some(120)
+        assert cfg.idle.lock_after == .Some(300)
+        assert cfg.idle.lock_delay == .Some(10)
+        assert cfg.idle.lock_command == .Some("loginctl lock-session")
+        assert cfg.idle.dim_after == .Some(60)
+        if cfg.idle.dim_floor is .Some(df) { assert cfg_test_approx(df, 0.25) } else { assert false }
+    }
+
+    // dim_floor bounds [0.0, 1.0]; inclusive endpoints accepted.
+    let d0 = artery.config.parse_config_json(r#"{"idle":{"dim_floor":0.0}}"#)
+    assert d0 is .Ok(_)
+    if d0 is .Ok(cfg) { assert cfg.idle.dim_floor == .Some(0.0) }
+
+    let d1 = artery.config.parse_config_json(r#"{"idle":{"dim_floor":1.0}}"#)
+    assert d1 is .Ok(_)
+    if d1 is .Ok(cfg) { assert cfg.idle.dim_floor == .Some(1.0) }
+
+    let dmid = artery.config.parse_config_json(r#"{"idle":{"dim_floor":0.5}}"#)
+    assert dmid is .Ok(_)
+    if dmid is .Ok(cfg) {
+        if cfg.idle.dim_floor is .Some(df) { assert cfg_test_approx(df, 0.5) } else { assert false }
+    }
+
+    let dneg = artery.config.parse_config_json(r#"{"idle":{"dim_floor":-0.01}}"#)
+    assert dneg is .Ok(_)
+    if dneg is .Ok(cfg) { assert cfg.idle.dim_floor == .None }
+
+    let dhigh = artery.config.parse_config_json(r#"{"idle":{"dim_floor":1.01}}"#)
+    assert dhigh is .Ok(_)
+    if dhigh is .Ok(cfg) { assert cfg.idle.dim_floor == .None }
+}
+
+test "config parse_config_json parses motion duration alias and bezier arity" {
+    let full = artery.config.parse_config_json(
+        r#"{"motion":{"enabled":true,"duration":180.0,"style":"spring","bezier":[0.1,0.2,0.3,0.4],"spring_mass":1.5,"spring_stiffness":200.0,"spring_damping":20.0,"fade_dim_ms":100.0,"fade_popups_ms":50.0}}"#
+    )
+    assert full is .Ok(_)
+    if full is .Ok(cfg) {
+        assert cfg.motion.enabled == .Some(true)
+        if cfg.motion.duration_ms is .Some(v) { assert cfg_test_approx(v, 180.0) } else { assert false }
+        assert cfg.motion.style == .Some("spring")
+        let bez = match cfg.motion.bezier {
+            .Some(b) => cfg_test_approx(b[0], 0.1) && cfg_test_approx(b[1], 0.2) && cfg_test_approx(b[2], 0.3) && cfg_test_approx(b[3], 0.4),
+            .None => false,
+        }
+        assert bez
+        if cfg.motion.spring_mass is .Some(v) { assert cfg_test_approx(v, 1.5) } else { assert false }
+        if cfg.motion.spring_stiffness is .Some(v) { assert cfg_test_approx(v, 200.0) } else { assert false }
+        if cfg.motion.spring_damping is .Some(v) { assert cfg_test_approx(v, 20.0) } else { assert false }
+        if cfg.motion.fade_dim_ms is .Some(v) { assert cfg_test_approx(v, 100.0) } else { assert false }
+        if cfg.motion.fade_popups_ms is .Some(v) { assert cfg_test_approx(v, 50.0) } else { assert false }
+    }
+
+    let long_name = artery.config.parse_config_json(r#"{"motion":{"duration_ms":250.0,"enabled":false}}"#)
+    assert long_name is .Ok(_)
+    if long_name is .Ok(cfg) {
+        assert cfg.motion.enabled == .Some(false)
+        if cfg.motion.duration_ms is .Some(v) { assert cfg_test_approx(v, 250.0) } else { assert false }
+    }
+
+    // Bezier arrays not of length 4 are dropped without rejecting the config.
+    let b3 = artery.config.parse_config_json(r#"{"motion":{"duration":100.0,"bezier":[0.1,0.2,0.3]}}"#)
+    assert b3 is .Ok(_)
+    if b3 is .Ok(cfg) {
+        assert cfg.motion.bezier == .None
+        if cfg.motion.duration_ms is .Some(v) { assert cfg_test_approx(v, 100.0) } else { assert false }
+    }
+
+    let b5 = artery.config.parse_config_json(r#"{"motion":{"bezier":[0.1,0.2,0.3,0.4,0.5]}}"#)
+    assert b5 is .Ok(_)
+    if b5 is .Ok(cfg) { assert cfg.motion.bezier == .None }
+
+    let b0 = artery.config.parse_config_json(r#"{"motion":{"bezier":[]}}"#)
+    assert b0 is .Ok(_)
+    if b0 is .Ok(cfg) { assert cfg.motion.bezier == .None }
+
+    let none = artery.config.parse_config_json("{}")
+    assert none is .Ok(_)
+    if none is .Ok(cfg) {
+        assert cfg.motion.enabled == .None
+        assert cfg.motion.duration_ms == .None
+        assert cfg.motion.bezier == .None
+    }
+}
+
+test "config parse_config_json parses opacity with defaults" {
+    let full = artery.config.parse_config_json(r#"{"opacity":{"active":0.9,"inactive":0.5,"fullscreen":0.75}}"#)
+    assert full is .Ok(_)
+    if full is .Ok(cfg) {
+        assert cfg_test_approx(cfg.opacity.active, 0.9)
+        assert cfg_test_approx(cfg.opacity.inactive, 0.5)
+        assert cfg_test_approx(cfg.opacity.fullscreen, 0.75)
+    }
+
+    let partial = artery.config.parse_config_json(r#"{"opacity":{"inactive":0.4}}"#)
+    assert partial is .Ok(_)
+    if partial is .Ok(cfg) {
+        assert cfg_test_approx(cfg.opacity.active, 1.0)
+        assert cfg_test_approx(cfg.opacity.inactive, 0.4)
+        assert cfg_test_approx(cfg.opacity.fullscreen, 1.0)
+    }
+
+    let defaults = artery.config.parse_config_json("{}")
+    assert defaults is .Ok(_)
+    if defaults is .Ok(cfg) {
+        assert cfg_test_approx(cfg.opacity.active, 1.0)
+        assert cfg_test_approx(cfg.opacity.inactive, 1.0)
+        assert cfg_test_approx(cfg.opacity.fullscreen, 1.0)
+    }
+
+    let bad = artery.config.parse_config_json(r#"{"opacity":[]}"#)
+    assert bad is .Ok(_)
+    if bad is .Ok(cfg) {
+        assert cfg_test_approx(cfg.opacity.active, 1.0)
+    }
+}
+
+test "config parse_config_json parses outputs hdr vrr and adaptive_sync" {
+    let parsed = artery.config.parse_config_json(
+        r#"{"outputs":{"DP-1":{"hdr":true,"vrr":"fullscreen"},"HDMI-1":{"hdr":false,"vrr":true},"eDP-1":{"adaptive_sync":true},"DP-2":{"adaptive_sync":false},"DP-3":{"vrr":"off","adaptive_sync":true},"DP-4":{"hdr":"yes"}}}"#
+    )
+    assert parsed is .Ok(_)
+    if parsed is .Ok(cfg) {
+        assert cfg.output_hdr.lookup("DP-1") == .Some(true)
+        assert cfg.output_vrr.lookup("DP-1") == .Some("fullscreen")
+        assert cfg.output_hdr.lookup("HDMI-1") == .Some(false)
+        assert cfg.output_vrr.lookup("HDMI-1") == .Some("always")
+        assert cfg.output_hdr.lookup("eDP-1") == .None
+        assert cfg.output_vrr.lookup("eDP-1") == .Some("always")
+        assert cfg.output_vrr.lookup("DP-2") == .Some("off")
+        assert cfg.output_vrr.lookup("DP-3") == .Some("off")
+        assert cfg.output_hdr.lookup("DP-4") == .None
+        assert cfg.output_vrr.lookup("DP-4") == .None
+    }
+
+    // Invalid vrr string must not trap; hdr is still applied. Whether the
+    // invalid string is stored is pending t_7fca115d, so do not assert it.
+    let invalid = artery.config.parse_config_json(r#"{"outputs":{"DP-1":{"hdr":true,"vrr":"bogus"}}}"#)
+    assert invalid is .Ok(_)
+    if invalid is .Ok(cfg) {
+        assert cfg.output_hdr.lookup("DP-1") == .Some(true)
+    }
+
+    // Non-string/number vrr kind is ignored entirely.
+    let wrong_kind = artery.config.parse_config_json(r#"{"outputs":{"DP-1":{"vrr":[]}}}"#)
+    assert wrong_kind is .Ok(_)
+    if wrong_kind is .Ok(cfg) {
+        assert cfg.output_vrr.lookup("DP-1") == .None
+    }
+
+    let not_obj = artery.config.parse_config_json(r#"{"outputs":[]}"#)
+    assert not_obj is .Ok(_)
+    if not_obj is .Ok(cfg) {
+        assert cfg.output_hdr.len() == 0
+        assert cfg.output_vrr.len() == 0
+    }
+}
+
+test "config parse_config_json parses binds wallpaper_extensions and env filtering" {
+    let binds = artery.config.parse_config_json(r#"{"binds_override":{"Mod4+Return":"exec foot","Mod4+Q":"killactive"}}"#)
+    assert binds is .Ok(_)
+    if binds is .Ok(cfg) {
+        assert cfg.binds.len() == 2
+        assert cfg_kv_has(cfg.binds, "Mod4+Return", "exec foot")
+        assert cfg_kv_has(cfg.binds, "Mod4+Q", "killactive")
+    }
+
+    let binds_bad_val = artery.config.parse_config_json(r#"{"binds_override":{"Mod4+A":"exec a","Mod4+B":42}}"#)
+    assert binds_bad_val is .Ok(_)
+    if binds_bad_val is .Ok(cfg) {
+        assert cfg.binds.len() == 1
+        assert cfg_kv_has(cfg.binds, "Mod4+A", "exec a")
+        assert !cfg_kv_has_key(cfg.binds, "Mod4+B")
+    }
+
+    // Duplicate keys remain safe; exact dedup behavior is pending t_1d236923.
+    let binds_dup = artery.config.parse_config_json(r#"{"binds_override":{"Mod4+D":"one","Mod4+D":"two"}}"#)
+    assert binds_dup is .Ok(_)
+    if binds_dup is .Ok(cfg) {
+        assert cfg.binds.len() >= 1 && cfg.binds.len() <= 2
+        for i in 0..cfg.binds.len() {
+            assert cfg.binds[i].0 == "Mod4+D"
+            assert cfg.binds[i].1 == "one" || cfg.binds[i].1 == "two"
+        }
+    }
+
+    let binds_weird = artery.config.parse_config_json(r#"{"binds_override":{"":"exec empty","Mod4+E":"","Mod4+F":"exec f"}}"#)
+    assert binds_weird is .Ok(_)
+    if binds_weird is .Ok(cfg) {
+        assert cfg_kv_has(cfg.binds, "Mod4+F", "exec f")
+    }
+
+    let binds_not_obj = artery.config.parse_config_json(r#"{"binds_override":["a"]}"#)
+    assert binds_not_obj is .Ok(_)
+    if binds_not_obj is .Ok(cfg) { assert cfg.binds.len() == 0 }
+
+    let wp = artery.config.parse_config_json(
+        r#"{"wallpaper_extensions":{"oled-snake":"wallpapers/oled-snake.js","clock":"wallpapers/clock.js"}}"#
+    )
+    assert wp is .Ok(_)
+    if wp is .Ok(cfg) {
+        assert cfg.wallpaper_extensions.len() == 2
+        assert cfg_kv_has(cfg.wallpaper_extensions, "oled-snake", "wallpapers/oled-snake.js")
+        assert cfg_kv_has(cfg.wallpaper_extensions, "clock", "wallpapers/clock.js")
+    }
+
+    let wp_bad = artery.config.parse_config_json(
+        r#"{"wallpaper_extensions":{"clean":"wallpapers/clean.js","num":7}}"#
+    )
+    assert wp_bad is .Ok(_)
+    if wp_bad is .Ok(cfg) {
+        assert cfg.wallpaper_extensions.len() == 1
+        assert cfg_kv_has(cfg.wallpaper_extensions, "clean", "wallpapers/clean.js")
+        assert !cfg_kv_has_key(cfg.wallpaper_extensions, "num")
+    }
+
+    let wp_weird = artery.config.parse_config_json(
+        r#"{"wallpaper_extensions":{"":"x.js","empty":"","ok":"wallpapers/ok.js"}}"#
+    )
+    assert wp_weird is .Ok(_)
+    if wp_weird is .Ok(cfg) {
+        assert cfg_kv_has(cfg.wallpaper_extensions, "ok", "wallpapers/ok.js")
+    }
+
+    let wp_not_obj = artery.config.parse_config_json(r#"{"wallpaper_extensions":true}"#)
+    assert wp_not_obj is .Ok(_)
+    if wp_not_obj is .Ok(cfg) { assert cfg.wallpaper_extensions.len() == 0 }
+
+    // ConfigFile.env parsing is pending t_7fca115d. Assert only invariants that
+    // hold both before (empty map) and after (filtered map) it lands.
+    let env_absent = artery.config.parse_config_json("{}")
+    assert env_absent is .Ok(_)
+    if env_absent is .Ok(cfg) { assert cfg.env.len() == 0 }
+
+    let env_mixed = artery.config.parse_config_json(
+        r#"{"env":{"FOO":"bar","":"x","A=B":"y","N":1,"OK_2":"two"}}"#
+    )
+    assert env_mixed is .Ok(_)
+    if env_mixed is .Ok(cfg) {
+        assert cfg.env.len() <= 2
+        assert !cfg.env.contains("")
+        assert !cfg.env.contains("A=B")
+        assert !cfg.env.contains("N")
+        if cfg.env.lookup("FOO") is .Some(v) { assert v == "bar" }
+        if cfg.env.lookup("OK_2") is .Some(v) { assert v == "two" }
+    }
+
+    let env_nul_key = artery.config.parse_config_json(r#"{"env":{"A\u0000B":"v"}}"#)
+    assert env_nul_key is .Ok(_)
+    if env_nul_key is .Ok(cfg) {
+        assert !cfg.env.contains("A\u{0}B")
+        assert cfg.env.len() <= 1
+    }
+
+    let unknown = artery.config.parse_config_json(r#"{"future_unknown":{"nested":[1,2,3]},"layout":"us"}"#)
+    assert unknown is .Ok(_)
+    if unknown is .Ok(cfg) { assert cfg.layout == .Some("us") }
+}
+
+test "config parse_config_json refuses oversized payloads" {
+    let big = cfg_build_oversized(10_500)
+    assert big.len() > artery.config.MAX_CONFIG_VALUE_BYTES
+    let res = artery.config.parse_config_json(big)
+    assert res is .Err(_)
+    if res is .Err(e) {
+        assert e.contains("exceeds maximum size")
+    }
+
+    // Far over the limit but still only a single huge string value.
+    let bigger = cfg_build_oversized(11_000)
+    assert bigger.len() > artery.config.MAX_CONFIG_VALUE_BYTES
+    let res2 = artery.config.parse_config_json(bigger)
+    assert res2 is .Err(_)
+}
+
+test "config parse_config_json survives adversarial and fuzz payloads" {
+    // Truncated / malformed JSON of all shapes.
+    let truncated: Vec<str> = [
+        "",
+        "{",
+        "{\"layout\":",
+        "{\"gaps\":{\"inner\":",
+        "{\"outputs\":{\"DP-1\":{\"hdr\":",
+        "[1,2",
+        "\"unterminated",
+        "{\"a\":1",
+        "not json at all",
+    ]
+    for i in 0..truncated.len() {
+        cfg_parse_no_crash(truncated[i])
+    }
+
+    // Non-object roots (pending t_8ee4562c may reject; must never trap).
+    let roots: Vec<str> = ["[]", "null", "123", "\"str\"", "true", "[{\"layout\":\"us\"}]", "{} trailing"]
+    for i in 0..roots.len() {
+        cfg_parse_no_crash(roots[i])
+    }
+
+    // Deeply nested arrays/objects beyond MAX_CONFIG_VALUE_DEPTH.
+    cfg_parse_no_crash(cfg_build_deep_array(artery.config.MAX_CONFIG_VALUE_DEPTH + 1))
+    cfg_parse_no_crash(cfg_build_deep_array(80))
+    cfg_parse_no_crash(cfg_build_deep_object(artery.config.MAX_CONFIG_VALUE_DEPTH + 1))
+    cfg_parse_no_crash(cfg_build_deep_object(80))
+
+    // Mismatched field types across every nested section.
+    cfg_parse_no_crash(
+        r#"{"layout":42,"terminal":[],"gaps":"nope","border":{"width":"wide","radius":true,"smart":1},"cursor":[],"keyboard":{"layout":9,"repeat_rate":"fast"},"idle":{"blank_after":-1,"dim_floor":"low"},"motion":{"bezier":"none","duration":"slow"},"opacity":{"active":"high"},"outputs":[],"binds_override":7,"wallpaper_extensions":true,"bar_widgets":{},"xwayland":{"scale":[]},"render":{"cm_auto_hdr":{}},"env":[]}"#
+    )
+    cfg_parse_no_crash(r#"{"gaps":{"inner":{"deep":1},"outer":[1,2]},"border":null,"cursor":null}"#)
+
+    // Duplicate keys: whichever value wins, it must be one of the inputs.
+    let dup = artery.config.parse_config_json(r#"{"layout":"us","layout":"de","gaps":{"inner":5,"inner":9}}"#)
+    assert dup is .Ok(_)
+    if dup is .Ok(cfg) {
+        assert cfg.layout == .Some("us") || cfg.layout == .Some("de")
+        assert cfg.gaps_inner == 5 || cfg.gaps_inner == 9
+    }
+
+    // Empty keys and empty values must not trap.
+    cfg_parse_no_crash(r#"{"":"empty","gaps":{"":"x","inner":4},"outputs":{"":{"hdr":true}},"binds_override":{"":"x"}}"#)
+    let empty_key = artery.config.parse_config_json(r#"{"gaps":{"":"x","inner":4}}"#)
+    assert empty_key is .Ok(_)
+    if empty_key is .Ok(cfg) { assert cfg.gaps_inner == 4 }
+
+    // Embedded NUL escapes and multibyte UTF-8 in values.
+    let utf8_nul = artery.config.parse_config_json(
+        r#"{"layout":"us\u0000evil","terminal":"foot 😀","cursor_theme":"Déjà 中文","gaps":{"inner":3}}"#
+    )
+    assert utf8_nul is .Ok(_)
+    if utf8_nul is .Ok(cfg) { assert cfg.gaps_inner == 3 }
+
+    // Unescaped control bytes inside a string (invalid JSON) must not trap.
+    cfg_parse_no_crash("{\"layout\":\"line1\nline2\"}")
+    cfg_parse_no_crash("{\"layout\":\"tab\there\"}")
+}
+
+test "config default_config_path follows XDG/HOME and artery/viewport ordering" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = create_runtime_dir("cfgpath")
+        let .Ok(rt) = dir else { assert false; return }
+        let root = rt.path
+
+        let xdg_both = std.path.join(root, "xdg_both")
+        let xdg_both_artery_dir = std.path.join(xdg_both, "artery")
+        let xdg_both_viewport_dir = std.path.join(xdg_both, "viewport")
+        assert cfg_make_dirs(xdg_both_artery_dir)
+        assert cfg_make_dirs(xdg_both_viewport_dir)
+        let xdg_both_artery = std.path.join(xdg_both_artery_dir, "config.json")
+        let xdg_both_viewport = std.path.join(xdg_both_viewport_dir, "config.json")
+        assert cfg_write_text(xdg_both_artery, r#"{"layout":"us"}"#)
+        assert cfg_write_text(xdg_both_viewport, r#"{"layout":"de"}"#)
+
+        let xdg_vp = std.path.join(root, "xdg_vp")
+        let xdg_vp_dir = std.path.join(xdg_vp, "viewport")
+        assert cfg_make_dirs(xdg_vp_dir)
+        let xdg_vp_cfg = std.path.join(xdg_vp_dir, "config.json")
+        assert cfg_write_text(xdg_vp_cfg, r#"{"layout":"fr"}"#)
+
+        let xdg_empty = std.path.join(root, "xdg_empty")
+        assert cfg_make_dirs(xdg_empty)
+
+        let home_both = std.path.join(root, "home_both")
+        let home_both_cfg = std.path.join(home_both, ".config")
+        let home_both_artery_dir = std.path.join(home_both_cfg, "artery")
+        let home_both_viewport_dir = std.path.join(home_both_cfg, "viewport")
+        assert cfg_make_dirs(home_both_artery_dir)
+        assert cfg_make_dirs(home_both_viewport_dir)
+        let home_both_artery = std.path.join(home_both_artery_dir, "config.json")
+        let home_both_viewport = std.path.join(home_both_viewport_dir, "config.json")
+        assert cfg_write_text(home_both_artery, r#"{"layout":"es"}"#)
+        assert cfg_write_text(home_both_viewport, r#"{"layout":"it"}"#)
+
+        let home_vp = std.path.join(root, "home_vp")
+        let home_vp_cfg = std.path.join(home_vp, ".config")
+        let home_vp_dir = std.path.join(home_vp_cfg, "viewport")
+        assert cfg_make_dirs(home_vp_dir)
+        let home_vp_cfg_file = std.path.join(home_vp_dir, "config.json")
+        assert cfg_write_text(home_vp_cfg_file, r#"{"layout":"jp"}"#)
+
+        // XDG_CONFIG_HOME set, both candidates exist -> artery wins.
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg_both)
+        std.sys.Env.Test.set("HOME", home_both)
+        let p1 = artery.config.default_config_path()
+        match p1 {
+            .Some(p) => assert p == xdg_both_artery,
+            .None => assert false,
+        }
+
+        // XDG_CONFIG_HOME set, only viewport exists -> viewport fallback.
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg_vp)
+        let p2 = artery.config.default_config_path()
+        match p2 {
+            .Some(p) => assert p == xdg_vp_cfg,
+            .None => assert false,
+        }
+
+        // XDG_CONFIG_HOME set, neither exists -> default artery path.
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg_empty)
+        let expected_artery = std.path.join(std.path.join(xdg_empty, "artery"), "config.json")
+        let p3 = artery.config.default_config_path()
+        match p3 {
+            .Some(p) => assert p == expected_artery,
+            .None => assert false,
+        }
+
+        // Empty XDG_CONFIG_HOME falls back to HOME; artery preferred.
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        std.sys.Env.Test.set("HOME", home_both)
+        let p4 = artery.config.default_config_path()
+        match p4 {
+            .Some(p) => assert p == home_both_artery,
+            .None => assert false,
+        }
+
+        // HOME fallback picks viewport when only viewport config exists.
+        std.sys.Env.Test.set("HOME", home_vp)
+        let p5 = artery.config.default_config_path()
+        match p5 {
+            .Some(p) => assert p == home_vp_cfg_file,
+            .None => assert false,
+        }
+
+        // Unset XDG_CONFIG_HOME behaves the same as empty.
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        let p6 = artery.config.default_config_path()
+        match p6 {
+            .Some(p) => assert p == home_vp_cfg_file,
+            .None => assert false,
+        }
+
+        // Both unset -> no config path.
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.unset("HOME")
+        let p7 = artery.config.default_config_path()
+        assert p7 is .None
+
+        // Empty HOME with unset XDG -> None.
+        std.sys.Env.Test.set("HOME", "")
+        let p8 = artery.config.default_config_path()
+        assert p8 is .None
+
+        cleanup_socket(xdg_both_artery)
+        cleanup_socket(xdg_both_viewport)
+        cleanup_socket(xdg_vp_cfg)
+        cleanup_socket(home_both_artery)
+        cleanup_socket(home_both_viewport)
+        cleanup_socket(home_vp_cfg_file)
+    }
+}
+
+test "config load_config_file handles missing valid overlay and malformed UTF-8" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let dir = create_runtime_dir("loadcfg")
+        let .Ok(rt) = dir else { assert false; return }
+        let root = rt.path
+
+        // Missing file -> Ok(None).
+        let missing = std.path.join(root, "missing.json")
+        let miss = artery.config.load_config_file(missing)
+        assert miss is .Ok(_)
+        if miss is .Ok(opt) { assert opt is .None }
+
+        // Valid file -> Ok(Some(cfg)).
+        let cfg_path = std.path.join(root, "config.json")
+        assert cfg_write_text(cfg_path, r#"{"layout":"us","wallpaper_mode":"center","gaps":{"inner":4}}"#)
+        let loaded = artery.config.load_config_file(cfg_path)
+        assert loaded is .Ok(_)
+        if loaded is .Ok(opt) {
+            if opt is .Some(cfg) {
+                assert cfg.layout == .Some("us")
+                assert cfg.wallpaper_mode == .Some("center")
+                assert cfg.gaps_inner == 4
+            } else {
+                assert false
+            }
+        }
+
+        // Sibling settings.json overlay is applied.
+        let settings_path = std.path.join(root, "settings.json")
+        assert cfg_write_text(settings_path, r#"{"layout":"de","wallpaper_mode":"fit"}"#)
+        let overlaid = artery.config.load_config_file(cfg_path)
+        assert overlaid is .Ok(_)
+        if overlaid is .Ok(opt) {
+            if opt is .Some(cfg) {
+                assert cfg.layout == .Some("de")
+                assert cfg.wallpaper_mode == .Some("fit")
+                assert cfg.gaps_inner == 4
+            } else {
+                assert false
+            }
+        }
+
+        // Malformed UTF-8 -> Err.
+        let bad_utf8 = std.path.join(root, "bad_utf8.json")
+        let raw = std.bytes.Bytes.new()
+        raw.push_byte(0xFFu8)
+        raw.push_byte(0xFEu8)
+        raw.push_byte(0x00u8)
+        assert cfg_write_bytes(bad_utf8, raw.view_of())
+        let utf8_res = artery.config.load_config_file(bad_utf8)
+        assert utf8_res is .Err(_)
+        if utf8_res is .Err(e) {
+            assert e.contains("not valid UTF-8")
+        }
+
+        // Malformed JSON must not trap. Rejection is pending t_8ee4562c, so do
+        // not assert Ok vs Err yet.
+        let bad_json = std.path.join(root, "bad_json.json")
+        assert cfg_write_text(bad_json, "{broken")
+        let json_res = artery.config.load_config_file(bad_json)
+        assert json_res is .Ok(_) || json_res is .Err(_)
+
+        cleanup_socket(cfg_path)
+        cleanup_socket(settings_path)
+        cleanup_socket(bad_utf8)
+        cleanup_socket(bad_json)
+    }
+}
+
+test "config ConfigWatcher rejects nonexistent and NUL paths and handles close" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let dir = create_runtime_dir("watchfail")
+        let .Ok(rt) = dir else { assert false; return }
+        let root = rt.path
+        let cfg_file = std.path.join(root, "config.json")
+        assert cfg_write_text(cfg_file, r#"{"layout":"us"}"#)
+
+        let w = artery.config.ConfigWatcher.new()
+        assert w.inotify_fd < 0
+        assert w.watch_fd < 0
+        assert w.path is .None
+
+        // Polling before watch never reports changes.
+        assert !w.poll_changed()
+
+        // Missing path fails cleanly on a fresh watcher.
+        let missing = std.path.join(root, "does-not-exist.json")
+        assert !w.watch(missing)
+        assert w.watch_fd < 0
+        assert w.path is .None
+        assert !w.poll_changed()
+        w.close()
+        assert w.inotify_fd < 0
+        assert w.watch_fd < 0
+
+        // Double close is safe.
+        w.close()
+        assert w.inotify_fd < 0
+        assert w.watch_fd < 0
+
+        // Interior NUL byte path fails cleanly.
+        let w2 = artery.config.ConfigWatcher.new()
+        let nul_path = cfg_with_nul(cfg_file)
+        assert !w2.watch(nul_path)
+        assert w2.watch_fd < 0
+        assert w2.path is .None
+        assert !w2.poll_changed()
+        w2.close()
+        assert w2.inotify_fd < 0
+        assert w2.watch_fd < 0
+
+        cleanup_socket(cfg_file)
+    }
+}
+
+test "config ConfigWatcher watch poll_changed rewatch and close lifecycle" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let dir = create_runtime_dir("watchok")
+        let .Ok(rt) = dir else { assert false; return }
+        let root = rt.path
+        let cfg_one = std.path.join(root, "config.json")
+        let cfg_two = std.path.join(root, "other.json")
+        assert cfg_write_text(cfg_one, r#"{"layout":"us"}"#)
+        assert cfg_write_text(cfg_two, r#"{"layout":"de"}"#)
+
+        let w = artery.config.ConfigWatcher.new()
+        assert w.watch(cfg_one)
+        assert w.inotify_fd >= 0
+        assert w.watch_fd >= 0
+        match w.path {
+            .Some(p) => assert p == cfg_one,
+            .None => assert false,
+        }
+
+        // No pending event immediately after establishing the watch.
+        assert !w.poll_changed()
+
+        // Rewriting the watched file generates an inotify event.
+        assert cfg_write_text(cfg_one, r#"{"layout":"fr"}"#)
+        assert w.poll_changed()
+        assert !w.poll_changed()
+
+        // Re-watching replaces the old watch and updates path.
+        assert w.watch(cfg_two)
+        assert w.watch_fd >= 0
+        match w.path {
+            .Some(p) => assert p == cfg_two,
+            .None => assert false,
+        }
+        assert cfg_write_text(cfg_two, r#"{"layout":"es"}"#)
+        assert w.poll_changed()
+
+        w.close()
+        assert w.inotify_fd < 0
+        assert w.watch_fd < 0
+
+        cleanup_socket(cfg_one)
+        cleanup_socket(cfg_two)
+    }
+}
