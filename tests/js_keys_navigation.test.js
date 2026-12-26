@@ -208,11 +208,14 @@ test('normalizeChord orders modifiers, aliases Super/Mod4/Meta, dedups and keeps
   assert.equal(ctx.normalizeChord('Shift+Ctrl+Tab'), 'Ctrl+Shift+Tab');
   assert.equal(ctx.normalizeChord('alt + shift + ctrl + super + x'), 'Mod4+Ctrl+Shift+Alt+x');
   assert.equal(ctx.normalizeChord('alt + shift + ctrl + super + X'), 'Mod4+Ctrl+Shift+Alt+X');
-  for (const alias of ['Super', 'super', 'Mod4', 'mod4', 'Command', 'Win']) {
+  for (const alias of ['Super', 'super', 'Mod4', 'mod4', 'Command', 'Win', 'Meta', 'meta']) {
     assert.equal(ctx.normalizeChord(`${alias}+d`), 'Mod4+d', alias);
   }
-  /* Browser Meta spelling folds to Mod4 on live events (metaKey flag). */
+  /* Browser Meta spelling folds to Mod4 in strings and on live events. */
+  assert.equal(ctx.normalizeChord('Meta+d'), 'Mod4+d');
+  assert.equal(ctx.chordsEqual('Meta+d', 'Super+d'), true);
   assert.equal(ctx.normalizeChord({ metaKey: true, key: 'd' }), 'Mod4+d');
+  assert.equal(ctx.chordsEqual({ metaKey: true, key: 'd' }, 'Meta+d'), true);
   assert.equal(ctx.chordsEqual({ metaKey: true, key: 'd' }, 'Mod4+d'), true);
   assert.equal(ctx.normalizeChord('Ctrl+Control+ctrl+a'), 'Ctrl+a');
   assert.equal(ctx.normalizeChord('Control+Escape'), 'Ctrl+Escape');
@@ -497,17 +500,31 @@ test('keyNavTabField wraps forward and backward and skips non-tabbable controls'
   press(join, 'Tab', { shiftKey: true });
   assert.equal(doc.activeElement, input);
 
-  /* With an explicit opts.focus that is also a tabbable, Tab still traps focus
-     inside the dialog (preventDefault) and focuses a tabbable control. */
+  /* With opts.focus on the first tabbable, activeElement still decides the
+     current stop: Tab wraps forward and backward from both input and button. */
   const bound = new El('div', doc);
   doc.body.append(bound);
   const bInput = new El('input', doc);
   const bBtn = new El('button', doc);
   bound.append(bInput, bBtn);
   ctx.bindKeyNav('bound', bound, { field: true, focus: bInput });
-  const bEv = press(bInput, 'Tab');
-  assert.equal(bEv.defaultPrevented, true);
-  assert.ok(doc.activeElement === bInput || doc.activeElement === bBtn);
+
+  bInput.focus();
+  assert.equal(press(bInput, 'Tab').defaultPrevented, true);
+  assert.equal(doc.activeElement, bBtn);
+  press(bBtn, 'Tab');
+  assert.equal(doc.activeElement, bInput);
+  assert.equal(press(bInput, 'Tab', { shiftKey: true }).defaultPrevented, true);
+  assert.equal(doc.activeElement, bBtn);
+  press(bBtn, 'Tab', { shiftKey: true });
+  assert.equal(doc.activeElement, bInput);
+
+  /* When activeElement is not a tabbable, fall back to opts.focus's index. */
+  bInput._focused = false;
+  bBtn._focused = false;
+  doc.activeElement = root; // outside `bound`'s tabbables and not _focused
+  press(bound, 'Tab');
+  assert.equal(doc.activeElement, bBtn);
 
   /* Only one tabbable (launcher's lone input): Tab stays in the dialog on input. */
   const soloRoot = new El('div', doc);

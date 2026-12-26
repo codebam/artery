@@ -68,7 +68,7 @@ const KEY_CHORD_MODIFIERS = [
 ];
 const KEY_CHORD_MODIFIER_NAMES = new Map([
   ...KEY_CHORD_MODIFIERS.map(([flag, name]) => [name.toLowerCase(), name]),
-  ['mod4', 'Mod4'], ['super', 'Mod4'], ['command', 'Mod4'], ['win', 'Mod4'],
+  ['mod4', 'Mod4'], ['meta', 'Mod4'], ['super', 'Mod4'], ['command', 'Mod4'], ['win', 'Mod4'],
   ['control', 'Ctrl'],
 ]);
 
@@ -464,8 +464,8 @@ function keyNavTabField(state, backwards) {
   walk(root);
   if (tabbables.length === 0) return;
   const active = typeof document !== 'undefined' ? document.activeElement : null;
-  let i = tabbables.findIndex((el) => el === active || el._focused
-    || el === state.on?.focus);
+  let i = tabbables.findIndex((el) => el === active || el._focused);
+  if (i === -1) i = tabbables.indexOf(state.on?.focus);
   if (i === -1) i = backwards ? 0 : -1;
   const next = tabbables[
     (i + (backwards ? -1 : 1) + tabbables.length) % tabbables.length];
