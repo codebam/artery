@@ -220,12 +220,6 @@ priv struct BindJson {
     pub action: str
 }
 
-@derive(Copy, std.Json)
-priv struct SettingsPatchJson {
-    pub gaps: GapsJson
-    pub border: BorderJson
-}
-
 @derive(std.Json)
 priv struct ConfigSavedMsg {
     @std.Json(rename: "type")
@@ -255,7 +249,8 @@ priv fn compact_json_single_line(s: str) -> str {
     let b = std.bytes.Bytes.new()
     let in_str = false
     let esc = false
-    for i in 0..s.len() {
+    let i: u64 = 0
+    while i < s.len() {
         let ch = s.byte(i)
         if in_str {
             if esc {
@@ -267,61 +262,94 @@ priv fn compact_json_single_line(s: str) -> str {
             } else if ch == '"' {
                 b.push_byte(ch)
                 in_str = false
-            } else if ch == '\n' {
-                b.push_str("\\n")
-            } else if ch == '\r' {
-                b.push_str("\\r")
+            } else if ch == 0xE2 && i + 2 < s.len() && s.byte(i + 1) == 0x80 && s.byte(i + 2) == 0xA8 {
+                b.push_str("\\u2028")
+                i += 3
+                continue
+            } else if ch == 0xE2 && i + 2 < s.len() && s.byte(i + 1) == 0x80 && s.byte(i + 2) == 0xA9 {
+                b.push_str("\\u2029")
+                i += 3
+                continue
             } else {
-                b.push_byte(ch)
+                std.json.push_escape_byte(mut b, ch)
             }
         } else {
             if ch == '"' {
                 b.push_byte(ch)
                 in_str = true
-            } else if ch == '\n' || ch == '\r' || ch == '\t' {
+            } else if ch <= ' ' {
                 // strip formatting whitespace outside strings so NDJSON stays single-line
             } else {
                 b.push_byte(ch)
             }
         }
+        i += 1
     }
     b.to_str() ?? ""
 }
 
+/// True for keys emitted from live compositor state in `format_config_event`,
+/// which override (never duplicate) the same keys in `state.config.raw_json`.
+priv fn live_config_event_key(key: str) -> bool {
+    key == "type"
+        || key == "layout"
+        || key == "corner_radius"
+        || key == "cm_auto_hdr"
+        || key == "adaptive_sync"
+        || key == "gaps"
+        || key == "border"
+        || key == "wallpaper"
+        || key == "wallpaper_mode"
+        || key == "wallpaper_extensions"
+        || key == "binds"
+}
+
 /// Format the full `config` event JSON carried by `config.query` and `view.query`.
 pub fn format_config_event(state: artery.state.ArteryState) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"type\":\"config\"")
-    // Forward all user config.json fields (wallpaper_extension, wallpaper_extensions,
-    // wallpaper_options, bar_items, theme, opacity, etc.) verbatim first so the shell
-    // receives the full bootstrap config, then overlay live compositor state fields.
-    let raw = compact_json_single_line(state.config.raw_json.trim())
-    if raw.len() >= 2 && raw.starts_with("{") && raw.ends_with("}") {
-        let inner = raw[1..raw.len() - 1].trim()
-        if !inner.is_empty() {
-            out.push_byte(',')
-            out.push_str(inner)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "config")
+
+    // Forward user config.json fields that are not overridden by live compositor
+    // state, emitting each key at most once with validated JSON values.
+    let raw = state.config.raw_json.trim()
+    if raw.starts_with("{") && raw.ends_with("}") {
+        let raw_b = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(raw_b.view_of())
+        let seen: Set<str> = Set.new()
+        loop {
+            let nf = root.next_field() catch { std.json.Bad { .. } => .None }
+            match nf {
+                .Some(f) => {
+                    if (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(key) {
+                        if !live_config_event_key(key) && !seen.contains(key) {
+                            if (try { Option<str>.Some(std.bytes.to_str(f.value.raw()?)?) } catch { std.json.Bad { .. } | std.Malformed { .. } => Option<str>.None }) is .Some(val_text) {
+                                let _ = seen.insert(key.clone())
+                                w.field_raw(key, val_text) catch { std.json.Bad { .. } => {} }
+                            }
+                        }
+                    }
+                }
+                .None => break,
+            }
         }
     }
-    let hdr_str = if state.outputs.cm_auto_hdr { "true" } else { "false" }
-    let vrr_str = if state.outputs.adaptive_sync { "true" } else { "false" }
-    out.push_str(",\"layout\":")
-    std.json.push_str(mut out, state.active_layout)
-    out.push_str(",\"corner_radius\":${state.corner_radius},\"cm_auto_hdr\":$hdr_str,\"adaptive_sync\":$vrr_str,\"gaps\":")
-    out.push_str(std.json.encode(GapsJson { inner: state.config.gaps_inner, outer: state.config.gaps_outer, smart: state.config.gaps_smart }))
-    out.push_str(",\"border\":")
-    out.push_str(std.json.encode(BorderJson { radius: state.corner_radius, width: state.config.border_width, smart: state.config.border_smart }))
+
+    w.field_str("layout", state.active_layout)
+    w.field_i64("corner_radius", state.corner_radius.to_i64())
+    w.field_bool("cm_auto_hdr", state.outputs.cm_auto_hdr)
+    w.field_bool("adaptive_sync", state.outputs.adaptive_sync)
+    w.field("gaps", GapsJson { inner: state.config.gaps_inner, outer: state.config.gaps_outer, smart: state.config.gaps_smart })
+    w.field("border", BorderJson { radius: state.corner_radius, width: state.config.border_width, smart: state.config.border_smart })
     if state.config.wallpaper is .Some(wp) {
         if !wp.is_empty() {
-            let wp_url = if wp.starts_with("/") { "file://$wp" } else { wp.clone() }
-            out.push_str(",\"wallpaper\":")
-            std.json.push_str(mut out, wp_url)
+            let wp_url = if wp.starts_with("/") { artery_ipc.file_url(wp) } else { wp.clone() }
+            w.field_str("wallpaper", wp_url)
         }
     }
     if state.config.wallpaper_mode is .Some(wm) {
         if !wm.is_empty() {
-            out.push_str(",\"wallpaper_mode\":")
-            std.json.push_str(mut out, wm)
+            w.field_str("wallpaper_mode", wm)
         }
     }
     if !state.config.wallpaper_extensions.is_empty() {
@@ -339,26 +367,97 @@ pub fn format_config_event(state: artery.state.ArteryState) -> str {
             let full_url = if raw_p.starts_with("file://") || raw_p.starts_with("http://") || raw_p.starts_with("https://") {
                 raw_p.clone()
             } else if raw_p.starts_with("/") {
-                "file://$raw_p"
+                artery_ipc.file_url(raw_p)
             } else if !cfg_dir.is_empty() {
-                "file://$cfg_dir/$raw_p"
+                artery_ipc.file_url(std.path.join(cfg_dir, raw_p))
             } else {
                 raw_p.clone()
             }
             exts.push(WallpaperExtJson { name: pair.0.clone(), url: full_url })
         }
-        out.push_str(",\"wallpaper_extensions\":")
-        out.push_str(std.json.encode(exts))
+        w.field("wallpaper_extensions", exts)
     }
     let binds: Vec<BindJson> = []
     for i in 0..state.config.binds.len() {
         let pair = state.config.binds[i]
         binds.push(BindJson { chord: pair.0.clone(), action: pair.1.clone() })
     }
-    out.push_str(",\"binds\":")
-    out.push_str(std.json.encode(binds))
-    out.push_byte('}')
-    out.to_str() ?? "{\"type\":\"config\"}"
+    w.field("binds", binds)
+    w.end_object()
+    compact_json_single_line(w.finish())
+}
+
+/// Encode the full runtime settings overlay persisted by `config.save` into
+/// `settings.json` (consumed by `settings.parse_overlay` and config JSON readers).
+priv fn encode_settings_overlay_json(state: artery.state.ArteryState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("gaps", GapsJson { inner: state.config.gaps_inner, outer: state.config.gaps_outer, smart: state.config.gaps_smart })
+    w.field("border", BorderJson { radius: state.corner_radius, width: state.config.border_width, smart: state.config.border_smart })
+    if state.config.layout is .Some(l) {
+        if !l.is_empty() { w.field_str("layout", l) }
+    } else if !state.active_layout.is_empty() {
+        w.field_str("layout", state.active_layout)
+    }
+    if state.config.wallpaper is .Some(wp) {
+        if !wp.is_empty() { w.field_str("wallpaper", wp) }
+    }
+    if state.config.wallpaper_mode is .Some(wm) {
+        if !wm.is_empty() { w.field_str("wallpaper_mode", wm) }
+    }
+    if state.config.dark_mode is .Some(d) { w.field_bool("dark_mode", d) }
+    w.field_bool("adaptive_sync", state.config.adaptive_sync ?? state.outputs.adaptive_sync)
+    w.field_bool("cm_auto_hdr", state.config.cm_auto_hdr ?? state.outputs.cm_auto_hdr)
+
+    if state.config.cursor_theme is .Some(ct) { w.field_str("cursor_theme", ct) }
+    if state.config.cursor_size is .Some(cs) { w.field_u64("cursor_size", cs.to_u64()) }
+    if state.config.cursor_hide_after_ms is .Some(chm) { w.field_u64("cursor_hide_after_ms", chm) }
+    if !state.config.cursor_theme.is_none() || !state.config.cursor_size.is_none() || !state.config.cursor_hide_after_ms.is_none() {
+        w.key("cursor")
+        w.begin_object()
+        if state.config.cursor_theme is .Some(ct2) { w.field_str("theme", ct2) }
+        if state.config.cursor_size is .Some(cs2) { w.field_u64("size", cs2.to_u64()) }
+        if state.config.cursor_hide_after_ms is .Some(chm2) { w.field_u64("hide_after_ms", chm2) }
+        w.end_object()
+    }
+
+    w.key("idle")
+    w.begin_object()
+    if state.config.idle.blank_after is .Some(v) { w.field_u64("blank_after", v) }
+    if state.config.idle.lock_after is .Some(v) { w.field_u64("lock_after", v) }
+    if state.config.idle.lock_delay is .Some(v) { w.field_u64("lock_delay", v) }
+    if state.config.idle.lock_command is .Some(v) { w.field_str("lock_command", v) }
+    if state.config.idle.dim_after is .Some(v) { w.field_u64("dim_after", v) }
+    if state.config.idle.dim_floor is .Some(v) { w.field_f64("dim_floor", v) }
+    w.end_object()
+
+    w.key("keyboard")
+    w.begin_object()
+    if state.config.keyboard.layout is .Some(v) { w.field_str("layout", v) }
+    if state.config.keyboard.variant is .Some(v) { w.field_str("variant", v) }
+    if state.config.keyboard.options is .Some(v) { w.field_str("options", v) }
+    if state.config.keyboard.rules is .Some(v) { w.field_str("rules", v) }
+    if state.config.keyboard.model is .Some(v) { w.field_str("model", v) }
+    if state.config.keyboard.repeat_rate is .Some(v) { w.field_i64("repeat_rate", v.to_i64()) }
+    if state.config.keyboard.repeat_delay is .Some(v) { w.field_i64("repeat_delay", v.to_i64()) }
+    if state.config.keyboard.numlock_by_default is .Some(v) { w.field_bool("numlock_by_default", v) }
+    w.end_object()
+
+    w.key("motion")
+    w.begin_object()
+    if state.config.motion.enabled is .Some(v) { w.field_bool("enabled", v) }
+    if state.config.motion.duration_ms is .Some(v) { w.field_f64("duration", v) }
+    if state.config.motion.style is .Some(v) { w.field_str("style", v) }
+    if state.config.motion.spring_mass is .Some(v) { w.field_f64("spring_mass", v) }
+    if state.config.motion.spring_stiffness is .Some(v) { w.field_f64("spring_stiffness", v) }
+    if state.config.motion.spring_damping is .Some(v) { w.field_f64("spring_damping", v) }
+    if state.config.motion.fade_dim_ms is .Some(v) { w.field_f64("fade_dim_ms", v) }
+    if state.config.motion.fade_popups_ms is .Some(v) { w.field_f64("fade_popups_ms", v) }
+    w.end_object()
+
+    w.field("opacity", state.config.opacity)
+    w.end_object()
+    w.finish()
 }
 
 pub fn dispatch(
@@ -458,23 +557,26 @@ pub fn dispatch(
         }
         "config.save" => {
             let saved_path = ""
+            let wrote_ok = false
             if state.config_path is .Some(cp) {
                 if (try { Option<str>.Some(std.path.parent(cp)?) } catch { NotFound => .None }) is .Some(dir) {
                     if !dir.is_empty() {
                         saved_path = std.path.join(dir, "settings.json")
-                        let body = "${std.json.encode(SettingsPatchJson {
-                            gaps: GapsJson { inner: state.config.gaps_inner, outer: state.config.gaps_outer, smart: state.config.gaps_smart },
-                            border: BorderJson { radius: state.corner_radius, width: state.config.border_width, smart: state.config.border_smart },
-                        })}\n"
+                        let body = "${encode_settings_overlay_json(state)}\n"
                         let bbytes = std.bytes.of_str(body)
-                        let _ = provide { std.mem.Arena } {
+                        let rc = provide { std.mem.Arena } {
                             let sp = std.ffi.CStr.from_str(saved_path) catch { std.Malformed { .. } => c"" }
                             artery.sys.ArterySys.write_file(sp, bbytes.view_of(), bbytes.len())
                         }
+                        wrote_ok = rc == 0
                     }
                 }
             }
-            state.ipc.send_to(client_id, std.json.encode(ConfigSavedMsg { path: saved_path }))
+            if wrote_ok {
+                state.ipc.send_to(client_id, std.json.encode(ConfigSavedMsg { ok: true, path: saved_path }))
+            } else {
+                state.ipc.send_to(client_id, std.json.encode(ConfigSavedMsg { ok: false }))
+            }
         }
         "config.cursor" => {
             if (cur.opt_i64("hide_after_ms") catch { std.json.Bad { .. } => .None }) is .Some(v) {
