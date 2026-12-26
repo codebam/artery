@@ -400,12 +400,31 @@ pub fn register_globals(d: vein.wl.Display, cm_enabled: bool, blur_enabled: bool
     register_globals_ex(d, cm_enabled, blur_enabled, dmabuf_enabled, true, true)
 }
 
+priv fn normalize_env_flag(val: str) -> str {
+    let t = val.trim()
+    let b = std.bytes.Bytes.new()
+    for i in 0..t.len() {
+        let ch = t.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn env_val_is_false(val: str) -> bool {
+    let norm = normalize_env_flag(val)
+    norm == "0" || norm == "false" || norm == "no" || norm == "off"
+}
+
 priv fn env_flag_enabled(primary: str, secondary: str) -> bool needs { std.sys.Env } {
     if std.sys.Env.var(primary) is .Some(v) {
-        if v == "0" || v == "false" || v == "no" { return false }
+        if env_val_is_false(v) { return false }
     }
     if std.sys.Env.var(secondary) is .Some(v) {
-        if v == "0" || v == "false" || v == "no" { return false }
+        if env_val_is_false(v) { return false }
     }
     true
 }
@@ -416,6 +435,9 @@ pub fn ArteryRuntime.create(
     headless: bool,
     move shell_url: Option<str>
 ) -> Result<ArteryRuntime, str> needs { std.sys.Env, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    if width == 0u32 || height == 0u32 || width > 16384u32 || height > 16384u32 {
+        return .Err("invalid framebuffer dimensions")
+    }
     let display = vein.wl.Display.create() catch {
         _ => return .Err("failed to create Wayland display")
     }
@@ -440,7 +462,10 @@ pub fn ArteryRuntime.create(
     // ext_background_effect_manager_v1 until the real renderer proves capability.
     let blur_at_init = headless
     vein.VeinSys.wl_set_default_output(display.handle, width.to_i32(), height.to_i32(), 60000i32)
-    let default_out_gid = register_globals_ex(display, true, blur_at_init, headless, fifo_enabled, timing_enabled)
+    let default_out_gid = register_globals_ex(display, true, false, headless, fifo_enabled, timing_enabled)
+    let bg_effect_global_id = if blur_at_init {
+        display.add_global(vein.proto.IFACE_EXT_BACKGROUND_EFFECT_MANAGER_V1, 1u32, 0u32, 0u32)
+    } else { 0u32 }
 
     let space = vein.desktop.Space.new()
     let out = vein.desktop.Output.new(
@@ -465,15 +490,22 @@ pub fn ArteryRuntime.create(
     }
     let wl_fd = display.fd()
     let wl_tok = ev_loop.register_fd(wl_fd, vein.loop.MASK_IN) catch {
-        _ => 0u64
+        _ => {
+            ev_loop.destroy()
+            display.destroy()
+            return .Err("failed to register Wayland fd with epoll")
+        }
     }
     // Periodic 16ms timer tick for frame callbacks, housekeeping, exit-after, debounce.
     ev_loop.arm_timer_periodic_ns(16_000_000u64, 16_000_000u64) catch {
         _ => {}
     }
 
-    let fb_size = width.to_u64() * height.to_u64() * 4u64
-    let fb: Vec<u8> = std.Vec.filled(fb_size, 0u8)
+    let fb: Vec<u8> = if headless {
+        std.Vec.filled(width.to_u64() * height.to_u64() * 4u64, 0u8)
+    } else {
+        []
+    }
 
     let xkb_init = vein.backend.XkbState.from_config(vein.backend.XkbConfig.default())
     let handlers = vein.handlers.ProtocolHandlers.new(headless)
@@ -487,6 +519,7 @@ pub fn ArteryRuntime.create(
         event_loop: ev_loop,
         wayland_tok: wl_tok,
         default_output_global_id: default_out_gid,
+        bg_effect_global_id: bg_effect_global_id,
         xkb: move xkb_init,
         framebuffer: fb,
         fb_width: width,
@@ -563,6 +596,7 @@ priv fn evdev_to_keysym(code: u32) -> str {
         26u32 => "bracketleft"
         27u32 => "bracketright"
         28u32 => "Return"
+        29u32 => "Control_L"
         30u32 => "a"
         31u32 => "s"
         32u32 => "d"
@@ -572,7 +606,11 @@ priv fn evdev_to_keysym(code: u32) -> str {
         36u32 => "j"
         37u32 => "k"
         38u32 => "l"
+        39u32 => "semicolon"
+        40u32 => "apostrophe"
         41u32 => "grave"
+        42u32 => "Shift_L"
+        43u32 => "backslash"
         44u32 => "z"
         45u32 => "x"
         46u32 => "c"
@@ -582,7 +620,11 @@ priv fn evdev_to_keysym(code: u32) -> str {
         50u32 => "m"
         51u32 => "comma"
         52u32 => "period"
+        53u32 => "slash"
+        54u32 => "Shift_R"
+        56u32 => "Alt_L"
         57u32 => "space"
+        58u32 => "Caps_Lock"
         59u32 => "F1"
         60u32 => "F2"
         61u32 => "F3"
@@ -593,19 +635,34 @@ priv fn evdev_to_keysym(code: u32) -> str {
         66u32 => "F8"
         67u32 => "F9"
         68u32 => "F10"
+        69u32 => "Num_Lock"
+        70u32 => "Scroll_Lock"
         87u32 => "F11"
         88u32 => "F12"
+        97u32 => "Control_R"
         99u32 => "Print"
+        100u32 => "Alt_R"
         102u32 => "Home"
         103u32 => "Up"
+        104u32 => "Prior"
         105u32 => "Left"
         106u32 => "Right"
         107u32 => "End"
         108u32 => "Down"
+        109u32 => "Next"
+        110u32 => "Insert"
         111u32 => "Delete"
         113u32 => "XF86AudioMute"
         114u32 => "XF86AudioLowerVolume"
         115u32 => "XF86AudioRaiseVolume"
+        119u32 => "Pause"
+        125u32 => "Super_L"
+        126u32 => "Super_R"
+        127u32 => "Menu"
+        163u32 => "XF86AudioNext"
+        164u32 => "XF86AudioPlay"
+        165u32 => "XF86AudioPrev"
+        166u32 => "XF86AudioStop"
         190u32 => "XF86AudioMicMute"
         224u32 => "XF86MonBrightnessDown"
         225u32 => "XF86MonBrightnessUp"
@@ -671,8 +728,11 @@ priv fn evdev_to_xkb_keysym_fallback(code: u32) -> u32 {
         36u32 => 0x6au32
         37u32 => 0x6bu32
         38u32 => 0x6cu32
+        39u32 => 0x3bu32
+        40u32 => 0x27u32
         41u32 => 0x60u32
         42u32 => 0xffe1u32
+        43u32 => 0x5cu32
         44u32 => 0x7au32
         45u32 => 0x78u32
         46u32 => 0x63u32
@@ -682,9 +742,11 @@ priv fn evdev_to_xkb_keysym_fallback(code: u32) -> u32 {
         50u32 => 0x6du32
         51u32 => 0x2cu32
         52u32 => 0x2eu32
+        53u32 => 0x2fu32
         54u32 => 0xffe2u32
         56u32 => 0xffe9u32
         57u32 => 0x20u32
+        58u32 => 0xffe5u32
         59u32 => 0xffbeu32
         60u32 => 0xffbfu32
         61u32 => 0xffc0u32
@@ -695,9 +757,12 @@ priv fn evdev_to_xkb_keysym_fallback(code: u32) -> u32 {
         66u32 => 0xffc5u32
         67u32 => 0xffc6u32
         68u32 => 0xffc7u32
+        69u32 => 0xff7fu32
+        70u32 => 0xff14u32
         87u32 => 0xffc8u32
         88u32 => 0xffc9u32
         97u32 => 0xffe4u32
+        99u32 => 0xff61u32
         100u32 => 0xffeau32
         102u32 => 0xff50u32
         103u32 => 0xff52u32
@@ -709,8 +774,14 @@ priv fn evdev_to_xkb_keysym_fallback(code: u32) -> u32 {
         109u32 => 0xff56u32
         110u32 => 0xff63u32
         111u32 => 0xffffu32
+        119u32 => 0xff13u32
         125u32 => 0xffebu32
         126u32 => 0xffecu32
+        127u32 => 0xff67u32
+        163u32 => 0x1008ff17u32
+        164u32 => 0x1008ff14u32
+        165u32 => 0x1008ff16u32
+        166u32 => 0x1008ff15u32
         _ => 0u32
     }
 }
@@ -735,7 +806,7 @@ pub fn keysym_to_evdev(ks: i32) -> u32 {
         0x2du32 => 12u32
         0x3du32 => 13u32
         0xff08u32 => 14u32
-        0xff09u32 => 15u32
+        0xff09u32 | 0xfe20u32 => 15u32
         0x71u32 => 16u32
         0x77u32 => 17u32
         0x65u32 => 18u32
@@ -777,6 +848,7 @@ pub fn keysym_to_evdev(ks: i32) -> u32 {
         0xffe2u32 => 54u32
         0xffe9u32 => 56u32
         0x20u32 => 57u32
+        0xffe5u32 => 58u32
         0xffbeu32 => 59u32
         0xffbfu32 => 60u32
         0xffc0u32 => 61u32
@@ -787,9 +859,12 @@ pub fn keysym_to_evdev(ks: i32) -> u32 {
         0xffc5u32 => 66u32
         0xffc6u32 => 67u32
         0xffc7u32 => 68u32
+        0xff7fu32 => 69u32
+        0xff14u32 => 70u32
         0xffc8u32 => 87u32
         0xffc9u32 => 88u32
         0xffe4u32 => 97u32
+        0xff61u32 => 99u32
         0xffeau32 => 100u32
         0xff50u32 => 102u32
         0xff52u32 => 103u32
@@ -801,8 +876,14 @@ pub fn keysym_to_evdev(ks: i32) -> u32 {
         0xff56u32 => 109u32
         0xff63u32 => 110u32
         0xffffu32 => 111u32
+        0xff13u32 => 119u32
         0xffebu32 => 125u32
         0xffecu32 => 126u32
+        0xff67u32 => 127u32
+        0x1008ff17u32 => 163u32
+        0x1008ff14u32 => 164u32
+        0x1008ff16u32 => 165u32
+        0x1008ff15u32 => 166u32
         _ => 0u32
     }
 }
@@ -1131,9 +1212,7 @@ priv fn ArteryRuntime.surface_xdg_geometry_origin(rt: ArteryRuntime, surf_id: u6
     for xsi in 0..rt.handlers.xdg.surfaces.len() {
         let xs = rt.handlers.xdg.surfaces[xsi]
         if xs.surface_id == surf_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
-            let gx = if xs.geometry.x > 0i32 { xs.geometry.x.to_f64() } else { 0.0 }
-            let gy = if xs.geometry.y > 0i32 { xs.geometry.y.to_f64() } else { 0.0 }
-            return (gx, gy)
+            return (xs.geometry.x.to_f64(), xs.geometry.y.to_f64())
         }
     }
     (0.0, 0.0)
@@ -1192,6 +1271,8 @@ pub fn ArteryRuntime.focus_wl_surface(mut rt: ArteryRuntime, surf_id: u64) needs
         let new_cid = rt.surface_client_id(surf_id)
         let ser_e = rt.next_wl_serial
         rt.next_wl_serial += 1u32
+        let ser_m = rt.next_wl_serial
+        rt.next_wl_serial += 1u32
         let arr_arg = vein.wl.RawArg.empty()
         arr_arg.kind = vein.wl.ARG_ARRAY
         arr_arg.offset = 0u32
@@ -1203,6 +1284,18 @@ pub fn ArteryRuntime.focus_wl_surface(mut rt: ArteryRuntime, surf_id: u64) needs
                     k,
                     vein.proto.EV_WL_KEYBOARD_ENTER,
                     [vein.wl.RawArg.uint(ser_e), vein.wl.RawArg.obj(surf_id), arr_arg],
+                    []
+                )
+                vein.wl.post_event(
+                    k,
+                    vein.proto.EV_WL_KEYBOARD_MODIFIERS,
+                    [
+                        vein.wl.RawArg.uint(ser_m),
+                        vein.wl.RawArg.uint(rt.last_xkb_dep),
+                        vein.wl.RawArg.uint(rt.last_xkb_lat),
+                        vein.wl.RawArg.uint(rt.last_xkb_lock),
+                        vein.wl.RawArg.uint(rt.last_xkb_group),
+                    ],
                     []
                 )
             }
@@ -2999,7 +3092,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     let can_blur = rt.vk.is_some()
         || (match rt.gles {
             .Some(g_chk) => g_chk.background_effects_available()
-            .None => true
+            .None => false
         })
     if can_blur && rt.bg_effect_global_id == 0u32 {
         rt.bg_effect_global_id = rt.display.add_global(vein.proto.IFACE_EXT_BACKGROUND_EFFECT_MANAGER_V1, 1u32, 0u32, 0u32)
@@ -3963,8 +4056,8 @@ pub fn ArteryRuntime.popup_screen_rect(
     for xsi in 0..rt.handlers.xdg.surfaces.len() {
         let xs = rt.handlers.xdg.surfaces[xsi]
         if xs.surface_id == pop.surface_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
-            pgx = if xs.geometry.x > 0i32 { xs.geometry.x } else { 0i32 }
-            pgy = if xs.geometry.y > 0i32 { xs.geometry.y } else { 0i32 }
+            pgx = xs.geometry.x
+            pgy = xs.geometry.y
             if pw <= 0i32 { pw = xs.geometry.width }
             if ph <= 0i32 { ph = xs.geometry.height }
             break
@@ -4907,8 +5000,8 @@ priv fn ArteryRuntime.try_direct_scanout_output(
             for xsi in 0..rt.handlers.xdg.surfaces.len() {
                 let xs = rt.handlers.xdg.surfaces[xsi]
                 if xs.surface_id == v.surface_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
-                    gx_chk = if xs.geometry.x > 0i32 { xs.geometry.x } else { 0i32 }
-                    gy_chk = if xs.geometry.y > 0i32 { xs.geometry.y } else { 0i32 }
+                    gx_chk = xs.geometry.x
+                    gy_chk = xs.geometry.y
                     break
                 }
             }
@@ -5144,8 +5237,8 @@ priv fn ArteryRuntime.build_drm_output_frame(
         for xsi in 0..rt.handlers.xdg.surfaces.len() {
             let xs = rt.handlers.xdg.surfaces[xsi]
             if xs.surface_id == v.surface_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
-                if xs.geometry.x > 0i32 { gx += xs.geometry.x }
-                if xs.geometry.y > 0i32 { gy += xs.geometry.y }
+                gx += xs.geometry.x
+                gy += xs.geometry.y
                 break
             }
         }
@@ -7009,8 +7102,8 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
         for xsi in 0..rt.handlers.xdg.surfaces.len() {
             let xs = rt.handlers.xdg.surfaces[xsi]
             if xs.surface_id == v.surface_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
-                if xs.geometry.x > 0i32 { gx += xs.geometry.x }
-                if xs.geometry.y > 0i32 { gy += xs.geometry.y }
+                gx += xs.geometry.x
+                gy += xs.geometry.y
                 break
             }
         }
@@ -10642,4 +10735,93 @@ test "consumed keycode tracking suppresses only matching key releases" {
     // Unconsumed press leaks no state: its release is delivered normally.
     assert !update_consumed_key(mut consumed_keys, 17u32, false, false)
     assert !update_consumed_key(mut consumed_keys, 28u32, false, false)
+}
+
+test "evdev and keysym tables round-trip punctuation nav lock and media keys" {
+    let codes: Vec<u32> = [39u32, 40u32, 43u32, 53u32, 58u32, 69u32, 70u32, 99u32, 104u32, 109u32, 110u32, 119u32, 127u32, 163u32, 164u32, 165u32, 166u32]
+    let syms: Vec<u32> = [0x3bu32, 0x27u32, 0x5cu32, 0x2fu32, 0xffe5u32, 0xff7fu32, 0xff14u32, 0xff61u32, 0xff55u32, 0xff56u32, 0xff63u32, 0xff13u32, 0xff67u32, 0x1008ff17u32, 0x1008ff14u32, 0x1008ff16u32, 0x1008ff15u32]
+    let names: Vec<str> = ["semicolon", "apostrophe", "backslash", "slash", "Caps_Lock", "Num_Lock", "Scroll_Lock", "Print", "Prior", "Next", "Insert", "Pause", "Menu", "XF86AudioNext", "XF86AudioPlay", "XF86AudioPrev", "XF86AudioStop"]
+    for i in 0..codes.len() {
+        assert evdev_to_keysym(codes[i]) == names[i]
+        assert evdev_to_xkb_keysym_fallback(codes[i]) == syms[i]
+        assert keysym_to_evdev(syms[i].to_i32()) == codes[i]
+    }
+    assert keysym_to_evdev(0xfe20i32) == 15u32
+    // Every fallback keysym maps back to the originating evdev code.
+    for code in 1u32..256u32 {
+        let ks = evdev_to_xkb_keysym_fallback(code)
+        if ks != 0u32 {
+            assert keysym_to_evdev(ks.to_i32()) == code
+            assert !evdev_to_keysym(code).is_empty()
+        }
+    }
+}
+
+test "env_val_is_false handles whitespace uppercase and off" {
+    assert env_val_is_false("0")
+    assert env_val_is_false(" FALSE ")
+    assert env_val_is_false("No\t")
+    assert env_val_is_false("\nOFF")
+    assert env_val_is_false("oFf")
+    assert !env_val_is_false("1")
+    assert !env_val_is_false("true")
+    assert !env_val_is_false("")
+    assert !env_val_is_false("falsey")
+}
+
+test "surface_xdg_geometry_origin preserves negative offsets" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
+        let display = vein.wl.Display.create()?
+        let comp = vein.compositor.CompositorState.new(0u64)
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let space = vein.desktop.Space.new()
+        let out = vein.desktop.Output.new(1u64, "HEADLESS-1", "Artery", "Headless Output", "0001", 508i32, 286i32, 800i32, 600i32, 60000i32)
+        space.add_output(move out)
+        let handlers = vein.handlers.ProtocolHandlers.new(true)
+        handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+            obj_id: 10u64,
+            surface_id: 42u64,
+            client_id: 1u64,
+            wm_base_id: 1u64,
+            window_id: 0u64,
+            pending_serial: 0u32,
+            acked_serial: 0u32,
+            sent_serials: [],
+            geometry: vein.desktop.Rect.new(-16i32, -24i32, 200i32, 100i32),
+            has_role: true,
+            role_obj_id: 11u64,
+            initial_configure_sent: true,
+        })
+        handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+            obj_id: 20u64,
+            surface_id: 43u64,
+            client_id: 1u64,
+            wm_base_id: 1u64,
+            window_id: 0u64,
+            pending_serial: 0u32,
+            acked_serial: 0u32,
+            sent_serials: [],
+            geometry: vein.desktop.Rect.new(-5i32, -6i32, 0i32, 100i32),
+            has_role: true,
+            role_obj_id: 21u64,
+            initial_configure_sent: true,
+        })
+        let rt = ArteryRuntime {
+            display,
+            socket_name: "wayland-test-xdg-origin",
+            space,
+            compositor: comp,
+            handlers,
+            event_loop: ev_loop,
+        }
+        let (gx, gy) = rt.surface_xdg_geometry_origin(42u64)
+        assert gx == -16.0 && gy == -24.0
+        let (zgx, zgy) = rt.surface_xdg_geometry_origin(43u64)
+        assert zgx == 0.0 && zgy == 0.0
+        let (ngx, ngy) = rt.surface_xdg_geometry_origin(0u64)
+        assert ngx == 0.0 && ngy == 0.0
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
 }
