@@ -1,0 +1,1265 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Scaling regression suite for:
+/// 1. `vein.handlers.SelectionState.send_selection_to_client` / `broadcast_selection`
+///    with 68 data-device/control-device handles (>= 64) across 4 clients, verifying
+///    exact offer coverage, ordering, MIME parity, replacement without duplicate offers.
+/// 2. `vein.handlers.XdgShellState.mint_external_token` plus client activation token
+///    requests (144 tokens >= 128) with out-of-order redemption, TTL boundary/expiry,
+///    auth refusal, and exact remaining token list; plus 48-window title/app_id bursts
+///    via `REQ_XDG_TOPLEVEL_SET_TITLE` / `SET_APP_ID` asserting window metadata parity.
+/// 3. Portal restore-token JSON at `REMEMBERED_LIMIT` (32) and overflow, multi-app
+///    GlobalShortcuts grant JSON round-trips, and notification history JSON cap/tail
+///    retention exercised through the public `handle_service_ipc("notification.list")`
+///    path (`build_notification_history_json` itself is private).
+namespace artery.tests
+
+@derive(std.Json)
+priv struct PpdNotificationHistoryItem {
+    pub id: u32
+    pub app: str
+    pub summary: str
+    pub body: str
+    pub icon: str
+    pub urgency: u8
+    pub at: i64
+    @std.Json(omit_empty)
+    pub image_path: Option<str> = .None
+    @std.Json(omit_empty)
+    pub desktop_entry: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct PpdNotificationHistoryMsg {
+    @std.Json(rename: "type")
+    pub kind: str = ""
+    pub items: Vec<PpdNotificationHistoryItem>
+}
+
+priv struct PpdWireEvent {
+    pub obj_id: u32
+    pub opcode: u32
+    pub body: Vec<u8>
+}
+
+priv struct PpdOfferGroup {
+    pub dev_wire: u32
+    pub offer_wire: u32
+    pub mimes: Vec<str>
+    pub sel_opcode: u32
+    pub sel_obj: u32
+}
+
+priv fn ppd_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn ppd_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn ppd_mk_req(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    new_obj_id: u64,
+    args: [vein.wl.RawArg],
+    move payload: Vec<u8>,
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload }
+}
+
+priv fn ppd_mk_str_arg(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_STR
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+priv fn ppd_mk_bind(client_id: u64, obj_id: u64, iface_idx: u32) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_GLOBAL_BIND
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn ppd_spawn_toplevel(
+    mut xdg: vein.handlers.XdgShellState,
+    mut space: vein.desktop.Space,
+    client_id: u64,
+    wm_base: u64,
+    wl_surf: u64,
+    xdg_surf: u64,
+    tl_obj: u64,
+) needs { vein.VeinSys } {
+    let _ = xdg.handle_event(ppd_mk_bind(client_id, wm_base, vein.proto.IFACE_XDG_WM_BASE), mut space)
+    let _ = xdg.handle_event(
+        ppd_mk_req(
+            client_id,
+            wm_base,
+            vein.proto.IFACE_XDG_WM_BASE,
+            vein.proto.REQ_XDG_WM_BASE_GET_XDG_SURFACE,
+            xdg_surf,
+            [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(wl_surf)],
+            [],
+        ),
+        mut space,
+    )
+    let _ = xdg.handle_event(
+        ppd_mk_req(
+            client_id,
+            xdg_surf,
+            vein.proto.IFACE_XDG_SURFACE,
+            vein.proto.REQ_XDG_SURFACE_GET_TOPLEVEL,
+            tl_obj,
+            [vein.wl.RawArg.empty()],
+            [],
+        ),
+        mut space,
+    )
+}
+
+priv fn ppd_read_wire_events(client_fd: i32, d: vein.wl.Display) -> Vec<PpdWireEvent> needs { vein.VeinSys, artery.sys.ArterySys } {
+    d.flush()
+    let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+    let raw: Vec<u8> = []
+    let scratch: [u8; 8192] = [0u8; 8192]
+    let reads: u64 = 0u64
+    while reads < 64u64 {
+        let n = artery.sys.ArterySys.fd_read(client_fd, mut scratch, 8192u64)
+        if n <= 0 { break }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+        reads += 1u64
+    }
+    let out: Vec<PpdWireEvent> = []
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let obj_id = ppd_read_u32_le(raw.view_of(), pos)
+        let word1 = ppd_read_u32_le(raw.view_of(), pos + 4u64)
+        let opcode = word1 & 0xffffu32
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > raw.len() { break }
+        let body = raw.view_of()[pos + 8u64..pos + size].to_vec()
+        out.push(PpdWireEvent { obj_id, opcode, body: move body })
+        pos += size
+    }
+    out
+}
+
+priv fn ppd_parse_offer_groups(evs: [PpdWireEvent]) -> Vec<PpdOfferGroup> {
+    let groups: Vec<PpdOfferGroup> = []
+    let pos: u64 = 0u64
+    while pos < evs.len() {
+        let head = evs[pos]
+        assert head.opcode == 0u32
+        assert head.body.len() == 4u64
+        let offer_wire = ppd_read_u32_le(head.body.view_of(), 0u64)
+        let dev_wire = head.obj_id
+        pos += 1u64
+        let mimes: Vec<str> = []
+        while pos < evs.len() && evs[pos].obj_id == offer_wire {
+            let oe = evs[pos]
+            assert oe.opcode == 0u32
+            assert oe.body.len() >= 8u64
+            let slen = ppd_read_u32_le(oe.body.view_of(), 0u64).to_u64()
+            assert slen >= 1u64
+            assert 4u64 + slen <= oe.body.len()
+            let raw = oe.body.view_of()[4u64..4u64 + slen - 1u64]
+            let mime = std.text.from_utf8_slice(raw) ?? ""
+            mimes.push(mime)
+            pos += 1u64
+        }
+        assert pos < evs.len()
+        let sel = evs[pos]
+        assert sel.obj_id == dev_wire
+        assert sel.body.len() == 4u64
+        let sel_obj = ppd_read_u32_le(sel.body.view_of(), 0u64)
+        assert sel_obj == offer_wire
+        pos += 1u64
+        groups.push(PpdOfferGroup {
+            dev_wire,
+            offer_wire,
+            mimes: move mimes,
+            sel_opcode: sel.opcode,
+            sel_obj,
+        })
+    }
+    groups
+}
+
+priv fn ppd_mimes_equal(actual: [str], expected: [str]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ppd_new_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-perf-dbus",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn ppd_destroy_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn ppd_xdg_activate(
+    mut xdg: vein.handlers.XdgShellState,
+    mut space: vein.desktop.Space,
+    tok: str,
+    target_surf: u64,
+) needs { vein.VeinSys } {
+    let p: Vec<u8> = []
+    let a = ppd_mk_str_arg(mut p, tok)
+    let _ = xdg.handle_event(
+        ppd_mk_req(
+            7u64,
+            500u64,
+            vein.proto.IFACE_XDG_ACTIVATION_V1,
+            vein.proto.REQ_XDG_ACTIVATION_V1_ACTIVATE,
+            0u64,
+            [a, vein.wl.RawArg.obj(target_surf)],
+            move p,
+        ),
+        mut space,
+    )
+}
+
+priv fn ppd_build_shortcuts(app_idx: u64) -> Vec<artery.services.GrantedShortcut> {
+    let out: Vec<artery.services.GrantedShortcut> = []
+    for s in 0..8u64 {
+        out.push(artery.services.GrantedShortcut {
+            id: "sc-${app_idx}-${s}",
+            description: "desc-${app_idx}-${s}",
+            chord: "CTRL+Shift+Key${app_idx}_${s}",
+            has_command_mod: true,
+        })
+    }
+    out
+}
+
+test "selection state scales to 68 devices with exact offer coverage ordering and mime parity" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let d = vein.wl.Display.create() catch { _ => { assert false; return } }
+        let cids: Vec<u64> = []
+        let cfds: Vec<i32> = []
+        for _ in 0..4u64 {
+            let fds: [i32; 2] = [-1i32, -1i32]
+            assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+            let cid = d.create_client_fd(fds[0], vein.wl.CAP_DEFAULT)
+            assert cid != 0u64
+            cids.push(cid)
+            cfds.push(fds[1])
+        }
+
+        let s = vein.handlers.SelectionState.new()
+        let all_devs: Vec<u64> = []
+        for i in 0..20u64 {
+            let cid = cids[i % 4u64]
+            let dev = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_DATA_DEVICE, 1u32)
+            assert dev != 0u64
+            assert vein.VeinSys.wl_obj_client(dev) == cid
+            s.wl_devices.push(dev)
+            all_devs.push(dev)
+        }
+        for i in 0..12u64 {
+            let cid = cids[i % 4u64]
+            let dev = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, 1u32)
+            assert dev != 0u64
+            assert vein.VeinSys.wl_obj_client(dev) == cid
+            s.zwp_primary_devices.push(dev)
+            all_devs.push(dev)
+        }
+        for i in 0..12u64 {
+            let cid = cids[i % 4u64]
+            let dev = vein.wl.create_server_resource(cid, vein.proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE, 1u32)
+            assert dev != 0u64
+            assert vein.VeinSys.wl_obj_client(dev) == cid
+            s.gtk_primary_devices.push(dev)
+            all_devs.push(dev)
+        }
+        for i in 0..12u64 {
+            let cid = cids[i % 4u64]
+            let dev = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 2u32)
+            assert dev != 0u64
+            assert vein.VeinSys.wl_obj_client(dev) == cid
+            s.wlr_control_devices.push(dev)
+            all_devs.push(dev)
+        }
+        for i in 0..12u64 {
+            let cid = cids[i % 4u64]
+            let dev = vein.wl.create_server_resource(cid, vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, 1u32)
+            assert dev != 0u64
+            assert vein.VeinSys.wl_obj_client(dev) == cid
+            s.ext_control_devices.push(dev)
+            all_devs.push(dev)
+        }
+        assert all_devs.len() == 68u64
+        assert s.device_clients.is_empty()
+
+        let cmimes: Vec<str> = ["text/plain;charset=utf-8", "text/html", "image/png", "text/uri-list"]
+        let pmimes: Vec<str> = ["text/plain", "UTF8_STRING", "text/plain;charset=utf-8"]
+
+        // No selection yet: broadcast emits selection(NULL) on every matching device and creates no offers.
+        s.broadcast_selection(false)
+        assert s.offers.is_empty()
+        let evs_none = ppd_read_wire_events(cfds[0], d)
+        assert evs_none.len() == 11u64
+        let nil_idx = 0u64
+        while nil_idx < evs_none.len() {
+            let ev = evs_none[nil_idx]
+            if nil_idx < 5u64 {
+                assert ev.opcode == vein.proto.EV_WL_DATA_DEVICE_SELECTION
+            } else {
+                assert ev.opcode == vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_SELECTION
+            }
+            assert ev.body.len() == 4u64
+            assert ppd_read_u32_le(ev.body.view_of(), 0u64) == 0u32
+            nil_idx += 1u64
+        }
+
+        s.clipboard_internal = true
+        s.clipboard_internal_mimes = cmimes.clone()
+        s.primary_internal = true
+        s.primary_internal_mimes = pmimes.clone()
+
+        // Non-primary broadcast: 20 wl_data_device + 12 zwlr control + 12 ext control = 44 offers.
+        s.broadcast_selection(false)
+        assert s.offers.len() == 44u64
+        let k = 0u64
+        for i in 0..s.wl_devices.len() {
+            let dev = s.wl_devices[i]
+            let o = s.offers[k]
+            assert o.device_id == dev
+            assert o.client_id == vein.VeinSys.wl_obj_client(dev)
+            assert !o.is_primary && o.is_internal && !o.is_dnd
+            assert o.source_id == 0u64 && !o.accepted && !o.finished
+            k += 1u64
+        }
+        for i in 0..s.wlr_control_devices.len() {
+            let dev = s.wlr_control_devices[i]
+            let o = s.offers[k]
+            assert o.device_id == dev
+            assert o.client_id == vein.VeinSys.wl_obj_client(dev)
+            assert !o.is_primary && o.is_internal && !o.is_dnd
+            k += 1u64
+        }
+        for i in 0..s.ext_control_devices.len() {
+            let dev = s.ext_control_devices[i]
+            let o = s.offers[k]
+            assert o.device_id == dev
+            assert o.client_id == vein.VeinSys.wl_obj_client(dev)
+            assert !o.is_primary && o.is_internal && !o.is_dnd
+            k += 1u64
+        }
+        assert k == 44u64
+        for i in 0..44u64 {
+            for j in (i + 1u64)..44u64 {
+                assert s.offers[i].obj_id != s.offers[j].obj_id
+                assert !(s.offers[i].device_id == s.offers[j].device_id && s.offers[i].is_primary == s.offers[j].is_primary)
+            }
+        }
+
+        // Client 0 owns 5 wl + 3 wlr control + 3 ext control devices => 11 offer groups with 4 MIMEs each.
+        let raw_events1 = ppd_read_wire_events(cfds[0], d)
+        let groups1 = ppd_parse_offer_groups(raw_events1.view_of())
+        assert groups1.len() == 11u64
+        for gi in 0..groups1.len() {
+            let g = groups1[gi]
+            assert ppd_mimes_equal(g.mimes.view_of(), cmimes.view_of())
+            if gi < 5u64 {
+                assert g.sel_opcode == vein.proto.EV_WL_DATA_DEVICE_SELECTION
+            } else {
+                assert g.sel_opcode == vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_SELECTION
+            }
+        }
+        for i in 0..groups1.len() {
+            for j in (i + 1u64)..groups1.len() {
+                assert groups1[i].dev_wire != groups1[j].dev_wire
+                assert groups1[i].offer_wire != groups1[j].offer_wire
+            }
+        }
+
+        // send_selection_to_client(c0): replaces only c0's 5 wl offers and adds 3 zwp + 3 gtk primary offers.
+        let before_ids: Vec<u64> = []
+        let before_devs: Vec<u64> = []
+        let before_prim: Vec<bool> = []
+        for o in s.offers {
+            before_ids.push(o.obj_id)
+            before_devs.push(o.device_id)
+            before_prim.push(o.is_primary)
+        }
+        s.send_selection_to_client(cids[0])
+        assert s.offers.len() == 50u64
+        let kept_ids: Vec<u64> = []
+        let kept_devs: Vec<u64> = []
+        for bi in 0..before_ids.len() {
+            let is_c0_wl = s.wl_devices.contains(before_devs[bi]) && vein.VeinSys.wl_obj_client(before_devs[bi]) == cids[0]
+            if !is_c0_wl {
+                kept_ids.push(before_ids[bi])
+                kept_devs.push(before_devs[bi])
+            }
+        }
+        assert kept_ids.len() == 39u64
+        for i in 0..kept_ids.len() {
+            let o = s.offers[i]
+            assert o.obj_id == kept_ids[i]
+            assert o.device_id == kept_devs[i]
+            assert !o.is_primary
+        }
+        let sk = 39u64
+        for i in 0..s.wl_devices.len() {
+            let dev = s.wl_devices[i]
+            if vein.VeinSys.wl_obj_client(dev) == cids[0] {
+                let o = s.offers[sk]
+                assert o.device_id == dev && o.client_id == cids[0]
+                assert !o.is_primary && o.is_internal
+                assert !before_ids.contains(o.obj_id)
+                sk += 1u64
+            }
+        }
+        assert sk == 44u64
+        let psk = 44u64
+        for i in 0..s.zwp_primary_devices.len() {
+            let dev = s.zwp_primary_devices[i]
+            if vein.VeinSys.wl_obj_client(dev) == cids[0] {
+                let o = s.offers[psk]
+                assert o.device_id == dev && o.client_id == cids[0]
+                assert o.is_primary && o.is_internal
+                psk += 1u64
+            }
+        }
+        assert psk == 47u64
+        for i in 0..s.gtk_primary_devices.len() {
+            let dev = s.gtk_primary_devices[i]
+            if vein.VeinSys.wl_obj_client(dev) == cids[0] {
+                let o = s.offers[psk]
+                assert o.device_id == dev && o.client_id == cids[0]
+                assert o.is_primary && o.is_internal
+                psk += 1u64
+            }
+        }
+        assert psk == 50u64
+        for i in 0..50u64 {
+            for j in (i + 1u64)..50u64 {
+                assert s.offers[i].obj_id != s.offers[j].obj_id
+                assert !(s.offers[i].device_id == s.offers[j].device_id && s.offers[i].is_primary == s.offers[j].is_primary)
+            }
+        }
+        let raw_events2 = ppd_read_wire_events(cfds[0], d)
+        let groups2 = ppd_parse_offer_groups(raw_events2.view_of())
+        assert groups2.len() == 11u64
+        for gi in 0..groups2.len() {
+            let g = groups2[gi]
+            if gi < 5u64 {
+                assert g.sel_opcode == vein.proto.EV_WL_DATA_DEVICE_SELECTION
+                assert ppd_mimes_equal(g.mimes.view_of(), cmimes.view_of())
+            } else if gi < 8u64 {
+                assert g.sel_opcode == vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION
+                assert ppd_mimes_equal(g.mimes.view_of(), pmimes.view_of())
+            } else {
+                assert g.sel_opcode == vein.proto.EV_GTK_PRIMARY_SELECTION_DEVICE_SELECTION
+                assert ppd_mimes_equal(g.mimes.view_of(), pmimes.view_of())
+            }
+        }
+
+        // Primary broadcast: replaces c0's 6 primary offers and adds all 12+12+12+12 = 48 primary offers.
+        let step2_ids: Vec<u64> = []
+        let step2_devs: Vec<u64> = []
+        let step2_prim: Vec<bool> = []
+        for o in s.offers {
+            step2_ids.push(o.obj_id)
+            step2_devs.push(o.device_id)
+            step2_prim.push(o.is_primary)
+        }
+        s.broadcast_selection(true)
+        assert s.offers.len() == 92u64
+        let fk = 0u64
+        for i in 0..step2_ids.len() {
+            if !step2_prim[i] {
+                let o = s.offers[fk]
+                assert o.obj_id == step2_ids[i]
+                assert o.device_id == step2_devs[i]
+                assert !o.is_primary
+                fk += 1u64
+            }
+        }
+        assert fk == 44u64
+        for i in 0..s.zwp_primary_devices.len() {
+            let dev = s.zwp_primary_devices[i]
+            let o = s.offers[fk]
+            assert o.device_id == dev && o.is_primary && o.is_internal
+            assert !step2_ids.contains(o.obj_id)
+            fk += 1u64
+        }
+        for i in 0..s.gtk_primary_devices.len() {
+            let dev = s.gtk_primary_devices[i]
+            let o = s.offers[fk]
+            assert o.device_id == dev && o.is_primary && o.is_internal
+            assert !step2_ids.contains(o.obj_id)
+            fk += 1u64
+        }
+        for i in 0..s.wlr_control_devices.len() {
+            let dev = s.wlr_control_devices[i]
+            let o = s.offers[fk]
+            assert o.device_id == dev && o.is_primary && o.is_internal
+            assert !step2_ids.contains(o.obj_id)
+            fk += 1u64
+        }
+        for i in 0..s.ext_control_devices.len() {
+            let dev = s.ext_control_devices[i]
+            let o = s.offers[fk]
+            assert o.device_id == dev && o.is_primary && o.is_internal
+            assert !step2_ids.contains(o.obj_id)
+            fk += 1u64
+        }
+        assert fk == 92u64
+        let raw_events3 = ppd_read_wire_events(cfds[0], d)
+        let groups3 = ppd_parse_offer_groups(raw_events3.view_of())
+        assert groups3.len() == 12u64
+        let gi3 = 0u64
+        while gi3 < groups3.len() {
+            let g = groups3[gi3]
+            assert ppd_mimes_equal(g.mimes.view_of(), pmimes.view_of())
+            if gi3 < 6u64 {
+                assert g.sel_opcode == vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION
+            } else {
+                assert g.sel_opcode == vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION
+            }
+            gi3 += 1u64
+        }
+
+        // Repeating broadcast(true) must replace each primary offer instead of duplicating it.
+        let snap_ids: Vec<u64> = []
+        let snap_devs: Vec<u64> = []
+        let snap_prim: Vec<bool> = []
+        for o in s.offers {
+            snap_ids.push(o.obj_id)
+            snap_devs.push(o.device_id)
+            snap_prim.push(o.is_primary)
+        }
+        s.broadcast_selection(true)
+        assert s.offers.len() == 92u64
+        for i in 0..44u64 {
+            let o = s.offers[i]
+            assert o.obj_id == snap_ids[i]
+            assert o.device_id == snap_devs[i]
+            assert !o.is_primary
+        }
+        for i in 44..92u64 {
+            let o = s.offers[i]
+            assert o.device_id == snap_devs[i]
+            assert o.is_primary
+            assert o.obj_id != snap_ids[i]
+            assert !snap_ids.contains(o.obj_id)
+        }
+        for i in 0..s.offers.len() {
+            assert all_devs.contains(s.offers[i].device_id)
+            for j in (i + 1u64)..s.offers.len() {
+                assert s.offers[i].obj_id != s.offers[j].obj_id
+                assert !(s.offers[i].device_id == s.offers[j].device_id && s.offers[i].is_primary == s.offers[j].is_primary)
+            }
+        }
+        // Exact per-device coverage: 1 non-primary for wl, 1 primary for zwp/gtk, 2 (primary+non-primary) for control devices.
+        for dev in s.wl_devices {
+            let cnt = 0u64
+            for o in s.offers {
+                if o.device_id == dev {
+                    assert !o.is_primary
+                    cnt += 1u64
+                }
+            }
+            assert cnt == 1u64
+        }
+        for dev in s.zwp_primary_devices {
+            let cnt = 0u64
+            for o in s.offers {
+                if o.device_id == dev {
+                    assert o.is_primary
+                    cnt += 1u64
+                }
+            }
+            assert cnt == 1u64
+        }
+        for dev in s.gtk_primary_devices {
+            let cnt = 0u64
+            for o in s.offers {
+                if o.device_id == dev {
+                    assert o.is_primary
+                    cnt += 1u64
+                }
+            }
+            assert cnt == 1u64
+        }
+        for dev in s.wlr_control_devices {
+            let cnt = 0u64
+            let prim_cnt = 0u64
+            for o in s.offers {
+                if o.device_id == dev {
+                    if o.is_primary { prim_cnt += 1u64 }
+                    cnt += 1u64
+                }
+            }
+            assert cnt == 2u64 && prim_cnt == 1u64
+        }
+        for dev in s.ext_control_devices {
+            let cnt = 0u64
+            let prim_cnt = 0u64
+            for o in s.offers {
+                if o.device_id == dev {
+                    if o.is_primary { prim_cnt += 1u64 }
+                    cnt += 1u64
+                }
+            }
+            assert cnt == 2u64 && prim_cnt == 1u64
+        }
+
+        d.destroy()
+        for fd in cfds {
+            if fd >= 0i32 {
+                let _ = artery.sys.ArterySys.fd_close(fd)
+            }
+        }
+    }
+}
+
+test "xdg activation tokens scale to 144 tokens with out-of-order redemption ttl expiry and exact remaining list" {
+    provide { vein.VeinSys } {
+        let xdg = vein.handlers.XdgShellState.new()
+        let space = vein.desktop.Space.new()
+        xdg.record_user_action_serial(777u32)
+        assert xdg.is_user_action_serial_valid(777u32)
+
+        let ext_count: u64 = 128u64
+        for i in 0..ext_count {
+            let app = "app-${i % 8u64}"
+            let created = 1000u64 + i * 100u64
+            let tok = xdg.mint_external_token(app, created)
+            assert tok == "vein-act-${i + 1u64}"
+            assert xdg.tokens.len() == i + 1u64
+            let rec = xdg.tokens[i]
+            assert rec.token == tok
+            assert rec.app_id == app
+            assert rec.created_ms == created
+            assert rec.obj_id == 0u64 && rec.client_id == 0u64
+            assert rec.serial == 0u32 && rec.seat_obj_id == 0u64
+            assert rec.external && rec.committed
+        }
+        assert xdg.tokens.len() == 128u64
+        assert xdg.next_token_id == 129u64
+
+        // Add 16 client activation tokens via GET_ACTIVATION_TOKEN + SET_SERIAL/SET_APP_ID/COMMIT.
+        xdg.set_clock_ms(5000u64)
+        for i in 0..16u64 {
+            let _ = xdg.handle_event(
+                ppd_mk_req(
+                    1u64,
+                    500u64,
+                    vein.proto.IFACE_XDG_ACTIVATION_V1,
+                    vein.proto.REQ_XDG_ACTIVATION_V1_GET_ACTIVATION_TOKEN,
+                    6000u64 + i,
+                    [vein.wl.RawArg.empty()],
+                    [],
+                ),
+                mut space,
+            )
+        }
+        assert xdg.tokens.len() == 144u64
+        assert xdg.next_token_id == 145u64
+        for i in 0..16u64 {
+            let tok_obj = 6000u64 + i
+            let serial = if i == 14u64 { 0u32 } else { 777u32 }
+            let _ = xdg.handle_event(
+                ppd_mk_req(
+                    1u64,
+                    tok_obj,
+                    vein.proto.IFACE_XDG_ACTIVATION_TOKEN_V1,
+                    vein.proto.REQ_XDG_ACTIVATION_TOKEN_V1_SET_SERIAL,
+                    0u64,
+                    [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(50u64)],
+                    [],
+                ),
+                mut space,
+            )
+            let papp: Vec<u8> = []
+            let a_app = ppd_mk_str_arg(mut papp, "client-app-${i}")
+            let _ = xdg.handle_event(
+                ppd_mk_req(
+                    1u64,
+                    tok_obj,
+                    vein.proto.IFACE_XDG_ACTIVATION_TOKEN_V1,
+                    vein.proto.REQ_XDG_ACTIVATION_TOKEN_V1_SET_APP_ID,
+                    0u64,
+                    [a_app],
+                    move papp,
+                ),
+                mut space,
+            )
+            let _ = xdg.handle_event(
+                ppd_mk_req(
+                    1u64,
+                    tok_obj,
+                    vein.proto.IFACE_XDG_ACTIVATION_TOKEN_V1,
+                    vein.proto.REQ_XDG_ACTIVATION_TOKEN_V1_COMMIT,
+                    0u64,
+                    [],
+                    [],
+                ),
+                mut space,
+            )
+        }
+        for i in 0..16u64 {
+            let rec = xdg.tokens[128u64 + i]
+            assert rec.token == "vein-act-${129u64 + i}"
+            assert rec.app_id == "client-app-${i}"
+            assert rec.obj_id == 6000u64 + i
+            assert rec.client_id == 1u64
+            assert rec.created_ms == 5000u64
+            assert !rec.external && rec.committed
+            if i == 14u64 {
+                assert rec.serial == 0u32
+            } else {
+                assert rec.serial == 777u32
+            }
+        }
+
+        xdg.set_clock_ms(13700u64)
+
+        // Out-of-order redemption: client 15 valid, external 127 valid, external 27 exact TTL boundary valid.
+        ppd_xdg_activate(mut xdg, mut space, "vein-act-144", 9001u64)
+        ppd_xdg_activate(mut xdg, mut space, "vein-act-128", 9002u64)
+        ppd_xdg_activate(mut xdg, mut space, "vein-act-28", 9003u64)
+        // Expired: external 26 (> TTL) and external 0.
+        ppd_xdg_activate(mut xdg, mut space, "vein-act-27", 9100u64)
+        ppd_xdg_activate(mut xdg, mut space, "vein-act-1", 9101u64)
+        // Client 14 has serial 0, so auth fails (removed, not queued).
+        ppd_xdg_activate(mut xdg, mut space, "vein-act-143", 9102u64)
+        // External 50 still inside TTL.
+        ppd_xdg_activate(mut xdg, mut space, "vein-act-51", 9004u64)
+        // Unknown token is ignored entirely.
+        ppd_xdg_activate(mut xdg, mut space, "vein-act-9999", 9199u64)
+
+        assert xdg.pending_activations.len() == 4u64
+        assert xdg.pending_activations[0].target_surface_id == 9001u64
+        assert xdg.pending_activations[0].app_id == "client-app-15"
+        assert xdg.pending_activations[0].token == "vein-act-144"
+        assert xdg.pending_activations[1].target_surface_id == 9002u64
+        assert xdg.pending_activations[1].app_id == "app-${127u64 % 8u64}"
+        assert xdg.pending_activations[1].token == "vein-act-128"
+        assert xdg.pending_activations[2].target_surface_id == 9003u64
+        assert xdg.pending_activations[2].app_id == "app-${27u64 % 8u64}"
+        assert xdg.pending_activations[2].token == "vein-act-28"
+        assert xdg.pending_activations[3].target_surface_id == 9004u64
+        assert xdg.pending_activations[3].app_id == "app-${50u64 % 8u64}"
+        assert xdg.pending_activations[3].token == "vein-act-51"
+
+        // Removed: ext 0, ext 26, ext 27, ext 50, ext 127, client 14, client 15 => 137 remain in original order.
+        assert xdg.tokens.len() == 137u64
+        let k = 0u64
+        for i in 1..26u64 {
+            let rec = xdg.tokens[k]
+            assert rec.token == "vein-act-${i + 1u64}"
+            assert rec.app_id == "app-${i % 8u64}"
+            assert rec.created_ms == 1000u64 + i * 100u64
+            assert rec.external && rec.committed
+            assert rec.obj_id == 0u64 && rec.client_id == 0u64
+            k += 1u64
+        }
+        for i in 28..50u64 {
+            let rec = xdg.tokens[k]
+            assert rec.token == "vein-act-${i + 1u64}"
+            assert rec.app_id == "app-${i % 8u64}"
+            assert rec.created_ms == 1000u64 + i * 100u64
+            assert rec.external && rec.committed
+            assert rec.obj_id == 0u64 && rec.client_id == 0u64
+            k += 1u64
+        }
+        for i in 51..127u64 {
+            let rec = xdg.tokens[k]
+            assert rec.token == "vein-act-${i + 1u64}"
+            assert rec.app_id == "app-${i % 8u64}"
+            assert rec.created_ms == 1000u64 + i * 100u64
+            assert rec.external && rec.committed
+            assert rec.obj_id == 0u64 && rec.client_id == 0u64
+            k += 1u64
+        }
+        for i in 0..14u64 {
+            let rec = xdg.tokens[k]
+            assert rec.token == "vein-act-${129u64 + i}"
+            assert rec.app_id == "client-app-${i}"
+            assert rec.created_ms == 5000u64
+            assert !rec.external && rec.committed
+            assert rec.obj_id == 6000u64 + i && rec.client_id == 1u64
+            k += 1u64
+        }
+        assert k == 137u64 && k == xdg.tokens.len()
+        assert xdg.next_token_id == 145u64
+    }
+}
+
+test "xdg toplevel title and app_id bursts keep window metadata parity across 48 windows" {
+    provide { vein.VeinSys } {
+        let xdg = vein.handlers.XdgShellState.new()
+        let space = vein.desktop.Space.new()
+        let count: u64 = 48u64
+        for i in 0..count {
+            let cid = 1u64 + (i % 4u64)
+            ppd_spawn_toplevel(
+                mut xdg,
+                mut space,
+                cid,
+                1000u64 + i,
+                10_000u64 + i,
+                20_000u64 + i,
+                30_000u64 + i,
+            )
+        }
+        assert xdg.toplevels.len() == count
+        assert xdg.surfaces.len() == count
+        assert space.windows.len() == count
+        for i in 0..count {
+            let tl = xdg.toplevels[i]
+            let win = space.windows[i]
+            assert tl.obj_id == 30_000u64 + i
+            assert tl.xdg_surface_id == 20_000u64 + i
+            assert tl.surface_id == 10_000u64 + i
+            assert tl.client_id == 1u64 + (i % 4u64)
+            assert tl.window_id == i + 1u64
+            assert win.id == tl.window_id
+            assert win.surface_id == tl.surface_id
+            assert win.title == "" && win.app_id == ""
+            assert tl.title == "" && tl.app_id == ""
+        }
+
+        for round in 0..8u64 {
+            // Alternate ascending and descending bursts to exercise out-of-order metadata updates.
+            for step in 0..count {
+                let i = if (round % 2u64) == 0u64 { step } else { count - 1u64 - step }
+                let title = "round-${round}-title-${i}"
+                let app_id = "org.artery.burst.app${i}.round${round}"
+                let ptitle: Vec<u8> = []
+                let atitle = ppd_mk_str_arg(mut ptitle, title)
+                let _ = xdg.handle_event(
+                    ppd_mk_req(
+                        1u64,
+                        30_000u64 + i,
+                        vein.proto.IFACE_XDG_TOPLEVEL,
+                        vein.proto.REQ_XDG_TOPLEVEL_SET_TITLE,
+                        0u64,
+                        [atitle],
+                        move ptitle,
+                    ),
+                    mut space,
+                )
+                let papp: Vec<u8> = []
+                let aapp = ppd_mk_str_arg(mut papp, app_id)
+                let _ = xdg.handle_event(
+                    ppd_mk_req(
+                        1u64,
+                        30_000u64 + i,
+                        vein.proto.IFACE_XDG_TOPLEVEL,
+                        vein.proto.REQ_XDG_TOPLEVEL_SET_APP_ID,
+                        0u64,
+                        [aapp],
+                        move papp,
+                    ),
+                    mut space,
+                )
+            }
+            for i in 0..count {
+                let title = "round-${round}-title-${i}"
+                let app_id = "org.artery.burst.app${i}.round${round}"
+                let tl = xdg.toplevels[i]
+                let win = space.windows[i]
+                assert tl.title == title
+                assert win.title == title
+                assert tl.app_id == app_id
+                assert win.app_id == app_id
+                assert win.id == tl.window_id
+                assert win.surface_id == tl.surface_id
+            }
+        }
+        assert xdg.toplevels.len() == count
+        assert space.windows.len() == count
+    }
+}
+
+test "portal restore token json caps at remembered limit and round-trips overflow" {
+    assert artery.services.REMEMBERED_LIMIT == 32u64
+    assert artery.services.RESTORE_VENDOR == "viewport"
+    assert artery.services.RESTORE_VERSION == 2u32
+
+    // Exact max capacity round-trip.
+    let exact: Vec<artery.services.RememberedSource> = []
+    for i in 0..32u64 {
+        exact.push(artery.services.RememberedSource {
+            vendor: artery.services.RESTORE_VENDOR,
+            version: artery.services.RESTORE_VERSION,
+            app_id: "org.exact.app${i}",
+            source_type: artery.services.SOURCE_MONITOR,
+            target_name: "exact-target-${i}",
+        })
+    }
+    let exact_raw = artery.services.serialize_restore_tokens_json(exact.view_of())
+    let exact_back = artery.services.parse_restore_tokens_json(exact_raw)
+    assert exact_back.len() == 32u64
+    for i in 0..32u64 {
+        let t = exact_back[i]
+        assert t.vendor == "viewport" && t.version == 2u32
+        assert t.app_id == "org.exact.app${i}"
+        assert t.source_type == artery.services.SOURCE_MONITOR
+        assert t.target_name == "exact-target-${i}"
+    }
+
+    // Serialization filters invalid tokens first, then keeps the tail 32 valid entries.
+    let mixed: Vec<artery.services.RememberedSource> = []
+    for i in 0..45u64 {
+        if i == 3u64 {
+            mixed.push(artery.services.RememberedSource {
+                vendor: "evil", version: 2u32, app_id: "bad-vendor",
+                source_type: artery.services.SOURCE_MONITOR, target_name: "bad-vendor-target",
+            })
+        } else if i == 10u64 {
+            mixed.push(artery.services.RememberedSource {
+                vendor: "viewport", version: 1u32, app_id: "bad-version",
+                source_type: artery.services.SOURCE_MONITOR, target_name: "bad-version-target",
+            })
+        } else if i == 20u64 {
+            mixed.push(artery.services.RememberedSource {
+                vendor: "viewport", version: 2u32, app_id: "bad-empty",
+                source_type: artery.services.SOURCE_MONITOR, target_name: "",
+            })
+        } else if i == 30u64 {
+            mixed.push(artery.services.RememberedSource {
+                vendor: "other", version: 2u32, app_id: "bad-other",
+                source_type: artery.services.SOURCE_WINDOW, target_name: "bad-other-target",
+            })
+        }
+        if i < 40u64 {
+            mixed.push(artery.services.RememberedSource {
+                vendor: artery.services.RESTORE_VENDOR,
+                version: artery.services.RESTORE_VERSION,
+                app_id: "org.mixed.app${i}",
+                source_type: if (i % 2u64) == 0u64 { artery.services.SOURCE_MONITOR } else { artery.services.SOURCE_WINDOW },
+                target_name: "mixed-target-${i}",
+            })
+        }
+    }
+    assert mixed.len() == 44u64
+    let mixed_back = artery.services.parse_restore_tokens_json(artery.services.serialize_restore_tokens_json(mixed.view_of()))
+    assert mixed_back.len() == 32u64
+    for i in 0..32u64 {
+        let src_i = i + 8u64
+        let t = mixed_back[i]
+        assert t.app_id == "org.mixed.app${src_i}"
+        assert t.target_name == "mixed-target-${src_i}"
+        assert t.vendor == "viewport" && t.version == 2u32
+        assert t.source_type == if (src_i % 2u64) == 0u64 { artery.services.SOURCE_MONITOR } else { artery.services.SOURCE_WINDOW }
+    }
+    assert !artery.services.serialize_restore_tokens_json(mixed.view_of()).contains("bad-vendor-target")
+    assert !artery.services.serialize_restore_tokens_json(mixed.view_of()).contains("bad-version-target")
+    assert !artery.services.serialize_restore_tokens_json(mixed.view_of()).contains("mixed-target-7\"")
+
+    // Parsing > REMEMBERED_LIMIT raw valid entries keeps the FIRST 32 valid entries in file order.
+    let big: Vec<artery.services.RememberedSource> = []
+    for i in 0..45u64 {
+        if i == 0u64 || i == 22u64 {
+            big.push(artery.services.RememberedSource {
+                vendor: "evil", version: 2u32, app_id: "raw-bad-${i}",
+                source_type: artery.services.SOURCE_MONITOR, target_name: "raw-bad-target-${i}",
+            })
+        }
+        if i < 40u64 {
+            big.push(artery.services.RememberedSource {
+                vendor: "viewport", version: 2u32,
+                app_id: "org.raw.app${i}",
+                source_type: artery.services.SOURCE_VIRTUAL,
+                target_name: "raw-target-${i}",
+            })
+        }
+    }
+    let big_raw = std.json.encode(big)
+    let big_back = artery.services.parse_restore_tokens_json(big_raw)
+    assert big_back.len() == 32u64
+    for i in 0..32u64 {
+        let t = big_back[i]
+        assert t.app_id == "org.raw.app${i}"
+        assert t.target_name == "raw-target-${i}"
+        assert t.source_type == artery.services.SOURCE_VIRTUAL
+        assert t.vendor == "viewport" && t.version == 2u32
+    }
+    // Invalid JSON and JSON containing invalid entries only yields an empty list.
+    assert artery.services.parse_restore_tokens_json("not json").is_empty()
+    assert artery.services.parse_restore_tokens_json("{}").is_empty()
+    assert artery.services.parse_restore_tokens_json("[]").is_empty()
+    let empty_restore: Vec<artery.services.RememberedSource> = []
+    let empty_raw = artery.services.serialize_restore_tokens_json(empty_restore.view_of())
+    assert artery.services.parse_restore_tokens_json(empty_raw).is_empty()
+}
+
+test "shortcut grant json round-trips multi-app stores and strips invalid chords" {
+    assert artery.services.MAX_SHORTCUTS_PER_PICKER == 64u64
+    let store = artery.services.ShortcutStore.new()
+    let app_count: u64 = 16u64
+    for a in 0..app_count {
+        let scs = ppd_build_shortcuts(a)
+        assert scs.len() == 8u64
+        store.remember("org.example.app${a}", scs.view_of())
+    }
+    assert store.granted.len() == app_count
+    let raw = artery.services.serialize_grants_json(store)
+    let loaded = artery.services.parse_grants_json(raw)
+    assert loaded.granted.len() == app_count
+    for a in 0..app_count {
+        let app_id = "org.example.app${a}"
+        let expected = ppd_build_shortcuts(a)
+        assert loaded.covers(app_id, expected.view_of())
+        assert loaded.covers("org.example.app${a + 16u64}", expected.view_of()) == false
+        let fewer: Vec<artery.services.GrantedShortcut> = []
+        for i in 0..7u64 {
+            fewer.push(expected[i].clone())
+        }
+        assert loaded.covers(app_id, fewer.view_of()) == false
+    }
+
+    // Tampered / malformed chords in the persisted JSON are stripped, empty app maps dropped.
+    let tampered = "{\"org.clean.app\":{\"a\":\"CTRL+k\",\"b\":\"SUPER+F5\",\"c\":\"CTRL+Alt+Delete\"},\"org.mixed.app\":{\"log\":\"a\",\"num\":\"x\",\"empty\":\"\",\"ok\":\"ALT+Tab\",\"ctrlj\":\"CTRL+j\"},\"org.onlybad.app\":{\"log\":\"z\",\"empty\":\"\"},\"\":{\"x\":\"CTRL+x\"},\"org.empty.app\":{}}"
+    let parsed = artery.services.parse_grants_json(tampered)
+    assert parsed.granted.len() == 2u64
+    assert parsed.granted.contains("org.clean.app")
+    assert parsed.granted.contains("org.mixed.app")
+    assert !parsed.granted.contains("org.onlybad.app")
+    assert !parsed.granted.contains("org.empty.app")
+    assert !parsed.granted.contains("")
+    let clean: Vec<artery.services.GrantedShortcut> = [
+        artery.services.GrantedShortcut { id: "a", description: "", chord: "CTRL+k", has_command_mod: true },
+        artery.services.GrantedShortcut { id: "b", description: "", chord: "SUPER+F5", has_command_mod: true },
+        artery.services.GrantedShortcut { id: "c", description: "", chord: "CTRL+Alt+Delete", has_command_mod: true },
+    ]
+    assert parsed.covers("org.clean.app", clean.view_of())
+    let mixed_ok: Vec<artery.services.GrantedShortcut> = [
+        artery.services.GrantedShortcut { id: "ok", description: "", chord: "ALT+Tab", has_command_mod: true },
+        artery.services.GrantedShortcut { id: "ctrlj", description: "", chord: "CTRL+j", has_command_mod: true },
+    ]
+    assert parsed.covers("org.mixed.app", mixed_ok.view_of())
+
+    // A store remembered with invalid chords serializes them but parse re-validates and strips them.
+    let dirty = artery.services.ShortcutStore.new()
+    let dirty_scs: Vec<artery.services.GrantedShortcut> = [
+        artery.services.GrantedShortcut { id: "valid", description: "", chord: "CTRL+k", has_command_mod: true },
+        artery.services.GrantedShortcut { id: "printable", description: "", chord: "a", has_command_mod: false },
+        artery.services.GrantedShortcut { id: "empty", description: "", chord: "", has_command_mod: false },
+    ]
+    dirty.remember("org.dirty.app", dirty_scs.view_of())
+    let dirty_back = artery.services.parse_grants_json(artery.services.serialize_grants_json(dirty))
+    assert dirty_back.granted.len() == 1u64
+    let only_valid: Vec<artery.services.GrantedShortcut> = [
+        artery.services.GrantedShortcut { id: "valid", description: "", chord: "CTRL+k", has_command_mod: true },
+    ]
+    assert dirty_back.covers("org.dirty.app", only_valid.view_of())
+
+    // Replacing an app's remembered grants replaces the whole map entry.
+    store.remember("org.example.app0", only_valid.view_of())
+    assert store.covers("org.example.app0", only_valid.view_of())
+    assert store.covers("org.example.app0", ppd_build_shortcuts(0u64).view_of()) == false
+    assert store.granted.len() == app_count
+
+    // Malformed JSON yields an empty store.
+    assert artery.services.parse_grants_json("{not json").granted.len() == 0u64
+    assert artery.services.parse_grants_json("[]").granted.len() == 0u64
+    assert artery.services.parse_grants_json("{}").granted.len() == 0u64
+}
+
+test "notification history json caps at limit and retains exact tail via service ipc" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+    } {
+        let rt = ppd_new_runtime()?
+        let svc = artery.services.NotificationService.new(32u64)
+        for i in 0..40u64 {
+            let urgent = (i % 3u64).to_u8()
+            let image = if i == 39u64 { "/tmp/shot.png" } else { "" }
+            let desktop = if i == 39u64 { "app39.desktop" } else { "" }
+            let (id, _) = svc.notify_at(
+                "app-${i % 5u64}",
+                0u32,
+                "",
+                "summary-${i}",
+                "body-${i}",
+                [],
+                -1i32,
+                urgent,
+                "",
+                "",
+                false,
+                false,
+                image,
+                desktop,
+                .Some(":1.${i}"),
+                1000u64 + i * 10u64,
+            )
+            assert id == (i + 1u64).to_u32()
+            rt.dbus_state.notif_times.insert(id, 2000i64 + i.to_i64())
+        }
+        assert svc.history.len() == 32u64
+        assert svc.history[0].id == 9u32
+        assert svc.history[31].id == 40u32
+
+        // Replacing an in-window notification updates it in place without changing tail membership.
+        let (repl_id, _) = svc.notify_at(
+            "app-4",
+            20u32,
+            "",
+            "replaced-20",
+            "replaced-body-20",
+            [],
+            -1i32,
+            1u8,
+            "",
+            "",
+            false,
+            false,
+            "",
+            "",
+            .Some(":1.19"),
+            1500u64,
+        )
+        assert repl_id == 20u32
+        assert svc.history.len() == 32u64
+        assert svc.history[11].id == 20u32
+        assert svc.history[11].summary == "replaced-20"
+
+        // Transient notifications get ids but never enter history.
+        let (tr_id, _) = svc.notify_at(
+            "app-transient",
+            0u32,
+            "",
+            "transient",
+            "gone",
+            [],
+            -1i32,
+            1u8,
+            "",
+            "",
+            false,
+            true,
+            "",
+            "",
+            .Some(":1.99"),
+            1600u64,
+        )
+        assert tr_id == 41u32
+        assert svc.history.len() == 32u64
+        assert svc.history[31].id == 40u32
+
+        rt.notifications = move svc
+        let state = new_test_state()
+        let cid = add_mock_ipc_client(mut state, false, false)
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, cid, "{\"type\":\"notification.list\"}")
+        let lines = take_client_lines(mut state, cid)
+        assert lines.len() == 1u64
+        let line0 = lines[0].clone()
+        let msg_opt: Option<PpdNotificationHistoryMsg> = try {
+            .Some(std.json.decode<PpdNotificationHistoryMsg>(line0)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        assert msg_opt is .Some(_)
+        let .Some(msg) = msg_opt else { return }
+        assert msg.kind == "notification.history"
+        assert msg.items.len() == 32u64
+        for idx in 0..32u64 {
+            let item = msg.items[idx]
+            let id = 40u32 - idx.to_u32()
+            let i = id.to_u64() - 1u64
+            assert item.id == id
+            assert item.app == "app-${i % 5u64}"
+            if id == 20u32 {
+                assert item.summary == "replaced-20"
+                assert item.body == "replaced-body-20"
+            } else {
+                assert item.summary == "summary-${i}"
+                assert item.body == "body-${i}"
+            }
+            assert item.icon == ""
+            assert item.urgency == (i % 3u64).to_u8()
+            assert item.at == 2000i64 + i.to_i64()
+            if id == 40u32 {
+                assert item.image_path == .Some("/tmp/shot.png")
+                assert item.desktop_entry == .Some("app39.desktop")
+            } else {
+                assert item.image_path is .None
+                assert item.desktop_entry is .None
+            }
+            assert item.id != 41u32
+        }
+
+        // Empty history serializes to a valid notification.history envelope with no items.
+        rt.notifications.history = []
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, cid, "{\"type\":\"notification.list\"}")
+        let lines_empty = take_client_lines(mut state, cid)
+        assert lines_empty.len() == 1u64
+        let line_empty = lines_empty[0].clone()
+        let empty_opt: Option<PpdNotificationHistoryMsg> = try {
+            .Some(std.json.decode<PpdNotificationHistoryMsg>(line_empty)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        assert empty_opt is .Some(_)
+        let .Some(empty_msg) = empty_opt else { return }
+        assert empty_msg.kind == "notification.history"
+        assert empty_msg.items.is_empty()
+
+        ppd_destroy_runtime(move rt)
+    }
+}
