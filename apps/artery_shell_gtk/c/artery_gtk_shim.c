@@ -151,6 +151,8 @@ typedef struct {
     int has_uri;
     GtkApplication *app;
     WebKitWebView *view;
+    GtkCssProvider *css;
+    GdkDisplay *css_display;
     uint64_t user;
     ArteryGtkMessageCb on_message;
     ArteryGtkOriginAllowedCb check_origin;
@@ -310,10 +312,27 @@ int artery_gtk_eval_script(const char *script)
     return 0;
 }
 
+static void remove_css_provider(ArteryGtkShell *s)
+{
+    if (s->css != NULL) {
+        if (s->css_display != NULL) {
+            gtk_style_context_remove_provider_for_display(
+                s->css_display, GTK_STYLE_PROVIDER(s->css));
+            s->css_display = NULL;
+        }
+        g_object_unref(s->css);
+        s->css = NULL;
+    }
+}
+
 static void apply_shell_reload(ArteryGtkShell *s, int bypass_cache)
 {
     s->loaded = 0;
+    if (s->view == NULL) {
+        return;
+    }
     if (s->showing == ARTERY_SHOWING_FALLBACK) {
+        s->origin_allowed = 0;
         webkit_web_view_load_html(s->view,
             s->fallback_html != NULL ? s->fallback_html : "",
             ARTERY_GTK_FALLBACK_URI);
@@ -612,6 +631,7 @@ static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent evt,
         return FALSE;
     }
     s->showing = ARTERY_SHOWING_FALLBACK;
+    s->origin_allowed = 0;
     webkit_web_view_load_html(view,
         s->fallback_html != NULL ? s->fallback_html : "",
         ARTERY_GTK_FALLBACK_URI);
@@ -632,6 +652,7 @@ static void on_web_process_terminated(WebKitWebView *view,
         s->crashes = 0;
         s->died = 0;
         s->slow_reloads = 0;
+        cancel_pending_reload(s);
     }
     s->last_death_us = now;
     s->died++;
@@ -641,7 +662,9 @@ static void on_web_process_terminated(WebKitWebView *view,
         if (s->slow_reloads > ARTERY_GTK_DEGRADED_RELOAD_LIMIT) {
             s->exit_code = ARTERY_GTK_EXIT_DEGRADED_EXHAUSTED;
             s->has_exit_code = 1;
-            g_application_quit(G_APPLICATION(s->app));
+            if (s->app != NULL) {
+                g_application_quit(G_APPLICATION(s->app));
+            }
             return;
         }
         guint delay = 1u << (s->slow_reloads - 1u);
@@ -656,20 +679,24 @@ static void on_web_process_terminated(WebKitWebView *view,
     s->crashes++;
     if (s->crashes < ARTERY_GTK_CRASH_LIMIT) {
         cancel_pending_reload(s);
-        apply_shell_reload(s, 0);
+        s->pending_reload_id = g_idle_add(on_pending_reload_timer, s);
         return;
     }
     if (!s->degraded) {
         s->exit_code = ARTERY_GTK_EXIT_RETRY_WITHOUT_DMABUF;
         s->has_exit_code = 1;
-        g_application_quit(G_APPLICATION(s->app));
+        if (s->app != NULL) {
+            g_application_quit(G_APPLICATION(s->app));
+        }
         return;
     }
     s->slow_reloads++;
     if (s->slow_reloads > ARTERY_GTK_DEGRADED_RELOAD_LIMIT) {
         s->exit_code = ARTERY_GTK_EXIT_DEGRADED_EXHAUSTED;
         s->has_exit_code = 1;
-        g_application_quit(G_APPLICATION(s->app));
+        if (s->app != NULL) {
+            g_application_quit(G_APPLICATION(s->app));
+        }
         return;
     }
     guint delay = 1u << (s->slow_reloads - 1u);
@@ -680,13 +707,28 @@ static void on_web_process_terminated(WebKitWebView *view,
     s->pending_reload_id = g_timeout_add_seconds(delay, on_pending_reload_timer, s);
 }
 
+static void on_window_destroy(GtkWidget *widget, gpointer user_data)
+{
+    (void)widget;
+    ArteryGtkShell *s = (ArteryGtkShell *)user_data;
+    cancel_pending_reload(s);
+    s->view = NULL;
+    remove_css_provider(s);
+}
+
 static void on_activate(GtkApplication *app, gpointer user_data)
 {
     ArteryGtkShell *s = (ArteryGtkShell *)user_data;
+    if (s->view != NULL) {
+        return;
+    }
     s->app = app;
 
     WebKitUserContentManager *mgr = webkit_user_content_manager_new();
-    webkit_user_content_manager_register_script_message_handler(mgr, "viewport", NULL);
+    if (!webkit_user_content_manager_register_script_message_handler(mgr, "viewport", NULL)) {
+        g_object_unref(mgr);
+        return;
+    }
     if (s->subframe_guard_js != NULL && s->subframe_guard_js[0] != '\0') {
         WebKitUserScript *guard = webkit_user_script_new(
             s->subframe_guard_js,
@@ -729,6 +771,7 @@ static void on_activate(GtkApplication *app, gpointer user_data)
     gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
     gtk_window_set_default_size(GTK_WINDOW(window), s->width, s->height);
     gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(view));
+    g_signal_connect(window, "destroy", G_CALLBACK(on_window_destroy), s);
 
     if (s->transparent) {
         GtkCssProvider *css = gtk_css_provider_new();
@@ -739,11 +782,13 @@ static void on_activate(GtkApplication *app, gpointer user_data)
         gtk_css_provider_load_from_data(css,
             "window, window > * { background: transparent; }", -1);
 #endif
+        GdkDisplay *display = gtk_widget_get_display(window);
         gtk_style_context_add_provider_for_display(
-            gtk_widget_get_display(window),
+            display,
             GTK_STYLE_PROVIDER(css),
             GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-        g_object_unref(css);
+        s->css = css;
+        s->css_display = display;
     }
 
     webkit_web_view_load_uri(view, s->shell_url);
@@ -829,7 +874,7 @@ int artery_gtk_run(
     shell.in_buf = NULL;
     free(shell.out_buf);
     shell.out_buf = NULL;
-
+    remove_css_provider(&shell);
     g_object_unref(app);
     g_active_shell = NULL;
 
