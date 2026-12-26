@@ -1303,6 +1303,15 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
                 s.cancel_owned_source(src, r.client_id)
                 return true
             }
+            // GTK3 (Firefox, etc.) re-issues set_selection on the currently active
+            // wl_data_source (e.g. after offering SAVE_TARGETS); treat re-setting the
+            // active clipboard source as idempotent rather than posting USED_SOURCE.
+            if src != 0u64 && src == s.clipboard_source && !s.clipboard_internal {
+                if serial_is_newer(serial, s.last_input_serial) {
+                    s.last_input_serial = serial
+                }
+                return true
+            }
             if !s.check_and_mark_source_used(src, r.obj_id, vein.proto.ENUM_WL_DATA_DEVICE_ERROR_USED_SOURCE, true) {
                 return true
             }
@@ -1581,6 +1590,12 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
                 s.cancel_owned_source(src, r.client_id)
                 return true
             }
+            if src != 0u64 && src == s.primary_source && !s.primary_internal {
+                if serial_is_newer(serial, s.last_input_serial) {
+                    s.last_input_serial = serial
+                }
+                return true
+            }
             if !s.check_and_mark_source_used(src, r.obj_id, 0u32, false) {
                 return true
             }
@@ -1662,6 +1677,12 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             if !s.source_owned_by(src, r.client_id) { return true }
             if !s.check_request_serial(r.obj_id, serial) || (is_reg && !s.has_selection_focus(r.client_id)) {
                 s.cancel_owned_source(src, r.client_id)
+                return true
+            }
+            if src != 0u64 && src == s.primary_source && !s.primary_internal {
+                if serial_is_newer(serial, s.last_input_serial) {
+                    s.last_input_serial = serial
+                }
                 return true
             }
             if !s.check_and_mark_source_used(src, r.obj_id, 0u32, false) {
@@ -2898,6 +2919,53 @@ test "selection data offer finish and set_actions enforce v3 and dnd offer state
         assert s.offers[4].dnd_actions == 0u32
         assert s.handle_event(sel_test_req(cid, v2_id, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_FINISH, 0u64, []))
         assert !s.offers[4].finished
+
+        vein.loop.VeinLoopSys.close_fd(cli_fd)
+        disp.destroy()
+    }
+}
+
+test "selection idempotent re-set of active source does not post USED_SOURCE while superseded reuse still does" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys } {
+        let disp = vein.wl.Display.create()?
+        let srv_fd: i32 = -1i32
+        let cli_fd: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd) == 0i32
+        let cid = vein.VeinSys.wl_client_create_fd(disp.handle, srv_fd, 0u32)
+        assert cid != 0u64
+        let dev = vein.VeinSys.wl_resource_create_server(cid, vein.proto.IFACE_WL_DATA_DEVICE, 3u32)
+        let src1 = vein.VeinSys.wl_resource_create_server(cid, vein.proto.IFACE_WL_DATA_SOURCE, 3u32)
+        let src2 = vein.VeinSys.wl_resource_create_server(cid, vein.proto.IFACE_WL_DATA_SOURCE, 3u32)
+        assert dev != 0u64 && src1 != 0u64 && src2 != 0u64
+
+        let s = SelectionState.new()
+        assert s.handle_event(sel_test_req(cid, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, dev, [vein.wl.RawArg.obj(1u64)]))
+        assert s.handle_event(sel_test_req(cid, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, src1, []))
+        assert s.handle_event(sel_test_req_str(cid, src1, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, "text/plain;charset=utf-8", [vein.wl.RawArg.empty()]))
+        assert s.handle_event(sel_test_req(cid, 10u64, vein.proto.IFACE_WL_DATA_DEVICE_MANAGER, vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, src2, []))
+        assert s.handle_event(sel_test_req_str(cid, src2, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, "text/plain;charset=utf-8", [vein.wl.RawArg.empty()]))
+
+        s.note_keyboard_focus_client(cid)
+        s.note_user_serial(5u32)
+        s.note_user_serial(6u32)
+        s.note_user_serial(7u32)
+
+        // First set_selection(src1, 5) activates src1.
+        assert s.handle_event(sel_test_req(cid, dev, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(src1), vein.wl.RawArg.uint(5u32)]))
+        assert s.clipboard_source == src1
+
+        // GTK3/Firefox calls offer("SAVE_TARGETS") then set_selection(src1, 5) again.
+        s.clipboard_changed = false
+        assert s.handle_event(sel_test_req_str(cid, src1, vein.proto.IFACE_WL_DATA_SOURCE, vein.proto.REQ_WL_DATA_SOURCE_OFFER, 0u64, "SAVE_TARGETS", [vein.wl.RawArg.empty()]))
+        assert s.handle_event(sel_test_req(cid, dev, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(src1), vein.wl.RawArg.uint(5u32)]))
+        assert s.clipboard_source == src1
+        assert !s.clipboard_changed
+
+        // Replacing with src2 supersedes src1; trying to reuse src1 afterward is still rejected.
+        assert s.handle_event(sel_test_req(cid, dev, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(src2), vein.wl.RawArg.uint(6u32)]))
+        assert s.clipboard_source == src2
+        assert s.handle_event(sel_test_req(cid, dev, vein.proto.IFACE_WL_DATA_DEVICE, vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION, 0u64, [vein.wl.RawArg.obj(src1), vein.wl.RawArg.uint(7u32)]))
+        assert s.clipboard_source == src2
 
         vein.loop.VeinLoopSys.close_fd(cli_fd)
         disp.destroy()
