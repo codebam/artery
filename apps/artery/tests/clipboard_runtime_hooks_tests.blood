@@ -1,0 +1,96 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for Clipboard portal runtime hooks: local selection, pending reads, remote selection take.
+namespace artery.tests
+
+test "clipboard hooks: notify_local_selection_changed clears remote buffer and signals granted sessions" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    assert d.clipboard_portal.request_clipboard("/sess/grant-a")
+    assert d.clipboard_portal.grant_session("/sess/grant-a", true)
+    assert d.clipboard_portal.request_clipboard("/sess/grant-b")
+    assert d.clipboard_portal.grant_session("/sess/grant-b", true)
+    assert d.clipboard_portal.request_clipboard("/sess/denied")
+    assert !d.clipboard_portal.grant_session("/sess/denied", false)
+    assert !d.clipboard_portal.is_enabled("/sess/denied")
+
+    // Stale pending remote selection state must be dropped by local ownership takeover.
+    d.pending_remote_clip_mimes.push("text/plain")
+    d.pending_remote_clip_bytes.push(99u8)
+    d.pending_remote_clip_ready = true
+
+    let mimes: Vec<str> = ["text/plain;charset=utf-8", "text/plain"]
+    provide { artery.sys.ArterySys } {
+        artery.runtime_dbus.notify_local_selection_changed(mut d, mimes)
+    }
+
+    assert d.pending_remote_clip_mimes.is_empty()
+    assert d.pending_remote_clip_bytes.is_empty()
+    assert !d.pending_remote_clip_ready
+    assert d.pending_owner_signals.len() == 2u64
+
+    let saw_a = false
+    let saw_b = false
+    for sig in d.pending_owner_signals {
+        assert !sig.session_is_owner
+        assert sig.mime_types.len() == 2u64
+        assert sig.mime_types.contains("text/plain;charset=utf-8")
+        assert sig.mime_types.contains("text/plain")
+        if sig.session_handle == "/sess/grant-a" { saw_a = true }
+        if sig.session_handle == "/sess/grant-b" { saw_b = true }
+        assert sig.session_handle != "/sess/denied"
+    }
+    assert saw_a
+    assert saw_b
+}
+
+test "clipboard hooks: drain_pending_clipboard_reads returns queued requests in order and clears queue" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    assert artery.runtime_dbus.drain_pending_clipboard_reads(mut d).is_empty()
+
+    d.pending_clip_reads.push(artery.services.ClipboardReadRequest {
+        session_handle: "/sess/one",
+        mime: "text/plain",
+        read_fd: 101i32,
+        write_fd: 102i32,
+    })
+    d.pending_clip_reads.push(artery.services.ClipboardReadRequest {
+        session_handle: "/sess/two",
+        mime: "text/html",
+        read_fd: 103i32,
+        write_fd: 104i32,
+    })
+
+    let drained = artery.runtime_dbus.drain_pending_clipboard_reads(mut d)
+    assert drained.len() == 2u64
+    assert d.pending_clip_reads.is_empty()
+    assert drained[0].session_handle == "/sess/one"
+    assert drained[0].mime == "text/plain"
+    assert drained[0].read_fd == 101i32
+    assert drained[0].write_fd == 102i32
+    assert drained[1].session_handle == "/sess/two"
+    assert drained[1].mime == "text/html"
+    assert drained[1].write_fd == 104i32
+
+    assert artery.runtime_dbus.drain_pending_clipboard_reads(mut d).is_empty()
+}
+
+test "clipboard hooks: take_pending_remote_selection only takes ready selection once and clears fields" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    assert artery.runtime_dbus.take_pending_remote_selection(mut d) is .None
+
+    // Not ready yet: buffered data is retained and not consumed.
+    d.pending_remote_clip_mimes.push("text/plain")
+    d.pending_remote_clip_bytes.push(10u8)
+    d.pending_remote_clip_bytes.push(20u8)
+    assert artery.runtime_dbus.take_pending_remote_selection(mut d) is .None
+    assert d.pending_remote_clip_mimes.len() == 1u64
+    assert d.pending_remote_clip_bytes.len() == 2u64
+
+    d.pending_remote_clip_ready = true
+    let taken = artery.runtime_dbus.take_pending_remote_selection(mut d)
+    assert taken is .Some((m, b)) && m.len() == 1u64 && m[0] == "text/plain" && b.len() == 2u64 && b[0] == 10u8 && b[1] == 20u8
+    assert !d.pending_remote_clip_ready
+    assert d.pending_remote_clip_mimes.is_empty()
+    assert d.pending_remote_clip_bytes.is_empty()
+
+    assert artery.runtime_dbus.take_pending_remote_selection(mut d) is .None
+}

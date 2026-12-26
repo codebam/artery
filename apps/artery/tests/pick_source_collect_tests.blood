@@ -1,0 +1,161 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for collect_pick_sources monitor/all-outputs/fallback/window filtering and bitmasks.
+namespace artery.tests
+
+priv fn pick_new_rt(fb_w: u32, fb_h: u32) -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-pick-test",
+        space: vein.desktop.Space.new(),
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: fb_w,
+        fb_height: fb_h,
+    }
+}
+
+priv fn pick_drop_rt(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn pick_add_output(mut rt: artery.runtime.ArteryRuntime, id: u64, name: str, w: i32, h: i32, x: i32, y: i32) {
+    let mut_out = vein.desktop.Output.new(id, name, "Artery", "Test", "0001", 500i32, 300i32, w, h, 60000i32)
+    mut_out.x = x
+    mut_out.y = y
+    rt.space.add_output(move mut_out)
+}
+
+priv fn pick_window(id: u32, app_id: str, title: str, x: i32, y: i32, w: i32, h: i32) -> artery.state.views.View {
+    let v = artery.state.views.View.new(id, id.to_u64() + 1000u64, false)
+    v.app_id = app_id.clone()
+    v.title = title.clone()
+    v.mapped = true
+    v.visible = true
+    v.minimized = false
+    v.capture_allowed = true
+    v.box_rect = artery.state.views.Rect { x, y, width: w, height: h }
+    v
+}
+
+test "pick sources: single monitor, multi-monitor all-outputs, and empty-output fb fallback" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        // Empty outputs with positive fb size falls back to a single "primary" pseudo-monitor.
+        let rt_empty = pick_new_rt(1280u32, 720u32)?
+        let state = artery.state.ArteryState.new(1280u32, 720u32)
+        let fb_src = artery.runtime_dbus.collect_pick_sources(rt_empty, state, artery.services.SOURCE_MONITOR)
+        assert fb_src.len() == 1u64
+        assert fb_src[0].kind == "output"
+        assert fb_src[0].label == "Primary display"
+        assert fb_src[0].target_name == "primary"
+        assert fb_src[0].detail == "1280x720"
+        assert fb_src[0].width == 1280u32
+        assert fb_src[0].height == 720u32
+        assert fb_src[0].source_type == artery.services.SOURCE_MONITOR
+        pick_drop_rt(move rt_empty)
+
+        // Single monitor does not emit an all-outputs entry.
+        let rt_one = pick_new_rt(1920u32, 1080u32)?
+        pick_add_output(mut rt_one, 1u64, "DP-1", 1920i32, 1080i32, 0i32, 0i32)
+        let one_src = artery.runtime_dbus.collect_pick_sources(rt_one, state, artery.services.SOURCE_MONITOR)
+        assert one_src.len() == 1u64
+        assert one_src[0].label == "DP-1"
+        assert one_src[0].target_name == "DP-1"
+        pick_drop_rt(move rt_one)
+
+        // Two monitors add an all-outputs entry sized from the framebuffer, with coordinates preserved.
+        let rt_two = pick_new_rt(4480u32, 1440u32)?
+        pick_add_output(mut rt_two, 1u64, "DP-1", 2560i32, 1440i32, 0i32, 0i32)
+        pick_add_output(mut rt_two, 2u64, "HDMI-1", 1920i32, 1080i32, 2560i32, 120i32)
+        let two_src = artery.runtime_dbus.collect_pick_sources(rt_two, state, artery.services.SOURCE_MONITOR)
+        assert two_src.len() == 3u64
+        assert two_src[0].label == "DP-1"
+        assert two_src[0].detail == "2560x1440"
+        assert two_src[1].label == "HDMI-1"
+        assert two_src[1].src_x == 2560i32
+        assert two_src[1].src_y == 120i32
+        assert two_src[1].width == 1920u32
+        assert two_src[1].height == 1080u32
+        assert two_src[2].kind == "all-outputs"
+        assert two_src[2].label == "All monitors"
+        assert two_src[2].detail == "4480x1440"
+        assert two_src[2].target_name == "all-outputs"
+        assert two_src[2].width == 4480u32
+        assert two_src[2].height == 1440u32
+        assert two_src[2].source_type == artery.services.SOURCE_MONITOR
+        pick_drop_rt(move rt_two)
+    }
+}
+
+test "pick sources: window visibility capture and geometry filters plus source_types bitmasks" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = pick_new_rt(1920u32, 1080u32)?
+        pick_add_output(mut rt, 1u64, "DP-1", 1920i32, 1080i32, 0i32, 0i32)
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+
+        let good1 = pick_window(11u32, "org.good.App", "Good Window", 10i32, 20i32, 640i32, 480i32)
+        let good2 = pick_window(12u32, "org.notitle.App", "", 1i32, 2i32, 100i32, 200i32)
+
+        let unmapped = pick_window(13u32, "org.unmapped", "Unmapped", 0i32, 0i32, 100i32, 100i32)
+        unmapped.mapped = false
+        let hidden = pick_window(14u32, "org.hidden", "Hidden", 0i32, 0i32, 100i32, 100i32)
+        hidden.visible = false
+        let minimized = pick_window(15u32, "org.min", "Minimized", 0i32, 0i32, 100i32, 100i32)
+        minimized.minimized = true
+        let nocap = pick_window(16u32, "org.nocap", "NoCapture", 0i32, 0i32, 100i32, 100i32)
+        nocap.capture_allowed = false
+        let zero_w = pick_window(17u32, "org.zerow", "ZeroW", 0i32, 0i32, 0i32, 100i32)
+        let zero_h = pick_window(18u32, "org.zeroh", "ZeroH", 0i32, 0i32, 100i32, 0i32)
+
+        state.views.items.push(move good1)
+        state.views.items.push(move good2)
+        state.views.items.push(move unmapped)
+        state.views.items.push(move hidden)
+        state.views.items.push(move minimized)
+        state.views.items.push(move nocap)
+        state.views.items.push(move zero_w)
+        state.views.items.push(move zero_h)
+
+        // Window-only mask excludes monitors and filtered windows.
+        let wins = artery.runtime_dbus.collect_pick_sources(rt, state, artery.services.SOURCE_WINDOW)
+        assert wins.len() == 2u64
+        assert wins[0].kind == "window"
+        assert wins[0].source_type == artery.services.SOURCE_WINDOW
+        assert wins[0].label == "Good Window"
+        assert wins[0].detail == "org.good.App"
+        assert wins[0].target_name == "org.good.App"
+        assert wins[0].view_id == 11u32
+        assert wins[0].src_x == 10i32
+        assert wins[0].src_y == 20i32
+        assert wins[0].width == 640u32
+        assert wins[0].height == 480u32
+        // Empty title falls back to app_id label.
+        assert wins[1].view_id == 12u32
+        assert wins[1].label == "org.notitle.App"
+
+        // Monitor-only and 0 masks exclude windows.
+        let mons = artery.runtime_dbus.collect_pick_sources(rt, state, artery.services.SOURCE_MONITOR)
+        assert mons.len() == 1u64
+        assert mons[0].kind == "output"
+        let zero_mask = artery.runtime_dbus.collect_pick_sources(rt, state, 0u32)
+        assert zero_mask.len() == 1u64
+        assert zero_mask[0].kind == "output"
+
+        // Combined bitmask includes both monitor and eligible windows.
+        let both = artery.runtime_dbus.collect_pick_sources(rt, state, artery.services.SOURCE_MONITOR | artery.services.SOURCE_WINDOW)
+        assert both.len() == 3u64
+        assert both[0].kind == "output"
+        assert both[1].kind == "window"
+        assert both[2].kind == "window"
+
+        // Unhandled bitmasks (SOURCE_VIRTUAL only) yield no sources.
+        let virt = artery.runtime_dbus.collect_pick_sources(rt, state, artery.services.SOURCE_VIRTUAL)
+        assert virt.is_empty()
+
+        pick_drop_rt(move rt)
+    }
+}

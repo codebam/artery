@@ -1,0 +1,239 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for dbusmenu TLV decoding, visibility/depth/count bounds, and menu JSON serialization.
+namespace artery.tests
+
+priv fn dm_prop_str(mut props: artery_dbus.TlvEncoder, key: str, val: str) {
+    let k = artery_dbus.TlvEncoder.new(); k.push_str(key)
+    let v = artery_dbus.TlvEncoder.new(); v.push_variant_str(val)
+    props.push_dict_entry(k, v)
+}
+
+priv fn dm_prop_bool(mut props: artery_dbus.TlvEncoder, key: str, val: bool) {
+    let k = artery_dbus.TlvEncoder.new(); k.push_str(key)
+    let v = artery_dbus.TlvEncoder.new(); v.push_variant_bool(val)
+    props.push_dict_entry(k, v)
+}
+
+priv fn dm_prop_i32(mut props: artery_dbus.TlvEncoder, key: str, val: i32) {
+    let k = artery_dbus.TlvEncoder.new(); k.push_str(key)
+    let v = artery_dbus.TlvEncoder.new(); v.push_variant_i32(val)
+    props.push_dict_entry(k, v)
+}
+
+priv fn dm_prop_u32(mut props: artery_dbus.TlvEncoder, key: str, val: u32) {
+    let k = artery_dbus.TlvEncoder.new(); k.push_str(key)
+    let v = artery_dbus.TlvEncoder.new(); v.push_variant_u32(val)
+    props.push_dict_entry(k, v)
+}
+
+priv fn dm_node(id: i32, props: artery_dbus.TlvEncoder, children: artery_dbus.TlvEncoder) -> artery_dbus.TlvEncoder {
+    let inner = artery_dbus.TlvEncoder.new()
+    inner.push_i32(id)
+    inner.push_array("{sv}", props)
+    inner.push_array("av", children)
+    let out = artery_dbus.TlvEncoder.new()
+    out.push_struct(inner)
+    out
+}
+
+priv fn dm_chain(depth: u64, max_depth: u64) -> artery_dbus.TlvEncoder {
+    let props = artery_dbus.TlvEncoder.new()
+    dm_prop_str(mut props, "label", "level")
+    let children = artery_dbus.TlvEncoder.new()
+    if depth < max_depth {
+        children.push_variant("(ia{sv}av)", dm_chain(depth + 1u64, max_depth))
+    }
+    dm_node(depth.to_i32(), props, children)
+}
+
+priv fn dm_chain_len(item: artery.services.TrayMenuItem) -> u64 {
+    if item.children.is_empty() { return 1u64 }
+    1u64 + dm_chain_len(item.children[0])
+}
+
+test "dbusmenu: decode_dbusmenu_node strips mnemonics, parses separators enabled visible and toggles" {
+    let root_props = artery_dbus.TlvEncoder.new()
+    dm_prop_str(mut root_props, "label", "_Root__Menu")
+    dm_prop_u32(mut root_props, "icon-size", 48u32) // unknown key skipped via skip_one
+
+    // Child 1: disabled checkmark item with mnemonic and unknown wrong-sig label prop.
+    let c1_props = artery_dbus.TlvEncoder.new()
+    dm_prop_u32(mut c1_props, "label", 123u32) // wrong sig for label -> skipped
+    dm_prop_str(mut c1_props, "label", "_Open")
+    dm_prop_bool(mut c1_props, "enabled", false)
+    dm_prop_str(mut c1_props, "toggle-type", "checkmark")
+    dm_prop_i32(mut c1_props, "toggle-state", 1i32)
+    let c1 = dm_node(10i32, c1_props, artery_dbus.TlvEncoder.new())
+
+    // Child 2: separator with explicit mnemonic label ignored by JSON writer.
+    let c2_props = artery_dbus.TlvEncoder.new()
+    dm_prop_str(mut c2_props, "type", "separator")
+    dm_prop_str(mut c2_props, "label", "_Sep")
+    let c2 = dm_node(11i32, c2_props, artery_dbus.TlvEncoder.new())
+
+    // Child 3: invisible -> filtered out of parent.children.
+    let c3_props = artery_dbus.TlvEncoder.new()
+    dm_prop_str(mut c3_props, "label", "Hidden")
+    dm_prop_bool(mut c3_props, "visible", false)
+    let c3 = dm_node(12i32, c3_props, artery_dbus.TlvEncoder.new())
+
+    // Child 4: radio toggle with unsigned toggle-state.
+    let c4_props = artery_dbus.TlvEncoder.new()
+    dm_prop_str(mut c4_props, "label", "Radio")
+    dm_prop_str(mut c4_props, "toggle-type", "radio")
+    dm_prop_u32(mut c4_props, "toggle-state", 1u32)
+    dm_prop_bool(mut c4_props, "visible", true)
+    let c4 = dm_node(13i32, c4_props, artery_dbus.TlvEncoder.new())
+
+    let kids = artery_dbus.TlvEncoder.new()
+    kids.push_variant("(ia{sv}av)", c1)
+    kids.push_variant("(ia{sv}av)", c2)
+    kids.push_variant("(ia{sv}av)", c3)
+    kids.push_variant("(ia{sv}av)", c4)
+    let root_enc = dm_node(1i32, root_props, kids)
+    let d = artery_dbus.TlvDecoder.new(root_enc.buf.view_of().to_vec())
+    let seen: u64 = 0u64
+    let root = artery.runtime_dbus.decode_dbusmenu_node(mut d, 0u64, mut seen)
+    let .Some(root_item) = root else { assert false; return }
+    assert d.remaining() == 0u64
+
+    assert root_item.id == 1i32
+    assert root_item.label == "Root_Menu"
+    assert root_item.enabled
+    assert root_item.visible
+    assert !root_item.separator
+    assert root_item.toggle_state == -1i32
+    assert root_item.children.len() == 3u64
+
+    assert root_item.children[0].id == 10i32
+    assert root_item.children[0].label == "Open"
+    assert !root_item.children[0].enabled
+    assert root_item.children[0].toggle_type == "checkmark"
+    assert root_item.children[0].toggle_state == 1i32
+
+    assert root_item.children[1].id == 11i32
+    assert root_item.children[1].separator
+    assert root_item.children[1].label == "Sep"
+
+    assert root_item.children[2].id == 13i32
+    assert root_item.children[2].toggle_type == "radio"
+    assert root_item.children[2].toggle_state == 1i32
+}
+
+test "dbusmenu: nested submenus decode and write_menu_items serializes labels toggles and separators" {
+    let leaf_props = artery_dbus.TlvEncoder.new()
+    dm_prop_str(mut leaf_props, "label", "_Leaf")
+    dm_prop_str(mut leaf_props, "toggle-type", "checkmark")
+    dm_prop_i32(mut leaf_props, "toggle-state", 0i32)
+
+    let sub_children = artery_dbus.TlvEncoder.new()
+    sub_children.push_variant("(ia{sv}av)", dm_node(21i32, leaf_props, artery_dbus.TlvEncoder.new()))
+    sub_children.push_variant("(ia{sv}av)", dm_node(22i32, leaf_props, artery_dbus.TlvEncoder.new()))
+
+    let sub_props = artery_dbus.TlvEncoder.new()
+    dm_prop_str(mut sub_props, "label", "_Sub")
+    let sub = dm_node(20i32, sub_props, sub_children)
+
+    let sep_props = artery_dbus.TlvEncoder.new()
+    dm_prop_str(mut sep_props, "type", "separator")
+    let sep = dm_node(30i32, sep_props, artery_dbus.TlvEncoder.new())
+
+    let root_children = artery_dbus.TlvEncoder.new()
+    root_children.push_variant("(ia{sv}av)", sub)
+    root_children.push_variant("(ia{sv}av)", sep)
+
+    let root_props = artery_dbus.TlvEncoder.new()
+    let root_enc = dm_node(1i32, root_props, root_children)
+    let d = artery_dbus.TlvDecoder.new(root_enc.buf.view_of().to_vec())
+    let seen: u64 = 0u64
+    let .Some(root_item) = artery.runtime_dbus.decode_dbusmenu_node(mut d, 0u64, mut seen) else {
+        assert false
+        return
+    }
+    assert d.remaining() == 0u64
+    assert root_item.children.len() == 2u64
+    assert root_item.children[0].label == "Sub"
+    assert root_item.children[0].children.len() == 2u64
+    assert root_item.children[0].children[0].label == "Leaf"
+    assert root_item.children[0].children[0].toggle_state == 0i32
+
+    let w = std.json.Writer.new()
+    artery.runtime_dbus.write_menu_items(mut w, root_item.children.view_of())
+    let json = w.finish()
+    assert json.starts_with("[")
+    assert json.ends_with("]")
+    assert json.contains("\"id\":20,\"label\":\"Sub\"")
+    assert json.contains("\"children\":[{")
+    assert json.contains("\"id\":21,\"label\":\"Leaf\"")
+    assert json.contains("\"toggle\":\"checkmark\",\"checked\":false")
+    assert json.contains("{\"id\":30,\"type\":\"separator\",\"enabled\":true}")
+    assert !json.contains("\"id\":30,\"label\"")
+}
+
+test "dbusmenu: decode_dbusmenu_node enforces depth limit and skips over-budget subtree cleanly" {
+    // Chain to depth 16 (17 levels: 0..16) is fully retained.
+    let ok_enc = dm_chain(0u64, artery.services.MAX_MENU_DEPTH)
+    let d_ok = artery_dbus.TlvDecoder.new(ok_enc.buf.view_of().to_vec())
+    let seen_ok: u64 = 0u64
+    let .Some(ok_root) = artery.runtime_dbus.decode_dbusmenu_node(mut d_ok, 0u64, mut seen_ok) else {
+        assert false
+        return
+    }
+    assert dm_chain_len(ok_root) == artery.services.MAX_MENU_DEPTH + 1u64
+    assert d_ok.remaining() == 0u64
+
+    // Deeper chain (depth 30) is pruned at depth 16 while keeping the remaining stream aligned.
+    let deep_enc = dm_chain(0u64, 30u64)
+    let d_deep = artery_dbus.TlvDecoder.new(deep_enc.buf.view_of().to_vec())
+    let seen_deep: u64 = 0u64
+    let .Some(deep_root) = artery.runtime_dbus.decode_dbusmenu_node(mut d_deep, 0u64, mut seen_deep) else {
+        assert false
+        return
+    }
+    assert dm_chain_len(deep_root) == artery.services.MAX_MENU_DEPTH + 1u64
+    // Over-budget subtree decoding stops early rather than draining remaining bytes.
+    assert deep_root.children.len() <= 1u64
+
+    // Starting directly past MAX_MENU_DEPTH returns None and consumes the node via tlv_skip_one.
+    let past_enc = dm_chain(0u64, 2u64)
+    let d_past = artery_dbus.TlvDecoder.new(past_enc.buf.view_of().to_vec())
+    let seen_past: u64 = 0u64
+    assert artery.runtime_dbus.decode_dbusmenu_node(mut d_past, artery.services.MAX_MENU_DEPTH + 1u64, mut seen_past) is .None
+    assert d_past.remaining() == 0u64
+}
+
+test "dbusmenu: decode_dbusmenu_node enforces item count limit across children and initial seen" {
+    // Root with 520 children: seen increments 1..520 before recursion, so only children with seen < 512 survive.
+    let kids = artery_dbus.TlvEncoder.new()
+    for i in 0..520u64 {
+        let p = artery_dbus.TlvEncoder.new()
+        dm_prop_str(mut p, "label", "item")
+        kids.push_variant("(ia{sv}av)", dm_node(i.to_i32(), p, artery_dbus.TlvEncoder.new()))
+    }
+    let root_enc = dm_node(1i32, artery_dbus.TlvEncoder.new(), kids)
+    let d = artery_dbus.TlvDecoder.new(root_enc.buf.view_of().to_vec())
+    let seen: u64 = 0u64
+    let .Some(root) = artery.runtime_dbus.decode_dbusmenu_node(mut d, 0u64, mut seen) else {
+        assert false
+        return
+    }
+    assert root.children.len() == artery.services.MAX_MENU_ITEMS - 1u64
+    // Reaching the item cap stops decoding children rather than draining the rest.
+    assert d.remaining() > 0u64
+
+    // Starting seen == MAX_MENU_ITEMS rejects the root itself and skips it cleanly.
+    let d_full = artery_dbus.TlvDecoder.new(root_enc.buf.view_of().to_vec())
+    let seen_full: u64 = artery.services.MAX_MENU_ITEMS
+    assert artery.runtime_dbus.decode_dbusmenu_node(mut d_full, 0u64, mut seen_full) is .None
+    assert d_full.remaining() == 0u64
+
+    // Starting seen == MAX_MENU_ITEMS - 1 admits root but prunes all of its children.
+    let d_edge = artery_dbus.TlvDecoder.new(root_enc.buf.view_of().to_vec())
+    let seen_edge: u64 = artery.services.MAX_MENU_ITEMS - 1u64
+    let .Some(edge_root) = artery.runtime_dbus.decode_dbusmenu_node(mut d_edge, 0u64, mut seen_edge) else {
+        assert false
+        return
+    }
+    assert edge_root.children.is_empty()
+    assert d_edge.remaining() > 0u64
+}

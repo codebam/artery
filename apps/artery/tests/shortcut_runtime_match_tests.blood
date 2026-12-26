@@ -1,0 +1,69 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for GlobalShortcuts runtime chord matching and FIFO signal queueing order.
+namespace artery.tests
+
+priv fn setup_shortcut_runtime() -> artery.runtime_dbus.DbusRuntimeState {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    d.shortcuts_portal.shell_live = true
+    assert d.shortcuts_portal.create_session("/sess/shortcut", "org.test.Shortcut", ":1.77") is .Ok(())
+    let req: Vec<artery.services.RequestedShortcut> = [artery.services.RequestedShortcut {
+        id: "talk",
+        description: "Push to talk",
+        trigger: "CTRL+Shift+t",
+    }]
+    assert d.shortcuts_portal.bind_shortcuts("/req/shortcut", "/sess/shortcut", ":1.77", req.view_of()) is .Ok(.Some(_))
+    let granted: Vec<artery.services.GrantedShortcut> = [artery.services.GrantedShortcut {
+        id: "talk",
+        description: "Push to talk",
+        chord: "CTRL+Shift+t",
+        has_command_mod: true,
+    }]
+    assert d.shortcuts_portal.resolve_consent("/req/shortcut", granted.view_of()) is .Ok(_)
+    d
+}
+
+test "shortcut match: non-matching mods or keysym return false and queue nothing" {
+    let d = setup_shortcut_runtime()
+    let mods = artery.services.SC_MOD_CTRL | artery.services.SC_MOD_SHIFT
+
+    // Wrong keysym.
+    assert !artery.runtime_dbus.try_match_global_shortcut(mut d, mods, 0x78u32, true, 100u64)
+    // Missing Shift modifier.
+    assert !artery.runtime_dbus.try_match_global_shortcut(mut d, artery.services.SC_MOD_CTRL, 0x74u32, true, 101u64)
+    // Extra Alt modifier.
+    assert !artery.runtime_dbus.try_match_global_shortcut(mut d, mods | artery.services.SC_MOD_ALT, 0x74u32, true, 102u64)
+    // Release when nothing is held.
+    assert !artery.runtime_dbus.try_match_global_shortcut(mut d, 0u32, 0x74u32, false, 103u64)
+
+    assert d.pending_shortcut_signals.is_empty()
+}
+
+test "shortcut match: press and release queue Activated then Deactivated in FIFO order" {
+    let d = setup_shortcut_runtime()
+    let mods = artery.services.SC_MOD_CTRL | artery.services.SC_MOD_SHIFT
+
+    assert artery.runtime_dbus.try_match_global_shortcut(mut d, mods, 0x74u32, true, 1000u64)
+    assert d.pending_shortcut_signals.len() == 1u64
+    assert d.pending_shortcut_signals[0].activated
+    assert d.pending_shortcut_signals[0].shortcut_id == "talk"
+    assert d.pending_shortcut_signals[0].session_path == "/sess/shortcut"
+    assert d.pending_shortcut_signals[0].timestamp_ms == 1000u64
+
+    // Duplicate press while already held is not re-triggered.
+    assert !artery.runtime_dbus.try_match_global_shortcut(mut d, mods, 0x54u32, true, 1010u64)
+    assert !artery.runtime_dbus.try_match_global_shortcut(mut d, mods, 0x74u32, true, 1010u64)
+    assert d.pending_shortcut_signals.len() == 1u64
+
+    // Release matches even after modifiers were already released.
+    assert artery.runtime_dbus.try_match_global_shortcut(mut d, 0u32, 0x74u32, false, 1100u64)
+    assert d.pending_shortcut_signals.len() == 2u64
+    assert d.pending_shortcut_signals[0].activated
+    assert d.pending_shortcut_signals[0].timestamp_ms == 1000u64
+    assert !d.pending_shortcut_signals[1].activated
+    assert d.pending_shortcut_signals[1].shortcut_id == "talk"
+    assert d.pending_shortcut_signals[1].timestamp_ms == 1100u64
+
+    // Releasing again no longer matches.
+    assert !artery.runtime_dbus.try_match_global_shortcut(mut d, 0u32, 0x74u32, false, 1200u64)
+    assert d.pending_shortcut_signals.len() == 2u64
+}
