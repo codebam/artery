@@ -38,11 +38,61 @@ pub fn VulkanRenderer.has_external_semaphore(r: VulkanRenderer) -> bool needs { 
     VeinRenderSys.vk_has_external_semaphore(r.handle) != 0i32
 }
 
+pub const VK_DEVICE_NAME_CAP: u64 = 256u64
+pub const VK_MAX_DMABUF_FORMAT_PAIRS: u32 = 4096u32
+pub const VK_MAX_DMABUF_PLANES: u64 = 4u64
+pub const VK_MAX_TEXTURE_DIM: u32 = 32768u32
+pub const VK_LUT_MIN_SIZE: u32 = 2u32
+pub const VK_LUT_MAX_SIZE: u32 = 65u32
+pub const VK_MAX_READBACK_BYTES: u64 = 268435456u64
+
+priv fn vk_clamp_count(n: i32, cap: u64) -> u64 {
+    if n <= 0i32 { return 0u64 }
+    std.num.min(n.to_u64(), cap)
+}
+
+priv fn vk_shm_buffer_ok(pixels: [u8], width: u32, height: u32, stride: u32) -> bool {
+    if width == 0u32 || height == 0u32 { return false }
+    if width > VK_MAX_TEXTURE_DIM || height > VK_MAX_TEXTURE_DIM { return false }
+    let row_bytes = width.to_u64() * 4u64
+    if stride.to_u64() < row_bytes { return false }
+    pixels.len() >= stride.to_u64() * height.to_u64()
+}
+
+priv fn vk_dmabuf_planes_ok(desc: DmabufDesc) -> bool {
+    if desc.width == 0u32 || desc.height == 0u32 { return false }
+    if desc.width > VK_MAX_TEXTURE_DIM || desc.height > VK_MAX_TEXTURE_DIM { return false }
+    let n = desc.fds.len()
+    if n == 0u64 || n > VK_MAX_DMABUF_PLANES { return false }
+    for i in 0..n {
+        if desc.fds[i] < 0i32 { return false }
+        let stride = if i < desc.strides.len() { desc.strides[i] } else { 0u32 }
+        if stride == 0u32 { return false }
+    }
+    true
+}
+
+priv fn vk_lut_buffer_ok(size: u32, float_len: u64) -> bool {
+    if size < VK_LUT_MIN_SIZE || size > VK_LUT_MAX_SIZE { return false }
+    let s = size.to_u64()
+    float_len >= s * s * s * 4u64
+}
+
+priv fn vk_readback_cap_bytes(x: i32, y: i32, w: i32, h: i32) -> u64 {
+    if x < 0i32 || y < 0i32 || w <= 0i32 || h <= 0i32 { return 0u64 }
+    // Keep C's `x + w` / `y + h` signed i32 arithmetic free of overflow UB.
+    if x.to_i64() + w.to_i64() > 2147483647i64 { return 0u64 }
+    if y.to_i64() + h.to_i64() > 2147483647i64 { return 0u64 }
+    let cap = w.to_u64() * h.to_u64() * 4u64
+    if cap == 0u64 || cap > VK_MAX_READBACK_BYTES { return 0u64 }
+    cap
+}
+
 pub fn VulkanRenderer.device_name(r: VulkanRenderer) -> str needs { VeinRenderSys } {
-    let buf: Vec<u8> = std.Vec.filled(256u64, 0u8)
-    let n = VeinRenderSys.vk_device_name(r.handle, mut buf.slice_mut(0u64, 256u64), std.ffi.CSize.from_u64(256u64))
-    if n <= 0i32 { return "" }
-    let len = std.num.max(n.to_i64(), 0i64).to_u64()
+    let buf: Vec<u8> = std.Vec.filled(VK_DEVICE_NAME_CAP, 0u8)
+    let n = VeinRenderSys.vk_device_name(r.handle, mut buf.slice_mut(0u64, VK_DEVICE_NAME_CAP), std.ffi.CSize.from_u64(VK_DEVICE_NAME_CAP))
+    let len = vk_clamp_count(n, buf.len())
+    if len == 0u64 { return "" }
     std.text.from_utf8_slice(buf.view_of()[0..len]) ?? ""
 }
 
@@ -71,16 +121,17 @@ pub fn VulkanRenderer.destroy_target(r: VulkanRenderer, target_id: u64) needs { 
 
 pub fn VulkanRenderer.query_dmabuf_formats(r: VulkanRenderer, max_pairs: u32) -> Vec<GlesDmabufFormat> needs { VeinRenderSys } {
     if max_pairs == 0u32 { return [] }
-    let cap: u64 = max_pairs.to_u64()
+    let bounded_pairs = std.num.min(max_pairs, VK_MAX_DMABUF_FORMAT_PAIRS)
+    let cap: u64 = bounded_pairs.to_u64()
     let fourccs: Vec<u32> = std.Vec.filled(cap, 0u32)
     let mods: Vec<u64> = std.Vec.filled(cap, DRM_MOD_INVALID)
     let n = VeinRenderSys.vk_query_dmabuf_formats(
         r.handle,
         mut fourccs.slice_mut(0u64, cap),
         mut mods.slice_mut(0u64, cap),
-        max_pairs,
+        bounded_pairs,
     )
-    let count = std.num.max(n.to_i64(), 0i64).to_u64()
+    let count = vk_clamp_count(n, cap)
     let out: Vec<GlesDmabufFormat> = []
     for i in 0..count {
         out.push(GlesDmabufFormat { fourcc: fourccs[i], modifier: mods[i] })
@@ -89,6 +140,9 @@ pub fn VulkanRenderer.query_dmabuf_formats(r: VulkanRenderer, max_pairs: u32) ->
 }
 
 pub fn VulkanRenderer.upload_shm(r: VulkanRenderer, pixels: [u8], width: u32, height: u32, stride: u32, fourcc: u32) -> TextureId needs { VeinRenderSys } fails { RenderError } {
+    if !vk_shm_buffer_ok(pixels, width, height, stride) {
+        fail RenderError.TextureFailed { msg: "invalid shm dimensions, stride, or buffer size" }
+    }
     let tid = VeinRenderSys.vk_upload_shm(r.handle, pixels, width, height, stride, fourcc)
     if tid == 0u64 {
         fail RenderError.TextureFailed { msg: "vein_vk_upload_shm failed" }
@@ -105,10 +159,10 @@ pub fn VulkanRenderer.import_dmabuf(r: VulkanRenderer, desc: DmabufDesc) -> Text
 }
 
 pub fn VulkanRenderer.import_dmabuf_with_siting(r: VulkanRenderer, desc: DmabufDesc, siting_code: u32) -> TextureId needs { VeinRenderSys } fails { RenderError } {
-    let n = std.num.min(desc.fds.len(), 4u64)
-    if n == 0u64 {
-        fail RenderError.TextureFailed { msg: "empty dmabuf plane list" }
+    if !vk_dmabuf_planes_ok(desc) {
+        fail RenderError.TextureFailed { msg: "invalid dmabuf dimensions, plane count, fds, or strides" }
     }
+    let n = desc.fds.len()
     let ycbcr = desc.ycbcr.resolve_for_height(desc.height)
     let raw = RawVkDmabuf {
         width: desc.width,
@@ -144,6 +198,9 @@ pub fn VulkanRenderer.destroy_texture(r: VulkanRenderer, tex: TextureId) needs {
 }
 
 pub fn VulkanRenderer.upload_lut(r: VulkanRenderer, size: u32, rgba_floats: [f32]) needs { VeinRenderSys } fails { RenderError } {
+    if !vk_lut_buffer_ok(size, rgba_floats.len()) {
+        fail RenderError.LutFailed { msg: "invalid LUT size or insufficient float data" }
+    }
     let rc = VeinRenderSys.vk_upload_lut(r.handle, size, rgba_floats, std.ffi.CSize.from_u64(rgba_floats.len()))
     if rc != 0i32 {
         fail RenderError.LutFailed { msg: "vein_vk_upload_lut failed" }
@@ -369,7 +426,7 @@ pub fn VulkanRenderer.render_frame_fast(r: VulkanRenderer, target_id: u64, frame
 }
 
 pub fn VulkanRenderer.update_shm(r: VulkanRenderer, tex_id: u64, pixels: [u8], width: u32, height: u32, stride: u32, fourcc: u32) -> bool needs { VeinRenderSys } {
-    if tex_id == 0u64 || width == 0u32 || height == 0u32 || pixels.len() < stride.to_u64() * height.to_u64() {
+    if tex_id == 0u64 || !vk_shm_buffer_ok(pixels, width, height, stride) {
         return false
     }
     VeinRenderSys.vk_update_shm(r.handle, tex_id, pixels, width, height, stride, fourcc) == 0i32
@@ -395,10 +452,10 @@ pub fn VulkanRenderer.render_frame(r: VulkanRenderer, target_id: u64, frame: Out
 }
 
 pub fn VulkanRenderer.read_pixels(r: VulkanRenderer, target_id: u64, x: i32, y: i32, w: i32, h: i32) -> Vec<u8> needs { VeinRenderSys } fails { RenderError } {
-    if w <= 0i32 || h <= 0i32 {
-        fail RenderError.ReadbackFailed { msg: "invalid readback dimensions" }
+    let cap = vk_readback_cap_bytes(x, y, w, h)
+    if cap == 0u64 {
+        fail RenderError.ReadbackFailed { msg: "invalid or oversized readback region" }
     }
-    let cap = w.to_u64() * h.to_u64() * 4u64
     let buf: Vec<u8> = std.Vec.filled(cap, 0u8)
     let n = VeinRenderSys.vk_read_pixels(r.handle, target_id, x, y, w, h, mut buf.slice_mut(0u64, cap), std.ffi.CSize.from_u64(cap))
     if n < 0i32 {
@@ -408,12 +465,139 @@ pub fn VulkanRenderer.read_pixels(r: VulkanRenderer, target_id: u64, x: i32, y: 
 }
 
 pub fn VulkanRenderer.read_pixels_bgra_into(r: VulkanRenderer, target_id: u64, x: i32, y: i32, w: i32, h: i32, mut out_bgra: [u8]) -> i32 needs { VeinRenderSys } {
-    if w <= 0i32 || h <= 0i32 {
-        return -1i32
-    }
-    let need = w.to_u64() * h.to_u64() * 4u64
-    if out_bgra.len() < need {
+    let need = vk_readback_cap_bytes(x, y, w, h)
+    if need == 0u64 || out_bgra.len() < need {
         return -1i32
     }
     VeinRenderSys.vk_read_pixels_bgra(r.handle, target_id, x, y, w, h, mut out_bgra, std.ffi.CSize.from_u64(need))
+}
+
+test "vulkan query and device name clamps bound results" {
+    assert vk_clamp_count(-1i32, 256u64) == 0u64
+    assert vk_clamp_count(0i32, 256u64) == 0u64
+    assert vk_clamp_count(42i32, 256u64) == 42u64
+    assert vk_clamp_count(999i32, 256u64) == 256u64
+    assert vk_clamp_count(999999i32, 16u64) == 16u64
+
+    provide { VeinRenderSys } {
+        let r = VulkanRenderer { handle: 0u64 }
+        assert r.device_name() == ""
+        assert r.query_dmabuf_formats(0u32).is_empty()
+        assert r.query_dmabuf_formats(4294967295u32).is_empty()
+    }
+}
+
+test "vulkan shm upload and update reject bad dims strides and lengths" {
+    assert !vk_shm_buffer_ok([], 4u32, 1u32, 0u32)
+    assert !vk_shm_buffer_ok([], 0u32, 1u32, 16u32)
+    assert !vk_shm_buffer_ok([], 4u32, 0u32, 16u32)
+    assert !vk_shm_buffer_ok([], 4u32, 1u32, 15u32)
+    assert !vk_shm_buffer_ok(std.Vec.filled(15u64, 0u8).view_of(), 4u32, 1u32, 16u32)
+    assert !vk_shm_buffer_ok(std.Vec.filled(16u64, 0u8).view_of(), 32769u32, 1u32, 131072u32)
+    assert vk_shm_buffer_ok(std.Vec.filled(32u64, 0u8).view_of(), 4u32, 2u32, 16u32)
+    assert vk_shm_buffer_ok(std.Vec.filled(64u64, 0u8).view_of(), 4u32, 2u32, 32u32)
+
+    provide { VeinRenderSys } {
+        let r = VulkanRenderer { handle: 0u64 }
+        // stride == 0 with empty pixels previously passed `len < stride * height`.
+        assert !r.update_shm(1u64, [], 4u32, 1u32, 0u32, FOURCC_XRGB8888)
+        assert !r.update_shm(1u64, [], 4u32, 1u32, 8u32, FOURCC_XRGB8888)
+        assert !r.update_shm(0u64, std.Vec.filled(16u64, 0u8).view_of(), 4u32, 1u32, 16u32, FOURCC_XRGB8888)
+        match try r.upload_shm([], 4u32, 1u32, 0u32, FOURCC_XRGB8888) {
+            .Err(RenderError.TextureFailed { msg }) => assert msg == "invalid shm dimensions, stride, or buffer size",
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vulkan dmabuf import rejects excess planes bad fds and zero strides" {
+    let too_many = DmabufDesc.single_plane(64u32, 64u32, FOURCC_XRGB8888, 5i32, 0u32, 256u32, DRM_MOD_LINEAR)
+    too_many.fds = [5i32, 6i32, 7i32, 8i32, 9i32]
+    too_many.strides = std.Vec.filled(5u64, 256u32)
+    assert !vk_dmabuf_planes_ok(too_many)
+
+    let neg_fd = DmabufDesc.single_plane(64u32, 64u32, FOURCC_XRGB8888, -1i32, 0u32, 256u32, DRM_MOD_LINEAR)
+    assert !vk_dmabuf_planes_ok(neg_fd)
+    let zero_stride = DmabufDesc.single_plane(64u32, 64u32, FOURCC_XRGB8888, 5i32, 0u32, 0u32, DRM_MOD_LINEAR)
+    assert !vk_dmabuf_planes_ok(zero_stride)
+    let missing_stride = DmabufDesc {
+        width: 64u32,
+        height: 64u32,
+        fourcc: FOURCC_XRGB8888,
+        fds: [5i32],
+        offsets: [0u32],
+        strides: [],
+        modifiers: [DRM_MOD_LINEAR],
+        ycbcr: YcbcrInfo.auto(),
+    }
+    assert !vk_dmabuf_planes_ok(missing_stride)
+    let zero_w = DmabufDesc.single_plane(0u32, 64u32, FOURCC_XRGB8888, 5i32, 0u32, 256u32, DRM_MOD_LINEAR)
+    assert !vk_dmabuf_planes_ok(zero_w)
+    let good = DmabufDesc.single_plane(64u32, 64u32, FOURCC_XRGB8888, 5i32, 0u32, 256u32, DRM_MOD_LINEAR)
+    assert vk_dmabuf_planes_ok(good)
+
+    provide { VeinRenderSys } {
+        let r = VulkanRenderer { handle: 0u64 }
+        match try r.import_dmabuf(too_many) {
+            .Err(RenderError.TextureFailed { msg }) => assert msg == "invalid dmabuf dimensions, plane count, fds, or strides",
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+        match try r.import_dmabuf(neg_fd) {
+            .Err(RenderError.TextureFailed { msg }) => assert msg == "invalid dmabuf dimensions, plane count, fds, or strides",
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vulkan LUT validation enforces size range and float capacity" {
+    assert !vk_lut_buffer_ok(0u32, 0u64)
+    assert !vk_lut_buffer_ok(1u32, 4u64)
+    assert !vk_lut_buffer_ok(66u32, 66u64 * 66u64 * 66u64 * 4u64)
+    assert !vk_lut_buffer_ok(4294967295u32, 4294967295u64)
+    assert !vk_lut_buffer_ok(2u32, 31u64)
+    assert vk_lut_buffer_ok(2u32, 32u64)
+    assert vk_lut_buffer_ok(65u32, 65u64 * 65u64 * 65u64 * 4u64)
+
+    provide { VeinRenderSys } {
+        let r = VulkanRenderer { handle: 0u64 }
+        match try r.upload_lut(0u32, []) {
+            .Err(RenderError.LutFailed { msg }) => assert msg == "invalid LUT size or insufficient float data",
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+        let short_lut: Vec<f32> = std.Vec.filled(16u64, 0.0f32)
+        match try r.upload_lut(4u32, short_lut.view_of()) {
+            .Err(RenderError.LutFailed { msg }) => assert msg == "invalid LUT size or insufficient float data",
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "vulkan readback rejects negative origins and oversized allocations" {
+    assert vk_readback_cap_bytes(0i32, 0i32, 4i32, 4i32) == 64u64
+    assert vk_readback_cap_bytes(-1i32, 0i32, 4i32, 4i32) == 0u64
+    assert vk_readback_cap_bytes(0i32, -1i32, 4i32, 4i32) == 0u64
+    assert vk_readback_cap_bytes(0i32, 0i32, 0i32, 4i32) == 0u64
+    assert vk_readback_cap_bytes(0i32, 0i32, 4i32, -1i32) == 0u64
+    assert vk_readback_cap_bytes(2147483640i32, 0i32, 10i32, 4i32) == 0u64
+    // 8192x8192x4 = 256 MiB fits; one row wider exceeds 256 MiB.
+    assert vk_readback_cap_bytes(0i32, 0i32, 8192i32, 8192i32) == 268435456u64
+    assert vk_readback_cap_bytes(0i32, 0i32, 8193i32, 8192i32) == 0u64
+    assert vk_readback_cap_bytes(0i32, 0i32, 2147483647i32, 2147483647i32) == 0u64
+
+    provide { VeinRenderSys } {
+        let r = VulkanRenderer { handle: 0u64 }
+        let bgra: Vec<u8> = std.Vec.filled(64u64, 0u8)
+        assert r.read_pixels_bgra_into(1u64, -1i32, 0i32, 4i32, 4i32, mut bgra.slice_mut(0u64, bgra.len())) == -1i32
+        assert r.read_pixels_bgra_into(1u64, 0i32, -1i32, 4i32, 4i32, mut bgra.slice_mut(0u64, bgra.len())) == -1i32
+        match try r.read_pixels(1u64, -1i32, 0i32, 4i32, 4i32) {
+            .Err(RenderError.ReadbackFailed { msg }) => assert msg == "invalid or oversized readback region",
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+    }
 }
