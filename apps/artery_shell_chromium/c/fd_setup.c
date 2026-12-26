@@ -347,7 +347,9 @@ int artery_chromium_parse_wayland_fd(const char *env_val)
 }
 
 /* Spawn Chromium from a NUL-separated flat argument buffer (each arg NUL-terminated).
- * Sets O_NONBLOCK on *out_read_fd so the Blood poll loop never blocks on partial reads. */
+ * Sets O_NONBLOCK on *out_read_fd so the Blood poll loop never blocks on partial reads.
+ * On failure after the child has been spawned (fcntl error), the child and its pipes
+ * are torn down and the output parameters are reset to -1. */
 int artery_chromium_spawn_flat(
     const char *binary,
     const uint8_t *args_nul,
@@ -357,8 +359,15 @@ int artery_chromium_spawn_flat(
     int *out_write_fd,
     int *out_read_fd)
 {
-    if (binary == NULL || binary[0] == '\0') {
+    if (binary == NULL || binary[0] == '\0' || out_pid == NULL ||
+        out_write_fd == NULL || out_read_fd == NULL) {
         return -EINVAL;
+    }
+    if (args_nul == NULL && args_len > 0) {
+        return -EINVAL;
+    }
+    if (args_len == SIZE_MAX) {
+        return -EOVERFLOW;
     }
     char *copy = NULL;
     size_t argc = 1;
@@ -392,13 +401,29 @@ int artery_chromium_spawn_flat(
     int rc = artery_chromium_spawn(binary, argv, orig_wayland_fd, out_pid, out_write_fd, out_read_fd);
     free(argv);
     free(copy);
-    if (rc == 0 && out_read_fd && *out_read_fd >= 0) {
-        int fl = fcntl(*out_read_fd, F_GETFL, 0);
-        if (fl >= 0) {
-            (void)fcntl(*out_read_fd, F_SETFL, fl | O_NONBLOCK);
-        }
+    if (rc != 0) {
+        return rc;
     }
-    return rc;
+    int fl = fcntl(*out_read_fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(*out_read_fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+        int saved = errno;
+        if (*out_write_fd >= 0) {
+            close(*out_write_fd);
+        }
+        if (*out_read_fd >= 0) {
+            close(*out_read_fd);
+        }
+        if (*out_pid > 0) {
+            kill((pid_t)*out_pid, SIGKILL);
+            while (waitpid((pid_t)*out_pid, NULL, 0) < 0 && errno == EINTR) {
+            }
+        }
+        *out_pid = -1;
+        *out_write_fd = -1;
+        *out_read_fd = -1;
+        return -saved;
+    }
+    return 0;
 }
 
 /* Poll two fds simultaneously. Returns bitmask:
