@@ -25,7 +25,7 @@
 #   2  neither  — no verdict in the log (an older binary, or an unset or
 #                 unresolvable VIEWPORT_IPC_TRUST_EXE)
 ipc_trust_exe_verdict() {
-	local log=$1
+	local log=${1:?}
 	local _
 	for _ in $(seq 1 50); do
 		if grep -q 'trusting that executable' "$log" 2>/dev/null; then
@@ -48,7 +48,7 @@ ipc_trust_exe_verdict() {
 # skip into a failure — which is the point, since the CI job builds a debug
 # binary and a skip there would mean the variable stopped working.
 require_ipc_trust_exe() {
-	local log=$1
+	local log=${1:?}
 	local verdict=0
 	ipc_trust_exe_verdict "$log" || verdict=$?
 	[ "$verdict" -eq 0 ] && return 0
@@ -63,8 +63,8 @@ require_ipc_trust_exe() {
 		echo "      release build classifies as an untrusted same-user process, so"
 		echo "      every privileged request would be refused. Run it against a"
 		echo "      debug build:"
-		echo "          cargo build --bin viewport"
-		echo "          scripts/integration.sh target/debug/viewport"
+		echo "          blood build artery.main -o build/artery"
+		echo "          scripts/integration.sh build/artery"
 	} >&2
 	exit 77
 }
