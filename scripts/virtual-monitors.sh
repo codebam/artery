@@ -290,8 +290,32 @@ NOTES
 #
 # The values are the DRM enum: 1 connected, 2 disconnected. 0 is rejected.
 # ---------------------------------------------------------------------------
-plug()   { write "$CONFIGFS/connectors/connector${1:-0}/status" 1; echo "connector${1:-0} plugged in"; }
-unplug() { write "$CONFIGFS/connectors/connector${1:-0}/status" 2; echo "connector${1:-0} unplugged"; }
+plug() {
+    if [ "$#" -gt 1 ]; then
+        echo "error: plug takes at most one connector index (0-7)" >&2
+        exit 2
+    fi
+    local idx=${1:-0}
+    if [[ ! $idx =~ ^[0-7]$ ]]; then
+        echo "error: connector index must be an integer 0-7, got '$idx'" >&2
+        exit 2
+    fi
+    write "$CONFIGFS/connectors/connector$idx/status" 1
+    echo "connector$idx plugged in"
+}
+unplug() {
+    if [ "$#" -gt 1 ]; then
+        echo "error: unplug takes at most one connector index (0-7)" >&2
+        exit 2
+    fi
+    local idx=${1:-0}
+    if [[ ! $idx =~ ^[0-7]$ ]]; then
+        echo "error: connector index must be an integer 0-7, got '$idx'" >&2
+        exit 2
+    fi
+    write "$CONFIGFS/connectors/connector$idx/status" 2
+    echo "connector$idx unplugged"
+}
 
 down() {
     local failed=0
@@ -316,7 +340,7 @@ case "${1:-}" in
     up) shift; up "${1:-2}" ;;
     down) down ;;
     status) status ;;
-    plug) shift; plug "${1:-0}" ;;
-    unplug) shift; unplug "${1:-0}" ;;
+    plug) shift; plug "$@" ;;
+    unplug) shift; unplug "$@" ;;
     *) sed -n '3,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
