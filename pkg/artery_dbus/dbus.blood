@@ -262,7 +262,9 @@ pub fn DbusMessage.from_raw(raw: DbusEventRaw, body_buf: [u8]) -> DbusMessage {
     let fcnt = raw.fd_count.to_u64()
     let fmax = if fcnt > 16 { 16 } else { fcnt }
     for i in 0..fmax {
-        fds.push(raw.fds[i])
+        if raw.fds[i] >= 0i32 {
+            fds.push(raw.fds[i])
+        }
     }
     DbusMessage {
         kind: raw.kind,
@@ -386,6 +388,13 @@ pub fn TlvEncoder.push_unix_fd(mut e: TlvEncoder, fd: i32) {
 }
 
 pub fn TlvEncoder.push_raw(mut e: TlvEncoder, bytes: [u8]) {
+    // Raw appends must splice exactly one well-formed TLV value; empty slices,
+    // multi-argument runs, and trailing garbage would desync arg_count.
+    if bytes.is_empty() { return }
+    if bytes[0] < TAG_BYTE || bytes[0] > TAG_DICT { return }
+    let d = TlvDecoder.new(bytes.to_vec())
+    let one_value = try { d.skip_one()?; d.remaining() == 0u64 } catch { std.Malformed { .. } => false }
+    if !one_value { return }
     e.buf.push_bytes(bytes)
     e.arg_count += 1
 }
@@ -517,6 +526,7 @@ priv fn merge_tlv_encoder(mut e: TlvEncoder, inner: TlvEncoder) {
 }
 
 pub fn TlvEncoder.push_variant(mut e: TlvEncoder, sig: str, inner: TlvEncoder) {
+    if sig.is_empty() || inner.arg_count != 1u32 { return }
     e.buf.push_byte(TAG_VARIANT)
     e.buf.push_u32_le(sig.len().to_u32())
     e.buf.push_str(sig)
@@ -561,6 +571,7 @@ pub fn TlvEncoder.push_variant_path(mut e: TlvEncoder, p: str) {
 }
 
 pub fn TlvEncoder.push_array(mut e: TlvEncoder, elem_sig: str, inner: TlvEncoder) {
+    if elem_sig.is_empty() { return }
     e.buf.push_byte(TAG_ARRAY)
     e.buf.push_u32_le(elem_sig.len().to_u32())
     e.buf.push_str(elem_sig)
@@ -597,6 +608,7 @@ pub fn TlvEncoder.push_struct(mut e: TlvEncoder, inner: TlvEncoder) {
 }
 
 pub fn TlvEncoder.push_dict_entry(mut e: TlvEncoder, key: TlvEncoder, val: TlvEncoder) {
+    if key.arg_count != 1u32 || val.arg_count != 1u32 { return }
     e.buf.push_byte(TAG_DICT)
     merge_tlv_encoder(mut e, key)
     merge_tlv_encoder(mut e, val)
@@ -879,15 +891,17 @@ pub fn DbusConn.dispatch(c: DbusConn, timeout_ms: i32) -> i32 needs { ArteryDbus
 pub fn DbusConn.poll_event(c: DbusConn) -> Option<DbusMessage> needs { ArteryDbusSys } {
     if c.handle.is_null() { return .None }
     let ev = DbusEventRaw.empty()
-    let body: Vec<u8> = Vec.filled(MAX_BODY_BYTES, 0)
+    // Fixed stack buffer avoids a 64 KiB heap Vec allocation on every (mostly
+    // empty) poll while keeping the full MAX_BODY_BYTES body capacity.
+    let body: [u8; 65536] = [0; 65536]
     let rc = ArteryDbusSys.poll_event(
         c.handle,
         mut ev,
-        mut body.view_of_mut(),
+        mut body,
         std.ffi.CSize.from_u64(MAX_BODY_BYTES),
     )
     if rc == 1 {
-        .Some(DbusMessage.from_raw(ev, body.view_of()))
+        .Some(DbusMessage.from_raw(ev, body[0..ev.body_len.to_u64()]))
     } else {
         .None
     }
@@ -908,7 +922,8 @@ pub fn DbusConn.call(
     let cmethod = std.ffi.CStr.from_str(method)?
     if c.handle.is_null() { fail DbusError { message: "dbus connection is closed" } }
     let ev = DbusEventRaw.empty()
-    let body: Vec<u8> = Vec.filled(MAX_BODY_BYTES, 0)
+    // Reuse a fixed stack buffer instead of a 64 KiB heap Vec per call.
+    let body: [u8; 65536] = [0; 65536]
     let rc = ArteryDbusSys.call(
         c.handle,
         cdest,
@@ -922,13 +937,13 @@ pub fn DbusConn.call(
         args.fds.len().to_u32(),
         timeout_ms,
         mut ev,
-        mut body.view_of_mut(),
+        mut body,
         std.ffi.CSize.from_u64(MAX_BODY_BYTES),
     )
     if rc < 0 {
         fail DbusError { message: "dbus call transport failure" }
     }
-    let msg = DbusMessage.from_raw(ev, body.view_of())
+    let msg = DbusMessage.from_raw(ev, body[0..ev.body_len.to_u64()])
     if rc == 1 {
         let _ = ArteryDbusSys.close_fds(msg.fds.view_of(), std.ffi.CSize.from_u64(msg.fds.len()))
         let detail = if msg.member.is_empty() { msg.error_name.clone() } else { msg.member.clone() }
@@ -1048,6 +1063,162 @@ test "dbus conn remove_match roundtrip on live session bus when available" {
                 assert c.event_fd() == -1
                 c.close()
             }
+        }
+    }
+}
+
+test "dbus from_raw filters negative placeholder fds" {
+    let raw = DbusEventRaw.empty()
+    raw.kind = EVENT_SIGNAL
+    raw.body_len = 3u32
+    raw.fd_count = 6u32
+    let fd_arr: [i32; 16] = [4, -1, 0, -5, 9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+    raw.fds = fd_arr
+    let payload: Vec<u8> = [1u8, 2u8, 3u8]
+    let msg = DbusMessage.from_raw(raw, payload.view_of())
+    assert msg.fds.len() == 3u64
+    assert msg.fds[0] == 4i32
+    assert msg.fds[1] == 0i32
+    assert msg.fds[2] == 9i32
+    assert msg.body.len() == 3u64
+
+    // fd_count clamping still holds when negative entries are filtered out.
+    raw.fd_count = 32u32
+    let all_neg: [i32; 16] = [-1; 16]
+    raw.fds = all_neg
+    let msg2 = DbusMessage.from_raw(raw, payload.view_of())
+    assert msg2.fds.is_empty()
+}
+
+test "dbus tlv push_raw rejects empty multi-arg and malformed slices" {
+    let enc = TlvEncoder.new()
+    let empty_vec: Vec<u8> = []
+    enc.push_raw(empty_vec.view_of())
+    assert enc.arg_count == 0u32
+    assert enc.buf.len() == 0u64
+
+    let two_vals: Vec<u8> = [TAG_U32, 1u8, 0u8, 0u8, 0u8, TAG_U32, 2u8, 0u8, 0u8, 0u8]
+    enc.push_raw(two_vals.view_of())
+    assert enc.arg_count == 0u32
+
+    let truncated: Vec<u8> = [TAG_STR, 5u8, 0u8, 0u8, 0u8, 0x61u8, 0x62u8]
+    enc.push_raw(truncated.view_of())
+    assert enc.arg_count == 0u32
+
+    let trailing: Vec<u8> = [TAG_BYTE, 7u8, 9u8]
+    enc.push_raw(trailing.view_of())
+    assert enc.arg_count == 0u32
+
+    let invalid_tag: Vec<u8> = [TAG_INVALID]
+    enc.push_raw(invalid_tag.view_of())
+    assert enc.arg_count == 0u32
+
+    let single: Vec<u8> = [TAG_U32, 42u8, 0u8, 0u8, 0u8]
+    enc.push_raw(single.view_of())
+    assert enc.arg_count == 1u32
+    assert enc.buf.len() == 5u64
+
+    // A single nested container TLV spliced raw is also one argument.
+    let inner = TlvEncoder.new()
+    inner.push_u32(7u32)
+    let wrapped = TlvEncoder.new()
+    wrapped.push_variant("u", inner)
+    enc.push_raw(wrapped.buf.view_of())
+    assert enc.arg_count == 2u32
+}
+
+test "dbus tlv container helpers enforce signature and arity invariants" {
+    // push_variant: non-empty signature and exactly one inner argument.
+    let one = TlvEncoder.new()
+    one.push_u32(11u32)
+    let e = TlvEncoder.new()
+    e.push_variant("", one)
+    assert e.arg_count == 0u32 && e.buf.len() == 0u64
+
+    e.push_variant("u", TlvEncoder.new())
+    assert e.arg_count == 0u32 && e.buf.len() == 0u64
+
+    let two = TlvEncoder.new()
+    two.push_u32(1u32)
+    two.push_u32(2u32)
+    e.push_variant("uu", two)
+    assert e.arg_count == 0u32 && e.buf.len() == 0u64
+
+    e.push_variant("u", one)
+    assert e.arg_count == 1u32
+    let vd = TlvDecoder.new(e.buf.view_of().to_vec())
+    let vsig = vd.enter_variant()?
+    assert vsig == "u" && vd.read_u32()? == 11u32
+
+    // push_array: non-empty element signature, zero or more elements allowed.
+    let arr = TlvEncoder.new()
+    arr.push_array("", one)
+    assert arr.arg_count == 0u32 && arr.buf.len() == 0u64
+    arr.push_empty_array("")
+    assert arr.arg_count == 0u32 && arr.buf.len() == 0u64
+    arr.push_empty_array("u")
+    assert arr.arg_count == 1u32
+    arr.push_array("u", two)
+    assert arr.arg_count == 2u32
+
+    // push_dict_entry: exactly one key argument and one value argument.
+    let key = TlvEncoder.new()
+    key.push_str("k")
+    let de = TlvEncoder.new()
+    de.push_dict_entry(TlvEncoder.new(), one)
+    assert de.arg_count == 0u32
+    de.push_dict_entry(key, TlvEncoder.new())
+    assert de.arg_count == 0u32
+    de.push_dict_entry(two, one)
+    assert de.arg_count == 0u32
+    de.push_dict_entry(key, two)
+    assert de.arg_count == 0u32
+
+    // Value produced via push_raw must carry arg_count == 1 only when valid.
+    let raw_val = TlvEncoder.new()
+    let raw_u32: Vec<u8> = [TAG_U32, 5u8, 0u8, 0u8, 0u8]
+    raw_val.push_raw(raw_u32.view_of())
+    de.push_dict_entry(key, raw_val)
+    assert de.arg_count == 1u32
+    let dd = TlvDecoder.new(de.buf.view_of().to_vec())
+    dd.enter_dict()?
+    assert dd.read_str()? == "k"
+    assert dd.read_u32()? == 5u32
+}
+
+test "dbus poll_event empty polls and stack-buffer bodies on live session bus" {
+    provide { ArteryDbusSys } {
+        provide { std.mem.Arena } {
+            let opened = try { Option<DbusConn>.Some(DbusConn.open_session()?) } catch { DbusError { .. } => .None }
+            let is_live = opened is .Some(_)
+            let c = match opened {
+                .Some(conn) => conn,
+                .None => DbusConn { handle: DbusHandle.null() },
+            }
+            let _ = c.dispatch(0)
+            // Drain anything already queued into the ring, then confirm
+            // repeated polls with an empty ring stay empty.
+            for _ in 0..512u64 {
+                if c.poll_event() is .None { break }
+            }
+            for _ in 0..64u64 {
+                assert c.poll_event() is .None
+            }
+            if is_live {
+                // Round-trip a method call through call() to exercise the stack body buffer.
+                let m = c.call(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetId",
+                    TlvEncoder.new(),
+                    2000,
+                )?
+                assert !m.body.is_empty()
+                let dec = TlvDecoder.new(m.body)
+                assert dec.read_str()?.len() > 0u64
+            }
+            c.close()
         }
     }
 }
