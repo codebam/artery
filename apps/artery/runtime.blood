@@ -1458,6 +1458,133 @@ priv fn ArteryRuntime.surface_xdg_geometry_origin(rt: ArteryRuntime, surf_id: u6
     (0.0, 0.0)
 }
 
+priv fn ArteryRuntime.surface_has_renderable_buffer(rt: ArteryRuntime, surf_id: u64) -> bool {
+    if surf_id == 0u64 {
+        return false
+    }
+    rt.single_pixel_surfaces.contains(surf_id)
+        || rt.dmabuf_surfaces.contains(surf_id)
+        || rt.find_surface_pixels(surf_id).is_some()
+        || (rt.lc.surface_has_committed_buf.get_cloned(surf_id) ?? false)
+}
+
+priv fn ArteryRuntime.surface_tree_has_buffer(rt: ArteryRuntime, surf_id: u64, depth: i32) -> bool {
+    if surf_id == 0u64 || depth > 8i32 {
+        return false
+    }
+    if rt.surface_has_renderable_buffer(surf_id) {
+        return true
+    }
+    if rt.compositor.subcompositor.children_of.get_view(surf_id) is .Some(children) {
+        for ci in 0..children.len() {
+            if rt.surface_tree_has_buffer(children[ci], depth + 1i32) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ArteryRuntime.surface_logical_extent(rt: ArteryRuntime, surf_id: u64) -> Option<(f64, f64)> {
+    let scale_i = 1i32
+    let b_transform: u32 = 0u32
+    let vp_dst: Option<vein.util.SizeI32> = .None
+    if rt.compositor.surfaces.get_view(surf_id) is .Some(s) {
+        if s.current.buffer_scale > 1i32 { scale_i = s.current.buffer_scale }
+        b_transform = s.current.buffer_transform.to_wl()
+        vp_dst = s.current.viewport_dst
+    }
+    if vp_dst is .Some(vd) {
+        if vd.w > 0i32 && vd.h > 0i32 {
+            return .Some((vd.w.to_f64(), vd.h.to_f64()))
+        }
+    }
+    let bw: i32 = 0i32
+    let bh: i32 = 0i32
+    if rt.dmabuf_surface_dims.get_cloned(surf_id) is .Some((dw, dh)) {
+        bw = dw.to_i32()
+        bh = dh.to_i32()
+    } else if rt.find_surface_pixels(surf_id) is .Some(pi) {
+        bw = rt.surface_pixels[pi].width.to_i32()
+        bh = rt.surface_pixels[pi].height.to_i32()
+    } else if rt.single_pixel_surfaces.contains(surf_id) {
+        bw = 1i32
+        bh = 1i32
+    }
+    if bw <= 0i32 || bh <= 0i32 {
+        return .None
+    }
+    let swap_b = b_transform == 1u32 || b_transform == 3u32 || b_transform == 5u32 || b_transform == 7u32
+    let log_w = (if swap_b { bh } else { bw }).to_f64() / scale_i.to_f64()
+    let log_h = (if swap_b { bw } else { bh }).to_f64() / scale_i.to_f64()
+    if log_w > 0.0 && log_h > 0.0 {
+        .Some((log_w, log_h))
+    } else {
+        .None
+    }
+}
+
+priv fn ArteryRuntime.surface_accepts_input_at(rt: ArteryRuntime, surf_id: u64, lx: f64, ly: f64) -> bool {
+    if surf_id == 0u64 || lx < 0.0 || ly < 0.0 {
+        return false
+    }
+    if rt.surface_logical_extent(surf_id) is .Some((lw, lh)) {
+        if lx >= lw || ly >= lh {
+            return false
+        }
+    } else {
+        return false
+    }
+    if rt.compositor.surfaces.get_view(surf_id) is .Some(sv) {
+        if sv.current.input_region is .Some(reg) {
+            return reg.contains_point(lx.floor().to_i32(), ly.floor().to_i32())
+        }
+    }
+    true
+}
+
+/// Walk `wl_subsurface` children in front-to-back order (matching `push_surface_tree`)
+/// and return `(surface_id, local_x, local_y)` for the topmost child accepting pointer input at `(px, py)`.
+priv fn ArteryRuntime.hit_test_subsurfaces(
+    rt: ArteryRuntime,
+    parent_surf_id: u64,
+    parent_origin_x: f64,
+    parent_origin_y: f64,
+    px: f64,
+    py: f64,
+    depth: i32,
+) -> Option<(u64, f64, f64)> {
+    if parent_surf_id == 0u64 || depth > 8i32 {
+        return .None
+    }
+    if rt.compositor.subcompositor.children_of.get_view(parent_surf_id) is .Some(children) {
+        let ci = children.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            let cid = children[ci]
+            let ox: f64 = 0.0
+            let oy: f64 = 0.0
+            if rt.compositor.subcompositor.nodes.get_view(cid) is .Some(node) {
+                ox = node.pos_x.to_f64()
+                oy = node.pos_y.to_f64()
+            }
+            let cx = parent_origin_x + ox
+            let cy = parent_origin_y + oy
+            if rt.hit_test_subsurfaces(cid, cx, cy, px, py, depth + 1i32) is .Some(hit) {
+                return .Some(hit)
+            }
+            if rt.surface_has_renderable_buffer(cid) {
+                let clx = px - cx
+                let cly = py - cy
+                if rt.surface_accepts_input_at(cid, clx, cly) {
+                    return .Some((cid, clx, cly))
+                }
+            }
+        }
+    }
+    .None
+}
+
 pub fn ArteryRuntime.is_builtin_locked(rt: ArteryRuntime, state: artery.state.ArteryState) -> bool {
     state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.is_external_locked()
 }
@@ -2311,17 +2438,24 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
             ppi -= 1
             let pop = rt.space.popups.popups[ppi]
             if !pop.mapped { continue }
-            let has_buf = rt.lc.surface_has_committed_buf.get_cloned(pop.surface_id) ?? false
-            if !has_buf { continue }
+            if !rt.surface_tree_has_buffer(pop.surface_id, 0i32) { continue }
             if rt.popup_screen_rect(state, pop) is .Some((px0, py0, pgx, pgy, pw, ph)) {
                 let rx = px0.to_f64()
                 let ry = py0.to_f64()
                 let rw = pw.to_f64()
                 let rh = ph.to_f64()
                 if rw > 0.0 && rh > 0.0 && state.input.pointer_x >= rx && state.input.pointer_x < rx + rw && state.input.pointer_y >= ry && state.input.pointer_y < ry + rh {
-                    hit_surf = pop.surface_id
-                    lx = state.input.pointer_x - rx + pgx.to_f64()
-                    ly = state.input.pointer_y - ry + pgy.to_f64()
+                    let pop_origin_x = rx - pgx.to_f64()
+                    let pop_origin_y = ry - pgy.to_f64()
+                    if rt.hit_test_subsurfaces(pop.surface_id, pop_origin_x, pop_origin_y, state.input.pointer_x, state.input.pointer_y, 0i32) is .Some((sub_s, sub_lx, sub_ly)) {
+                        hit_surf = sub_s
+                        lx = sub_lx
+                        ly = sub_ly
+                    } else {
+                        hit_surf = pop.surface_id
+                        lx = state.input.pointer_x - pop_origin_x
+                        ly = state.input.pointer_y - pop_origin_y
+                    }
                     hit_layer = true
                     break
                 }
@@ -2353,10 +2487,18 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
                         if hit_x1 <= hit_x0 || hit_y1 <= hit_y0 { continue }
                     }
                     if state.input.pointer_x >= hit_x0 && state.input.pointer_x < hit_x1 && state.input.pointer_y >= hit_y0 && state.input.pointer_y < hit_y1 {
-                        hit_surf = v.surface_id
                         let (gx, gy) = rt.surface_xdg_geometry_origin(v.surface_id)
-                        lx = state.input.pointer_x - rx + gx
-                        ly = state.input.pointer_y - ry + gy
+                        let v_origin_x = rx - gx
+                        let v_origin_y = ry - gy
+                        if rt.hit_test_subsurfaces(v.surface_id, v_origin_x, v_origin_y, state.input.pointer_x, state.input.pointer_y, 0i32) is .Some((sub_s, sub_lx, sub_ly)) {
+                            hit_surf = sub_s
+                            lx = sub_lx
+                            ly = sub_ly
+                        } else {
+                            hit_surf = v.surface_id
+                            lx = state.input.pointer_x - v_origin_x
+                            ly = state.input.pointer_y - v_origin_y
+                        }
                         break
                     }
                 }
@@ -2753,23 +2895,31 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                 }
             }
         }
+        let kbd_surf: u64 = 0u64
         if !builtin_locked && !hit_layer {
             let ppi = rt.space.popups.popups.len()
             while ppi > 0 {
                 ppi -= 1
                 let pop = rt.space.popups.popups[ppi]
                 if !pop.mapped { continue }
-                let has_buf = rt.lc.surface_has_committed_buf.get_cloned(pop.surface_id) ?? false
-                if !has_buf { continue }
+                if !rt.surface_tree_has_buffer(pop.surface_id, 0i32) { continue }
                 if rt.popup_screen_rect(state, pop) is .Some((px0, py0, pgx, pgy, pw, ph)) {
                     let rx = px0.to_f64()
                     let ry = py0.to_f64()
                     let rw = pw.to_f64()
                     let rh = ph.to_f64()
                     if rw > 0.0 && rh > 0.0 && px >= rx && px < rx + rw && py >= ry && py < ry + rh {
-                        clicked_surf = pop.surface_id
-                        clicked_lx = px - rx + pgx.to_f64()
-                        clicked_ly = py - ry + pgy.to_f64()
+                        let pop_origin_x = rx - pgx.to_f64()
+                        let pop_origin_y = ry - pgy.to_f64()
+                        if rt.hit_test_subsurfaces(pop.surface_id, pop_origin_x, pop_origin_y, px, py, 0i32) is .Some((sub_s, sub_lx, sub_ly)) {
+                            clicked_surf = sub_s
+                            clicked_lx = sub_lx
+                            clicked_ly = sub_ly
+                        } else {
+                            clicked_surf = pop.surface_id
+                            clicked_lx = px - pop_origin_x
+                            clicked_ly = py - pop_origin_y
+                        }
                         hit_layer = true
                         hit_popup = true
                         break
@@ -2806,10 +2956,19 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                         }
                         if px >= hit_x0 && px < hit_x1 && py >= hit_y0 && py < hit_y1 {
                             clicked_vid = .Some(vid)
-                            clicked_surf = v.surface_id
+                            kbd_surf = v.surface_id
                             let (gx, gy) = rt.surface_xdg_geometry_origin(v.surface_id)
-                            clicked_lx = px - rx + gx
-                            clicked_ly = py - ry + gy
+                            let v_origin_x = rx - gx
+                            let v_origin_y = ry - gy
+                            if rt.hit_test_subsurfaces(v.surface_id, v_origin_x, v_origin_y, px, py, 0i32) is .Some((sub_s, sub_lx, sub_ly)) {
+                                clicked_surf = sub_s
+                                clicked_lx = sub_lx
+                                clicked_ly = sub_ly
+                            } else {
+                                clicked_surf = v.surface_id
+                                clicked_lx = px - v_origin_x
+                                clicked_ly = py - v_origin_y
+                            }
                             break
                         }
                     }
@@ -2836,10 +2995,11 @@ priv fn ArteryRuntime.dispatch_pointer_button(
             }
         }
         if clicked_surf != 0u64 {
-            // Never steal wl_keyboard focus from a parent toplevel onto its xdg_popup / OR menu:
-            // GTK3/Firefox treats wl_keyboard.leave on the toplevel as window deactivation and aborts dropdowns.
+            // Never steal wl_keyboard focus from a parent toplevel onto its xdg_popup / OR menu / wl_subsurface:
+            // GTK3/Firefox/Chromium treat wl_keyboard.leave on the toplevel as window deactivation and abort popups.
             if !hit_popup && !clicked_layer_no_kbd {
-                rt.focus_wl_surface(clicked_surf)
+                let focus_target = if kbd_surf != 0u64 { kbd_surf } else { clicked_surf }
+                rt.focus_wl_surface(focus_target)
                 rt.refresh_pointer_constraints(mut state)
             }
             if clicked_surf != rt.pointer_wl_surface {
@@ -16337,6 +16497,112 @@ test "syncobj_is_referenced pins timelines in fifo_deferred and preserves FIFO o
         assert rt.fifo_deferred.is_empty()
         assert !rt.syncobj_is_referenced(tl_acq)
         assert !rt.syncobj_is_referenced(tl_rel)
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "subsurface pointer hit-testing hits interactive wl_subsurface and preserves parent kbd focus" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = edge_test_runtime()?
+        let state = artery.state.ArteryState.new(1920, 1080)
+
+        let parent_surf = 100u64
+        let bubble_surf = 101u64
+        let passthrough_surf = 102u64
+        let client_id = 7u64
+
+        let sp = vein.compositor.SurfaceState.new(parent_surf, client_id)
+        rt.compositor.surfaces.insert(parent_surf, move sp)
+        rt.lc.surface_has_committed_buf.insert(parent_surf, true)
+
+        let sb = vein.compositor.SurfaceState.new(bubble_surf, client_id)
+        rt.compositor.surfaces.insert(bubble_surf, move sb)
+        rt.lc.surface_has_committed_buf.insert(bubble_surf, true)
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: bubble_surf,
+            width: 334u32,
+            height: 208u32,
+            stride: 334u32 * 4u32,
+            format: 0u32,
+            pixels: [],
+        })
+        rt.rebuild_surface_pixels_idx()
+
+        // Non-interactive subsurface placed ABOVE bubble_surf with empty input_region must pass clicks through.
+        let st = vein.compositor.SurfaceState.new(passthrough_surf, client_id)
+        st.current.input_region = .Some(vein.compositor.WlRegion.new())
+        rt.compositor.surfaces.insert(passthrough_surf, move st)
+        rt.lc.surface_has_committed_buf.insert(passthrough_surf, true)
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: passthrough_surf,
+            width: 334u32,
+            height: 208u32,
+            stride: 334u32 * 4u32,
+            format: 0u32,
+            pixels: [],
+        })
+        rt.rebuild_surface_pixels_idx()
+
+        let nb = vein.compositor.SubsurfaceNode.new(501u64, bubble_surf, parent_surf)
+        nb.pos_x = 125i32
+        nb.pos_y = 87i32
+        rt.compositor.subcompositor.nodes.insert(bubble_surf, move nb)
+        let nt = vein.compositor.SubsurfaceNode.new(502u64, passthrough_surf, parent_surf)
+        nt.pos_x = 125i32
+        nt.pos_y = 87i32
+        rt.compositor.subcompositor.nodes.insert(passthrough_surf, move nt)
+        let kids: Vec<u64> = [bubble_surf, passthrough_surf]
+        rt.compositor.subcompositor.children_of.insert(parent_surf, move kids)
+
+        // Parent toplevel at (0, 32) with xdg geometry origin (10, 10), matching Chromium Ozone/Wayland.
+        rt.handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+            obj_id: 200u64,
+            surface_id: parent_surf,
+            client_id,
+            wm_base_id: 10u64,
+            window_id: 1u64,
+            pending_serial: 1u32,
+            acked_serial: 1u32,
+            sent_serials: [],
+            geometry: vein.desktop.Rect.new(10i32, 10i32, 945i32, 1060i32),
+            has_role: true,
+            role_obj_id: 201u64,
+            initial_configure_sent: true,
+        })
+        let v = artery.state.views.View.new(1u32, parent_surf, false)
+        v.title = "Chromium"
+        v.app_id = "chromium"
+        v.mapped = true
+        v.visible = true
+        v.box_rect = artery.state.views.Rect { x: 0i32, y: 32i32, width: 945i32, height: 1060i32 }
+        state.views.items.push(move v)
+        state.stack_order.push(1u32)
+
+        // Bubble screen origin = (0 - 10 + 125, 32 - 10 + 87) = (115, 109); size 334x208.
+        let hit = rt.hit_test_subsurfaces(parent_surf, -10.0, 22.0, 200.0, 180.0, 0i32)
+        if hit is .Some((hs, hx, hy)) {
+            assert hs == 101u64
+            assert hx == 85.0
+            assert hy == 71.0
+        } else {
+            assert false
+        }
+        // Outside bubble falls through to parent.
+        assert rt.hit_test_subsurfaces(parent_surf, -10.0, 22.0, 50.0, 50.0, 0i32) is .None
+
+        // Motion inside bubble enters bubble_surf; click keeps wl_keyboard focused on parent_surf.
+        rt.dispatch_pointer_motion(mut state, 200.0, 180.0, 100u32, 100u64)
+        assert rt.pointer_wl_surface == bubble_surf
+        rt.dispatch_pointer_button(mut state, 272u32, 1u32, 110u32, 110u64)
+        assert rt.pointer_wl_surface == bubble_surf
+        assert state.focused_view_id == 1u32
+        assert rt.focused_wl_surface == parent_surf
+
+        // Motion outside bubble returns pointer focus to parent_surf.
+        rt.dispatch_pointer_motion(mut state, 50.0, 50.0, 120u32, 120u64)
+        assert rt.pointer_wl_surface == parent_surf
 
         rt.event_loop.destroy()
         rt.display.destroy()
