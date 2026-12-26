@@ -1113,6 +1113,29 @@ pub fn ArteryRuntime.commit_xwayland_surface_serial(mut rt: ArteryRuntime, surf_
     for i in 0..rt.xw.xw_surfaces.len() {
         if rt.xw.xw_surfaces[i].wl_surface_id == surf_id && rt.xw.xw_surfaces[i].pending_serial != 0u64 {
             let ser = rt.xw.xw_surfaces[i].pending_serial
+            let conflict = if rt.xw.surface_by_serial.lookup(ser) is .Some(mapped) {
+                mapped != surf_id
+            } else {
+                false
+            }
+            if !conflict {
+                for j in 0..rt.xw.xw_surfaces.len() {
+                    if j != i && (rt.xw.xw_surfaces[j].serial == ser || rt.xw.xw_surfaces[j].pending_serial == ser) {
+                        conflict = true
+                        break
+                    }
+                }
+            }
+            if conflict {
+                let xw_obj = rt.xw.xw_surfaces[i].xw_surf_obj
+                rt.xw.xw_surfaces[i].pending_serial = 0u64
+                vein.wl.post_error(
+                    xw_obj,
+                    vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED,
+                    "xwayland_surface_v1 serial already associated with another surface"
+                )
+                return false
+            }
             rt.xw.xw_surfaces[i].serial = ser
             rt.xw.xw_surfaces[i].pending_serial = 0u64
             rt.xw.xw_surfaces[i].associated = true
@@ -1141,7 +1164,17 @@ pub fn ArteryRuntime.commit_xwayland_surface_serial(mut rt: ArteryRuntime, surf_
 }
 
 /// Return true if a live XWayland keyboard grab currently targets `surface_id`.
+/// Returns false while the session is locked so grabs cannot stay active behind a lock screen.
 pub fn ArteryRuntime.has_active_xw_keyboard_grab(rt: ArteryRuntime, surface_id: u64) -> bool {
+    rt.has_active_xw_keyboard_grab_checked(surface_id, rt.handlers.session_lock.locked)
+}
+
+/// Lock-aware variant of `has_active_xw_keyboard_grab` for callers (e.g. key dispatch)
+/// that already compute the combined `state.lock_power.locked || session_lock.locked` flag.
+pub fn ArteryRuntime.has_active_xw_keyboard_grab_checked(rt: ArteryRuntime, surface_id: u64, locked: bool) -> bool {
+    if locked {
+        return false
+    }
     if surface_id == 0u64 {
         return false
     }
@@ -2257,6 +2290,9 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
     }
     if r.iface_idx == vein.proto.IFACE_XWAYLAND_SURFACE_V1 {
         if r.opcode == vein.proto.REQ_XWAYLAND_SURFACE_V1_SET_SERIAL {
+            if r.arg_count < 2u32 {
+                return true
+            }
             let lo = r.args[0].u
             let hi = r.args[1].u
             if lo == 0u32 && hi == 0u32 {
@@ -2268,24 +2304,51 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
                 return true
             }
             let ser = (hi.to_u64() << 32u64) | lo.to_u64()
-            let promote_surf: u64 = 0u64
+            let own_idx: Option<u64> = .None
             for i in 0..rt.xw.xw_surfaces.len() {
                 if rt.xw.xw_surfaces[i].xw_surf_obj == r.obj_id {
-                    if rt.xw.xw_surfaces[i].associated || rt.xw.xw_surfaces[i].serial != 0u64 {
-                        vein.wl.post_error(
-                            r.obj_id,
-                            vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED,
-                            "xwayland_surface_v1 already associated with a serial"
-                        )
-                        return true
-                    }
-                    rt.xw.xw_surfaces[i].pending_serial = ser
-                    let wsid = rt.xw.xw_surfaces[i].wl_surface_id
-                    if rt.surface_already_committed_or_mapped(state, wsid, ser) {
-                        promote_surf = wsid
-                    }
+                    own_idx = .Some(i)
                     break
                 }
+            }
+            let .Some(idx) = own_idx else {
+                return true
+            }
+            if rt.xw.xw_surfaces[idx].associated
+                || rt.xw.xw_surfaces[idx].serial != 0u64
+                || rt.xw.xw_surfaces[idx].pending_serial != 0u64 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED,
+                    "xwayland_surface_v1 already associated with a serial"
+                )
+                return true
+            }
+            let ser_claimed = for i in 0..rt.xw.xw_surfaces.len() {
+                if i != idx && (rt.xw.xw_surfaces[i].serial == ser || rt.xw.xw_surfaces[i].pending_serial == ser) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let ser_mapped_other = if rt.xw.surface_by_serial.lookup(ser) is .Some(mapped) {
+                mapped != rt.xw.xw_surfaces[idx].wl_surface_id
+            } else {
+                false
+            }
+            if ser_claimed || ser_mapped_other {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED,
+                    "xwayland_surface_v1 serial already associated with another surface"
+                )
+                return true
+            }
+            rt.xw.xw_surfaces[idx].pending_serial = ser
+            let promote_surf: u64 = 0u64
+            let wsid = rt.xw.xw_surfaces[idx].wl_surface_id
+            if rt.surface_already_committed_or_mapped(state, wsid, ser) {
+                promote_surf = wsid
             }
             if promote_surf != 0u64 {
                 let _ = rt.commit_xwayland_surface_serial(promote_surf)
@@ -2297,13 +2360,45 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         return true
     }
 
-    // Focus-gated & lock-gated zwp_xwayland_keyboard_grab_v1
+    // Focus-gated, lock/overview-gated, XWayland-client-scoped zwp_xwayland_keyboard_grab_v1
     if r.iface_idx == vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD {
-            if rt.is_session_locked(state) {
+            if r.arg_count < 3u32 {
+                return true
+            }
+            if rt.is_session_locked(state) || rt.is_overview_active(state) {
+                return true
+            }
+            if rt.xw.xw_client_id == 0u64 || r.client_id != rt.xw.xw_client_id {
+                return true
+            }
+            let seat_id = r.args[2].obj_id
+            if seat_id == 0u64 {
                 return true
             }
             let surf_id = r.args[1].obj_id
+            if surf_id == 0u64 || vein.VeinSys.wl_obj_client(surf_id) != r.client_id {
+                return true
+            }
+            if r.new_obj_id == 0u64 {
+                return true
+            }
+            let dup = for g in rt.handlers.input_ext.xw_grabs {
+                if g.obj_id == r.new_obj_id {
+                    break true
+                }
+                if g.surface_id == surf_id {
+                    let g_cid = rt.handlers.input_ext.xw_grab_clients.get_cloned(g.obj_id) ?? 0u64
+                    if g_cid == 0u64 || g_cid == r.client_id {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if dup || rt.handlers.input_ext.xw_grab_clients.lookup(r.new_obj_id) is .Some(_) {
+                return true
+            }
             let allow = false
             if rt.x11wm is .Some(wm) {
                 if wm.focus is .X11 { window } {
@@ -2324,7 +2419,7 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
                     }
                 }
             }
-            if allow && r.new_obj_id != 0u64 {
+            if allow {
                 rt.handlers.input_ext.xw_grabs.push(vein.handlers.XwKeyboardGrabRecord { obj_id: r.new_obj_id, surface_id: surf_id })
                 rt.handlers.input_ext.xw_grab_clients.insert(r.new_obj_id, r.client_id)
                 rt.send_wl_kbd_focus(surf_id)
@@ -2339,10 +2434,17 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
     if r.iface_idx == vein.proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1 {
         if r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER
             || r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER {
+            if r.arg_count < 5u32 {
+                return true
+            }
             let surf_id = r.args[1].obj_id
             let reg_id = r.args[3].obj_id
             let locked = r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER
             let lifetime = r.args[4].u
+            if lifetime != vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT
+                && lifetime != vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT {
+                return true
+            }
             let already = for pc in rt.handlers.input_ext.pointer_constraints {
                 if pc.surface_id == surf_id { break true }
             } else {
@@ -2364,10 +2466,6 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
                     break
                 }
             }
-            let kind = if locked { "lock" } else { "confine" }
-            let over_s = if rt.pointer_wl_surface == surf_id { "over" } else { "not over" }
-            let res_s = if allow { "allowed" } else { "refused" }
-            artery.sys.log_err("pointer: a client asked for a $kind, and the cursor is $over_s it; activation $res_s")
             if !allow {
                 rt.display.flush()
                 return true
