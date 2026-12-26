@@ -1,0 +1,1320 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Focused XWayland lifecycle & geometry unit coverage:
+/// - `-displayfd` payload parsing and X11 foreign-toplevel window ID helpers.
+/// - XWayland scale / XSETTINGS configuration clamping plus scaled wl_output &
+///   xdg_output event emission, client-scale isolation, and xdg_output pruning.
+/// - xwayland_surface_v1 role detection, immediate commit promotion, duplicate
+///   serial collisions, serial resolution, and per-object/per-surface cleanup.
+/// - Override-redirect/layer/lock/shell-overlay/popup hit-test precedence, popup
+///   screen rect ancestry (including layer parents & orphan None), and layout
+///   placement for scaled X11 override-redirect surfaces and subsurfaces.
+/// - X11 foreign-toplevel sync (rect sync, single map notification, flags,
+///   transient/self-parent suppression, NUL sanitization, OR pruning) and
+///   `sync_x11_selections` change draining/deduplication/dead-handle pruning.
+/// Basic role/zero-serial/already-associated staging already lives in
+/// `protocol_parity_tests.blood` and is intentionally not duplicated here.
+namespace artery.tests
+
+priv fn xwtest_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn xwtest_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn xwtest_read_i32_le(buf: [u8], off: u64) -> i32 {
+    xwtest_read_u32_le(buf, off).to_i32()
+}
+
+priv struct XwWireEvent {
+    pub obj_id: u32
+    pub opcode: u32
+    pub body: Vec<u8>
+}
+
+priv fn xwtest_runtime_new() -> artery.runtime.ArteryRuntime
+    needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys }
+    fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-xw-lifecycle",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn xwtest_runtime_destroy(move rt: artery.runtime.ArteryRuntime)
+    needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn xwtest_empty_x11_wm() -> vein.xwayland.X11Wm {
+    vein.xwayland.X11Wm {
+        handle: 0u64,
+        root: 1u32,
+        wm_window: 2u32,
+        client_scale: 1i32,
+        publish_xsettings: false,
+        xsettings_serial: 0u32,
+        focus: .None,
+        keyboard_grabbed_win: 0u32,
+        auto_focus_on_map: true,
+        locked: false,
+        windows: [],
+        selection: vein.xwayland.SelectionBridgeState.new(),
+        pending_activations: [],
+        pending_parent_changes: [],
+        pending_props_changes: [],
+    }
+}
+
+priv fn xwtest_mk_req_ev(
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn xwtest_read_wire_events(client_fd: i32, d: vein.wl.Display) -> Vec<XwWireEvent>
+    needs { vein.VeinSys, artery.sys.ArterySys } {
+    d.flush()
+    let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+    let raw: Vec<u8> = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let _ = artery.sys.ArterySys.fd_poll(client_fd, 1i32, 20i32)
+    loop {
+        let n = artery.sys.ArterySys.fd_read(client_fd, mut scratch, 4096u64)
+        if n <= 0 { break }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+    }
+    let out: Vec<XwWireEvent> = []
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let obj_id = xwtest_read_u32_le(raw.view_of(), pos)
+        let word1 = xwtest_read_u32_le(raw.view_of(), pos + 4u64)
+        let opcode = word1 & 0xffffu32
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > raw.len() { break }
+        let body = raw.view_of()[pos + 8u64..pos + size].to_vec()
+        out.push(XwWireEvent { obj_id, opcode, body })
+        pos += size
+    }
+    out
+}
+
+priv fn xwtest_find_ev(evs: [XwWireEvent], _obj_id: u32, opcode: u32) -> Option<XwWireEvent> {
+    for ev in evs {
+        // Server-created resources marshal on reserved server object IDs, so each
+        // fresh socket read is filtered by event opcode.
+        if ev.opcode == opcode {
+            return .Some(ev.clone())
+        }
+    }
+    .None
+}
+
+priv fn xwtest_ev_str(ev: XwWireEvent) -> str {
+    if ev.body.len() < 4u64 {
+        return ""
+    }
+    let slen = xwtest_read_u32_le(ev.body.view_of(), 0u64).to_u64()
+    if slen == 0u64 || 4u64 + slen > ev.body.len() {
+        return ""
+    }
+    let end = 4u64 + slen - 1u64
+    std.text.from_utf8_slice(ev.body.view_of()[4u64..end]) ?? ""
+}
+
+priv fn xwtest_register_wlr_mgr(mut rt: artery.runtime.ArteryRuntime, cid: u64) -> u64 needs { vein.VeinSys } {
+    let mgr = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1, 3u32)
+    rt.handlers.foreign_toplevel.wlr_managers.push(mgr)
+    rt.handlers.foreign_toplevel.manager_clients.insert(mgr, cid)
+    rt.handlers.foreign_toplevel.manager_records.push(vein.handlers.ForeignMgrRecord {
+        obj_id: mgr,
+        client_id: cid,
+        version: 3u32,
+        is_ext: false,
+    })
+    mgr
+}
+
+priv fn xwtest_nul_str(a: str, b: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(a)
+    buf.push_byte(0u8)
+    buf.push_str(b)
+    buf.to_str() ?? ""
+}
+
+priv fn xwtest_xdg_surface(obj_id: u64, surface_id: u64, geom: vein.desktop.Rect) -> vein.handlers.XdgSurfaceRecord {
+    vein.handlers.XdgSurfaceRecord {
+        obj_id,
+        surface_id,
+        client_id: 0u64,
+        wm_base_id: 0u64,
+        window_id: 0u64,
+        pending_serial: 0u32,
+        acked_serial: 0u32,
+        sent_serials: [],
+        geometry: geom,
+        has_role: true,
+        role_obj_id: 0u64,
+        initial_configure_sent: false,
+    }
+}
+
+priv fn xwtest_layer_record(obj_id: u64, surface_id: u64) -> vein.handlers.LayerSurfaceRecord {
+    vein.handlers.LayerSurfaceRecord {
+        obj_id,
+        surface_id,
+        client_id: 0u64,
+        shell_obj_id: 0u64,
+        output_id: 1u64,
+        last_serial: 0u32,
+        acked_serial: 0u32,
+        last_rect: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
+        mapped: true,
+        has_pending: false,
+        pending_anchor: 0u32,
+        pending_desired_w: 0u32,
+        pending_desired_h: 0u32,
+        pending_exclusive_zone: 0i32,
+        pending_exclusive_edge: 0u32,
+        pending_margin_top: 0i32,
+        pending_margin_right: 0i32,
+        pending_margin_bottom: 0i32,
+        pending_margin_left: 0i32,
+        pending_keyboard_interactivity: .None,
+        pending_layer: .Top,
+        sent_serials: [],
+        last_exclusive_zone: 0i32,
+        closed_sent: false,
+    }
+}
+
+priv fn xwtest_lock_surface(obj_id: u64, surface_id: u64, output_id: u64, acked: bool, has_buffer: bool, stale: bool) -> vein.handlers.LockSurfaceState {
+    vein.handlers.LockSurfaceState {
+        obj_id,
+        lock_obj_id: 1u64,
+        client_id: 1u64,
+        surface_id,
+        output_id,
+        last_serial: 1u32,
+        acked,
+        has_buffer,
+        width: 1920u32,
+        height: 1080u32,
+        acked_width: 1920u32,
+        acked_height: 1080u32,
+        stale,
+    }
+}
+
+priv fn xwtest_popup(id: u64, surface_id: u64, parent_surface_id: u64, geom: vein.desktop.Rect) -> vein.desktop.Popup {
+    vein.desktop.Popup {
+        id,
+        surface_id,
+        parent_surface_id,
+        positioner: vein.desktop.PositionerState.new(),
+        geometry: geom,
+        grabbed: false,
+        grab_serial: 0u32,
+        mapped: true,
+    }
+}
+
+priv fn xwtest_xdg_popup_record(
+    obj_id: u64,
+    xdg_surface_id: u64,
+    parent_xdg_surface_id: u64,
+    parent_layer_surface_id: u64,
+) -> vein.handlers.XdgPopupRecord {
+    vein.handlers.XdgPopupRecord {
+        obj_id,
+        client_id: 0u64,
+        xdg_surface_id,
+        parent_xdg_surface_id,
+        parent_layer_surface_id,
+        popup_id: obj_id,
+        grabbed: false,
+        grab_serial: 0u32,
+        grab_seat_id: 0u64,
+        grab_client_id: 0u64,
+        grab_pending: false,
+    }
+}
+
+priv fn xwtest_layer_surface(id: u64, surface_id: u64, level: vein.desktop.LayerLevel, x: i32, y: i32, w: i32, h: i32) -> vein.desktop.LayerSurface {
+    let ls = vein.desktop.LayerSurface.new(id, surface_id, 1u64, level, "xw-test")
+    ls.mapped = true
+    ls.configured_rect = vein.desktop.Rect.new(x, y, w, h)
+    ls
+}
+
+test "xwayland -displayfd parsing and x11 foreign-toplevel window id helper" {
+    let z0 = std.bytes.of_str("0\n")
+    let p0 = artery.runtime.parse_xwayland_displayfd(z0.view_of())
+    assert p0 is .Some(v0) && v0 == "0"
+
+    let z12 = std.bytes.of_str("12\r\n")
+    let p12 = artery.runtime.parse_xwayland_displayfd(z12.view_of())
+    assert p12 is .Some(v12) && v12 == "12"
+
+    let zsp = std.bytes.of_str("  42 \t\n")
+    let psp = artery.runtime.parse_xwayland_displayfd(zsp.view_of())
+    assert psp is .Some(vsp) && vsp == "42"
+
+    let zmulti = std.bytes.of_str("3840")
+    let pmulti = artery.runtime.parse_xwayland_displayfd(zmulti.view_of())
+    assert pmulti is .Some(vmulti) && vmulti == "3840"
+
+    let zmax = std.bytes.of_str("65535\n")
+    let pmax = artery.runtime.parse_xwayland_displayfd(zmax.view_of())
+    assert pmax is .Some(vmax) && vmax == "65535"
+
+    // Empty payload, whitespace-only payload, embedded NUL, non-digit junk, and overflow reject.
+    let empty: [u8; 0] = []
+    assert artery.runtime.parse_xwayland_displayfd(empty) is .None
+    let wsp = std.bytes.of_str(" \r\n\t ")
+    assert artery.runtime.parse_xwayland_displayfd(wsp.view_of()) is .None
+
+    let nul: Vec<u8> = []
+    nul.push(49u8)
+    nul.push(0u8)
+    nul.push(50u8)
+    assert artery.runtime.parse_xwayland_displayfd(nul.view_of()) is .None
+
+    let junk1 = std.bytes.of_str("abc\n")
+    assert artery.runtime.parse_xwayland_displayfd(junk1.view_of()) is .None
+    let junk2 = std.bytes.of_str("12x")
+    assert artery.runtime.parse_xwayland_displayfd(junk2.view_of()) is .None
+    let junk3 = std.bytes.of_str("+5")
+    assert artery.runtime.parse_xwayland_displayfd(junk3.view_of()) is .None
+    let junk4 = std.bytes.of_str("-1")
+    assert artery.runtime.parse_xwayland_displayfd(junk4.view_of()) is .None
+    let junk5 = std.bytes.of_str("0x10")
+    assert artery.runtime.parse_xwayland_displayfd(junk5.view_of()) is .None
+    let too_big = std.bytes.of_str("999999")
+    assert artery.runtime.parse_xwayland_displayfd(too_big.view_of()) is .None
+
+    // Stable synthetic foreign-toplevel window ID mapping for X11 windows.
+    assert artery.runtime.X11_FT_WIN_ID_BASE == 0x1000_0000u64
+    assert artery.runtime.x11_ft_win_id(0u32) == 0x1000_0000u64
+    assert artery.runtime.x11_ft_win_id(1u32) == 0x1000_0001u64
+    assert artery.runtime.x11_ft_win_id(0x200u32) == 0x1000_0200u64
+    assert artery.runtime.x11_ft_win_id(0xffff_ffffu32) == 0x1_0fff_ffffu64
+}
+
+test "configure_xwayland_from_config scale rounding, NaN/overflow clamp, auto max scale, XSETTINGS and no-focus rule" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = xwtest_runtime_new()?
+        let cfg_default = artery.config.ConfigFile {}
+        rt.configure_xwayland_from_config(cfg_default)
+        assert rt.xw.client_scale == 1i32
+        assert rt.xw.dpi == 0i32
+        assert !rt.xw.publish_xsettings
+        assert !rt.xw.has_no_focus_rule
+
+        let cfg_int = artery.config.ConfigFile { xwayland_scale: .Some(2.0f64) }
+        rt.configure_xwayland_from_config(cfg_int)
+        assert rt.xw.client_scale == 2i32
+        assert rt.xw.dpi == 192i32
+        assert rt.xw.publish_xsettings
+
+        let cfg_frac_up = artery.config.ConfigFile { xwayland_scale: .Some(1.6f64) }
+        rt.configure_xwayland_from_config(cfg_frac_up)
+        assert rt.xw.client_scale == 2i32
+        assert rt.xw.dpi == 192i32
+
+        let cfg_frac_down = artery.config.ConfigFile { xwayland_scale: .Some(1.4f64) }
+        rt.configure_xwayland_from_config(cfg_frac_down)
+        assert rt.xw.client_scale == 1i32
+        assert rt.xw.dpi == 96i32
+
+        let cfg_sub1 = artery.config.ConfigFile { xwayland_scale: .Some(0.25f64) }
+        rt.configure_xwayland_from_config(cfg_sub1)
+        assert rt.xw.client_scale == 1i32
+
+        let cfg_neg = artery.config.ConfigFile { xwayland_scale: .Some(-3.0f64) }
+        rt.configure_xwayland_from_config(cfg_neg)
+        assert rt.xw.client_scale == 1i32
+
+        let nan_v = 0.0f64 / 0.0f64
+        let cfg_nan = artery.config.ConfigFile { xwayland_scale: .Some(nan_v) }
+        rt.configure_xwayland_from_config(cfg_nan)
+        assert rt.xw.client_scale == 1i32
+        assert rt.xw.dpi == 96i32
+
+        let cfg_huge = artery.config.ConfigFile { xwayland_scale: .Some(1.0e300f64) }
+        rt.configure_xwayland_from_config(cfg_huge)
+        assert rt.xw.client_scale == artery.runtime.MAX_XWAYLAND_SCALE
+        assert rt.xw.dpi == 96i32 * artery.runtime.MAX_XWAYLAND_SCALE
+        assert rt.xw.publish_xsettings
+
+        let cfg_over = artery.config.ConfigFile { xwayland_scale: .Some(9.0f64) }
+        rt.configure_xwayland_from_config(cfg_over)
+        assert rt.xw.client_scale == artery.runtime.MAX_XWAYLAND_SCALE
+
+        // xwayland_scale_auto picks max output scale (and clamps above MAX).
+        let out2 = vein.desktop.Output.new(2u64, "DP-2", "Artery", "Second", "0002", 508i32, 286i32, 2560i32, 1440i32, 60000i32)
+        out2.scale = 3i32
+        rt.space.add_output(move out2)
+        rt.space.outputs[0].scale = 2i32
+        let cfg_auto = artery.config.ConfigFile { xwayland_scale_auto: true }
+        rt.configure_xwayland_from_config(cfg_auto)
+        assert rt.xw.client_scale == 3i32
+        assert rt.xw.dpi == 288i32
+        assert rt.xw.publish_xsettings
+        assert rt.xw.has_no_focus_rule == false
+
+        rt.space.outputs[1].scale = 99i32
+        let cfg_auto2 = artery.config.ConfigFile { xwayland_scale_auto: true }
+        rt.configure_xwayland_from_config(cfg_auto2)
+        assert rt.xw.client_scale == artery.runtime.MAX_XWAYLAND_SCALE
+
+        // Explicit scale wins over auto.
+        let cfg_explicit = artery.config.ConfigFile { xwayland_scale: .Some(2.0f64), xwayland_scale_auto: true }
+        rt.configure_xwayland_from_config(cfg_explicit)
+        assert rt.xw.client_scale == 2i32
+
+        // has_no_focus_rule detection and reset on reconfiguration.
+        let rules: Vec<artery.config.rules.WindowRule> = []
+        rules.push(artery.config.rules.WindowRule { focus: .Some(true) })
+        rules.push(artery.config.rules.WindowRule { focus: .Some(false) })
+        let cfg_nofocus = artery.config.ConfigFile { rules: move rules }
+        rt.configure_xwayland_from_config(cfg_nofocus)
+        assert rt.xw.has_no_focus_rule
+
+        let rules2: Vec<artery.config.rules.WindowRule> = []
+        rules2.push(artery.config.rules.WindowRule { focus: .Some(true) })
+        let cfg_focus = artery.config.ConfigFile { rules: move rules2 }
+        rt.configure_xwayland_from_config(cfg_focus)
+        assert !rt.xw.has_no_focus_rule
+
+        xwtest_runtime_destroy(move rt)
+    }
+}
+
+test "xwayland client_scale_for_obj isolation, scaled wl_output/xdg_output events, and xdg_output pruning" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = xwtest_runtime_new()?
+        let state = new_test_state()
+        rt.space.outputs[0].scale = 2i32
+
+        let fds_a: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_a) == 0i32
+        let cid_a = rt.display.create_client_fd(fds_a[0], vein.wl.CAP_DEFAULT | vein.wl.CAP_XWAYLAND)
+        let fds_b: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_b) == 0i32
+        let cid_b = rt.display.create_client_fd(fds_b[0], vein.wl.CAP_DEFAULT)
+        assert cid_a != 0u64 && cid_b != 0u64
+
+        let obj_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_WL_OUTPUT, 4u32)
+        let obj_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_WL_OUTPUT, 4u32)
+        vein.VeinSys.wl_set_surface_output(obj_a, 1u64)
+        vein.VeinSys.wl_set_surface_output(obj_b, 1u64)
+
+        rt.xw.xw_client_id = cid_a
+        rt.xw.client_scale = 2i32
+        assert rt.client_scale_for_obj(obj_a) == 2i32
+        assert rt.client_scale_for_obj(obj_b) == 1i32
+        assert rt.client_scale_for_obj(999_999u64) == 1i32
+
+        rt.xw.xw_client_id = 0u64
+        assert rt.client_scale_for_obj(obj_a) == 1i32
+        rt.xw.xw_client_id = cid_a
+
+        // XWayland client sees virtual 2x mode dims but output scale=1 (logical space handled client-side).
+        rt.send_wl_output_info_scaled(obj_a)
+        let evs_a = xwtest_read_wire_events(fds_a[1], rt.display)
+        if xwtest_find_ev(evs_a, obj_a.to_u32(), vein.proto.EV_WL_OUTPUT_MODE) is .Some(ev_mode) {
+            assert xwtest_read_u32_le(ev_mode.body.view_of(), 0u64) == vein.proto.ENUM_WL_OUTPUT_MODE_CURRENT | vein.proto.ENUM_WL_OUTPUT_MODE_PREFERRED
+            assert xwtest_read_i32_le(ev_mode.body.view_of(), 4u64) == 3840i32
+            assert xwtest_read_i32_le(ev_mode.body.view_of(), 8u64) == 2160i32
+            assert xwtest_read_i32_le(ev_mode.body.view_of(), 12u64) == 60000i32
+        } else {
+            assert false
+        }
+        if xwtest_find_ev(evs_a, obj_a.to_u32(), vein.proto.EV_WL_OUTPUT_SCALE) is .Some(ev_scale) {
+            assert xwtest_read_i32_le(ev_scale.body.view_of(), 0u64) == 1i32
+        } else {
+            assert false
+        }
+        if xwtest_find_ev(evs_a, obj_a.to_u32(), vein.proto.EV_WL_OUTPUT_GEOMETRY) is .Some(ev_geo) {
+            assert xwtest_read_i32_le(ev_geo.body.view_of(), 8u64) == 508i32
+            assert xwtest_read_i32_le(ev_geo.body.view_of(), 12u64) == 286i32
+        } else {
+            assert false
+        }
+        if xwtest_find_ev(evs_a, obj_a.to_u32(), vein.proto.EV_WL_OUTPUT_NAME) is .Some(ev_name) {
+            assert xwtest_ev_str(ev_name) == "DP-1"
+        } else {
+            assert false
+        }
+
+        // Native client sees physical dims at scale=1 and the output's scale (2).
+        rt.send_wl_output_info_scaled(obj_b)
+        let evs_b = xwtest_read_wire_events(fds_b[1], rt.display)
+        if xwtest_find_ev(evs_b, obj_b.to_u32(), vein.proto.EV_WL_OUTPUT_MODE) is .Some(ev_mode_b) {
+            assert xwtest_read_i32_le(ev_mode_b.body.view_of(), 4u64) == 1920i32
+            assert xwtest_read_i32_le(ev_mode_b.body.view_of(), 8u64) == 1080i32
+        } else {
+            assert false
+        }
+        if xwtest_find_ev(evs_b, obj_b.to_u32(), vein.proto.EV_WL_OUTPUT_SCALE) is .Some(ev_scale_b) {
+            assert xwtest_read_i32_le(ev_scale_b.body.view_of(), 0u64) == 2i32
+        } else {
+            assert false
+        }
+
+        // xdg_output virtual dims: logical size (960x540) * client scale.
+        let xdg_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_ZXDG_OUTPUT_V1, 3u32)
+        let xdg_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_ZXDG_OUTPUT_V1, 3u32)
+        rt.xdg_outputs.push((xdg_a, obj_a))
+        rt.xdg_outputs.push((xdg_b, obj_b))
+        rt.send_xdg_output_info_scaled(xdg_a)
+        let evs_xa = xwtest_read_wire_events(fds_a[1], rt.display)
+        // v3 sends logical_position/logical_size/name/description and defers done to wl_output.
+        assert evs_xa.len() == 5u64
+        if xwtest_find_ev(evs_xa, xdg_a.to_u32(), vein.proto.EV_ZXDG_OUTPUT_V1_LOGICAL_SIZE) is .Some(ev_ls) {
+            assert xwtest_read_i32_le(ev_ls.body.view_of(), 0u64) == 1920i32
+            assert xwtest_read_i32_le(ev_ls.body.view_of(), 4u64) == 1080i32
+        } else {
+            assert false
+        }
+        if xwtest_find_ev(evs_xa, xdg_a.to_u32(), vein.proto.EV_ZXDG_OUTPUT_V1_LOGICAL_POSITION) is .Some(ev_lp) {
+            assert xwtest_read_i32_le(ev_lp.body.view_of(), 0u64) == 0i32
+            assert xwtest_read_i32_le(ev_lp.body.view_of(), 4u64) == 0i32
+        } else {
+            assert false
+        }
+        // v3 xdg_output defers done to its wl_output.
+        if xwtest_find_ev(evs_xa, obj_a.to_u32(), vein.proto.EV_WL_OUTPUT_DONE) is .Some(_) {
+            assert true
+        } else {
+            assert false
+        }
+
+        rt.send_xdg_output_info_scaled(xdg_b)
+        let evs_xb = xwtest_read_wire_events(fds_b[1], rt.display)
+        if xwtest_find_ev(evs_xb, xdg_b.to_u32(), vein.proto.EV_ZXDG_OUTPUT_V1_LOGICAL_SIZE) is .Some(ev_lsb) {
+            assert xwtest_read_i32_le(ev_lsb.body.view_of(), 0u64) == 960i32
+            assert xwtest_read_i32_le(ev_lsb.body.view_of(), 4u64) == 540i32
+        } else {
+            assert false
+        }
+
+        // Destroying an xdg_output object prunes only that entry.
+        assert rt.xdg_outputs.len() == 2u64
+        let ev_destroy = vein.wl.RawEvent.zero()
+        ev_destroy.kind = vein.wl.EV_OBJ_DESTROY
+        ev_destroy.iface_idx = vein.proto.IFACE_ZXDG_OUTPUT_V1
+        ev_destroy.obj_id = xdg_a
+        let _ = rt.handle_xwayland_wl_event(mut state, vein.wl.WlEvent { raw: ev_destroy, payload: [] }, 1u64)
+        assert rt.xdg_outputs.len() == 1u64
+        assert rt.xdg_outputs[0].0 == xdg_b
+
+        // Client disconnect prunes remaining entries owned by that client.
+        let ev_disc = vein.wl.RawEvent.zero()
+        ev_disc.kind = vein.wl.EV_CLIENT_DISCONNECT
+        ev_disc.client_id = cid_b
+        let _ = rt.handle_xwayland_wl_event(mut state, vein.wl.WlEvent { raw: ev_disc, payload: [] }, 2u64)
+        assert rt.xdg_outputs.is_empty()
+
+        let _ = artery.sys.ArterySys.fd_close(fds_a[1])
+        let _ = artery.sys.ArterySys.fd_close(fds_b[1])
+        xwtest_runtime_destroy(move rt)
+    }
+}
+
+test "xwayland surface roles, immediate promotion, duplicate serial collisions, resolve and cleanup isolation" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = xwtest_runtime_new()?
+        let state = new_test_state()
+
+        // surface_has_non_xw_role: unknown / xdg / layer / session-lock / stale-lock / subsurface / generic role.
+        assert !rt.surface_has_non_xw_role(0u64)
+        assert !rt.surface_has_non_xw_role(9999u64)
+
+        rt.handlers.xdg.surfaces.push(xwtest_xdg_surface(500u64, 1001u64, vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32)))
+        assert rt.surface_has_non_xw_role(1001u64)
+        assert !rt.surface_has_non_xw_role(1002u64)
+
+        rt.handlers.layer.surfaces.push(xwtest_layer_record(501u64, 1003u64))
+        assert rt.surface_has_non_xw_role(1003u64)
+
+        rt.handlers.session_lock.surfaces.push(xwtest_lock_surface(502u64, 1004u64, 1u64, true, true, false))
+        assert rt.surface_has_non_xw_role(1004u64)
+        rt.handlers.session_lock.stale_surfaces.push(xwtest_lock_surface(503u64, 1007u64, 1u64, true, true, true))
+        assert rt.surface_has_non_xw_role(1007u64)
+
+        assert rt.compositor.subcompositor.add_subsurface(600u64, 1005u64, 1001u64)
+        assert rt.surface_has_non_xw_role(1005u64)
+
+        let st_role = vein.compositor.SurfaceState.new(1006u64, 1u64)
+        st_role.role = 3u32
+        rt.compositor.surfaces.insert(1006u64, move st_role)
+        assert rt.surface_has_non_xw_role(1006u64)
+        let _ = rt.xw.xw_surface_role_ids.insert(1006u64)
+        assert !rt.surface_has_non_xw_role(1006u64)
+
+        // surface_already_committed_or_mapped condition coverage.
+        assert !rt.surface_already_committed_or_mapped(state, 2001u64, 0u64)
+        rt.lc.surface_has_committed_buf.insert(2001u64, true)
+        assert rt.surface_already_committed_or_mapped(state, 2001u64, 0u64)
+
+        let st_commit = vein.compositor.SurfaceState.new(2002u64, 1u64)
+        st_commit.commit_seq = 1u64
+        rt.compositor.surfaces.insert(2002u64, move st_commit)
+        assert rt.surface_already_committed_or_mapped(state, 2002u64, 0u64)
+
+        let r2 = artery.state.views.Rect { x: 0, y: 0, width: 10, height: 10 }
+        let _ = add_placed_view(mut state, 2003u64, "app", "Mapped", r2, false)
+        assert rt.surface_already_committed_or_mapped(state, 2003u64, 0u64)
+
+        let wm_pre = xwtest_empty_x11_wm()
+        let xw_mapped = vein.xwayland.X11WindowState.new(50u32)
+        xw_mapped.mapped = true
+        xw_mapped.wl_surface_id = 2004u64
+        wm_pre.windows.push(move xw_mapped)
+        let xw_ser_mapped = vein.xwayland.X11WindowState.new(51u32)
+        xw_ser_mapped.mapped = true
+        xw_ser_mapped.wl_surface_serial = 0x9_0000_0042u64
+        wm_pre.windows.push(move xw_ser_mapped)
+        rt.x11wm = .Some(move wm_pre)
+        assert rt.surface_already_committed_or_mapped(state, 2004u64, 0u64)
+        assert rt.surface_already_committed_or_mapped(state, 5555u64, 0x9_0000_0042u64)
+        assert !rt.surface_already_committed_or_mapped(state, 5555u64, 0x9_0000_0043u64)
+        rt.x11wm = .None
+
+        // Immediate promotion: SET_SERIAL on a surface that already has a committed buffer promotes now.
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], vein.wl.CAP_DEFAULT | vein.wl.CAP_XWAYLAND)
+        let shell = vein.wl.create_server_resource(cid, vein.proto.IFACE_XWAYLAND_SHELL_V1, 1u32)
+        let xw_obj = vein.wl.create_server_resource(cid, vein.proto.IFACE_XWAYLAND_SURFACE_V1, 1u32)
+        let wl_surf = 4001u64
+        assert rt.handle_xwayland_wl_event(
+            mut state,
+            xwtest_mk_req_ev(cid, shell, xw_obj, vein.proto.IFACE_XWAYLAND_SHELL_V1, vein.proto.REQ_XWAYLAND_SHELL_V1_GET_XWAYLAND_SURFACE, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(wl_surf)]),
+            10u64,
+        )
+        rt.lc.surface_has_committed_buf.insert(wl_surf, true)
+        let promote_ser = (1u64 << 32u64) | 0x55u64
+        assert rt.handle_xwayland_wl_event(
+            mut state,
+            xwtest_mk_req_ev(cid, xw_obj, 0u64, vein.proto.IFACE_XWAYLAND_SURFACE_V1, vein.proto.REQ_XWAYLAND_SURFACE_V1_SET_SERIAL, [vein.wl.RawArg.uint(0x55u32), vein.wl.RawArg.uint(0x1u32)]),
+            11u64,
+        )
+        assert rt.resolve_xw_surface_for_serial(promote_ser) == wl_surf
+        let _ = artery.sys.ArterySys.fd_close(fds[1])
+
+        // resolve_xw_surface_for_serial edge cases.
+        assert rt.resolve_xw_surface_for_serial(0u64) == 0u64
+        assert rt.resolve_xw_surface_for_serial(0xdead_beefu64) == 0u64
+        rt.xw.xw_surfaces.push(artery.runtime.XwSurfaceSerial { xw_surf_obj: 600u64, wl_surface_id: 5001u64, serial: 102u64, pending_serial: 0u64, associated: false, client_id: 0u64 })
+        assert rt.resolve_xw_surface_for_serial(102u64) == 0u64
+        rt.xw.xw_surfaces.push(artery.runtime.XwSurfaceSerial { xw_surf_obj: 601u64, wl_surface_id: 5002u64, serial: 103u64, pending_serial: 0u64, associated: true, client_id: 0u64 })
+        assert rt.resolve_xw_surface_for_serial(103u64) == 5002u64
+        rt.xw.surface_by_serial.insert(104u64, 5004u64)
+        assert rt.resolve_xw_surface_for_serial(104u64) == 5004u64
+
+        // Duplicate serial collision: latest committed mapping wins; destroying the newer object
+        // restores the earlier still-associated object as fallback.
+        rt.xw.xw_surfaces.push(artery.runtime.XwSurfaceSerial { xw_surf_obj: 510u64, wl_surface_id: 5011u64, serial: 100u64, pending_serial: 0u64, associated: true, client_id: 0u64 })
+        rt.xw.xw_surfaces.push(artery.runtime.XwSurfaceSerial { xw_surf_obj: 511u64, wl_surface_id: 5012u64, serial: 100u64, pending_serial: 0u64, associated: true, client_id: 0u64 })
+        rt.xw.surface_by_serial.insert(100u64, 5012u64)
+        assert rt.resolve_xw_surface_for_serial(100u64) == 5012u64
+        rt.remove_xw_surface_obj(511u64)
+        assert rt.resolve_xw_surface_for_serial(100u64) == 5011u64
+
+        // Destroying the older colliding object must NOT clobber the newer mapping.
+        rt.xw.xw_surfaces.push(artery.runtime.XwSurfaceSerial { xw_surf_obj: 512u64, wl_surface_id: 5021u64, serial: 101u64, pending_serial: 0u64, associated: true, client_id: 0u64 })
+        rt.xw.xw_surfaces.push(artery.runtime.XwSurfaceSerial { xw_surf_obj: 513u64, wl_surface_id: 5022u64, serial: 101u64, pending_serial: 0u64, associated: true, client_id: 0u64 })
+        rt.xw.surface_by_serial.insert(101u64, 5022u64)
+        rt.remove_xw_surface_obj(512u64)
+        assert rt.resolve_xw_surface_for_serial(101u64) == 5022u64
+
+        // remove_xw_surface_obj / remove_xw_surfaces_for_wl_surface isolation across surfaces.
+        let _ = rt.xw.xw_surface_role_ids.insert(6001u64)
+        let _ = rt.xw.xw_surface_role_ids.insert(6002u64)
+        rt.xw.xw_surfaces.push(artery.runtime.XwSurfaceSerial { xw_surf_obj: 530u64, wl_surface_id: 6001u64, serial: 200u64, pending_serial: 0u64, associated: true, client_id: 0u64 })
+        rt.xw.xw_surfaces.push(artery.runtime.XwSurfaceSerial { xw_surf_obj: 531u64, wl_surface_id: 6001u64, serial: 201u64, pending_serial: 0u64, associated: true, client_id: 0u64 })
+        rt.xw.xw_surfaces.push(artery.runtime.XwSurfaceSerial { xw_surf_obj: 532u64, wl_surface_id: 6002u64, serial: 202u64, pending_serial: 0u64, associated: true, client_id: 0u64 })
+        rt.xw.surface_by_serial.insert(200u64, 6001u64)
+        rt.xw.surface_by_serial.insert(201u64, 6001u64)
+        rt.xw.surface_by_serial.insert(202u64, 6002u64)
+
+        rt.remove_xw_surface_obj(530u64)
+        assert rt.resolve_xw_surface_for_serial(200u64) == 0u64
+        assert rt.resolve_xw_surface_for_serial(201u64) == 6001u64
+        assert rt.xw.xw_surface_role_ids.contains(6001u64)
+
+        rt.remove_xw_surfaces_for_wl_surface(6001u64)
+        assert rt.resolve_xw_surface_for_serial(201u64) == 0u64
+        assert !rt.xw.xw_surface_role_ids.contains(6001u64)
+        assert rt.resolve_xw_surface_for_serial(202u64) == 6002u64
+        assert rt.xw.xw_surface_role_ids.contains(6002u64)
+        let still_6001 = for s in rt.xw.xw_surfaces {
+            if s.wl_surface_id == 6001u64 { break true }
+        } else {
+            false
+        }
+        let still_6002 = for s in rt.xw.xw_surfaces {
+            if s.wl_surface_id == 6002u64 { break true }
+        } else {
+            false
+        }
+        assert !still_6001
+        assert still_6002
+
+        xwtest_runtime_destroy(move rt)
+    }
+}
+
+test "surface_under_point precedence: output-matched and built-in lock, Overlay/Top reverse, shell overlays and clipped views" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = xwtest_runtime_new()?
+        let state = new_test_state()
+
+        // Clipped stacked views: later stack entry is topmost unless clipped out.
+        let rv = artery.state.views.Rect { x: 200, y: 200, width: 100, height: 100 }
+        let va = add_placed_view(mut state, 6001u64, "app", "Below", rv, false)
+        let vb = add_placed_view(mut state, 6002u64, "app", "Above", rv, false)
+        if state.views.find_index(vb) is .Some(idx) {
+            state.views.items[idx].clip = .Some(artery.state.views.Rect { x: 200, y: 200, width: 50, height: 50 })
+        }
+        assert rt.surface_under_point(state, 210.0, 210.0) == 6002u64
+        assert rt.surface_under_point(state, 275.0, 275.0) == 6001u64
+        assert rt.surface_under_point(state, 400.0, 400.0) == 0u64
+        let _ = va
+
+        // Overlay layers beat Top layers; within a level later entries win; missing buffer skips.
+        let ls_top1 = xwtest_layer_surface(701u64, 6101u64, .Top, 0i32, 0i32, 200i32, 200i32)
+        let ls_top2 = xwtest_layer_surface(702u64, 6102u64, .Top, 0i32, 0i32, 200i32, 200i32)
+        let ls_ov = xwtest_layer_surface(703u64, 6103u64, .Overlay, 0i32, 0i32, 200i32, 200i32)
+        let ls_ov_nobuf = xwtest_layer_surface(704u64, 6104u64, .Overlay, 0i32, 0i32, 30i32, 30i32)
+        rt.space.layer_maps[0].layers.push(move ls_top1)
+        rt.space.layer_maps[0].layers.push(move ls_top2)
+        rt.space.layer_maps[0].layers.push(move ls_ov)
+        rt.space.layer_maps[0].layers.push(move ls_ov_nobuf)
+        rt.lc.surface_has_committed_buf.insert(6101u64, true)
+        rt.lc.surface_has_committed_buf.insert(6102u64, true)
+        rt.lc.surface_has_committed_buf.insert(6103u64, true)
+        // 6104 intentionally lacks a committed buffer.
+
+        assert rt.surface_under_point(state, 10.0, 10.0) == 6103u64
+        rt.space.layer_maps[0].layers[2].mapped = false
+        assert rt.surface_under_point(state, 10.0, 10.0) == 6102u64
+        rt.space.layer_maps[0].layers[1].mapped = false
+        assert rt.surface_under_point(state, 10.0, 10.0) == 6101u64
+        rt.space.layer_maps[0].layers[0].mapped = false
+        // Only bufferless Overlay remains -> falls through to shell overlay/view below.
+        assert rt.surface_under_point(state, 10.0, 10.0) == 0u64
+
+        // Shell overlay passthrough falls through; solid overlay captures the shell surface.
+        rt.shell_surface_id = 6200u64
+        let ov_rect = artery.state.views.Rect { x: 300, y: 300, width: 100, height: 100 }
+        state.overlays.push(artery.state.render_frame.ShellOverlayRect { rect: ov_rect, blur: false, keep_focus: false, passthrough: true })
+        let solid_rect = artery.state.views.Rect { x: 400, y: 400, width: 100, height: 100 }
+        state.overlays.push(artery.state.render_frame.ShellOverlayRect { rect: solid_rect, blur: false, keep_focus: false, passthrough: false })
+        let rv2 = artery.state.views.Rect { x: 300, y: 300, width: 200, height: 200 }
+        let _ = add_placed_view(mut state, 6201u64, "app", "UnderOverlay", rv2, false)
+        assert rt.surface_under_point(state, 350.0, 350.0) == 6201u64
+        assert rt.surface_under_point(state, 450.0, 450.0) == 6200u64
+        state.overlays = []
+
+        // External session lock matches the output containing the point and ignores stale/no-buffer.
+        rt.handlers.session_lock.locked = true
+        rt.handlers.session_lock.builtin_locked = false
+        rt.handlers.session_lock.surfaces.push(xwtest_lock_surface(710u64, 7001u64, 1u64, true, false, false))
+        rt.handlers.session_lock.surfaces.push(xwtest_lock_surface(711u64, 7002u64, 2u64, true, true, false))
+        rt.handlers.session_lock.surfaces.push(xwtest_lock_surface(712u64, 7003u64, 1u64, true, true, true))
+        rt.handlers.session_lock.surfaces.push(xwtest_lock_surface(713u64, 7004u64, 1u64, true, true, false))
+        assert rt.surface_under_point(state, 100.0, 100.0) == 7004u64
+        // Point outside all outputs -> external lock hit yields 0.
+        assert rt.surface_under_point(state, 9000.0, 9000.0) == 0u64
+        rt.handlers.session_lock.surfaces = []
+        rt.handlers.session_lock.locked = false
+
+        // Built-in lock returns the shell lock surface.
+        state.lock_power.perform_lock_now()
+        assert rt.surface_under_point(state, 10.0, 10.0) == 6200u64
+        state.lock_power.unlock()
+        assert rt.surface_under_point(state, 10.0, 10.0) == 0u64
+
+        xwtest_runtime_destroy(move rt)
+    }
+}
+
+test "surface_under_point reverse scaled X11 override-redirect windows and mapped buffered popups" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = xwtest_runtime_new()?
+        let state = new_test_state()
+        rt.xw.client_scale = 2i32
+
+        let wm = xwtest_empty_x11_wm()
+        let ow1 = vein.xwayland.X11WindowState.new(0x11u32)
+        ow1.mapped = true
+        ow1.override_redirect = true
+        ow1.x = 100i32
+        ow1.y = 100i32
+        ow1.width = 200i32
+        ow1.height = 200i32
+        ow1.wl_surface_id = 6301u64
+        wm.windows.push(move ow1)
+
+        let ow2 = vein.xwayland.X11WindowState.new(0x12u32)
+        ow2.mapped = true
+        ow2.override_redirect = true
+        ow2.x = 150i32
+        ow2.y = 150i32
+        ow2.width = 100i32
+        ow2.height = 100i32
+        ow2.wl_surface_id = 6302u64
+        wm.windows.push(move ow2)
+
+        let non_or = vein.xwayland.X11WindowState.new(0x13u32)
+        non_or.mapped = true
+        non_or.override_redirect = false
+        non_or.x = 0i32
+        non_or.y = 0i32
+        non_or.width = 1920i32
+        non_or.height = 1080i32
+        non_or.wl_surface_id = 6303u64
+        wm.windows.push(move non_or)
+
+        let ow_ser = vein.xwayland.X11WindowState.new(0x14u32)
+        ow_ser.mapped = true
+        ow_ser.override_redirect = true
+        ow_ser.x = 500i32
+        ow_ser.y = 500i32
+        ow_ser.width = 100i32
+        ow_ser.height = 100i32
+        ow_ser.wl_surface_id = 0u64
+        ow_ser.wl_surface_serial = 0x2_0000_0007u64
+        wm.windows.push(move ow_ser)
+        rt.xw.surface_by_serial.insert(0x2_0000_0007u64, 6304u64)
+
+        rt.x11wm = .Some(move wm)
+        // Stored X11 window rects are already logical (not double-scaled by client_scale=2).
+        assert rt.surface_under_point(state, 160.0, 160.0) == 6302u64
+        assert rt.surface_under_point(state, 260.0, 260.0) == 6301u64
+        assert rt.surface_under_point(state, 520.0, 520.0) == 6304u64
+        assert rt.surface_under_point(state, 1800.0, 900.0) == 0u64
+
+        // Mapped buffered popup above views; popup rect honors parent view + positioner geometry.
+        let root_rect = artery.state.views.Rect { x: 1000, y: 500, width: 200, height: 200 }
+        let _ = add_placed_view(mut state, 6001u64, "app", "Root", root_rect, false)
+        rt.handlers.xdg.surfaces.push(xwtest_xdg_surface(6600u64, 6001u64, vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32)))
+        rt.handlers.xdg.surfaces.push(xwtest_xdg_surface(6601u64, 6401u64, vein.desktop.Rect.new(2i32, 3i32, 40i32, 30i32)))
+        rt.space.popups.add(xwtest_popup(6501u64, 6401u64, 6600u64, vein.desktop.Rect.new(5i32, 6i32, 40i32, 30i32)))
+        rt.lc.surface_has_committed_buf.insert(6401u64, true)
+        assert rt.surface_under_point(state, 1010.0, 510.0) == 6401u64
+        let _ = rt.lc.surface_has_committed_buf.remove(6401u64)
+        assert rt.surface_under_point(state, 1010.0, 510.0) == 6001u64
+        rt.lc.surface_has_committed_buf.insert(6401u64, true)
+        rt.space.popups.popups[0].mapped = false
+        assert rt.surface_under_point(state, 1010.0, 510.0) == 6001u64
+
+        xwtest_runtime_destroy(move rt)
+    }
+}
+
+test "xw_popup_screen_rect nested chain, layer parent, orphan None and surface_layout_placement" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = xwtest_runtime_new()?
+        let state = new_test_state()
+
+        // Root toplevel view.
+        let root_rect = artery.state.views.Rect { x: 100, y: 80, width: 400, height: 300 }
+        let _ = add_placed_view(mut state, 70u64, "app", "Root", root_rect, false)
+        rt.handlers.xdg.surfaces.push(xwtest_xdg_surface(700u64, 70u64, vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32)))
+
+        // Nested popup chain: leaf (surface 72) -> mid xdg 701 (popup 810 geometry 11,13) -> root xdg 700.
+        rt.handlers.xdg.surfaces.push(xwtest_xdg_surface(702u64, 72u64, vein.desktop.Rect.new(3i32, 4i32, 50i32, 40i32)))
+        rt.handlers.xdg.popups.push(xwtest_xdg_popup_record(810u64, 701u64, 700u64, 0u64))
+        rt.space.popups.add(xwtest_popup(810u64, 71u64, 700u64, vein.desktop.Rect.new(11i32, 13i32, 30i32, 20i32)))
+        rt.handlers.xdg.popups.push(xwtest_xdg_popup_record(811u64, 702u64, 701u64, 0u64))
+        let leaf_pop = xwtest_popup(811u64, 72u64, 701u64, vein.desktop.Rect.new(5i32, 7i32, 50i32, 40i32))
+        rt.space.popups.add(leaf_pop.clone())
+        if artery.runtime.xw_popup_screen_rect(rt, state, leaf_pop) is .Some((px0, py0, pgx, pgy, pw, ph)) {
+            assert px0 == 116i32
+            assert py0 == 100i32
+            assert pgx == 3i32
+            assert pgy == 4i32
+            assert pw == 50i32
+            assert ph == 40i32
+        } else {
+            assert false
+        }
+
+        // Direct layer-parent popup: parent_surface_id == layer surface obj_id.
+        rt.handlers.layer.surfaces.push(xwtest_layer_record(900u64, 90u64))
+        rt.space.layer_maps[0].layers.push(xwtest_layer_surface(900u64, 90u64, .Top, 40i32, 30i32, 200i32, 100i32))
+        rt.handlers.xdg.surfaces.push(xwtest_xdg_surface(703u64, 73u64, vein.desktop.Rect.new(0i32, 0i32, 60i32, 20i32)))
+        rt.handlers.xdg.popups.push(xwtest_xdg_popup_record(812u64, 703u64, 0u64, 900u64))
+        let layer_pop = xwtest_popup(812u64, 73u64, 900u64, vein.desktop.Rect.new(5i32, 6i32, 60i32, 20i32))
+        rt.space.popups.add(layer_pop.clone())
+        if artery.runtime.xw_popup_screen_rect(rt, state, layer_pop) is .Some((px0, py0, _pgx, _pgy, _pw, _ph)) {
+            assert px0 == 45i32
+            assert py0 == 36i32
+        } else {
+            assert false
+        }
+
+        // Nested child of layer popup walks parent_layer_surface_id back to the layer rect.
+        rt.handlers.xdg.surfaces.push(xwtest_xdg_surface(704u64, 74u64, vein.desktop.Rect.new(0i32, 0i32, 10i32, 10i32)))
+        rt.handlers.xdg.popups.push(xwtest_xdg_popup_record(813u64, 704u64, 703u64, 0u64))
+        let layer_child = xwtest_popup(813u64, 74u64, 703u64, vein.desktop.Rect.new(2i32, 3i32, 10i32, 10i32))
+        rt.space.popups.add(layer_child.clone())
+        if artery.runtime.xw_popup_screen_rect(rt, state, layer_child) is .Some((px0, py0, _pgx, _pgy, _pw, _ph)) {
+            assert px0 == 47i32
+            assert py0 == 39i32
+        } else {
+            assert false
+        }
+
+        // Orphan popup (no resolvable parent) returns None instead of (0,0).
+        let orphan = xwtest_popup(814u64, 75u64, 9999u64, vein.desktop.Rect.new(1i32, 2i32, 10i32, 10i32))
+        assert artery.runtime.xw_popup_screen_rect(rt, state, orphan) is .None
+
+        // Unmapped root view makes popup placement fail closed.
+        let hidden_root_pop = xwtest_popup(815u64, 72u64, 700u64, vein.desktop.Rect.new(5i32, 7i32, 50i32, 40i32))
+        state.views.items[0].mapped = false
+        assert artery.runtime.xw_popup_screen_rect(rt, state, hidden_root_pop) is .None
+        state.views.items[0].mapped = true
+
+        // surface_layout_placement: scaled X11 OR window returns scale 1/client_scale,
+        // and subsurface offsets are scaled by that factor.
+        let wm = xwtest_empty_x11_wm()
+        let orw = vein.xwayland.X11WindowState.new(0x20u32)
+        orw.mapped = true
+        orw.override_redirect = true
+        orw.x = 100i32
+        orw.y = 50i32
+        orw.width = 200i32
+        orw.height = 100i32
+        orw.wl_surface_id = 80u64
+        wm.windows.push(move orw)
+
+        let orw_ser = vein.xwayland.X11WindowState.new(0x21u32)
+        orw_ser.mapped = true
+        orw_ser.override_redirect = true
+        orw_ser.x = 300i32
+        orw_ser.y = 200i32
+        orw_ser.width = 120i32
+        orw_ser.height = 80i32
+        orw_ser.wl_surface_id = 0u64
+        orw_ser.wl_surface_serial = 0x3_0000_0009u64
+        wm.windows.push(move orw_ser)
+        rt.xw.surface_by_serial.insert(0x3_0000_0009u64, 82u64)
+        rt.x11wm = .Some(move wm)
+        rt.xw.client_scale = 2i32
+
+        if rt.surface_layout_placement(state, 80u64) is .Some((ox, oy, scale)) {
+            assert ox == 100.0
+            assert oy == 50.0
+            assert scale == 0.5
+        } else {
+            assert false
+        }
+        if rt.surface_layout_placement(state, 82u64) is .Some((ox, oy, scale)) {
+            assert ox == 300.0
+            assert oy == 200.0
+            assert scale == 0.5
+        } else {
+            assert false
+        }
+
+        let sub_node = vein.compositor.SubsurfaceNode.new(660u64, 81u64, 80u64)
+        sub_node.pos_x = 20i32
+        sub_node.pos_y = 10i32
+        rt.compositor.subcompositor.nodes.insert(81u64, move sub_node)
+        if rt.surface_layout_placement(state, 81u64) is .Some((ox, oy, scale)) {
+            assert ox == 110.0
+            assert oy == 55.0
+            assert scale == 0.5
+        } else {
+            assert false
+        }
+
+        // X11 mapped view (non-OR) applies client scale and xdg geometry origin, plus subsurfaces.
+        let xv_rect = artery.state.views.Rect { x: 100, y: 80, width: 400, height: 300 }
+        let v83 = add_placed_view(mut state, 83u64, "x11.app", "X11View", xv_rect, true)
+        if state.views.find_index(v83) is .Some(idx) {
+            state.views.items[idx].scale = 1.0f64
+        }
+        rt.handlers.xdg.surfaces.push(xwtest_xdg_surface(705u64, 83u64, vein.desktop.Rect.new(10i32, 20i32, 100i32, 100i32)))
+        rt.x11wm = .None
+        if rt.surface_layout_placement(state, 83u64) is .Some((ox, oy, scale)) {
+            assert ox == 95.0
+            assert oy == 70.0
+            assert scale == 0.5
+        } else {
+            assert false
+        }
+        let sub_node2 = vein.compositor.SubsurfaceNode.new(661u64, 84u64, 83u64)
+        sub_node2.pos_x = 20i32
+        sub_node2.pos_y = 10i32
+        rt.compositor.subcompositor.nodes.insert(84u64, move sub_node2)
+        if rt.surface_layout_placement(state, 84u64) is .Some((ox, oy, scale)) {
+            assert ox == 105.0
+            assert oy == 75.0
+            assert scale == 0.5
+        } else {
+            assert false
+        }
+
+        xwtest_runtime_destroy(move rt)
+    }
+}
+
+test "sync_ft_handle_for_x11 rect sync, single map, flags, transient/self-parent, NUL sanitization, OR prune" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = xwtest_runtime_new()?
+        let state = new_test_state()
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], vein.wl.CAP_DEFAULT)
+        let _mgr = xwtest_register_wlr_mgr(mut rt, cid)
+        rt.xw.client_scale = 2i32
+
+        let xw = vein.xwayland.X11WindowState.new(0x200u32)
+        xw.mapped = true
+        xw.x = 50i32
+        xw.y = 60i32
+        xw.width = 300i32
+        xw.height = 200i32
+        xw.title = xwtest_nul_str("Hello", "World")
+        xw.app_id = xwtest_nul_str("app", "id")
+        xw.wl_surface_id = 8000u64
+        xw.state_flags = vein.xwayland.X11_STATE_FULLSCREEN | vein.xwayland.X11_STATE_MAXIMIZED_VERT
+        xw.transient_for = 0u32
+
+        let win_id = artery.runtime.x11_ft_win_id(0x200u32)
+        rt.sync_ft_handle_for_x11(xw.clone(), true)
+        assert rt.space.windows.len() == 1u64
+        assert rt.space.windows[0].id == win_id
+        assert rt.space.windows[0].geometry.x == 50i32
+        assert rt.space.windows[0].geometry.y == 60i32
+        assert rt.space.windows[0].geometry.width == 300i32
+        assert rt.space.windows[0].geometry.height == 200i32
+        assert rt.space.windows[0].title == "Hello World"
+        assert rt.space.windows[0].app_id == "app id"
+        assert rt.space.windows[0].fullscreen
+        assert rt.space.windows[0].maximized
+        assert !rt.space.windows[0].minimized
+        assert rt.space.windows[0].activated
+        assert rt.handlers.foreign_toplevel.handles.len() == 1u64
+        assert rt.handlers.foreign_toplevel.handle_records.len() == 1u64
+        assert rt.xw.ft_handles_by_xwin.contains(0x200u32)
+
+        // Drain initial wire handle updates before the next sync.
+        let _evs1 = xwtest_read_wire_events(fds[1], rt.display)
+
+        // Second sync updates in place (still one window + one handle), hides -> activated false.
+        let xw_hidden = xw.clone()
+        xw_hidden.state_flags = vein.xwayland.X11_STATE_HIDDEN | vein.xwayland.X11_STATE_MAXIMIZED_HORZ
+        rt.sync_ft_handle_for_x11(xw_hidden, true)
+        assert rt.space.windows.len() == 1u64
+        assert rt.handlers.foreign_toplevel.handles.len() == 1u64
+        assert rt.handlers.foreign_toplevel.handle_records.len() == 1u64
+        assert rt.space.windows[0].fullscreen == false
+        assert rt.space.windows[0].maximized
+        assert rt.space.windows[0].minimized
+        assert !rt.space.windows[0].activated
+        let _evs2 = xwtest_read_wire_events(fds[1], rt.display)
+
+        // transient_for maps parent ID; self-parent suppresses.
+        let xw_child = xw.clone()
+        xw_child.transient_for = 0x300u32
+        rt.sync_ft_handle_for_x11(xw_child, false)
+        assert rt.space.windows[0].parent_id == artery.runtime.x11_ft_win_id(0x300u32)
+        assert rt.handlers.foreign_toplevel.window_parents.get_cloned(win_id) == .Some(artery.runtime.x11_ft_win_id(0x300u32))
+
+        let xw_parent = vein.xwayland.X11WindowState.new(0x300u32)
+        xw_parent.mapped = true
+        xw_parent.x = 10i32
+        xw_parent.y = 20i32
+        xw_parent.width = 400i32
+        xw_parent.height = 300i32
+        xw_parent.title = "Parent"
+        xw_parent.app_id = "parent"
+        rt.sync_ft_handle_for_x11(xw_parent, false)
+        let parent_id = artery.runtime.x11_ft_win_id(0x300u32)
+        let parent_seen = for w in rt.space.windows {
+            if w.id == parent_id { break true }
+        } else {
+            false
+        }
+        assert parent_seen
+
+        let xw_self = vein.xwayland.X11WindowState.new(0x400u32)
+        xw_self.mapped = true
+        xw_self.x = 0i32
+        xw_self.y = 0i32
+        xw_self.width = 100i32
+        xw_self.height = 100i32
+        xw_self.transient_for = 0x400u32
+        rt.sync_ft_handle_for_x11(xw_self, false)
+        assert rt.handlers.foreign_toplevel.window_parents.get_cloned(artery.runtime.x11_ft_win_id(0x400u32)) is .None
+
+        let _ = xwtest_read_wire_events(fds[1], rt.display)
+
+        // Flipping managed window to override-redirect prunes its FT handles/window snapshot.
+        let xw_or = xw.clone()
+        xw_or.override_redirect = true
+        rt.sync_ft_handle_for_x11(xw_or, false)
+        assert !rt.xw.ft_handles_by_xwin.contains(0x200u32)
+        let child_still = for w in rt.space.windows {
+            if w.id == win_id { break true }
+        } else {
+            false
+        }
+        assert !child_still
+        let child_handle_still = for h in rt.handlers.foreign_toplevel.handles {
+            if h.window_id == win_id { break true }
+        } else {
+            false
+        }
+        assert !child_handle_still
+
+        // Explicit prune_xw_window_closed removes the parent window/handle map entry too.
+        assert rt.xw.ft_handles_by_xwin.contains(0x300u32)
+        rt.prune_xw_window_closed(0x300u32, 0u64)
+        assert !rt.xw.ft_handles_by_xwin.contains(0x300u32)
+        let parent_still = for w in rt.space.windows {
+            if w.id == parent_id { break true }
+        } else {
+            false
+        }
+        assert !parent_still
+
+        let _ = artery.sys.ArterySys.fd_close(fds[1])
+        xwtest_runtime_destroy(move rt)
+    }
+}
+
+test "sync_x11_selections drains parents, deduplicates props changes, and prunes dead X11 ft handles" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = xwtest_runtime_new()?
+        let state = new_test_state()
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], vein.wl.CAP_DEFAULT)
+        let _mgr = xwtest_register_wlr_mgr(mut rt, cid)
+
+        let w600 = vein.xwayland.X11WindowState.new(0x600u32)
+        w600.mapped = true
+        w600.x = 10i32
+        w600.y = 20i32
+        w600.width = 300i32
+        w600.height = 200i32
+        w600.title = "NewTitle"
+        w600.app_id = "newapp"
+        w600.wl_surface_id = 8001u64
+
+        let w700 = vein.xwayland.X11WindowState.new(0x700u32)
+        w700.mapped = false
+        w700.title = "Dead"
+
+        let w800 = vein.xwayland.X11WindowState.new(0x800u32)
+        w800.mapped = true
+        w800.override_redirect = true
+        w800.title = "OrphanedOR"
+
+        let w900 = vein.xwayland.X11WindowState.new(0x900u32)
+        w900.mapped = true
+        w900.title = "Parent"
+
+        let wm = xwtest_empty_x11_wm()
+        wm.windows.push(move w600)
+        wm.windows.push(move w700)
+        wm.windows.push(move w800)
+        wm.windows.push(move w900)
+        wm.focus = .X11 { window: 0x600u32 }
+        wm.pending_parent_changes.push((0x600u32, 0x900u32))
+        wm.pending_props_changes.push(0x600u32)
+        wm.pending_props_changes.push(0x600u32)
+        wm.pending_props_changes.push(0x999u32)
+        rt.x11wm = .Some(move wm)
+
+        // Seed dead tracked handles/windows for 0x700 (unmapped) and 0x800 (now OR),
+        // plus a live 0x900 handle that must survive pruning.
+        rt.xw.ft_handles_by_xwin.insert(0x700u32, [])
+        rt.xw.ft_handles_by_xwin.insert(0x800u32, [])
+        rt.xw.ft_handles_by_xwin.insert(0x900u32, [])
+        rt.space.windows.push(vein.desktop.Window.new_x11(artery.runtime.x11_ft_win_id(0x700u32), 0x700u32, 0i32, 0i32, 10i32, 10i32))
+        rt.space.windows.push(vein.desktop.Window.new_x11(artery.runtime.x11_ft_win_id(0x800u32), 0x800u32, 0i32, 0i32, 10i32, 10i32))
+
+        rt.sync_x11_selections(false)
+
+        // Pending vectors drained, parent mapping installed.
+        if rt.x11wm is .Some(wm_after) {
+            assert wm_after.pending_parent_changes.is_empty()
+            assert wm_after.pending_props_changes.is_empty()
+        } else {
+            assert false
+        }
+        let child_wid = artery.runtime.x11_ft_win_id(0x600u32)
+        let parent_wid = artery.runtime.x11_ft_win_id(0x900u32)
+        assert rt.handlers.foreign_toplevel.window_parents.get_cloned(child_wid) == .Some(parent_wid)
+
+        // Dead (unmapped / override-redirect) entries pruned, live entries kept.
+        assert !rt.xw.ft_handles_by_xwin.contains(0x700u32)
+        assert !rt.xw.ft_handles_by_xwin.contains(0x800u32)
+        assert rt.xw.ft_handles_by_xwin.contains(0x900u32)
+        assert rt.xw.ft_handles_by_xwin.contains(0x600u32)
+        let dead700 = for w in rt.space.windows {
+            if w.id == artery.runtime.x11_ft_win_id(0x700u32) { break true }
+        } else {
+            false
+        }
+        let dead800 = for w in rt.space.windows {
+            if w.id == artery.runtime.x11_ft_win_id(0x800u32) { break true }
+        } else {
+            false
+        }
+        assert !dead700
+        assert !dead800
+
+        // Props window synced into space.windows with fresh rect/title.
+        let found600 = false
+        for w in rt.space.windows {
+            if w.id == child_wid {
+                found600 = true
+                assert w.title == "NewTitle"
+                assert w.app_id == "newapp"
+                assert w.geometry.x == 10i32
+                assert w.geometry.y == 20i32
+                assert w.geometry.width == 300i32
+                assert w.geometry.height == 200i32
+            }
+        }
+        assert found600
+
+        // Duplicate pending_props_changes entry deduplicated -> exactly one handle title event
+        // carrying the updated title (manager toplevel events share opcode 0 without a title string).
+        let evs = xwtest_read_wire_events(fds[1], rt.display)
+        let title_count = 0u64
+        for ev in evs {
+            if ev.opcode == vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_TITLE {
+                if xwtest_ev_str(ev) == "NewTitle" {
+                    title_count += 1u64
+                }
+            }
+        }
+        assert title_count == 1u64
+
+        // Second parent change with self-parent clears the stored parent relation.
+        let taken = rt.x11wm.clone()
+        rt.x11wm = .None
+        if taken is .Some(wm_in) {
+            let wm2 = wm_in.clone()
+            wm2.pending_parent_changes.push((0x600u32, 0x600u32))
+            rt.x11wm = .Some(move wm2)
+        }
+        rt.sync_x11_selections(false)
+        assert rt.handlers.foreign_toplevel.window_parents.get_cloned(child_wid) is .None
+        assert rt.xw.ft_handles_by_xwin.contains(0x600u32)
+
+        let _ = artery.sys.ArterySys.fd_close(fds[1])
+        xwtest_runtime_destroy(move rt)
+    }
+}
