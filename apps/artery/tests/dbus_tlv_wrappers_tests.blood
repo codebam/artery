@@ -1,0 +1,133 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for runtime_dbus TLV cursor wrapper helpers (valid, wrong-tag, truncated, nested skip).
+namespace artery.tests
+
+test "dbus tlv: tlv_read_str and tlv_enter_variant read valid values and advance cursor" {
+    let enc = artery_dbus.TlvEncoder.new()
+    enc.push_str("first")
+    enc.push_variant_str("second")
+    let d = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
+
+    assert artery.runtime_dbus.tlv_read_str(mut d) is .Some(s) && s == "first"
+    assert artery.runtime_dbus.tlv_enter_variant(mut d) is .Some(sig) && sig == "s"
+    assert artery.runtime_dbus.tlv_read_str(mut d) is .Some(s) && s == "second"
+    assert d.remaining() == 0u64
+}
+
+test "dbus tlv: tlv_read_var_bool, tlv_read_var_u32, tlv_read_var_str decode matching variants" {
+    let enc = artery_dbus.TlvEncoder.new()
+    enc.push_variant_bool(true)
+    enc.push_variant_bool(false)
+    enc.push_variant_u32(305419896u32)
+    enc.push_variant_i32(-7i32)
+    enc.push_variant_str("variant-text")
+    let d = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
+
+    assert artery.runtime_dbus.tlv_read_var_bool(mut d) is .Some(b) && b
+    assert artery.runtime_dbus.tlv_read_var_bool(mut d) is .Some(b) && !b
+    assert artery.runtime_dbus.tlv_read_var_u32(mut d) is .Some(v) && v == 305419896u32
+    // read_u32 in TlvDecoder accepts TAG_I32 as well.
+    assert artery.runtime_dbus.tlv_read_var_u32(mut d) is .Some(v) && v == (-7i32).to_u32()
+    assert artery.runtime_dbus.tlv_read_var_str(mut d) is .Some(s) && s == "variant-text"
+    assert d.remaining() == 0u64
+}
+
+test "dbus tlv: wrappers return failure on wrong tags and leave later values unreachable" {
+    let enc = artery_dbus.TlvEncoder.new()
+    enc.push_u32(7u32)
+    enc.push_str("not a variant")
+    enc.push_variant_u32(9u32)
+    let d1 = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert artery.runtime_dbus.tlv_enter_variant(mut d1) is .None
+
+    let d2 = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert artery.runtime_dbus.tlv_read_str(mut d2) is .None
+
+    let d3 = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
+    assert artery.runtime_dbus.tlv_read_var_u32(mut d3) is .None
+
+    let var_u32 = artery_dbus.TlvEncoder.new()
+    var_u32.push_variant_u32(9u32)
+    let d4 = artery_dbus.TlvDecoder.new(var_u32.buf.view_of().to_vec())
+    assert artery.runtime_dbus.tlv_read_var_bool(mut d4) is .None
+
+    let var_bool = artery_dbus.TlvEncoder.new()
+    var_bool.push_variant_bool(true)
+    let d5 = artery_dbus.TlvDecoder.new(var_bool.buf.view_of().to_vec())
+    assert artery.runtime_dbus.tlv_read_var_str(mut d5) is .None
+
+    let var_str = artery_dbus.TlvEncoder.new()
+    var_str.push_variant_str("s")
+    let d6 = artery_dbus.TlvDecoder.new(var_str.buf.view_of().to_vec())
+    assert artery.runtime_dbus.tlv_read_var_u32(mut d6) is .None
+}
+
+test "dbus tlv: wrappers return failure on truncated payloads and empty buffers" {
+    let d0 = artery_dbus.TlvDecoder.new([])
+    assert artery.runtime_dbus.tlv_read_str(mut d0) is .None
+    let d0b = artery_dbus.TlvDecoder.new([])
+    assert artery.runtime_dbus.tlv_enter_variant(mut d0b) is .None
+    let d0c = artery_dbus.TlvDecoder.new([])
+    assert !artery.runtime_dbus.tlv_skip_one(mut d0c)
+    let d0d = artery_dbus.TlvDecoder.new([])
+    assert artery.runtime_dbus.tlv_read_var_bool(mut d0d) is .None
+
+    // TAG_STR declaring 5 bytes with only 2 present.
+    let raw_bytes: Vec<u8> = [artery_dbus.TAG_STR, 5u8, 0u8, 0u8, 0u8, 65u8, 66u8]
+    let d1 = artery_dbus.TlvDecoder.new(raw_bytes)
+    assert artery.runtime_dbus.tlv_read_str(mut d1) is .None
+
+    // Variant "b" with missing bool payload byte after the bool tag.
+    let var_enc = artery_dbus.TlvEncoder.new()
+    var_enc.push_variant_bool(true)
+    let full = var_enc.buf.view_of()
+    assert full.len() >= 3u64
+    let truncated = full[0..full.len() - 1u64].to_vec()
+    let d2 = artery_dbus.TlvDecoder.new(truncated)
+    assert artery.runtime_dbus.tlv_read_var_bool(mut d2) is .None
+
+    // Variant with declared signature longer than buffer.
+    let bad_sig: Vec<u8> = [artery_dbus.TAG_VARIANT, 4u8, 0u8, 0u8, 0u8, 117u8]
+    let d3 = artery_dbus.TlvDecoder.new(bad_sig)
+    assert artery.runtime_dbus.tlv_enter_variant(mut d3) is .None
+}
+
+test "dbus tlv: tlv_skip_one skips nested arrays structs variants dicts and leaves trailing item" {
+    let inner_arr = artery_dbus.TlvEncoder.new()
+    inner_arr.push_u32(11u32)
+    inner_arr.push_u32(22u32)
+    let variant_inner = artery_dbus.TlvEncoder.new()
+    variant_inner.push_array("u", inner_arr)
+
+    let clean_struct = artery_dbus.TlvEncoder.new()
+    clean_struct.push_str("inside-struct")
+    clean_struct.push_variant("au", variant_inner)
+    clean_struct.push_bool(true)
+
+    // Top-level sequence: dict entry, struct, array, then sentinel u32.
+    let seq = artery_dbus.TlvEncoder.new()
+    artery.runtime_dbus.push_dict_str(mut seq, "skip-me", "value")
+    seq.push_struct(clean_struct)
+    let outer_arr_inner = artery_dbus.TlvEncoder.new()
+    outer_arr_inner.push_str("a")
+    outer_arr_inner.push_str("b")
+    seq.push_array("s", outer_arr_inner)
+    seq.push_u32(0xcafebabeu32)
+
+    let d = artery_dbus.TlvDecoder.new(seq.buf.view_of().to_vec())
+    assert artery.runtime_dbus.tlv_skip_one(mut d) // dict entry (key + value)
+    assert artery.runtime_dbus.tlv_skip_one(mut d) // struct containing variant(array)
+    assert artery.runtime_dbus.tlv_skip_one(mut d) // array of strings
+    assert d.read_u32()? == 0xcafebabeu32
+    assert d.remaining() == 0u64
+
+    // Invalid tag byte (255) must report failure rather than succeed.
+    let bad: Vec<u8> = [255u8]
+    let bad_d = artery_dbus.TlvDecoder.new(bad)
+    assert !artery.runtime_dbus.tlv_skip_one(mut bad_d)
+
+    // Truncated struct claiming 2 fields but holding 1 fails cleanly.
+    let trunc_struct: Vec<u8> = [artery_dbus.TAG_STRUCT, 2u8, 0u8, 0u8, 0u8, artery_dbus.TAG_BOOL, 1u8]
+    let ts_d = artery_dbus.TlvDecoder.new(trunc_struct)
+    assert !artery.runtime_dbus.tlv_skip_one(mut ts_d)
+}
