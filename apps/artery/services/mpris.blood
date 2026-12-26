@@ -97,7 +97,7 @@ pub fn mpris_status_rank(status: str) -> u8 {
 pub fn is_art_data_url(url: str) -> bool {
     if !url.starts_with("data:") { return false }
     let rest: view str = url[5..]
-    let comma = try { rest.find(",")? } catch { NotFound { .. } => rest.len() }
+    let comma = try { rest.find(",")? } catch { NotFound { .. } => return false }
     let semi = try { rest.find(";")? } catch { NotFound { .. } => rest.len() }
     let end = if semi < comma { semi } else { comma }
     if end >= rest.len() { return false }
@@ -119,14 +119,48 @@ priv fn ascii_lower(s: str) -> str {
     out.to_str() ?? ""
 }
 
+priv fn hex_digit_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10u8 }
+    else { 255u8 }
+}
+
+/// Percent-decode a `file://` path, rejecting malformed escapes and NUL bytes.
+priv fn percent_decode_art_path(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() { return .None }
+            let hi = hex_digit_val(s.byte(i + 1))
+            let lo = hex_digit_val(s.byte(i + 2))
+            if hi == 255u8 || lo == 255u8 { return .None }
+            let decoded = (hi << 4u8) | lo
+            if decoded == 0u8 { return .None }
+            out.push_byte(decoded)
+            i = i + 3
+        } else {
+            if b == 0u8 { return .None }
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    let path = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(path)
+}
+
 /// Resolve and bound an MPRIS `mpris:artUrl`:
-/// - `file://` URLs are loaded safely through `art_data_url` (no pseudo-fs, raster magic only)
+/// - `file://` URLs are percent-decoded and loaded safely through `art_data_url`
 /// - `data:` URLs are accepted only for allowlisted raster MIME types under 12 MiB
-/// - all other URLs are truncated to `MAX_MPRIS_ART_URL`
+/// - `https://` URLs are accepted under `MAX_MPRIS_ART_URL`; all other schemes are rejected
 pub fn safe_art_url(url: str) -> str needs { std.sys.Fs } {
     if url.starts_with("file://") {
         let path: view str = url[7..]
-        return art_data_url(path.to_owned()) ?? ""
+        let decoded = percent_decode_art_path(path) ?? ""
+        if decoded.is_empty() { return "" }
+        return art_data_url(decoded) ?? ""
     }
     if url.starts_with("data:") {
         if url.len() <= MAX_MPRIS_ART_DATA && is_art_data_url(url) {
@@ -134,18 +168,17 @@ pub fn safe_art_url(url: str) -> str needs { std.sys.Fs } {
         }
         return ""
     }
-    if url.len() <= MAX_MPRIS_ART_URL {
-        url.clone()
-    } else {
-        ""
+    if url.starts_with("https://") && url.len() <= MAX_MPRIS_ART_URL {
+        return url.clone()
     }
+    ""
 }
 
 /// Select the bounded probe list skipping unresponsive bus names.
 pub fn probe_candidates(names: [str], unresponsive: Map<str, bool>) -> Vec<str> {
     let out: Vec<str> = []
-    let limit = if names.len() < MAX_PLAYERS_PROBED { names.len() } else { MAX_PLAYERS_PROBED }
-    for i in 0..limit {
+    for i in 0..names.len() {
+        if out.len() >= MAX_PLAYERS_PROBED { break }
         let n = names[i]
         if is_player_name(n) && !(unresponsive.get_cloned(n) ?? false) {
             out.push(n.clone())
@@ -186,16 +219,26 @@ pub fn sanitize_art_url_pure(url: str) -> str {
     ""
 }
 
+/// Lossily decode to valid UTF-8 and truncate on a char boundary to `max_bytes`.
+priv fn bounded_utf8_field(s: str, max_bytes: u64) -> str {
+    let clean = std.text.from_utf8_lossy(std.bytes.of_str(s))
+    if clean.len() <= max_bytes { return clean }
+    let end = clean.floor_char_boundary(max_bytes)
+    let part: view str = clean[..end]
+    part.to_owned()
+}
+
 priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let clean = std.text.from_utf8_lossy(std.bytes.of_str(s))
     out.push_byte('"')
-    for i in 0..s.len() {
-        let b = s.byte(i)
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
         if b == '"' { out.push_str("\\\"") }
         else if b == '\\' { out.push_str("\\\\") }
         else if b == '\n' { out.push_str("\\n") }
         else if b == '\r' { out.push_str("\\r") }
         else if b == '\t' { out.push_str("\\t") }
-        else if b < 0x20u8 {
+        else if b < 0x20u8 || b == 0x7fu8 {
             let hex = "0123456789abcdef"
             out.push_str("\\u00")
             out.push_byte(hex.byte(((b >> 4u8) & 0x0fu8).to_u64()))
@@ -218,12 +261,12 @@ pub fn format_mpris_update_json(player: Option<MprisPlayer>) -> str {
     out.push_str("{\"type\":\"mpris.update\",\"player\":{\"id\":")
     push_json_escaped(mut out, p.id)
     out.push_str(",\"title\":")
-    push_json_escaped(mut out, p.title)
+    push_json_escaped(mut out, bounded_utf8_field(p.title, MAX_MPRIS_TITLE))
     out.push_str(",\"artist\":")
-    push_json_escaped(mut out, p.artist)
+    push_json_escaped(mut out, bounded_utf8_field(p.artist, MAX_MPRIS_ARTIST))
     if !p.album.is_empty() {
         out.push_str(",\"album\":")
-        push_json_escaped(mut out, p.album)
+        push_json_escaped(mut out, bounded_utf8_field(p.album, MAX_MPRIS_ALBUM))
     }
     out.push_str(",\"status\":")
     push_json_escaped(mut out, p.status)
@@ -248,7 +291,7 @@ pub fn mpris_control(
     conn: artery_dbus.DbusConn,
     bus_name: str,
     verb: str,
-) -> bool needs { artery_dbus.ArteryDbusSys, std.mem.Arena } fails { artery_dbus.DbusError, std.Malformed } {
+) -> bool needs { artery_dbus.ArteryDbusSys, std.mem.Arena } {
     if !is_player_name(bus_name) {
         return false
     }
@@ -256,13 +299,19 @@ pub fn mpris_control(
         return false
     }
     let enc = artery_dbus.TlvEncoder.new()
-    let _ = conn.call(
-        bus_name,
-        MPRIS_PATH,
-        MPRIS_PLAYER_IFACE,
-        action.method(),
-        enc,
-        artery_dbus.SHORT_CALL_TIMEOUT_MS,
-    )?
-    true
+    let ok = try {
+        let _ = conn.call(
+            bus_name,
+            MPRIS_PATH,
+            MPRIS_PLAYER_IFACE,
+            action.method(),
+            enc,
+            artery_dbus.SHORT_CALL_TIMEOUT_MS,
+        )?
+        true
+    } catch {
+        artery_dbus.DbusError { .. } => false
+        std.Malformed { .. } => false
+    }
+    ok
 }
