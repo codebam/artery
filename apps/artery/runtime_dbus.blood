@@ -579,13 +579,14 @@ priv fn reply_fd_and_close(
     conn: artery_dbus.DbusConn,
     msg: artery_dbus.DbusMessage,
     fd: i32,
-) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena } {
+) -> bool needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena } {
     let r = artery.services.encode_eis_fd_reply(fd)
-    let _ = send_reply_ok(conn, msg.sender, msg.serial, r)
+    let ok = send_reply_ok(conn, msg.sender, msg.serial, r)
     // libdbus duplicates the FD in dbus_message_iter_append_basic; close our copy.
     if fd >= 0i32 {
         let _ = artery.sys.ArterySys.fd_close(fd)
     }
+    ok
 }
 
 priv fn emit_signal_safe(
@@ -3686,7 +3687,7 @@ priv fn handle_portal_screencast(
             reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", "no pipewire socket at $sock_path")
             return
         }
-        reply_fd_and_close(dc, msg, pw_fd)
+        let _ = reply_fd_and_close(dc, msg, pw_fd)
         return
     }
     if msg.member == "CreateSession" {
@@ -4081,7 +4082,7 @@ priv fn handle_portal_remote_desktop(
             session_path: sess_path,
             server: move srv,
         })
-        reply_fd_and_close(dc, msg, client_fd)
+        let _ = reply_fd_and_close(dc, msg, client_fd)
         return
     }
 
@@ -4311,7 +4312,7 @@ priv fn handle_portal_clipboard(
         let sess_path = tlv_read_str(mut d) ?? ""
         let serial = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
         match rt.dbus_state.clipboard_portal.begin_selection_write_at(sess_path, serial, now_ms) {
-            .Ok(write_fd) => reply_fd_and_close(dc, msg, write_fd)
+            .Ok(write_fd) => { let _ = reply_fd_and_close(dc, msg, write_fd) }
             .Err(e) => reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", e)
         }
         return
@@ -4349,16 +4350,27 @@ priv fn handle_portal_clipboard(
     if msg.member == "SelectionRead" {
         let sess_path = tlv_read_str(mut d) ?? ""
         let mime = tlv_read_str(mut d) ?? ""
+        // Enforce pool cap (queued pipe write FDs + active readers) before allocating pipe FDs.
+        if !artery.services.clipboard_read_slot_available(
+            rt.dbus_state.pending_clip_reads.len(),
+            rt.dbus_state.clipboard_portal.active_readers,
+        ) {
+            reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", "too many clipboard transfers in flight")
+            return
+        }
         match rt.dbus_state.clipboard_portal.begin_selection_read(sess_path, mime) {
             .Ok(req) => {
                 let rfd = req.read_fd
-                reply_fd_and_close(dc, msg, rfd)
-                rt.dbus_state.pending_clip_reads.push(artery.services.ClipboardReadRequest {
-                    session_handle: req.session_handle,
-                    mime: req.mime,
-                    read_fd: -1i32,
-                    write_fd: req.write_fd,
-                })
+                if reply_fd_and_close(dc, msg, rfd) {
+                    rt.dbus_state.pending_clip_reads.push(artery.services.ClipboardReadRequest {
+                        session_handle: req.session_handle,
+                        mime: req.mime,
+                        read_fd: -1i32,
+                        write_fd: req.write_fd,
+                    })
+                } else if req.write_fd >= 0i32 {
+                    let _ = artery.sys.ArterySys.fd_close(req.write_fd)
+                }
             }
             .Err(e) => reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", e)
         }
@@ -4750,7 +4762,7 @@ priv fn handle_portal_input_capture(
                     session_path: sess_path,
                     server: move srv,
                 })
-                reply_fd_and_close(dc, msg, client_fd)
+                let _ = reply_fd_and_close(dc, msg, client_fd)
             }
             .Err(e) => reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", e)
         }
@@ -6108,6 +6120,47 @@ priv fn push_stream_cursor(
     )
 }
 
+priv fn screencast_window_state_capturable(
+    capture_allowed: bool,
+    mapped: bool,
+    visible: bool,
+    minimized: bool,
+) -> bool {
+    capture_allowed && mapped && visible && !minimized
+}
+
+/// Compute `(lx, ly, cw, ch)` of the visible clip inside `(ox, oy, ow, oh)`.
+/// When the source origin precedes the output origin (`rx < ox` or `ry < oy`), the
+/// off-output overhang is subtracted from the requested size so capture is neither
+/// shifted onto neighbouring pixels nor widened past the window's visible extent.
+/// Returns `0` for `cw`/`ch` (caller must skip) when nothing overlaps the output.
+priv fn screencast_output_clip(
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    ox: i32,
+    oy: i32,
+    ow: i32,
+    oh: i32,
+) -> (i32, i32, i32, i32) {
+    let rxi = rx.to_i64()
+    let ryi = ry.to_i64()
+    let oxi = ox.to_i64()
+    let oyi = oy.to_i64()
+    let over_x = if rxi < oxi { oxi - rxi } else { 0i64 }
+    let over_y = if ryi < oyi { oyi - ryi } else { 0i64 }
+    let lx64 = std.num.max(0i64, rxi - oxi)
+    let ly64 = std.num.max(0i64, ryi - oyi)
+    let cw64 = std.num.min(rw.to_i64() - over_x, ow.to_i64() - lx64)
+    let ch64 = std.num.min(rh.to_i64() - over_y, oh.to_i64() - ly64)
+    let lx = if lx64 > 2147483647i64 { 2147483647i32 } else { lx64.to_i32() }
+    let ly = if ly64 > 2147483647i64 { 2147483647i32 } else { ly64.to_i32() }
+    let cw = if cw64 <= 0i64 { 0i32 } else { std.num.min(cw64, 2147483647i64).to_i32() }
+    let ch = if ch64 <= 0i64 { 0i32 } else { std.num.min(ch64, 2147483647i64).to_i32() }
+    (lx, ly, cw, ch)
+}
+
 /// Push the current BGRA framebuffer to each active PipeWire ScreenCast stream,
 /// throttled to ~30fps (`SCREENCAST_MIN_INTERVAL_NS`) per stream.
 /// Redacts `!capture_allowed` windows on both Vulkan fast path and fallback readback path.
@@ -6163,11 +6216,19 @@ pub fn push_screencast_frames(
                 let rw_want: i32 = st.width.to_i32()
                 let rh_want: i32 = st.height.to_i32()
                 if st.source_type == artery.services.SOURCE_WINDOW && st.view_id != 0u32 {
+                    let ok_view = false
                     if state.views.find_index(st.view_id) is .Some(vidx) {
-                        let vr = state.views.items[vidx].box_rect
-                        rx_global = vr.x
-                        ry_global = vr.y
+                        let v = state.views.items[vidx]
+                        if screencast_window_state_capturable(v.capture_allowed, v.mapped, v.visible, v.minimized) {
+                            rx_global = v.box_rect.x
+                            ry_global = v.box_rect.y
+                            rw_want = v.box_rect.width
+                            rh_want = v.box_rect.height
+                            ok_view = true
+                        }
                     }
+                    // Never stream stale coordinates when the window vanished or is private/unmapped.
+                    if !ok_view { continue }
                 }
                 let found_oi: Option<u64> = .None
                 for oi in 0..rt.drm_outputs.len() {
@@ -6192,10 +6253,7 @@ pub fn push_screencast_frames(
                     let oy = o.y.to_i32()
                     let ow = o.width.to_i32()
                     let oh = o.height.to_i32()
-                    let lx = std.num.max(0i32, rx_global - ox)
-                    let ly = std.num.max(0i32, ry_global - oy)
-                    let cw = std.num.min(rw_want, ow - lx)
-                    let ch = std.num.min(rh_want, oh - ly)
+                    let (lx, ly, cw, ch) = screencast_output_clip(rx_global, ry_global, rw_want, rh_want, ox, oy, ow, oh)
                     if target_id != 0u64 && cw > 0i32 && ch > 0i32 {
                         let need_b = cw.to_u64() * ch.to_u64() * 4u64
                         if rt.dbus_state.cast_buf.len() < need_b {
@@ -6232,12 +6290,15 @@ pub fn push_screencast_frames(
                                 w: cw,
                                 h: ch,
                             }]
-                            let _prc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..need_b], cw.to_u32() * 4u32, dmg.view_of(), now_ns)
+                            // artery_pw_video_push_shm returns 0 only when a frame was queued (1 = skipped, <0 = error).
+                            let prc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..need_b], cw.to_u32() * 4u32, dmg.view_of(), now_ns)
+                            if prc == 0i32 {
+                                st.last_push_ns = now_ns
+                                rt.dbus_state.pw_streams[i] = st
+                            }
                         }
                     }
                 }
-                st.last_push_ns = now_ns
-                rt.dbus_state.pw_streams[i] = st
             }
         }
     }
@@ -6266,22 +6327,32 @@ pub fn push_screencast_frames(
         }
         let sx = st.src_x
         let sy = st.src_y
+        let rw_want: i32 = st.width.to_i32()
+        let rh_want: i32 = st.height.to_i32()
         if st.source_type == artery.services.SOURCE_WINDOW && st.view_id != 0u32 {
+            let ok_view = false
             if state.views.find_index(st.view_id) is .Some(vidx) {
-                let vr = state.views.items[vidx].box_rect
-                sx = vr.x
-                sy = vr.y
+                let v = state.views.items[vidx]
+                if screencast_window_state_capturable(v.capture_allowed, v.mapped, v.visible, v.minimized) {
+                    sx = v.box_rect.x
+                    sy = v.box_rect.y
+                    rw_want = v.box_rect.width
+                    rh_want = v.box_rect.height
+                    ok_view = true
+                }
             }
+            if !ok_view { continue }
         }
-        let cx = if sx < 0i32 { 0u32 } else if sx.to_u32() >= rt.fb_width { 0u32 } else { sx.to_u32() }
-        let cy = if sy < 0i32 { 0u32 } else if sy.to_u32() >= rt.fb_height { 0u32 } else { sy.to_u32() }
-        let avail_w = rt.fb_width - cx
-        let avail_h = rt.fb_height - cy
-        let copy_w = if st.width > 0u32 && st.width <= avail_w { st.width } else { avail_w }
-        let copy_h = if st.height > 0u32 && st.height <= avail_h { st.height } else { avail_h }
-        if copy_w == 0u32 || copy_h == 0u32 {
+        let rw_eff = if rw_want > 0i32 { rw_want } else { rt.fb_width.to_i32() }
+        let rh_eff = if rh_want > 0i32 { rh_want } else { rt.fb_height.to_i32() }
+        let (lx, ly, copy_w_i, copy_h_i) = screencast_output_clip(sx, sy, rw_eff, rh_eff, 0i32, 0i32, rt.fb_width.to_i32(), rt.fb_height.to_i32())
+        if copy_w_i <= 0i32 || copy_h_i <= 0i32 {
             continue
         }
+        let cx = lx.to_u32()
+        let cy = ly.to_u32()
+        let copy_w = copy_w_i.to_u32()
+        let copy_h = copy_h_i.to_u32()
 
         // Copy region into reusable cast_buf so redacting !capture_allowed windows never mutates rt.framebuffer.
         let row_bytes = copy_w.to_u64() * 4u64
@@ -6329,9 +6400,12 @@ pub fn push_screencast_frames(
             w: cw_i,
             h: ch_i,
         }]
-        let _rc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..out_bytes], row_bytes.to_u32(), dmg.view_of(), now_ns)
-        st.last_push_ns = now_ns
-        rt.dbus_state.pw_streams[i] = st
+        let rc_push = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..out_bytes], row_bytes.to_u32(), dmg.view_of(), now_ns)
+        // artery_pw_video_push_shm returns 0 only when a frame was queued (1 = skipped, <0 = error).
+        if rc_push == 0i32 {
+            st.last_push_ns = now_ns
+            rt.dbus_state.pw_streams[i] = st
+        }
     }
 }
 
@@ -6623,4 +6697,54 @@ test "tray IconPixmap count is capped at 16 and declared huge payloads allocate 
     outer.push_array("(iiay)", arr)
     let truncated = decode_icon_pixmap_payload(outer.buf.view_of().to_vec())
     assert truncated.is_empty()
+}
+
+test "screencast SOURCE_WINDOW capturability gates private, unmapped, invisible, minimized" {
+    assert screencast_window_state_capturable(true, true, true, false)
+    assert !screencast_window_state_capturable(false, true, true, false)
+    assert !screencast_window_state_capturable(true, false, true, false)
+    assert !screencast_window_state_capturable(true, true, false, false)
+    assert !screencast_window_state_capturable(true, true, true, true)
+}
+
+test "screencast_output_clip subtracts negative-origin overhang and clamps live size" {
+    // Window partly off the left/top edge: origin clamps to 0 and size shrinks by overhang.
+    let (lx1, ly1, cw1, ch1) = screencast_output_clip(-50i32, -20i32, 800i32, 600i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert lx1 == 0i32 && ly1 == 0i32 && cw1 == 750i32 && ch1 == 580i32
+
+    // Live window size (not stale stream width) is respected for interior windows.
+    let (lx2, ly2, cw2, ch2) = screencast_output_clip(100i32, 120i32, 640i32, 360i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert lx2 == 100i32 && ly2 == 120i32 && cw2 == 640i32 && ch2 == 360i32
+
+    // Overhang relative to a non-zero monitor origin.
+    let (lx3, ly3, cw3, ch3) = screencast_output_clip(1900i32, 1050i32, 400i32, 300i32, 1920i32, 0i32, 1920i32, 1080i32)
+    assert lx3 == 0i32 && ly3 == 1050i32 && cw3 == 380i32 && ch3 == 30i32
+
+    // Right/bottom clipping and fully off-screen sources (no wrap back to origin 0).
+    let (lx4, _, cw4, _) = screencast_output_clip(1800i32, 100i32, 400i32, 300i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert lx4 == 1800i32 && cw4 == 120i32
+    let (_, _, cw5, _) = screencast_output_clip(2500i32, 100i32, 800i32, 600i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert cw5 == 0i32
+
+    // Extreme negative origin cannot trap on i32 negation/overflow.
+    let (_, _, cw6, ch6) = screencast_output_clip(-2147483648i32, -2147483648i32, 800i32, 600i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert cw6 == 0i32 && ch6 == 0i32
+}
+
+test "SelectionRead pool cap accounts for pending_clip_reads plus active_readers" {
+    let d = DbusRuntimeState.new()
+    let max_r = artery.services.MAX_CLIPBOARD_READERS
+    // With active readers present, fewer queued pending_clip_reads are allowed before pipe().
+    d.clipboard_portal.active_readers = 3u64
+    for i in 0..(max_r - 3u64) {
+        d.pending_clip_reads.push(artery.services.ClipboardReadRequest {
+            session_handle: "/sess/s",
+            mime: "text/plain",
+            read_fd: -1i32,
+            write_fd: -1i32,
+        })
+        let expected_more = i + 1u64 < max_r - 3u64
+        assert artery.services.clipboard_read_slot_available(d.pending_clip_reads.len(), d.clipboard_portal.active_readers) == expected_more
+    }
+    assert !artery.services.clipboard_read_slot_available(d.pending_clip_reads.len(), d.clipboard_portal.active_readers)
 }
