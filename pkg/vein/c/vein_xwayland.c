@@ -523,7 +523,6 @@ uint64_t vein_xw_wm_connect(int32_t wm_fd) {
         return 0u;
     }
     xcb_screen_iterator_t it = xcb_setup_roots_iterator(setup);
-    int screen_nbr = it.index;
     xcb_screen_t *screen = it.data;
     if (!screen) {
         xcb_disconnect(conn);
@@ -626,7 +625,9 @@ uint64_t vein_xw_wm_connect(int32_t wm_fd) {
             wm->atoms[VEIN_ATOM_NET_WM_NAME],
             wm->atoms[VEIN_ATOM_NET_ACTIVE_WINDOW],
         };
-        xcb_ewmh_set_supported(&wm->ewmh, screen_nbr, sizeof(supported) / sizeof(supported[0]), supported);
+        if (wm->ewmh.nb_screens > 0) {
+            xcb_ewmh_set_supported(&wm->ewmh, 0, sizeof(supported) / sizeof(supported[0]), supported);
+        }
     }
 
     // Initialize XFixes so we get SelectionNotify whenever ANY X11 client takes
