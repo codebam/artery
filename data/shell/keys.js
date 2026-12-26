@@ -236,7 +236,9 @@ function keyNavRows(root) {
     for (const child of el.children ?? []) {
       if (child.hidden) continue;
       if (child.classList?.contains?.(KEY_NAV_ROW)
-        && !child.classList.contains('disabled')) {
+        && !child.classList.contains('disabled')
+        && child.disabled !== true
+        && child.getAttribute?.('aria-disabled') !== 'true') {
         found.push(child);
       }
       walk(child);
@@ -464,8 +466,8 @@ function keyNavTabField(state, backwards) {
   walk(root);
   if (tabbables.length === 0) return;
   const active = typeof document !== 'undefined' ? document.activeElement : null;
-  let i = tabbables.findIndex((el) => el === active || el._focused
-    || el === state.on?.focus);
+  let i = tabbables.findIndex((el) => el === active || el._focused);
+  if (i === -1) i = tabbables.indexOf(state.on?.focus);
   if (i === -1) i = backwards ? 0 : -1;
   const next = tabbables[
     (i + (backwards ? -1 : 1) + tabbables.length) % tabbables.length];
@@ -555,10 +557,17 @@ function keyNavKey(name, e) {
       keyNavRefresh(name);
       return;
     case 'Enter':
-    case ' ':
       e.preventDefault?.();
       keyNavActivate(name);
       return;
+    case ' ': {
+      const field = typeof state.on?.field === 'function'
+        ? state.on.field() : state.on?.field;
+      if (field) return;
+      e.preventDefault?.();
+      keyNavActivate(name);
+      return;
+    }
     case 'Delete':
     case 'Backspace': {
       const remove = state.on?.remove;
