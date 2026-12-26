@@ -369,7 +369,7 @@ int32_t vein_xw_spawn(
 }
 
 int32_t vein_xw_read_display_fd(int32_t read_fd, int32_t timeout_ms, uint8_t *out_buf, size_t out_cap) {
-    if (read_fd < 0 || !out_buf || out_cap == 0) return -1;
+    if (read_fd < 0 || timeout_ms < 0 || !out_buf || out_cap == 0) return -1;
     struct pollfd pfd;
     pfd.fd = read_fd;
     pfd.events = POLLIN;
@@ -410,6 +410,17 @@ int32_t vein_xw_waitpid(int32_t pid, int32_t nohang, int32_t *out_status) {
 int32_t vein_xw_kill(int32_t pid, int32_t sig) {
     if (pid <= 0) return -1;
     return kill((pid_t)pid, sig);
+}
+
+void vein_xw_sleep_ms(int32_t ms) {
+    if (ms <= 0) return;
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000);
+    req.tv_nsec = (long)(ms % 1000) * 1000000L;
+    struct timespec rem;
+    while (nanosleep(&req, &rem) < 0 && errno == EINTR) {
+        req = rem;
+    }
 }
 
 void vein_xw_close_fd(int32_t fd) {
