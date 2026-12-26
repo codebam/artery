@@ -596,6 +596,13 @@ static int ensure_parent_dirs_0700(const char *path) {
                 free(dir);
                 return -ENOTDIR;
             }
+            /* The socket's immediate parent directory must not be world-writable
+             * without the sticky bit: otherwise another user could unlink/replace
+             * or pre-create the socket (sticky /tmp is safe against unlink). */
+            if (i == dlen && (st.st_mode & S_IWOTH) != 0 && (st.st_mode & S_ISVTX) == 0) {
+                free(dir);
+                return -EACCES;
+            }
             dir[i] = saved;
         }
     }
