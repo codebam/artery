@@ -3278,6 +3278,10 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                     rt.evdev_mods = 0u32
                     state.input.modifiers = 0u32
                     state.ipc.broadcast("{\"type\":\"modifiers\",\"logo\":false}", false)
+                    for out in mut rt.drm_outputs {
+                        out.tearing_fail_strikes = 0u32
+                        out.tearing_disabled = false
+                    }
                     if rt.drm is .Some(d) {
                         for out in mut rt.drm_outputs {
                             out.active_direct_fb = 0u32
@@ -3293,7 +3297,21 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                                 }
                             }
                         }
+                        if rt.cursor_surface_id != 0u64 {
+                            if rt.find_surface_pixels(rt.cursor_surface_id) is .Some(cpi) {
+                                let csp = rt.surface_pixels[cpi]
+                                for oi in 0..rt.drm_outputs.len() {
+                                    let _ = d.set_cursor_image(rt.drm_outputs[oi].crtc_id, csp.pixels.view_of(), csp.width, csp.height, rt.cursor_hot_x, rt.cursor_hot_y)
+                                }
+                            }
+                        }
                     }
+                    if rt.handlers.input_ext.cursor_shape_id != 0u64 {
+                        rt.handlers.input_ext.cursor_shape_dirty = true
+                    }
+                    state.pending_input_config_dirty = true
+                    rt.drm_wake_retry_until_ms = now_ms + 10_000u64
+                    rt.last_drm_wake_retry_ms = 0u64
                     rt.last_applied_dim = -1.0
                     rt.gamma_reapply_after_wake = true
                     rt.xw.cursor_pos_dirty = true
@@ -3705,7 +3723,9 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
 
     if switch_vt > 0i32 {
         if rt.seat is .Some(s) {
-            s.switch_session(switch_vt) catch { _ => {} }
+            s.switch_session(switch_vt) catch {
+                err => { artery.sys.log_err("drm: switch_session($switch_vt) failed: $err") }
+            }
         }
     }
 }
@@ -4252,18 +4272,7 @@ priv fn ArteryRuntime.surface_intersects_output(
     let oy = o.y.to_i32()
     let ow = o.width.to_i32()
     let oh = o.height.to_i32()
-    let root_surf = surf_id
-    for _ in 0..4 {
-        if rt.compositor.subcompositor.nodes.get_view(root_surf) is .Some(node) {
-            if node.parent_id != 0u64 && node.parent_id != root_surf {
-                root_surf = node.parent_id
-            } else {
-                break
-            }
-        } else {
-            break
-        }
-    }
+    let root_surf = rt.surface_root(surf_id)
     if rt.is_shell_surface_or_child(root_surf) {
         return true
     }
@@ -4335,15 +4344,15 @@ pub fn ArteryRuntime.syncobj_reconcile_retired_releases(
             kept.push(e)
             continue
         }
-        let flip_crtc: u32 = 0u32
+        let on_flips = false
         for fi in 0..flipped_outputs.len() {
-            if rt.surface_intersects_output(state, sid, flipped_outputs[fi].0) {
-                flip_crtc = flipped_outputs[fi].1
+            let fcrtc = flipped_outputs[fi].1
+            if fcrtc != 0u32 && rt.surface_intersects_output(state, sid, flipped_outputs[fi].0) {
+                rt.pending_flip_releases.push((fcrtc, sid, e.1, e.2))
+                on_flips = true
             }
         }
-        if flip_crtc != 0u32 {
-            rt.pending_flip_releases.push((flip_crtc, sid, e.1, e.2))
-        } else {
+        if !on_flips {
             to_signal.push((e.1, e.2))
         }
     }
@@ -4393,7 +4402,7 @@ pub fn ArteryRuntime.syncobj_complete_all_pending_releases(mut rt: ArteryRuntime
 /// Poll pending syncobj acquire fences non-blockingly (0ms). Any unsignaled fence
 /// (`syncobj_wait_poll == 0`, i.e. `ETIME`) remains queued and exports an eventfd
 /// registered on `rt.event_loop`. Returns the surface IDs that became ready.
-pub fn ArteryRuntime.syncobj_wait_pending_acquires(mut rt: ArteryRuntime) -> Vec<u64> needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+pub fn ArteryRuntime.syncobj_wait_pending_acquires(mut rt: ArteryRuntime) -> Vec<u64> needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     let ready_surfs: Vec<u64> = []
     if !rt.surface_pending_acquire.is_empty() {
         let pending: Vec<(u64, u64, u64)> = rt.surface_pending_acquire.clone()
@@ -4405,6 +4414,9 @@ pub fn ArteryRuntime.syncobj_wait_pending_acquires(mut rt: ArteryRuntime) -> Vec
             if h != 0u32 {
                 if rt.drm is .Some(d) {
                     let rc = d.syncobj_wait_poll(h, pt)
+                    if rc < 0i32 {
+                        artery.sys.log_err("syncobj: wait_poll failed (handle=$h point=$pt rc=$rc)")
+                    }
                     if syncobj_poll_is_pending(rc) {
                         // Still pending (ETIME): keep non-blocking and attach eventfd if absent.
                         ready = false
@@ -4481,7 +4493,7 @@ pub fn ArteryRuntime.syncobj_wait_pending_acquires(mut rt: ArteryRuntime) -> Vec
 pub fn ArteryRuntime.syncobj_handle_eventfd_wakeup(
     mut rt: ArteryRuntime,
     mut state: artery.state.ArteryState,
-) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     let ready_surfs = rt.syncobj_wait_pending_acquires()
     for i in 0..ready_surfs.len() {
         if rt.mark_surface_dirty(state, ready_surfs[i]) {
@@ -4616,18 +4628,7 @@ priv fn ArteryRuntime.mark_surface_dirty(mut rt: ArteryRuntime, state: artery.st
     if rt.drm_outputs.is_empty() {
         return true
     }
-    let root_surf = surf_id
-    for _ in 0..4 {
-        if rt.compositor.subcompositor.nodes.get_view(root_surf) is .Some(node) {
-            if node.parent_id != 0u64 && node.parent_id != root_surf {
-                root_surf = node.parent_id
-            } else {
-                break
-            }
-        } else {
-            break
-        }
-    }
+    let root_surf = rt.surface_root(surf_id)
     if rt.is_shell_surface_or_child(root_surf) {
         rt.mark_all_outputs_dirty()
         return true
@@ -4837,8 +4838,16 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
         }
     }
     let _ = rt.syncobj_wait_pending_acquires()
-    let can_vk = rt.vk.is_some() && !rt.drm_outputs.is_empty() && rt.drm_outputs[0].vk_target_0 != 0u64 && rt.drm_outputs[0].gpu_fb_0 != 0u32
-    let can_gpu = !can_vk && rt.gles.is_some() && !rt.drm_outputs.is_empty() && rt.drm_outputs[0].gpu_fbo_0 != 0u64 && rt.drm_outputs[0].gpu_fb_0 != 0u32
+    let can_vk = rt.vk.is_some() && (for o in rt.drm_outputs {
+        if o.vk_target_0 != 0u64 && o.gpu_fb_0 != 0u32 { break true }
+    } else {
+        false
+    })
+    let can_gpu = !can_vk && rt.gles.is_some() && (for o in rt.drm_outputs {
+        if o.gpu_fbo_0 != 0u64 && o.gpu_fb_0 != 0u32 { break true }
+    } else {
+        false
+    })
     if can_vk || can_gpu {
         if rt.drm is .Some(d) {
             return rt.present_drm_gpu(state, d, can_vk)
@@ -4923,6 +4932,47 @@ priv fn ArteryRuntime.prepare_dirty_drm_outputs(mut rt: ArteryRuntime) {
     }
 }
 
+priv fn ArteryRuntime.approx_surface_size(rt: ArteryRuntime, surf_id: u64, fallback_w: i32, fallback_h: i32) -> (i32, i32) {
+    if surf_id != 0u64 {
+        if rt.dmabuf_surface_dims.get_cloned(surf_id) is .Some((dw, dh)) {
+            return (dw.to_i32(), dh.to_i32())
+        }
+        if rt.find_surface_pixels(surf_id) is .Some(pi) {
+            return (rt.surface_pixels[pi].width.to_i32(), rt.surface_pixels[pi].height.to_i32())
+        }
+        for xsi in 0..rt.handlers.xdg.surfaces.len() {
+            let xs = rt.handlers.xdg.surfaces[xsi]
+            if xs.surface_id == surf_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
+                return (xs.geometry.width, xs.geometry.height)
+            }
+        }
+    }
+    (fallback_w, fallback_h)
+}
+
+priv fn ArteryRuntime.direct_scanout_im_dnd_blocked(rt: ArteryRuntime, state: artery.state.ArteryState, ox: i32, oy: i32, ow: i32, oh: i32) -> bool {
+    for imi in 0..rt.handlers.input_ext.im_popups.len() {
+        let imp = rt.handlers.input_ext.im_popups[imi]
+        let (imx, imy) = rt.im_popup_origin(state, imp)
+        let fw = if imp.text_input_rect.w > 0i32 { imp.text_input_rect.w } else { 64i32 }
+        let fh = if imp.text_input_rect.h > 0i32 { imp.text_input_rect.h * 4i32 } else { 64i32 }
+        let (iw, ih) = rt.approx_surface_size(imp.surface_id, fw, fh)
+        if iw > 0i32 && ih > 0i32 && imx < ox + ow && imx + iw > ox && imy < oy + oh && imy + ih > oy {
+            return true
+        }
+    }
+    if rt.handlers.selection.dnd_active && rt.handlers.selection.dnd_icon_surface_id != 0u64 {
+        let icon_surf = rt.handlers.selection.dnd_icon_surface_id
+        let px = state.input.pointer_x.to_i32()
+        let py = state.input.pointer_y.to_i32()
+        let (iw, ih) = rt.approx_surface_size(icon_surf, 32i32, 32i32)
+        if iw > 0i32 && ih > 0i32 && px < ox + ow && px + iw > ox && py < oy + oh && py + ih > oy {
+            return true
+        }
+    }
+    false
+}
+
 priv fn ArteryRuntime.try_direct_scanout_output(
     mut rt: ArteryRuntime,
     state: artery.state.ArteryState,
@@ -4936,6 +4986,9 @@ priv fn ArteryRuntime.try_direct_scanout_output(
     ow: i32,
     oh: i32,
 ) -> i32 needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    if rt.direct_scanout_im_dnd_blocked(state, ox, oy, ow, oh) {
+        return -1i32
+    }
     let blocked_by_above = for pop in rt.space.popups.popups {
         if !pop.mapped { continue }
         if rt.popup_screen_rect(state, pop) is .Some((px0, py0, _, _, pw, ph)) {
@@ -5363,6 +5416,7 @@ priv fn ArteryRuntime.present_drm_gpu(
     d: vein.backend.DrmDevice,
     use_vk: bool,
 ) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    let dev = d
     rt.prepare_dirty_drm_outputs()
     let all_ok = true
     let flipped_outputs: Vec<(u64, u32)> = []
@@ -5409,6 +5463,7 @@ priv fn ArteryRuntime.present_drm_gpu(
         if use_vk && !locked && state.overlays.is_empty() && !logo_held && !has_vk_lut && !state.stack_order.is_empty() {
             let direct_rc = rt.try_direct_scanout_output(state, d, oi, o_crtc, o_w, o_h, ox, oy, ow, oh)
             if direct_rc == 0i32 {
+                dev.recovery.on_success()
                 flipped_outputs.push((oi, o_crtc))
                 continue
             } else if direct_rc == 1i32 {
@@ -5416,6 +5471,11 @@ priv fn ArteryRuntime.present_drm_gpu(
                 all_ok = false
                 continue
             }
+        }
+        if target_id == 0u64 || drm_fb == 0u32 {
+            rt.drm_outputs[oi].dirty = true
+            all_ok = false
+            continue
         }
         let frame = rt.build_drm_output_frame(state, oi, ox, oy, ow, oh, rt.drm_outputs[oi].hdr_active, locked, logo_held)
         let rendered = try {
@@ -5442,12 +5502,14 @@ priv fn ArteryRuntime.present_drm_gpu(
             }
         }
         if !rendered {
+            let _ = dev.recovery.on_failure()
             busy_outputs.push(oi)
             all_ok = false
             continue
         }
         let rc = d.present_fb(o_conn, o_crtc, o_mode, drm_fb)
         if rc == 0i32 {
+            dev.recovery.on_success()
             rt.drm_outputs[oi].gpu_front = back_idx
             rt.drm_outputs[oi].pending_direct_fb = 0u32
             rt.drm_outputs[oi].dirty = false
@@ -5457,6 +5519,7 @@ priv fn ArteryRuntime.present_drm_gpu(
             busy_outputs.push(oi)
             all_ok = false
         } else {
+            let _ = dev.recovery.on_failure()
             if !rt.drm_present_err_logged {
                 rt.drm_present_err_logged = true
                 artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} present_fb failed (rc=$rc); will retry modeset")
@@ -5472,7 +5535,14 @@ priv fn ArteryRuntime.present_drm_gpu(
     if use_vk {
         rt.gc_retired_drm_fbs()
     }
+    if rt.drm is .Some(_) {
+        rt.drm = .Some(dev)
+    }
     all_ok
+}
+
+priv fn gamma_lut_is_identity(want_dim: f64, temp_k: f64) -> bool {
+    want_dim >= 0.999 && temp_k >= 6499.0 && temp_k <= 6501.0
 }
 
 priv fn kelvin_to_rgb_gains(kelvin: f64) -> (f64, f64, f64) {
@@ -5696,6 +5766,14 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                 let crtc_id = rt.drm_outputs[oi].crtc_id
                 let drc = d.set_dpms(conn_id, crtc_id, want_on)
                 rt.drm_outputs[oi].dpms_on = want_on
+                let old_active_fb = rt.drm_outputs[oi].active_direct_fb
+                let old_pending_fb = rt.drm_outputs[oi].pending_direct_fb
+                if old_active_fb != 0u32 {
+                    rt.retired_drm_fbs.push(old_active_fb)
+                }
+                if old_pending_fb != 0u32 && old_pending_fb != old_active_fb {
+                    rt.retired_drm_fbs.push(old_pending_fb)
+                }
                 rt.drm_outputs[oi].active_direct_fb = 0u32
                 rt.drm_outputs[oi].pending_direct_fb = 0u32
                 if !want_on {
@@ -5801,6 +5879,7 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                                 }
                                 hdr_reverted = true
                                 hdr_refused = true
+                                state.queue_drm_hdr(rt.drm_outputs[oi].name.clone(), false)
                                 artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} refused leaving HDR10 (rc=$hrc); retrying")
                             }
                         }
@@ -5948,7 +6027,7 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                 let crtc = rt.drm_outputs[oi].crtc_id
                 let oid = if rt.drm_outputs[oi].output_id != 0u64 { rt.drm_outputs[oi].output_id } else { oi + 1u64 }
                 let has_client = rt.client_gamma_lut.get_view(oid).is_some()
-                let identity_gains = want_dim >= 0.999 && rt.last_applied_gamma_temp >= 6499.0
+                let identity_gains = gamma_lut_is_identity(want_dim, rt.last_applied_gamma_temp)
                 if !has_client && identity_gains {
                     let _ = d.set_gamma_lut(crtc, empty_lut, 0u32)
                     continue
@@ -8841,6 +8920,18 @@ pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.Ar
     if rt.dmabuf_table_fd >= 0i32 {
         let _ = artery.sys.ArterySys.fd_close(rt.dmabuf_table_fd)
     }
+    // Signal outstanding syncobj release points and destroy timeline handles before DRM teardown.
+    rt.syncobj_complete_all_pending_releases()
+    if rt.drm is .Some(d_so) {
+        for ti in 0..rt.syncobj_timelines.len() {
+            let h = rt.syncobj_timelines[ti].2
+            if h != 0u32 {
+                d_so.syncobj_destroy(h)
+            }
+        }
+    }
+    rt.syncobj_timelines = []
+    rt.surface_pending_acquire = []
     // Restore DRM CRTC state BEFORE removing scanout FBs and tearing down Vulkan/GLES devices
     // so the kernel is no longer scanning out our GBM BOs when they are destroyed.
     if rt.drm is .Some(d_ref) {
@@ -8862,6 +8953,22 @@ pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.Ar
             if o.vk_target_0 != 0u64 { vk.destroy_target(o.vk_target_0) }
             if o.vk_target_1 != 0u64 { vk.destroy_target(o.vk_target_1) }
         }
+        for entry in rt.dmabuf_tex_by_buf.entries() {
+            let tex_id = entry.1.0
+            if tex_id != 0u64 { vk.destroy_texture(vein.render.TextureId.new(tex_id)) }
+        }
+        for ti in 0..rt.dmabuf_retired_texs.len() {
+            let tex_id = rt.dmabuf_retired_texs[ti]
+            if tex_id != 0u64 { vk.destroy_texture(vein.render.TextureId.new(tex_id)) }
+        }
+        for k in rt.shm_tex_cache.keys_view() {
+            if rt.shm_tex_cache.get_cloned(k) is .Some(tex_id) {
+                if tex_id != 0u64 { vk.destroy_texture(vein.render.TextureId.new(tex_id)) }
+            }
+        }
+        rt.dmabuf_tex_by_buf.clear()
+        rt.dmabuf_retired_texs = []
+        rt.shm_tex_cache.clear()
         vk.destroy()
     }
     if rt.gles is .Some(gles) {
@@ -8874,6 +8981,22 @@ pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.Ar
             if o.gpu_fbo_0 != 0u64 { gles.destroy_fbo(o.gpu_fbo_0) }
             if o.gpu_fbo_1 != 0u64 { gles.destroy_fbo(o.gpu_fbo_1) }
         }
+        for entry in rt.dmabuf_tex_by_buf.entries() {
+            let tex_id = entry.1.0
+            if tex_id != 0u64 { gles.destroy_texture(vein.render.TextureId.new(tex_id)) }
+        }
+        for ti in 0..rt.dmabuf_retired_texs.len() {
+            let tex_id = rt.dmabuf_retired_texs[ti]
+            if tex_id != 0u64 { gles.destroy_texture(vein.render.TextureId.new(tex_id)) }
+        }
+        for k in rt.shm_tex_cache.keys_view() {
+            if rt.shm_tex_cache.get_cloned(k) is .Some(tex_id) {
+                if tex_id != 0u64 { gles.destroy_texture(vein.render.TextureId.new(tex_id)) }
+            }
+        }
+        rt.dmabuf_tex_by_buf.clear()
+        rt.dmabuf_retired_texs = []
+        rt.shm_tex_cache.clear()
         gles.destroy()
     }
     if rt.drm is .Some(d) {
@@ -9915,8 +10038,12 @@ priv fn ArteryRuntime.im_popup_origin(
 /// Walk subsurface parent links to the root toplevel/layer `wl_surface` id.
 pub fn ArteryRuntime.surface_root(rt: ArteryRuntime, surf_id: u64) -> u64 {
     let cur = surf_id
+    let seen: Set<u64> = Set.new()
     let depth: i32 = 0i32
     while cur != 0u64 && depth < 16i32 {
+        if !seen.insert(cur) {
+            break
+        }
         if rt.compositor.subcompositor.nodes.get_view(cur) is .Some(node) {
             if node.parent_id == 0u64 || node.parent_id == cur {
                 break
@@ -11557,6 +11684,158 @@ test "composite_framebuffer shell overlay subsurfaces composite at true offsets 
         assert rt.framebuffer[o_clear] == 255u8
         assert rt.framebuffer[o_clear + 1] == 0u8
         assert rt.framebuffer[o_clear + 2] == 0u8
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "gamma identity window keeps cool kelvin non-identity and recovery ladder advances" {
+    assert gamma_lut_is_identity(1.0, 6500.0)
+    assert gamma_lut_is_identity(0.999, 6499.0)
+    assert gamma_lut_is_identity(1.0, 6501.0)
+    assert !gamma_lut_is_identity(1.0, 7000.0)
+    assert !gamma_lut_is_identity(1.0, 9000.0)
+    assert !gamma_lut_is_identity(1.0, 6400.0)
+    assert !gamma_lut_is_identity(0.5, 6500.0)
+
+    let (r_cool, g_cool, b_cool) = kelvin_to_rgb_gains(7000.0)
+    assert r_cool < 1.0
+    assert g_cool < 1.0 || b_cool == 1.0
+    let (r_neutral, g_neutral, b_neutral) = kelvin_to_rgb_gains(6500.0)
+    assert r_neutral == 1.0 && g_neutral == 1.0 && b_neutral == 1.0
+
+    let lad = vein.backend.GpuRecoveryLadder.new()
+    assert lad.state == .Healthy
+    assert lad.on_failure() == .PageFlipRetry
+    assert lad.consecutive_failures == 1u32
+    lad.on_success()
+    assert lad.state == .Healthy && lad.consecutive_failures == 0u32
+}
+
+test "surface_root walks deep chains with cycle guard and dirty/intersect delegate to it" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+        let display = vein.wl.Display.create()?
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let rt = ArteryRuntime {
+            display,
+            socket_name: "wayland-test-surf-root",
+            space: vein.desktop.Space.new(),
+            compositor: vein.compositor.CompositorState.new(0u64),
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+        }
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 1u32, crtc_id: 11u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 800u32, height: 600u32, refresh_mhz: 60000i32, name: "OUT-0",
+        })
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 2u32, crtc_id: 22u32, mode_idx: 0u32,
+            x: 800u32, y: 0u32, width: 800u32, height: 600u32, refresh_mhz: 60000i32, name: "OUT-1",
+        })
+
+        // Deep chain: 2006 -> 2005 -> ... -> 2001 -> layer root 1000 (6 hops > old 4-level cap).
+        for i in 1u64..7u64 {
+            let sid = 2000u64 + i
+            let pid = if i == 1u64 { 1000u64 } else { sid - 1u64 }
+            rt.compositor.subcompositor.nodes.insert(sid, vein.compositor.SubsurfaceNode.new(sid + 10000u64, sid, pid))
+        }
+        let lm = vein.desktop.LayerMap.new(1u64)
+        let ls = vein.desktop.LayerSurface.new(10u64, 1000u64, 1u64, .Top, "bar")
+        ls.mapped = true
+        ls.configured_rect = vein.desktop.Rect.new(0i32, 0i32, 100i32, 100i32)
+        lm.layers.push(move ls)
+        rt.space.layer_maps.push(move lm)
+
+        assert rt.surface_root(2006u64) == 1000u64
+        let state = artery.state.ArteryState.new(1600u32, 600u32)
+        assert rt.surface_intersects_output(state, 2006u64, 0u64)
+        assert !rt.surface_intersects_output(state, 2006u64, 1u64)
+
+        rt.drm_outputs[0].dirty = false
+        rt.drm_outputs[1].dirty = false
+        rt.all_outputs_dirty = false
+        assert rt.mark_surface_dirty(state, 2006u64)
+        assert rt.drm_outputs[0].dirty
+        assert !rt.drm_outputs[1].dirty
+
+        // 2-node cycle must terminate cleanly under the visited guard.
+        rt.compositor.subcompositor.nodes.insert(3001u64, vein.compositor.SubsurfaceNode.new(13001u64, 3001u64, 3002u64))
+        rt.compositor.subcompositor.nodes.insert(3002u64, vein.compositor.SubsurfaceNode.new(13002u64, 3002u64, 3001u64))
+        let cyc_root = rt.surface_root(3001u64)
+        assert cyc_root == 3001u64 || cyc_root == 3002u64
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "syncobj reconcile enqueues every matching CRTC and direct scanout blocks IM and DnD" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+        let display = vein.wl.Display.create()?
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let rt = ArteryRuntime {
+            display,
+            socket_name: "wayland-test-syncobj-scanout",
+            space: vein.desktop.Space.new(),
+            compositor: vein.compositor.CompositorState.new(0u64),
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+        }
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 1u32, crtc_id: 11u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 800u32, height: 600u32, refresh_mhz: 60000i32, name: "OUT-0",
+        })
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 2u32, crtc_id: 22u32, mode_idx: 0u32,
+            x: 800u32, y: 0u32, width: 800u32, height: 600u32, refresh_mhz: 60000i32, name: "OUT-1",
+        })
+
+        // Layer surface spanning both outputs so subsurface intersects both CRTCs.
+        let lm = vein.desktop.LayerMap.new(1u64)
+        let ls = vein.desktop.LayerSurface.new(10u64, 1000u64, 1u64, .Top, "span")
+        ls.mapped = true
+        ls.configured_rect = vein.desktop.Rect.new(0i32, 0i32, 1600i32, 600i32)
+        lm.layers.push(move ls)
+        rt.space.layer_maps.push(move lm)
+        rt.compositor.subcompositor.nodes.insert(2001u64, vein.compositor.SubsurfaceNode.new(12001u64, 2001u64, 1000u64))
+
+        let state = artery.state.ArteryState.new(1600u32, 600u32)
+        rt.retired_syncobj_releases.push((2001u64, 555u64, 7u64))
+        let flipped: Vec<(u64, u32)> = [(0u64, 11u32), (1u64, 22u32)]
+        let busy: Vec<u64> = []
+        rt.syncobj_reconcile_retired_releases(state, flipped.view_of(), busy.view_of())
+        assert rt.retired_syncobj_releases.is_empty()
+        assert rt.pending_flip_releases.len() == 2u64
+        let has_11 = false
+        let has_22 = false
+        for i in 0..rt.pending_flip_releases.len() {
+            let e = rt.pending_flip_releases[i]
+            assert e.1 == 2001u64 && e.2 == 555u64 && e.3 == 7u64
+            if e.0 == 11u32 { has_11 = true }
+            if e.0 == 22u32 { has_22 = true }
+        }
+        assert has_11 && has_22
+
+        // IM popup overlapping output 0 only.
+        assert !rt.direct_scanout_im_dnd_blocked(state, 0i32, 0i32, 800i32, 600i32)
+        rt.handlers.input_ext.im_popups.push(vein.handlers.ImPopupRecord {
+            obj_id: 900u64,
+            client_id: 1u64,
+            surface_id: 0u64,
+            text_input_rect: vein.util.RectI32.new(100i32, 200i32, 50i32, 20i32),
+        })
+        assert rt.direct_scanout_im_dnd_blocked(state, 0i32, 0i32, 800i32, 600i32)
+        assert !rt.direct_scanout_im_dnd_blocked(state, 800i32, 0i32, 800i32, 600i32)
+
+        // DnD icon at pointer position on output 1 blocks output 1 but not output 0.
+        rt.handlers.input_ext.im_popups = []
+        rt.handlers.selection.dnd_active = true
+        rt.handlers.selection.dnd_icon_surface_id = 777u64
+        state.input.pointer_x = 900.0
+        state.input.pointer_y = 50.0
+        assert !rt.direct_scanout_im_dnd_blocked(state, 0i32, 0i32, 800i32, 600i32)
+        assert rt.direct_scanout_im_dnd_blocked(state, 800i32, 0i32, 800i32, 600i32)
 
         rt.event_loop.destroy()
         rt.display.destroy()
