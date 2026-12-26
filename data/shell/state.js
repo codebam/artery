@@ -105,9 +105,11 @@ function sanitizeOutboundMessage(message) {
   if (message.type === 'view.opacity_rule') {
     const opacity = Number(message.opacity);
     if (!Number.isFinite(opacity) || opacity < 0) return null;
-    return { ...message, opacity: opacity === 0 ? 0 : opacity };
+    const clamped = Math.max(0, Math.min(1, opacity));
+    return { ...message, opacity: clamped === 0 ? 0 : clamped };
   }
-  if (message.type === 'shell.overlay' && Array.isArray(message.rects)) {
+  if (message.type === 'shell.overlay') {
+    if (!Array.isArray(message.rects)) return null;
     return {
       ...message,
       rects: message.rects.map((r) => sanitizeWireRect(r, 1)).filter(Boolean),
@@ -122,11 +124,21 @@ function sanitizeOutboundMessage(message) {
   return message;
 }
 
+/* Never put an unlock password in a console line: a warn on the wire path
+   would leave the secret in the journal, which outlives the locked session. */
+function redactForLog(message) {
+  if (message && typeof message === 'object' && message.type === 'session.unlock') {
+    return { ...message, password: '[redacted]' };
+  }
+  return message;
+}
+
 function send(message) {
   const safe = sanitizeOutboundMessage(message);
   if (!safe) return;
+  const loggable = redactForLog(safe);
   if (!bridge) {
-    console.warn('not running under viewport:', safe);
+    console.warn('not running under viewport:', loggable);
     return;
   }
   /* The handler is the shell's only way out, and a throwing one — a torn-down
@@ -137,8 +149,26 @@ function send(message) {
   try {
     bridge.postMessage(JSON.stringify(safe));
   } catch (err) {
-    console.warn('viewport bridge send failed:', err, safe);
+    console.warn('viewport bridge send failed:', err, loggable);
   }
+}
+
+/* What an SSID is drawn as: the real name, minus the characters that would
+ * make it lie about itself. Also used to scrub workspace display names.
+ *
+ * An SSID is bytes on the wire and any of these is legal in one — it is the
+ * drawing that lies, not the radio: a neighbour broadcasting a bidi
+ * override draws the trusted name reordered, a zero-width character makes
+ * a spoof compare visually equal to the real one, and a control character
+ * draws as nothing or as a glyph that is not its sound. Stripped for
+ * display only: the name a join is asked for (`send`) keeps its exact
+ * characters, because that is what the compositor matches against the
+ * radio's. Applied wherever an SSID is shown — the picker row, its spoken
+ * name, the passphrase prompt and the bar tooltip — never to the wire. */
+const SSID_SPOOF_RE =
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u200b-\u200d\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\u2800\ufeff]/g;
+function displaySsid(ssid) {
+  return String(ssid ?? '').replace(SSID_SPOOF_RE, '');
 }
 
 /* ------------------------------------------------------------------------
@@ -170,6 +200,19 @@ function validWorkspaceId(value) {
  * same reason a rule for a workspace nobody visits starts nothing. */
 let restoringSession = false;
 
+const WORKSPACE_NAME_MAX = 64;
+
+/* Workspace names are drawn in the bar and in extension output, so they get
+ * the same control/bidi scrub as an SSID and a bounded length. */
+function sanitizeWorkspaceName(name) {
+  if (typeof name !== 'string') return '';
+  const stripped = name.replace(SSID_SPOOF_RE, '').trim();
+  if (stripped === '') return '';
+  return stripped.length > WORKSPACE_NAME_MAX
+    ? stripped.slice(0, WORKSPACE_NAME_MAX)
+    : stripped;
+}
+
 function ensureWorkspace(value, name = null) {
   const n = Number(value);
   if (!validWorkspaceId(n)) return null;
@@ -178,15 +221,17 @@ function ensureWorkspace(value, name = null) {
     if (workspaceCatalog.size >= MAX_WORKSPACES) return null;
     workspaceCatalog.set(n, String(n));
   }
-  if (typeof name === 'string' && name.trim() !== '') {
-    workspaceCatalog.set(n, name.trim());
+  const displayName = sanitizeWorkspaceName(name);
+  if (displayName !== '') {
+    workspaceCatalog.set(n, displayName);
   } else if (created) {
     /* Hyprland's `default_name`: only a workspace that did not already have a
        name takes it, because a name from the session file or a command is
        somebody saying what the workspace is. */
     const rule = workspaceRules.get(n);
-    if (typeof rule?.default_name === 'string' && rule.default_name.trim() !== '') {
-      workspaceCatalog.set(n, rule.default_name.trim());
+    const defaultName = sanitizeWorkspaceName(rule?.default_name);
+    if (defaultName !== '') {
+      workspaceCatalog.set(n, defaultName);
     }
   }
   if (created && !restoringSession) {
@@ -747,12 +792,12 @@ function overlayRect(el, { passthrough = false, blur = false, keepFocus = false 
     y: snapped.y,
     width: snapped.width,
     height: snapped.height,
-    passthrough,
-    keep_focus: keepFocus,
+    passthrough: Boolean(passthrough),
+    keep_focus: Boolean(keepFocus),
     /* The compositor blurs the windows behind this rectangle before drawing
        the page's own pixels over it — the shell's half of
        `ext-background-effect-v1`, which a page cannot ask for itself. */
-    blur,
+    blur: Boolean(blur),
   };
 }
 
@@ -790,7 +835,8 @@ function sendOverlays() {
 function dropOverlaysForOutput(name) {
   let changed = false;
   for (const key of [...overlays.keys()]) {
-    if (key.endsWith(`:${name}`) && overlays.delete(key)) changed = true;
+    const sep = key.indexOf(':');
+    if (sep !== -1 && key.slice(sep + 1) === name && overlays.delete(key)) changed = true;
   }
   if (changed) sendOverlays();
 }
