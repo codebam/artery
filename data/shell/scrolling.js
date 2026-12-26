@@ -249,10 +249,14 @@ const COLUMN_WIDTHS = [1 / 3, 1 / 2, 2 / 3, 1];
 function gapPx(workspace = renderingWorkspace ?? activeWorkspace()) {
   const configured = workspaceRule(workspace).gaps?.inner;
   if (Number.isFinite(configured)) return configured;
-  const raw = typeof getComputedStyle === 'function'
+  /* The computed value first, because a theme may set this in a stylesheet
+     rather than through `gaps` — and the inline property after it, which is
+     where applyGaps() writes and the only one a shell running without a
+     browser (tests/shell.test.js) has. */
+  const raw = (typeof getComputedStyle === 'function'
     ? getComputedStyle(document.documentElement).getPropertyValue('--gap')
-    : '';
-  const value = parseInt(raw, 10);
+    : '') || document.documentElement.style.getPropertyValue('--gap');
+  const value = parseFloat(raw);
   return Number.isFinite(value) ? value : 8;
 }
 
@@ -269,7 +273,7 @@ function gapOuterPx(workspace = renderingWorkspace ?? activeWorkspace()) {
   const raw = (typeof getComputedStyle === 'function'
     ? getComputedStyle(document.documentElement).getPropertyValue('--gap-outer')
     : '') || document.documentElement.style.getPropertyValue('--gap-outer');
-  const value = parseInt(raw, 10);
+  const value = parseFloat(raw);
   return Number.isFinite(value) ? value : 0;
 }
 
@@ -446,13 +450,6 @@ function renderStrip(root, output) {
   strip.dataset.scroll = String(scroll);
   if (dragging) strip.classList.add('dragging');
 
-  vpdbg('strip', {
-    ws: workspace,
-    cols: columns.map((c) => ({ w: c.width ?? null, ids: [...walk(c)].map(([l]) => l.id) })),
-    area: [Math.round(area.width), Math.round(area.height)],
-    fStart: focusedStart, fWidth: focusedWidth,
-    last: lastScroll, scroll, prev: previous, drag: dragging,
-  });
   return columns.length > 0 ? strip : null;
 }
 
@@ -561,8 +558,19 @@ function scrollFocus(direction) {
   }
 
   if (direction === 'first' || direction === 'last') {
-    const id = firstOf(columns[direction === 'first' ? 0 : columns.length - 1]);
-    if (id != null) send({ type: 'view.focus', id });
+    /* Scan inward past columns with no live window in them, the same way the
+       left/right steps do: a stale or empty column draws nothing and must not
+       swallow the keypress. */
+    const step = direction === 'first' ? 1 : -1;
+    let at = direction === 'first' ? 0 : columns.length - 1;
+    while (at >= 0 && at < columns.length && firstOf(columns[at]) == null) {
+      at += step;
+    }
+    if (at < 0 || at >= columns.length) {
+      crossToOutput(direction);
+      return;
+    }
+    send({ type: 'view.focus', id: firstOf(columns[at]) });
     return;
   }
 
@@ -646,6 +654,42 @@ function colContainsAnySelected(column) {
   return [...walk(column)].some(([leaf]) => selectedIds.has(leaf.id));
 }
 
+/* moveViewToOutput resolves its target from whichever output is active, and
+   then makes that target active. Moving several selected windows one after
+   another used to re-resolve the direction after the first move, sending the
+   rest to different monitors or nowhere. This is the same move against a
+   target name already chosen, so every selected window lands together. */
+function moveViewToOutputNamed(id, target) {
+  dissolveSwallow(id);
+  const output = outputs.get(target);
+  if (!output) return false;
+
+  const from = workspaceOf(id);
+
+  removeLeaf(id);
+  const leaf = newLeaf(id);
+  leaf.width = COLUMN_WIDTHS[1];
+  const root = workspaceRoot(output.workspace);
+  root.dir = 'horizontal';
+  root.children.push(leaf);
+
+  if (from !== null && fullscreens.get(from) === id) {
+    fullscreens.delete(from);
+    fullscreens.set(output.workspace, id);
+  }
+  if (from !== null && maximized.get(from) === id) {
+    maximized.delete(from);
+    maximized.set(output.workspace, id);
+  }
+
+  treeGeneration++;
+
+  setActiveOutput(target);
+  relayoutAll();
+  send({ type: 'view.focus', id });
+  return true;
+}
+
 function scrollMoveSelected(direction) {
   for (const id of selectedIds) dissolveSwallow(id);
   const ws = activeWorkspace();
@@ -682,9 +726,11 @@ function scrollMoveSelected(direction) {
       relayoutAll();
       return true;
     }
+    const target = adjacentOutput(direction);
+    if (target === null) return false;
     let moved = false;
     for (const id of Array.from(selectedIds)) {
-      if (moveViewToOutput(id, direction)) moved = true;
+      if (moveViewToOutputNamed(id, target)) moved = true;
     }
     return moved;
   }
@@ -741,7 +787,15 @@ function consumeWindow() {
     root.children.splice(index + 1, 1);
   } else {
     moved = next.children.shift();
-    if (next.children.length === 0) root.children.splice(index + 1, 1);
+    if (next.children.length === 0) {
+      root.children.splice(index + 1, 1);
+    } else if (next.children.length === 1 && next.children[0].type === 'leaf') {
+      /* One window left: collapse the stack back to a plain column, keeping
+         the width the split had. */
+      const only = next.children[0];
+      only.width = next.width;
+      root.children[index + 1] = only;
+    }
   }
   if (!moved) return;
 

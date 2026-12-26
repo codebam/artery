@@ -1,0 +1,100 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Focused tests for sync_input_capture_zones: disabled-output skipping, physical-size
+/// fallback when logical rect <= 0, zone_set advancement, and ZonesChanged queueing.
+namespace artery.tests
+
+test "sync_input_capture_zones builds zones, skips disabled outputs, and falls back to physical size" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    let outs: Vec<artery.state.outputs.OutputInfo> = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 3840u32, height: 2160u32, scale: 2.0,
+            x: 0i32, y: 0i32, enabled: true,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "DP-2", width: 640u32, height: 480u32, scale: 1.0,
+            x: 1920i32, y: 0i32, enabled: false,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "HDMI-A-1", width: 100u32, height: 50u32, scale: 1000.0,
+            x: -50i32, y: 10i32, enabled: true,
+        },
+    ]
+
+    // Start with zone_set = 1 and no sessions: update advances zone_set but emits no signal.
+    assert d.input_capture.zone_set == 1u32
+    artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+    assert d.input_capture.zones.len() == 2u64
+    assert d.input_capture.zone_set == 2u32
+    assert d.pending_ic_signals.is_empty()
+
+    // DP-1 at scale 2.0 -> logical 1920x1080.
+    assert d.input_capture.zones[0].width == 1920u32
+    assert d.input_capture.zones[0].height == 1080u32
+    assert d.input_capture.zones[0].x == 0i32
+    assert d.input_capture.zones[0].y == 0i32
+
+    // HDMI-A-1 logical rect rounds to 0x0, so width/height fall back to physical 100x50.
+    assert d.input_capture.zones[1].width == 100u32
+    assert d.input_capture.zones[1].height == 50u32
+    assert d.input_capture.zones[1].x == -50i32
+    assert d.input_capture.zones[1].y == 10i32
+
+    // Disabled DP-2 is absent from the zone list.
+    for z in d.input_capture.zones {
+        assert !(z.width == 640u32 && z.height == 480u32)
+    }
+}
+
+test "sync_input_capture_zones advances zone_set and queues ZonesChanged only on change" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    let outs: Vec<artery.state.outputs.OutputInfo> = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 1920u32, height: 1080u32, scale: 1.0,
+            x: 0i32, y: 0i32, enabled: true,
+        },
+    ]
+    assert d.input_capture.create_session2("/sess/zones", "org.test.Zones", ":1.11") is .Ok(_)
+
+    artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+    assert d.input_capture.zone_set == 2u32
+    assert d.pending_ic_signals.len() == 1u64
+    assert d.pending_ic_signals[0].path == artery.services.PORTAL_OBJECT_PATH
+    assert d.pending_ic_signals[0].iface == artery.services.INPUT_CAPTURE_IFACE
+    assert d.pending_ic_signals[0].member == "ZonesChanged"
+    let dec = artery_dbus.TlvDecoder.new(d.pending_ic_signals[0].body.buf.view_of().to_vec())
+    assert dec.read_u8()? == artery_dbus.TAG_PATH
+    assert dec.read_raw_str()? == "/sess/zones"
+    let (esig, n) = dec.enter_array()?
+    assert esig == "{sv}" && n == 1u32
+    dec.enter_dict()?
+    assert dec.read_str()? == "zone_set"
+    assert dec.enter_variant()? == "u"
+    assert dec.read_u32()? == 2u32
+    assert dec.remaining() == 0u64
+
+    // Identical output list does not bump zone_set or queue another signal.
+    artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+    assert d.input_capture.zone_set == 2u32
+    assert d.pending_ic_signals.len() == 1u64
+
+    // Changing geometry bumps zone_set again and queues a fresh ZonesChanged per session.
+    let changed: Vec<artery.state.outputs.OutputInfo> = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 2560u32, height: 1440u32, scale: 1.0,
+            x: 0i32, y: 0i32, enabled: true,
+        },
+    ]
+    artery.runtime_dbus.sync_input_capture_zones(mut d, changed.view_of())
+    assert d.input_capture.zone_set == 3u32
+    assert d.pending_ic_signals.len() == 2u64
+    assert d.pending_ic_signals[1].member == "ZonesChanged"
+    let dec2 = artery_dbus.TlvDecoder.new(d.pending_ic_signals[1].body.buf.view_of().to_vec())
+    assert dec2.read_u8()? == artery_dbus.TAG_PATH
+    assert dec2.read_raw_str()? == "/sess/zones"
+    let (esig2, n2) = dec2.enter_array()?
+    assert esig2 == "{sv}" && n2 == 1u32
+    dec2.enter_dict()?
+    assert dec2.read_str()? == "zone_set"
+    assert dec2.enter_variant()? == "u"
+    assert dec2.read_u32()? == 3u32
+}

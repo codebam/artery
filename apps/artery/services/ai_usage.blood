@@ -8,7 +8,7 @@ pub const AI_REQUEST_TIMEOUT_MS: u64 = 15000
 pub const MAX_AI_HTTP_BODY: u64 = 1_048_576
 pub const MAX_AI_CREDENTIAL_BYTES: u64 = 1_048_576
 
-@derive(Copy, Eq, std.Name)
+@derive(Copy, Eq, std.Name, std.FromName)
 pub enum AiProvider {
     Claude
     Openai
@@ -84,9 +84,64 @@ priv struct OpenrouterUsage {
     pub data: Option<OpenrouterCredits> = .None
 }
 
+/// Refuse non-canonical path forms that could bypass pseudo-filesystem prefix checks.
+priv fn has_noncanonical_path(path: str) -> bool {
+    path.is_empty()
+        || path.contains("\0")
+        || path.contains("//")
+        || path.contains("/./")
+        || path.ends_with("/..")
+        || path.contains("/../")
+}
+
+/// Refuse bytes that enable CR/LF or control-character HTTP header injection.
+priv fn has_header_unsafe_bytes(s: str) -> bool {
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Validate POSIX-style environment variable names: [A-Za-z_][A-Za-z0-9_]*.
+priv fn is_valid_env_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let b0 = name.byte(0u64)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_') { return false }
+    let n = name.len()
+    let i = 1u64
+    while i < n {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Reject NaN and infinite values (no `.is_finite()` in Blood 0.0.21).
+priv fn finite_f64(v: f64) -> bool {
+    !v.is_nan() && !v.is_infinite()
+}
+
+/// Keep only finite `Option<f64>` values so no NaN/Inf leaks into usage samples.
+priv fn finite_opt(v: Option<f64>) -> Option<f64> {
+    match v {
+        .Some(x) if finite_f64(x) => .Some(x),
+        _ => .None,
+    }
+}
+
 /// Safely read a bounded credential file (refuses files > 1 MiB).
 pub fn read_bounded_credential(path: str) -> Option<str> needs { std.sys.Fs } {
+    if has_noncanonical_path(path) { return .None }
     if in_pseudo_filesystem(path) { return .None }
+    let meta = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if meta.len > MAX_AI_CREDENTIAL_BYTES { return .None }
     let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
     if bytes.len() > MAX_AI_CREDENTIAL_BYTES { return .None }
     try { Option<str>.Some(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => Option<str>.None }
@@ -102,8 +157,8 @@ pub fn parse_ai_usage(provider: AiProvider, body: str) -> Option<AiUsageSample> 
             }
             .Some(AiUsageSample {
                 provider: provider.name(),
-                primary_pct: match parsed.five_hour { .Some(w) => w.utilization, .None => .None },
-                secondary_pct: match parsed.seven_day { .Some(w) => w.utilization, .None => .None },
+                primary_pct: finite_opt(match parsed.five_hour { .Some(w) => w.utilization, .None => .None }),
+                secondary_pct: finite_opt(match parsed.seven_day { .Some(w) => w.utilization, .None => .None }),
                 remaining_usd: .None,
                 label: "Claude",
             })
@@ -112,10 +167,10 @@ pub fn parse_ai_usage(provider: AiProvider, body: str) -> Option<AiUsageSample> 
             let parsed = std.json.decode<OpenaiUsage>(body) catch {
                 std.json.Bad { .. } => return .None,
             }
-            let pct: Option<f64> = match parsed.rate_limit {
+            let pct: Option<f64> = finite_opt(match parsed.rate_limit {
                 .Some(rl) => match rl.primary_window { .Some(pw) => pw.used_percent, .None => .None },
                 .None => .None,
-            }
+            })
             .Some(AiUsageSample {
                 provider: provider.name(),
                 primary_pct: pct,
@@ -128,13 +183,13 @@ pub fn parse_ai_usage(provider: AiProvider, body: str) -> Option<AiUsageSample> 
             let parsed = std.json.decode<OpenrouterUsage>(body) catch {
                 std.json.Bad { .. } => return .None,
             }
-            let rem: Option<f64> = match parsed.data {
+            let rem: Option<f64> = finite_opt(match parsed.data {
                 .Some(d) => match (d.total_credits, d.total_usage) {
                     (.Some(total), .Some(used)) => .Some(total - used),
                     _ => .None,
                 },
                 .None => .None,
-            }
+            })
             .Some(AiUsageSample {
                 provider: provider.name(),
                 primary_pct: .None,
@@ -149,7 +204,9 @@ pub fn parse_ai_usage(provider: AiProvider, body: str) -> Option<AiUsageSample> 
 /// Resolve credentials from env override or default provider env name.
 pub fn resolve_ai_token(account: AiAccount) -> Option<str> needs { std.sys.Env } {
     let env_name = account.token_env ?? account.provider.token_env()
+    if !is_valid_env_name(env_name) { return .None }
     if std.sys.Env.var(env_name) is .Some(v) {
+        if has_header_unsafe_bytes(v) { return .None }
         let t = v.trim()
         if !t.is_empty() { return .Some(t) }
     }

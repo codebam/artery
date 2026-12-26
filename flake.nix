@@ -7,7 +7,7 @@
   };
 
   outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachDefaultSystem (system:
+    flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
       let
         pkgs = import nixpkgs { inherit system; };
 
@@ -89,21 +89,35 @@
         cefArchiveName = pkgs.lib.removeSuffix ".tar.bz2"
           (builtins.baseNameOf pkgs.cef-binary.src.url);
 
+        # CEF's archive.json is metadata consumed by the CEF loader: `name` is the
+        # upstream archive name and `sha1` is meant to identify that archive.
+        # cefDistribution is a flattened, rewritten tree in the Nix store rather
+        # than the original tarball, so a digest of the upstream archive does not
+        # describe this output. We therefore keep the schema-required 40-hex
+        # `sha1` field zeroed (matching nixpkgs' cef-binary packaging) instead of
+        # miscomputing it over a different artifact.
         cefDistribution = pkgs.runCommand "cef-flat-${pkgs.cef-binary.version}" { } ''
+          set -euo pipefail
           mkdir -p $out
+          shopt -s nullglob
           for entry in ${pkgs.cef-binary}/Release/* ${pkgs.cef-binary}/Resources/*; do
-            ln -s "$entry" "$out/$(basename "$entry")"
+            base="$(basename "$entry")"
+            if [ -e "$out/$base" ] || [ -L "$out/$base" ]; then
+              echo "cefDistribution: basename collision for '$base' from '$entry'" >&2
+              exit 1
+            fi
+            ln -s "$entry" "$out/$base"
           done
           for entry in include libcef_dll cmake; do
             ln -s ${pkgs.cef-binary}/$entry $out/$entry
           done
           cp ${pkgs.cef-binary}/CMakeLists.txt ${pkgs.cef-binary}/CREDITS.html $out/
           cat > $out/archive.json <<'JSON'
-          {
-            "type": "minimal",
-            "name": "${cefArchiveName}",
-            "sha1": "0000000000000000000000000000000000000000"
-          }
+          ${builtins.toJSON {
+            type = "minimal";
+            name = cefArchiveName;
+            sha1 = "0000000000000000000000000000000000000000";
+          }}
           JSON
         '';
 
@@ -140,14 +154,22 @@
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = arteryCLibs;
         } ''
+          set -euo pipefail
           mkdir -p $out
-          cflags=""
+          # Release builds define -DARTERY_RELEASE explicitly; debug-only escape
+          # hatches (VIEWPORT_IPC_TRUST_EXE, VIEWPORT_UNSAFE_NO_CONSENT) require an
+          # opt-in -DARTERY_DEBUG build without -DARTERY_RELEASE.
+          cflags="-DARTERY_RELEASE"
           ldflags=""
           for pkg in wayland-server libdrm gbm egl glesv2 vulkan libseat libudev libinput xkbcommon xcb xcb-icccm xcb-ewmh xcb-xfixes xcb-composite xcb-render xcb-res dbus-1 libpipewire-0.3 gtk4 webkitgtk-6.0 glib-2.0 gobject-2.0; do
-            c="$(pkg-config --cflags "$pkg" 2>/dev/null || true)"
-            l="$(pkg-config --libs-only-L "$pkg" 2>/dev/null || true)"
-            [ -n "$c" ] && cflags="$cflags $c"
-            [ -n "$l" ] && ldflags="$ldflags $l"
+            if ! pkg-config --exists "$pkg"; then
+              echo "arteryCFlags: required pkg-config package '$pkg' not found" >&2
+              exit 1
+            fi
+            c="$(pkg-config --cflags "$pkg")"
+            l="$(pkg-config --libs-only-L "$pkg")"
+            if [ -n "$c" ]; then cflags="$cflags $c"; fi
+            if [ -n "$l" ]; then ldflags="$ldflags $l"; fi
           done
           printf '%s' "$cflags" > $out/cflags
           printf '%s' "$ldflags" > $out/ldflags
@@ -155,7 +177,7 @@
 
         bloodCc = pkgs.writeShellScriptBin "blood-cc" ''
           set -euo pipefail
-          extra_cflags="$(cat ${arteryCFlags}/cflags)"
+          extra_cflags="-DARTERY_RELEASE $(cat ${arteryCFlags}/cflags)"
           extra_ldflags="$(cat ${arteryCFlags}/ldflags)"
           is_probe=0
           is_compile_only=0
@@ -223,6 +245,9 @@
         ];
 
         # Pure-data assets shared by packaged backends.
+        # Legacy viewport.* names (viewport.portal, viewport-session.target,
+        # viewport.1) are preserved for compatibility; mkArtery additionally
+        # installs an artery.1 manpage symlink beside viewport.1.
         # data/shell/shell.md is developer documentation, not runtime UI:
         # exclude it from the installed share/viewport/shell/ tree.
         viewportAssets = pkgs.lib.fileset.toSource {
@@ -249,7 +274,9 @@
           hash = "sha256-LKzx5iMjU1Lq6JYbFE41nig5EGx1qQXlvPa0In381O4=";
         };
 
-        bloodToolchain = pkgs.stdenv.mkDerivation {
+        bloodToolchain = assert pkgs.lib.assertMsg (system == "x86_64-linux")
+          "bloodToolchain only supports x86_64-linux: the blood-0.0.21 release archive is an x86_64 ELF";
+        pkgs.stdenv.mkDerivation {
           pname = "blood";
           version = "0.0.21";
           src = pkgs.fetchurl {
@@ -371,8 +398,8 @@
             done
             for h in portal-frontend tray-item mpris-player inhibit-holder notification-sender; do
               cat > "$out/bin/$h" <<EOF
-#!/bin/sh
-exec "\$(dirname "\$0")/artery-test-helpers" --helper $h "\$@"
+#!${pkgs.runtimeShell}
+exec "\$(dirname "\$0")/artery-test-helpers" --helper "$h" "\$@"
 EOF
               chmod 755 "$out/bin/$h"
             done
@@ -430,9 +457,11 @@ EOF
               cp ${viewportAssets}/data/config.example.json $out/share/viewport/config.example.json
               mkdir -p $out/share/man/man1
               cp ${viewportAssets}/docs/viewport.1 $out/share/man/man1/viewport.1
+              # Keep viewport.1 for compatibility and expose the artery.1 alias.
+              ln -s viewport.1 $out/share/man/man1/artery.1
 
               wrapProgram $out/bin/artery \
-                --set VIEWPORT_SHELL_BACKEND ${shellBackend} \
+                --set VIEWPORT_SHELL_BACKEND ${pkgs.lib.escapeShellArg shellBackend} \
                 --set-default XKB_CONFIG_ROOT ${pkgs.xkeyboard_config}/share/X11/xkb \
                 --prefix LD_LIBRARY_PATH : ${runtimeLibraryPath}
             '' + pkgs.lib.optionalString (shellBackend == "webkitgtk") ''
@@ -492,6 +521,9 @@ EOF
           shellHook = ''
             export PATH="$HOME/.blood/bin:$PATH"
             export BLOOD_CC="${bloodCc}/bin/blood-cc"
+            # bloodCc compiles C shims with -DARTERY_RELEASE; mirror that in the
+            # environment so release-gate tests see the active build mode.
+            export ARTERY_RELEASE=1
             export BLOOD_PKG_ALLOW_LOCAL=1
             export WAYLAND_XML="${pkgs.wayland-scanner}/share/wayland/wayland.xml"
             export WAYLAND_PROTOCOLS_DIR="${pkgs.wayland-protocols}/share/wayland-protocols"
@@ -512,8 +544,74 @@ EOF
             echo "  blood check --all-errors && blood lint && blood test"
           '';
         };
+
+        # Pure, non-compositor checks. Each runs against a read-only copy of
+        # the flake source in the Nix sandbox: no network, no /dev/dri, no
+        # host runtime directories. Scripts that follow the repository's
+        # automake-style convention exit 77 when a prerequisite (for example
+        # /run/user or /run/udev) is unavailable in the sandbox; that is
+        # reported as a skip rather than a failure.
+        mkCheck = name: command:
+          pkgs.runCommand "artery-check-${name}" {
+            src = self;
+            nativeBuildInputs = with pkgs; [
+              bash
+              coreutils
+              findutils
+              gnugrep
+              gnused
+              util-linux
+              python3
+              nodejs
+            ];
+          } ''
+            set -e
+            export HOME="$TMPDIR/home"
+            export XDG_RUNTIME_DIR="$TMPDIR/xdg-runtime"
+            export npm_config_cache="$TMPDIR/npm-cache"
+            export npm_config_update_notifier=false
+            export npm_config_audit=false
+            export npm_config_fund=false
+            mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
+            chmod 700 "$XDG_RUNTIME_DIR"
+            cp -a "$src" source
+            chmod -R u+w source
+            patchShebangs source
+            cd source
+
+            echo "=== check ${name}"
+            set +e
+            ${command}
+            status=$?
+            set -e
+            if [ "$status" -eq 77 ]; then
+              echo "=== check ${name}: skipped (exit 77: prerequisite unavailable in pure sandbox)"
+            elif [ "$status" -ne 0 ]; then
+              echo "=== check ${name}: FAILED (exit $status)" >&2
+              exit "$status"
+            else
+              echo "=== check ${name}: passed"
+            fi
+            touch "$out"
+          '';
       in
       {
+        checks = {
+          zero-rust-policy = mkCheck "zero-rust-policy"
+            "bash tests/zero-rust-policy.test.sh";
+          integration-runner = mkCheck "integration-runner"
+            "bash tests/integration-runner.test.sh";
+          bench-shell-parse = mkCheck "bench-shell-parse"
+            "bash tests/bench-shell-parse.test.sh";
+          stall-watch = mkCheck "stall-watch"
+            "bash tests/stall-watch.test.sh";
+          virtual-monitors = mkCheck "virtual-monitors"
+            "bash tests/virtual-monitors.test.sh";
+          vendor-shell-deps = mkCheck "vendor-shell-deps"
+            "bash scripts/vendor-shell-deps.sh --check";
+          npm-test = mkCheck "npm-test" "npm test";
+        };
+
         packages = {
           inherit wpe webkitgtk chromium cef servoshell wpewebkit;
           artery = arteryBin;
@@ -582,11 +680,15 @@ EOF
                 pkgs.xdg-desktop-portal-gtk
                 (cfg.package or self.packages.${pkgs.stdenv.hostPlatform.system}.chromium)
               ];
+              # Legacy `viewport` portal-config name is kept for compatibility
+              # and mirrors data/portal-config/xdg-desktop-portal/viewport-portals.conf.
               config.viewport = {
                 default = [ "gtk" "*" ];
                 "org.freedesktop.impl.portal.Settings" = [ "viewport" "gtk" ];
                 "org.freedesktop.impl.portal.ScreenCast" = [ "viewport" "wlr" ];
                 "org.freedesktop.impl.portal.RemoteDesktop" = [ "viewport" "wlr" ];
+                "org.freedesktop.impl.portal.Clipboard" = [ "viewport" ];
+                "org.freedesktop.impl.portal.InputCapture" = [ "viewport" ];
                 "org.freedesktop.impl.portal.Screenshot" = [ "viewport" "wlr" ];
                 "org.freedesktop.impl.portal.Inhibit" = [ "viewport" "gtk" ];
                 "org.freedesktop.impl.portal.GlobalShortcuts" = [ "viewport" "gnome" ];
@@ -640,7 +742,7 @@ EOF
             userConfig = mkOption {
               type = types.bool;
               default = false;
-              description = "Leave the bootstrap config to the user (~/.config/viewport/config.json).";
+              description = "Leave the bootstrap config to the user (~/.config/artery/config.json, falling back to ~/.config/viewport/config.json).";
             };
             url = mkOption {
               type = types.nullOr types.str;
@@ -700,6 +802,7 @@ EOF
                 chromiumBin = cfg.chromiumBinary;
               });
             environment.systemPackages = [ cfg.package pkgs.gdb ];
+            # Legacy `viewport-session` target name is kept for compatibility.
             systemd.user.targets.viewport-session = {
               description = "Artery compositor session";
               bindsTo = [ "graphical-session.target" ];
@@ -727,6 +830,7 @@ EOF
                 Environment = [ "PATH=/run/current-system/sw/bin" ];
               };
             };
+            # Legacy `viewport` PAM service is kept for compatibility alongside `artery`.
             security.pam.services.viewport = { };
             security.pam.services.artery = { };
             services.gnome.at-spi2-core.enable = lib.mkDefault true;

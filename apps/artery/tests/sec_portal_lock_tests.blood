@@ -1,0 +1,312 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security regression tests for portal capture and input-injection lock gates.
+/// Covers built-in lockscreen, external ext_session_lock_v1 lock, and headless
+/// (shell_surface_id == 0) states across ScreenCast, Screenshot, RemoteDesktop,
+/// and InputCapture entrypoints. No path may silently auto-approve capture or
+/// input injection while the session is locked or no shell is present.
+namespace artery.tests
+
+test "built-in lock refuses ScreenCast consent resolution and RemoteDesktop start and EIS" {
+    let sc = artery.services.ScreencastPortal.new(true)
+    assert sc.create_session("/sc/locked", "org.example.cast", ":1.10", false) is .Ok(())
+    assert sc.select_sources("/sc/locked", artery.services.SOURCE_MONITOR) is .Ok(())
+    assert sc.request_start("/req/scl", "/sc/locked", "org.example.cast") is .Ok(_)
+    sc.set_locked(true)
+    let sc_res = sc.resolve_remote_consent(
+        "/req/scl", true, artery.services.ALL_DEVICES, true, 5u32,
+    )
+    assert sc_res is .Ok((_, artery.services.PORTAL_RESPONSE_CANCELLED, 0u32, false))
+    if sc.sessions.get_view("/sc/locked") is .Some(s) {
+        assert !s.started
+    } else {
+        assert false
+    }
+    assert sc.connect_to_eis("/sc/locked") is .Err(_)
+
+    let rd = artery.services.ScreencastPortal.new(true)
+    assert rd.create_session("/rd/locked", "org.example.rd", ":1.11", true) is .Ok(())
+    assert rd.select_devices("/rd/locked", artery.services.ALL_DEVICES) is .Ok(())
+    assert rd.request_clipboard("/rd/locked")
+    assert rd.request_start("/req/rdl", "/rd/locked", "org.example.rd") is .Ok(_)
+    rd.set_locked(true)
+    let rd_res = rd.resolve_remote_consent(
+        "/req/rdl", true, artery.services.ALL_DEVICES, true, 7u32,
+    )
+    assert rd_res is .Ok((_, artery.services.PORTAL_RESPONSE_CANCELLED, 0u32, false))
+    if rd.sessions.get_view("/rd/locked") is .Some(s) {
+        assert !s.started
+    } else {
+        assert false
+    }
+    assert rd.connect_to_eis("/rd/locked") is .Err(_)
+    assert rd.request_start("/req/rdl2", "/rd/locked", "org.example.rd") is .Err(_)
+    assert rd.validate_notify_pointer_motion("/rd/locked", 1.0, 1.0) is .Err(_)
+}
+
+test "built-in lock refuses all RemoteDesktop Notify input and EIS on an already-granted session" {
+    let p = artery.services.ScreencastPortal.new(true)
+    assert p.create_session("/rd/live", "org.example.rd", ":1.12", true) is .Ok(())
+    assert p.select_devices("/rd/live", artery.services.ALL_DEVICES) is .Ok(())
+    assert p.request_start("/req/live", "/rd/live", "org.example.rd") is .Ok(_)
+    let resolved = p.resolve_remote_consent(
+        "/req/live", true, artery.services.ALL_DEVICES, true, 9u32,
+    )
+    assert resolved is .Ok((_, artery.services.PORTAL_RESPONSE_SUCCESS, _, _))
+    assert p.validate_notify_pointer_motion("/rd/live", 5.0, -2.0) is .Ok(())
+    assert p.connect_to_eis("/rd/live") is .Ok(_)
+    assert p.disconnect_eis("/rd/live")
+
+    p.set_locked(true)
+    assert p.validate_notify_pointer_motion("/rd/live", 1.0, 2.0) is .Err(_)
+    assert p.validate_notify_pointer_motion_absolute("/rd/live", 1u32, 10.0, 20.0) is .Err(_)
+    assert p.validate_notify_pointer_button("/rd/live", 272i32, 1u32) is .Err(_)
+    assert p.validate_notify_pointer_axis("/rd/live", 0.0, 5.0) is .Err(_)
+    assert p.validate_notify_pointer_axis_discrete("/rd/live", 0u32, 1i32) is .Err(_)
+    assert p.validate_notify_keyboard_keycode("/rd/live", 30i32, 1u32) is .Err(_)
+    assert p.validate_notify_keyboard_keysym("/rd/live", 0x61i32, 1u32) is .Err(_)
+    assert p.validate_notify_touch_down("/rd/live", 1u32, 0u32, 10.0, 10.0) is .Err(_)
+    assert p.validate_notify_touch_motion("/rd/live", 1u32, 0u32, 10.0, 10.0) is .Err(_)
+    assert p.validate_notify_touch_up("/rd/live", 0u32) is .Err(_)
+    assert p.connect_to_eis("/rd/live") is .Err(_)
+    assert p.request_start("/req/live2", "/rd/live", "org.example.rd") is .Err(_)
+}
+
+test "built-in lock cancels InputCapture consent and disables an active capture" {
+    let ic = artery.services.InputCaptureState.new(true)
+    let zones: Vec<artery.services.CaptureZone> = [artery.services.CaptureZone {
+        width: 1920u32,
+        height: 1080u32,
+        x: 0i32,
+        y: 0i32,
+    }]
+    let _ = ic.update_zones(zones)
+    assert ic.create_session2("/ic/pending", "org.deskflow", ":1.20") is .Ok(_)
+    assert ic.request_start(
+        "/req/icpend", "/ic/pending", "org.deskflow", artery.services.IC_SUPPORTED_CAPS,
+    ) is .Ok(_)
+    let (deact0, disabled0) = ic.set_locked(true)
+    assert deact0 is .None
+    assert disabled0.is_empty()
+    let pending_res = ic.resolve_consent(
+        "/req/icpend", true, artery.services.IC_SUPPORTED_CAPS, true,
+    )
+    assert pending_res is .Ok((_, artery.services.PORTAL_RESPONSE_CANCELLED, 0u32, false))
+    assert ic.authorize_eis("/ic/pending") is .None
+    assert ic.request_start(
+        "/req/ic2", "/ic/pending", "org.deskflow", artery.services.IC_SUPPORTED_CAPS,
+    ) is .Err(_)
+
+    let active = artery.services.InputCaptureState.new(true)
+    let _ = active.update_zones(zones)
+    assert active.create_session2("/ic/live", "org.deskflow", ":1.21") is .Ok(_)
+    assert active.request_clipboard("/ic/live")
+    assert active.request_start(
+        "/req/iclive", "/ic/live", "org.deskflow", artery.services.IC_SUPPORTED_CAPS,
+    ) is .Ok(_)
+    let granted = active.resolve_consent(
+        "/req/iclive", true, artery.services.IC_SUPPORTED_CAPS, true,
+    )
+    assert granted is .Ok((_, artery.services.PORTAL_RESPONSE_SUCCESS, _, true))
+    assert active.authorize_eis("/ic/live") == .Some(artery.services.IC_SUPPORTED_CAPS)
+    let barriers: Vec<artery.services.CaptureBarrier> = [artery.services.CaptureBarrier {
+        id: 9u32,
+        x1: 1920i32,
+        y1: 0i32,
+        x2: 1920i32,
+        y2: 1080i32,
+    }]
+    assert active.set_barriers("/ic/live", active.zone_set, barriers.view_of()) is .Ok(_)
+    assert active.enable_session("/ic/live") is .Ok(())
+    assert active.check_pointer_crossing(1910.0, 400.0, 1925.0, 400.0) is .Some(_)
+    active.record_captured_key(30u32, true)
+
+    let (deact, disabled) = active.set_locked(true)
+    assert deact is .Some(ev) && ev.release_keys.len() == 1u64 && ev.release_keys[0] == 30u32
+    assert disabled.len() == 1u64 && disabled[0] == "/ic/live"
+    assert active.enable_session("/ic/live") is .Err(_)
+    assert active.authorize_eis("/ic/live") is .None
+    assert active.check_pointer_crossing(1910.0, 400.0, 1925.0, 400.0) is .None
+    assert active.request_start(
+        "/req/ic3", "/ic/live", "org.deskflow", artery.services.IC_SUPPORTED_CAPS,
+    ) is .Err(_)
+}
+
+test "built-in lock reaps queued Screenshot captures and refuses new ones" {
+    let state = new_test_state()
+    let r#region = artery.state.views.Rect { x: 0, y: 0, width: 640, height: 480 }
+    assert state.capture.enqueue(.Screenshot, "HEADLESS-1", r#region, 1000, state.lock_power.locked).is_some()
+    assert state.capture.enqueue(.Screencopy, "HEADLESS-1", r#region, 1000, state.lock_power.locked).is_some()
+    assert state.capture.pending.len() == 2u64
+
+    state.lock_session_now()
+    assert state.lock_power.locked && state.lock_power.lock_owned_by_shell
+    assert state.capture.pending.is_empty()
+    assert state.capture.enqueue(.Screenshot, "HEADLESS-1", r#region, 1100, state.lock_power.locked) == .None
+    assert state.capture.enqueue(.Screencopy, "HEADLESS-1", r#region, 1100, state.lock_power.locked) == .None
+    assert state.capture.reap_on_lock().is_empty()
+}
+
+test "external ext_session_lock_v1 lock drives portal refusal and drops injected input" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+    } {
+        let state = new_test_state()
+        let r#region = artery.state.views.Rect { x: 0, y: 0, width: 640, height: 480 }
+        assert state.capture.enqueue(.Screenshot, "HEADLESS-1", r#region, 1000, state.lock_power.locked).is_some()
+
+        // An external ext_session_lock_v1 client owns the lock surface.
+        let sl = vein.handlers.SessionLockState.new()
+        sl.locked = true
+        sl.builtin_locked = false
+        sl.active_lock_obj = 20u64
+        sl.active_lock_client_id = 7u64
+        assert sl.is_external_locked()
+        assert !sl.builtin_locked
+
+        artery.handlers.on_session_lock_surface_created(mut state, 777)
+        assert state.lock_power.locked
+        assert !state.lock_power.lock_owned_by_shell
+        assert state.lock_power.external_lock_surface_id == .Some(777u64)
+        assert state.capture.pending.is_empty()
+        assert state.capture.enqueue(.Screenshot, "HEADLESS-1", r#region, 1100, state.lock_power.locked) == .None
+
+        let locked_any = state.lock_power.locked || sl.locked
+        let d = artery.runtime_dbus.DbusRuntimeState.new()
+        d.rd_portal.shell_live = true
+        d.input_capture.shell_live = true
+        assert d.rd_portal.create_session("/rd/ext", "org.example.rd", ":1.4", true) is .Ok(())
+        assert d.rd_portal.select_devices(
+            "/rd/ext", artery.services.DEVICE_KEYBOARD | artery.services.DEVICE_POINTER,
+        ) is .Ok(())
+        artery.runtime_dbus.set_portals_locked(mut d, locked_any)
+        assert d.rd_portal.locked && d.input_capture.locked
+        assert d.rd_portal.request_start("/req/extrd", "/rd/ext", "org.example.rd") is .Err(_)
+        assert d.rd_portal.connect_to_eis("/rd/ext") is .Err(_)
+        assert d.rd_portal.validate_notify_pointer_motion("/rd/ext", 1.0, 1.0) is .Err(_)
+
+        assert d.input_capture.create_session2("/ic/ext", "org.example.kvm", ":1.5") is .Ok(_)
+        assert d.input_capture.request_start(
+            "/req/extic", "/ic/ext", "org.example.kvm", artery.services.IC_SUPPORTED_CAPS,
+        ) is .Err(_)
+        assert d.input_capture.authorize_eis("/ic/ext") is .None
+
+        // Injected RemoteDesktop input is dropped even when only the external lock is active.
+        let rt = new_headless_test_runtime()?
+        let gated = new_test_state()
+        gated.input.pointer_x = 100.0
+        gated.input.pointer_y = 100.0
+        assert !gated.lock_power.locked
+        rt.handlers.session_lock.locked = true
+        rt.handlers.session_lock.builtin_locked = false
+        rt.handlers.session_lock.active_lock_obj = 20u64
+        rt.handlers.session_lock.active_lock_client_id = 7u64
+        rt.dbus_state.pending_injected_inputs.push(.PointerMotion { dx: 50.0, dy: 25.0 })
+        rt.dispatch_injected_portal_inputs(mut gated, 1000u64)
+        assert gated.input.pointer_x == 100.0
+        assert gated.input.pointer_y == 100.0
+        assert artery.runtime_dbus.drain_portal_injected_inputs(mut rt.dbus_state).is_empty()
+
+        // Positive control: clearing the external lock allows delivery again.
+        rt.handlers.session_lock.locked = false
+        rt.dbus_state.pending_injected_inputs.push(.PointerMotion { dx: 50.0, dy: 25.0 })
+        rt.dispatch_injected_portal_inputs(mut gated, 1010u64)
+        assert gated.input.pointer_x == 150.0
+        assert gated.input.pointer_y == 125.0
+
+        destroy_headless_test_runtime(move rt)
+    }
+}
+
+test "headless shell_surface_id zero fails closed for ScreenCast RemoteDesktop and InputCapture" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+    } {
+        let rt = new_headless_test_runtime()?
+        assert rt.shell_surface_id == 0u64
+        let shell_live = rt.shell_surface_id != 0u64
+        assert !shell_live
+        assert rt.framebuffer.len() < rt.fb_width.to_u64() * rt.fb_height.to_u64() * 4u64
+
+        // Fresh D-Bus runtime starts headless too.
+        let d = artery.runtime_dbus.DbusRuntimeState.new()
+        assert !d.rd_portal.shell_live
+        assert !d.input_capture.shell_live
+
+        let sc = artery.services.ScreencastPortal.new(shell_live)
+        assert sc.create_session("/sc/headless", "org.example.cast", ":1.6", false) is .Ok(())
+        assert sc.select_sources("/sc/headless", artery.services.SOURCE_MONITOR) is .Ok(())
+        assert sc.request_start("/req/sh", "/sc/headless", "org.example.cast") is .Ok(_)
+        let sc_res = sc.resolve_remote_consent(
+            "/req/sh", true, artery.services.ALL_DEVICES, false, 1u32,
+        )
+        assert sc_res is .Ok((_, artery.services.PORTAL_RESPONSE_CANCELLED, 0u32, false))
+        assert sc.connect_to_eis("/sc/headless") is .Err(_)
+
+        let rd = artery.services.ScreencastPortal.new(shell_live)
+        assert rd.create_session("/rd/headless", "org.example.rd", ":1.7", true) is .Ok(())
+        assert rd.select_devices("/rd/headless", artery.services.DEVICE_POINTER) is .Ok(())
+        assert rd.request_start("/req/rh", "/rd/headless", "org.example.rd") is .Err(_)
+        assert rd.connect_to_eis("/rd/headless") is .Err(_)
+
+        let ic = artery.services.InputCaptureState.new(shell_live)
+        assert ic.create_session2("/ic/headless", "org.example.kvm", ":1.8") is .Ok(_)
+        assert ic.request_start(
+            "/req/ih", "/ic/headless", "org.example.kvm", artery.services.IC_SUPPORTED_CAPS,
+        ) is .Err(_)
+        assert ic.start_session(
+            "/ic/headless", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_SUPPORTED_CAPS,
+        ) == artery.services.PORTAL_RESPONSE_FAILED
+        assert ic.authorize_eis("/ic/headless") is .None
+
+        destroy_headless_test_runtime(move rt)
+    }
+}
+
+priv fn new_headless_test_runtime() -> artery.runtime.ArteryRuntime
+    needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys }
+    fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32,
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-sec-lock",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn destroy_headless_test_runtime(move rt: artery.runtime.ArteryRuntime)
+    needs {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}

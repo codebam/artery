@@ -1,0 +1,861 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Consolidated runtime tests for popup capture privacy / screen rects,
+/// syncobj client-disconnect cleanup, tearing eligibility policy, and HDR subsurface trees.
+/// All fixtures are in-memory (plus socketpair/epoll fds for real client disconnect) and never
+/// touch live compositor instances or require DRM hardware.
+/// Note: pure `syncobj_poll_is_pending` rc mapping is intentionally NOT duplicated here — it is
+/// already covered by protocol_parity_tests.blood:1220-1223. `output_wants_tearing` assertions cover
+/// every veto/policy gate present in runtime.blood (lock/blank/session-lock/shell-overlay/overlay rects/
+/// Top+Overlay layers/popups/overview_scaled/view coverage+fullscreen/rule_tearing/wp_tearing_control_v1).
+/// `try_flip_with_tearing` is module-private (`priv`) and requires a hardware DRM handle with async
+/// page-flip caps; its tearing policy predicate and latch slot state are verified here instead.
+namespace artery.tests
+
+priv fn rps_new_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-rps",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn rps_destroy_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn rps_add_xdg_surface(mut rt: artery.runtime.ArteryRuntime, obj_id: u64, surf_id: u64, client_id: u64, geo: vein.desktop.Rect) {
+    rt.handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+        obj_id,
+        surface_id: surf_id,
+        client_id,
+        wm_base_id: 10u64,
+        window_id: 0u64,
+        pending_serial: 0u32,
+        acked_serial: 0u32,
+        sent_serials: [],
+        geometry: geo,
+        has_role: true,
+        role_obj_id: 0u64,
+        initial_configure_sent: true,
+    })
+}
+
+priv fn rps_add_xdg_popup_rec(mut rt: artery.runtime.ArteryRuntime, xdg_id: u64, parent_xdg: u64, popup_id: u64) {
+    rt.handlers.xdg.popups.push(vein.handlers.XdgPopupRecord {
+        obj_id: xdg_id + 100000u64,
+        client_id: 1u64,
+        xdg_surface_id: xdg_id,
+        parent_xdg_surface_id: parent_xdg,
+        parent_layer_surface_id: 0u64,
+        popup_id,
+        grabbed: false,
+        grab_serial: 0u32,
+        grab_seat_id: 0u64,
+        grab_client_id: 0u64,
+        grab_pending: false,
+    })
+}
+
+priv fn rps_space_popup(id: u64, surf_id: u64, parent_xdg: u64, geom: vein.desktop.Rect, mapped: bool) -> vein.desktop.Popup {
+    vein.desktop.Popup {
+        id,
+        surface_id: surf_id,
+        parent_surface_id: parent_xdg,
+        positioner: vein.desktop.PositionerState.new(),
+        geometry: geom,
+        grabbed: false,
+        grab_serial: 0u32,
+        mapped,
+    }
+}
+
+priv fn rps_set_surface_desc(mut rt: artery.runtime.ArteryRuntime, surf_id: u64, kind: vein.handlers.ImageDescKind, tf: u32, ready: bool) {
+    let desc = vein.handlers.ImageDescription {
+        obj_id: surf_id + 900000u64,
+        kind,
+        identity: 1u32,
+        primaries_named: vein.proto.ENUM_WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+        tf_named: tf,
+        min_lum_0001: 2000u32,
+        max_lum: 1000u32,
+        ref_white: 203u32,
+        ready,
+    }
+    for i in 0..rt.handlers.color.surfaces.len() {
+        if rt.handlers.color.surfaces[i].surface_id == surf_id {
+            rt.handlers.color.surfaces[i].committed_desc = .Some(desc)
+            return
+        }
+    }
+    rt.handlers.color.surfaces.push(vein.handlers.ColorSurfaceState {
+        obj_id: surf_id + 800000u64,
+        surface_id: surf_id,
+        desc_obj_id: 0u64,
+        render_intent: 0u32,
+        committed_desc: .Some(desc),
+    })
+}
+
+priv fn rps_clear_surface_desc(mut rt: artery.runtime.ArteryRuntime, surf_id: u64) {
+    for i in 0..rt.handlers.color.surfaces.len() {
+        if rt.handlers.color.surfaces[i].surface_id == surf_id {
+            rt.handlers.color.surfaces[i].committed_desc = .None
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Popup capture privacy and screen rect resolution
+// ---------------------------------------------------------------------------
+
+test "popup_owner_view_capture_allowed resolves root view, nested parents, layer and unresolved owners" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    let rt = rps_new_runtime()?
+    let state = new_test_state()
+    // Root toplevel: xdg_surface obj 50 -> wl_surface 500 -> view 500.
+    rps_add_xdg_surface(mut rt, 50u64, 500u64, 1u64, vein.desktop.Rect.new(0i32, 0i32, 800i32, 600i32))
+    let vid = add_placed_view(mut state, 500u64, "private.app", "Private", artery.state.views.Rect { x: 100, y: 50, width: 800, height: 600 }, false)
+    if state.views.find_index(vid) is .Some(vidx) {
+        state.views.items[vidx].capture_allowed = false
+    } else {
+        assert false
+    }
+
+    let direct_pop = rps_space_popup(900u64, 510u64, 50u64, vein.desktop.Rect.new(0i32, 0i32, 100i32, 100i32), true)
+    assert !rt.popup_owner_view_capture_allowed(state, direct_pop)
+
+    // Nested popup chain: child (parent_xdg=60) -> intermediate popup record (60 -> 50) -> root 50.
+    rps_add_xdg_popup_rec(mut rt, 60u64, 50u64, 901u64)
+    let nested_pop = rps_space_popup(902u64, 520u64, 60u64, vein.desktop.Rect.new(5i32, 5i32, 120i32, 90i32), true)
+    assert !rt.popup_owner_view_capture_allowed(state, nested_pop)
+
+    if state.views.find_index(vid) is .Some(vidx) {
+        state.views.items[vidx].capture_allowed = true
+    }
+    assert rt.popup_owner_view_capture_allowed(state, direct_pop)
+    assert rt.popup_owner_view_capture_allowed(state, nested_pop)
+
+    // Layer-owned popups resolve true only for a mapped layer surface; parentless
+    // or unresolved owners fail closed.
+    let ls = vein.desktop.LayerSurface.new(77u64, 530u64, 1u64, .Top, "panel")
+    ls.mapped = true
+    rt.space.layer_maps[0].layers.push(move ls)
+    let layer_pop = rps_space_popup(903u64, 531u64, 530u64, vein.desktop.Rect.new(0i32, 0i32, 50i32, 50i32), true)
+    assert rt.popup_owner_view_capture_allowed(state, layer_pop)
+    rt.space.layer_maps[0].layers[0].mapped = false
+    assert !rt.popup_owner_view_capture_allowed(state, layer_pop)
+    rt.space.layer_maps[0].layers[0].mapped = true
+
+    let parentless_pop = rps_space_popup(905u64, 532u64, 0u64, vein.desktop.Rect.new(0i32, 0i32, 50i32, 50i32), true)
+    assert !rt.popup_owner_view_capture_allowed(state, parentless_pop)
+    let unknown_owner_pop = rps_space_popup(904u64, 533u64, 77777u64, vein.desktop.Rect.new(0i32, 0i32, 50i32, 50i32), true)
+    assert !rt.popup_owner_view_capture_allowed(state, unknown_owner_pop)
+    rps_destroy_runtime(move rt)
+    }
+}
+
+test "popup_owner_view_capture_allowed parent cycles and >16 depth terminate deterministically" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    let rt = rps_new_runtime()?
+    let state = new_test_state()
+    rps_add_xdg_surface(mut rt, 50u64, 500u64, 1u64, vein.desktop.Rect.new(0i32, 0i32, 800i32, 600i32))
+    let vid = add_placed_view(mut state, 500u64, "root.app", "Root", artery.state.views.Rect { x: 0, y: 0, width: 800, height: 600 }, false)
+    if state.views.find_index(vid) is .Some(vidx) {
+        state.views.items[vidx].capture_allowed = false
+    }
+
+    // Two-popup parent cycle (61 <-> 62) fails closed even when an xdg_surface record exists.
+    rps_add_xdg_popup_rec(mut rt, 61u64, 62u64, 961u64)
+    rps_add_xdg_popup_rec(mut rt, 62u64, 61u64, 962u64)
+    let cyc_pop = rps_space_popup(963u64, 613u64, 61u64, vein.desktop.Rect.new(0i32, 0i32, 10i32, 10i32), true)
+    assert !rt.popup_owner_view_capture_allowed(state, cyc_pop)
+
+    rps_add_xdg_surface(mut rt, 61u64, 611u64, 1u64, vein.desktop.Rect.new(0i32, 0i32, 100i32, 100i32))
+    let cvid = add_placed_view(mut state, 611u64, "cyc.app", "Cyc", artery.state.views.Rect { x: 0, y: 0, width: 100, height: 100 }, false)
+    if state.views.find_index(cvid) is .Some(vidx) {
+        state.views.items[vidx].capture_allowed = true
+    }
+    assert !rt.popup_owner_view_capture_allowed(state, cyc_pop)
+
+    // Chain of 20 nested popup parents: level i has xdg id 200+i and parent 200+i-1 (level 1 parent = root 50).
+    for i in 1u64..=20u64 {
+        let pid = 200u64 + i
+        let parent = if i == 1u64 { 50u64 } else { 200u64 + i - 1u64 }
+        rps_add_xdg_popup_rec(mut rt, pid, parent, 2000u64 + i)
+    }
+    // 10 hops from level 10 reaches root 50 within the 16-hop cap -> enforces root's capture_allowed=false.
+    let depth10_pop = rps_space_popup(2110u64, 9210u64, 210u64, vein.desktop.Rect.new(0i32, 0i32, 10i32, 10i32), true)
+    assert !rt.popup_owner_view_capture_allowed(state, depth10_pop)
+    if state.views.find_index(vid) is .Some(vidx) {
+        state.views.items[vidx].capture_allowed = true
+    }
+    assert rt.popup_owner_view_capture_allowed(state, depth10_pop)
+
+    // 18 hops exceeds the 16-hop cap: walk fails closed rather than resolving or looping forever.
+    let depth18_pop = rps_space_popup(2218u64, 9218u64, 218u64, vein.desktop.Rect.new(0i32, 0i32, 10i32, 10i32), true)
+    assert !rt.popup_owner_view_capture_allowed(state, depth18_pop)
+
+    // Self-loop parent record also fails closed deterministically.
+    rps_add_xdg_popup_rec(mut rt, 250u64, 250u64, 2250u64)
+    let self_pop = rps_space_popup(2251u64, 9251u64, 250u64, vein.desktop.Rect.new(0i32, 0i32, 10i32, 10i32), true)
+    assert !rt.popup_owner_view_capture_allowed(state, self_pop)
+    rps_destroy_runtime(move rt)
+    }
+}
+
+test "popup_screen_rect signed offsets, xdg geometry clamp, dmabuf fallback, and ancestor states" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    let rt = rps_new_runtime()?
+    let state = new_test_state()
+    // Root toplevel view at signed position (120, -40).
+    rps_add_xdg_surface(mut rt, 50u64, 500u64, 1u64, vein.desktop.Rect.new(0i32, 0i32, 800i32, 600i32))
+    let vid = add_placed_view(mut state, 500u64, "root.app", "Root", artery.state.views.Rect { x: 120, y: -40, width: 800, height: 600 }, false)
+    assert vid != 0u32
+
+    // Intermediate popup P1 at (-30, 25); child popup P2 relative (-15, -20).
+    rps_add_xdg_popup_rec(mut rt, 51u64, 50u64, 901u64)
+    let p1_space = rps_space_popup(901u64, 510u64, 50u64, vein.desktop.Rect.new(-30i32, 25i32, 300i32, 200i32), true)
+    rt.space.popups.add(move p1_space)
+
+    // P2 xdg surface geometry has negative x (-7, preserved as source offset) and positive y (9).
+    rps_add_xdg_surface(mut rt, 52u64, 520u64, 1u64, vein.desktop.Rect.new(-7i32, 9i32, 260i32, 180i32))
+    let p2_pop = rps_space_popup(902u64, 520u64, 51u64, vein.desktop.Rect.new(-15i32, -20i32, 100i32, 80i32), true)
+
+    if rt.popup_screen_rect(state, p2_pop) is .Some((sx, sy, gx, gy, w, h)) {
+        assert sx == 75
+        assert sy == -35
+        assert gx == -7
+        assert gy == 9
+        assert w == 100
+        assert h == 80
+    } else {
+        assert false
+    }
+
+    // Unmapped intermediate ancestor still contributes its configured offset and returns Some.
+    for i in 0..rt.space.popups.popups.len() {
+        if rt.space.popups.popups[i].id == 901u64 {
+            rt.space.popups.popups[i].mapped = false
+        }
+    }
+    if rt.popup_screen_rect(state, p2_pop) is .Some((sx, sy, _, _, _, _)) {
+        assert sx == 75
+        assert sy == -35
+    } else {
+        assert false
+    }
+
+    // Root view minimized / hidden / unmapped fails closed with None.
+    if state.views.find_index(vid) is .Some(vidx) {
+        state.views.items[vidx].minimized = true
+        assert rt.popup_screen_rect(state, p2_pop) is .None
+        state.views.items[vidx].minimized = false
+        state.views.items[vidx].visible = false
+        assert rt.popup_screen_rect(state, p2_pop) is .None
+        state.views.items[vidx].visible = true
+        state.views.items[vidx].mapped = false
+        assert rt.popup_screen_rect(state, p2_pop) is .None
+        state.views.items[vidx].mapped = true
+    } else {
+        assert false
+    }
+
+    // Non-positive popup geometry dims fall back to dmabuf buffer dims when xdg geometry is 0.
+    rt.dmabuf_surface_dims.insert(530u64, (640u32, 360u32))
+    let dmabuf_pop = rps_space_popup(905u64, 530u64, 50u64, vein.desktop.Rect.new(5i32, 6i32, 0i32, 0i32), true)
+    if rt.popup_screen_rect(state, dmabuf_pop) is .Some((sx, sy, gx, gy, w, h)) {
+        assert sx == 125
+        assert sy == -34
+        assert gx == 0
+        assert gy == 0
+        assert w == 640
+        assert h == 360
+    } else {
+        assert false
+    }
+
+    // Non-positive popup dims fall back to positive xdg_surface geometry width/height; negative origin preserved.
+    rps_add_xdg_surface(mut rt, 53u64, 531u64, 1u64, vein.desktop.Rect.new(12i32, -4i32, 320i32, 240i32))
+    let xdg_dim_pop = rps_space_popup(906u64, 531u64, 50u64, vein.desktop.Rect.new(0i32, 0i32, -1i32, 0i32), true)
+    if rt.popup_screen_rect(state, xdg_dim_pop) is .Some((sx, sy, gx, gy, w, h)) {
+        assert sx == 120
+        assert sy == -40
+        assert gx == 12
+        assert gy == -4
+        assert w == 320
+        assert h == 240
+    } else {
+        assert false
+    }
+    rps_destroy_runtime(move rt)
+    }
+}
+
+test "popup_screen_rect resolves mapped layer-surface owner offsets" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    let rt = rps_new_runtime()?
+    let state = new_test_state()
+    rps_add_xdg_surface(mut rt, 70u64, 700u64, 1u64, vein.desktop.Rect.new(0i32, 0i32, 1280i32, 40i32))
+    let lm = vein.desktop.LayerMap.new(1u64)
+    let ls = vein.desktop.LayerSurface.new(701u64, 700u64, 1u64, .Top, "bar")
+    ls.mapped = true
+    ls.configured_rect = vein.desktop.Rect.new(640i32, 10i32, 1280i32, 40i32)
+    lm.layers.push(move ls)
+    rt.space.layer_maps.push(move lm)
+
+    let pop = rps_space_popup(970u64, 710u64, 70u64, vein.desktop.Rect.new(-10i32, 8i32, 200i32, 120i32), true)
+    if rt.popup_screen_rect(state, pop) is .Some((sx, sy, _, _, w, h)) {
+        assert sx == 630
+        assert sy == 18
+        assert w == 200
+        assert h == 120
+    } else {
+        assert false
+    }
+
+    // Unmapped layer surface is not a placement anchor; offsets fall back to popup relative origin.
+    let lmi = rt.space.layer_maps.len() - 1u64
+    rt.space.layer_maps[lmi].layers[0].mapped = false
+    if rt.popup_screen_rect(state, pop) is .Some((sx, sy, _, _, _, _)) {
+        assert sx == -10
+        assert sy == 8
+    } else {
+        assert false
+    }
+    rps_destroy_runtime(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Syncobj disconnect cleanup via public Wayland event pump
+// ---------------------------------------------------------------------------
+
+test "syncobj client disconnect drops dead timelines and eventfds while preserving live client blockers" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.render.VeinRenderSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+    } {
+        let rt = rps_new_runtime()?
+        let _ = artery.runtime.register_globals(rt.display, false, false, false)
+        let state = new_test_state()
+
+        // Two distinct Wayland clients over real socketpairs.
+        let fds_a: [i32; 2] = [-1i32, -1i32]
+        let fds_b: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_a) == 0i32
+        assert artery.sys.ArterySys.socketpair(mut fds_b) == 0i32
+        let cid_a = rt.display.create_client_fd(fds_a[0], 0u32)
+        let cid_b = rt.display.create_client_fd(fds_b[0], 0u32)
+        assert cid_a != 0u64 && cid_b != 0u64 && cid_a != cid_b
+        let cfd_a = fds_a[1]
+        let cfd_b = fds_b[1]
+
+        let surf_a: u64 = 7101u64
+        let surf_b: u64 = 7102u64
+        rt.compositor.surfaces.insert(surf_a, move vein.compositor.SurfaceState.new(surf_a, cid_a))
+        rt.compositor.surfaces.insert(surf_b, move vein.compositor.SurfaceState.new(surf_b, cid_b))
+
+        // Timelines (tl_id, owner_client_id, handle, flag): tl_a1/tl_a2 belong to A, tl_b to B.
+        let tl_a1: u64 = 91001u64
+        let tl_a2: u64 = 91002u64
+        let tl_b: u64 = 92001u64
+        rt.syncobj_timelines.push((tl_a1, cid_a, 0u32, false))
+        rt.syncobj_timelines.push((tl_b, cid_b, 0u32, false))
+        rt.syncobj_timelines.push((tl_a2, cid_a, 0u32, true))
+
+        // Acquire eventfds covering all cleanup rules.
+        let efd_dead_tl_live_surf = vein.loop.VeinLoopSys.waker_create()
+        let efd_live = vein.loop.VeinLoopSys.waker_create()
+        let efd_orphan = vein.loop.VeinLoopSys.waker_create()
+        let efd_dead_surf = vein.loop.VeinLoopSys.waker_create()
+        assert efd_dead_tl_live_surf >= 0i32 && efd_live >= 0i32 && efd_orphan >= 0i32 && efd_dead_surf >= 0i32
+
+        let tok1 = rt.event_loop.register_fd(efd_dead_tl_live_surf, vein.loop.MASK_IN) catch { _ => 0u64 }
+        let tok2 = rt.event_loop.register_fd(efd_live, vein.loop.MASK_IN) catch { _ => 0u64 }
+        let tok3 = rt.event_loop.register_fd(efd_orphan, vein.loop.MASK_IN) catch { _ => 0u64 }
+        let tok4 = rt.event_loop.register_fd(efd_dead_surf, vein.loop.MASK_IN) catch { _ => 0u64 }
+        assert tok1 != 0u64 && tok2 != 0u64 && tok3 != 0u64 && tok4 != 0u64
+
+        // (surf_id, tl_id, point, fd, token)
+        rt.syncobj_acquire_eventfds.push((surf_b, tl_a1, 1u64, efd_dead_tl_live_surf, tok1)) // live surf but dead client's timeline
+        rt.syncobj_acquire_eventfds.push((surf_b, tl_b, 1u64, efd_live, tok2))                  // live surf + live timeline -> survives
+        rt.syncobj_acquire_eventfds.push((424242u64, tl_b, 1u64, efd_orphan, tok3))              // unknown surface (scid == 0)
+        rt.syncobj_acquire_eventfds.push((surf_a, tl_a2, 1u64, efd_dead_surf, tok4))             // dead client's surface
+
+        // Pending acquires, active releases, retired releases, and pending flip releases.
+        rt.surface_pending_acquire.push((surf_b, tl_a1, 1u64))
+        rt.surface_pending_acquire.push((surf_b, tl_b, 2u64))
+        rt.surface_pending_acquire.push((surf_a, tl_b, 3u64))
+        rt.surface_pending_acquire.push((424242u64, tl_b, 4u64))
+
+        rt.surface_active_release.push((surf_b, tl_a1, 10u64))
+        rt.surface_active_release.push((surf_b, tl_b, 20u64))
+        rt.surface_active_release.push((surf_a, tl_b, 30u64))
+
+        rt.retired_syncobj_releases.push((surf_b, tl_a2, 11u64))
+        rt.retired_syncobj_releases.push((surf_b, tl_b, 21u64))
+        rt.retired_syncobj_releases.push((surf_a, tl_b, 31u64))
+
+        // pending_flip_releases: (crtc_id, surf_id, tl_id, point)
+        rt.pending_flip_releases.push((411u32, surf_b, tl_a1, 50u64))
+        rt.pending_flip_releases.push((411u32, surf_b, tl_b, 51u64))
+        rt.pending_flip_releases.push((411u32, surf_a, tl_b, 52u64))
+
+        // Abruptly disconnect client A by closing its socket end and pumping server events.
+        let _ = artery.sys.ArterySys.fd_close(cfd_a)
+        for tick in 0u64..8u64 {
+            rt.dispatch_wayland_events(mut state, 20_000_000_000u64 + tick * 10_000_000u64)
+        }
+
+        // Only live client B timeline remains.
+        assert rt.syncobj_timelines.len() == 1u64
+        assert rt.syncobj_timelines[0].0 == tl_b
+        assert rt.syncobj_timelines[0].1 == cid_b
+
+        // Only efd_live remains open and registered; all three dead eventfds are closed.
+        assert rt.syncobj_acquire_eventfds.len() == 1u64
+        assert rt.syncobj_acquire_eventfds[0].0 == surf_b
+        assert rt.syncobj_acquire_eventfds[0].1 == tl_b
+        assert rt.syncobj_acquire_eventfds[0].3 == efd_live
+        assert artery.sys.ArterySys.fd_close(efd_dead_tl_live_surf) < 0i32
+        assert artery.sys.ArterySys.fd_close(efd_orphan) < 0i32
+        assert artery.sys.ArterySys.fd_close(efd_dead_surf) < 0i32
+
+        // Live client blocker (surf_b, tl_b, 2) was not dropped or stalled by A's disconnect.
+        assert rt.surface_pending_acquire.len() == 1u64
+        assert rt.surface_pending_acquire[0].0 == surf_b
+        assert rt.surface_pending_acquire[0].1 == tl_b
+        assert rt.surface_pending_acquire[0].2 == 2u64
+
+        assert rt.surface_active_release.len() == 1u64
+        assert rt.surface_active_release[0].1 == tl_b
+        assert rt.retired_syncobj_releases.len() == 1u64
+        assert rt.retired_syncobj_releases[0].1 == tl_b
+
+        assert rt.pending_flip_releases.len() == 1u64
+        assert rt.pending_flip_releases[0].1 == surf_b
+        assert rt.pending_flip_releases[0].2 == tl_b
+        assert rt.pending_flip_releases[0].3 == 51u64
+
+        // Remaining live eventfd cleanup closes efd_live cleanly (no double close / leak).
+        rt.syncobj_remove_eventfds_for_surface(surf_b)
+        assert rt.syncobj_acquire_eventfds.is_empty()
+        assert artery.sys.ArterySys.fd_close(efd_live) < 0i32
+
+        let _ = artery.sys.ArterySys.fd_close(cfd_b)
+        rps_destroy_runtime(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Tearing eligibility policy (output_wants_tearing + flip fallback guard)
+// ---------------------------------------------------------------------------
+
+priv fn rps_push_tearing_output(mut rt: artery.runtime.ArteryRuntime) {
+    rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+        connector_id: 1u32, crtc_id: 1u32, mode_idx: 0u32,
+        x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 120000i32, name: "DP-1",
+    })
+}
+
+test "output_wants_tearing session lock, blank, shell overlay, overlay rect, and layer vetoes" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    let rt = rps_new_runtime()?
+    let state = new_test_state()
+    rps_push_tearing_output(mut rt)
+    // Latch fields start clean and are not engaged by policy queries alone.
+    assert !rt.drm_outputs[0].tearing_disabled
+    assert rt.drm_outputs[0].tearing_fail_strikes == 0u32
+    assert !rt.output_wants_tearing(state, 9u64)
+
+    let full = artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let vid = add_placed_view(mut state, 600u64, "game", "Doom", full, false)
+    if state.views.find_index(vid) is .Some(vidx) {
+        state.views.items[vidx].fullscreen = true
+    }
+    let st = vein.compositor.SurfaceState.new(600u64, 1u64)
+    st.current.tearing_control = .Async
+    rt.compositor.surfaces.insert(600u64, move st)
+    assert rt.output_wants_tearing(state, 0u64)
+
+    // Power/session lock and blanking vetoes.
+    state.lock_power.locked = true
+    assert !rt.output_wants_tearing(state, 0u64)
+    state.lock_power.locked = false
+    assert rt.output_wants_tearing(state, 0u64)
+
+    state.lock_power.outputs_blanked = true
+    assert !rt.output_wants_tearing(state, 0u64)
+    state.lock_power.outputs_blanked = false
+    assert rt.output_wants_tearing(state, 0u64)
+
+    rt.handlers.session_lock.locked = true
+    assert !rt.output_wants_tearing(state, 0u64)
+    rt.handlers.session_lock.locked = false
+    assert rt.output_wants_tearing(state, 0u64)
+
+    rt.shell_overlay_open = true
+    assert !rt.output_wants_tearing(state, 0u64)
+    rt.shell_overlay_open = false
+    assert rt.output_wants_tearing(state, 0u64)
+
+    // Shell overlay rects veto only when intersecting the output.
+    state.overlays.push(artery.state.render_frame.ShellOverlayRect { rect: artery.state.views.Rect { x: 10, y: 10, width: 200, height: 200 } })
+    assert !rt.output_wants_tearing(state, 0u64)
+    state.overlays = []
+    state.overlays.push(artery.state.render_frame.ShellOverlayRect { rect: artery.state.views.Rect { x: 2500, y: 0, width: 200, height: 200 } })
+    assert rt.output_wants_tearing(state, 0u64)
+    state.overlays = []
+
+    // Top and Overlay layer surfaces veto when mapped and intersecting; Bottom/Background do not.
+    let lm = vein.desktop.LayerMap.new(1u64)
+    let top_ls = vein.desktop.LayerSurface.new(10u64, 11u64, 1u64, .Top, "panel")
+    top_ls.mapped = true
+    top_ls.configured_rect = vein.desktop.Rect.new(0i32, 0i32, 1920i32, 40i32)
+    lm.layers.push(move top_ls)
+    rt.space.layer_maps.push(move lm)
+    assert !rt.output_wants_tearing(state, 0u64)
+
+    // Unmapped Top layer does not veto.
+    let lmi = rt.space.layer_maps.len() - 1u64
+    rt.space.layer_maps[lmi].layers[0].mapped = false
+    assert rt.output_wants_tearing(state, 0u64)
+
+    // Top layer outside output bounds does not veto.
+    rt.space.layer_maps[lmi].layers[0].mapped = true
+    rt.space.layer_maps[lmi].layers[0].configured_rect = vein.desktop.Rect.new(3000i32, 0i32, 200i32, 40i32)
+    assert rt.output_wants_tearing(state, 0u64)
+    rt.space.layer_maps = []
+
+    let lm_ov = vein.desktop.LayerMap.new(2u64)
+    let ov_ls = vein.desktop.LayerSurface.new(20u64, 21u64, 1u64, .Overlay, "osd")
+    ov_ls.mapped = true
+    ov_ls.configured_rect = vein.desktop.Rect.new(0i32, 0i32, 500i32, 500i32)
+    lm_ov.layers.push(move ov_ls)
+    let bot_ls = vein.desktop.LayerSurface.new(22u64, 23u64, 1u64, .Bottom, "wallpaper")
+    bot_ls.mapped = true
+    bot_ls.configured_rect = vein.desktop.Rect.new(0i32, 0i32, 1920i32, 1080i32)
+    lm_ov.layers.push(move bot_ls)
+    rt.space.layer_maps.push(move lm_ov)
+    assert !rt.output_wants_tearing(state, 0u64) // Overlay present
+
+    let lmi2 = rt.space.layer_maps.len() - 1u64
+    rt.space.layer_maps[lmi2].layers[0].mapped = false // unmap Overlay -> Bottom remains, allowed
+    assert rt.output_wants_tearing(state, 0u64)
+    rt.space.layer_maps = []
+    rps_destroy_runtime(move rt)
+    }
+}
+
+test "output_wants_tearing popup, overview, geometry, stacking, and tearing_control vetoes" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    let rt = rps_new_runtime()?
+    let state = new_test_state()
+    rps_push_tearing_output(mut rt)
+    let full = artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let vid = add_placed_view(mut state, 600u64, "game", "Doom", full, false)
+    if state.views.find_index(vid) is .Some(vidx) {
+        state.views.items[vidx].fullscreen = true
+    }
+    let st = vein.compositor.SurfaceState.new(600u64, 1u64)
+    st.current.tearing_control = .Async
+    rt.compositor.surfaces.insert(600u64, move st)
+    assert rt.output_wants_tearing(state, 0u64)
+
+    // Mapped popup overlapping the output vetoes tearing; unmapped or offscreen popups do not.
+    let pop = rps_space_popup(950u64, 951u64, 0u64, vein.desktop.Rect.new(50i32, 50i32, 300i32, 200i32), true)
+    rt.space.popups.add(move pop)
+    assert !rt.output_wants_tearing(state, 0u64)
+    for i in 0..rt.space.popups.popups.len() {
+        if rt.space.popups.popups[i].id == 950u64 {
+            rt.space.popups.popups[i].mapped = false
+        }
+    }
+    assert rt.output_wants_tearing(state, 0u64)
+    for i in 0..rt.space.popups.popups.len() {
+        if rt.space.popups.popups[i].id == 950u64 {
+            rt.space.popups.popups[i].mapped = true
+            rt.space.popups.popups[i].geometry = vein.desktop.Rect.new(3000i32, 0i32, 100i32, 100i32)
+        }
+    }
+    assert rt.output_wants_tearing(state, 0u64)
+    rt.space.popups.popups = []
+
+    // Overview-scaled view vetoes even when fullscreen.
+    if state.views.find_index(vid) is .Some(vidx) {
+        state.views.items[vidx].overview_scaled = true
+        assert !rt.output_wants_tearing(state, 0u64)
+        state.views.items[vidx].overview_scaled = false
+    }
+
+    // Non-fullscreen non-covering window is denied even with rule_tearing / Async.
+    if state.views.find_index(vid) is .Some(vidx) {
+        state.views.items[vidx].fullscreen = false
+        state.views.items[vidx].box_rect = artery.state.views.Rect { x: 0, y: 0, width: 800, height: 600 }
+        state.views.items[vidx].rule_tearing = true
+        assert !rt.output_wants_tearing(state, 0u64)
+        state.views.items[vidx].rule_tearing = false
+        assert !rt.output_wants_tearing(state, 0u64)
+        // Sole-covering non-fullscreen window is allowed when it requests tearing.
+        state.views.items[vidx].box_rect = full
+        state.views.items[vidx].rule_tearing = true
+        assert rt.output_wants_tearing(state, 0u64)
+        state.views.items[vidx].rule_tearing = false
+        assert rt.output_wants_tearing(state, 0u64)
+        state.views.items[vidx].fullscreen = true
+    }
+
+    // Offscreen, minimized, invisible, or unmapped higher-stacked windows are skipped.
+    let vid2 = add_placed_view(mut state, 601u64, "other", "Other", full, false)
+    if state.views.find_index(vid2) is .Some(vidx2) {
+        state.views.items[vidx2].box_rect = artery.state.views.Rect { x: 3000, y: 0, width: 1920, height: 1080 }
+        assert rt.output_wants_tearing(state, 0u64)
+        state.views.items[vidx2].box_rect = full
+        state.views.items[vidx2].minimized = true
+        assert rt.output_wants_tearing(state, 0u64)
+        state.views.items[vidx2].minimized = false
+        state.views.items[vidx2].visible = false
+        assert rt.output_wants_tearing(state, 0u64)
+        state.views.items[vidx2].visible = true
+        state.views.items[vidx2].mapped = false
+        assert rt.output_wants_tearing(state, 0u64)
+        // Visible non-covering topmost window immediately vetoes tearing (no fall-through).
+        state.views.items[vidx2].mapped = true
+        state.views.items[vidx2].fullscreen = false
+        state.views.items[vidx2].box_rect = artery.state.views.Rect { x: 100, y: 100, width: 400, height: 300 }
+        assert !rt.output_wants_tearing(state, 0u64)
+        // Fullscreen topmost Vsync window also vetoes lower Async window.
+        state.views.items[vidx2].box_rect = full
+        state.views.items[vidx2].fullscreen = true
+        let st2 = vein.compositor.SurfaceState.new(601u64, 1u64)
+        st2.current.tearing_control = .Vsync
+        rt.compositor.surfaces.insert(601u64, move st2)
+        assert !rt.output_wants_tearing(state, 0u64)
+    }
+
+    // rule_tearing overrides Vsync; Vsync alone denies; missing SurfaceState denies unless rule_tearing.
+    if state.views.find_index(vid2) is .Some(vidx2) {
+        state.views.items[vidx2].rule_tearing = true
+        assert rt.output_wants_tearing(state, 0u64)
+        state.views.items[vidx2].rule_tearing = false
+        assert !rt.output_wants_tearing(state, 0u64)
+    }
+    // Isolate surface 600 on stack_order to test its tearing_control policy directly.
+    state.stack_order = []
+    state.stack_order.push(vid)
+    if state.views.find_index(vid) is .Some(vidx) {
+        state.views.items[vidx].rule_tearing = false
+        state.views.items[vidx].fullscreen = true
+        state.views.items[vidx].box_rect = full
+    }
+    let st3 = vein.compositor.SurfaceState.new(600u64, 1u64)
+    st3.current.tearing_control = .Async
+    rt.compositor.surfaces.insert(600u64, move st3)
+    assert rt.output_wants_tearing(state, 0u64)
+    if rt.compositor.surfaces.get_view(600u64) is .Some(sv) {
+        assert sv.current.tearing_control == .Async
+    } else {
+        assert false
+    }
+    // Switch surface 600 to Vsync and toggle rule_tearing.
+    let st4 = vein.compositor.SurfaceState.new(600u64, 1u64)
+    st4.current.tearing_control = .Vsync
+    rt.compositor.surfaces.insert(600u64, move st4)
+    assert !rt.output_wants_tearing(state, 0u64)
+    if state.views.find_index(vid) is .Some(vidx) {
+        state.views.items[vidx].rule_tearing = true
+    }
+    assert rt.output_wants_tearing(state, 0u64)
+
+    // A view with no compositor SurfaceState only tears via rule_tearing.
+    let vid3 = add_placed_view(mut state, 602u64, "nosurf", "NoSurf", full, false)
+    if state.views.find_index(vid3) is .Some(vidx3) {
+        state.views.items[vidx3].fullscreen = true
+        state.views.items[vidx3].rule_tearing = false
+    }
+    assert !rt.output_wants_tearing(state, 0u64)
+    if state.views.find_index(vid3) is .Some(vidx3) {
+        state.views.items[vidx3].rule_tearing = true
+    }
+    assert rt.output_wants_tearing(state, 0u64)
+    rps_destroy_runtime(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Subsurface root resolution and HDR propagation
+// ---------------------------------------------------------------------------
+
+test "surface_root resolves multi-level parents and terminates on self-loops cycles and deep chains" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    let rt = rps_new_runtime()?
+    assert rt.compositor.subcompositor.add_subsurface(10001u64, 101u64, 100u64)
+    assert rt.compositor.subcompositor.add_subsurface(10002u64, 102u64, 101u64)
+    assert rt.compositor.subcompositor.add_subsurface(10003u64, 103u64, 102u64)
+
+    assert rt.surface_root(103u64) == 100u64
+    assert rt.surface_root(102u64) == 100u64
+    assert rt.surface_root(101u64) == 100u64
+    assert rt.surface_root(100u64) == 100u64
+    assert rt.surface_root(999u64) == 999u64
+    assert rt.surface_root(0u64) == 0u64
+
+    // Self-loop parent_id == surface_id terminates immediately at the node itself.
+    rt.compositor.subcompositor.nodes.insert(201u64, vein.compositor.SubsurfaceNode.new(10201u64, 201u64, 201u64))
+    assert rt.surface_root(201u64) == 201u64
+
+    // Two-node cycle (202 <-> 203) terminates at the 16-step depth cap.
+    rt.compositor.subcompositor.nodes.insert(202u64, vein.compositor.SubsurfaceNode.new(10202u64, 202u64, 203u64))
+    rt.compositor.subcompositor.nodes.insert(203u64, vein.compositor.SubsurfaceNode.new(10203u64, 203u64, 202u64))
+    assert rt.surface_root(202u64) == 202u64
+    assert rt.surface_root(203u64) == 203u64
+
+    // Chain of 20 links below root 300: node 300+k has parent 300+k-1 (301 -> 300).
+    for k in 1u64..=20u64 {
+        rt.compositor.subcompositor.nodes.insert(300u64 + k, vein.compositor.SubsurfaceNode.new(10300u64 + k, 300u64 + k, 300u64 + k - 1u64))
+    }
+    assert rt.surface_root(310u64) == 300u64
+    // 20-hop chain exceeds 16 steps: stops after 16 hops at 320 - 16 = 304.
+    assert rt.surface_root(320u64) == 304u64
+    rps_destroy_runtime(move rt)
+    }
+}
+
+test "surface_tree_is_hdr propagates nested child HDR, prunes depth > 16, and survives cycles" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    let rt = rps_new_runtime()?
+    assert rt.compositor.subcompositor.add_subsurface(20001u64, 101u64, 100u64)
+    assert rt.compositor.subcompositor.add_subsurface(20002u64, 102u64, 101u64)
+    assert rt.compositor.subcompositor.add_subsurface(20003u64, 103u64, 102u64)
+    assert rt.compositor.subcompositor.add_subsurface(20004u64, 105u64, 100u64)
+    assert rt.compositor.subcompositor.add_subsurface(20005u64, 106u64, 105u64)
+
+    assert !rt.surface_tree_is_hdr(0u64)
+    assert !rt.surface_tree_is_hdr(100u64)
+
+    // HDR declared on grandchild 103 via parametric ST.2084 PQ propagates up the ancestor chain only.
+    rps_set_surface_desc(mut rt, 103u64, .Parametric, vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ, true)
+    assert rt.surface_tree_is_hdr(103u64)
+    assert rt.surface_tree_is_hdr(102u64)
+    assert rt.surface_tree_is_hdr(101u64)
+    assert rt.surface_tree_is_hdr(100u64)
+    assert !rt.surface_tree_is_hdr(105u64)
+    assert !rt.surface_tree_is_hdr(106u64)
+
+    // SDR transfer function and unready descriptions do not count as HDR.
+    rps_set_surface_desc(mut rt, 103u64, .Parametric, vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB, true)
+    assert !rt.surface_tree_is_hdr(100u64)
+    rps_set_surface_desc(mut rt, 103u64, .Parametric, vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ, false)
+    assert !rt.surface_tree_is_hdr(100u64)
+    // Windows BT.2100 description kind is intrinsically HDR when ready.
+    rps_set_surface_desc(mut rt, 106u64, .WindowsBt2100, vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB, true)
+    assert rt.surface_tree_is_hdr(100u64)
+    assert rt.surface_tree_is_hdr(105u64)
+    rps_clear_surface_desc(mut rt, 106u64)
+    rps_clear_surface_desc(mut rt, 103u64)
+    assert !rt.surface_tree_is_hdr(100u64)
+
+    // Depth boundary: depth 16 is included, depth 17 is pruned.
+    assert rt.compositor.subcompositor.add_subsurface(30001u64, 401u64, 400u64)
+    for d in 2u64..=18u64 {
+        assert rt.compositor.subcompositor.add_subsurface(30000u64 + d, 400u64 + d, 400u64 + d - 1u64)
+    }
+    rps_set_surface_desc(mut rt, 416u64, .WindowsBt2100, 0u32, true)
+    assert rt.surface_tree_is_hdr(400u64)
+    rps_clear_surface_desc(mut rt, 416u64)
+    rps_set_surface_desc(mut rt, 417u64, .WindowsBt2100, 0u32, true)
+    assert !rt.surface_tree_is_hdr(400u64)
+
+    // Cyclic children_of links terminate via the depth guard instead of overflowing the stack.
+    rt.compositor.subcompositor.children_of.insert(501u64, [502u64])
+    rt.compositor.subcompositor.children_of.insert(502u64, [501u64])
+    assert !rt.surface_tree_is_hdr(501u64)
+    // Self-loop in children_of with HDR on self returns true via self check before recursing.
+    rps_set_surface_desc(mut rt, 503u64, .WindowsBt2100, 0u32, true)
+    rt.compositor.subcompositor.children_of.insert(503u64, [503u64])
+    assert rt.surface_tree_is_hdr(503u64)
+    rps_destroy_runtime(move rt)
+    }
+}
+
+test "sync_view_hdr_for_surface updates view HDR and auto_hdr_pending only on transitions" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    let rt = rps_new_runtime()?
+    let state = new_test_state()
+    assert rt.compositor.subcompositor.add_subsurface(40001u64, 1101u64, 1100u64)
+    assert rt.compositor.subcompositor.add_subsurface(40002u64, 1102u64, 1101u64)
+
+    let vid = add_placed_view(mut state, 1100u64, "hdr.app", "HDR Game", artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }, false)
+    let vidx = match state.views.find_index(vid) {
+        .Some(i) => i,
+        .None => 0u64,
+    }
+    if state.views.find_index(vid) is .None {
+        assert false
+    }
+
+    // No HDR anywhere: sync leaves flags untouched and sets no pending transition.
+    assert !state.views.items[vidx].is_hdr_content
+    assert !state.auto_hdr_pending
+    rt.sync_view_hdr_for_surface(mut state, 1102u64)
+    assert !state.views.items[vidx].is_hdr_content
+    assert !state.auto_hdr_pending
+
+    // HDR on deep grandchild 1102 resolved via child 1101 (multi-level root resolution).
+    rps_set_surface_desc(mut rt, 1102u64, .WindowsBt2100, 0u32, true)
+    rt.sync_view_hdr_for_surface(mut state, 1101u64)
+    assert state.views.items[vidx].is_hdr_content
+    assert state.auto_hdr_pending
+
+    // Unchanged tree HDR state does NOT re-arm auto_hdr_pending on repeated syncs.
+    state.auto_hdr_pending = false
+    rt.sync_view_hdr_for_surface(mut state, 1102u64)
+    assert state.views.items[vidx].is_hdr_content
+    assert !state.auto_hdr_pending
+
+    // Re-applying the same HDR state keeps it clean too.
+    rt.sync_view_hdr_for_surface(mut state, 1100u64)
+    assert state.views.items[vidx].is_hdr_content
+    assert !state.auto_hdr_pending
+
+    // Removing the only HDR child transitions view back to SDR and arms auto_hdr_pending once.
+    rps_clear_surface_desc(mut rt, 1102u64)
+    rt.sync_view_hdr_for_surface(mut state, 1102u64)
+    assert !state.views.items[vidx].is_hdr_content
+    assert state.auto_hdr_pending
+    state.auto_hdr_pending = false
+    rt.sync_view_hdr_for_surface(mut state, 1100u64)
+    assert !state.views.items[vidx].is_hdr_content
+    assert !state.auto_hdr_pending
+
+    // surf_id == 0 (no root) is a safe no-op and never sets auto_hdr_pending.
+    rt.sync_view_hdr_for_surface(mut state, 0u64)
+    assert !state.auto_hdr_pending
+    rps_destroy_runtime(move rt)
+    }
+}

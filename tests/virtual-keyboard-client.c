@@ -37,6 +37,7 @@
  */
 #define _GNU_SOURCE
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -111,11 +112,22 @@ static int make_keymap_fd(const char *data, size_t len)
 		return -1;
 	}
 	if (data != NULL && len > 0) {
-		ssize_t written = write(fd, data, len);
-		if (written != (ssize_t)len) {
-			perror("write");
-			close(fd);
-			return -1;
+		size_t off = 0;
+		while (off < len) {
+			ssize_t written = write(fd, data + off, len - off);
+			if (written < 0) {
+				if (errno == EINTR)
+					continue;
+				perror("write");
+				close(fd);
+				return -1;
+			}
+			if (written == 0) {
+				fprintf(stderr, "write: wrote nothing\n");
+				close(fd);
+				return -1;
+			}
+			off += (size_t)written;
 		}
 	}
 	return fd;
@@ -195,8 +207,14 @@ static int replace_accepted_keymap(struct wl_display *display,
 		close(fd);
 		send_key(keyboard, keycode);
 		char what[64];
-		snprintf(what, sizeof what, "hostile %s after accepted keymap",
-			hostile->name);
+		int n = snprintf(what, sizeof what,
+			"hostile %s after accepted keymap", hostile->name);
+		if (n < 0 || (size_t)n >= sizeof what) {
+			fprintf(stderr,
+				"snprintf truncated hostile keymap label\n");
+			zwp_virtual_keyboard_v1_destroy(keyboard);
+			return 1;
+		}
 		if (flush_and_roundtrip(display, what) != 0) {
 			zwp_virtual_keyboard_v1_destroy(keyboard);
 			return 1;
@@ -231,8 +249,14 @@ static int hostile_keymap_first(struct wl_display *display,
 			KEYMAP_FORMAT_XKB_V1, fd, hostile->declared_size);
 		close(fd);
 		char what[64];
-		snprintf(what, sizeof what, "hostile %s before any keymap",
-			hostile->name);
+		int n = snprintf(what, sizeof what,
+			"hostile %s before any keymap", hostile->name);
+		if (n < 0 || (size_t)n >= sizeof what) {
+			fprintf(stderr,
+				"snprintf truncated hostile keymap label\n");
+			zwp_virtual_keyboard_v1_destroy(keyboard);
+			return 1;
+		}
 		if (flush_and_roundtrip(display, what) != 0) {
 			zwp_virtual_keyboard_v1_destroy(keyboard);
 			return 1;

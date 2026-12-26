@@ -1,0 +1,102 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security regression tests for ScreencastPortal session ownership and shell-live input gating.
+namespace artery.tests
+
+test "remote desktop screencast create_session rejects cross-owner path overwrite without touching consents" {
+    let p = artery.services.ScreencastPortal.new(true)
+    p.frontend_owner = ":1.99"
+    assert p.create_session("/rd/a", "org.example.a", ":1.1", true) is .Ok(())
+    assert p.select_devices_for("/rd/a", artery.services.DEVICE_POINTER, ":1.1") is .Ok(())
+    assert p.request_start_for("/req/a", "/rd/a", "org.example.a", ":1.1") is .Ok(_)
+    assert p.pending_consents.len() == 1u64
+
+    // Stranger, empty owner, and unknown-name overwrite attempts all fail closed.
+    assert p.create_session("/rd/a", "evil", ":1.2", true) is .Err(_)
+    assert p.create_session("/rd/a", "evil", "", true) is .Err(_)
+    assert p.sessions.get_cloned("/rd/a") is .Some(s) && s.owner == ":1.1" && s.app_id == "org.example.a"
+    assert p.pending_consents.len() == 1u64
+
+    // Legitimate owner may re-create its own session; frontend may recreate on a user's behalf.
+    assert p.create_session("/rd/a", "org.example.a2", ":1.1", true) is .Ok(())
+    assert p.sessions.get_cloned("/rd/a") is .Some(s2) && s2.app_id == "org.example.a2"
+    assert p.create_session("/rd/a", "org.example.front", ":1.99", true) is .Ok(())
+    assert p.sessions.get_cloned("/rd/a") is .Some(s3) && s3.owner == ":1.99"
+}
+
+test "remote desktop screencast close_session removes empty-owner fail-open bypass" {
+    let p = artery.services.ScreencastPortal.new(true)
+    p.frontend_owner = ":1.99"
+    assert p.create_session("/rd/anon", "anon", "", true) is .Ok(())
+    assert p.close_session("/rd/anon", "") is .Err(_)
+    assert p.close_session("/rd/anon", ":1.2") is .Err(_)
+    assert p.close_session("/rd/anon", ":1.99") is .Ok(true)
+
+    assert p.create_session("/rd/owned", "app", ":1.1", true) is .Ok(())
+    assert p.close_session("/rd/owned", "") is .Err(_)
+    assert p.close_session("/rd/owned", ":1.2") is .Err(_)
+    assert p.close_session("/missing", ":1.2") is .Ok(false)
+    assert p.close_session("/rd/owned", ":1.1") is .Ok(true)
+}
+
+test "remote desktop screencast sender ownership checks gate all session mutators and EIS handoff" {
+    let p = artery.services.ScreencastPortal.new(true)
+    p.frontend_owner = ":1.99"
+    assert p.create_session("/rd/s", "org.example.s", ":1.10", true) is .Ok(())
+
+    for bad in ["", ":1.20"] {
+        assert !p.owns_session("/rd/s", bad)
+        assert p.select_sources_with_options_for(
+            "/rd/s", artery.services.SOURCE_MONITOR, artery.services.CURSOR_MODE_METADATA, 1u32, "tok", bad,
+        ) is .Err(_)
+        assert p.select_sources_for("/rd/s", artery.services.SOURCE_WINDOW, bad) is .Err(_)
+        assert !p.request_clipboard_for("/rd/s", bad)
+        assert p.select_devices_for("/rd/s", artery.services.DEVICE_KEYBOARD, bad) is .Err(_)
+        assert p.request_start_for("/req/evil", "/rd/s", "evil", bad) is .Err(_)
+        assert p.connect_to_eis_for("/rd/s", bad) is .Err(_)
+        assert !p.disconnect_eis_for("/rd/s", bad)
+    }
+
+    assert p.sessions.get_cloned("/rd/s") is .Some(u) && !u.sources_selected && !u.clipboard_requested && u.wanted_devices == 0u32
+    assert p.pending_consents.is_empty()
+
+    // Legitimate owner configures, requests start, and resolves consent.
+    assert p.select_sources_with_options_for(
+        "/rd/s", artery.services.SOURCE_MONITOR, artery.services.CURSOR_MODE_METADATA, 1u32, "tok", ":1.10",
+    ) is .Ok(())
+    assert p.select_devices_for("/rd/s", artery.services.DEVICE_KEYBOARD, ":1.10") is .Ok(())
+    assert p.request_clipboard_for("/rd/s", ":1.10")
+    assert p.request_start_for("/req/ok", "/rd/s", "org.example.s", ":1.10") is .Ok(_)
+    assert p.resolve_remote_consent("/req/ok", true, artery.services.ALL_DEVICES, true, 7u32) is .Ok(("/rd/s", artery.services.PORTAL_RESPONSE_SUCCESS, artery.services.DEVICE_KEYBOARD, true))
+    assert p.resolve_remote_consent("/req/missing", true, 0u32, false, 0u32) is .Err(_)
+}
+
+test "remote desktop screencast EIS ownership and notify shell_live gating" {
+    let p = artery.services.ScreencastPortal.new(true)
+    assert p.create_session("/rd/eis", "org.example.eis", ":1.30", true) is .Ok(())
+    assert p.select_devices_for("/rd/eis", artery.services.DEVICE_POINTER, ":1.30") is .Ok(())
+    assert p.request_start_for("/req/eis", "/rd/eis", "org.example.eis", ":1.30") is .Ok(_)
+    assert p.resolve_remote_consent("/req/eis", true, artery.services.ALL_DEVICES, false, 0u32) is .Ok(("/rd/eis", artery.services.PORTAL_RESPONSE_SUCCESS, artery.services.DEVICE_POINTER, false))
+
+    assert p.validate_notify_pointer_motion("/rd/eis", 1.0, 2.0) is .Ok(())
+
+    // Strangers and empty sender cannot connect or hijack EIS; owner connects once.
+    assert p.connect_to_eis_for("/rd/eis", "") is .Err(_)
+    assert p.connect_to_eis_for("/rd/eis", ":1.40") is .Err(_)
+    assert p.connect_to_eis_for("/rd/eis", ":1.30") is .Ok(artery.services.DEVICE_POINTER)
+    assert p.validate_notify_pointer_motion("/rd/eis", 1.0, 2.0) is .Ok(())
+
+    // Shell exits after Start: input injection halts immediately even while unlocked.
+    p.shell_live = false
+    assert p.validate_notify_pointer_motion("/rd/eis", 1.0, 2.0) is .Err(_)
+    assert p.validate_notify_pointer_button("/rd/eis", 272i32, 1u32) is .Err(_)
+    assert p.connect_to_eis_for("/rd/eis", ":1.30") is .Err(_)
+
+    // Stranger cannot disconnect owner's live EIS session; frontend can; owner can.
+    assert !p.disconnect_eis_for("/rd/eis", ":1.40")
+    assert !p.disconnect_eis_for("/rd/eis", "")
+    p.shell_live = true
+    assert p.validate_notify_pointer_motion("/rd/eis", 1.0, 2.0) is .Ok(())
+    assert !p.disconnect_eis_for("/rd/eis", ":1.40")
+    assert p.disconnect_eis_for("/rd/eis", ":1.30")
+    assert p.sessions.get_cloned("/rd/eis") is .Some(s) && !s.eis_connected
+}

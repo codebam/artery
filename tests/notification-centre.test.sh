@@ -18,12 +18,12 @@
 # already holding it — mako, dunst, or the compositor the user is sitting in
 # front of.
 #
-#   tests/notification-centre.test.sh target/debug/viewport \
-#     target/debug/examples/notification-sender
-set -u
+#   tests/notification-centre.test.sh build/artery \
+#     build/notification-sender
+set -uo pipefail
 
-viewport=${1:-target/debug/viewport}
-sender=${2:-target/debug/examples/notification-sender}
+viewport=${1:-build/artery}
+sender=${2:-build/notification-sender}
 for binary in "$viewport" "$sender"; do
 	if [ ! -x "$binary" ]; then
 		echo "missing $binary — build first" >&2
@@ -78,18 +78,23 @@ if [ "${VIEWPORT_NOTIFICATION_TEST_BUS:-}" != yes ]; then
 	exec dbus-run-session --config-file="$bus_config" -- "$0" "$viewport" "$sender"
 fi
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
+cleaned_up=0
 
 # By PID, and only the one this test started: pattern matching on "viewport"
 # has killed a live session more than once and this runs on the same machine
 # as one.
 cleanup() {
-	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
-	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
+	[ "$cleaned_up" = 1 ] && return 0
+	cleaned_up=1
+	if [ -n "$viewport_pid" ]; then
+		kill "$viewport_pid" 2>/dev/null
+		wait "$viewport_pid" 2>/dev/null
+	fi
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {
@@ -116,7 +121,7 @@ for _ in $(seq 1 100); do
 	sleep 0.1
 done
 
-socket=$(grep -o "control socket at .*" "$log" | tail -1 | cut -d' ' -f4-)
+socket=$(grep -o "control socket at .*" "$log" | tail -1 | cut -d' ' -f4- || true)
 if [ -z "$socket" ]; then
 	echo "the compositor did not name its control socket" >&2
 	tail -20 "$log" >&2
@@ -149,7 +154,7 @@ id_of() { echo "$1" | sed -n 's/.*uint32 \([0-9]\{1,\}\).*/\1/p'; }
 # also the one that prints the history.
 history_now() {
 	"$viewport" msg --socket "$socket" -t notification.list 2>/dev/null |
-		grep '"notification.history"' | tail -1
+		grep '"notification.history"' | tail -1 || true
 }
 
 first=$(notify "the first one" "a body")
@@ -197,7 +202,7 @@ check "one that was acted on leaves it" yes \
 "$sender" >"$workdir/replacement.out" 2>&1
 history=$(history_now)
 check "a replacement does not stack a second entry" 1 \
-	"$(echo "$history" | grep -o "counting" | wc -l)"
+	"$(echo "$history" | grep -o "counting" | wc -l || true)"
 check "and what is kept is the newer text" yes \
 	"$(echo "$history" | grep -q "10 of 10" && echo yes || echo no)"
 

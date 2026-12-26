@@ -225,8 +225,10 @@ function setFloating(id, floating, rect = null) {
     const rawHeight = Number.isFinite(rect?.height) && rect.height > 0
       ? rect.height
       : (Number.isFinite(view.naturalHeight) && view.naturalHeight > 0 ? view.naturalHeight : 480);
-    const width = Math.max(1, Math.min(rawWidth, area.width));
-    const height = Math.max(1, Math.min(rawHeight, area.height));
+    const minWidth = Math.max(1, view.minWidth || 1);
+    const minHeight = Math.max(1, view.minHeight || 1);
+    const width = Math.min(area.width, Math.max(rawWidth, minWidth));
+    const height = Math.min(area.height, Math.max(rawHeight, minHeight));
 
     view.floating = {
       workspace,
@@ -266,6 +268,7 @@ function toggleFloating(id) {
  * ignore the drag entirely, which is what happened before. */
 function moveByDelta(id, dx, dy) {
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+  if (isFullscreen(id) || isMaximized(id)) return;
   if (!floatingOf(id)) {
     const view = views.get(id);
     const workspace = workspaceOf(id);
@@ -335,8 +338,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   /* view.added is replayed on load and on view.query, so the same view
    * legitimately arrives more than once. */
   if (views.has(id)) return;
-  vpdbg('add-arrive', { id, app: app_id, floating, xwayland, parent,
-    w: width, h: height, replay: Boolean(replay) });
 
   /* The shell's active output decides, not the compositor's hint: focus may
    * have moved by keyboard since. The hint is only a fallback for the first
@@ -463,8 +464,8 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   /* And `decorate`: null hands the decision back to the global policy, so a
      rule that stopped matching takes its override with it. */
   send({ type: 'view.decorations', id, decorate: view.ruleDecorate });
-  const ruleOpacity = Number.isFinite(rule?.opacity) && rule.opacity >= 0
-    ? rule.opacity : 1;
+  const ruleOpacity = Number.isFinite(rule?.opacity)
+    ? Math.min(1, Math.max(0, rule.opacity)) : 1;
   view.ruleOpacity = ruleOpacity;
   send({ type: 'view.opacity_rule', id, opacity: ruleOpacity });
   view.ruleSignature = JSON.stringify(rule ?? null);
@@ -529,7 +530,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     fadeIn(id);
     focusIt();
     saveSession();
-    vpdbg('add', { id, path: 'rule-float-or-special', ws: target });
     return;
   }
 
@@ -549,7 +549,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     fadeIn(id);
     focusIt();
     saveSession();
-    vpdbg('add', { id, path: 'float-slot', ws: floatSlot.workspace });
     return;
   }
 
@@ -560,7 +559,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     relayoutAll();
     fadeIn(id);
     saveSession();
-    vpdbg('add', { id, path: 'claim-slot', ws: target });
     return;
   }
 
@@ -571,7 +569,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     relayoutAll();
     fadeIn(id);
     saveSession();
-    vpdbg('add', { id, path: 'swallow', ws: target });
     return;
   }
 
@@ -595,7 +592,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
     fadeIn(id);
     focusIt();
     saveSession();
-    vpdbg('add', { id, path: 'client-float', ws: target });
     return;
   }
 
@@ -604,7 +600,6 @@ function addView({ id, title, app_id, tag, output: outputName, min_width, min_he
   relayoutAll();
   fadeIn(id);
   saveSession();
-  vpdbg('add', { id, path: 'tiled', ws: target });
 }
 
 /* Existing windows keep manual state when a rule stops matching. A newly
@@ -623,8 +618,8 @@ function reapplyWindowRule(id) {
     view.ruleCapture = capture;
     send({ type: 'view.capture', id, capture });
   }
-  const opacity = Number.isFinite(rule?.opacity) && rule.opacity >= 0
-    ? rule.opacity : 1;
+  const opacity = Number.isFinite(rule?.opacity)
+    ? Math.min(1, Math.max(0, rule.opacity)) : 1;
   if (view.ruleOpacity !== opacity) {
     view.ruleOpacity = opacity;
     send({ type: 'view.opacity_rule', id, opacity });
@@ -853,7 +848,6 @@ function removeView(id) {
 
   const wasFocused = focusedId === id;
   const workspace = workspaceOf(id);
-  vpdbg('remove', { id, wasFocused, ws: workspace });
   /* Worked out while the tree still knows where this window was. */
   let successor = wasFocused ? focusAfterClosing(id) : null;
   let restoredSwallow = false;
@@ -1030,9 +1024,17 @@ function toggleMaximized() {
 function setMinimized(id, minimized, notifyCompositor = true) {
   const view = views.get(id);
   if (!view || view.minimized === minimized) return;
+  const wasFocused = minimized === true && focusedId === id;
+  const successor = wasFocused ? focusAfterClosing(id) : null;
   view.minimized = minimized;
   if (notifyCompositor) {
     send({ type: 'view.minimized', id, minimized });
+  }
+  if (wasFocused) {
+    focusedId = successor;
+    if (successor !== null) {
+      send({ type: 'view.focus', id: successor });
+    }
   }
   relayoutAll();
 }
@@ -1074,11 +1076,11 @@ function applyGaps(gaps) {
   const style = document.documentElement.style;
   if (gaps.inner !== null && gaps.inner !== undefined) {
     const px = Number(gaps.inner);
-    if (Number.isFinite(px)) style.setProperty('--gap', px + 'px');
+    if (Number.isFinite(px)) style.setProperty('--gap', Math.max(0, px) + 'px');
   }
   if (gaps.outer !== null && gaps.outer !== undefined) {
     const px = Number(gaps.outer);
-    if (Number.isFinite(px)) style.setProperty('--gap-outer', px + 'px');
+    if (Number.isFinite(px)) style.setProperty('--gap-outer', Math.max(0, px) + 'px');
   }
   if (gaps.smart !== null && gaps.smart !== undefined) {
     gapsSmart = gaps.smart === true;
@@ -1169,6 +1171,9 @@ function borderFocusHue() {
 }
 
 function tickBorderDrift() {
+  if (typeof lockIsUp === 'function' && lockIsUp()) return;
+  if (typeof gameMode !== 'undefined' && gameMode === true) return;
+  if (typeof focusedId === 'undefined' || focusedId === null) return;
   const { h, s } = borderFocusHue();
   const t = (performance.now() - borderDriftStart) / 1000;
   const hue = (h + 60 * Math.sin(2 * Math.PI * t / 47)
@@ -1216,11 +1221,11 @@ function applyBorder(border) {
   const style = document.documentElement.style;
   if (border.radius !== null && border.radius !== undefined) {
     const px = Number(border.radius);
-    if (Number.isFinite(px)) style.setProperty('--window-radius', px + 'px');
+    if (Number.isFinite(px)) style.setProperty('--window-radius', Math.max(0, px) + 'px');
   }
   if (border.width !== null && border.width !== undefined) {
     const px = Number(border.width);
-    if (Number.isFinite(px)) style.setProperty('--window-border', px + 'px');
+    if (Number.isFinite(px)) style.setProperty('--window-border', Math.max(0, px) + 'px');
   }
   /* Smart radius, which is not a length and so is remembered rather than set
      on a property. Absent is off: it is its own setting and does not follow

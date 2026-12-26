@@ -1,0 +1,128 @@
+namespace vein
+
+test "backend wrapper config defaults" {
+    let input = backend.InputConfig.default()
+    assert input.tap_enabled
+    assert !input.tap_button_map_lmr
+    assert !input.natural_scroll
+    assert input.accel_speed == 0.0
+    assert input.accel_profile == 2i32
+    assert !input.left_handed
+    assert !input.middle_emulation
+    assert input.click_method == 2i32
+    assert input.scroll_method == 1i32
+    assert input.dwt_enabled
+    assert input.three_fg_drag == 0i32
+
+    let xkb = backend.XkbConfig.default()
+    assert xkb.rules == ""
+    assert xkb.model == ""
+    assert xkb.layout == "us"
+    assert xkb.variant == ""
+    assert xkb.options == ""
+
+    let mods = backend.ModifiersState.zero()
+    assert mods.depressed == 0u32
+    assert mods.latched == 0u32
+    assert mods.locked == 0u32
+    assert mods.group == 0u32
+}
+
+test "backend wrapper c_bytes_to_str handles empty, terminated, full, and invalid buffers" {
+    assert backend.c_bytes_to_str([]) == ""
+    assert backend.c_bytes_to_str([0u8]) == ""
+    assert backend.c_bytes_to_str([0u8, 65u8, 66u8]) == ""
+
+    // Stops at the first NUL even when trailing bytes are present.
+    assert backend.c_bytes_to_str([65u8, 66u8, 0u8, 67u8]) == "AB"
+    assert backend.c_bytes_to_str([65u8, 0u8, 0u8]) == "A"
+
+    // Full fixed buffers without a terminator decode all bytes.
+    assert backend.c_bytes_to_str([65u8; 32]) == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert backend.c_bytes_to_str([0x41u8, 0x42u8, 0x43u8, 0x44u8]) == "ABCD"
+
+    // Valid multi-byte UTF-8 survives; malformed sequences fall back to "".
+    assert backend.c_bytes_to_str([0xC3u8, 0xA9u8, 0u8]) == "é"
+    assert backend.c_bytes_to_str([0xFFu8, 0xFEu8, 0u8]) == ""
+    assert backend.c_bytes_to_str([0xC0u8, 0xAFu8, 0u8]) == ""
+    assert backend.c_bytes_to_str([0x80u8, 0x80u8]) == ""
+}
+
+test "backend wrapper xkb from_fd_safe rejects invalid descriptors and oversized claims" {
+    provide { backend.VeinBackendSys } {
+        // Rejected by the wrapper before touching the C shim.
+        assert backend.XkbState.from_fd_safe(-1i32, 1024u64) is .None
+        assert backend.XkbState.from_fd_safe(-100i32, backend.XKB_MAX_KEYMAP_SIZE) is .None
+        assert backend.XkbState.from_fd_safe(0i32, 0u64) is .None
+        assert backend.XkbState.from_fd_safe(3i32, 0u64) is .None
+        assert backend.XkbState.from_fd_safe(3i32, backend.XKB_MAX_KEYMAP_SIZE + 1u64) is .None
+        assert backend.XkbState.from_fd_safe(3i32, std.u64.MAX) is .None
+
+        // A stale fd is rejected safely by the shim rather than trusted.
+        assert backend.XkbState.from_fd_safe(4242i32, 4096u64) is .None
+    }
+}
+
+test "backend wrapper libinput calibration matrix length and non-finite error contracts" {
+    provide { backend.VeinBackendSys } {
+        // Handle 0 names no live libinput context: the wrapper length guard
+        // returns -EINVAL, and six-element matrices propagate the shim's -EINVAL.
+        let ctx = backend.LibInputContext { handle: 0u64 }
+
+        assert ctx.set_calibration_matrix(1u32, []) == -22i32
+        let too_short: [f32; 5] = [0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32]
+        assert ctx.set_calibration_matrix(1u32, too_short) == -22i32
+        let too_short_four: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+        assert ctx.set_calibration_matrix(1u32, too_short_four) == -22i32
+
+        let identity: [f32; 6] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+        assert ctx.set_calibration_matrix(1u32, identity) == -22i32
+
+        let nan = 0.0f32 / 0.0f32
+        let nan_matrix: [f32; 6] = [nan, 0.0f32, 0.0f32, 0.0f32, nan, 0.0f32]
+        assert ctx.set_calibration_matrix(1u32, nan_matrix) == -22i32
+
+        let inf = 1.0f32 / 0.0f32
+        let inf_matrix: [f32; 6] = [inf, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+        assert ctx.set_calibration_matrix(1u32, inf_matrix) == -22i32
+
+        let neg_inf_matrix: [f32; 6] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32 - inf, 0.0f32]
+        assert ctx.set_calibration_matrix(1u32, neg_inf_matrix) == -22i32
+    }
+}
+
+test "backend wrapper udev enumeration invariants and invalid monitor drain" {
+    provide { backend.VeinBackendSys } {
+        let drm = backend.enum_drm_cards()
+        assert drm.len() <= 32u64
+        for d in drm {
+            assert d.kind == .Drm
+            assert !d.devnode.is_empty()
+            assert d.devnode.starts_with("/dev/dri/")
+            assert !d.sysname.is_empty()
+            assert d.sysname.starts_with("card")
+            assert !d.syspath.is_empty()
+            assert d.syspath.starts_with("/sys/")
+        }
+
+        let inputs = backend.enum_input_devices()
+        assert inputs.len() <= 128u64
+        for d in inputs {
+            assert d.kind == .Input
+            assert !d.boot_vga
+            assert !d.devnode.is_empty()
+            assert d.devnode.starts_with("/dev/input/")
+            assert !d.sysname.is_empty()
+            assert d.sysname.starts_with("event")
+            assert !d.syspath.is_empty()
+            assert d.syspath.starts_with("/sys/")
+        }
+
+        // A stale monitor handle drains no events and reports no fd.
+        let mon = backend.UdevMonitor { handle: 0u64 }
+        assert mon.fd() == -1i32
+        assert mon.drain_events().len() == 0u64
+        assert mon.poll_events().len() == 0u64
+        mon.close()
+    }
+}

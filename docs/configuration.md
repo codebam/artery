@@ -46,8 +46,9 @@ Three tiers, because a settings UI cannot run on a display that is not working
 yet — and because a settings UI whose every change is forgotten at the next
 restart is not one either.
 
-**Bootstrap** — `~/.config/viewport/config.json` (or `--config PATH`), read
-before any web content loads. This tier must stay in the compositor. The shell is fetched
+**Bootstrap** — `~/.config/artery/config.json` primary, falling back to
+`~/.config/viewport/config.json` when the artery file does not yet exist (or
+`--config PATH`), read before any web content loads. This tier must stay in the compositor. The shell is fetched
 over the network; if it 404s, throws, or hangs, anything it owned dies with it.
 A keybinding defined here still works in that state, which is the difference
 between a broken desktop UI and a machine you cannot quit without switching to
@@ -78,7 +79,7 @@ a TTY.
   "cross_gpu": "native",    // or "portable", with two cards; see below
   "idle": { "lock_after": 600, "lock_delay": 10,
             "lock_command": "swaylock -f", "blank_after": 900 },
-  "lid": "lock",            // or "blank" / "suspend" / "ignore"; see below
+  "lid_action": "lock",     // or "blank" / "suspend" / "ignore"; see below
   "cursor": { "theme": "Bibata-Modern-Classic", "size": 24,
               "hide_after_ms": 3000 },   // see below; absent is never
   "magnify": { "step": 0.5, "max": 8.0 },  // the screen magnifier; see below
@@ -95,6 +96,22 @@ a TTY.
   }
 }
 ```
+
+The parsed bootstrap struct (`ConfigFile` in
+`apps/artery/config/config.blood`) stores these fields under flat snake_case
+names; where `parse_config_json` accepts both a flat key and a nested block,
+both are listed. The linked sections document their values in full.
+
+| Flat field (`ConfigFile`) | JSON spelling accepted by `parse_config_json` |
+| --- | --- |
+| `gaps_inner`, `gaps_outer`, `gaps_smart` | `gaps.inner`, `gaps.outer`, `gaps.smart` — see [Gaps](#gaps) |
+| `border_width`, `border_smart`, `corner_radius` | `border.width`, `border.smart`, `border.radius`; top-level `corner_radius` is also accepted — see [Window borders](#window-borders) |
+| `cursor_theme`, `cursor_size`, `cursor_hide_after_ms` | top-level `cursor_theme`, `cursor_size`, `cursor_hide_after_ms` or the nested `cursor.theme`, `cursor.size`, `cursor.hide_after_ms` fields (the nested block wins when both are present) — see [The pointer](#the-pointer) |
+| `duration_ms`, `spring_mass`, `spring_stiffness`, `spring_damping`, `fade_dim_ms`, `fade_popups_ms` | inside `motion`: `duration_ms` (alias `duration`), `spring_mass`, `spring_stiffness`, `spring_damping`, `fade_dim_ms`, `fade_popups_ms` — see [Motion](#motion) |
+| `lid_action` | top-level `lid_action` sets the hinge policy; runtime `config.lid` uses `--action` |
+| `bar_has_mpris` | derived bool: `parse_config_json` sets it when `bar_widgets` contains `"mpris"` (it is not a JSON key) — see [Bar widgets](#bar-widgets) |
+| `output_hdr`, `output_vrr` | per-output values from `outputs.<name>.hdr` and `outputs.<name>.vrr` (string or bool; `outputs.<name>.adaptive_sync` is accepted as a vrr fallback) — see [Outputs](#outputs) |
+| `xwayland_scale`, `xwayland_scale_auto` | top-level `xwayland_scale` or `xwayland.scale` (number or string; `"auto"` sets `xwayland_scale_auto`) — see [X11 applications on a HiDPI screen](#x11-applications-on-a-hidpi-screen) |
 
 `workspaces` is an optional object whose keys are positive workspace numbers.
 Each value accepts `output`, `layout`, `tiling_mode`, `gaps`, `persistent`,
@@ -242,11 +259,12 @@ the next restart, which is exactly what "let me try this" means — unless
 `config.save` is sent, which writes the effective value (including the whole
 `extensions` policy) into the overlay below. `docs/ipc.md`
 has the shape of each message; which keys still lack a setter is tracked in
-`docs/roadmap.md` — the aim is every setting, and the ones that do not have
+`../ROADMAP.md` — the aim is every setting, and the ones that do not have
 one yet are listed there by name.
 
-**Saved** — `~/.config/viewport/settings.json`, beside the bootstrap file and
-written only by `config.save`. It holds whatever the runtime tier was last
+**Saved** — `settings.json` beside the active bootstrap file
+(`~/.config/artery/settings.json`, or `~/.config/viewport/settings.json` when
+the legacy fallback is in use), written only by `config.save`. It holds whatever the runtime tier was last
 asked for, and it is applied *over* the bootstrap file at every start and every
 reload. This is what makes a change from the settings panel stick. The saved
 `extensions` block is the effective policy (`enabled`, `hot_reload`, `enable`,
@@ -307,7 +325,7 @@ place to configure what locking means; `blank` turns the outputs off until the
 next input, exactly as the idle timer does. `lock+blank` is both at once: the
 session locks and the outputs go off, and stay off until input wakes them to
 the lock screen — the idle lock's behaviour, asked for by hand, and the default
-`Mod4+Shift+b`. `lid` is what the laptop hinge
+`Mod4+Shift+b`. `lid_action` is what the laptop hinge
 does: `"lock"`, `"blank"`, `"suspend"` (via logind) or `"ignore"`. Absent is
 lock when `idle.lock_command` is set, otherwise blank. A desktop has no lid,
 so the setting never fires.
@@ -399,8 +417,9 @@ while `idle.lock_command` names an external locker.
 
 The password is checked with PAM, on a thread of its own so a slow or
 unreachable authentication stack cannot stall the desk. The service is
-`viewport` where `/etc/pam.d/viewport` exists and `login` otherwise, and
-`$VIEWPORT_PAM_SERVICE` overrides both; `login` is the fallback rather than the
+`viewport` where `/etc/pam.d/viewport` exists and `login` otherwise; the legacy
+`VIEWPORT_PAM_SERVICE` variable is no longer read, so it cannot override
+either. `login` is the fallback rather than the
 service's own name because an unknown service falls through to
 `/etc/pam.d/other`, which either denies everything or permits everything
 depending on how the machine was set up, and neither is a thing to leave to
@@ -724,8 +743,9 @@ and the compositor handles both itself. A button that *is* bound
 `Mod4+d` opens the built-in launcher: the shell draws it, and the compositor
 feeds it from the `.desktop` directories, filtering on what is typed and
 starting what is chosen with an activation token, so the window that appears
-opens focused. `menu` (or `VIEWPORT_MENU`) names an external menu instead —
-`wmenu-run`, `fuzzel`, whatever — and `Mod4+d` runs it when one is named.
+opens focused. `menu` names an external menu instead — `wmenu-run`, `fuzzel`,
+whatever — and `Mod4+d` runs it when one is named; the legacy `VIEWPORT_MENU`
+variable is no longer read.
 
 ## The pointer
 
@@ -1085,20 +1105,10 @@ whole desktop including this.
 [stylix](https://github.com/danth/stylix) themes a NixOS or home-manager
 session from one image, and this reads its two settings unchanged — the mode
 names here *are* `stylix.imageScalingMode`, which is why they are spelled that
-way. Point the compositor at them:
+way. Point the compositor at them in its generated bootstrap config file:
 
 ```nix
-# NixOS, wherever the compositor is launched from
-programs.viewport.extraArgs = [
-  "--wallpaper" "${config.stylix.image}"
-  "--wallpaper-mode" config.stylix.imageScalingMode
-];
-```
-
-or, if the config file is generated rather than the command line:
-
-```nix
-xdg.configFile."viewport/config.json".text = builtins.toJSON {
+xdg.configFile."artery/config.json".text = builtins.toJSON {
   wallpaper = "${config.stylix.image}";
   wallpaper_mode = config.stylix.imageScalingMode;
   # And the colours, which are the other half of a themed desktop.
@@ -1188,9 +1198,10 @@ Two other consequences worth knowing:
 and the cells have to land on a monitor: stretched across two, half the columns
 are on the other one and every line is cut down the middle by the gap between
 them. So each output gets a process of its own, sized to that output, plugged
-in and unplugged with it. Each is told which screen it is on through
-`VIEWPORT_OUTPUT`, which is how one setting can do something different per
-monitor:
+in and unplugged with it. The legacy `VIEWPORT_OUTPUT` variable is no longer
+set or read, so the command below cannot branch on which monitor it is on:
+`$VIEWPORT_OUTPUT` starts empty, and the example remains only as the old
+per-monitor form:
 
 ```jsonc
 {
@@ -1420,37 +1431,56 @@ Precedence is flags > config file > defaults.
 
 ```
 --drm                        take the screens and the seat: a session of its own, from a TTY
+--nested                     run nested under the active Wayland/X11 session
+--winit                      alias for --nested
 --headless                   no renderer and no window: everything but drawing, for tests
 --width N                    the headless output's width (default 1920)
 --height N                   and its height (default 1080)
 --config PATH                the config file, instead of the default one
+-c PATH                      alias for --config
 --layout NAME                a built-in or layout_extensions name, over the config
---renderer NAME              vulkan or gles, over $VIEWPORT_RENDERER
---pixel-format N             scanout bits per channel: 8, 10 or auto, over $VIEWPORT_PIXEL_FORMAT
---gpu PATH                   which card renders: part of a device path, over $VIEWPORT_GPU
+--renderer NAME              vulkan or gles, over the config file
+--pixel-format N             scanout bits per channel: 8, 10 or auto, over $VIEWPORT_PIXEL_FORMAT (checked first), then $ARTERY_PIXEL_FORMAT
+--gpu PATH                   which card renders: part of a device path, over the config file
 --cross-gpu MODE             with two cards, what clients may allocate: native or portable
 --shell-backend NAME         which engine draws the desktop; see docs/shell-backends.md
+--no-shell                   run without launching an out-of-process shell
 --url URL                    a page to run instead of the bundled desktop
 --url-span                   give that page every monitor, not just the first
 --watch-shell                reload the shell when its files change
 --watch-config               reload the configuration file when it changes
---background-terminal [CMD]  a terminal for a wallpaper, running CMD if one is given
+--background-terminal [CMD]  accepted for compatibility, currently a no-op
 --wallpaper PATH             a picture or video for the desktop background, over the config file
 --wallpaper-mode NAME        how it is fitted: fill, fit, stretch, center or tile
 --socket PATH                the control socket, instead of the one named after the display
 --exit-after SECS            stop after this long, in case stopping is what is broken
+--timeout SECS               first-frame timeout (seconds, accepted for compatibility)
+--debug                      enable debug logging
+--trace                      enable trace logging
+--version                    print version and exit
 -h, --help                   this
 ```
 
-That is the whole list — `OPTIONS` in `crates/viewport/src/main.rs` is both what
-`--help` prints and what an argument is checked against, so there is nowhere
-else for a flag to hide. There are no short forms other than `-h`, and an
-option that is not on this list is not an error: it is logged as `unknown
-option …; it has been ignored` and the compositor carries on. `--url` has no
-default of its own — with nothing given, the shell is the bundled desktop,
-loaded from a `file://` URL beside the binary.
+That is the whole list — `OPTIONS` in `apps/artery/main.blood:13-42` is both
+what `--help` prints and what an argument is checked against, so there is
+nowhere else for a flag to hide. The only short forms are `-c` (alias for
+`--config`) and `-h` (alias for `--help`). An option that is not in `OPTIONS`
+is rejected with `unknown option: ...` and exit status 1; the trailing
+`_ => {}` arm in `parse_launch_options` (`main.blood:199`) is a silent no-op
+for a recognized option with no dedicated arm, and logs nothing.
+`--background-terminal` parses its optional command but is currently a no-op
+(`main.blood:197`). `--url` has no default of its own — with nothing given,
+the shell is the bundled desktop, loaded from a `file://` URL beside the
+binary.
 
-`viewport msg` takes its own options; `viewport msg --help` lists every message
+The legacy `VIEWPORT_RENDERER`, `VIEWPORT_GPU`, `VIEWPORT_CROSS_GPU`,
+`VIEWPORT_WATCH_SHELL`, `VIEWPORT_WATCH_CONFIG`, `VIEWPORT_MENU`,
+`VIEWPORT_PAM_SERVICE` and `VIEWPORT_OUTPUT` variables are not read by this
+binary; use the flags and config keys above. `VIEWPORT_ALLOW_REMOTE_SHELL` is
+still active. `VIEWPORT_PIXEL_FORMAT` remains active and is checked before
+`ARTERY_PIXEL_FORMAT`, then the config file's `pixel_format`.
+
+`artery msg` takes its own options; `artery msg --help` lists every message
 and its fields, and [IPC](ipc.md) is what they do.
 
 ## Screen sharing and remote control
@@ -2211,11 +2241,12 @@ compositor — which would take the windows with it, and on DRM the screen.
 the page now, bypassing the engine's cache. Always available, nothing to turn
 on.
 
-**The watch.** `--watch-shell`, or `VIEWPORT_WATCH_SHELL=1`, watches the
+**The watch.** `--watch-shell` watches the
 directory the page was loaded from and reloads when a file in it changes, so
-saving *is* the reload. `--watch-config`, or `VIEWPORT_WATCH_CONFIG=1` (or
-running with `--watch-shell`), watches the active configuration file and
-reloads its settings on save. Off by default: a reload throws the shell's state away,
+saving *is* the reload; the legacy `VIEWPORT_WATCH_SHELL` variable is not read.
+`--watch-config` (or running with `--watch-shell`) watches the active
+configuration file and reloads its settings on save; the legacy
+`VIEWPORT_WATCH_CONFIG` variable is not read. Off by default: a reload throws the shell's state away,
 and an installed desktop's files do not change under it.
 
 What is watched is the directory holding the `file://` URL that was loaded —
@@ -2275,7 +2306,7 @@ contents, theming — is pure shell state and never reaches the compositor.
 On NixOS the flake's module renders all of this for you:
 
 ```nix
-programs.viewport = {
+programs.artery = {
   enable = true;
   url = "http://localhost:3000";
   terminal = "${pkgs.ghostty}/bin/ghostty";
@@ -2292,7 +2323,7 @@ and nothing else.
 Two options change what the module renders rather than what it writes:
 
 ```nix
-programs.viewport = {
+programs.artery = {
   enable = true;
   userConfig = true;
   chromiumBinary = "${pkgs.google-chrome}/bin/google-chrome-stable";
@@ -2300,7 +2331,8 @@ programs.viewport = {
 ```
 
 `userConfig` starts the session without `--config`, leaving the bootstrap tier
-to the user's own `~/.config/viewport/config.json` — the mode for a config
+to the user's own `~/.config/artery/config.json` (or the legacy fallback
+`~/.config/viewport/config.json`) — the mode for a config
 written elsewhere, a home-manager `xdg.configFile` say. `--config` names the
 one bootstrap file the compositor reads, so a generated one shadows the user's
 rather than merging with it; with `userConfig` the options above are not
@@ -2693,26 +2725,22 @@ Anything else is refused.
 
 ```jsonc
 "layer_rules": [
-  { "match": { "namespace": "panel" }, "opacity": 0.94, "blur": true },
-  { "match": { "namespace": { "equals": "private-panel" } },
-    "capture": false },
-  { "match": { "namespace": { "regex": "^(menu|wofi)$", "flags": "i" } },
-    "z_index": 10 }
+  { "namespace_pattern": "^panel$", "blur": true },
+  { "namespace_pattern": "private-", "blur": false, "ignore_alpha": 0.25 }
 ]
 ```
 
 These rules match the namespace a `wlr-layer-shell` client supplies when it
-creates a surface. The matcher has the same forms as a rich window rule: a
-string is short for case-insensitive `contains`; an object names exactly one of
-`contains`, case-insensitive `equals`, or `regex`, with optional regex `flags`.
-Layer regexes use Rust [`regex`](https://docs.rs/regex) syntax, not JavaScript:
-look-around and backreferences are unavailable, and the supported flags are
-`i` (case-insensitive), `m` (multi-line), `s` (dot matches newline), and `y`
-(anchored at the start). Malformed regexes, unsupported flags, unknown rule
-fields, ambiguous matcher objects and rules with no namespace are configuration
-errors rather than silently unmatched privacy rules. At most 256 rules and 64
-KiB of matcher text are accepted, with 1 KiB per matcher and bounded compiled
-regex size, so a watched configuration cannot monopolise the compositor thread.
+creates a surface. Patterns are plain strings, not regular expressions:
+`pattern_matches` in `apps/artery/config/rules.blood:39-57` treats `*` or an
+empty pattern as matching everything, `^...$` as an exact match, `^...` as a
+prefix match, `...$` as a suffix match, and any other pattern as a
+case-sensitive substring match (`.contains()`). There is no regex syntax or
+flag handling; a pattern that resembles a regex is matched literally. At most
+512 rules are accepted (`MAX_RULES = 512` in `rules.blood:5`).
+`cfg.layer_rules` is declared at `apps/artery/config/config.blood:124`, but
+`parse_config_json` does not yet populate it, so a `layer_rules` key in the
+bootstrap config file is currently ignored.
 
 Every matching rule composes in file order. A rule replaces only the fields it
 explicitly names, and a later match wins for a field named by both. This differs
@@ -3272,8 +3300,10 @@ How many bits per colour channel the buffers that reach the screen carry.
 "pixel_format": "10"
 ```
 
-`--pixel-format 10` and `VIEWPORT_PIXEL_FORMAT=10` say the same thing; the flag
-wins over the variable, and the variable over the file. `8`, `10` and `auto`
+`--pixel-format 10`, `VIEWPORT_PIXEL_FORMAT=10` and `ARTERY_PIXEL_FORMAT=10`
+say the same thing; the flag wins over both variables, `VIEWPORT_PIXEL_FORMAT`
+is checked first and `ARTERY_PIXEL_FORMAT` is used only when it is unset, and
+either variable wins over the config file. `8`, `10` and `auto`
 are the values, and `8bit` / `10-bit` are accepted for whoever types them.
 
 | Value | What it asks for |
@@ -3317,8 +3347,8 @@ the hardware, and those are the two keys.
 "gpu": "card1"
 ```
 
-`--gpu card1` and `VIEWPORT_GPU=card1` say the same thing; the flag wins over
-the variable, and the variable over the file. The value is matched as a
+`--gpu card1` selects it on the command line, over the config file's `gpu`.
+The legacy `VIEWPORT_GPU` variable is no longer read. The value is matched as a
 *substring of the device path*, so `card1`, `renderD129` and a whole
 `/dev/dri/by-path/pci-0000:03:00.0-card` all work — nobody remembers which form
 a particular machine calls its cards, and the useful ones are not
@@ -3341,7 +3371,7 @@ asked.
 The log says what happened, always, when there was a choice to make:
 
 ```
-2 GPUs (/dev/dri/card0, /dev/dri/card1); drawing and scanning out on card1 as VIEWPORT_GPU asked
+2 GPUs (/dev/dri/card0, /dev/dri/card1); drawing and scanning out on card1 as gpu asked
 driving 2 GPUs — 0: /dev/dri/card1 (render /dev/dri/renderD129), 1: /dev/dri/card0 (render /dev/dri/renderD128)
 ```
 
@@ -3351,9 +3381,10 @@ driving 2 GPUs — 0: /dev/dri/card1 (render /dev/dri/renderD129), 1: /dev/dri/c
 "cross_gpu": "portable"
 ```
 
-`--cross-gpu portable` and `VIEWPORT_CROSS_GPU=portable` say the same thing,
-with the same precedence. `native` and `portable` are the values, and `native`
-is the default. **On a machine with one card this setting does nothing at all.**
+`--cross-gpu portable` (or the config file's `cross_gpu`) selects it; the
+legacy `VIEWPORT_CROSS_GPU` variable is no longer read. `native` and `portable`
+are the values, and `native` is the default. **On a machine with one card this
+setting does nothing at all.**
 
 A client is told which card to allocate its buffers for, and which formats and
 modifiers that card can read. There are two answers to give it and the

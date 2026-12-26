@@ -19,6 +19,11 @@ pub enum SessionError {
     SwitchFailed { code: i32 }
 }
 
+/// @derive(Copy) contract: `handle` is shared, but `active` is a per-copy snapshot.
+/// Blood copies carry their own `active` bool; there is no shared cell. Callers must
+/// keep one canonical `mut` LibSeatSession per seat and read `active` only from that
+/// canonical copy after calling `dispatch`/`drain_events` on it. Stale copies will keep
+/// their old `active` value until refreshed via a method on the canonical copy.
 @derive(Copy)
 pub struct LibSeatSession {
     pub handle: u64
@@ -44,13 +49,15 @@ pub fn LibSeatSession.name(s: LibSeatSession) -> str needs { VeinBackendSys } {
     let buf: Vec<u8> = std.Vec.filled(128u64, 0u8)
     let n = VeinBackendSys.seat_name(s.handle, mut buf.slice_mut(0u64, 128u64), std.ffi.CSize.from_u64(128u64))
     if n <= 0i32 { return "seat0" }
-    let len = std.num.max(n.to_i64(), 0i64).to_u64()
+    let len = std.num.min(std.num.max(n.to_i64(), 0i64).to_u64(), 128u64)
     std.text.from_utf8_slice(buf.view_of()[0..len]) ?? "seat0"
 }
 
 pub fn LibSeatSession.dispatch(mut s: LibSeatSession, timeout_ms: i32) -> i32 needs { VeinBackendSys } {
     let rc = VeinBackendSys.seat_dispatch(s.handle, timeout_ms)
-    s.active = VeinBackendSys.seat_is_active(s.handle) != 0i32
+    if rc >= 0i32 {
+        s.active = VeinBackendSys.seat_is_active(s.handle) != 0i32
+    }
     rc
 }
 
@@ -86,11 +93,22 @@ pub fn LibSeatSession.open_device(s: LibSeatSession, path: str) -> SeatDeviceHan
         dev_id = VeinBackendSys.seat_open_device(s.handle, cs, mut out_fd)
     }
     if dev_id < 0i32 || out_fd < 0i32 {
+        // Partial failure: libseat may have handed back a valid handle or fd half.
+        // Release whichever half succeeded so the retry path does not leak it.
+        if dev_id >= 0i32 && out_fd < 0i32 {
+            let _ = VeinBackendSys.seat_close_device(s.handle, dev_id)
+        } else if dev_id < 0i32 && out_fd >= 0i32 {
+            VeinBackendSys.seat_fd_close(out_fd)
+        }
         fail SessionError.DeviceOpenFailed { path: path.clone(), code: dev_id }
     }
     SeatDeviceHandle { device_id: dev_id, fd: out_fd }
 }
 
+/// Closes `dev` and returns `seat_close_device`'s rc unchanged.
+/// NOTE: `seat_fd_close` (`vein_seat_fd_close` in c/vein_session_udev.c) returns void,
+/// so an fd close errno cannot be reported without changing the C ABI. The fd is
+/// still closed best-effort, and the seat close rc is never masked by it.
 pub fn LibSeatSession.close_device(s: LibSeatSession, dev: SeatDeviceHandle) -> i32 needs { VeinBackendSys } {
     let rc = VeinBackendSys.seat_close_device(s.handle, dev.device_id)
     if dev.fd >= 0i32 {

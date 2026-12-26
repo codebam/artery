@@ -5,7 +5,7 @@ pub const PING_INTERVAL_MS: u64 = 1_000
 pub const ANR_TIMEOUT_MS: u64 = 5_000
 pub const ANR_GRACE_MS: u64 = 10_000
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name, std.FromName)
 pub enum AnrStep {
     Ping
     Wait
@@ -42,6 +42,8 @@ pub fn decide_step(
 pub struct AnrWatchdog {
     pub enabled: bool = true
     pub last_round_ms: u64 = 0
+    pub has_run: bool = false
+    pub paused_at_ms: Option<u64> = .None
     pub pending: Map<u32, u64> = Map.new()
     pub flagged: Map<u32, u64> = Map.new()
 }
@@ -55,25 +57,77 @@ pub fn AnrWatchdog.on_pong(mut r#self: AnrWatchdog, view_id: u32) {
     let _ = r#self.flagged.remove(view_id)
 }
 
-pub fn AnrWatchdog.resolve(mut r#self: AnrWatchdog, view_id: u32, kill: bool) -> bool {
+pub fn AnrWatchdog.resolve(mut r#self: AnrWatchdog, view_id: u32, kill: bool, now_ms: u64) -> bool {
     let _ = r#self.flagged.remove(view_id)
     if kill {
         let _ = r#self.pending.remove(view_id)
         true
     } else {
+        // Snooze: restart the ANR deadline from `now_ms` so the next watchdog
+        // tick does not immediately re-flag the view from the stale timestamp.
+        r#self.pending.insert(view_id, now_ms)
         false
+    }
+}
+
+fn is_live_view(views: [artery.state.views.View], view_id: u32) -> bool {
+    for i in 0..views.len() {
+        if views[i].id == view_id && views[i].mapped {
+            return true
+        }
+    }
+    false
+}
+
+fn prune_stale(mut tracked: Map<u32, u64>, views: [artery.state.views.View]) {
+    let stale: Vec<u32> = []
+    for id in tracked.keys_view() {
+        if !is_live_view(views, id) {
+            stale.push(id)
+        }
+    }
+    for i in 0..stale.len() {
+        let _ = tracked.remove(stale[i])
+    }
+}
+
+fn shift_map_timestamps(mut m: Map<u32, u64>, shift: u64) {
+    let keys: Vec<u32> = []
+    m.for_each { k, _ => keys.push(k) }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if m.lookup(k) is .Some(ts) {
+            let shifted = if ts > std.u64.MAX - shift { std.u64.MAX } else { ts + shift }
+            m.insert(k, shifted)
+        }
     }
 }
 
 /// Run a watchdog round and return newly flagged view IDs.
 pub fn AnrWatchdog.tick(mut r#self: AnrWatchdog, views: [artery.state.views.View], locked: bool, now_ms: u64) -> Vec<u32> {
     if !r#self.enabled || locked {
+        if r#self.paused_at_ms is .None {
+            r#self.paused_at_ms = .Some(now_ms)
+        }
         return []
     }
-    if now_ms > r#self.last_round_ms && (now_ms - r#self.last_round_ms) < PING_INTERVAL_MS {
+    if r#self.paused_at_ms is .Some(paused_at_ms) {
+        let paused_for = if now_ms > paused_at_ms { now_ms - paused_at_ms } else { 0u64 }
+        r#self.paused_at_ms = .None
+        if paused_for > 0u64 {
+            shift_map_timestamps(mut r#self.pending, paused_for)
+            shift_map_timestamps(mut r#self.flagged, paused_for)
+        }
+    }
+    if r#self.has_run && now_ms >= r#self.last_round_ms && (now_ms - r#self.last_round_ms) < PING_INTERVAL_MS {
         return []
     }
+    r#self.has_run = true
     r#self.last_round_ms = now_ms
+    // Drop entries for views that are gone or unmapped so a missed
+    // `on_view_closed` cannot leak them forever.
+    prune_stale(mut r#self.pending, views)
+    prune_stale(mut r#self.flagged, views)
     let newly_flagged: Vec<u32> = []
     for i in 0..views.len() {
         let v = views[i]

@@ -1,0 +1,519 @@
+namespace vein
+
+priv fn ies_req(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, new_obj_id: u64, args: [wl.RawArg]) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn ies_req_str(client_id: u64, obj_id: u64, iface_idx: u32, opcode: u32, s: str, tail_args: [wl.RawArg]) -> wl.WlEvent {
+    let payload: Vec<u8> = []
+    payload.push_str(s)
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.arg_count = (1u64 + tail_args.len()).to_u32()
+    raw.args[0].kind = wl.ARG_STR
+    raw.args[0].offset = 0u32
+    raw.args[0].len = payload.len().to_u32()
+    for i in 0..tail_args.len() {
+        raw.args[i + 1u64] = tail_args[i]
+    }
+    wl.WlEvent { raw, payload }
+}
+
+priv fn ies_open_client(d: wl.Display, cap_mask: u32) -> (u64, i32) needs { VeinSys, vein.backend.VeinBackendSys } {
+    let fd0 = -1i32
+    let fd1 = -1i32
+    assert vein.backend.VeinBackendSys.seat_socketpair_unix(mut fd0, mut fd1) == 0i32
+    let cid = d.create_client_fd(fd0, cap_mask)
+    assert cid != 0u64
+    (cid, fd1)
+}
+
+priv fn ies_drain_wire(d: wl.Display, cli_fd: i32) -> Vec<u8> needs { VeinSys, vein.backend.VeinBackendSys } {
+    d.flush()
+    let out: Vec<u8> = []
+    loop {
+        let chunk = std.Vec.filled(4096u64, 0u8)
+        let n = vein.backend.VeinBackendSys.seat_fd_read(cli_fd, mut chunk.slice_mut(0u64, 4096u64), std.ffi.CSize.from_u64(4096u64))
+        if n <= 0i32 {
+            break
+        }
+        for i in 0..n.to_u64() {
+            out.push(chunk[i])
+        }
+        if out.len() >= 65536u64 {
+            break
+        }
+    }
+    out
+}
+
+priv fn ies_has_bytes(hay: [u8], needle: str) -> bool {
+    let nb = needle.len()
+    if nb == 0u64 { return true }
+    if hay.len() < nb { return false }
+    for i in 0..(hay.len() - nb + 1u64) {
+        let matched = true
+        for j in 0..nb {
+            if hay[i + j] != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ies_find_ti_pos(s: handlers.InputExtState, obj_id: u64) -> u64 {
+    for i in 0..s.text_input_records.len() {
+        if s.text_input_records[i].obj_id == obj_id {
+            return i
+        }
+    }
+    0u64
+}
+
+priv fn ies_find_im_pos(s: handlers.InputExtState, obj_id: u64) -> u64 {
+    for i in 0..s.input_method_records.len() {
+        if s.input_method_records[i].obj_id == obj_id {
+            return i
+        }
+    }
+    0u64
+}
+
+test "text_input_v3 per-object pending isolation and focused-only commit forwarding" {
+    provide { VeinSys, vein.backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid_a, cli_a) = ies_open_client(d, wl.CAP_DEFAULT)
+        let (cid_b, cli_b) = ies_open_client(d, wl.CAP_DEFAULT)
+        let (cid_im, cli_im) = ies_open_client(d, wl.CAP_DEFAULT)
+        let surf_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_WL_SURFACE, 1u32)
+        let surf_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_SURFACE, 1u32)
+        let ti_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_ZWP_TEXT_INPUT_V3, 1u32)
+        let ti_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_ZWP_TEXT_INPUT_V3, 1u32)
+        let im_c = VeinSys.wl_resource_create_server(cid_im, proto.IFACE_ZWP_INPUT_METHOD_V2, 1u32)
+        assert surf_a != 0u64 && surf_b != 0u64 && ti_a != 0u64 && ti_b != 0u64 && im_c != 0u64
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        assert ie.handle_event(ies_req(cid_a, 40u64, proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, ti_a, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(ies_req(cid_b, 41u64, proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, ti_b, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(ies_req(cid_im, 42u64, proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2, proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD, im_c, [wl.RawArg.obj(10u64), wl.RawArg.empty()]), space)
+
+        ie.focus_text_input_surface(0u64, surf_a)
+        assert ie.ti_focused_client_id == cid_a
+
+        // Client A stages secret surrounding text (not yet committed).
+        assert ie.handle_event(ies_req(cid_a, ti_a, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_ENABLE, 0u64, []), space)
+        assert ie.handle_event(ies_req_str(cid_a, ti_a, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, "secret-pass-A", [wl.RawArg.uint(12u32), wl.RawArg.uint(12u32)]), space)
+
+        let pos_a = ies_find_ti_pos(ie, ti_a)
+        let pos_b = ies_find_ti_pos(ie, ti_b)
+        assert ie.text_input_records[pos_a].pending.has_surrounding
+        assert ie.text_input_records[pos_b].pending.surrounding_text == ""
+
+        // Client B (unfocused) stages its own text and commits -> must NOT see/consume A's secret or forward B's text to IM.
+        assert ie.handle_event(ies_req_str(cid_b, ti_b, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, "text-from-b", [wl.RawArg.uint(11u32), wl.RawArg.uint(11u32)]), space)
+        assert ie.handle_event(ies_req(cid_b, ti_b, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_ENABLE, 0u64, []), space)
+        assert ie.handle_event(ies_req(cid_b, ti_b, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+
+        assert ie.text_input_records[pos_a].pending.has_surrounding
+        assert ie.text_input_records[pos_a].pending.surrounding_text == "secret-pass-A"
+        assert !ie.text_input_records[pos_b].pending.has_surrounding
+        assert !ie.ti_enabled
+
+        let im_wire_after_b = ies_drain_wire(d, cli_im)
+        assert !ies_has_bytes(im_wire_after_b.view_of(), "secret-pass-A")
+        assert !ies_has_bytes(im_wire_after_b.view_of(), "text-from-b")
+
+        // Focused Client A commits -> forwards ONLY A's own staged surrounding text to IM.
+        assert ie.handle_event(ies_req(cid_a, ti_a, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert !ie.text_input_records[pos_a].pending.has_surrounding
+        let im_wire_after_a = ies_drain_wire(d, cli_im)
+        assert ies_has_bytes(im_wire_after_a.view_of(), "secret-pass-A")
+        assert !ies_has_bytes(im_wire_after_a.view_of(), "text-from-b")
+
+        // Foreign client cannot drive A's text_input object directly.
+        assert ie.handle_event(ies_req_str(cid_b, ti_a, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, "hijack-attempt", [wl.RawArg.uint(13u32), wl.RawArg.uint(13u32)]), space)
+        assert !ie.text_input_records[pos_a].pending.has_surrounding
+
+        vein.backend.VeinBackendSys.seat_fd_close(cli_a)
+        vein.backend.VeinBackendSys.seat_fd_close(cli_b)
+        vein.backend.VeinBackendSys.seat_fd_close(cli_im)
+        d.destroy()
+    }
+}
+
+test "text_input_v3 input_method_v2 commit serial check and focused target routing" {
+    provide { VeinSys, vein.backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid_a, cli_a) = ies_open_client(d, wl.CAP_DEFAULT)
+        let (cid_b, cli_b) = ies_open_client(d, wl.CAP_DEFAULT)
+        let (cid_im, cli_im) = ies_open_client(d, wl.CAP_DEFAULT)
+        let surf_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_WL_SURFACE, 1u32)
+        let surf_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_SURFACE, 1u32)
+        let ti_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_ZWP_TEXT_INPUT_V3, 1u32)
+        let ti_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_ZWP_TEXT_INPUT_V3, 1u32)
+        let im_c = VeinSys.wl_resource_create_server(cid_im, proto.IFACE_ZWP_INPUT_METHOD_V2, 1u32)
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        assert ie.handle_event(ies_req(cid_a, 40u64, proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, ti_a, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(ies_req(cid_b, 41u64, proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, ti_b, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(ies_req(cid_im, 42u64, proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2, proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD, im_c, [wl.RawArg.obj(10u64), wl.RawArg.empty()]), space)
+
+        ie.focus_text_input_surface(0u64, surf_a)
+        assert ie.handle_event(ies_req(cid_a, ti_a, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_ENABLE, 0u64, []), space)
+        assert ie.handle_event(ies_req(cid_a, ti_a, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        let im_pos = ies_find_im_pos(ie, im_c)
+        assert ie.input_method_records[im_pos].active
+        let cur_done_serial = ie.input_method_records[im_pos].done_serial
+        assert cur_done_serial > 0u32
+
+        let _ = ies_drain_wire(d, cli_a)
+        let _ = ies_drain_wire(d, cli_b)
+
+        // Wrong serial must NOT forward commit_string to focused text_input.
+        assert ie.handle_event(ies_req_str(cid_im, im_c, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_COMMIT_STRING, "stale-injection", []), space)
+        assert ie.handle_event(ies_req(cid_im, im_c, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_COMMIT, 0u64, [wl.RawArg.uint(cur_done_serial + 9u32)]), space)
+        let wire_a_stale = ies_drain_wire(d, cli_a)
+        assert !ies_has_bytes(wire_a_stale.view_of(), "stale-injection")
+        assert !ie.input_method_records[im_pos].pending.has_commit_string
+
+        // Matching serial forwards ONLY to currently focused TI A (not unfocused TI B).
+        assert ie.handle_event(ies_req_str(cid_im, im_c, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_COMMIT_STRING, "valid-ime-commit", []), space)
+        assert ie.handle_event(ies_req(cid_im, im_c, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_COMMIT, 0u64, [wl.RawArg.uint(cur_done_serial)]), space)
+        let wire_a_good = ies_drain_wire(d, cli_a)
+        let wire_b_good = ies_drain_wire(d, cli_b)
+        assert ies_has_bytes(wire_a_good.view_of(), "valid-ime-commit")
+        assert !ies_has_bytes(wire_b_good.view_of(), "valid-ime-commit")
+
+        // When no text_input has keyboard focus, IM commit must not inject into unfocused clients.
+        ie.focus_text_input_surface(surf_a, 0u64)
+        assert !ie.input_method_records[im_pos].active
+        let _ = ies_drain_wire(d, cli_a)
+        assert ie.handle_event(ies_req_str(cid_im, im_c, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_COMMIT_STRING, "unfocused-injection", []), space)
+        assert ie.handle_event(ies_req(cid_im, im_c, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_COMMIT, 0u64, [wl.RawArg.uint(0u32)]), space)
+        let wire_a_unf = ies_drain_wire(d, cli_a)
+        assert !ies_has_bytes(wire_a_unf.view_of(), "unfocused-injection")
+
+        vein.backend.VeinBackendSys.seat_fd_close(cli_a)
+        vein.backend.VeinBackendSys.seat_fd_close(cli_b)
+        vein.backend.VeinBackendSys.seat_fd_close(cli_im)
+        d.destroy()
+    }
+}
+
+test "input_method_v2 grab_keyboard rejects inactive, foreign, and duplicate grabs" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        assert ie.handle_event(ies_req(2u64, 41u64, proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2, proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD, 411u64, [wl.RawArg.obj(10u64), wl.RawArg.empty()]), space)
+        // Inactive IM with no enabled text input -> grab refused.
+        assert ie.handle_event(ies_req(2u64, 411u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_GRAB_KEYBOARD, 431u64, [wl.RawArg.empty()]), space)
+        assert ie.im_keyboard_grab_obj_id == 0u64
+
+        // IM active -> first grab granted; duplicate and foreign-client grabs refused without overwriting.
+        ie.input_method_records[0].active = true
+        assert ie.handle_event(ies_req(2u64, 411u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_GRAB_KEYBOARD, 431u64, [wl.RawArg.empty()]), space)
+        assert ie.im_keyboard_grab_obj_id == 431u64
+        assert ie.im_keyboard_grab_client_id == 2u64
+
+        assert ie.handle_event(ies_req(2u64, 411u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_GRAB_KEYBOARD, 432u64, [wl.RawArg.empty()]), space)
+        assert ie.im_keyboard_grab_obj_id == 431u64
+
+        assert ie.handle_event(ies_req(3u64, 411u64, proto.IFACE_ZWP_INPUT_METHOD_V2, proto.REQ_ZWP_INPUT_METHOD_V2_GRAB_KEYBOARD, 433u64, [wl.RawArg.empty()]), space)
+        assert ie.im_keyboard_grab_obj_id == 431u64
+
+        assert ie.handle_event(ies_req(2u64, 431u64, proto.IFACE_ZWP_INPUT_METHOD_KEYBOARD_GRAB_V2, proto.REQ_ZWP_INPUT_METHOD_KEYBOARD_GRAB_V2_RELEASE, 0u64, []), space)
+        assert ie.im_keyboard_grab_obj_id == 0u64
+    }
+}
+
+test "shortcuts_inhibit only activates for focused surface and rejects foreign surface" {
+    provide { VeinSys, vein.backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid_a, cli_a) = ies_open_client(d, wl.CAP_DEFAULT)
+        let (cid_b, cli_b) = ies_open_client(d, wl.CAP_DEFAULT)
+        let surf_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_WL_SURFACE, 1u32)
+        let surf_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_SURFACE, 1u32)
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        // Surface surf_b holds keyboard focus.
+        ie.sync_shortcuts_inhibit_focus(0u64, surf_b)
+        assert ie.handle_event(ies_req(cid_a, 30u64, proto.IFACE_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1, proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_INHIBIT_SHORTCUTS, 301u64, [wl.RawArg.empty(), wl.RawArg.obj(surf_a), wl.RawArg.obj(10u64)]), space)
+        assert !ie.is_shortcuts_inhibited(surf_a)
+
+        // Focus moves to surf_a -> inhibitor activates.
+        ie.sync_shortcuts_inhibit_focus(surf_b, surf_a)
+        assert ie.is_shortcuts_inhibited(surf_a)
+
+        // Client A cannot create an inhibitor on Client B's real surface.
+        assert ie.handle_event(ies_req(cid_a, 31u64, proto.IFACE_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1, proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_INHIBIT_SHORTCUTS, 302u64, [wl.RawArg.empty(), wl.RawArg.obj(surf_b), wl.RawArg.obj(10u64)]), space)
+        assert ie.shortcut_inhibitors.len() == 1u64
+
+        vein.backend.VeinBackendSys.seat_fd_close(cli_a)
+        vein.backend.VeinBackendSys.seat_fd_close(cli_b)
+        d.destroy()
+    }
+}
+
+test "cursor_shape set_shape validates serial, focus, and device ownership" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        assert ie.handle_event(ies_req(1u64, 5u64, proto.IFACE_WP_CURSOR_SHAPE_MANAGER_V1, proto.REQ_WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, 51u64, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(ies_req(2u64, 5u64, proto.IFACE_WP_CURSOR_SHAPE_MANAGER_V1, proto.REQ_WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, 52u64, [wl.RawArg.empty(), wl.RawArg.obj(20u64)]), space)
+
+        ie.note_pointer_enter(10u64, 1u64, 100u64, 50u32)
+        // Wrong serial ignored.
+        assert ie.handle_event(ies_req(1u64, 51u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [wl.RawArg.uint(99u32), wl.RawArg.uint(proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT)]), space)
+        assert !ie.cursor_shape_dirty
+        assert ie.cursor_shape_id == 1u32
+
+        // Matching serial + focused client accepted.
+        assert ie.handle_event(ies_req(1u64, 51u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [wl.RawArg.uint(50u32), wl.RawArg.uint(proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT)]), space)
+        assert ie.cursor_shape_dirty
+        assert ie.cursor_shape_id == proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT
+
+        // Unfocused client 2 cannot change global cursor shape even with matching serial value.
+        ie.cursor_shape_dirty = false
+        assert ie.handle_event(ies_req(2u64, 52u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [wl.RawArg.uint(50u32), wl.RawArg.uint(proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER)]), space)
+        assert !ie.cursor_shape_dirty
+
+        // Client 2 spoofing Client 1's device object rejected.
+        assert ie.handle_event(ies_req(2u64, 51u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [wl.RawArg.uint(50u32), wl.RawArg.uint(proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER)]), space)
+        assert !ie.cursor_shape_dirty
+
+        // Pointer leave clears focus -> even matching serial is ignored.
+        ie.note_pointer_leave(10u64, 100u64)
+        assert ie.handle_event(ies_req(1u64, 51u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [wl.RawArg.uint(50u32), wl.RawArg.uint(proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER)]), space)
+        assert !ie.cursor_shape_dirty
+    }
+}
+
+test "cursor_shape tablet set_shape validates proximity serial" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        assert ie.handle_event(ies_req(2u64, 5u64, proto.IFACE_WP_CURSOR_SHAPE_MANAGER_V1, proto.REQ_WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2, 52u64, [wl.RawArg.empty(), wl.RawArg.obj(20u64)]), space)
+
+        ie.note_tablet_proximity(2u64, 88u32, true)
+        assert ie.handle_event(ies_req(2u64, 52u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [wl.RawArg.uint(99u32), wl.RawArg.uint(proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DND_ASK)]), space)
+        assert !ie.tablet_cursor_shape_dirty
+        assert ie.handle_event(ies_req(2u64, 52u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [wl.RawArg.uint(88u32), wl.RawArg.uint(proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DND_ASK)]), space)
+        assert ie.tablet_cursor_shape_dirty
+    }
+}
+
+test "pointer_warp and constraints pointer_warp_v1 validation" {
+    provide { VeinSys, vein.backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid_a, cli_a) = ies_open_client(d, wl.CAP_DEFAULT)
+        let (cid_b, cli_b) = ies_open_client(d, wl.CAP_DEFAULT)
+        let surf_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_WL_SURFACE, 1u32)
+        let surf_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_SURFACE, 1u32)
+        let ptr_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_WL_POINTER, 1u32)
+        let ptr_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_POINTER, 1u32)
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        ie.note_pointer_enter(ptr_a, cid_a, surf_a, 77u32)
+
+        // Valid warp on focused surface with enter serial.
+        assert ie.handle_event(ies_req(cid_a, 700u64, proto.IFACE_WP_POINTER_WARP_V1, proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, 0u64, [
+            wl.RawArg.obj(surf_a), wl.RawArg.obj(ptr_a), wl.RawArg.fixed_raw(200 * 256), wl.RawArg.fixed_raw(150 * 256), wl.RawArg.uint(77u32),
+        ]), space)
+        assert ie.warp_x == 200i32 && ie.warp_y == 150i32
+
+        // Forged serial -> refused.
+        assert ie.handle_event(ies_req(cid_a, 700u64, proto.IFACE_WP_POINTER_WARP_V1, proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, 0u64, [
+            wl.RawArg.obj(surf_a), wl.RawArg.obj(ptr_a), wl.RawArg.fixed_raw(500 * 256), wl.RawArg.fixed_raw(150 * 256), wl.RawArg.uint(99u32),
+        ]), space)
+        assert ie.warp_x == 200i32
+
+        // Unfocused target surface or cross-client surface -> refused.
+        assert ie.handle_event(ies_req(cid_a, 700u64, proto.IFACE_WP_POINTER_WARP_V1, proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, 0u64, [
+            wl.RawArg.obj(surf_b), wl.RawArg.obj(ptr_a), wl.RawArg.fixed_raw(500 * 256), wl.RawArg.fixed_raw(150 * 256), wl.RawArg.uint(77u32),
+        ]), space)
+        assert ie.warp_x == 200i32
+
+        // Foreign client B warping on A's surface with B's pointer -> refused by focus/ownership.
+        assert ie.handle_event(ies_req(cid_b, 700u64, proto.IFACE_WP_POINTER_WARP_V1, proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, 0u64, [
+            wl.RawArg.obj(surf_a), wl.RawArg.obj(ptr_b), wl.RawArg.fixed_raw(500 * 256), wl.RawArg.fixed_raw(150 * 256), wl.RawArg.uint(77u32),
+        ]), space)
+        assert ie.warp_x == 200i32
+
+        // Session locked -> refused.
+        ie.set_session_locked(true)
+        assert ie.handle_event(ies_req(cid_a, 700u64, proto.IFACE_WP_POINTER_WARP_V1, proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, 0u64, [
+            wl.RawArg.obj(surf_a), wl.RawArg.obj(ptr_a), wl.RawArg.fixed_raw(500 * 256), wl.RawArg.fixed_raw(150 * 256), wl.RawArg.uint(77u32),
+        ]), space)
+        assert ie.warp_x == 200i32
+        ie.set_session_locked(false)
+
+        // Active locked pointer constraint on surface blocks warp.
+        ie.pointer_constraints.push(handlers.PointerConstraintRecord {
+            obj_id: 750u64, client_id: cid_a, surface_id: surf_a, locked: true, lifetime: 2u32,
+            active: true, pending_region_obj_id: 0u64, has_pending_region: false, region_rects: [],
+            hint_x: 0.0, hint_y: 0.0, has_hint: false,
+        })
+        assert ie.handle_event(ies_req(cid_a, 700u64, proto.IFACE_WP_POINTER_WARP_V1, proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER, 0u64, [
+            wl.RawArg.obj(surf_a), wl.RawArg.obj(ptr_a), wl.RawArg.fixed_raw(500 * 256), wl.RawArg.fixed_raw(150 * 256), wl.RawArg.uint(77u32),
+        ]), space)
+        assert ie.warp_x == 200i32
+
+        vein.backend.VeinBackendSys.seat_fd_close(cli_a)
+        vein.backend.VeinBackendSys.seat_fd_close(cli_b)
+        d.destroy()
+    }
+}
+
+test "idle_inhibit and xwayland grab ownership and CAP_XWAYLAND checks" {
+    provide { VeinSys, vein.backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid_native, cli_n) = ies_open_client(d, wl.CAP_DEFAULT)
+        let (cid_xw, cli_x) = ies_open_client(d, wl.CAP_DEFAULT | wl.CAP_XWAYLAND)
+        let surf_n = VeinSys.wl_resource_create_server(cid_native, proto.IFACE_WL_SURFACE, 1u32)
+        let surf_x = VeinSys.wl_resource_create_server(cid_xw, proto.IFACE_WL_SURFACE, 1u32)
+        let ptr_n = VeinSys.wl_resource_create_server(cid_native, proto.IFACE_WL_POINTER, 1u32)
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        // Cross-client idle inhibitor refused; wrong iface refused; own surface accepted.
+        assert ie.handle_event(ies_req(cid_xw, 5u64, proto.IFACE_ZWP_IDLE_INHIBIT_MANAGER_V1, proto.REQ_ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR, 501u64, [wl.RawArg.empty(), wl.RawArg.obj(surf_n)]), space)
+        assert ie.idle_inhibitors.is_empty()
+        assert ie.handle_event(ies_req(cid_native, 5u64, proto.IFACE_ZWP_IDLE_INHIBIT_MANAGER_V1, proto.REQ_ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR, 502u64, [wl.RawArg.empty(), wl.RawArg.obj(ptr_n)]), space)
+        assert ie.idle_inhibitors.is_empty()
+        assert ie.handle_event(ies_req(cid_native, 5u64, proto.IFACE_ZWP_IDLE_INHIBIT_MANAGER_V1, proto.REQ_ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR, 503u64, [wl.RawArg.empty(), wl.RawArg.obj(surf_n)]), space)
+        assert ie.idle_inhibitors.len() == 1u64
+
+        // XWayland keyboard grab requires CAP_XWAYLAND on real client creds.
+        assert ie.handle_event(ies_req(cid_native, 6u64, proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1, proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD, 601u64, [wl.RawArg.empty(), wl.RawArg.obj(surf_n), wl.RawArg.obj(10u64)]), space)
+        assert ie.xw_grabs.is_empty()
+        assert ie.handle_event(ies_req(999999u64, 6u64, proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1, proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD, 602u64, [wl.RawArg.empty(), wl.RawArg.obj(surf_n), wl.RawArg.obj(10u64)]), space)
+        assert ie.xw_grabs.is_empty()
+        assert ie.handle_event(ies_req(cid_xw, 6u64, proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1, proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD, 603u64, [wl.RawArg.empty(), wl.RawArg.obj(surf_x), wl.RawArg.obj(10u64)]), space)
+        assert ie.xw_grabs.len() == 1u64
+        assert ie.xw_grab_clients.get_cloned(603u64) == .Some(cid_xw)
+
+        vein.backend.VeinBackendSys.seat_fd_close(cli_n)
+        vein.backend.VeinBackendSys.seat_fd_close(cli_x)
+        d.destroy()
+    }
+}
+
+test "pointer_constraints ownership lifetime and per-seat multi-seat coexistence" {
+    provide { VeinSys, vein.backend.VeinBackendSys } {
+        let d = wl.Display.create()?
+        let (cid_a, cli_a) = ies_open_client(d, wl.CAP_DEFAULT)
+        let (cid_b, cli_b) = ies_open_client(d, wl.CAP_DEFAULT)
+        let surf_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_WL_SURFACE, 1u32)
+        let surf_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_SURFACE, 1u32)
+        let ptr_a = VeinSys.wl_resource_create_server(cid_a, proto.IFACE_WL_POINTER, 1u32)
+        let ptr_b = VeinSys.wl_resource_create_server(cid_b, proto.IFACE_WL_POINTER, 1u32)
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        // Client A cannot lock Client B's surface; invalid lifetime rejected.
+        assert ie.handle_event(ies_req(cid_a, 10u64, proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, 1001u64, [
+            wl.RawArg.empty(), wl.RawArg.obj(surf_b), wl.RawArg.obj(ptr_a), wl.RawArg.obj(0u64), wl.RawArg.uint(1u32),
+        ]), space)
+        assert ie.pointer_constraints.is_empty()
+
+        assert ie.handle_event(ies_req(cid_a, 10u64, proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, 1002u64, [
+            wl.RawArg.empty(), wl.RawArg.obj(surf_a), wl.RawArg.obj(ptr_a), wl.RawArg.obj(0u64), wl.RawArg.uint(99u32),
+        ]), space)
+        assert ie.pointer_constraints.is_empty()
+
+        assert ie.handle_event(ies_req(cid_a, 10u64, proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, 1003u64, [
+            wl.RawArg.empty(), wl.RawArg.obj(surf_a), wl.RawArg.obj(ptr_a), wl.RawArg.obj(0u64), wl.RawArg.uint(proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT),
+        ]), space)
+        assert ie.pointer_constraints.len() == 1u64
+
+        // Two synthetic seats with two pointers each on same surface (synthetic ids allowed).
+        assert !ie.handle_event(ies_req(1u64, 500u64, proto.IFACE_WL_SEAT, proto.REQ_WL_SEAT_GET_POINTER, 501u64, [wl.RawArg.empty()]), space)
+        assert !ie.handle_event(ies_req(1u64, 500u64, proto.IFACE_WL_SEAT, proto.REQ_WL_SEAT_GET_POINTER, 502u64, [wl.RawArg.empty()]), space)
+        assert !ie.handle_event(ies_req(2u64, 600u64, proto.IFACE_WL_SEAT, proto.REQ_WL_SEAT_GET_POINTER, 601u64, [wl.RawArg.empty()]), space)
+
+        assert ie.handle_event(ies_req(1u64, 10u64, proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, 1101u64, [
+            wl.RawArg.empty(), wl.RawArg.obj(777u64), wl.RawArg.obj(501u64), wl.RawArg.obj(0u64), wl.RawArg.uint(2u32),
+        ]), space)
+        assert ie.pointer_constraints.len() == 2u64
+
+        // Second pointer of SAME seat 500 on surface 777 -> ALREADY_CONSTRAINED.
+        assert ie.handle_event(ies_req(1u64, 10u64, proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER, 1102u64, [
+            wl.RawArg.empty(), wl.RawArg.obj(777u64), wl.RawArg.obj(502u64), wl.RawArg.obj(0u64), wl.RawArg.uint(1u32),
+        ]), space)
+        assert ie.pointer_constraints.len() == 2u64
+
+        // Different seat 600 on SAME surface 777 -> allowed.
+        assert ie.handle_event(ies_req(2u64, 10u64, proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER, 1103u64, [
+            wl.RawArg.empty(), wl.RawArg.obj(777u64), wl.RawArg.obj(601u64), wl.RawArg.obj(0u64), wl.RawArg.uint(2u32),
+        ]), space)
+        assert ie.pointer_constraints.len() == 3u64
+
+        vein.backend.VeinBackendSys.seat_fd_close(cli_a)
+        vein.backend.VeinBackendSys.seat_fd_close(cli_b)
+        d.destroy()
+    }
+}
+
+test "text_input_v3|shortcuts_inhibit|cursor_shape|pointer_constraints combined security gate" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+
+        // text_input_v3: per-record pending survives another object's commit.
+        assert ie.handle_event(ies_req(1u64, 40u64, proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, 401u64, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(ies_req(2u64, 40u64, proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3, proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, 402u64, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        assert ie.handle_event(ies_req_str(1u64, 401u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT, "ti-a-only", [wl.RawArg.uint(9u32), wl.RawArg.uint(9u32)]), space)
+        assert ie.handle_event(ies_req(2u64, 402u64, proto.IFACE_ZWP_TEXT_INPUT_V3, proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT, 0u64, []), space)
+        assert ie.text_input_records[0].pending.has_surrounding
+        assert ie.text_input_records[0].pending.surrounding_text == "ti-a-only"
+
+        // shortcuts_inhibit: unfocused surface does not activate prematurely once focus is known.
+        ie.sync_shortcuts_inhibit_focus(0u64, 999u64)
+        assert ie.handle_event(ies_req(1u64, 30u64, proto.IFACE_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1, proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_INHIBIT_SHORTCUTS, 301u64, [wl.RawArg.empty(), wl.RawArg.obj(888u64), wl.RawArg.obj(10u64)]), space)
+        assert !ie.is_shortcuts_inhibited(888u64)
+
+        // cursor_shape: forged serial ignored once enter serial recorded.
+        assert ie.handle_event(ies_req(1u64, 5u64, proto.IFACE_WP_CURSOR_SHAPE_MANAGER_V1, proto.REQ_WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, 51u64, [wl.RawArg.empty(), wl.RawArg.obj(10u64)]), space)
+        ie.note_pointer_enter(10u64, 1u64, 777u64, 31u32)
+        assert ie.handle_event(ies_req(1u64, 51u64, proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1, proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, 0u64, [wl.RawArg.uint(32u32), wl.RawArg.uint(9u32)]), space)
+        assert !ie.cursor_shape_dirty
+
+        // pointer_constraints: different seats coexist on same surface.
+        let _ = ie.handle_event(ies_req(1u64, 500u64, proto.IFACE_WL_SEAT, proto.REQ_WL_SEAT_GET_POINTER, 501u64, [wl.RawArg.empty()]), space)
+        let _ = ie.handle_event(ies_req(1u64, 600u64, proto.IFACE_WL_SEAT, proto.REQ_WL_SEAT_GET_POINTER, 601u64, [wl.RawArg.empty()]), space)
+        assert ie.handle_event(ies_req(1u64, 10u64, proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, 1101u64, [wl.RawArg.empty(), wl.RawArg.obj(700u64), wl.RawArg.obj(501u64), wl.RawArg.obj(0u64), wl.RawArg.uint(1u32)]), space)
+        assert ie.handle_event(ies_req(1u64, 10u64, proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1, proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER, 1102u64, [wl.RawArg.empty(), wl.RawArg.obj(700u64), wl.RawArg.obj(601u64), wl.RawArg.obj(0u64), wl.RawArg.uint(2u32)]), space)
+        assert ie.pointer_constraints.len() == 2u64
+    }
+}
+

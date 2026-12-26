@@ -1,0 +1,275 @@
+/// SPDX-License-Identifier: MIT
+/// Edge-case tests for `artery_ipc.js`: `file_url`, `string_literal`,
+/// `dispatch`, `bridge_script_with`, and the injected JS constants.
+namespace artery_ipc
+
+// ---------------------------------------------------------------------------
+// file_url
+// ---------------------------------------------------------------------------
+
+test "js_bridge_edge file_url_empty_and_relative" {
+    assert file_url("") == "file:///"
+    assert is_local_shell_url(file_url(""))
+    assert file_url("/") == "file:///"
+    assert file_url("a/b") == "file:///a/b"
+    assert file_url("./a") == "file:///./a"
+    assert file_url("dir/file name.txt") == "file:///dir/file%20name.txt"
+    assert file_url("/tmp/") == "file:///tmp/"
+    assert is_local_shell_url(file_url("/tmp/"))
+    // A protocol-relative-looking path keeps its slashes, which the origin
+    // check then refuses because the authority is empty after `//`.
+    let proto_rel: str = file_url("//server/share")
+    assert proto_rel == "file:////server/share"
+    assert !is_local_shell_url(proto_rel)
+}
+
+test "js_bridge_edge file_url_traversal_is_not_normalized" {
+    assert file_url("/tmp/../etc/passwd") == "file:///tmp/../etc/passwd"
+    assert file_url("../x") == "file:///../x"
+    assert file_url("/a/./b/../../c") == "file:///a/./b/../../c"
+    assert file_url("/..") == "file:///.."
+    assert is_local_shell_url(file_url("/tmp/../etc/passwd"))
+    assert is_local_shell_url(file_url("../x"))
+}
+
+test "js_bridge_edge file_url_utf8_multibyte" {
+    assert file_url("/tmp/é") == "file:///tmp/%C3%A9"
+    assert file_url("/tmp/é中😀") == "file:///tmp/%C3%A9%E4%B8%AD%F0%9F%98%80"
+    assert file_url("é") == "file:///%C3%A9"
+    assert is_local_shell_url(file_url("/tmp/é中😀"))
+    assert file_url("/tmp/my wall/é#?.png") == "file:///tmp/my%20wall/%C3%A9%23%3F.png"
+}
+
+test "js_bridge_edge file_url_reserved_and_unreserved_ascii" {
+    let all_ascii: str = "/AZaz09-._~/ !\"#$%&'()*+,:;<=>?@[\\]^`{|}"
+    let expected: str = "file:///AZaz09-._~/%20%21%22%23%24%25%26%27%28%29%2A%2B%2C%3A%3B%3C%3D%3E%3F%40%5B%5C%5D%5E%60%7B%7C%7D"
+    assert file_url(all_ascii) == expected
+    assert is_local_shell_url(file_url(all_ascii))
+    // Percent is always escaped so a path cannot smuggle an encoded byte.
+    assert file_url("/100%") == "file:///100%25"
+    assert file_url("/%2e%2e") == "file:///%252e%252e"
+    // Whitespace, hash, question mark, and controls.
+    let controls: str = "/a\u{0}\u{1}\t\n\r\u{1f}b"
+    assert file_url(controls) == "file:///a%00%01%09%0A%0D%1Fb"
+    assert file_url("/a b\tc") == "file:///a%20b%09c"
+    // Backslash is percent-encoded, not treated as a separator.
+    assert file_url("/tmp\\pic.png") == "file:///tmp%5Cpic.png"
+}
+
+// ---------------------------------------------------------------------------
+// string_literal
+// ---------------------------------------------------------------------------
+
+test "js_bridge_edge string_literal_escaping" {
+    assert string_literal("") == "\"\""
+    assert string_literal("\"") == "\"\\\"\""
+    assert string_literal("\\") == "\"\\\\\""
+    assert string_literal("\t\n\r") == "\"\\t\\n\\r\""
+    assert string_literal("\u{0}") == "\"\\u0000\""
+    assert string_literal("\u{1}") == "\"\\u0001\""
+    assert string_literal("\u{8}") == "\"\\u0008\""
+    assert string_literal("\u{b}") == "\"\\u000b\""
+    assert string_literal("\u{c}") == "\"\\u000c\""
+    assert string_literal("\u{1f}") == "\"\\u001f\""
+    assert string_literal("\u{2028}") == "\"\\u2028\""
+    assert string_literal("\u{2029}") == "\"\\u2029\""
+    assert string_literal("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert string_literal("é😀") == "\"é😀\""
+    assert string_literal("a\u{2027}b\u{202a}c") == "\"a\u{2027}b\u{202a}c\""
+    // Space and DEL are not control-escaped (cp < 0x20 only).
+    assert string_literal(" ") == "\" \""
+}
+
+// ---------------------------------------------------------------------------
+// dispatch
+// ---------------------------------------------------------------------------
+
+priv fn js_wrap(lit: str) -> str {
+    "window.dispatchEvent(new CustomEvent('viewport',{detail:JSON.parse(${lit})}));"
+}
+
+test "js_bridge_edge dispatch_prefix_suffix_and_escaping" {
+    let pre: str = "window.dispatchEvent(new CustomEvent('viewport',{detail:JSON.parse("
+    let post: str = ")}));"
+    assert js_wrap("\"\"") == "${pre}\"\"${post}"
+    assert dispatch("") == js_wrap("\"\"")
+    assert dispatch("\"") == js_wrap("\"\\\"\"")
+    assert dispatch("\\") == js_wrap("\"\\\\\"")
+    assert dispatch("\u{2028}") == js_wrap("\"\\u2028\"")
+    assert dispatch("\u{2029}") == js_wrap("\"\\u2029\"")
+    assert dispatch("\u{1}") == js_wrap("\"\\u0001\"")
+    assert dispatch("\u{0}") == js_wrap("\"\\u0000\"")
+    assert dispatch("\t\n\r") == js_wrap("\"\\t\\n\\r\"")
+    assert dispatch("a\"b\\c") == js_wrap("\"a\\\"b\\\\c\"")
+    let obj: str = dispatch(r#"{"type":"view.focused","id":7}"#)
+    assert obj == js_wrap("\"{\\\"type\\\":\\\"view.focused\\\",\\\"id\\\":7}\"")
+}
+
+test "js_bridge_edge dispatch_escapes_line_separators_quotes_and_controls" {
+    let nasty: str = "a\"b\\c\u{2028}\u{2029}\t\n\r\u{0}\u{1}\u{1f}<>&"
+    let out: str = dispatch(nasty)
+    assert out.starts_with("window.dispatchEvent(new CustomEvent('viewport',{detail:JSON.parse(\"")
+    assert out.ends_with("\")}));")
+    assert !out.contains("\u{2028}")
+    assert !out.contains("\u{2029}")
+    assert !out.contains("\n")
+    assert !out.contains("\r")
+    assert !out.contains("\t")
+    assert !out.contains("\u{0}")
+    assert !out.contains("\u{1}")
+    assert !out.contains("\u{1f}")
+    assert out.contains("\\u2028")
+    assert out.contains("\\u2029")
+    assert out.contains("\\u0000")
+    assert out.contains("\\u0001")
+    assert out.contains("\\u001f")
+    assert out.contains("\\t")
+    assert out.contains("\\n")
+    assert out.contains("\\r")
+    assert out.contains("\\\\")
+    assert out.contains("\\\"")
+    // `<` is escaped as \u003c to block HTML script breakout; `>` and `&` stay literal.
+    assert !out.contains("<")
+    assert out.contains("\\u003c>&")
+}
+
+// ---------------------------------------------------------------------------
+// bridge_script_with
+// ---------------------------------------------------------------------------
+
+test "js_bridge_edge bridge_script_allow_remote_flag" {
+    let token: str = "tok"
+    let vars: str = "  var ORIGIN = 'http://127.0.0.1:1';\n"
+    let post: str = "  function post(m, b) {}\n"
+    let tail: str = "  pump();\n"
+    let off: str = bridge_script(token, vars, post, tail)
+    let off_with: str = bridge_script_with(token, vars, post, tail, false)
+    let on: str = bridge_script_with(token, vars, post, tail, true)
+    assert off == off_with
+    assert off != on
+    assert off.contains("var ALLOW_REMOTE = false;")
+    assert on.contains("var ALLOW_REMOTE = true;")
+    assert !off.contains("var ALLOW_REMOTE = true;")
+    assert !on.contains("var ALLOW_REMOTE = false;")
+    // The origin gate and its hint stay present regardless of the flag.
+    let scripts: [str; 2] = [off, on]
+    for i in 0..2 {
+        let script: str = scripts[i]
+        assert script.contains("if (!ALLOW_REMOTE && !bridgeOriginAllowed())")
+        assert script.contains("VIEWPORT_ALLOW_REMOTE_SHELL=1")
+        assert script.contains("if (window.top !== window)")
+        assert script.contains("bridgeOriginAllowed()")
+        assert script.contains("protocol === 'file:'")
+        assert script.contains("host === '::1'")
+        assert script.contains("host === '[::1]'")
+    }
+}
+
+test "js_bridge_edge bridge_script_token_escaping" {
+    let token: str = "to\"k\\en\n\t\u{2028}\u{2029}\u{1}é"
+    let lit: str = string_literal(token)
+    assert lit == "\"to\\\"k\\\\en\\n\\t\\u2028\\u2029\\u0001é\""
+    let script: str = bridge_script_with(token, "", "", "", false)
+    assert script.contains("var TOKEN = ${lit};")
+    assert !script.contains(token)
+    let inject: str = "\"; alert(1); //"
+    let inj_script: str = bridge_script_with(inject, "", "", "", false)
+    assert inj_script.contains("var TOKEN = \"\\\"; alert(1); //\";")
+    assert !inj_script.contains("var TOKEN = \"; alert(1); //\";\n")
+
+    let empty_script: str = bridge_script_with("", "", "", "", false)
+    assert empty_script.contains("var TOKEN = \"\";")
+    assert empty_script.contains("var ALLOW_REMOTE = false;")
+    assert empty_script.starts_with("(function () {\n  'use strict';\n\n")
+    assert empty_script.ends_with("})();\n")
+}
+
+test "js_bridge_edge bridge_script_multiline_sections_are_verbatim" {
+    let token: str = "line1\nline2"
+    let vars: str = "  var ORIGIN = 'http://127.0.0.1:1';\n  var FLAG = true;\n"
+    let post: str = "  function post(m, b) {\n    send(m, b);\n  }\n"
+    let tail: str = "  pump();\n  boot();\n"
+    let script: str = bridge_script_with(token, vars, post, tail, true)
+    assert script.contains(vars)
+    assert script.contains(post)
+    assert script.contains(tail)
+    // The token is a one-line escaped literal even when the token has a newline.
+    assert script.contains("var TOKEN = \"line1\\nline2\";")
+    // Ordering: vars before TOKEN, post after scheduling setup, flush, sender,
+    // BRIDGE_SHIM, then tail, with exactly one shim copy.
+    let vars_idx: u64 = script.find("var ORIGIN = 'http://127.0.0.1:1';")?
+    let token_idx: u64 = script.find("var TOKEN = ")?
+    let post_idx: u64 = script.find("function post(m, b)")?
+    let flush_idx: u64 = script.find("function flush()")?
+    let sender_idx: u64 = script.find("window.__viewport_send = function")?
+    let listener_idx: u64 = script.find("window.addEventListener('pagehide', flush)")?
+    let shim_idx: u64 = script.find(BRIDGE_SHIM)?
+    let tail_idx: u64 = script.find("boot();")?
+    assert vars_idx < token_idx
+    assert token_idx < post_idx
+    assert post_idx < flush_idx
+    assert flush_idx < sender_idx
+    assert sender_idx < listener_idx
+    assert listener_idx < shim_idx
+    assert shim_idx < tail_idx
+    let second_shim: bool = try {
+        let _ = script.find_from(BRIDGE_SHIM, shim_idx + BRIDGE_SHIM.len())?
+        true
+    } catch {
+        NotFound { .. } => false
+    }
+    assert !second_shim
+    assert !script.contains(SUBFRAME_GUARD)
+}
+
+// ---------------------------------------------------------------------------
+// Constants and invariants
+// ---------------------------------------------------------------------------
+
+test "js_bridge_edge constants_and_shim_invariants" {
+    assert BINDING == "__viewport_send"
+    assert ALLOW_REMOTE_SHELL_ENV == "VIEWPORT_ALLOW_REMOTE_SHELL"
+    assert BRIDGE_SHIM.starts_with("\n(function () {\n  'use strict';\n")
+    assert BRIDGE_SHIM.ends_with("})();\n")
+    assert BRIDGE_SHIM.contains("if (window.top !== window)")
+    assert BRIDGE_SHIM.contains("if (window.webkit && window.webkit.messageHandlers &&")
+    assert BRIDGE_SHIM.contains("window.webkit.messageHandlers.viewport")
+    assert BRIDGE_SHIM.contains("const send = window.__viewport_send;")
+    assert BRIDGE_SHIM.contains("typeof send !== 'function'")
+    assert BRIDGE_SHIM.contains("postMessage(message)")
+    assert BRIDGE_SHIM.contains("typeof message === 'string'")
+    assert BRIDGE_SHIM.contains("JSON.stringify(message)")
+    assert BRIDGE_SHIM.contains("typeof serialized !== 'string'")
+    assert BRIDGE_SHIM.contains("send(serialized);")
+    assert BRIDGE_SHIM.contains("window.webkit = window.webkit || {};")
+    assert BRIDGE_SHIM.contains("window.webkit.messageHandlers = window.webkit.messageHandlers || {};")
+    assert BRIDGE_SHIM.contains("window.webkit.messageHandlers.viewport = handler;")
+    assert BRIDGE_SHIM.contains("console.error('viewport: no host bridge; the shell will not be able to lay anything out')")
+    assert BRIDGE_SHIM.contains(BINDING)
+    assert !BRIDGE_SHIM.contains("ALLOW_REMOTE")
+    // The top-frame check comes before the handler install.
+    assert BRIDGE_SHIM.find("window.top !== window")? < BRIDGE_SHIM.find("window.webkit.messageHandlers.viewport = handler")?
+}
+
+test "js_bridge_edge subframe_guard_invariants" {
+    assert SUBFRAME_GUARD.starts_with("\n(function () {\n  'use strict';\n")
+    assert SUBFRAME_GUARD.ends_with("})();\n")
+    assert SUBFRAME_GUARD.contains("if (window.top === window)")
+    assert SUBFRAME_GUARD.contains("var handlers = window.webkit && window.webkit.messageHandlers;")
+    assert SUBFRAME_GUARD.contains("if (!handlers || !handlers.viewport)")
+    assert SUBFRAME_GUARD.contains("postMessage: function ()")
+    assert SUBFRAME_GUARD.contains("console.error('viewport: the page bridge is top-frame only; this is a subframe')")
+    assert SUBFRAME_GUARD.contains("Object.defineProperty(handlers, 'viewport', {")
+    assert SUBFRAME_GUARD.contains("writable: false")
+    assert SUBFRAME_GUARD.contains("configurable: false")
+    assert SUBFRAME_GUARD.contains("handlers.viewport = disabled;")
+    assert SUBFRAME_GUARD.contains("handlers.viewport.postMessage = disabled.postMessage;")
+    assert SUBFRAME_GUARD.contains("Nothing here may throw into the page.")
+    assert !SUBFRAME_GUARD.contains("__viewport_send")
+    assert !SUBFRAME_GUARD.contains("ALLOW_REMOTE")
+    // Both injected snippets are independent IIFEs that install/disable the
+    // same handler name only after a top-frame check.
+    assert BRIDGE_SHIM != SUBFRAME_GUARD
+    assert BRIDGE_SHIM.contains("'use strict';")
+    assert SUBFRAME_GUARD.contains("'use strict';")
+}

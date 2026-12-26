@@ -310,7 +310,6 @@ const outputs = new Map(); // name -> desktop elements + workspace + barHidden
  * screen starts on the configured workspace and the arrangement it was showing
  * is hosted by nobody; the next save then writes that reset into the file. */
 const rememberedOutputWorkspaces = new Map(); // name -> workspace
-const physicalOutputs = new Map(); // name -> physical head info, including mirrors/off
 /* The film currently set as the wallpaper, or null when there is not one.
  * The media element is per output, but the setting is one value, so it lives
  * here where a desktop created by a later output.layout can be given it. */
@@ -422,48 +421,7 @@ let mprisPlayer = null;
  * or null when nothing has arrived. Only sent while a battery widget is
  * on the bar — lid policy can still run without one. */
 let powerState = null;
-let powerOpen = false;
-/* The wireless radio and the Bluetooth adapter, as the compositor last read
- * them off NetworkManager and BlueZ, and whether either picker is on screen.
- * Both are null until a picker has been opened once: neither daemon is talked
- * to at all until something asks, because a scan is a radio transmitting. */
-let networkState = null;
-let networkOpen = false;
-/* The network the passphrase box is open for, or null when it is not. One at a
- * time — it is a box under one row, not a dialog — and the name is what the
- * answer is sent back with. */
-let networkAsking = null;
-let bluetoothState = null;
-let bluetoothOpen = false;
-/* The settings panel: whether it is on screen, which window had the keyboard
- * before it took it, whether a display change is waiting to be confirmed, and
- * where the last save went (null when there has not been one this opening).
- *
- * The panel keeps no copy of any setting. Everything it draws comes out of
- * `shellConfig` and the outputs map below, so a value it has just sent is not
- * shown until the compositor has echoed it back — see settings.js for why. */
-let settingsOpen = false;
-let settingsRestoreId = null;
-let settingsConfirming = false;
-let settingsSaved = null;
-/* Why the last thing the panel asked for did not happen, in the compositor's
- * words, or null when it has not been refused. It carries the `error` context
- * (`config.save`, `output.configure`, `config.wallpaper`) so the footer can
- * say "Not saved" for a file that was not written and "Not applied" for a
- * change the compositor refused. Kept apart from settingsSaved so a refusal
- * cannot be drawn as the standing "not saved yet" hint — somebody reading
- * that walks away believing the settings are on disk. */
-let settingsSaveError = null;
-/* The last `config` event, whole.
- *
- * Every other consumer of that message pulls out the one field it cares about
- * and lands it somewhere — a CSS custom property, a class on the document, a
- * variable here — which is right for the things that are *applied*. The
- * settings panel needs the opposite: the values as the compositor last stated
- * them, so it can draw a switch in the position it is really in rather than in
- * the position the page happens to have rendered. Reading them back out of the
- * stylesheet would be a parser nobody needs, and would answer with the
- * shell's fallback where the compositor said nothing. */
+/* The last `config` event, whole, as the compositor last stated it. */
 let shellConfig = {};
 /* The clipboard history, as the compositor last sent it, and whether the
  * picker is on screen. The entries are kept whether or not it is open, because
@@ -481,25 +439,12 @@ let notificationCentreOpen = false;
  * compositor, which owns the streams; picker visibility is not activity. */
 let notificationDndManual = false;
 let screencastActive = false;
-/* How the bar's clock is written, from the config file's `clock` block, and
- * the calendar hanging under it. See calendar.js, which owns both — the grid
- * and the module above it have to agree about the locale or the desk is
- * reading a German month under an American date.
- *
- * All three null is the default and the common case: the locale the engine
- * runs under, the hour that locale writes, and the shape the shell ships. A
- * locale here has already been checked against `Intl` — a tag nothing can
- * parse never reaches this. */
-let clockConfig = { locale: null, hour12: null, format: null };
-/* Whether the calendar is on screen, which month it is showing (null is
- * whichever month today is in, so an opened-and-closed calendar always comes
- * back on today rather than where it was left three months ago), the element
- * it hangs from, and the day it was drawn for — a calendar left open overnight
- * would otherwise go on marking yesterday. */
-let calendarOpen = false;
-let calendarMonth = null;
-let calendarAnchor = null;
-let calendarDrawnDay = '';
+/* How the bar's clock is written, from the config file's `clock` block. See
+ * calendar.js. Both null is the default and the common case: the locale the
+ * engine runs under, and the hour that locale writes. A locale here has
+ * already been checked against `Intl` — a tag nothing can parse never reaches
+ * this. */
+let clockConfig = { locale: null, hour12: null };
 let currentMode = 'default';
 /* The built-in layout model: niri's endless strip of columns (scrolling.js).
  * Set by the compositor from the config file, and switchable per workspace at
@@ -597,20 +542,18 @@ function registerWidget(name, descriptor) {
   commitExtensionRegistration('widget', name, descriptor, widgetRegistry, widgetLoadGeneration);
 }
 
-/* An extension may declare its options so the settings panel can draw them as
- * real controls. The schema is an array of { key, type, ... } entries; absent
- * is fine (the extension just has no panel controls). A malformed schema is
- * refused at registration so a bad script cannot break the panel later. The
- * shape is shared by every extension family that carries options — wallpaper
- * and widget — so the panel reads them the same way.
+/* An extension may declare its options schema. The schema is an array of
+ * { key, type, ... } entries; absent is fine. A malformed schema is refused at
+ * registration so a bad script cannot break consumers later. The shape is
+ * shared by every extension family that carries options — wallpaper and
+ * widget.
  *
  * The numeric bounds are checked here as well as the key and type: a `NaN`
  * or string `min` made every `<`/`>` comparison false, silently disabling
- * the panel's refusal of out-of-range values, and a `step` of zero or less
- * cannot be stepped by at all. A `default` the entry itself would refuse is
- * a schema contradicting itself, so it is refused here too. `choice`
- * needs its list, and a type the panel does not draw is refused rather
- * than silently never appearing. */
+ * out-of-range checks, and a `step` of zero or less cannot be stepped by at
+ * all. A `default` the entry itself would refuse is a schema contradicting
+ * itself, so it is refused here too. `choice` needs its list, and a type the
+ * schema layer does not understand is refused rather than silently ignored. */
 function validOptionsSchema(options) {
   if (options === undefined) return true;
   if (!Array.isArray(options)) return false;
@@ -898,17 +841,10 @@ function dropOverlaysForOutput(name) {
   if (changed) sendOverlays();
 }
 const screencastEl = document.getElementById('screencast');
-const anrEl = document.getElementById('anr');
 const trayMenuEl = document.getElementById('tray-menu');
 const clipboardEl = document.getElementById('clipboard');
 const launcherEl = document.getElementById('launcher');
 const notificationCentreEl = document.getElementById('notification-centre');
-const powerEl = document.getElementById('power-picker');
-const networkEl = document.getElementById('network-picker');
-const bluetoothEl = document.getElementById('bluetooth-picker');
-const calendarEl = document.getElementById('calendar');
-const settingsEl = document.getElementById('settings');
-const oskEl = document.getElementById('osk');
 const lockEl = document.getElementById('lock');
 const desktopTemplate = document.getElementById('desktop-template');
 const windowTemplate = document.getElementById('window-template');

@@ -29,607 +29,16 @@
 const fs = require('fs');
 const css = require('./css.js');
 
-let idSeq = 0;
-/* The element the shell last asked to focus. One global because a real
-   document has one focus, and the pickers hand it back and forth. */
-let focusedEl = null;
-
-/* Whether a stub node descends from one of the page's top-level elements.
-   Kept as a free function rather than a property on `El`: tests override
-   `el.isConnected` directly on a node to model a detached view, and a
-   prototype getter would swallow those assignments. */
-function isInDocument(el) {
-  for (let node = el; node; node = node.parentElement) {
-    if (node._connected) return true;
-  }
-  return false;
-}
-
-class El {
-  constructor(tag) {
-    this.tagName = tag;
-    this.children = [];
-    this.parentElement = null;
-    const props = {};
-    this.style = new Proxy(props, {
-      set: (t, k, v) => { t[k] = v; return true; },
-      get: (t, k) => {
-        if (k === 'setProperty') return (n, v) => { t[n] = v; };
-        if (k === 'getPropertyValue') return (n) => t[n] ?? '';
-        if (k === 'removeProperty') return (n) => { delete t[n]; };
-        return t[k] ?? '';
-      },
-    });
-    this.dataset = {};
-    this._classes = new Set();
-    this.hidden = false;
-    this.textContent = '';
-    this._id = ++idSeq;
-    this.listeners = {};
-    /* Attributes, which until the shell started writing ARIA onto its rows
-       nothing here needed: a class list and a `hidden` flag were the whole of
-       what the shell set. They are a plain object rather than a Map because
-       the assertions read them by name and `attrs['aria-selected']` is what a
-       test wants to write. */
-    this.attrs = {};
-    /* Where the keyboard is. `focus()` records it rather than moving anything,
-       because there is no engine here to move it in — what a test needs to
-       know is which element the shell *asked* for, which is exactly the
-       question a lost focus ring turns into. */
-    this._focused = false;
-    /* Top-level elements from index.html are marked as being in the document
-       below; a node is connected when it is one of those or descends from
-       one. A real browser silently ignores focus() on a detached node, and a
-       stub that accepted it hid the lock box's call-before-append bug. */
-    this._connected = false;
-  }
-  setAttribute(name, value) { this.attrs[name] = String(value); }
-  getAttribute(name) { return this.attrs[name] ?? null; }
-  removeAttribute(name) { delete this.attrs[name]; }
-  focus() {
-    if (!isInDocument(this)) return;
-    if (focusedEl && focusedEl !== this) focusedEl._focused = false;
-    focusedEl = this;
-    this._focused = true;
-  }
-  blur() { this._focused = false; if (focusedEl === this) focusedEl = null; }
-  /* A real click, invented. The shell's keyboard navigation activates a row by
-     clicking it — one path from "chosen" to "sent", whether a pointer or an
-     arrow key chose it — so a stub with no `click()` would make every keyboard
-     test silently assert nothing at all. */
-  click() { this.dispatch('click', {}); }
-  scrollIntoView(...args) { this._scrollIntoView = args; }
-  dispatch(type, event = {}) {
-    for (const fn of this.listeners[type] ?? []) {
-      fn({ target: this, preventDefault() {}, stopPropagation() {}, ...event });
-    }
-  }
-  get className() { return [...this._classes].join(' '); }
-  set className(v) { this._classes = new Set(String(v).split(/\s+/).filter(Boolean)); }
-  get classList() {
-    const self = this;
-    return {
-      add: (...c) => c.forEach((x) => self._classes.add(x)),
-      remove: (...c) => c.forEach((x) => self._classes.delete(x)),
-      toggle: (c, on) => { on ? self._classes.add(c) : self._classes.delete(c); },
-      contains: (c) => self._classes.has(c),
-    };
-  }
-  append(...nodes) {
-    for (const n of nodes) {
-      if (n === undefined || n === null) continue;
-      if (n.parentElement) n.parentElement.remove_child(n);
-      n.parentElement = this;
-      this.children.push(n);
-    }
-  }
-  /* The neighbouring node in the parent, which the settings panel asks for
-     when it slides a refusal line in under the row it belongs to. `null` at
-     the end of a parent and for a node that is not attached, as in a real
-     document. */
-  get nextSibling() {
-    const siblings = this.parentElement?.children ?? [];
-    const at = siblings.indexOf(this);
-    return at === -1 ? null : (siblings[at + 1] ?? null);
-  }
-  insertBefore(node, reference) {
-    if (node.parentElement) node.parentElement.remove_child(node);
-    node.parentElement = this;
-    const at = reference ? this.children.indexOf(reference) : -1;
-    if (at === -1) this.children.push(node);
-    else this.children.splice(at, 0, node);
-  }
-  /* Detaching clears the child's own pointer back, the way a real DOM node's
-     `parentNode` goes null when it is taken out: code that removes an element
-     and later puts it back asks whether it is attached, and a stub that left
-     the old parent in place would answer yes for a node nothing can see. */
-  remove_child(n) {
-    this.children = this.children.filter((c) => c !== n);
-    if (n.parentElement === this) n.parentElement = null;
-    if (focusedEl && (focusedEl === n || !isInDocument(focusedEl))) {
-      focusedEl._focused = false;
-      focusedEl = null;
-    }
-  }
-  replaceChildren(...nodes) {
-    for (const c of this.children) c.parentElement = null;
-    this.children = [];
-    if (focusedEl && !isInDocument(focusedEl)) {
-      focusedEl._focused = false;
-      focusedEl = null;
-    }
-    this.append(...nodes);
-  }
-  remove() { if (this.parentElement) this.parentElement.remove_child(this); }
-  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
-  /* Taken off again, which until the shell started rebinding a surface's keys
-     on a page-level element nothing here needed. A stub that accepted the
-     removal and did not perform it would let exactly the bug this exists to
-     catch — a handler per opening, on an element that outlives them all —
-     pass silently. */
-  removeEventListener(type, fn) {
-    this.listeners[type] = (this.listeners[type] ?? []).filter((f) => f !== fn);
-  }
-  /* First match in document order: a real `querySelector` walks the tree
-     depth-first, and a stub that walked it breadth-first would answer
-     differently — the shallower of two matches wins here, which is exactly
-     how a button buried in the settings body used to be skipped in favour of
-     one in a bar appended after it. Order is part of what the shell relies
-     on, so it is part of what this stub has to reproduce. */
-  querySelector(sel) {
-    const want = sel.replace(/^\./, '');
-    const hit = (el) => el._classes.has(want) || el.tagName === want;
-    const walk = (el) => {
-      for (const c of el.children) {
-        if (hit(c)) return c;
-        const found = walk(c);
-        if (found) return found;
-      }
-      return null;
-    };
-    return walk(this);
-  }
-  getBoundingClientRect() {
-    /* Overridable per element, so a test can place a window off the edge of
-     * its output and check what gets clipped. */
-    const r = this.__rect ??
-      { left: 0, top: 0, width: 1920, height: 1050 };
-    return { ...r, x: r.left, y: r.top };
-  }
-  cloneNode() { return buildDesktop(); }
-}
-
-function buildDesktop() {
-  const root = new El('div');
-  const main = new El('main');
-  main.className = 'desktop';
-  for (const c of ['windows', 'empty', 'notifications', 'status-osd']) {
-    const el = new El('div');
-    el.className = `${c} module`;
-    /* The empty desktop's tutorial holds the keymap, which the shell fills in
-       from what the compositor sent. Nested as index.html nests it: the shell
-       finds it with querySelector under `.empty`, so a flat desktop here would
-       leave that code running against nothing. */
-    if (c === 'empty') {
-      const keys = new El('pre');
-      keys.className = 'keys';
-      el.append(keys);
-    } else if (c === 'status-osd') {
-      el.hidden = true;
-      for (const childClass of ['status-osd-icon', 'status-osd-meter',
-        'status-osd-value']) {
-        const child = new El('span');
-        child.className = childClass;
-        if (childClass === 'status-osd-meter') {
-          const level = new El('span');
-          level.className = 'status-osd-level';
-          child.append(level);
-        }
-        el.append(child);
-      }
-    }
-    main.append(el);
-  }
-  /* The bar, nested as index.html nests it rather than flattened alongside
-     everything else. The shell finds all of these with querySelector either
-     way, but its entrance animation walks the two halves for the modules to
-     deal out — so a flat desktop would leave that code running against nothing
-     here and against real markup on a real screen. */
-  const bar = new El('div');
-  bar.className = 'bar';
-  const barLeft = new El('div');
-  barLeft.className = 'bar-left';
-  for (const c of ['workspaces', 'taskbar']) {
-    const child = new El('div');
-    child.className = `${c} module`;
-    barLeft.append(child);
-  }
-  const extBarLeft = new El('div');
-  extBarLeft.className = 'ext-slot ext-slot-bar-left';
-  extBarLeft.dataset.extSlot = 'bar-left';
-  barLeft.append(extBarLeft);
-  bar.append(barLeft);
-
-  const barCenter = new El('div');
-  barCenter.className = 'bar-center';
-  const extBarCenter = new El('div');
-  extBarCenter.className = 'ext-slot ext-slot-bar-center';
-  extBarCenter.dataset.extSlot = 'bar-center';
-  barCenter.append(extBarCenter);
-  bar.append(barCenter);
-
-  const barEnd = new El('div');
-  barEnd.className = 'bar-end';
-  const barRight = new El('div');
-  barRight.className = 'bar-right';
-  for (const c of ['mode', 'tray', 'dnd', 'clock', 'cpu', 'memory', 'load',
-    'disk', 'net']) {
-    /* The shipped dnd toggle is a `<button>` in index.html — the one bar
-       module that is — and `wireDndToggle` keys its keyboard handling off
-       that, so the stub has to build the same tag or the test would wire a
-       keydown handler onto a div the real page never shows. */
-    const child = new El(c === 'dnd' ? 'button' : 'div');
-    child.className = `${c} module`;
-    barRight.append(child);
-  }
-  const extBarRight = new El('div');
-  extBarRight.className = 'ext-slot ext-slot-bar-right';
-  extBarRight.dataset.extSlot = 'bar-right';
-  barEnd.append(barRight, extBarRight);
-  bar.append(barEnd);
-
-  const extDesktop = new El('div');
-  extDesktop.className = 'ext-slot ext-slot-desktop';
-  extDesktop.dataset.extSlot = 'desktop';
-  main.append(bar, extDesktop);
-  root.append(main);
-  return root;
-}
-
-function buildWindow() {
-  const root = new El('div');
-  const section = new El('section');
-  section.className = 'window';
-  const viewport = new El('div');
-  viewport.className = 'viewport';
-  section.append(viewport);
-  root.append(section);
-  return root;
-}
-
-const sent = [];
-/* The compositor answers a view.focus request with a view.focused event. The
- * shell relies on that round trip — its own focusedId only moves when the
- * event comes back — so the stub has to close the loop or every test runs with
- * a stale focus. */
-const pendingFocus = [];
-/* A focus echo a test wants *not* to arrive yet. The real compositor answers
- * promptly and a test that always drains hides the window in which the shell
- * has asked for focus but not been told: that is exactly the window in which a
- * newly opened window used to be placed off screen, so it has to be reachable
- * here too. See the scrolling test for what is asserted while it is held. */
-let holdFocusEcho = false;
-const outputsEl = new El('div');
-/* Held rather than made inline, so a test can look at what the chooser drew. */
-const screencastEl = new El('div');
-/* And the not-responding dialog, on the same terms. */
-const anrEl = new El('div');
-/* And the same for the notification strip, which additionally has to be one
-   element rather than a fresh one per lookup: what a dismissal leaves behind
-   is only visible if the container is the one the shell appended to. */
-const notificationsEl = new El('div');
-/* And the tray menu, for the same reason: what a click on a row leaves behind
-   is only visible if the element is the one the shell drew into. */
-const trayMenuEl = new El('div');
-/* And the clipboard picker. */
-const clipboardEl = new El('div');
-/* And the launcher, on the same terms: what a launch leaves behind is only
-   visible if the element the shell drew into is the one the test reads back. */
-const launcherEl = new El('div');
-/* And the notification centre, for the same reason: what a forget leaves
-   behind is only visible if the element the shell drew into is the one the
-   test reads back. */
-const notificationCentreEl = new El('div');
-const powerEl = new El('div');
-/* And the two radio pickers, which are one element each for the same reason:
-   what a click on a row left behind is only visible if the element the shell
-   drew into is the one the test reads back. */
-const networkEl = new El('div');
-const bluetoothEl = new El('div');
-/* And the settings panel, on the same terms: what a switch was drawn in — and
-   what a click on it sent — is only visible if the element the shell drew into
-   is the one the test reads back. */
-const settingsEl = new El('div');
-/* And the on-screen keyboard, on the same terms: what a tap leaves behind is
-   only visible if the element the shell drew into is the one read back. */
-const oskEl = new El('div');
-/* And the calendar under the clock, for the same reason again: which month it
-   is showing and which day is marked are only visible if the element the shell
-   drew into is the one the test reads back. */
-const calendarEl = new El('div');
-/* And the lock screen, on the same terms: whether it is up, what it says and
-   what it sends are only visible if the element the shell drew into is the one
-   the test reads back. */
-const lockEl = new El('div');
-const extensionsOverlayEl = new El('div');
-extensionsOverlayEl.id = 'extensions-overlay';
-extensionsOverlayEl.className = 'ext-slot ext-slot-overlay';
-extensionsOverlayEl.hidden = true;
-const headEl = new El('head');
-/* And the moving wallpaper's video element, on the same terms: which URL it
-   was given, whether it is hidden and whether it is playing are only visible
-   if the element the shell drives is the one the test reads back. The media
-   methods are not in the generic stub because nothing else in the shell is a
-   media element; they record what they were asked to do, which is the part
-   this harness can check. */
-const wallpaperMediaEl = new El('video');
-wallpaperMediaEl.id = 'wallpaper-media';
-wallpaperMediaEl._playing = false;
-wallpaperMediaEl._loads = 0;
-wallpaperMediaEl.play = function () {
-  this._playing = true;
-  return { catch() {} };
-};
-wallpaperMediaEl.pause = function () { this._playing = false; };
-wallpaperMediaEl.load = function () { this._loads++; };
-const desktopTemplate = { content: { cloneNode: () => buildDesktop() } };
-const windowTemplate = { content: { cloneNode: () => buildWindow() } };
-
-/* The FLIP inverts positions, forces a reflow, then releases — all in one
- * synchronous batch, so by the time relayout returns every transform is back
- * to ''. The reflow is the only moment the inverted state exists, and reading
- * documentElement.offsetWidth is what triggers it, so that read is where the
- * state gets sampled. */
-let flipSnapshot = null;
-const documentElement = new El('html');
-Object.defineProperty(documentElement, 'offsetWidth', {
-  get() {
-    flipSnapshot = new Map();
-    for (const [id, view] of globalThis.__shell?.views ?? []) {
-      flipSnapshot.set(id, view.el.style.transform);
-    }
-    return 0;
-  },
-});
-
-/* The roots index.html puts in the document. A real DOM also has <body>
-   above these; marking each top-level element connected is enough to make
-   `El.focus()` refuse a node that has not been appended to one of them. */
-for (const root of [
-  documentElement, headEl, outputsEl, screencastEl, anrEl, notificationsEl,
-  trayMenuEl, clipboardEl, launcherEl, notificationCentreEl, powerEl,
-  networkEl, bluetoothEl, settingsEl, oskEl, calendarEl, lockEl,
-  extensionsOverlayEl, wallpaperMediaEl,
-]) {
-  root._connected = true;
-}
-
-const documentListeners = {};
-global.document = {
-  documentElement,
-  head: headEl,
-  get activeElement() {
-    return focusedEl && isInDocument(focusedEl) ? focusedEl : null;
-  },
-  getElementById: (id) => ({
-    outputs: outputsEl,
-    notifications: notificationsEl,
-    screencast: screencastEl,
-    anr: anrEl,
-    'tray-menu': trayMenuEl,
-    clipboard: clipboardEl,
-    launcher: launcherEl,
-    'notification-centre': notificationCentreEl,
-    'power-picker': powerEl,
-    'network-picker': networkEl,
-    'bluetooth-picker': bluetoothEl,
-    settings: settingsEl,
-    osk: oskEl,
-    calendar: calendarEl,
-    lock: lockEl,
-    'extensions-overlay': extensionsOverlayEl,
-    'wallpaper-media': wallpaperMediaEl,
-    'desktop-template': desktopTemplate,
-    'window-template': windowTemplate,
-  }[id]),
-  createElement: (tag) => new El(tag),
-  /* Listeners on the document itself, which the shell uses for the things
-     that hold for the whole desktop rather than for one element — the
-     right-click menu it turns off. Recorded so a test can fire one. */
-  addEventListener: (type, fn) => { (documentListeners[type] ??= []).push(fn); },
-  removeEventListener: (type, fn) => {
-    documentListeners[type] = (documentListeners[type] ?? [])
-      .filter((f) => f !== fn);
-  },
-};
-
-const windowListeners = {};
-/* What the shell re-dispatches queued messages with: the replay in
- * finishLayoutConfig hands each pending one back to the window as a
- * CustomEvent, so the stub needs both halves of that or the replay path is
- * untestable — and it is the path a wedged desktop is wedged behind. */
-global.CustomEvent = class {
-  constructor(type, init = {}) {
-    this.type = type;
-    this.detail = init?.detail;
-  }
-};
-global.window = {
-  webkit: { messageHandlers: { viewport: { postMessage: (m) => {
-    const msg = JSON.parse(m);
-    sent.push(msg);
-    if (msg.type === 'view.focus') pendingFocus.push(msg.id);
-  } } } },
-  addEventListener: (type, fn) => { (windowListeners[type] ??= []).push(fn); },
-  removeEventListener: (type, fn) => {
-    windowListeners[type] = (windowListeners[type] ?? []).filter((f) => f !== fn);
-  },
-  dispatchEvent: (event) => {
-    for (const fn of windowListeners[event.type] ?? []) fn(event);
-    return true;
-  },
-};
-global.ResizeObserver = class { observe() {} unobserve() {} };
-/* Frame callbacks run inline, and a timestamp is supplied because the fade
- * tween is driven by elapsed time. It advances by a frame each call so the
- * tween terminates instead of spinning at t=0. */
-let fakeClock = 0;
-global.requestAnimationFrame = (fn) => { fakeClock += 16; fn(fakeClock); };
-global.performance = { now: () => fakeClock };
-/* The reduced-motion query, as a test can drive it. One shared
-   MediaQueryList stands in for every query the shell asks about — the
-   shell only ever asks this one — so a test can flip `matches` and fire
-   `change` at the listeners the shell registered, exactly as an engine
-   does when the system setting moves under a running page. `media`
-   answers the query it was asked; `matches` is set before firing. */
-const reducedMotionQuery = {
-  media: '(prefers-reduced-motion: reduce)',
-  matches: false,
-  listeners: [],
-  addEventListener(type, fn) { if (type === 'change') this.listeners.push(fn); },
-  removeEventListener(type, fn) {
-    if (type === 'change') {
-      this.listeners = this.listeners.filter((f) => f !== fn);
-    }
-  },
-  addListener(fn) { this.listeners.push(fn); },
-  removeListener(fn) {
-    this.listeners = this.listeners.filter((f) => f !== fn);
-  },
-};
-global.matchMedia = (query) => ({
-  ...reducedMotionQuery,
-  media: query,
-  get matches() { return reducedMotionQuery.matches; },
-  /* Spread copies addEventListener by value; these close over the shared
-     list instead, or registering on the copy would register nowhere. */
-  addEventListener: (type, fn) => reducedMotionQuery.addEventListener(type, fn),
-  removeEventListener: (type, fn) =>
-    reducedMotionQuery.removeEventListener(type, fn),
-  addListener: (fn) => reducedMotionQuery.addListener(fn),
-  removeListener: (fn) => reducedMotionQuery.removeListener(fn),
-});
-/* Flip the system setting and tell the shell its query changed, the way
-   an engine does. */
-function setReducedMotion(matches) {
-  reducedMotionQuery.matches = matches;
-  for (const fn of [...reducedMotionQuery.listeners]) {
-    fn({ matches, media: reducedMotionQuery.media });
-  }
-}
-
-/* The tween engine, stubbed.
- *
- * The real one is data/shell/vendor/gsap.min.js and it is not loaded here: it
- * wants a window with a layout, and this file has an object with a Proxy for a
- * style. What the shell asks of it, though, is small and worth exercising
- * rather than stubbing to nothing — a fade whose samples never arrive is a
- * window that opens invisible, and that is exactly the kind of thing these
- * tests are for. So this runs the tween: numeric properties are interpolated
- * on the fake clock above, every callback fires, and the end state is applied.
- *
- * It is not GSAP. Eases are ignored, strings are assigned rather than parsed,
- * and staggers land together. Nothing here checks what an animation looks
- * like; what it checks is what the animation *sends* and what it leaves
- * behind. */
-const TWEEN_KEYS = new Set(['duration', 'ease', 'stagger', 'onUpdate',
-  'onComplete', 'onStart', 'clearProps', 'overwrite', 'immediateRender']);
-
-function applyTweenValues(target, values) {
-  for (const [key, value] of Object.entries(values)) {
-    if (TWEEN_KEYS.has(key)) continue;
-    if (target.style) target.style[key] = value;
-    else target[key] = value;
-  }
-}
-
-function runTween(targets, from, to) {
-  const list = Array.isArray(targets) ? targets : [targets];
-  const frames = Math.max(1, Math.round(((to.duration ?? 0.2) * 1000) / 16));
-
-  for (const target of list) {
-    if (from) applyTweenValues(target, from);
-    /* Only plain objects are interpolated. An element's styles are strings and
-       units as far as this file is concerned, so they jump to their end value;
-       a number on a bare object is the surface-opacity tween, and its
-       intermediate values are the whole point of it. */
-    const numeric = !target.style
-      ? Object.keys(to).filter((k) => !TWEEN_KEYS.has(k)
-        && typeof to[k] === 'number' && typeof target[k] === 'number')
-      : [];
-    const start = Object.fromEntries(numeric.map((k) => [k, target[k]]));
-
-    for (let frame = 1; frame <= frames; frame++) {
-      const t = frame / frames;
-      for (const key of numeric) target[key] = start[key] + (to[key] - start[key]) * t;
-      to.onUpdate?.();
-    }
-    applyTweenValues(target, to);
-    /* What GSAP's own `clearProps` does at the end: take the inline values off
-       again and leave the element to the stylesheet. Modelled because the
-       shell uses it to grow a notification into whatever size its text made it
-       — a stub that left the tween's own numbers behind would leave every
-       arrival pinned to the box it was measured against. */
-    if (to.clearProps && target.style) {
-      for (const key of String(to.clearProps).split(',')) {
-        target.style.removeProperty(key.trim());
-      }
-    }
-  }
-  to.onComplete?.();
-}
-
-/* `gsap.from` animates *from* the values it is given to whatever the element
- * already has, which is not the same as running the same values twice: a
- * notification growing in is growing to a height nothing has written down. So
- * the destination is read off the target before the start values are applied
- * over it. */
-function runFromTween(targets, vars) {
-  const list = Array.isArray(targets) ? targets : [targets];
-  for (const target of list) {
-    const destination = { duration: vars.duration, ease: vars.ease,
-      onUpdate: vars.onUpdate, onComplete: vars.onComplete,
-      clearProps: vars.clearProps };
-    for (const key of Object.keys(vars)) {
-      if (TWEEN_KEYS.has(key)) continue;
-      destination[key] = target.style ? target.style[key] : target[key];
-    }
-    runTween(target, vars, destination);
-  }
-}
-
-global.gsap = {
-  /* Accepted and ignored: what it sets — when the engine's frame callback goes
-     back to sleep, whether it promotes a layer — is about a browser, and there
-     is not one here. */
-  config: () => {},
-  defaults: () => {},
-  to: (targets, vars) => runTween(targets, null, vars),
-  from: (targets, vars) => runFromTween(targets, vars),
-  fromTo: (targets, from, to) => runTween(targets, from, to),
-  set: (targets, vars) => runTween(targets, null, { ...vars, duration: 0 }),
-  /* A timeline runs each tween as it is added and there is no clock to hold
-     the next one back, so it has finished as soon as it has anything on it.
-     onComplete therefore fires once, after the first tween: later ones still
-     run, on whatever the callback left behind. That is close enough for the
-     one thing that depends on it — a notification's exit ending in the element
-     being removed — and it is why nothing here should be given work to do
-     after an animation that this file cannot actually sequence. */
-  timeline: (config = {}) => {
-    let finished = false;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      config.onComplete?.();
-    };
-    const self = {
-      to: (targets, vars) => { runTween(targets, null, vars); finish(); return self; },
-      from: (targets, vars) => { runFromTween(targets, vars); finish(); return self; },
-      fromTo: (targets, from, to) => { runTween(targets, from, to); finish(); return self; },
-    };
-    return self;
-  },
-};
+const { createShellHarness } = require('./support/shell-harness.js');
+const harness = createShellHarness();
+const {
+  El, isInDocument, buildDesktop, buildWindow,
+  sent, pendingFocus, windowListeners, documentListeners,
+  documentElement, headEl, outputsEl, screencastEl, notificationsEl,
+  trayMenuEl, clipboardEl, launcherEl, notificationCentreEl, lockEl,
+  wallpaperMediaEl, desktopTemplate, windowTemplate,
+  setReducedMotion, emit, drainFocus, check,
+} = harness;
 
 /* Top-level const/let inside an eval stay in that eval's own scope, so the
  * shell's state is unreachable from out here unless it hands it over. */
@@ -675,7 +84,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + '   edge: edgeGapPx, homes: workspaceHomes, runtime: workspaceRuntime },'
   /* The tray menu's element, and the document's own listeners, so a test can
      see what was drawn and fire the click that missed it. */
-  + ' get anrEl() { return anrEl; },'
   + ' get trayMenuEl() { return trayMenuEl; },'
   + ' get clipboardEl() { return clipboardEl; },'
   + ' get launcherEl() { return launcherEl; },'
@@ -684,36 +92,12 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      answer a test can state exactly: everything else it draws is text
      handed to it. */
   + ' notificationAgeForTest: notificationAge,'
-  + ' get notificationDndForTest() { return notificationDndManual; },'
   + ' batteryTimeRemainingForTest: typeof batteryTimeRemaining !== "undefined" ? batteryTimeRemaining : undefined,'
-  + ' get dndAnnouncerForTest() { return dndAnnouncerEl; },'
-  + ' get powerEl() { return powerEl; },'
-  /* The power picker's two pure helpers: the duration the battery line is
-     drawn from and the sentence each profile gets. The mapping and the
-     rounding are answers a test can state exactly, which a rendered row is
-     not — the row is checked by what it carries, these by what they say. */
-  + ' powerForTest: { duration: formatBatteryDuration,'
-  + '   describe: powerProfileDescription, text: batteryTimeText },'
-  + ' get networkEl() { return networkEl; },'
-  + ' get bluetoothEl() { return bluetoothEl; },'
-  + ' get settingsEl() { return settingsEl; },'
-  + ' get oskEl() { return oskEl; },'
-  /* The calendar's element, and the two pure functions under the clock: what
-     the module says for a given moment, and which day the locale starts its
-     week on. Both are answers a test can state exactly, which nothing else the
-     bar draws is — the rest of it is a number the compositor sampled. */
-  + ' get calendarEl() { return calendarEl; },'
+  /* The clock's text for a given moment and config, which is a pure function
+     of the two and the one part of the bar a test can state exactly. */
   + ' statusOsdForTest: () => ({ timer: statusOsdTimer, output: statusOsdOutput }),'
   + ' clockTextForTest: clockText,'
   + ' applyClockForTest: applyClock,'
-  + ' calendarFirstDayForTest: calendarFirstDay,'
-  /* The two exception lists behind the week start, so a test can pin them
-     against the engine's own `getWeekInfo()` — the path a full engine takes
-     and this table is never consulted for. Two paths that never meet at run
-     time are exactly the pair that drifts. */
-  + ' calendarWeekdaySetsForTest: { sunday: CALENDAR_SUNDAY_FIRST,'
-  + '   saturday: CALENDAR_SATURDAY_FIRST },'
-  + ' calendarGridForTest: calendarGrid,'
   + ' scrollOffsetsForTest: scrollOffsets,'
   + ' get lockEl() { return lockEl; },'
   + ' applySessionLock: typeof applySessionLock !== "undefined" ? applySessionLock : undefined,'
@@ -723,16 +107,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      rather than a picture to draw, which is the one decision the page makes
      about the setting and is a pure function. */
   + ' wallpaperVideoForTest: wallpaperVideoUrl,'
-  /* The keyboard's own idea of Shift and which page it is on, which nothing
-     drawn on the page says directly — a test reading capitalisation off a
-     rendered key would be testing toUpperCase rather than the shell. */
-  + ' get oskShiftStateForTest() { return oskShiftState; },'
-  + ' get oskPageForTest() { return oskPage; },'
-  /* So a test can put the double-tap-lock timer somewhere it is not about to
-     collide with the fake clock's actual value, without reaching for the
-     fake clock itself — bumping that would also move every tween in every
-     other section of this file that runs after this one. */
-  + ' set oskShiftTappedAtForTest(v) { oskShiftTappedAt = v; },'
   /* What smart gaps decide, which is a question about the tree and the layout
      mode rather than about any pixel: whether this workspace holds a lone
      window that fills the tiling area. */
@@ -750,8 +124,6 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' edgeSnapRectForTest: edgeSnapRect,'
   + ' sanitizeWireRectForTest: sanitizeWireRect,'
   + ' sanitizeInboundForTest: sanitizeInbound,'
-  + ' get networkStateForTest() { return networkState; },'
-  + ' get bluetoothStateForTest() { return bluetoothState; },'
   + ' sanitizePartialWireRectForTest: sanitizePartialWireRect,'
   + ' setOverlayForTest: setOverlay, overlaysForTest: overlays,'
   + ' intersectClipRectForTest: typeof intersectClipRect !== "undefined" ? intersectClipRect : undefined,'
@@ -772,18 +144,8 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
      that widget reachable without a network: the fetch is stubbed nowhere and
      the line it composes is what the bar shows. */
   + ' weatherLineForTest: weatherLine,'
-  /* The keymap the compositor sent, which is the only thing the tutorial on
-     an empty desktop is drawn from. */
-  + ' keybindsForTest: () => keybinds,'
-  /* Custom bar widgets registered by a user script, and the registry and
-     manifest that hold them. Guarded because the feature is being built in
-     parallel with these tests: before it lands the names do not exist in the
-     shell, and a bare reference here would throw while evaluating the whole
-     shell source, taking every other check in the file with it. Once the
-     shell has landed them these are the same bindings it uses. */
-  + ' registerWidget: typeof registerWidget !== "undefined" ? registerWidget : undefined,'
-  + ' widgetRegistry: typeof widgetRegistry !== "undefined" ? widgetRegistry : undefined,'
-  + ' widgetSources: typeof widgetSources !== "undefined" ? widgetSources : undefined,'
+  /* Wallpaper extensions registered by a user script, and the registry and
+     manifest that hold them. */
   + ' registerWallpaper: typeof registerWallpaper !== "undefined" ? registerWallpaper : undefined,'
   + ' wallpaperRegistry: typeof wallpaperRegistry !== "undefined" ? wallpaperRegistry : undefined,'
   + ' applyWallpaperExtension: typeof applyWallpaperExtension !== "undefined" ? applyWallpaperExtension : undefined,'
@@ -803,22 +165,15 @@ const EXPORTS = ';globalThis.__shell = { views, workspaces, outputs, scrollOffse
   + ' panelSparklinePoints: typeof panelSparklinePoints !== "undefined" ? panelSparklinePoints : undefined,'
   + ' resetPanelSparkline: typeof resetPanelSparkline !== "undefined" ? resetPanelSparkline : undefined,'
   + ' PANEL_SPARKLINE_MAX: typeof PANEL_SPARKLINE_MAX !== "undefined" ? PANEL_SPARKLINE_MAX : undefined,'
-  + ' registerNotification: typeof registerNotification !== "undefined" ? registerNotification : undefined,'
-  + ' notificationRegistry: typeof notificationRegistry !== "undefined" ? notificationRegistry : undefined,'
-  + ' applyNotificationExtension: typeof applyNotificationExtension !== "undefined" ? applyNotificationExtension : undefined,'
-  + ' activeNotificationDescriptor: typeof activeNotificationDescriptor !== "undefined" ? activeNotificationDescriptor : undefined,'
   + ' showNotification: typeof showNotification !== "undefined" ? showNotification : undefined,'
   + ' notificationsMap: typeof notifications !== "undefined" ? notifications : undefined,'
   + ' applyGameMode: typeof applyGameMode !== "undefined" ? applyGameMode : undefined,'
   + ' get gameModeForTest() { return typeof gameMode !== "undefined" ? gameMode : undefined; },'
-  + ' viewportExtensions: typeof viewportExtensionsApi !== "undefined" ? viewportExtensionsApi : undefined,'
-  + ' applyShellExtensions: typeof applyShellExtensions !== "undefined" ? applyShellExtensions : undefined,'
   /* The extension-script URL gate and whether it was honoured, so a test can
      pin the allowed/blocked decisions (remote https blocked, file loopback
      allowed) that the CSP meta tag backs up but cannot itself enforce for a
      script the page creates. */
   + ' extensionScriptUrlAllowedForTest: typeof extensionScriptUrlAllowed !== "undefined" ? extensionScriptUrlAllowed : undefined,'
-  + ' shellExtensionScriptRejectedForTest: (id) => { try { return shellExtensionStatus.get(id)?.error ?? null; } catch (_) { return null; } },'
   /* The initial-config gate and the queue behind it, so a test can put the
      page back in the state a fresh load starts in — before the first config —
      and watch what opens the gate again. That gate is what a throwing
@@ -859,38 +214,7 @@ const src = order.map((f) => fs.readFileSync(`${shellDir}/${f}`, 'utf8')).join('
   + '\n' + EXPORTS;
 (0, eval)(src);
 
-function emit(message) {
-  /* Before the message and again after it. The compositor answers a
-     view.focus before it sends whatever happens next, so a round trip the
-     shell asked for outside an emit — a picker closing on a click, which
-     hands the keyboard back — has to have completed by the time the next
-     message is delivered. Draining only afterwards made that answer arrive
-     *after* the next event instead of before it, which showed up as a tray
-     menu that opened and was immediately closed again by the view.focused
-     belonging to the picker that closed before it. */
-  drainFocus();
-  for (const fn of windowListeners.viewport ?? []) fn({ detail: message });
-  drainFocus();
-}
-
-/* Bounded, because a shell bug that focuses in a loop should fail the test
-   rather than hang it. */
-function drainFocus() {
-  if (holdFocusEcho) return;
-  for (let guard = 0; pendingFocus.length > 0 && guard < 20; guard++) {
-    const id = pendingFocus.shift();
-    for (const fn of windowListeners.viewport ?? []) {
-      fn({ detail: { type: 'view.focused', id } });
-    }
-  }
-}
-
 /* --- drive it --------------------------------------------------------- */
-
-function check(label, cond) {
-  console.log(`${cond ? 'ok  ' : 'FAIL'} ${label}`);
-  if (!cond) process.exitCode = 1;
-}
 
 /* Scrolling is the sole built-in layout mode. package.json still passes
  * retired suite names on argv; map every one of them onto scrolling. */
@@ -1150,11 +474,9 @@ if (sessionTest) {
     };
 
     /* A colliding restore over live windows is refused whole — tree,
-     * catalog, homes, output assignment, floating slots and the DND flag
-     * alike (the flag is applied only after both refusals; see below) — so
+     * catalog, homes, output assignment and floating slots alike — so
      * the layout assertions below are what "refused" means. */
     globalThis.__shell.views.clear();
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
     open(1201, 'foot');
     open(1202, 'firefox');
     const liveWs = ws(1201);
@@ -1217,52 +539,33 @@ if (sessionTest) {
           && new RegExp(`\\b${openCount} windows?\\b`).test(line)));
     }
 
-    /* DND is applied only after both refusals: a refused restore must not
-     * toggle it as a side effect. (Before item 1 of this bundle it flipped
-     * first, so the colliding restore above — `notification_dnd: true` —
-     * turned DND on in the running session even though nothing landed.) */
-    globalThis.__shell.views.clear();
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-    open(1204, 'foot');
-    emit({ type: 'session.restore', state: JSON.stringify({
-      version: 1, notification_dnd: true, workspaces: {}, outputs: {}, floating: [] }) });
-    check('a restore refused over open windows does not flip DND',
-      globalThis.__shell.notificationDndForTest === false);
-    emit({ type: 'session.restore', state: '{"version":2,"notification_dnd":true,"workspaces":{}}' });
-    check('a wrong-version restore does not flip DND either',
-      globalThis.__shell.notificationDndForTest === false);
-    /* The other side: with no windows open the same flag still lands. */
-    globalThis.__shell.views.clear();
-    emit({ type: 'session.restore', state: JSON.stringify({
-      version: 1, notification_dnd: true, workspaces: {}, outputs: {}, floating: [] }) });
-    check('an accepted restore still applies its DND flag',
-      globalThis.__shell.notificationDndForTest === true);
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-
     /* Version and shape validation runs on the `JSON.parse` result directly:
      * standard last-wins for duplicate keys and numeric 1 for 1.0/1e0, while
      * non-objects, wrong versions and non-object `workspaces` are refused. */
     {
       const plant = (state) => {
         globalThis.__shell.views.clear();
-        emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+        globalThis.__shell.workspaces.delete(470);
+        globalThis.__shell.workspaceCatalog.delete(470);
         emit({ type: 'session.restore', state });
-        return globalThis.__shell.notificationDndForTest;
+        return treeLeaves(470) !== null;
       };
-      const withDnd = (fields) => JSON.stringify({ notification_dnd: true, ...fields });
+      const mark = '{"470":{"type":"leaf","app":"foot"}}';
+      const accepted = (version) => `{"version":${version},"workspaces":${mark}}`;
+      const withFields = (fields) => JSON.stringify(fields);
 
       check('a duplicate "version" key takes the last value (2 then 1 restores)',
-        plant('{"version":2,"version":1,"notification_dnd":true,"workspaces":{}}') === true);
+        plant(`{"version":2,"version":1,"workspaces":${mark}}`) === true);
       check('a duplicate "version" key takes the last value (1 then 2 refuses)',
-        plant('{"version":1,"version":2,"notification_dnd":true,"workspaces":{}}') === false);
-      plant('{"version":1,"notification_dnd":true,"workspaces":{},"workspaces":{"473":{"type":"leaf","app":"foot"}}}');
+        plant(`{"version":1,"version":2,"workspaces":${mark}}`) === false);
+      plant('{"version":1,"workspaces":{},"workspaces":{"473":{"type":"leaf","app":"foot"}}}');
       check('a duplicate "workspaces" key takes the last object',
         treeLeaves(473) !== null);
       globalThis.__shell.workspaces.delete(473);
 
       check('1.0 and 1e0 parse to integer version 1 and restore',
-        plant('{"version":1.0,"notification_dnd":true,"workspaces":{}}') === true
-          && plant('{"version":1e0,"notification_dnd":true,"workspaces":{}}') === true);
+        plant(accepted('1.0')) === true
+          && plant(accepted('1e0')) === true);
 
       check('non-object documents are refused',
         plant('null') === false
@@ -1270,21 +573,20 @@ if (sessionTest) {
           && plant('42') === false
           && plant('"hi"') === false);
       check('missing or non-integer versions are refused',
-        plant(withDnd({ workspaces: {} })) === false
-          && plant(withDnd({ version: '1', workspaces: {} })) === false
-          && plant(withDnd({ version: 1.5, workspaces: {} })) === false
-          && plant(withDnd({ version: 0, workspaces: {} })) === false);
+        plant(withFields({ workspaces: {} })) === false
+          && plant(withFields({ version: '1', workspaces: {} })) === false
+          && plant(withFields({ version: 1.5, workspaces: {} })) === false
+          && plant(withFields({ version: 0, workspaces: {} })) === false);
       check('missing, array or primitive workspaces is refused',
-        plant(withDnd({ version: 1 })) === false
-          && plant(withDnd({ version: 1, workspaces: [] })) === false
-          && plant(withDnd({ version: 1, workspaces: null })) === false
-          && plant(withDnd({ version: 1, workspaces: 'x' })) === false);
+        plant(withFields({ version: 1 })) === false
+          && plant(withFields({ version: 1, workspaces: [] })) === false
+          && plant(withFields({ version: 1, workspaces: null })) === false
+          && plant(withFields({ version: 1, workspaces: 'x' })) === false);
       check('malformed JSON is refused without throwing',
         plant('{"version":1,"workspaces":') === false);
 
       /* Restore one real workspace tree cleanly, then drop it so the next
        * block's foot slots are the only ones available. */
-      emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
       globalThis.__shell.views.clear();
       emit({ type: 'session.restore',
         state: '{"version":1,"workspaces":{"476":{"type":"leaf","app":"foot"}}}' });
@@ -1876,10 +1178,16 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     texts().length === 1 && texts()[0] === 'SELECT * FROM notes');
   before = sent.length;
   key(dialog(), 'Delete');
-  check('Delete forgets the entry the highlight is on, in the narrowed list',
-    sent.slice(before).some((m) => m.type === 'clipboard.forget' && m.id === 4));
+  check('Delete while editing a non-empty filter edits the filter rather than forgetting',
+    !sent.slice(before).some((m) => m.type === 'clipboard.forget'));
   check('and pastes nothing', !sent.slice(before)
     .some((m) => m.type === 'clipboard.paste'));
+  before = sent.length;
+  (dialog()?.listeners.keydown ?? []).forEach((fn) => fn({
+    key: 'Delete', target: rows()[0], preventDefault() {}, stopPropagation() {},
+  }));
+  check('Delete explicitly targeting a row still forgets the highlighted entry',
+    sent.slice(before).some((m) => m.type === 'clipboard.forget' && m.id === 4));
 
   /* Backspace in a text field is a character of what is being typed. The
      shared binding cannot tell the two apart — it treats Delete and Backspace
@@ -2347,7 +1655,82 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     age(0) === '');
 }
 
-/* The clock's format, and the calendar under it.
+/* The three competing overlay pickers exclude each other. Clipboard, launcher
+ * and notification centre dock to the same output and take the same keyboard:
+ * opening one takes the other two down — hidden, emptied, with their overlay
+ * rectangles cleared — rather than stranding the older one behind the newer,
+ * where neither its chord nor Escape could reach it. */
+{
+  const clipboard = () => globalThis.__shell.clipboardEl;
+  const launcher = () => globalThis.__shell.launcherEl;
+  const centre = () => globalThis.__shell.notificationCentreEl;
+  const command = (name) => emit({ type: 'shell.command', command: name, args: [] });
+  const overlayNames = () => [...globalThis.__shell.overlaysForTest.keys()];
+  const closeAll = () => {
+    if (!clipboard().hidden) command('clipboard');
+    if (!launcher().hidden) command('launcher');
+    if (!centre().hidden) command('notifications');
+  };
+
+  closeAll();
+  check('the competing pickers all start closed',
+    clipboard().hidden && launcher().hidden && centre().hidden);
+
+  /* Launcher over an open clipboard. */
+  command('clipboard');
+  check('the clipboard picker opens on its own', clipboard().hidden === false);
+  command('launcher');
+  check('opening the launcher takes the clipboard picker down',
+    launcher().hidden === false && clipboard().hidden === true
+    && clipboard().children.length === 0);
+  check('and clears its overlay rectangle rather than stranding it',
+    !overlayNames().includes('clipboard') && overlayNames().includes('launcher'));
+
+  /* Notification centre over an open launcher. */
+  command('notifications');
+  check('opening the notification centre takes the launcher down',
+    centre().hidden === false && launcher().hidden === true
+    && launcher().children.length === 0);
+  check('and its rectangle gives way to the centre',
+    !overlayNames().includes('launcher')
+    && overlayNames().includes('notifications-centre'));
+
+  /* Clipboard over an open notification centre. */
+  command('clipboard');
+  check('opening the clipboard picker takes the notification centre down',
+    clipboard().hidden === false && centre().hidden === true
+    && centre().children.length === 0);
+  check('and the centre rectangle is gone with it',
+    !overlayNames().includes('notifications-centre')
+    && overlayNames().includes('clipboard'));
+
+  /* The reverse pairs, so no direction is left to a chance load order. */
+  command('launcher');
+  check('the launcher also closes the clipboard picker in the other order',
+    launcher().hidden === false && clipboard().hidden === true);
+  command('notifications');
+  check('the centre closes the launcher and the clipboard in either order',
+    centre().hidden === false && launcher().hidden === true
+    && clipboard().hidden === true);
+  command('clipboard');
+  check('and the clipboard closes the centre again',
+    clipboard().hidden === false && centre().hidden === true
+    && launcher().hidden === true);
+  command('launcher');
+  check('the launcher closes the clipboard and the centre together',
+    launcher().hidden === false && clipboard().hidden === true
+    && centre().hidden === true);
+  check('with only the newest picker rectangle reported',
+    overlayNames().includes('launcher')
+    && !overlayNames().includes('clipboard')
+    && !overlayNames().includes('notifications-centre'));
+
+  closeAll();
+  check('and closing the last leaves all three down with no rectangles',
+    clipboard().hidden && launcher().hidden && centre().hidden);
+}
+
+/* The clock's format.
  *
  * The formatting is the one part of the bar that is a pure function of a
  * moment and a config: everything else the bar draws is a number the
@@ -2408,200 +1791,34 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     && /PM/i.test(clockOf({ locale: 'en-US' }, when)));
 
   /* A tag Intl cannot parse throws a RangeError, and this runs from a timer
-     once a second: unguarded, one bad character in a config file is a clock
+     once a minute: unguarded, one bad character in a config file is a clock
      that stops and takes every output after the first with it. */
   const nonsense = clockOf({ locale: 'not a tag!' }, when);
   check('a language tag the engine cannot parse still draws a clock',
     nonsense.startsWith('󰥔 ') && nonsense.includes('22'));
 
-  /* The format string. A template is the whole module — no glyph is added,
-     because adding one would leave no way to ask for a clock without it. */
-  check('a format string is expanded, and expanded exactly',
-    clockOf({ locale: 'de-DE', format: '%Y-%m-%d %H:%M:%S' }, when)
-      === '2026-08-22 14:05:09');
-  check('and it is the whole module: no glyph nobody asked for',
-    !clockOf({ format: '%H:%M' }, when).includes('󰥔'));
-  check('%I and %p are the twelve-hour pair',
-    /^02:05 PM$/.test(clockOf({ locale: 'en-US', format: '%I:%M %p' }, when)));
-  check('%e and %k pad with spaces where %d and %H pad with zeroes',
-    clockOf({ format: '%e|%d' }, new Date(2026, 7, 3, 4, 5)) === ' 3|03'
-    && clockOf({ format: '%k|%H' }, new Date(2026, 7, 3, 4, 5)) === ' 4|04');
-  check('%F, %T and %j are the compounds they are everywhere else',
-    clockOf({ format: '%F %T %j' }, when) === '2026-08-22 14:05:09 234');
-  if (hasGerman) {
-    check('the named conversions come from the locale, not from a table here',
-      clockOf({ locale: 'de-DE', format: '%A %B' }, when) === 'Samstag August');
-  }
-  check('a percent is a percent and an unknown conversion is left to be seen',
-    clockOf({ format: '100%% %Q' }, when) === '100% %Q');
-
-  /* Which day the week starts on is the locale's, not this file's: en-US and
-     en-GB are the same language and disagree about it, so nothing short of
-     asking about the region can be right. */
-  shell.applyClockForTest({ locale: 'en-US' });
-  check('a US week starts on Sunday', shell.calendarFirstDayForTest() === 0);
-  shell.applyClockForTest({ locale: 'en-GB' });
-  check('and a British one on Monday, in the same language',
-    shell.calendarFirstDayForTest() === 1);
-  shell.applyClockForTest({ locale: 'de-DE' });
-  check('as does a German one', shell.calendarFirstDayForTest() === 1);
-  shell.applyClockForTest({ locale: 'ar-EG' });
-  check('and a week can start on a Saturday, which two answers cannot say',
-    shell.calendarFirstDayForTest() === 6);
-
-  /* The table behind all of that, for the engine with no `Intl.Locale` to ask:
-     three answers, not two, and the language subtag is not a region — "en"
-     uppercased is a two-letter string, and reading it as one is how en-US came
-     back as Monday. */
-  check('the fallback table knows the three answers apart',
-    calendarFirstDayOfRegion('US') === 0
-    && calendarFirstDayOfRegion('EG') === 6
-    && calendarFirstDayOfRegion('FR') === 1
-    && calendarFirstDayOfRegion('EN') === 1);
-
-  /* --- the grid ------------------------------------------------------- */
-
-  /* On a locale whose digits and month names this file can compare with, since
-     what the checks below are about is the grid rather than the names in it —
-     the names are the section above. */
-  shell.applyClockForTest({ locale: 'en-GB' });
-
-  const calendar = () => shell.calendarEl;
-  const panel = () => calendar().children[0];
-  const cells = () => panel()?.children[1]?.children ?? [];
-  const dayCells = () => [...cells()].filter((el) => el._classes.has('calendar-day'));
-  const weekdayCells = () =>
-    [...cells()].filter((el) => el._classes.has('calendar-weekday'));
-  const title = () => panel()?.children[0]?.children[1]?.textContent;
-  const arrow = (i) => panel().children[0].children[i];
-  const todayButton = () => panel().children[2].children[0];
-  const clickEl = (el) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  const fire = (type) => (documentListeners[type] ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  const overlayRects = (from) => sent.slice(from)
-    .filter((m) => m.type === 'shell.overlay').at(-1)?.rects ?? null;
-
-  const host = shell.outputs.get(shell.activeOutput);
-  const clockEl = host.modules.clock;
-  /* Where a clock really sits: the right-hand end of the bar. The stub answers
-     every measurement with the whole screen otherwise, which would make the
-     clamp below untestable — a panel hanging off a 1920-wide clock is a panel
-     hanging off nothing in particular. */
-  clockEl.__rect = { left: 1700, top: 4, width: 120, height: 24 };
-
-  let before = sent.length;
-  clickEl(clockEl);
-  check('clicking the clock opens the calendar', calendar().hidden === false);
-  check('and the keyboard lands on its first control, the previous-month arrow',
-    arrow(0)._focused === true);
-  check('under the clock that was clicked, not over the middle of the desk',
-    calendar().style.top === '32px' && calendar().style.left === '1641px');
-  check('and the compositor is told where it is, or it is behind the windows',
-    (overlayRects(before) ?? []).length > 0);
-
-  check('a week of headings and six weeks of days, always the same six',
-    weekdayCells().length === 7 && dayCells().length === 42);
-  check('the week starts on the day the locale starts it on',
-    weekdayCells()[0].textContent === calendarWeekdayName(calendarFirstDay()));
-  const today = new Date();
-  const marked = dayCells().filter((el) => el._classes.has('today'));
-  check('exactly one day is marked as today',
-    marked.length === 1 && marked[0].textContent === String(today.getDate()));
-  check('and it is a day of this month rather than a neighbour\'s',
-    !marked[0]._classes.has('adjacent'));
-  check('the days either side of the month are drawn, dimmed',
-    dayCells().some((el) => el._classes.has('adjacent')));
-
-  const thisMonth = title();
-  clickEl(arrow(2));
-  check('the next arrow steps the month', title() !== thisMonth);
-  check('and nothing is marked on a month that does not hold today',
-    dayCells().filter((el) => el._classes.has('today')).length === 0);
-  /* Pin a month-end date (30 Nov 2026, a Monday) that appears as a leading
-     adjacent day in December 2026's six-week grid, so the spillover case is
-     exercised every day of the year rather than only at month boundaries. */
-  const decGrid = shell.calendarGridForTest({ year: 2026, month: 11 }, new Date(2026, 10, 30));
-  const decDays = decGrid.children.filter((el) => el._classes.has('calendar-day'));
-  check('a month-end day shown in the next month\'s leading week is adjacent, never today',
-    decDays.some((el) => el._classes.has('adjacent') && el.textContent === '30')
-    && decDays.filter((el) => el._classes.has('today')).length === 0);
-  check('with the panel still where it was: paging must not move it',
-    calendar().style.top === '32px' && calendar().style.left === '1641px');
-
-  clickEl(arrow(0));
-  check('and the previous arrow steps back to it', title() === thisMonth);
-
-  /* Twelve steps forward is a year, which is the arithmetic that goes wrong
-     when a month is stepped by adding one to a number rather than by asking
-     Date for the answer. */
-  for (let i = 0; i < 12; i++) clickEl(arrow(2));
-  check('a year forward is the same month again, in a different year',
-    title() !== thisMonth
-    && title().replace(/\d+/, '') === thisMonth.replace(/\d+/, ''));
-  clickEl(todayButton());
-  check('and today\'s date, which is also the way back, is the way back',
-    title() === thisMonth
-    && dayCells().filter((el) => el._classes.has('today')).length === 1);
-
-  before = sent.length;
-  clickEl(clockEl);
-  check('clicking the clock again takes it down', calendar().hidden === true);
-  check('and the rectangle over the windows goes with it',
-    (overlayRects(before) ?? []).length === 0);
-
-  clickEl(clockEl);
-  fire('click');
-  check('a click that missed the calendar takes it down too',
-    calendar().hidden === true);
-
-  clickEl(clockEl);
-  clickEl(panel());
-  check('but a click on the calendar itself does not: it is mostly text',
-    calendar().hidden === false);
-  fire('click');
-
-  /* Reopening starts on today rather than where it was left, which is the
-     difference between a glance and something that has to be read. */
-  clickEl(clockEl);
-  clickEl(arrow(2));
-  clickEl(clockEl);
-  clickEl(clockEl);
-  check('and it always reopens on this month, not on the one paged to',
-    title() === thisMonth);
-  fire('click');
-
-  /* The keyboard's way in, for a desk with no pointer on the bar — the pair
-     the network and power pickers each have. */
-  emit({ type: 'shell.command', command: 'calendar', args: [] });
-  check('the shell verb opens it as well', calendar().hidden === false);
-  emit({ type: 'shell.command', command: 'calendar', args: [] });
-  check('and closes it again', calendar().hidden === true);
-
-  /* And the bar going away takes it with it. Under `bar: auto` that happens a
-     second after it was opened — the bar is only up while Mod4 is held — and a
-     dropdown pointing at a bar nobody can see is a rectangle the compositor
-     goes on drawing over the windows. Driven here with the per-output toggle,
-     which is the same relayout by a different route. */
-  clickEl(clockEl);
-  emit({ type: 'shell.command', command: 'bar.toggle', args: [] });
-  check('hiding the bar takes the calendar hanging off it down',
-    calendar().hidden === true);
-  emit({ type: 'shell.command', command: 'bar.toggle', args: [] });
-  check('and the bar comes back without it', calendar().hidden === true);
+  /* The old strftime template is gone: a format field no longer replaces the
+     Intl shape, and no percent escapes leak into the clock. */
+  const withLegacyFormat = clockOf({
+    locale: 'de-DE', hour12: false, format: '%Y-%m-%d %H:%M:%S',
+  }, when);
+  check('a legacy format template no longer replaces the Intl clock',
+    withLegacyFormat === clockOf({ locale: 'de-DE', hour12: false }, when)
+    && !withLegacyFormat.includes('%'));
 
   /* The config path, rather than the exported function: the block has to
      survive the compositor's own message, and `clock` absent has to be the
      shipped behaviour rather than an error. */
   emit({ type: 'config', layout: mode,
-    clock: { locale: 'de-DE', hour12: false, format: '%d.%m.%Y %H:%M' } });
+    clock: { locale: 'de-DE', hour12: false } });
   check('the config message carries the clock block to the page',
-    shell.clockTextForTest(when) === '22.08.2026 14:05');
+    shell.clockTextForTest(when).includes('14:05')
+    && !/[AP]M/.test(shell.clockTextForTest(when)));
   emit({ type: 'config', layout: mode });
   check('and a config without one goes back to the shipped shape',
     shell.clockTextForTest(when).startsWith('󰥔 '));
 
-  delete clockEl.__rect;
+  shell.applyClockForTest(null);
 }
 
 /* --- W3E-04: duplicate Config reply does no rebuild/work ----------------
@@ -2609,15 +1826,12 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
  * An output.layout sends view.query, whose Config reply usually repeats the
  * previous Config verbatim. That echo used to run the whole apply pipeline:
  * write every theme/motion/gap/border root property again, clear the clock
- * formatter cache and rebuild an open calendar, re-run extension pipelines and
- * re-filter the keymap. Here the reply is fed the same object shape twice after
- * an identical output.layout and the observable work is counted.
+ * formatter cache, re-run extension pipelines and re-filter the keymap. Here
+ * the reply is fed the same object shape twice after an identical
+ * output.layout and the observable work is counted.
  * --------------------------------------------------------------------- */
 {
   const shell = globalThis.__shell;
-  const calendar = () => shell.calendarEl;
-  const host = shell.outputs.get(shell.activeOutput);
-  const clockEl = host?.modules?.clock;
   const baseInfo = {
     name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
     usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
@@ -2633,11 +1847,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     binds: [{ chord: 'Mod4+Return', action: 'shell.launcher' }],
   };
   emit(cfg);
-  const clickEl = (el) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  clickEl(clockEl);
-  const panelNode = calendar().children[0];
-  const openBefore = calendar().hidden === false && panelNode !== undefined;
 
   /* The same output.layout the compositor sends when a layer surface changes:
      it sets up the identical view.query reply that follows. */
@@ -2673,16 +1882,13 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
 
   check('a duplicate Config still replaces shellConfig',
     shell.shellConfigForTest === dupCfg);
-  check('a duplicate Config does not rebuild an open calendar',
-    openBefore && calendar().hidden === false && calendar().children[0] === panelNode);
   check('a duplicate Config writes no root style properties',
     styleWrites === 0, `writes=${styleWrites}`);
   check('a duplicate Config does not clear the clock formatter cache or redraw clocks',
     formatterBuilds === 0, `formatters=${formatterBuilds}`);
 
-  /* Put the desktop back: close the calendar and restore the shipped config
-     and root properties so the sections after this one start clean. */
-  clickEl(clockEl);
+  /* Put the desktop back: restore the shipped config and root properties so
+     the sections after this one start clean. */
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
   for (const property of [
     '--bg', '--fg', '--gap', '--gap-outer', '--window-radius', '--window-border',
@@ -2693,208 +1899,13 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   }
 }
 
-/* The grid, month by month and locale by locale.
- *
- * What is above is structural — one heading row and six rows of seven — and
- * its one assertion about the headings compares the shell's grid with the
- * shell's own `calendarWeekdayName(firstDay)`, which is the shell agreeing
- * with itself. Everything below computes both answers independently: which
- * weekday a date falls on comes from `Date.getDay()`, and what the locale
- * calls that weekday comes from the engine's own `Intl` data. A grid whose
- * columns started on one day while its headings named another fails here
- * whatever the code believed, and so does one that drew the same month under
- * two locales that start their week on different days.
- *
- * The months are the ones that go wrong: December 2026 and January 2027 are
- * the two sides of a year boundary, so one trails a week into the new year and
- * the other leads out of the old one; February 2028 is the leap one and
- * February 2025 the short one; November 2026 opens on a Sunday, which is a
- * whole leading week for a Monday-first desk and none at all for a
- * Sunday-first one, and June 2026 opens on a Monday, the mirror image; and
- * December 2026 is drawn under all three week starts, because CLDR has three
- * answers and a calendar that can only say two is wrong for a Saturday-first
- * desk every week of the year.
- */
-{
-  const shell = globalThis.__shell;
-  /* 7 January 2024 was a Sunday, so this is `day` counted from Sunday. */
-  const weekdayName = (locale, day) =>
-    new Intl.DateTimeFormat(locale, { weekday: 'short' })
-      .format(new Date(2024, 0, 7 + day));
-
-  /* The grid as the shell draws it, next to the arithmetic that says what each
-     cell ought to hold. Nothing below reads a number back out of the shell:
-     `lead` is how far the first of the month is from the week's first day, and
-     the dates are that distance walked back from the first and then forward. */
-  const gridOf = (locale, view) => {
-    shell.applyClockForTest({ locale });
-    const grid = shell.calendarGridForTest(view, new Date(2026, 11, 12));
-    const headings = grid.children
-      .filter((el) => el._classes.has('calendar-weekday'));
-    const days = grid.children.filter((el) => el._classes.has('calendar-day'));
-    const first = shell.calendarFirstDayForTest();
-    const lead = (new Date(view.year, view.month, 1).getDay() - first + 7) % 7;
-    const inMonth = new Date(view.year, view.month + 1, 0).getDate();
-    const dateAt = (i) => new Date(view.year, view.month, 1 - lead + i);
-    return {
-      headings, days, first, lead, inMonth, dateAt,
-      numbers: days.map((el) => el.textContent),
-      plain: days.filter((el) => !el._classes.has('adjacent')),
-    };
-  };
-
-  /* `lead` and `trail` are the first and last rows as they will be drawn, so
-     the literal a reader checks by hand is the literal in the file. */
-  const cases = [
-    { locale: 'en-US', view: { year: 2026, month: 11 }, first: 0,
-      lead: '29 30 1 2 3 4 5', trail: '3 4 5 6 7 8 9' },
-    { locale: 'en-GB', view: { year: 2026, month: 11 }, first: 1,
-      lead: '30 1 2 3 4 5 6', trail: '4 5 6 7 8 9 10' },
-    { locale: 'en-US', view: { year: 2027, month: 0 }, first: 0,
-      lead: '27 28 29 30 31 1 2', trail: '31 1 2 3 4 5 6' },
-    { locale: 'en-GB', view: { year: 2027, month: 0 }, first: 1,
-      lead: '28 29 30 31 1 2 3', trail: '1 2 3 4 5 6 7' },
-    /* The third answer: a week that starts on Saturday, which a
-       Sunday-or-Monday flag could not express. */
-    { locale: 'ar-EG', view: { year: 2026, month: 11 }, first: 6,
-      lead: '28 29 30 1 2 3 4', trail: '2 3 4 5 6 7 8' },
-    { locale: 'ar-EG', view: { year: 2027, month: 0 }, first: 6,
-      lead: '26 27 28 29 30 31 1', trail: '30 31 1 2 3 4 5' },
-    /* A month opening on the week's own first day has no leading week; the
-       same month under the other week start has six leading days, and the one
-       before it a whole seven. */
-    { locale: 'en-GB', view: { year: 2026, month: 5 }, first: 1,
-      lead: '1 2 3 4 5 6 7', trail: '6 7 8 9 10 11 12' },
-    { locale: 'en-US', view: { year: 2026, month: 5 }, first: 0,
-      lead: '31 1 2 3 4 5 6', trail: '5 6 7 8 9 10 11' },
-    { locale: 'en-GB', view: { year: 2026, month: 10 }, first: 1,
-      lead: '26 27 28 29 30 31 1', trail: '30 1 2 3 4 5 6' },
-    /* February, long and short. */
-    { locale: 'en-GB', view: { year: 2028, month: 1 }, first: 1,
-      lead: '31 1 2 3 4 5 6', trail: '6 7 8 9 10 11 12' },
-    { locale: 'en-US', view: { year: 2025, month: 1 }, first: 0,
-      lead: '26 27 28 29 30 31 1', trail: '2 3 4 5 6 7 8' },
-  ];
-
-  for (const c of cases) {
-    const tag = `${c.locale} ${c.view.year}`
-      + `-${String(c.view.month + 1).padStart(2, '0')}`;
-    const g = gridOf(c.locale, c.view);
-
-    check(`${tag}: the week starts where the locale starts it`,
-      g.first === c.first);
-    check(`${tag}: seven headings over six weeks of seven`,
-      g.headings.length === 7 && g.days.length === 42);
-    check(`${tag}: the leading week is ${c.lead}`,
-      g.numbers.slice(0, 7).join(' ') === c.lead);
-    check(`${tag}: the trailing week is ${c.trail}`,
-      g.numbers.slice(35).join(' ') === c.trail);
-    /* The one assertion that matters: the heading over a column is the name of
-       the weekday of the dates in it, month after month. */
-    check(`${tag}: every heading names the weekday of the column under it`,
-      g.days.every((el, i) => g.headings[i % 7].textContent
-        === weekdayName(c.locale, g.dateAt(i).getDay())));
-    check(`${tag}: every cell is the day it should be`,
-      g.days.every((el, i) => el.textContent === String(g.dateAt(i).getDate())));
-    check(`${tag}: exactly the month's own days are unmarked, after ${g.lead}`,
-      g.plain.length === g.inMonth
-      && g.days.filter((el) => el._classes.has('adjacent')).length
-        === 42 - g.inMonth
-      && !g.days[g.lead]._classes.has('adjacent')
-      && (g.lead === 0 || g.days[g.lead - 1]._classes.has('adjacent')));
-    check(`${tag}: and the grid runs from the week's first day to its last`,
-      g.dateAt(0).getDay() === c.first
-      && g.dateAt(41).getDay() === (c.first + 6) % 7);
-  }
-
-  /* The leap February is the month a grid built off "twenty-eight days" loses
-     a day from, and the short one is where a grid built off "twenty-nine"
-     invents one. */
-  const leap = gridOf('en-GB', { year: 2028, month: 1 });
-  check('February 2028 is drawn with its twenty-ninth day',
-    leap.plain.length === 29 && leap.numbers.includes('29'));
-  const short = gridOf('en-US', { year: 2025, month: 1 });
-  check('and February 2025 with twenty-eight, none of them a 29th',
-    short.plain.length === 28 && !short.plain.some((el) => el.textContent === '29'));
-
-  /* The table behind the week start, for an engine with no `Intl.Locale`.
-   *
-   * Nothing at run time compares it with the engine's own data, because on a
-   * full engine the table is never reached — which is exactly how the two
-   * paths drift into disagreeing and leave the same locale on two builds of
-   * the shell drawing two different weeks. Pinned here region by region
-   * against `getWeekInfo()`, which is CLDR's answer, so a failure means CLDR
-   * has moved and the table has to follow it. */
-  const weekStartOf = (region) => {
-    try {
-      const locale = new Intl.Locale(`und-${region}`);
-      const info = typeof locale.getWeekInfo === 'function'
-        ? locale.getWeekInfo() : locale.weekInfo;
-      return info && Number.isFinite(info.firstDay) ? info.firstDay % 7 : null;
-    } catch (e) {
-      return null;
-    }
-  };
-  const sets = shell.calendarWeekdaySetsForTest;
-  const offenders = (set, want) => [...set].filter((region) => {
-    const start = weekStartOf(region);
-    return start !== null && start !== want;
-  });
-  if (weekStartOf('US') === 0) {
-    const sundayWrong = offenders(sets.sunday, 0);
-    const saturdayWrong = offenders(sets.saturday, 6);
-    check('every region the fallback calls Sunday-first starts on Sunday'
-      + (sundayWrong.length ? ` (${sundayWrong.join(', ')})` : ''),
-      sundayWrong.length === 0);
-    check('and every Saturday-first one starts on Saturday'
-      + (saturdayWrong.length ? ` (${saturdayWrong.join(', ')})` : ''),
-      saturdayWrong.length === 0);
-  }
-  check('a Chinese week starts on Monday, which is what the engine says too',
-    calendarFirstDayOfRegion('CN') === 1);
-  check('and so does an Emirati one: neither starts on Sunday or Saturday',
-    calendarFirstDayOfRegion('AE') === 1);
-
-  /* And the whole path, not just the table: with `Intl.Locale` gone the week
-     start has to come out of the tag itself, and the headings still have to
-     sit over the columns they name. */
-  const realLocale = Intl.Locale;
-  try {
-    Intl.Locale = undefined;
-    shell.applyClockForTest({ locale: 'en-US' });
-    check('with no Intl.Locale at all a US tag still starts the week on Sunday',
-      shell.calendarFirstDayForTest() === 0);
-    shell.applyClockForTest({ locale: 'en-GB' });
-    check('and a British tag on Monday', shell.calendarFirstDayForTest() === 1);
-    shell.applyClockForTest({ locale: 'zh-CN' });
-    check('and a Chinese tag on Monday, as the engine\'s data would have said',
-      shell.calendarFirstDayForTest() === 1);
-    const fallbackGrid = shell.calendarGridForTest({ year: 2026, month: 11 },
-      new Date(2026, 11, 12));
-    const fallbackHeadings = fallbackGrid.children
-      .filter((el) => el._classes.has('calendar-weekday'));
-    const fallbackDays = fallbackGrid.children
-      .filter((el) => el._classes.has('calendar-day'));
-    check('and the headings still name the columns under them',
-      fallbackDays[0].textContent === '30'
-      && fallbackHeadings[0].textContent === weekdayName('zh-CN', 1));
-  } finally {
-    Intl.Locale = realLocale;
-  }
-
-  /* Every check above chose a locale; leave the harness in the shipped shape,
-     which is what the config message at the end of the section before this one
-     had already done. */
-  shell.applyClockForTest(null);
-}
-
 /* Placement on a two-monitor desk. The shell is one page spanning the whole
  * layout — two 2560x1440 monitors are one 5120x1440 canvas to it — so a
  * picker centred at 50%/50% of the page lands on the seam between two
  * monitors rather than in the middle of either. `#clipboard` is instead
- * docked over the active output's own rect from renderClipboard, the same
- * way `#osk` is docked from renderOsk, and this is the one thing the harness
- * can actually observe about that without a real layout engine: the inline
+ * docked over the active output's own rect from renderClipboard, and this is
+ * the one thing the harness can actually observe about that without a real
+ * layout engine: the inline
  * style renderClipboard set from `output.rect`. */
 {
   const picker = () => globalThis.__shell.clipboardEl;
@@ -2923,738 +1934,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   ] });
 }
 
-/* The two radio pickers. NetworkManager and BlueZ are on the system bus, which
- * the page cannot reach; the compositor reads them and sends a snapshot, and
- * everything here is what the shell does with one. What is worth checking is
- * that a row sends the verb the compositor accepts and nothing else — a picker
- * that names an access point by object path, or asks to connect to a network
- * it should be asking for a passphrase for, is a picker that does nothing at
- * all on a real desktop. */
-{
-  const picker = () => globalThis.__shell.networkEl;
-  /* The docking box `picker()` names to the compositor is only ever the
-     output-sized frame the dialog is centred in — see renderNetworkPicker's
-     own comment for why. Everything actually drawn is one level in, inside
-     the `.radio-dialog` that box holds. */
-  const dialog = () => picker().children[0];
-  const rows = () => (dialog()?.children[1]?.children ?? [])
-    .map((item) => item.children[0]);
-  const click = (el, event = {}) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
-  const key = (el, k) => (el.listeners.keydown ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, key: k }));
-  const fire = (type) => (documentListeners[type] ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-
-  const snapshot = (extra = {}) => ({
-    type: 'network.update',
-    available: true,
-    wireless: true,
-    enabled: true,
-    state: 'connected',
-    ssid: 'kitchen',
-    access_points: [
-      { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-      { ssid: 'office', strength: 70, security: 'wpa2', known: true, active: false },
-      { ssid: 'neighbour', strength: 61, security: 'wpa2', known: false, active: false },
-      { ssid: 'cafe', strength: 40, security: '', known: false, active: false },
-      { ssid: 'campus', strength: 30, security: 'enterprise', known: false, active: false },
-      { ssid: 'library', strength: 24, security: 'owe', known: false, active: false },
-    ],
-    ...extra,
-  });
-
-  /* Where every open actually starts. `networkState` is null until the
-     worker's first D-Bus read comes back, and the picker is on screen before
-     that — so this is the first frame somebody sees, and it has to say it is
-     looking rather than accuse a NetworkManager that has not been asked. */
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('a picker opened before the first snapshot says it is looking',
-    dialog().children[1].children[0].textContent === 'Looking…');
-  emit({ type: 'shell.command', command: 'network', args: [] });
-
-  emit(snapshot());
-  check('a snapshot is kept but nothing is drawn until the picker is asked for',
-    picker().children.length === 0);
-
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('the binding opens the picker', picker().hidden === false);
-  /* Absent `enabled` is the open: a scan is the radio transmitting, so the
-     compositor does not start one until something says it is being looked
-     at. */
-  check('and says it is open, which is what starts the scan',
-    sent.slice(before).some((m) => m.type === 'network.scan' &&
-      m.enabled === undefined));
-  check('every access point the compositor listed is a row',
-    rows().length === 6);
-  check('the one in use says so',
-    rows()[0]._classes.has('active') &&
-    rows()[0].children[2].textContent === 'connected');
-  check('a network with a saved connection is marked as one',
-    rows()[1].children[2].textContent === 'saved');
-  check('an open one says that rather than nothing',
-    rows()[3].children[2].textContent === 'open');
-  /* The one word that changes what the row does: a passphrase is the wrong
-     question for an enterprise network, and the picker has to know before it
-     offers a box. */
-  check('and an enterprise one is named as what it is',
-    rows()[4].children[2].textContent === 'enterprise');
-  /* Enhanced Open is encrypted, and has no credential: a lock on the row —
-     before the compositor classified it, this was drawn as open — and a click
-     that joins it with no passphrase box, because there is nothing to type
-     into one. */
-  check('an Enhanced Open network is drawn as secured rather than open',
-    rows()[5].children[2].textContent === '' &&
-    rows()[5].children.some((c) => c._classes.has('radio-lock')));
-
-  before = sent.length;
-  click(rows()[0]);
-  check('clicking the network in use leaves it',
-    sent.slice(before).some((m) => m.type === 'network.disconnect'));
-
-  before = sent.length;
-  click(rows()[1]);
-  check('a saved network is joined with no passphrase asked for',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'office' && m.passphrase === undefined));
-
-  before = sent.length;
-  click(rows()[3]);
-  check('and so is an open one',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'cafe' && m.passphrase === undefined));
-
-  before = sent.length;
-  click(rows()[4]);
-  check('an enterprise network is not offered a passphrase box it cannot use',
-    !sent.slice(before).some((m) => m.type === 'network.connect') &&
-    dialog().children[2]?._classes.has('radio-error') === true);
-
-  before = sent.length;
-  click(rows()[5]);
-  check('and Enhanced Open joins from the click, with no box to type in',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'library' && m.passphrase === undefined) &&
-    dialog().children[1].children.length === 6);
-
-  /* The passphrase box, which is the one part of this shell that receives real
-     typed text. The out-of-process shell is a Wayland client, so keys reach it
-     the way they reach any client — once something moves the keyboard, which
-     is what `shell.focus` is for. */
-  emit({ type: 'view.focused', id: 3 });
-  emit(snapshot());
-  before = sent.length;
-  click(rows()[2]);
-  check('an unknown secured network asks for a passphrase rather than joining',
-    !sent.slice(before).some((m) => m.type === 'network.connect'));
-
-  const box = () => dialog().children[1].children[2].children[1];
-  check('the box is under the row it belongs to',
-    box()?._classes.has('radio-passphrase') === true);
-  const input = () => box().children[0];
-  check('and it is a password field, not a plain one',
-    input().type === 'password');
-
-  before = sent.length;
-  key(input(), 'Enter');
-  check('an empty passphrase sends nothing at all',
-    !sent.slice(before).some((m) => m.type === 'network.connect'));
-  /* And it says why, rather than returning silently: a submit that does
-     nothing visible is indistinguishable from a frozen picker, which is
-     the one reading the settings fields never leave available — each of
-     theirs states its refusal under the row it belongs to. */
-  check('and the refusal is explained in the box instead',
-    box().querySelector('.radio-passphrase-error')?.textContent ===
-      'Enter a passphrase to join.' &&
-    input().getAttribute('aria-invalid') === 'true');
-  /* Typing again takes the refusal away, the way a settings field's
-     clears once the value is one that will be sent. The harness sets
-     `value` directly rather than firing an `input` event for it, so the
-     event is fired here the way a browser would after a keystroke. */
-  input().value = 'x';
-  (input().listeners.input ?? []).forEach((fn) => fn({}));
-  check('and typing takes the explanation away',
-    box().querySelector('.radio-passphrase-error') === null &&
-    input().getAttribute('aria-invalid') === null);
-  input().value = '';
-
-  /* A snapshot arrives several times a second while the radio scans, and a
-     redraw rebuilds the picker from nothing — which would throw away a
-     half-typed passphrase on a message nobody sent. */
-  input().value = 'part';
-  emit(snapshot({ scanning: true }));
-  check('a snapshot arriving mid-passphrase does not rebuild the box under it',
-    input().value === 'part');
-
-  input().value = 'hunter2';
-  before = sent.length;
-  key(input(), 'Enter');
-  check('Enter joins the network with what was typed',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === 'neighbour' && m.passphrase === 'hunter2'));
-  /* Joining takes seconds and fails often — a mistyped passphrase is the usual
-     reason — and a picker that closed on submit would take the answer with
-     it. */
-  check('and the picker stays up to show what came of it',
-    picker().hidden === false);
-  /* The keyboard stays with it. It used to go back to the window here, which
-     was right when the box was the only part of this picker a keyboard could
-     reach; now the rows can be steered, and handing the keyboard away while
-     the list is still on screen would put it back out of reach. */
-  check('and keeps the keyboard, because the list is still there to steer',
-    !sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 3));
-
-  click(rows()[2]);
-  before = sent.length;
-  key(input(), 'Escape');
-  check('Escape abandons the box without joining anything',
-    !sent.slice(before).some((m) => m.type === 'network.connect') &&
-    dialog().children[1].children[2].children.length === 1);
-  check('and leaves the picker up rather than taking it down with the box',
-    picker().hidden === false);
-
-  before = sent.length;
-  click(dialog().children[0].children[1]);
-  /* Absent `enabled` rather than the opposite of what was drawn: the snapshot
-     the picker drew from may already be stale, and a computed opposite would
-     turn the radio back on a moment after somebody turned it off. */
-  check('the header switch toggles the radio without saying which way',
-    sent.slice(before).some((m) => m.type === 'network.radio' &&
-      m.enabled === undefined));
-
-  emit(snapshot({ error: 'Secrets were required, but not provided' }));
-  check('and what NetworkManager said about a refusal is drawn on the picker',
-    dialog().children.at(-1).textContent.includes('Secrets were required'));
-
-  before = sent.length;
-  fire('click');
-  check('a click that missed takes the picker down', picker().hidden === true);
-  check('and stops the scan, which is a radio nobody is looking at',
-    sent.slice(before).some((m) => m.type === 'network.scan' &&
-      m.enabled === false));
-
-  emit({ type: 'network.update', available: false });
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('no NetworkManager is said rather than drawn as an empty list',
-    dialog().children[1].children[0].textContent.includes('NetworkManager'));
-  emit({ type: 'network.update', available: true, wireless: true, enabled: false });
-  check('and a radio that is switched off says that instead',
-    dialog().children[1].children[0].textContent.includes('switched off'));
-  emit({ type: 'shell.command', command: 'network', args: [] });
-}
-
-/* An SSID is drawn sanitized: control, bidi-override and zero-width
- * characters are stripped where a name is shown — the row, the spoken
- * name, the passphrase prompt — so a neighbouring broadcaster cannot draw
- * a trusted name reordered or invisible-spoofed. The name a join is asked
- * for keeps its exact characters: that is what the compositor matches
- * against the radio's. */
-{
-  const picker = () => globalThis.__shell.networkEl;
-  const dialog = () => picker().children[0];
-  const rows = () => (dialog()?.children[1]?.children ?? [])
-    .map((item) => item.children[0]);
-  const click = (el, event = {}) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
-
-  /* U+202E (right-to-left override) reorders what follows it; U+200B is
-   * an invisible zero-width space. Drawn, the first would show the
-   * trusted name backwards-ish and the second would compare visually
-   * equal to it — both stripped before either is shown. */
-  const spoof = 'kit\u202Echen\u200B';
-  emit({
-    type: 'network.update',
-    available: true,
-    wireless: true,
-    enabled: true,
-    state: 'connected',
-    ssid: spoof,
-    access_points: [
-      { ssid: spoof, strength: 90, security: 'wpa2', known: false, active: false },
-    ],
-  });
-  emit({ type: 'shell.command', command: 'network', args: [] });
-
-  /* Row shape: [icon, label, detail] — the label child is index 1. */
-  check('a row draws the SSID without its spoofing characters',
-    rows()[0].children[1].textContent === 'kitchen');
-  /* The spoken name is the sanitized one too: a screen reader reordering
-   * bidi text says the spoofed name just as a drawing does. */
-  check('and the row is named without them',
-    rows()[0].getAttribute('aria-label') === 'kitchen, secured, signal 3 of 4');
-
-  /* The passphrase box opens for the spoofed name, and its prompt — where
-   * the name is trusted most, being the name a secret is about to be typed
-   * for — shows the sanitized form, while the join it submits carries the
-   * exact SSID the compositor sent. */
-  let before = sent.length;
-  click(rows()[0]);
-  check('clicking the spoofed secured network asks for a passphrase',
-    !sent.slice(before).some((m) => m.type === 'network.connect'));
-  const box = () => dialog().children[1].children[0].children[1];
-  const input = () => box().children[0];
-  check('and the prompt names the sanitized SSID',
-    input().placeholder === 'Passphrase for kitchen');
-
-  input().value = 'correct horse';
-  (input().listeners.keydown ?? []).forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {}, key: 'Enter' }));
-  check('but the join is asked for under the exact SSID',
-    sent.slice(before).some((m) => m.type === 'network.connect' &&
-      m.ssid === spoof && m.passphrase === 'correct horse'));
-
-  emit({ type: 'shell.command', command: 'network', args: [] });
-}
-
-/* Placement on a two-monitor desk — see the clipboard's own placement test
- * above for why 50%/50% is the wrong centre and what the harness can check
- * about the fix instead. This is the bug as it was actually reported: the
- * Wi-Fi picker opened from the bar's `net` module landing between two
- * monitors rather than on the one that was clicked. */
-{
-  const picker = () => globalThis.__shell.networkEl;
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 2560, height: 1440,
-      usable_x: 0, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-    { name: 'DP-2', x: 2560, y: 0, width: 2560, height: 1440,
-      usable_x: 2560, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-  emit({ type: 'shell.command', command: 'output.focus', args: ['DP-2'] });
-
-  emit({ type: 'shell.command', command: 'network', args: [] });
-  check('the docking box sits over the active output, not the middle of the page',
-    picker().style.left === '2560px' && picker().style.top === '0px' &&
-    picker().style.width === '2560px' && picker().style.height === '1440px');
-  emit({ type: 'shell.command', command: 'network', args: [] });
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
-
-/* The Bluetooth picker, which is the same overlay with different verbs. */
-{
-  const picker = () => globalThis.__shell.bluetoothEl;
-  /* The docking box `picker()` names to the compositor is only ever the
-     output-sized frame the dialog is centred in — see renderBluetoothPicker's
-     own comment for why. Everything actually drawn is one level in, inside
-     the `.radio-dialog` that box holds. */
-  const dialog = () => picker().children[0];
-  const rows = () => dialog()?.children[1]?.children ?? [];
-  const click = (el, event = {}) => (el.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...event }));
-  const fire = (type) => (documentListeners[type] ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('a Bluetooth picker opened before the first snapshot says it is looking',
-    dialog().children[1].children[0].textContent === 'Looking…');
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-
-  emit({ type: 'bluetooth.update', available: true, powered: true,
-    discovering: true, adapter: 'thinkpad', devices: [
-      { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', icon: 'input-mouse',
-        paired: true, trusted: true, connected: true },
-      { address: 'AA:BB:CC:DD:EE:02', name: 'headset', icon: 'audio-headset',
-        paired: true, trusted: true, connected: false },
-      { address: 'AA:BB:CC:DD:EE:03', name: 'speaker', icon: '',
-        paired: false, trusted: false, connected: false, rssi: -74 },
-    ] });
-  check('a snapshot is kept but nothing is drawn until the picker is asked for',
-    picker().children.length === 0);
-
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('the binding opens the picker', picker().hidden === false);
-  check('and starts the discovery, which is the radio transmitting',
-    sent.slice(before).some((m) => m.type === 'bluetooth.scan' &&
-      m.enabled === undefined));
-  check('every device is a row', rows().length === 3);
-  check('a device the adapter can hear says how loudly',
-    rows()[2].children[2].textContent === '-74 dBm');
-
-  before = sent.length;
-  click(rows()[2]);
-  /* One verb for a row somebody tapped. The compositor pairs, trusts and
-     connects in that order — doing it here would be three messages and an
-     order the shell has no reason to know. */
-  check('tapping a device that is not connected connects it, by address',
-    sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-      m.address === 'AA:BB:CC:DD:EE:03' && m.action === 'connect'));
-
-  before = sent.length;
-  click(rows()[0]);
-  check('and tapping the one that is disconnects it',
-    sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-      m.address === 'AA:BB:CC:DD:EE:01' && m.action === 'disconnect'));
-
-  before = sent.length;
-  click(rows()[1], { target: rows()[1].children[3] });
-  check('the cross on a paired device forgets it rather than connecting',
-    sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-      m.address === 'AA:BB:CC:DD:EE:02' && m.action === 'forget') &&
-    !sent.slice(before).some((m) => m.action === 'connect'));
-
-  before = sent.length;
-  click(dialog().children[0].children[1]);
-  check('the header switch toggles the adapter without saying which way',
-    sent.slice(before).some((m) => m.type === 'bluetooth.power' &&
-      m.enabled === undefined));
-
-  before = sent.length;
-  fire('click');
-  check('a click that missed takes the picker down', picker().hidden === true);
-  check('and stops the discovery with it',
-    sent.slice(before).some((m) => m.type === 'bluetooth.scan' &&
-      m.enabled === false));
-
-  emit({ type: 'bluetooth.update', available: false });
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('no adapter is said rather than drawn as an empty list',
-    dialog().children[1].children[0].textContent.includes('No Bluetooth'));
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-}
-
-/* Placement on a two-monitor desk — see the clipboard's own placement test
- * above for why 50%/50% is the wrong centre and what the harness can check
- * about the fix instead. */
-{
-  const picker = () => globalThis.__shell.bluetoothEl;
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 2560, height: 1440,
-      usable_x: 0, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-    { name: 'DP-2', x: 2560, y: 0, width: 2560, height: 1440,
-      usable_x: 2560, usable_y: 30, usable_width: 2560, usable_height: 1410,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-  emit({ type: 'shell.command', command: 'output.focus', args: ['DP-2'] });
-
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-  check('the docking box sits over the active output, not the middle of the page',
-    picker().style.left === '2560px' && picker().style.top === '0px' &&
-    picker().style.width === '2560px' && picker().style.height === '1440px');
-  emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
-
-/* The on-screen keyboard. Unlike every picker above, what it sends is not a
- * fact read off a snapshot but an instruction — press this key — so what is
- * worth checking is that a tap on a drawn key is the keysym `osk.key` says it
- * is, that Shift and Caps Lock change what gets sent rather than only what is
- * drawn, and that the two independent reasons it can be on screen — the
- * compositor's `osk.wanted` and a person's own Mod4+Shift+k — behave the way
- * their own comments in osk.js say they do. */
-{
-  const el = () => globalThis.__shell.oskEl;
-  const panel = () => el().children[0];
-  const row = (i) => panel().children[i];
-  const press = (button) => (button.listeners.pointerdown ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, pointerId: 1 }));
-  const release = (button) => (button.listeners.pointerup ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, pointerId: 1 }));
-  const tap = (button) => { press(button); release(button); };
-  const clickIt = (button) => (button.listeners.click ?? [])
-    .forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-  const keysOf = (m) => m.filter((x) => x.type === 'osk.key');
-
-  check('the keyboard is not drawn until something asks for it',
-    el().children.length === 0);
-
-  let before = sent.length;
-  emit({ type: 'osk.wanted', wanted: true });
-  check('a text-input becoming enabled brings it up on its own',
-    el().hidden === false);
-  check('and what it floats above the windows takes the press but not the keyboard',
-    (sent.slice(before).filter((m) => m.type === 'shell.overlay').at(-1)
-      ?.rects ?? []).some((r) => r.keep_focus === true));
-  check('on the letters page, to start', globalThis.__shell.oskPageForTest === 'letters');
-  check('the top row is the ten letters of a QWERTY keyboard',
-    row(0).children.length === 10 && row(0).children[0].textContent === 'q');
-  check('the middle row is nine letters, no Shift or Backspace on it',
-    row(1).children.length === 9);
-  check('the bottom letter row carries Shift and Backspace either side of seven letters',
-    row(2).children.length === 9 &&
-    row(2).children[1].textContent === 'z');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('tapping "q" presses and releases its own keysym, nothing else',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === 'q'.codePointAt(0) && sent[before].pressed === true &&
-    sent[before + 1].keysym === 'q'.codePointAt(0) && sent[before + 1].pressed === false);
-
-  /* Shift: one tap arms a single capital letter, sent as the base keysym
-     wrapped in a real Shift_L rather than as the capital's own keysym — see
-     the file banner in osk.js for why sending 'A' directly would not work. */
-  clickIt(row(2).children[0]);
-  check('one tap on Shift arms the next letter', globalThis.__shell.oskShiftStateForTest === 'upper');
-  check('and the keyboard redraws showing capitals',
-    row(0).children[0].textContent === 'Q');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  const oneShot = keysOf(sent.slice(before));
-  check('a capital is a real Shift_L held around the base letter, not the capital\'s own keysym',
-    oneShot.length === 4 &&
-    oneShot[0].keysym === 0xffe1 && oneShot[0].pressed === true &&
-    oneShot[1].keysym === 'q'.codePointAt(0) && oneShot[1].pressed === true &&
-    oneShot[2].keysym === 'q'.codePointAt(0) && oneShot[2].pressed === false &&
-    oneShot[3].keysym === 0xffe1 && oneShot[3].pressed === false);
-  check('and the one-shot is consumed: the next letter is lower case again',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-
-  /* Caps Lock: a double tap on Shift, entered the same way a phone keyboard
-     enters it since there is no separate key here to dedicate to it. The
-     lock timer is reset well outside the double-tap window first, or this
-     block's own first click would read as a double tap of the single tap
-     above rather than as the first of a pair of its own. */
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  clickIt(row(2).children[0]);
-  check('a double tap on Shift locks it',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  const capped = keysOf(sent.slice(before));
-  check('a locked capital sends the base keysym with no Shift wrapped around it — '
-    + 'the real Caps Lock modifier is already doing the casing',
-    capped.length === 2 && capped[0].keysym === 'q'.codePointAt(0));
-  check('and Caps Lock does not consume itself the way the one-shot does',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-
-  clickIt(row(2).children[0]);
-  check('a third tap on Shift, not a double tap, leaves Caps Lock',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-
-  /* Symbols: the same base-plus-real-Shift trick, over a different pair of
-     rows, so a shifted symbol's own keysym is never sent either. */
-  const pageToggle = () => row(3).children[0];
-  check('the bottom row opens with the page toggle', pageToggle().textContent === '?123');
-  clickIt(pageToggle());
-  check('the page toggle switches to symbols', globalThis.__shell.oskPageForTest === 'symbols');
-  check('the number row is drawn plain', row(0).children[0].textContent === '1');
-
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('an unshifted digit is sent as itself, no Shift involved',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === '1'.codePointAt(0));
-
-  /* Reset again: without it this tap would land inside the double-tap window
-     of the click that left Caps Lock above and lock it right back on rather
-     than arming a one-shot Shift. */
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  check('Shift is drawn on the symbols page too', row(0).children[0].textContent === '!');
-  before = sent.length;
-  tap(row(0).children[0]);
-  const shiftedSymbol = keysOf(sent.slice(before));
-  check('a shifted symbol is the digit\'s own base keysym under a real Shift, not "!"\'s own',
-    shiftedSymbol[0].keysym === 0xffe1 &&
-    shiftedSymbol[1].keysym === '1'.codePointAt(0));
-  clickIt(pageToggle());
-  check('the toggle reads ABC on the symbols page and switches back',
-    globalThis.__shell.oskPageForTest === 'letters');
-
-  /* Backspace, Space, Enter and the arrows: each its own fixed keysym, none
-     of them touched by Shift. */
-  before = sent.length;
-  tap(row(2).children.at(-1));
-  check('Backspace sends the BackSpace keysym',
-    keysOf(sent.slice(before))[0].keysym === 0xff08);
-
-  const bottomRow = row(3);
-  before = sent.length;
-  tap(bottomRow.children[2]);
-  check('the wide middle key of the bottom row is Space',
-    keysOf(sent.slice(before))[0].keysym === 0x0020);
-  before = sent.length;
-  tap(bottomRow.children.at(-1));
-  check('and the last key of it is Enter',
-    keysOf(sent.slice(before))[0].keysym === 0xff0d);
-
-  const navRow = row(4);
-  before = sent.length;
-  tap(navRow.children[1]);
-  check('the arrow row sends Left, Up, Down, Right in that order',
-    keysOf(sent.slice(before))[0].keysym === 0xff51);
-
-  /* A key held down when the keyboard is hidden out from under it — an
-     `osk.wanted: false` arriving mid-press — must still send its release, or
-     the client the last tap landed on would be left with that key logically
-     down forever. */
-  before = sent.length;
-  press(row(0).children[0]);
-  emit({ type: 'osk.wanted', wanted: false });
-  check('hiding the keyboard mid-press releases whatever was held',
-    keysOf(sent.slice(before)).some((m) => m.pressed === false));
-  check('and the keyboard actually went away', el().hidden === true);
-
-  /* The two independent reasons the keyboard can be up. */
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('Mod4+Shift+k opens it by hand', el().hidden === false);
-  emit({ type: 'osk.wanted', wanted: false });
-  check('a manual open outlives the field it was for losing focus, wanted or not',
-    el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('the same binding closes a manually-opened keyboard', el().hidden === true);
-
-  emit({ type: 'osk.wanted', wanted: true });
-  check('wanted still opens it once nothing is pinning it open', el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('the hide button (the same toggle) dismisses it even though the field is still enabled',
-    el().hidden === true);
-  /* `osk.wanted` is only ever sent on the edge — see its own doc comment in
-     event.rs — so the compositor never repeats a `true` the shell has not
-     seen turn `false` first; a dismissal only has to survive until the next
-     *change*, which is what this checks. */
-  emit({ type: 'osk.wanted', wanted: false });
-  emit({ type: 'osk.wanted', wanted: true });
-  check('a fresh want — the field losing focus and gaining it again — gets to ask again',
-    el().hidden === false);
-
-  /* Closing the keyboard puts the layer back to 'lower' — and Caps Lock is
-     the one state where "back to lower" has something to send. The one-shot
-     Shift is local to this page (the Shift_L it wraps a tap in comes back up
-     inside the tap), so hiding under it owes the seat nothing; Caps Lock
-     latched the seat's own lock modifier on the way in, and that latch
-     outlives the panel, so hiding under it has to send the toggle back out
-     or the seat goes on typing capitals with no keyboard on screen. */
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  check('one-shot armed before the close',
-    globalThis.__shell.oskShiftStateForTest === 'upper');
-
-  before = sent.length;
-  emit({ type: 'osk.wanted', wanted: false });
-  check('hiding under a one-shot Shift drops it back to lower',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-  check('... and owes the seat no keysym for it — none was ever held',
-    keysOf(sent.slice(before)).length === 0);
-  emit({ type: 'osk.wanted', wanted: true });
-  check('reopened, the letters are lower case again',
-    row(0).children[0].textContent === 'q');
-
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  clickIt(row(2).children[0]);
-  check('caps locked again for the close test',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-  check('and the Shift key shows the locked glyph, letters drawn capital',
-    row(2).children[0].textContent === '⇪' && row(0).children[0].textContent === 'Q');
-
-  /* Caps Lock is a letters-only modifier, the way it is on hardware: the
-     symbols page under it shows and sends its digits plain. */
-  clickIt(pageToggle());
-  check('under Caps Lock a digit is still drawn plain',
-    row(0).children[0].textContent === '1');
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('and sent plain — no Shift wrapped around it',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === '1'.codePointAt(0));
-  check('and Caps Lock survives the trip to the symbols page',
-    globalThis.__shell.oskShiftStateForTest === 'caps');
-  clickIt(pageToggle());
-
-  before = sent.length;
-  emit({ type: 'osk.wanted', wanted: false });
-  const capsOff = keysOf(sent.slice(before));
-  check('hiding under Caps Lock drops the layer to lower',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-  check('and sends the Caps_Lock toggle back out, so no modifier stays latched in the seat',
-    capsOff.length === 2 &&
-    capsOff[0].keysym === 0xffe5 && capsOff[0].pressed === true &&
-    capsOff[1].keysym === 0xffe5 && capsOff[1].pressed === false);
-  emit({ type: 'osk.wanted', wanted: true });
-  check('reopened after a caps close, letters are lower case and Shift is plain again',
-    row(0).children[0].textContent === 'q' && row(2).children[0].textContent === '⇧');
-  before = sent.length;
-  tap(row(0).children[0]);
-  check('and a tap after reopening types lower case, nothing latched on either side',
-    keysOf(sent.slice(before)).length === 2 &&
-    sent[before].keysym === 'q'.codePointAt(0) && sent[before].pressed === true);
-
-  /* The close also clears the double-tap stamp: a stamp from before the
-     panel went away must not make the first Shift tap after reopening read
-     as the second half of a double tap — and lock Caps Lock unasked. The
-     stamp is parked in the future so any click counts as a double tap
-     unless the close cleared it. */
-  globalThis.__shell.oskShiftTappedAtForTest = 1e9;
-  emit({ type: 'osk.wanted', wanted: false });
-  emit({ type: 'osk.wanted', wanted: true });
-  clickIt(row(2).children[0]);
-  check('the first Shift tap after reopening is a one-shot, not an accidental Caps Lock',
-    globalThis.__shell.oskShiftStateForTest === 'upper');
-  globalThis.__shell.oskShiftTappedAtForTest = -Infinity;
-  clickIt(row(2).children[0]);
-  check('and a deliberate second tap turns that one-shot back off',
-    globalThis.__shell.oskShiftStateForTest === 'lower');
-
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  emit({ type: 'osk.wanted', wanted: false });
-}
-
-/* The `osk` config key: 'auto' (the default), 'manual' and 'off'. Whether
- * `osk.wanted` is ever sent true is the compositor's own decision — see
- * sync_osk_wanted's tests in input.rs, which this file cannot reach — so what
- * is left to check here is the one thing only the shell can enforce: 'off'
- * refuses the chord, and drops a keyboard that was already pinned open the
- * moment the setting reaches it, rather than leaving it up until something
- * else changes. 'manual' is not tested beyond "the chord still works", since
- * as far as this file can see it behaves exactly like 'auto'. */
-{
-  const el = () => globalThis.__shell.oskEl;
-  const config = (osk) => emit({ type: 'config', layout: mode, rules: HARNESS_RULES, osk });
-
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('the chord opens the keyboard under the default auto mode', el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('and closes it again', el().hidden === true);
-
-  config('manual');
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('manual leaves the chord working — only the automatic raise is its own to '
-    + 'suppress, and that half already happened compositor-side', el().hidden === false);
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('and it still closes', el().hidden === true);
-
-  config('off');
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('off refuses the chord: nothing is sent for it and the keyboard stays down',
-    sent.length === before && el().hidden === true);
-
-  /* A keyboard pinned open by hand under a more permissive setting must not
-     survive a reload that turns it off — see applyOskMode's own comment in
-     osk.js for why 'off' is the one transition that reaches across a pin. */
-  config('auto');
-  emit({ type: 'shell.command', command: 'osk', args: [] });
-  check('back under auto, the chord opens it again', el().hidden === false);
-  before = sent.length;
-  config('off');
-  check('and turning the setting off closes an already-pinned keyboard immediately',
-    el().hidden === true);
-  check('by releasing it in the shell alone — nothing is sent for a reload closing it',
-    !sent.slice(before).some((m) => m.type === 'osk.key'));
-
-  /* Restored for whatever runs after this block. */
-  config('auto');
-}
 
 /* Notifications are the compositor's on D-Bus and the shell's on screen, and
  * each one is drawn over the output of the app that sent it. 'test' matches no
@@ -3662,74 +1941,15 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
 {
   const strip = () => globalThis.__shell.outputs.get('DP-1').notificationsEl;
 
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: [] });
-  emit({ type: 'notification.add', id: 5, app_name: 'test',
-    summary: 'quiet', body: '', urgency: 1, timeout: 0, actions: [] });
-  check('manual DND suppresses notification popups', strip().children.length === 0);
-  check('the manual DND command exposes its current state to the shell',
-    globalThis.__shell.notificationDndForTest === true);
-  const dndSession = globalThis.__shell.sessionForTest.serialise();
-  check('manual DND is written into the shell session',
-    dndSession.notification_dnd === true);
   emit({ type: 'notification.history', entries: [{ id: 5, app_name: 'test',
     summary: 'quiet', body: '', urgency: 1, timeout: 0, actions: [], at: 1 }] });
   emit({ type: 'shell.command', command: 'notifications', args: [] });
   const centreRows = globalThis.__shell.notificationCentreEl.children[0]
     ?.children[0]?.children ?? [];
-  check('a manually suppressed notification remains in history',
+  check('a notification in history is shown in the centre',
     centreRows.some((el) => el._classes.has('notification-centre-row')
       && el.children[1]?.textContent === 'quiet'));
   emit({ type: 'shell.command', command: 'notifications', args: [] });
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-  check('turning manual DND off does not replay an old popup', strip().children.length === 0);
-
-  /* A restore is refused outright over windows already open — the layout
-     part of it, anyway. The DND adoption goes through the same door: it is
-     part of the layout being restored, so a refused restore must not flip
-     it either way, and must not answer the compositor with a setter of its
-     own. Both directions are pinned below: refused while off leaves it off,
-     refused while on leaves it on.
-
-     The accepted half needs an empty `views` to get past the refusal, and
-     the session-mode cases' own shape — clear the map, restore, put the
-     windows back — is the one that keeps the live trees: a restore into an
-     empty session rebuilds the workspaces from the file, and this test
-     restores a file with no windows in it, so the real windows' records are
-     put back over the rebuilt (empty) trees and the trees swapped back in
-     after. */
-  const openViews = [...globalThis.__shell.views.entries()];
-  const openTrees = [...globalThis.__shell.workspaces.entries()];
-  const focusedBefore = globalThis.__shell.focusedIdForTest;
-
-  /* Off (the chord above turned it off), so a refused restore must leave it
-     off — the toggle the user set is not replaced by a file that never
-     landed, on the reload any more than in a running session. */
-  const beforeRefused = sent.length;
-  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
-  check('a restore refused over open windows does not flip DND on a reload',
-    globalThis.__shell.notificationDndForTest === false
-    && !sent.slice(beforeRefused).some((m) => m.type === 'config.notifications'));
-
-  /* On, through the one door an accepted restore opens: an empty session. */
-  globalThis.__shell.views.clear();
-  const beforeRestore = sent.length;
-  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
-  check('manual DND survives a shell reload',
-    globalThis.__shell.notificationDndForTest === true);
-  check('and adopting it at restore sends no setter back',
-    !sent.slice(beforeRestore).some((m) => m.type === 'config.notifications'));
-  for (const [id, view] of openViews) globalThis.__shell.views.set(id, view);
-  for (const [n, tree] of openTrees) globalThis.__shell.workspaces.set(n, tree);
-  if (focusedBefore != null) emit({ type: 'view.focused', id: focusedBefore });
-
-  /* And the other direction, now that it is on: a restore refused over open
-     windows cannot turn it back off either. */
-  const beforeRefusedOn = sent.length;
-  globalThis.__shell.sessionForTest.restore(JSON.stringify(dndSession));
-  check('a restore refused over open windows does not flip DND either',
-    globalThis.__shell.notificationDndForTest === true
-    && !sent.slice(beforeRefusedOn).some((m) => m.type === 'config.notifications'));
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
 
   emit({ type: 'notification.add', id: 4, app_name: 'test',
     summary: 'already visible', body: '', urgency: 1, timeout: 0, actions: [] });
@@ -3771,9 +1991,9 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
 
   /* The entrance is checked at the source as well as at the element, because
      what an arrival leaves behind cannot show what it looked like on the way
-     in: `clearProps` takes the inline values off at the end, so a tween that
-     faded the whole way and one that never touched opacity end identically.
-     What can be stated is that neither tween names either property. */
+     in: a tween that faded the whole way and one that never touched opacity
+     end identically. What can be stated is that neither tween names either
+     property, and that both animate the measured box through el.animate. */
   {
     const motion = fs.readFileSync(`${shellDir}/motion.js`, 'utf8');
     const tweens = motion
@@ -3782,6 +2002,9 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     check('neither notification tween asks for opacity or a transform',
       !/\bopacity\s*:/.test(tweens) && !/\bscale\s*:/.test(tweens)
       && !/\b(x|y)\s*:\s*-?\d/.test(tweens));
+    check('both notification tweens collapse the box through el.animate',
+      /motionAnimate\(/.test(tweens)
+      && /notificationCollapsed\(\)/.test(tweens));
   }
 
   const before = sent.length;
@@ -3794,9 +2017,13 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   check('nor scaled on its way out', leaving.style.scale === ''
     && leaving.style.transform === '');
   /* What it does instead: the box itself goes to nothing, so the rectangle
-     the compositor is given and the picture inside it shrink together. */
-  check('what collapses is the box', leaving.style.height === 0
-    && leaving.style.paddingTop === 0 && leaving.style.borderTopWidth === 0);
+     the compositor is given and the picture inside it shrink together. With no
+     el.animate in this headless DOM the exit falls back to completing at once
+     without writing any of those inline values behind it. */
+  check('the fallback exit leaves no inline box values behind',
+    leaving.style.height === ''
+    && leaving.style.paddingTop === ''
+    && leaving.style.borderTopWidth === '');
 
   /* One that has been dismissed animates out, and the removal is what the
      animation is handed rather than something that has already happened — so
@@ -3814,168 +2041,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
     summary: 'critical', body: '', urgency: 2, timeout: -1, actions: [] });
   check('a critical notification is kept', true);
   emit({ type: 'notification.close', id: 8 });
-}
-
-/* The bar's do-not-disturb switch, and the config key behind it.
- *
- * The chord existed before this; what these cases hold is the part that was
- * missing: a control on the bar that shows the state without being asked, a
- * `config` answer that survives a restart, and a change that is said in words
- * rather than only drawn. The suppression itself is checked above — what is
- * checked here is that both ways into it arrive at the same state, and that
- * neither the history nor the centre is any of a popup's business. */
-{
-  const out = () => globalThis.__shell.outputs.get('DP-1');
-  const toggle = () => out().modules.dnd;
-  const strip = () => out().notificationsEl;
-  const centreRows = () => globalThis.__shell.notificationCentreEl.children[0]
-    ?.children[0]?.children ?? [];
-
-  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
-    disk_free: 0, net_rx: 0, net_tx: 0 });
-
-  check('the bar carries a do-not-disturb toggle', !!toggle());
-  check('and draws it as off, named and unpressed',
-    toggle().attrs['aria-pressed'] === 'false'
-    && toggle().attrs['aria-label'] === 'Do not disturb, off');
-
-  const before = sent.length;
-  toggle().click();
-  check('clicking the bar toggle turns manual DND on',
-    globalThis.__shell.notificationDndForTest === true);
-  check('the drawn toggle says it is on',
-    toggle().attrs['aria-pressed'] === 'true'
-    && toggle().attrs['aria-label'] === 'Do not disturb, on'
-    && toggle()._classes.has('active'));
-
-  emit({ type: 'notification.add', id: 91, app_name: 'test',
-    summary: 'bar quiet', body: '', urgency: 1, timeout: 0, actions: [] });
-  check('a popup raised while the bar toggle is on is suppressed',
-    strip().children.length === 0);
-
-  check('the bar toggle writes the runtime config key that config.save persists',
-    sent.slice(before).some((m) => m.type === 'config.notifications'
-      && m.dnd === true));
-  check('and says the state out loud for a reader that is not on the button',
-    globalThis.__shell.dndAnnouncerForTest?.textContent === 'Do not disturb on');
-
-  emit({ type: 'notification.history', entries: [{ id: 91, app_name: 'test',
-    summary: 'bar quiet', body: '', urgency: 1, timeout: 0, actions: [], at: 1 }] });
-  emit({ type: 'shell.command', command: 'notifications', args: [] });
-  check('a suppressed notification is still kept in the centre',
-    centreRows().some((el) => el._classes.has('notification-centre-row')
-      && el.children[1]?.textContent === 'bar quiet'));
-  check('and the centre itself is intact', !globalThis.__shell.notificationCentreEl.hidden);
-  emit({ type: 'shell.command', command: 'notifications', args: [] });
-
-  /* The compositor's answer: a reload or the next start hands the same key
-     back. Adopting it is the state moving, not the shell deciding — so it must
-     not be echoed at the compositor as a setter, which on a reload would be a
-     message arriving from each page it just sent one to. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    notifications: { dnd: true } });
-  check('a config carrying the key turns the toggle on',
-    globalThis.__shell.notificationDndForTest === true
-    && toggle().attrs['aria-pressed'] === 'true');
-
-  const adopting = sent.length;
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    notifications: { dnd: false } });
-  check('a later config turns it off again',
-    globalThis.__shell.notificationDndForTest === false
-    && toggle().attrs['aria-pressed'] === 'false');
-  check('and adopting the compositor\'s own answer sends no setter back',
-    !sent.slice(adopting).some((m) => m.type === 'config.notifications'));
-
-  /* Absent is a compositor that does not know the key — an older one, or a
-     config file that never set it — and it must leave the session's answer
-     alone rather than silently turning the switch off. The session's answer
-     here is put there by the restore just below: taking it from a restore
-     rather than from the chord is the stricter setup, because a restore is
-     exactly what must not clobber a choice it was not asked about. A restore
-     over open windows is refused whole (above), so the map is cleared first
-     and the live records are put back over the rebuilt, windowless trees. */
-  const openViews2 = [...globalThis.__shell.views.entries()];
-  const openTrees2 = [...globalThis.__shell.workspaces.entries()];
-  const focusedBefore2 = globalThis.__shell.focusedIdForTest;
-  globalThis.__shell.views.clear();
-  globalThis.__shell.sessionForTest.restore(JSON.stringify({ version: 1,
-    notification_dnd: true, workspaces: {} }));
-  for (const [id, view] of openViews2) globalThis.__shell.views.set(id, view);
-  for (const [n, tree] of openTrees2) globalThis.__shell.workspaces.set(n, tree);
-  if (focusedBefore2 != null) emit({ type: 'view.focused', id: focusedBefore2 });
-  check('the accepted restore is what put the standing answer there',
-    globalThis.__shell.notificationDndForTest === true);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  check('a config without the key leaves the session\'s choice standing',
-    globalThis.__shell.notificationDndForTest === true);
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-  check('and the chord still turns it off', globalThis.__shell.notificationDndForTest === false);
-  check('the toggle is drawn off again', toggle().attrs['aria-pressed'] === 'false');
-
-  /* The `bar_items` override builds the toggle as a span and `updateDndToggle`
-     gives it `role="button"` and `tabindex="0"`, so a reader announces a button
-     and the keyboard can land on it — but a span has no native activation, so
-     without a key handler Enter and Space would do nothing while the shipped
-     `<button>` toggles. The span must answer the keys the way the button does. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['dnd', 'clock'] });
-  const spanToggle = () => out().modules.dnd;
-  check('a bar_items override draws the toggle as a span named a button',
-    spanToggle() !== undefined
-    && spanToggle().tagName === 'span'
-    && spanToggle().attrs.role === 'button'
-    && spanToggle().attrs.tabindex === '0');
-  const keyOn = (el, key, extra = {}) => {
-    let prevented = false;
-    (el.listeners.keydown ?? []).forEach((fn) =>
-      fn({ key, preventDefault: () => { prevented = true; },
-        stopPropagation() {}, ...extra }));
-    return prevented;
-  };
-  keyOn(spanToggle(), 'Enter');
-  check('Enter on the override span toggles DND on',
-    globalThis.__shell.notificationDndForTest === true);
-  keyOn(spanToggle(), ' ');
-  check('and Space on it toggles DND back off',
-    globalThis.__shell.notificationDndForTest === false);
-  keyOn(spanToggle(), 'x');
-  check('an unrelated key on the override span does nothing',
-    globalThis.__shell.notificationDndForTest === false);
-  keyOn(spanToggle(), 'Enter', { repeat: true });
-  check('and a held Enter (auto-repeat) does not toggle again',
-    globalThis.__shell.notificationDndForTest === false);
-
-  /* An element wired as the toggle can be standing for another module by
-     the next click: the override keeps its elements by position, so moving
-     `dnd` off this one and putting `net` (or `clock`) on it reuses the same
-     node — and `wireDndToggle`'s bound-once guard means the toggle handler
-     is still on it. Without the module gate, every click on the reused
-     element would toggle DND beside opening the network picker. */
-  const reused = spanToggle();
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['net', 'clock'] });
-  check('the reused element now stands for the network module',
-    out().modules.net === reused && reused._module === 'net');
-  const beforeReuse = sent.length;
-  reused.click();
-  check('clicking the reused element does not toggle DND',
-    globalThis.__shell.notificationDndForTest === false);
-  check('and it still opens the picker it now stands for',
-    globalThis.__shell.networkEl.hidden === false
-    && sent.slice(beforeReuse).some((m) => m.type === 'network.scan'));
-  keyOn(reused, 'Enter');
-  check('and Enter on the reused element does not toggle DND either',
-    globalThis.__shell.notificationDndForTest === false);
-  emit({ type: 'shell.command', command: 'network', args: [] });
-
-  /* Back to the shipped markup: its toggle is a real `<button>`, whose
-     activation the engine supplies, so it must not also carry a keydown
-     toggle — the keydown would toggle on the press and the engine's click
-     on the release, landing back where it started. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  check('the shipped toggle carries no keydown toggle of its own',
-    (toggle().listeners.keydown ?? []).length === 0);
 }
 
 /* The disk module draws the root filesystem's free space from `disk_free`. A
@@ -4204,34 +2269,6 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
   for (const id of [210, 211]) emit({ type: 'notification.close', id });
   emit({ type: 'notification.history', entries: [] });
 
-  /* The extension hooks still run for every message, including the ones that
-     only raise a count: the filter decides membership, and the render hook
-     decorates the card it is handed. */
-  const reg = sh.registerNotification;
-  const select = sh.applyNotificationExtension;
-  if (typeof reg === 'function' && typeof select === 'function') {
-    const seen = [];
-    reg('notifgroup-test', {
-      filter: (n) => n.body !== 'filtered',
-      render: ({ notification, el }) => {
-        seen.push(notification.body);
-        el.classList.add('notif-group-probe');
-      },
-    });
-    select('notifgroup-test');
-    notify(220, 'probe', 'Grouped', 'g1');
-    notify(221, 'probe', 'Grouped', 'g2');
-    check('the render hook is handed every message in a group',
-      seen.includes('g1') && seen.includes('g2'));
-    check('and its decoration survives the repeat joining the card',
-      cards()[0]?._classes.has('notif-group-probe'));
-    notify(222, 'probe', 'Grouped', 'filtered');
-    check('a filtered repeat does not raise the count',
-      countOf(cards()[0])?.textContent === '2' && !seen.includes('filtered'));
-    select(null);
-    emit({ type: 'notification.close', id: 220 });
-    emit({ type: 'notification.close', id: 221 });
-  }
 }
 
 /* A notification lands on the output where its source window is. A chat client
@@ -4753,7 +2790,7 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
        * there until something else relaid the workspace out. The echo is
        * withheld here, so the focus the placement pass sees has to be the one
        * the shell set when it asked. */
-      holdFocusEcho = true;
+      harness.holdFocusEcho = true;
       const raceMark = sent.length;
       open(74, 'focus-race');
       const raceTail = sent.slice(raceMark);
@@ -4765,7 +2802,7 @@ check('windows laid out', new Set(layouts.map((m) => m.id)).size === 4);
             && m.type === 'view.layout' && m.id === 74));
       check('and the placement pass already sees it as the focused window',
         globalThis.__shell.focusedIdForTest === 74);
-      holdFocusEcho = false;
+      harness.holdFocusEcho = false;
       drainFocus();
       emit({ type: 'view.removed', id: 74 });
       drainFocus();
@@ -5418,66 +3455,21 @@ if (mode === 'scrolling') {
     return { left, top: 0, width: 800, height: 600, x: left, y: 0 };
   };
 
-  flipSnapshot = null;
+  harness.flipSnapshot = null;
   emit({ type: 'view.focused', id });
 
   check('a moved window is offset back to where it came from',
-    flipSnapshot?.get(id) === 'translate(400px, 0px)');
+    harness.flipSnapshot?.get(id) === 'translate(400px, 0px)');
   check('and released to slide into place', el.style.transform === '');
 
   delete el.getBoundingClientRect;
 }
 
 if (mode === 'scrolling') {
-  /* A three-finger swipe scrolls the strip under the fingers, then settles on
-   * whichever column it was left on — without that last step the next relayout
-   * would scroll straight back to wherever focus happened to be. */
-  const outs = globalThis.__shell.outputs;
-  const ws = outs.get(globalThis.__shell.activeOutput).workspace;
-  const offsets = globalThis.__shell.scrollOffsets;
-
-  const capture = [...sent].reverse().find((m) => m.type === 'gesture.capture');
-  check('the scrolling layout captures live three-finger swipes',
-    capture?.gestures?.length === 1
-      && capture.gestures[0].kind === 'swipe'
-      && capture.gestures[0].fingers === 3);
-
-  emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
-  const liveStart = offsets.get(ws) ?? 0;
-  emit({ type: 'gesture.begin', kind: 'swipe', fingers: 3 });
-  emit({ type: 'gesture.update', kind: 'swipe', dx: -125.5, dy: 0 });
-  check('a live swipe tracks fractional screen pixels one for one',
-    Math.abs((offsets.get(ws) ?? 0) - (liveStart + 125.5)) < 1e-9);
-  emit({ type: 'gesture.update', kind: 'swipe', dx: -200, dy: 0 });
-  check('live swipe updates are cumulative rather than compounded',
-    Math.abs((offsets.get(ws) ?? 0) - (liveStart + 200)) < 1e-9);
-  emit({ type: 'gesture.end', kind: 'swipe', cancelled: true });
-  check('a cancelled live swipe restores its starting offset',
-    (offsets.get(ws) ?? 0) === liveStart);
-
-  const liveFocus = sent.length;
-  emit({ type: 'gesture.begin', kind: 'swipe', fingers: 3 });
-  emit({ type: 'gesture.update', kind: 'swipe', dx: -600, dy: 0 });
-  emit({ type: 'gesture.end', kind: 'swipe', cancelled: false });
-  check('a completed live swipe settles onto a column',
-    sent.slice(liveFocus).some((m) => m.type === 'view.focus'));
-
-  emit({ type: 'shell.command', command: 'layout.focus', args: ['first'] });
-  const before = offsets.get(ws) ?? 0;
-
-  emit({ type: 'shell.command', command: 'gesture.scroll', args: ['600'] });
-  check('a swipe moves the strip', (offsets.get(ws) ?? 0) > before);
-
-  const focusBefore = sent.length;
-  emit({ type: 'shell.command', command: 'gesture.settle', args: [] });
-  check('and settles onto a column',
-    sent.slice(focusBefore).some((m) => m.type === 'view.focus'));
-
-  /* Scrolling left of the first column is not a thing. */
-  emit({ type: 'shell.command', command: 'gesture.scroll', args: ['-99999'] });
-  check('the strip does not scroll past its start',
-    (offsets.get(ws) ?? 0) === 0);
-  emit({ type: 'shell.command', command: 'gesture.settle', args: [] });
+  /* Trackpad gestures are unwired in the compositor, so the shell no longer
+     claims live three-finger swipes. */
+  check('the scrolling layout does not capture live touchpad swipes',
+    !sent.some((m) => m.type === 'gesture.capture'));
 }
 
 /* Pressing the switch for the workspace you are already on goes back to the
@@ -6536,7 +4528,7 @@ if (mode === 'scrolling') {
     };
     global.clearTimeout = (id) => timers.delete(id);
     wout.el.classList.add('bar-hidden');
-    const beforeFocus = focusedEl;
+    const beforeFocus = harness.focusedEl;
 
     emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
       net_rx: 0, net_tx: 0, disk_free: 0, disk_total: 0,
@@ -6544,7 +4536,7 @@ if (mode === 'scrolling') {
     const osd = wout.statusOsdEl;
     check('volume feedback appears with a hidden bar',
       !osd.hidden && osd.getAttribute('aria-label') === 'Volume, 45 percent');
-    check('the OSD does not move keyboard focus', focusedEl === beforeFocus);
+    check('the OSD does not move keyboard focus', harness.focusedEl === beforeFocus);
     let overlay = sent.filter((m) => m.type === 'shell.overlay').at(-1);
     check('the OSD overlay passes pointer input through',
       overlay.rects.some((r) => r.passthrough === true));
@@ -6566,53 +4558,6 @@ if (mode === 'scrolling') {
     global.setTimeout = realTimeout;
     global.clearTimeout = realClearTimeout;
   }
-
-  /* AI usage arrives independently of the two-second machine status sample.
-     Credentials never enter this page; only normalized windows and balances
-     do. */
-  emit({ type: 'config', layout: mode, bar_widgets: [
-    { type: 'ai', provider: 'claude' },
-    { type: 'ai', provider: 'openai' },
-    { type: 'ai', provider: 'openrouter' },
-  ] });
-  emit({ type: 'ai.usage', usage: [
-    { provider: 'claude', primary: 42.5, secondary: 18,
-      primary_seconds: 18000, secondary_seconds: 604800,
-      primary_reset: '2026-08-26T12:00:00Z' },
-    { provider: 'openai', primary: 30, primary_seconds: 604800 },
-    { provider: 'openrouter', remaining: 12.75 },
-  ] });
-  check('Claude usage shows both subscription windows',
-    wout.widgetsEls[0].textContent === 'Claude 5h 43% 7d 18%');
-  check('OpenAI uses the window duration reported by the account',
-    wout.widgetsEls[1].textContent === 'OpenAI 7d 30%');
-  check('OpenRouter shows credits left',
-    wout.widgetsEls[2].textContent === 'OpenRouter $12.75');
-  check('AI reset times stay in the tooltip rather than crowding the bar',
-    wout.widgetsEls[0].title.includes('5h resets'));
-  let aiBefore = sent.length;
-  wout.widgetsEls[1].listeners.click.forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-  check('clicking authenticated OpenAI does not replace its login',
-    !sent.slice(aiBefore).some((m) => m.type === 'ai.login'));
-  emit({ type: 'ai.usage', usage: [] });
-  check('unavailable passive providers collapse while OpenAI offers login',
-    wout.widgetsEls[0].textContent === '' &&
-    wout.widgetsEls[1].textContent === 'OpenAI sign in' &&
-    wout.widgetsEls[2].textContent === '');
-  aiBefore = sent.length;
-  wout.widgetsEls[1].listeners.click.forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-  check('clicking signed-out OpenAI starts OAuth',
-    sent.slice(aiBefore).some((m) => m.type === 'ai.login' && m.provider === 'openai'));
-  emit({ type: 'ai.auth', provider: 'openai', state: 'pending',
-    url: 'https://auth.openai.com/codex/device', code: 'ABCD-EFGH' });
-  check('device OAuth leaves its one-time code visible on the bar',
-    wout.widgetsEls[1].textContent === 'OpenAI ABCD-EFGH');
-  check('and opens the verification page only after a requested login',
-    sent.some((m) => m.type === 'shell.exec' &&
-      m.command.includes('https://auth.openai.com/codex/device')));
-  emit({ type: 'config', layout: mode });
 
   /* A mic widget mirrors the volume widget but aims at the default audio
      source. It reads the mic half of the sample, and muting must switch its
@@ -6737,7 +4682,7 @@ if (mode === 'scrolling') {
   }
 
   /* Battery widget. The compositor reads UPower; the page draws the
-     percentage and opens the profile picker. */
+     percentage. */
   {
     emit({ type: 'config', layout: mode, bar_widgets: [{ type: 'battery' }] });
     const el = wout.widgetsEls[0];
@@ -6756,174 +4701,11 @@ if (mode === 'scrolling') {
     check('a charging battery keeps showing the percentage',
       el.textContent.includes('40%'));
 
-    let before = sent.length;
-    (el.listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('clicking it opens the profile picker',
-      globalThis.__shell.powerEl.hidden === false);
-    check('and names the overlay so it draws over the windows',
-      sent.slice(before).some((m) => m.type === 'shell.overlay'));
-
-    /* `powerEl` is only the docking box; the dialog centred inside it —
-       `.power-dialog`, the same split renderPowerPicker's own comment
-       explains for the reason — is where the rows actually live. */
-    const rows = globalThis.__shell.powerEl.children[0]?.children[0]?.children ?? [];
-    check('every profile the compositor listed is a row',
-      rows.length === 3 && rows[1].children[0].textContent === 'balanced');
-
-    before = sent.length;
-    (rows[0].listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('choosing a row asks the compositor to switch profile',
-      sent.slice(before).some((m) => m.type === 'power.profile' &&
-        m.profile === 'power-saver'));
-    check('and takes the picker down',
-      globalThis.__shell.powerEl.hidden === true);
-
-    /* Placement on a two-monitor desk — see the clipboard picker's own
-       placement test for why 50%/50% is the wrong centre and what the
-       harness can check about the fix instead. `powerEl` is the docking box
-       renderPowerPicker sizes and positions from the active output's rect. */
-    emit({ type: 'output.layout', outputs: [
-      { name: 'DP-1', x: 0, y: 0, width: 2560, height: 1440,
-        usable_x: 0, usable_y: 30, usable_width: 2560, usable_height: 1410,
-        scale: 1, transform: 'normal', modes: [], enabled: true },
-      { name: 'DP-2', x: 2560, y: 0, width: 2560, height: 1440,
-        usable_x: 2560, usable_y: 30, usable_width: 2560, usable_height: 1410,
-        scale: 1, transform: 'normal', modes: [], enabled: true },
-    ] });
-    emit({ type: 'shell.command', command: 'output.focus', args: ['DP-2'] });
-    (el.listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('the docking box sits over the active output, not the middle of the page',
-      globalThis.__shell.powerEl.style.left === '2560px' &&
-      globalThis.__shell.powerEl.style.top === '0px' &&
-      globalThis.__shell.powerEl.style.width === '2560px' &&
-      globalThis.__shell.powerEl.style.height === '1440px');
-    (el.listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    emit({ type: 'output.layout', outputs: [
-      { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-        usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-        scale: 1, transform: 'normal', modes: [], enabled: true },
-    ] });
-
     emit({ type: 'power.update', batteries: [], on_battery: false,
       lid_closed: false });
     check('and no battery takes the widget off the bar',
       el.textContent === '');
     emit({ type: 'config', layout: mode });
-  }
-
-  /* Time remaining and profile descriptions. The battery line is a fact
-     about the battery, drawn once above the verbs; the descriptions are
-     facts about the choice, drawn on the row. Both are absent when there is
-     nothing truthful to say — an unknown duration, a battery UPower declined
-     to estimate, a profile name this page has no sentence for. */
-  {
-    const power = globalThis.__shell.powerForTest;
-    /* The em dash the battery line is built around, named as a code point
-       rather than copied from power.js: a literal here cannot drift from the
-       source only by accident, and one written out as hex digits states what
-       the character is without relying on this file and that one sharing an
-       encoding. */
-    const dash = String.fromCodePoint(0x2014);
-
-    /* The duration formatter, stated exactly: seconds never reach the page,
-       a sub-minute remainder rounds up rather than down to nothing, and an
-       unknown estimate is empty rather than a guess. */
-    check('a duration under an hour is minutes',
-      power.duration(45 * 60) === '45m');
-    check('and an hour and a quarter is hours and minutes',
-      power.duration(2 * 3600 + 15 * 60) === '2h 15m');
-    check('and whole hours drop the minutes',
-      power.duration(2 * 3600) === '2h');
-    check('and a remainder under a minute rounds up, not down to nothing',
-      power.duration(30) === '1m');
-    check('and no estimate formats as nothing',
-      power.duration(undefined) === '' && power.duration(0) === '' &&
-        power.duration(-60) === '' && power.duration(NaN) === '');
-
-    check('a discharging battery quotes its time to empty',
-      power.text({ percentage: 87, state: 'discharging', time_to_empty: 8100 }) ===
-        `87% ${dash} about 2h 15m left`);
-    check('a charging battery quotes its time to full',
-      power.text({ percentage: 40, state: 'charging', time_to_full: 2700 }) ===
-        `40% ${dash} about 45m to full`);
-    /* A discharging battery with no estimate draws no line at all — the
-       percentage is already on the bar, and a bare `87%` in the picker would
-       say nothing but take a row to say it. A charging one still says so: the
-       bar shows a bolt or its own glyph for that, but the words are the
-       picker's whole job here. */
-    check('a battery with no estimate to quote draws no line',
-      power.text({ percentage: 87, state: 'discharging' }) === '' &&
-        power.text({ percentage: 40, state: 'charging' }) ===
-          `40% ${dash} charging`);
-    check('a battery with no time to empty does not quote its time to full',
-      power.text({ percentage: 87, state: 'discharging', time_to_full: 2700 }) ===
-        '');
-    check('and no battery, or no percentage, draws no line at all',
-      power.text(null) === '' && power.text({ state: 'discharging' }) === '');
-
-    /* The descriptions, stated exactly. A name the daemon defines today gets
-       its sentence; a name it does not — a vendor profile, a typo — gets
-       nothing rather than a wrong explanation. */
-    check('each known profile is explained in one line',
-      power.describe('power-saver') === 'Saves battery, at some speed' &&
-        power.describe('balanced') === 'A balance of speed and battery' &&
-        power.describe('performance') === 'Full speed, uses more battery');
-    check('and an unknown profile gets no explanation',
-      power.describe('vendor-boost') === '');
-
-    /* The same facts, as drawn. The profile rows carry name and description
-       as separate children (the way network.js splits a row), so the name is
-       still the row's first child and the description its second; a name
-       with no sentence draws no second child at all. The battery line is one
-       `.power-time` over the separator, present only when there is an
-       estimate to quote. */
-    emit({ type: 'power.update',
-      batteries: [{ percentage: 87, state: 'discharging', time_to_empty: 8100 }],
-      on_battery: true, lid_closed: false, profile: 'balanced',
-      profiles: ['power-saver', 'balanced', 'performance', 'vendor-boost'] });
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const dialog = globalThis.__shell.powerEl.children[0];
-    const list = dialog.children.find((c) => c._classes.has('power-list'));
-    const rows = list.children;
-    check('a profile row carries its one-line description',
-      rows[0].children.length === 2 &&
-        rows[0].children[0].textContent === 'power-saver' &&
-        rows[0].children[1].textContent === 'Saves battery, at some speed');
-    check('and the keyboard reader hears the name and its meaning',
-      rows[1].attrs['aria-label'] ===
-        'balanced, A balance of speed and battery' &&
-        rows[1].attrs['aria-checked'] === 'true');
-    check('t_cb0d37f1: the profiles are a radiogroup of radios, not a listbox '
-      + 'of options carrying a checked state they cannot validly hold',
-      list.getAttribute('role') === 'radiogroup' &&
-        rows.every((r) => r.getAttribute('role') === 'radio') &&
-        rows.every((r) => r.getAttribute('aria-selected') === null));
-    check('t_cb0d37f1: exactly the in-force profile is checked, '
-      + 'and a profile with no sentence still carries its row',
-      rows[1].getAttribute('aria-checked') === 'true' &&
-        rows[0].getAttribute('aria-checked') === 'false' &&
-        rows[3].getAttribute('aria-checked') === 'false');
-    check('an unknown profile draws no description',
-      rows[3].children.length === 1 &&
-        rows[3].children[0].textContent === 'vendor-boost' &&
-        rows[3].attrs['aria-label'] === 'vendor-boost');
-    const time = dialog.children.find((c) => c._classes.has('power-time'));
-    check('and the picker carries the time remaining over the verbs',
-      !!time && time.textContent ===
-        `87% ${dash} about 2h 15m left`);
-
-    /* And the other half of "hide it when unknown": a battery with no
-       estimate draws no line at all, rather than an empty row. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    emit({ type: 'power.update',
-      batteries: [{ percentage: 87, state: 'discharging' }],
-      on_battery: true, lid_closed: false, profile: 'balanced',
-      profiles: ['balanced'] });
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const bare = globalThis.__shell.powerEl.children[0];
-    check('a battery with no estimate draws no time line',
-      !bare.children.some((c) => c._classes.has('power-time')));
-    emit({ type: 'shell.command', command: 'power', args: [] });
   }
 
   /* Low battery warnings. One toast per threshold per discharge — a toast
@@ -7018,18 +4800,6 @@ if (mode === 'scrolling') {
     check('a low battery that is charging warns about nothing',
       cards().length === 0);
 
-    /* Under Do Not Disturb the warning is kept off screen, and lifting DND
-       does not replay it: the threshold was spent when it fired. */
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['on'] });
-    power(90, 'charging');
-    power(10, 'discharging', 1800);
-    check('Do Not Disturb keeps the low battery toast off screen',
-      cards().length === 0);
-    emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
-    power(9, 'discharging', 1740);
-    check('and lifting DND does not replay the spent warning',
-      cards().length === 0);
-
     /* No battery at all forgets every threshold even while a threshold is
        spent: spend the low one, take the battery away, bring it back
        already low, and it warns again. The toast is left standing through
@@ -7074,95 +4844,6 @@ if (mode === 'scrolling') {
     emit({ type: 'config', layout: mode });
   }
 
-  /* The power rows. The four that sit below any profiles — suspend, power
-     off, reboot, quit — and the two of them this compositor is the session
-     for. Drawn with no profiles on offer, because that is the desk that has
-     nothing to choose but a verb: a lid set to off and no battery daemon is
-     still a machine. */
-  {
-    emit({ type: 'config', layout: mode, bar_widgets: [{ type: 'battery' }] });
-    emit({ type: 'power.update', batteries: [], on_battery: false,
-      lid_closed: false, profiles: [] });
-
-    /* From a shell command, the verb the battery module click sends — so a
-       desk that has no touch screen can bring the picker up the same way. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    check('a "power" shell command opens the picker',
-      globalThis.__shell.powerEl.hidden === false);
-
-    /* The profile rows (when any) live inside the `.power-list` the dialog
-       holds; the action rows are the dialog's own `.power-row` children,
-       drawn after the divider. */
-    const dialog = globalThis.__shell.powerEl.children[0];
-    const actions = dialog.children.filter((el) => el._classes.has('power-row'));
-    check('below the profiles it always draws the five power rows',
-      actions.length === 5 &&
-        actions.map((r) => r.textContent).join(' ') ===
-          'Lock Suspend Power Off Reboot Quit');
-    check('the ones that end the machine wear their colour, and only those',
-      actions.filter((r) => r._classes.has('danger'))
-        .map((r) => r.textContent).join(' ') ===
-        'Power Off Reboot Quit' &&
-        !actions[0]._classes.has('danger') &&
-        !actions[1]._classes.has('danger'));
-    /* Verbs are commands, not choices between options: they sit outside the
-       profile listbox and must not carry the list-shaped role the keyboard
-       helper puts on every row it touches. A reader told "Suspend, option
-       4 of 8" has been told a thing the markup contradicts. */
-    check('t_cb0d37f1: the action rows are plain buttons, not options '
-      + 'outside any listbox',
-      actions.every((r) => r.getAttribute('role') === null) &&
-        actions.every((r) => r.getAttribute('aria-selected') === null) &&
-        actions.every((r) => r.getAttribute('aria-checked') === null));
-    check('t_cb0d37f1: the action rows are still keyboard stops',
-      actions.every((r) => r._classes.has('kbd-row')));
-
-    /* Lock is not a logind verb. What locking means is the compositor's
-       answer — a locker named in the config file, or the shell's own lock
-       screen — and this row says nothing about which. */
-    let before = sent.length;
-    (actions[0].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('lock asks the compositor to lock, not logind to do something',
-      sent.slice(before).some((m) => m.type === 'session.lock') &&
-        !sent.slice(before).some((m) => m.type === 'power.action'));
-    check('and it takes the picker down',
-      globalThis.__shell.powerEl.hidden === true);
-
-    emit({ type: 'shell.command', command: 'power', args: [] });
-
-    before = sent.length;
-    (actions[1].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('suspend hands its verb to the compositor',
-      sent.slice(before).some((m) => m.type === 'power.action' &&
-        m.action === 'suspend'));
-    check('and it takes the picker down too',
-      globalThis.__shell.powerEl.hidden === true);
-
-    before = sent.length;
-    (actions[2].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('power off is the same row, second word',
-      sent.slice(before).some((m) => m.type === 'power.action' &&
-        m.action === 'poweroff'));
-
-    before = sent.length;
-    (actions[3].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('reboot goes out the same way',
-      sent.slice(before).some((m) => m.type === 'power.action' &&
-        m.action === 'reboot'));
-
-    before = sent.length;
-    (actions[4].listeners.click ?? []).forEach((fn) =>
-      fn({ preventDefault() {}, stopPropagation() {} }));
-    check('quit is a message of its own, not a fifth power verb',
-      sent.slice(before).some((m) => m.type === 'quit') &&
-        !sent.slice(before).some((m) => m.type === 'power.action'));
-    emit({ type: 'config', layout: mode });
-  }
-
 /* The lock screen.
  *
  * The one surface here whose failure mode is not "the desktop looks wrong".
@@ -7201,8 +4882,6 @@ if (mode === 'scrolling') {
     field()._focused === true);
   check('and the password box is the document active element',
     document.activeElement === field());
-  check('and a keyboard to type into it with, for a desk that has none',
-    !!pane()?.querySelector('lock-keyboard'));
 
   /* None of the above is visible to somebody who cannot see the screen, so
      the state is also spoken. The region has to be a polite status, not an
@@ -7404,16 +5083,6 @@ if (mode === 'scrolling') {
   check('a refusal redraw keeps the caret in the rebuilt password box',
     document.activeElement === field());
 
-  const keyboard = () => pane()?.querySelector('lock-keyboard');
-  keyboard().focus();
-  click(keyboard());
-  check('raising the on-screen keyboard leaves the caret in the password box',
-    sh.oskEl.hidden === false && document.activeElement === field());
-  keyboard().focus();
-  click(keyboard());
-  check('and lowering it does too',
-    sh.oskEl.hidden === true && document.activeElement === field());
-
   emit({ type: 'output.layout', outputs: [
     { name: 'DP-1', x: 0, y: 0, width: 1600, height: 900,
       usable_x: 0, usable_y: 30, usable_width: 1600, usable_height: 870,
@@ -7435,7 +5104,7 @@ if (mode === 'scrolling') {
       document.activeElement === null);
     for (let guard = 0; frames.length > 0 && guard < 40; guard++) {
       const batch = frames.splice(0, frames.length);
-      for (const fn of batch) fn(fakeClock += 16);
+      for (const fn of batch) fn(harness.clock += 16);
     }
     check('the paint handshake restores focus to the password box',
       document.activeElement === field()
@@ -7589,54 +5258,9 @@ if (mode === 'scrolling') {
     volume: -1, muted: false });
   check('an override widget renders from the status sample',
     wout.barItemsEls[1].textContent.includes('/games'));
-
-  /* The keys on an empty desktop, drawn from what the compositor says is
-     really bound.
-     From the compositor and not from a table here, because the keymap is not
-     knowable from this side: a few chords exist only in one layout and a
-     config file may add or shadow any of them, so a list written in the shell
-     would be describing a keyboard nobody has — and would be wrong in exactly
-     the case someone is most likely to be reading it. */
-  {
-    const bindList = [
-      { chord: 'Mod4+Return', action: 'exec foot', description: 'open a terminal' },
-      { chord: 'Mod4+Shift+q', action: 'close' },
-      { chord: 'Mod4+bracketleft', action: 'shell canvas.pan left' },
-      { chord: 'h', action: 'shell layout.column.width', mode: 'resize' },
-    ];
-    emit({ type: 'config', layout: mode, binds: bindList });
-    check('the shell keeps the keymap it was sent',
-      globalThis.__shell.keybindsForTest().length === 4);
-
-    const keys = globalThis.__shell.outputs.get('DP-1')
-      .emptyEl.querySelector('.keys');
-    const rows = keys.children;
-    check('and draws one row per chord in the ordinary keymap',
-      rows.length === 3);
-    check('with the chord and what it does, both as a config file spells them',
-      rows[0].children[0].textContent === 'Mod4+Return'
-      && rows[0].children[1].textContent === 'open a terminal');
-    check('a binding with no description still shows its action',
-      rows[1].children[1].textContent === 'close');
-    check('a binding mode is left out: its keys are not live right now',
-      [...rows].every((row) =>
-        row.children[0].textContent !== 'h'));
-
-    /* Every Config after a layer-shell change carries the same keymap; an
-       unchanged list must not rebuild (and rebind) every tutorial row. */
-    const firstRow = rows[0];
-    emit({ type: 'config', layout: mode, binds: bindList });
-    check('an unchanged keymap reuses the tutorial rows',
-      keys.children.length === 3 && keys.children[0] === firstRow);
-
-    /* A compositor that sends no keymap leaves the two lines the markup ships
-       with, rather than emptying the box: a shell that cannot say what the
-       keys are should still say the two that start a terminal and a menu. */
-    const before = keys.children.length;
-    emit({ type: 'config', layout: mode });
-    check('and a config with no keymap changes nothing',
-      keys.children.length === before);
-  }
+  check('and the net module still renders RX/TX telemetry',
+    wout.barItemsEls[0].textContent.includes('10B/s')
+    && wout.barItemsEls[0].textContent.includes('20B/s'));
 
   /* The engine's own right-click menu, turned off.
      The shell is drawn by a browser and a browser offers back, reload, view
@@ -7710,29 +5334,20 @@ if (mode === 'scrolling') {
     fn({ preventDefault() {}, deltaY: 100 }));
   check('a module (non-widget) element runs no program on click or scroll',
     execAfter().length === beforeClock);
-  /* The clock is the module that does answer a click, in the override path as
-     well as in the shipped markup: it opens the calendar under itself. Nothing
-     is spawned to do it — the date is arithmetic this page can do — which is
-     what the check above still says. */
-  check('but the clock module opens the calendar under it',
-    globalThis.__shell.calendarEl.hidden === false);
   documentListeners.click.forEach((fn) => fn({ preventDefault() {} }));
 
   emit({ type: 'config', layout: mode });
 
-  /* The empty desktop's two parts, switched from the config file. */
+  /* The empty desktop's mark, switched from the config file. */
   const root = document.documentElement.classList;
-  emit({ type: 'config', layout: mode, logo: false, tutorial: false });
+  emit({ type: 'config', layout: mode, logo: false });
   check('logo: false hides the mark', root.contains('no-logo'));
-  check('tutorial: false hides the note', root.contains('no-tutorial'));
 
-  emit({ type: 'config', layout: mode, logo: true, tutorial: true });
-  check('turning them back on shows them again',
-    !root.contains('no-logo') && !root.contains('no-tutorial'));
+  emit({ type: 'config', layout: mode, logo: true });
+  check('turning it back on shows it again', !root.contains('no-logo'));
 
   emit({ type: 'config', layout: mode });
-  check('a config that says nothing leaves them on',
-    !root.contains('no-logo') && !root.contains('no-tutorial'));
+  check('a config that says nothing leaves it on', !root.contains('no-logo'));
 
   /* A terminal drawn behind the page.
    *
@@ -7920,167 +5535,6 @@ if (mode === 'scrolling') {
   emit({ type: 'view.removed', id: 91 });
 }
 
-/* --- custom bar widgets ------------------------------------------------
- *
- * A user script named in `widget_extensions` registers a widget through
- * `registerWidget`, and a `bar_widgets` or `bar_items` entry of
- * `{ type: 'custom', name }` places it on the bar. What is checkable from
- * here is the lifecycle the contract states — mount once on first placement,
- * update straight after and again on every status sample, destroy before
- * removal — and that registration refuses the several ways a user script can
- * be wrong, so a bad script cannot take the bar down with it. The feature is
- * being built in parallel; if the shell has not landed it yet every check
- * below fails without throwing, so the rest of the suite still runs.
- * --------------------------------------------------------------------- */
-
-{
-  const sh = globalThis.__shell;
-  const out = sh.outputs.get('DP-1');
-  const reg = sh.registerWidget;
-  const registry = sh.widgetRegistry;
-  const hasApi = typeof reg === 'function' && registry instanceof Map;
-
-  /* Kept in this block's closure, because they have to survive the emit()
-     calls below: the shell holds the descriptor across configs, so every
-     lifecycle call lands in the same counters. */
-  const seen = { mounts: 0, updates: 0, destroys: 0, ctx: null };
-  const descriptor = {
-    mount(el, ctx) { seen.mounts++; seen.ctx = ctx; },
-    update() { seen.updates++; },
-    destroy() { seen.destroys++; },
-  };
-  const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-
-  let registered = false;
-  if (hasApi) {
-    /* Guarded so a throwing registerWidget fails this check rather than the
-       whole run; the rest of the block then fails on its own terms. */
-    try { reg('probe', descriptor); } catch (_) { /* reported below */ }
-    /* Kept, and it is the descriptor that was handed over — mount is the
-       function reference the test will watch. */
-    registered = registry.has('probe')
-      && registry.get('probe')?.mount === descriptor.mount;
-  }
-  check('a valid widget descriptor registers and is kept', registered);
-
-  check('an invalid widget name is rejected',
-    hasApi && throws(() => reg('bad name', descriptor)));
-  check('a descriptor with no mount is rejected',
-    hasApi && throws(() => reg('nomount', { update() {} })));
-  check('a built-in widget name is rejected',
-    hasApi && throws(() => reg('disk', descriptor)));
-  check('a duplicate widget name is rejected',
-    hasApi && throws(() => reg('probe', descriptor)));
-
-  /* Placed from `bar_widgets`: the shell builds the element, mounts the
-     widget once, and updates it straight away. */
-  const placeProbe = () => emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'probe', options: { tag: 'a' } }] });
-  placeProbe();
-  const probeEl = (out.widgetsEls ?? [])[0];
-  check('a custom widget is built on the bar',
-    hasApi && out.widgetsEls?.length === 1 && probeEl !== undefined);
-  check('its element names the widget it stands for',
-    hasApi && probeEl?.dataset.widget === 'custom:probe');
-  check('it is mounted once', hasApi && seen.mounts === 1);
-  check('and updated straight after mounting', hasApi && seen.updates >= 1);
-  check('the context carries the widget name and its options',
-    hasApi && seen.ctx?.name === 'probe' && seen.ctx?.options?.tag === 'a');
-
-  /* The Config reply to every output.layout carries the same two bar lists;
-     an unchanged list must not run renderBars() (twice) again. The one
-     relayout of the Config still updates the mounted widget once. */
-  const updatesBeforeRepeat = seen.updates;
-  const mountsBeforeRepeat = seen.mounts;
-  placeProbe();
-  check('an unchanged bar_widgets list does not re-render the bar',
-    hasApi && seen.updates - updatesBeforeRepeat <= 1
-      && seen.mounts === mountsBeforeRepeat);
-
-  /* Every status sample updates it again, without remounting. */
-  const updatesAfterPlace = seen.updates;
-  const mountsAfterPlace = seen.mounts;
-  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
-    net_rx: 0, net_tx: 0, disk_free: 0, disk_total: 0,
-    mounts: [], volume: -1, mic_volume: -1, muted: false });
-  check('a status sample updates the custom widget, does not remount it',
-    hasApi && seen.updates > updatesAfterPlace
-      && seen.mounts === mountsAfterPlace);
-
-  /* The context's send and exec reach the compositor as ordinary messages. */
-  const beforeMessages = sent.length;
-  seen.ctx?.exec('echo hi');
-  seen.ctx?.send({ type: 'shell.exec', command: 'echo bye' });
-  const sentSince = sent.slice(beforeMessages);
-  check('ctx.exec sends a shell.exec message',
-    hasApi && sentSince.some((m) => m.type === 'shell.exec'
-      && m.command === 'echo hi'));
-  check('ctx.send sends the message it is handed',
-    hasApi && sentSince.some((m) => m.type === 'shell.exec'
-      && m.command === 'echo bye'));
-
-  /* A config that drops the widget removes it, and removal destroys it. */
-  const destroysBefore = seen.destroys;
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, bar_widgets: [] });
-  check('removing the custom widget destroys it',
-    hasApi && seen.destroys > destroysBefore);
-  check('and leaves no widget element behind',
-    hasApi && (out.widgetsEls ?? []).length === 0);
-
-  /* The same widget, placed from a `bar_items` override beside a bare module. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['clock', { type: 'custom', name: 'probe' }] });
-  const itemEls = out.barItemsEls ?? [];
-  check('a custom widget places through bar_items too',
-    hasApi && itemEls.length === 2
-      && itemEls[1]?.dataset.widget === 'custom:probe');
-  check('and is mounted there as well', hasApi && seen.mounts > mountsAfterPlace);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-
-  /* A `custom` entry with no registration behind it builds nothing, says so on
-     the error stream, and does not take the bar down with it. */
-  const realError = console.error;
-  let logged = false;
-  let threw = false;
-  console.error = () => { logged = true; };
-  try {
-    emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-      bar_widgets: [{ type: 'custom', name: 'nope' }] });
-  } catch (_) { threw = true; }
-  console.error = realError;
-  check('an unregistered custom widget does not throw', hasApi && !threw);
-  check('it renders nothing',
-    hasApi && ((out.widgetsEls ?? [])[0]?.textContent ?? '') === '');
-  check('and logs the failure', hasApi && logged);
-
-  /* A monitor that goes away takes the widgets mounted on its bar with it:
-     destroy runs for each, as it already does for the wallpaper extension,
-     the film and the calendar in the same removal loop. A widget's own
-     timers and listeners are the widget's to stop, and unplug is the one
-     removal path that never re-visits the element to run them. */
-  const outs = (names) => emit({ type: 'output.layout', outputs: names.map(
-    (name, at) => ({ name, x: at * 1920, y: 0, width: 1920, height: 1080,
-      usable_x: at * 1920, usable_y: 30, usable_width: 1920,
-      usable_height: 1050, scale: 1, transform: 'normal', modes: [],
-      enabled: true })) });
-  outs(['DP-1', 'DP-3']);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'probe' }] });
-  const mountsBeforeUnplug = seen.mounts;
-  const destroysBeforeUnplug = seen.destroys;
-  outs(['DP-1']);
-  check('unplugging a monitor destroys the widget mounted on its bar',
-    hasApi && seen.destroys === destroysBeforeUnplug + 1
-      && seen.mounts === mountsBeforeUnplug);
-  check('and the monitor that stayed keeps its widget mounted',
-    hasApi && (sh.outputs.get('DP-1')?.widgetsEls ?? [])[0]?._custom?.descriptor
-      === sh.widgetRegistry.get('probe'));
-
-  /* Back to the default bar and the one monitor everything after this
-     expects. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-}
-
 /* --- custom wallpaper extensions ---------------------------------------
  *
  * A user script named in `wallpaper_extensions` registers a wallpaper through
@@ -8092,9 +5546,8 @@ if (mode === 'scrolling') {
  * states: apply once when selected, clear before it is taken away or replaced,
  * options passed through untouched, the per-output override, and registration
  * refusing the several ways a user script can be wrong so a bad script cannot
- * take the desktop down with it. Guarded like the widget block: if the shell
- * has not landed the API every check below fails without throwing, so the rest
- * of the suite still runs.
+ * take the desktop down with it. If the shell has not landed the API every
+ * check below fails without throwing, so the rest of the suite still runs.
  * --------------------------------------------------------------------- */
 
 {
@@ -8450,6 +5903,71 @@ if (mode === 'scrolling') {
   }
 }
 
+/* --- wallpaper sampling strips furniture before inlining styles --------
+ *
+ * sampleWallpaper rasterises a clone of the desktop with the windows and bar
+ * stripped out. Inlining computed styles is the expensive part — a property
+ * read per node — so it must run over what survives the strip, not over
+ * windows and bar modules that are removed straight afterwards. The clone is
+ * matched to the live tree by document order, so the strip and the live crawl
+ * have to agree on which subtrees are gone. ------------------------------ */
+{
+  const sample = globalThis.sampleWallpaper;
+  const hasSample = typeof sample === 'function';
+  const root = new El('main');
+  root.clientWidth = 64;
+  root.clientHeight = 32;
+  const windows = new El('div');
+  windows.className = 'windows';
+  const win = new El('div');
+  win.className = 'window';
+  windows.append(win);
+  const bg = new El('div');
+  bg.className = 'wallpaper';
+  const bgChild = new El('div');
+  bgChild.className = 'gradient';
+  bg.append(bgChild);
+  const bar = new El('div');
+  bar.className = 'bar';
+  const barChild = new El('span');
+  barChild.className = 'module';
+  bar.append(barChild);
+  root.append(windows, bg, bar);
+
+  const styled = [];
+  const computed = {
+    [Symbol.iterator]: function* () { yield 'color'; },
+    getPropertyValue: (p) => (p === 'color' ? 'rgb(1, 2, 3)' : ''),
+  };
+  const realGetComputedStyle = global.getComputedStyle;
+  const realRasterizeClone = globalThis.rasterizeClone;
+  let captured = null;
+  global.getComputedStyle = (el) => { styled.push(el); return computed; };
+  globalThis.rasterizeClone = (clone) => {
+    captured = clone;
+    return Promise.resolve({ apl: 0, drive50: 0, over25: 0, max: 0 });
+  };
+  if (hasSample) sample(root).catch(() => {});
+
+  check('sampling queries computed styles only for the wallpaper subtree',
+    hasSample && styled.length === 3
+    && styled.includes(root) && styled.includes(bg) && styled.includes(bgChild));
+  check('stripped furniture is not style-inlined',
+    hasSample && !styled.includes(windows) && !styled.includes(win)
+    && !styled.includes(bar) && !styled.includes(barChild));
+  check('the rasterised clone has the furniture removed',
+    hasSample && captured !== null
+    && captured.querySelector('.windows') === null
+    && captured.querySelector('.bar') === null);
+  check('what survives the strip still gets its computed styles',
+    hasSample && captured?.querySelector('.gradient')
+      ?.style.getPropertyValue('color') === 'rgb(1, 2, 3)');
+
+  if (realGetComputedStyle === undefined) delete global.getComputedStyle;
+  else global.getComputedStyle = realGetComputedStyle;
+  globalThis.rasterizeClone = realRasterizeClone;
+}
+
 /* --- the panel-drive bar widget ----------------------------------------
  *
  * Opt-in via bar_items ("panel"): it samples each output's wallpaper on a slow
@@ -8547,6 +6065,9 @@ if (mode === 'scrolling') {
     hasSpark && el.textContent.includes('31.0%')
     && sparkOf()?.tagName === 'svg'
     && lineOf()?.tagName === 'polyline');
+  check('the sparkline SVG and polyline are created in the SVG namespace',
+    hasSpark && sparkOf()?.namespaceURI === 'http://www.w3.org/2000/svg'
+    && lineOf()?.namespaceURI === 'http://www.w3.org/2000/svg');
   const pts = hasSpark ? (lineOf()?.getAttribute('points') ?? '') : '';
   const pairs = pts === '' ? []
     : pts.split(' ').map((p) => p.split(',').map(Number));
@@ -8664,12 +6185,82 @@ if (mode === 'scrolling') {
   globalThis.sampleWallpaper = realSample;
 }
 
-/* --- wallpaper extension options in the settings panel -----------------
+/* --- a hidden bar stops the panel widget timer ---------------------------
  *
- * An extension may declare an options schema; the panel draws it as real
- * controls and writes the values back through config.wallpaper_options. The
- * schema is validated at registration, the controls are read from the config
- * value, and changing one sends the merged options object.
+ * barOnScreen() already gates the clock and weather timers: a bar that is
+ * toggled off, auto-hidden, or covered by a fullscreen window has nothing to
+ * update. The panel module stays in the DOM through all of that, so a widget
+ * that only checked for the module kept sampling and redrawing its wallpaper
+ * every five seconds. Treating an off-screen bar as not a target pauses the
+ * interval until the bar is revealed again. ------------------------------- */
+{
+  const sh = globalThis.__shell;
+  const out = sh.outputs.get('DP-1');
+  const hasApi = Boolean(out) && typeof sh.syncPanelWidget === 'function';
+  const realSample = globalThis.sampleWallpaper;
+  const realSetInterval = global.setInterval;
+  const realClearInterval = global.clearInterval;
+  let started = 0;
+  let cleared = 0;
+  globalThis.sampleWallpaper = () => Promise.resolve({ apl: 0.01, max: 0.4, drive50: 0, over25: 0 });
+  global.setInterval = () => { started++; return 800 + started; };
+  global.clearInterval = () => { cleared++; };
+  const hadHidden = Boolean(out?.el.classList.contains('bar-hidden'));
+  const hadFullscreen = Boolean(out?.el.classList.contains('has-fullscreen'));
+  let visibleArmed = false;
+  let hiddenPaused = false;
+  let hiddenTargetGone = false;
+  let revealRearmed = false;
+  let revealTargetBack = false;
+  let fullscreenPaused = false;
+  let fullscreenTargetGone = false;
+  if (hasApi) {
+    out.el.classList.remove('bar-hidden');
+    out.el.classList.remove('has-fullscreen');
+    out.modules.panel = document.createElement('span');
+    sh.syncPanelWidget();
+    visibleArmed = sh.panelWidgetTimerForTest !== null && started === 1;
+    out.el.classList.add('bar-hidden');
+    const clearedBefore = cleared;
+    sh.syncPanelWidget();
+    hiddenPaused = sh.panelWidgetTimerForTest === null && cleared === clearedBefore + 1;
+    hiddenTargetGone = !sh.panelWidgetOutputs().some((o) => o.name === 'DP-1');
+    out.el.classList.remove('bar-hidden');
+    const startsBefore = started;
+    sh.syncPanelWidget();
+    revealRearmed = sh.panelWidgetTimerForTest !== null && started === startsBefore + 1;
+    revealTargetBack = sh.panelWidgetOutputs().some((o) => o.name === 'DP-1');
+    out.el.classList.add('has-fullscreen');
+    const clearedFull = cleared;
+    sh.syncPanelWidget();
+    fullscreenPaused = sh.panelWidgetTimerForTest === null && cleared === clearedFull + 1;
+    fullscreenTargetGone = !sh.panelWidgetOutputs().some((o) => o.name === 'DP-1');
+    out.el.classList.remove('has-fullscreen');
+    sh.syncPanelWidget();
+    delete out.modules.panel;
+    sh.syncPanelWidget();
+  }
+  check('the panel widget arms on a visible bar', hasApi && visibleArmed);
+  check('a hidden bar pauses the panel widget timer', hasApi && hiddenPaused);
+  check('and is not a panel widget target while hidden', hasApi && hiddenTargetGone);
+  check('revealing the bar re-arms the panel widget timer',
+    hasApi && revealRearmed && revealTargetBack);
+  check('a fullscreen bar pauses the panel widget timer', hasApi && fullscreenPaused);
+  check('and is not a panel widget target under fullscreen',
+    hasApi && fullscreenTargetGone);
+  if (out) {
+    out.el.classList.toggle('bar-hidden', hadHidden);
+    out.el.classList.toggle('has-fullscreen', hadFullscreen);
+  }
+  global.setInterval = realSetInterval;
+  global.clearInterval = realClearInterval;
+  globalThis.sampleWallpaper = realSample;
+}
+
+/* --- wallpaper extension option schema ---------------------------------
+ *
+ * An extension may declare an options schema; registration validates the
+ * schema shape so a bad script cannot break consumers later.
  * --------------------------------------------------------------------- */
 {
   const sh = globalThis.__shell;
@@ -8677,20 +6268,6 @@ if (mode === 'scrolling') {
   const registry = sh.wallpaperRegistry;
   const hasApi = typeof reg === 'function' && registry instanceof Map;
   const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const dialog = () => sh.settingsEl.children[0];
-  const controls = (label) => all(dialog(), 'settings-row')
-    .find((row) => row.children[0]?.textContent === label)
-    ?.children[1]?.children ?? [];
 
   let registered = false;
   if (hasApi) {
@@ -8742,334 +6319,9 @@ if (mode === 'scrolling') {
   check('a choice option whose default is not a choice is rejected',
     hasApi && throws(() => reg('baddefault3', { apply() {},
       options: [{ key: 'x', type: 'choice', choices: ['a'], default: 'b' }] })));
-  check('an option of a type the panel does not draw is rejected',
+  check('an option of an unsupported type is rejected',
     hasApi && throws(() => reg('badtype', { apply() {},
       options: [{ key: 'x', type: 'slider' }] })));
-
-  /* The panel draws the option from the config value, not the default. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    wallpaper_extension: 'optprobe', wallpaper_options: { duration: 30 } });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('the extension option is drawn from the config value',
-    hasApi && controls('duration')[0]?.value === '30');
-
-  /* Changing the control writes the merged options object back. */
-  const input = controls('duration')[0];
-  const before = sent.length;
-  if (hasApi && input) {
-    input.value = '45';
-    (input.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing the option writes config.wallpaper_options',
-    hasApi && sent.slice(before).some((m) => m.type === 'config.wallpaper_options'
-      && m.options?.duration === 45));
-
-  /* Above the declared max the panel refuses rather than silently
-     clamping: the value stays in the box with the reason beside it and
-     nothing is sent — the same refuse-don't-clamp the panel's own whole-
-     number fields use (settingsWholeNumberIssue). */
-  const refusalLine = () => {
-    const row = all(dialog(), 'settings-row')
-      .find((candidate) => candidate.children[0]?.textContent === 'duration');
-    const line = row?.nextSibling;
-    return line?._classes.has('settings-invalid') ? line : undefined;
-  };
-  const saveButton = () => dialog().querySelector('.settings-save');
-  let outBefore = sent.length;
-  input.value = '241';
-  (input.listeners.change ?? []).forEach((fn) => fn({}));
-  /* Refused while typing, like settingsNumber: the reason is shown and
-     Save held off, before anything is committed at all. */
-  input.dispatch('input');
-  check('an out-of-range option value is refused as it is typed',
-    hasApi && refusalLine()?.textContent === 'Cannot be more than 240.');
-  check('and Save is held off while the option is refused',
-    hasApi && saveButton()?.disabled === true);
-  check('and nothing is sent while it is refused',
-    hasApi && !sent.slice(outBefore).some((m) => m.type === 'config.wallpaper_options'));
-  /* The commit itself refuses too: no clamped 240, nothing at all. */
-  (input.listeners.change ?? []).forEach((fn) => fn({}));
-  check('committing an out-of-range option sends nothing, not the clamped bound',
-    hasApi && !sent.slice(outBefore).some((m) => m.type === 'config.wallpaper_options'));
-  (input.listeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} }));
-  check('Escape puts the applied option value back and clears the refusal',
-    hasApi && input.value === '30' && refusalLine() === undefined
-      && saveButton()?.disabled === false);
-
-  /* No extension selected means no extension section. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, wallpaper_extension: '' });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('no extension selected draws no option rows',
-    hasApi && controls('duration').length === 0);
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-}
-
-/* --- widget extension options in the settings panel --------------------
- *
- * The widget half of the wallpaper options pattern: a custom widget may
- * declare an options schema, the panel draws it as real controls per bar
- * instance, and changing one writes the whole bar list back through
- * config.bar_widgets (or config.bar_items when an override is present). The
- * schema is validated at registration; a repeated name is drawn per instance.
- * --------------------------------------------------------------------- */
-{
-  const sh = globalThis.__shell;
-  const reg = sh.registerWidget;
-  const registry = sh.widgetRegistry;
-  const hasApi = typeof reg === 'function' && registry instanceof Map;
-  const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const dialog = () => sh.settingsEl.children[0];
-  const controls = (label) => all(dialog(), 'settings-row')
-    .find((row) => row.children[0]?.textContent === label)
-    ?.children[1]?.children ?? [];
-  const headings = () => all(dialog(), 'settings-heading').map((h) => h.textContent);
-
-  let registered = false;
-  if (hasApi) {
-    try {
-      reg('optwidget', {
-        options: [
-          { key: 'zone', label: 'Zone', type: 'text', default: 'UTC' },
-          { key: 'hours', label: 'Hours', type: 'number', default: 24, min: 1, max: 48 },
-        ],
-        mount() {}, update() {},
-      });
-      registered = registry.has('optwidget');
-    } catch (_) { /* reported below */ }
-  }
-  check('a widget with an options schema registers', registered);
-  check('a malformed widget options schema is rejected',
-    hasApi && throws(() => reg('badwidget', { options: 'nope', mount() {} })));
-  check('a widget option entry without a key is rejected',
-    hasApi && throws(() => reg('badwidget2', { options: [{ type: 'number' }], mount() {} })));
-
-  /* Placed through bar_widgets: the panel reads the instance's options. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'optwidget',
-      options: { zone: 'Asia/Tokyo', hours: 12 } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('the widget option is drawn from the config value',
-    hasApi && controls('Zone')[0]?.value === 'Asia/Tokyo'
-      && controls('Hours')[0]?.value === '12');
-
-  /* Changing a control writes the whole bar list back, the one key changed. */
-  const input = controls('Hours')[0];
-  const before = sent.length;
-  if (hasApi && input) {
-    input.value = '36';
-    (input.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing a widget option writes config.bar_widgets',
-    hasApi && sent.slice(before).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.hours === 36
-      && m.widgets?.[0]?.options?.zone === 'Asia/Tokyo'));
-
-  /* A bar_items override wins over bar_widgets, exactly as the bar draws it. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_items: ['clock', { type: 'custom', name: 'optwidget', options: { zone: 'UTC' } }],
-    bar_widgets: [{ type: 'custom', name: 'optwidget', options: { zone: 'Asia/Tokyo' } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a bar_items override is the list the panel reads',
-    hasApi && controls('Zone')[0]?.value === 'UTC');
-  const oinput = controls('Zone')[0];
-  const obefore = sent.length;
-  if (hasApi && oinput) {
-    oinput.value = 'Europe/London';
-    (oinput.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing under an override writes config.bar_items',
-    hasApi && sent.slice(obefore).some((m) => m.type === 'config.bar_items'
-      && m.items?.[1]?.options?.zone === 'Europe/London'
-      && m.items?.[0] === 'clock'));
-
-  /* A repeated name is two instances, drawn and labelled separately. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [
-      { type: 'custom', name: 'optwidget', options: { zone: 'UTC' } },
-      { type: 'custom', name: 'optwidget', options: { zone: 'Asia/Tokyo' } },
-    ] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a repeated widget name is labelled by occurrence',
-    hasApi && headings().includes('optwidget (1)')
-      && headings().includes('optwidget (2)'));
-  const first = controls('Zone')[0];
-  const fbefore = sent.length;
-  if (hasApi && first) {
-    first.value = 'Europe/Paris';
-    (first.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('changing the first instance leaves the second alone',
-    hasApi && sent.slice(fbefore).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.zone === 'Europe/Paris'
-      && m.widgets?.[1]?.options?.zone === 'Asia/Tokyo'));
-
-  /* An unchanged text option is not an edit, exactly as the number branch
-     treats it: blurring a box nobody touched must send nothing — the setter
-     it would fire rebuilds the whole panel and takes the caret with it. And
-     an unchanged Enter must not latch either: in a real browser the `change`
-     and `blur` behind it still fire, and if the latch were already set the
-     edit after it would be swallowed until Escape. A fresh panel, because
-     the instance above has spent its one commit. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'optwidget',
-      options: { zone: 'Asia/Tokyo', hours: 12 } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  const zone = controls('Zone')[0];
-  let zbefore = sent.length;
-  if (hasApi && zone) {
-    (zone.listeners.blur ?? []).forEach((fn) => fn({}));
-  }
-  check('blurring an untouched text option sends nothing',
-    hasApi && zone && !sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'));
-  zbefore = sent.length;
-  if (hasApi && zone) {
-    zone.value = 'Europe/Madrid';
-    (zone.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('and the text edit after an unchanged blur still goes out',
-    hasApi && zone && sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.zone === 'Europe/Madrid'));
-
-  /* The Enter half of the same pair: an untouched Enter sends nothing, and
-     the value typed next still reaches the compositor. */
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'optwidget',
-      options: { zone: 'Asia/Tokyo', hours: 12 } }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  const enterZone = controls('Zone')[0];
-  zbefore = sent.length;
-  if (hasApi && enterZone) {
-    (enterZone.listeners.keydown ?? []).forEach((fn) =>
-      fn({ key: 'Enter', repeat: false, preventDefault() {}, stopPropagation() {} }));
-  }
-  check('Enter on an untouched text option sends nothing',
-    hasApi && enterZone && !sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'));
-  zbefore = sent.length;
-  if (hasApi && enterZone) {
-    enterZone.value = 'Europe/Madrid';
-    (enterZone.listeners.change ?? []).forEach((fn) => fn({}));
-  }
-  check('and the edit after an unchanged Enter still goes out',
-    hasApi && enterZone && sent.slice(zbefore).some((m) => m.type === 'config.bar_widgets'
-      && m.widgets?.[0]?.options?.zone === 'Europe/Madrid'));
-
-  /* A widget with no schema, and no custom widget at all, draw no section. */
-  if (hasApi) {
-    try { reg('plainwidget', { mount() {} }); } catch (_) { /* reported below */ }
-  }
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    bar_widgets: [{ type: 'custom', name: 'plainwidget' }] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a widget without a schema draws no option rows',
-    hasApi && controls('Zone').length === 0);
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES, bar_widgets: [] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('no custom widget draws no widget extensions section',
-    hasApi && !headings().includes('Widget extensions'));
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-}
-
-/* --- notification extensions -------------------------------------------
- *
- * The fourth extension family member: a script registers a descriptor that may
- * filter a notification's popup off screen and/or render (decorate) the popup
- * the shell built. Registration is validated; the filter and render run per
- * notification; a throw is contained so a bad extension cannot silence the
- * desktop or take a popup down.
- * --------------------------------------------------------------------- */
-{
-  const sh = globalThis.__shell;
-  const reg = sh.registerNotification;
-  const registry = sh.notificationRegistry;
-  const select = sh.applyNotificationExtension;
-  const active = sh.activeNotificationDescriptor;
-  const hasApi = typeof reg === 'function' && registry instanceof Map
-    && typeof select === 'function' && typeof active === 'function';
-  const throws = (fn) => { try { fn(); return false; } catch (_) { return true; } };
-  const strip = () => sh.outputs.get('DP-1').notificationsEl;
-  const clearPopups = () => {
-    if (sh.notificationsMap) sh.notificationsMap.clear();
-    strip().replaceChildren();
-  };
-
-  const seen = { filtered: [], rendered: [] };
-  let registered = false;
-  if (hasApi) {
-    try {
-      reg('notifprobe', {
-        filter(n) { seen.filtered.push(n.summary); return n.summary !== 'hide'; },
-        render({ notification, el }) { seen.rendered.push(notification.summary); el.classList.add('notif-probe'); },
-      });
-      registered = registry.has('notifprobe');
-    } catch (_) { /* reported below */ }
-  }
-  check('a notification descriptor with filter and render registers', registered);
-  check('a descriptor with neither filter nor render is rejected',
-    hasApi && throws(() => reg('badnotif', {})));
-  check('an invalid notification name is rejected',
-    hasApi && throws(() => reg('bad name', { render() {} })));
-  check('a duplicate notification name is rejected',
-    hasApi && throws(() => reg('notifprobe', { render() {} })));
-
-  clearPopups();
-  if (hasApi) select('notifprobe');
-  check('selecting names the active descriptor', hasApi && active()?.name === 'notifprobe');
-
-  emit({ type: 'notification.add', id: 900, app_name: 'test', summary: 'show',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  check('a notification passing the filter is drawn', hasApi && strip().children.length === 1);
-  check('render decorated the popup', hasApi && strip().children[0]?._classes.has('notif-probe'));
-  check('filter saw the notification', hasApi && seen.filtered.includes('show'));
-  check('render saw the notification', hasApi && seen.rendered.includes('show'));
-
-  emit({ type: 'notification.add', id: 901, app_name: 'test', summary: 'hide',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  check('a filtered notification is not drawn', hasApi && strip().children.length === 1);
-  check('filter still saw the hidden one', hasApi && seen.filtered.includes('hide'));
-
-  if (hasApi) select(null);
-  check('deselecting clears the active descriptor', hasApi && active() === null);
-  emit({ type: 'notification.add', id: 902, app_name: 'test', summary: 'hide',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  check('with no extension the popup shows again', hasApi && strip().children.length === 2);
-
-  /* A throwing render leaves the default popup intact. */
-  if (hasApi) {
-    reg('notifboom', { render() { throw new Error('boom'); } });
-    select('notifboom');
-  }
-  clearPopups();
-  const realError = console.error;
-  let logged = false;
-  console.error = () => { logged = true; };
-  emit({ type: 'notification.add', id: 903, app_name: 'test', summary: 'boom',
-    body: '', urgency: 1, timeout: 0, actions: [] });
-  console.error = realError;
-  check('a throwing render does not take the popup down', hasApi && strip().children.length === 1);
-  check('and logs the failure', hasApi && logged);
-
-  clearPopups();
-  if (hasApi) select(null);
 }
 
 /* --- game mode ---------------------------------------------------------
@@ -9234,960 +6486,6 @@ if (mode === 'scrolling') {
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 }
 
-/* --- the settings panel ------------------------------------------------
- *
- * The panel is drawn entirely out of the last `config` event and the last
- * `output.layout`, and every control it draws sends a message. So what there
- * is to check is exactly those two halves: that a value the compositor stated
- * is the value on the switch, and that pressing the switch sends the message
- * the compositor would act on.
- *
- * The display half is worth more than the rest put together, because it is the
- * one that can leave somebody looking at a screen they cannot read: a change
- * has to raise the confirm bar, and the bar's two buttons have to send the two
- * messages that end the compositor's countdown.
- * --------------------------------------------------------------------- */
-
-{
-  /* Everything under `root` with this class, which is what a test needs and
-     the stub's querySelector — one element, first match — does not give. */
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const click = (el) => (el.listeners.click ?? []).forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-  const dialog = () => globalThis.__shell.settingsEl.children[0];
-  /* The row whose label reads this, as the controls in it. */
-  const controls = (label) => all(dialog(), 'settings-row')
-    .find((row) => row.children[0]?.textContent === label)
-    ?.children[1]?.children ?? [];
-
-  /* A desktop with an opinion about every one of these, so the panel is being
-     read rather than guessed at: an absent field would leave the shell's own
-     default on the switch and the assertion would pass against nothing. */
-  emit({ type: 'config',
-    layout: mode,
-    rules: HARNESS_RULES,
-    gaps: { inner: 12, outer: 3, smart: true },
-    border: { radius: 9, width: 4, smart: false },
-    wallpaper: 'file:///pic/w.png',
-    wallpaper_mode: 'tile',
-    dark_mode: false });
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', make: '', model: 'Screen', serial: '',
-      physical_width_mm: 344, physical_height_mm: 194,
-      x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', enabled: true,
-      modes: [
-        { width: 1920, height: 1080, refresh: 60000,
-          preferred: true, current: true },
-        { width: 1920, height: 1080, refresh: 143998,
-          preferred: false, current: false },
-      ] },
-    { name: 'HDMI-A-1', make: '', model: 'Second', serial: '',
-      physical_width_mm: 600, physical_height_mm: 340,
-      x: 1920, y: 0, width: 1280, height: 720,
-      usable_x: 1920, usable_y: 0, usable_width: 1280, usable_height: 720,
-      scale: 1, transform: 'normal', enabled: true,
-      modes: [{ width: 1280, height: 720, refresh: 60000,
-        preferred: true, current: true }] },
-  ] });
-
-  let before = sent.length;
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a "settings" shell command opens the panel',
-    globalThis.__shell.settingsEl.hidden === false);
-  check('and the keyboard lands in the panel, ready to Tab through it',
-    dialog()._focused === true);
-  check('and takes the keyboard, because its fields are real text boxes',
-    sent.slice(before).some((m) => m.type === 'shell.focus'));
-  check('and asks what the monitors are now rather than trusting an old layout',
-    sent.slice(before).some((m) => m.type === 'output.query'));
-
-  /* Read, not guessed: every one of these is a number the compositor stated
-     and none of them is the shell's own default. */
-  check('the gaps are drawn from what the compositor last said',
-    controls('Between windows')[0]?.value === '12' &&
-      controls('Around the edge')[0]?.value === '3');
-  check('and so is the border',
-    controls('Corner radius')[0]?.value === '9' &&
-      controls('Thickness')[0]?.value === '4');
-  check('a boolean is drawn as what it is, not as what it would become',
-    controls('Drop for a lone window')[0]?.textContent === 'On' &&
-      controls('Square a lone window')[0]?.textContent === 'Off');
-  check('the wallpaper is the URL the compositor resolved',
-    controls('Picture')[0]?.value === 'file:///pic/w.png');
-  check('and the fitting it is really using is the one marked',
-    all(dialog(), 'settings-option')
-      .filter((o) => o._classes.has('active'))
-      .some((o) => o.textContent === 'tile'));
-
-  /* The picture is a typed path, so it commits the way the number boxes do:
-     on `change` and on `blur`, not on Enter alone. Clicking Save takes the
-     caret out of the box before the click lands, so a field that only
-     listened for Enter sent `config.save` for the wallpaper the compositor
-     already had — and the typed path went away behind "Saved to …" as the
-     panel redrew from the config that came back. */
-  before = sent.length;
-  const picture = controls('Picture')[0];
-  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('blurring a picture nobody touched sends nothing',
-    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
-
-  before = sent.length;
-  picture.value = '~/Pictures/holiday.png';
-  (picture.listeners.change ?? []).forEach((fn) => fn({}));
-  check('a typed wallpaper commits when the box loses the caret',
-    sent.slice(before).filter((m) => m.type === 'config.wallpaper')
-      .some((m) => m.path === '~/Pictures/holiday.png'));
-
-  /* `change` and `blur` are the same edit — the browser fires both — so the
-     pair has to be one message rather than two panel rebuilds. */
-  before = sent.length;
-  (picture.listeners.change ?? []).forEach((fn) => fn({}));
-  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('change and blur are one commit rather than two',
-    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
-
-  /* And the second edit in the same box still goes out: the compositor never
-     saw that value just because the first one was taken. */
-  before = sent.length;
-  picture.value = '#1a1b26';
-  (picture.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('a further edit to the same box commits too',
-    sent.slice(before).some((m) => m.type === 'config.wallpaper' &&
-      m.path === '#1a1b26'));
-  check('dark mode is off, because the compositor said so',
-    controls('Dark applications')[0]?.textContent === 'Off');
-
-  before = sent.length;
-  click(controls('Dark applications')[0]);
-  check('the switch sends the state it wants rather than a toggle',
-    sent.slice(before).some((m) => m.type === 'config.dark_mode' &&
-      m.enabled === true));
-
-  /* Committed on change rather than on every keystroke: typing 20 over 12
-     passes through 2, and a two-pixel gap applied for as long as it takes to
-     type the second digit is a desktop that jumps while being configured. */
-  before = sent.length;
-  const inner = controls('Between windows')[0];
-  inner.value = '20';
-  (inner.listeners.change ?? []).forEach((fn) => fn({}));
-  check('a committed number goes out as the setter it belongs to',
-    sent.slice(before).some((m) => m.type === 'config.gaps' && m.inner === 20));
-
-  /* A value the panel will not send says so instead of going quietly back to
-     the old number. Nothing leaves the page while the line is showing, the
-     box keeps what was typed so the mistake stays visible, and Save is off —
-     a save that wrote a gap the desktop never applied is a settings file that
-     disagrees with the screen. */
-  before = sent.length;
-  const negative = controls('Corner radius')[0];
-  negative.value = '-4';
-  (negative.listeners.change ?? []).forEach((fn) => fn({}));
-  const refusal = dialog().querySelector('.settings-invalid');
-  check('a negative one is refused in the box rather than by the compositor',
-    !sent.slice(before).some((m) => m.type === 'config.border'));
-  check('the refused value stays in the box so the mistake is visible',
-    negative.value === '-4');
-  const radiusRow = all(dialog(), 'settings-row')
-    .find((r) => r.children[0]?.textContent === 'Corner radius');
-  check('and the reason is drawn under the row it belongs to',
-    refusal?.textContent === 'Cannot be negative.' &&
-      radiusRow?.nextSibling === refusal);
-  check('the box is marked invalid for anything reading the page',
-    negative.getAttribute('aria-invalid') === 'true');
-  check('and Save cannot write a value the panel refused',
-    dialog().querySelector('.settings-save').disabled === true);
-
-  /* Escape is the way out: it puts the last applied value back and takes the
-     refusal with it, so the panel is saveable again. */
-  (negative.listeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} }));
-  check('Escape restores the last applied value',
-    negative.value === '9');
-  check('and the refusal goes with it',
-    dialog().querySelector('.settings-invalid') === null &&
-      negative.getAttribute('aria-invalid') === null);
-  check('so Save is offered again',
-    dialog().querySelector('.settings-save').disabled === false);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-option').find((o) => o.textContent === 'fit'));
-  check('a fitting is sent without naming the picture again',
-    sent.slice(before).some((m) => m.type === 'config.wallpaper' &&
-      m.mode === 'fit' && m.path === undefined));
-
-  /* The displays. A mode list the compositor sent, drawn as a list of modes
-     rather than a list of pixel sizes: 60 Hz and 143.998 Hz at the same size
-     are two different modes and a panel that shows one row for them is a
-     panel that cannot select the other. */
-  const select = all(dialog(), 'settings-select')[0];
-  check('every mode the display offers is on the list',
-    select?.children.length === 2 &&
-      select.children[0].textContent === '1920×1080 @ 60.0 Hz (preferred)' &&
-      select.children[1].textContent === '1920×1080 @ 144.0 Hz');
-  check('and the one it is in is the one selected',
-    select.value === '1920x1080@60000');
-
-  before = sent.length;
-  click(controls('Variable refresh')[0]?.children.find((button) =>
-    button.textContent === 'Game or video'));
-  check('variable refresh is configured per physical output',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.vrr === 'game-or-video'));
-
-  before = sent.length;
-  click(controls('Mirror')[0]?.children.find((button) =>
-    button.textContent === 'Mirror HDMI-A-1'));
-  check('mirroring names its physical source instead of overlapping coordinates',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.mirror === 'HDMI-A-1'));
-
-  check('physical size and current mode expose the quarter-step recommendation',
-    controls('Recommended scale')[0]?.textContent === 'Use 1.5×');
-  before = sent.length;
-  click(controls('Recommended scale')[0]);
-  check('the recommendation uses the existing provisional configure path',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.scale === 1.5) &&
-      all(dialog(), 'settings-confirm').length === 1);
-
-  /* Where the caret lands while the bar is up, asked in document order
-     because that is how a real `querySelector` answers. The body — with the
-     "Use N×" button that recommended the change in the first place — is
-     appended above the bar, so looking the bar's buttons up by the shared
-     `.settings-button` class returns that button instead: Enter would then
-     apply the same provisional change again rather than answer the question
-     on screen, and the panel would sit there asking forever. The bar has a
-     class of its own for exactly this reason. */
-  check('the caret lands on Keep, not on a "Use N×" button higher up the panel',
-    dialog().querySelector('.settings-confirm-button')?.textContent === 'Keep' &&
-      dialog().querySelector('.settings-confirm-button')?._focused === true);
-  check('and the button it must not land on is the one document order meets first',
-    dialog().querySelector('.settings-button')?.textContent === 'Use 1.5×');
-
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Keep'));
-
-  before = sent.length;
-  click(controls('Arrange')[0]?.children.find((b) =>
-    b.textContent === 'Vertical'));
-  const arranged = sent.slice(before).filter((m) => m.type === 'output.configure');
-  check('vertical arrangement preserves output order and sends x and y',
-    arranged.length === 2 && arranged[0].name === 'DP-1' &&
-      arranged[0].x === 0 && arranged[0].y === 0 &&
-      arranged[1].name === 'HDMI-A-1' &&
-      arranged[1].x === 0 && arranged[1].y === 1080);
-  check('arrangement does not fake mirroring with overlapping coordinates',
-    arranged[0].x !== arranged[1].x || arranged[0].y !== arranged[1].y);
-
-  before = sent.length;
-  click(controls('Arrange')[0]?.children.find((b) =>
-    b.textContent === 'Horizontal'));
-  const horizontal = sent.slice(before)
-    .filter((m) => m.type === 'output.configure');
-  check('horizontal arrangement advances by each logical width',
-    horizontal.length === 2 && horizontal[0].x === 0 &&
-      horizontal[0].y === 0 && horizontal[1].x === 1920 &&
-      horizontal[1].y === 0);
-
-  check('bad EDID yields no recommendation', recommendedOutputScale({
-    physical_width_mm: 0, physical_height_mm: 1,
-    modes: [{ width: 3840, height: 2160, current: true }],
-  }) === null);
-  check('recommended scale clamps to the supported range',
-    recommendedOutputScale({
-      physical_width_mm: 100, physical_height_mm: 100,
-      modes: [{ width: 3840, height: 3840, current: true }],
-    }) === 2);
-
-  before = sent.length;
-  select.value = '1920x1080@143998';
-  (select.listeners.change ?? []).forEach((fn) => fn({ stopPropagation() {} }));
-  check('choosing one sends the three numbers, not an index into the list',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.mode?.width === 1920 &&
-      m.mode?.refresh === 143998));
-  check('and the panel asks whether the screen came back',
-    all(dialog(), 'settings-confirm').length === 1);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Keep'));
-  check('Keep is what ends the compositor\'s countdown',
-    sent.slice(before).some((m) => m.type === 'output.confirm'));
-  check('and the question goes away with it',
-    all(dialog(), 'settings-confirm').length === 0);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-  check('a rotation is the same provisional change',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.transform === '90') &&
-      all(dialog(), 'settings-confirm').length === 1);
-
-  before = sent.length;
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Revert'));
-  check('and Revert takes it back without waiting out the deadline',
-    sent.slice(before).some((m) => m.type === 'output.revert'));
-
-  /* The click that is not a change. Every `output.configure` is a display
-     change to the compositor: it applies it and arms the 12 s revert, even
-     when the value it was handed is the one already on the screen. So
-     clicking the option that is already marked current used to raise the
-     Keep bar and hold Save off for 13 s, asking about a change that never
-     happened. A choice that is already the value is not an edit. */
-  before = sent.length;
-  const activeRotation = controls('Rotation')[0].children
-    .find((o) => o._classes.has('active'));
-  check('the rotation the desktop is using is the one marked current',
-    activeRotation?.textContent === 'Normal');
-  click(activeRotation);
-  check('clicking it sends no configure, because nothing would change',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-  check('and raises no Keep bar, because there is nothing to keep',
-    all(dialog(), 'settings-confirm').length === 0);
-  check('and leaves Save enabled, because the panel is not waiting on anything',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  before = sent.length;
-  const activeScale = controls('Scale')[0].children
-    .find((o) => o._classes.has('active'));
-  check('the scale the desktop is using is the one marked current',
-    activeScale?.textContent === '1×');
-  click(activeScale);
-  check('clicking it sends no configure either',
-    !sent.slice(before).some((m) => m.type === 'output.configure') &&
-      all(dialog(), 'settings-confirm').length === 0);
-
-  /* The expiry half, end to end in the stubbed DOM. `settingsPending`
-     arms a 13 s mirror of the compositor's 12 s deadline: when it lapses
-     with no answer, the Keep bar and the disabled Save must retire
-     together — a bar that outlives the decision it waited for would let
-     somebody confirm a change the compositor has already undone. And
-     after Keep, the cleared timer must not fire late and take the (now
-     settled) panel back to asking. */
-  {
-    const realTimeout = global.setTimeout;
-    const realClearTimeout = global.clearTimeout;
-    const timers = new Map();
-    let nextTimer = 0;
-    global.setTimeout = (fn, ms) => {
-      const id = ++nextTimer;
-      timers.set(id, { fn, ms });
-      return id;
-    };
-    global.clearTimeout = (id) => timers.delete(id);
-
-    before = sent.length;
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a provisional change reaching the shell raises the Keep bar',
-      sent.slice(before).some((m) => m.type === 'output.configure' &&
-        m.name === 'DP-1' && m.transform === '90') &&
-      all(dialog(), 'settings-confirm').length === 1);
-    check('the panel mirrors the deadline a touch past the compositor\'s 12 s',
-      [...timers.values()].some((t) => t.ms === 13000));
-    check('and Save stays disabled while the question is outstanding',
-      dialog().querySelector('.settings-save')?.disabled === true);
-
-    /* Let the mirror expire with no answer: doing nothing is Revert. */
-    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
-    timers.clear();
-    check('expiry retires the Keep bar on its own',
-      all(dialog(), 'settings-confirm').length === 0);
-    check('and re-enables Save, because the change is settled either way',
-      dialog().querySelector('.settings-save')?.disabled === false);
-    check('and expiry itself sends nothing — the compositor already undid it',
-      !sent.slice(before).some((m) => m.type === 'output.revert') &&
-      !sent.slice(before).some((m) => m.type === 'output.confirm'));
-
-    /* Keep again, then fire whatever the fake clock still holds: the
-       cleared mirror must not resurrect the question. */
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a fresh provisional change asks again',
-      all(dialog(), 'settings-confirm').length === 1);
-    before = sent.length;
-    click(all(dialog(), 'settings-confirm-button')
-      .find((b) => b.textContent === 'Keep'));
-    check('Keep sends output.confirm (cancels the compositor revert)',
-      sent.slice(before).some((m) => m.type === 'output.confirm'));
-    [...timers.values()].forEach((t) => t.fn());
-    timers.clear();
-    check('a late timer firing after Keep does not bring the question back',
-      all(dialog(), 'settings-confirm').length === 0);
-
-    /* Close/reopen inside the window: the unanswered state must survive.
-       closeSettings used to clear the timer and flag, so reopening
-       re-enabled Save with no Keep bar and config.save silently skipped
-       the unconfirmed head while the footer claimed Saved. */
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a provisional change before close raises the Keep bar',
-      all(dialog(), 'settings-confirm').length === 1);
-    check('and Save is disabled while it is outstanding',
-      dialog().querySelector('.settings-save')?.disabled === true);
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    check('closing the panel hides it',
-      globalThis.__shell.settingsEl.hidden === true);
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    check('reopening inside the window restores the Keep bar',
-      all(dialog(), 'settings-confirm').length === 1);
-    check('and Save stays disabled until the question is answered',
-      dialog().querySelector('.settings-save')?.disabled === true);
-    check('and the Save title still names the display question',
-      dialog().querySelector('.settings-save')?.title ===
-        'Answer the display question before saving');
-    /* The mirror kept running while closed: firing it after reopen must
-       retire the bar and re-enable Save (timer survived the close). */
-    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
-    timers.clear();
-    check('the surviving mirror retires the bar on expiry after reopen',
-      all(dialog(), 'settings-confirm').length === 0);
-    check('and re-enables Save once settled',
-      dialog().querySelector('.settings-save')?.disabled === false);
-    /* A change made, closed over, and reopened after its mirror has
-       expired (while closed) must not resurrect a stale bar or a dead Save. */
-    click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-    check('a fresh provisional change asks again before the second close',
-      all(dialog(), 'settings-confirm').length === 1);
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    [...timers.values()].filter((t) => t.ms === 13000).forEach((t) => t.fn());
-    timers.clear();
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    check('reopening after the mirror expired while closed shows no stale bar',
-      all(dialog(), 'settings-confirm').length === 0);
-    check('and Save is enabled, because the change is settled',
-      dialog().querySelector('.settings-save')?.disabled === false);
-
-    global.setTimeout = realTimeout;
-    global.clearTimeout = realClearTimeout;
-  }
-
-  /* Saving. The panel says where, because the overlay file is a thing
-     somebody may want to go and look at — or delete, which is how the config
-     file is put back in charge. */
-  before = sent.length;
-  click(dialog().querySelector('.settings-save'));
-  check('Save asks the compositor to write the settings down',
-    sent.slice(before).some((m) => m.type === 'config.save'));
-  emit({ type: 'config.saved', path: '/home/me/.config/viewport/settings.json' });
-  check('and says where they went',
-    dialog().querySelector('.settings-hint').textContent ===
-      'Saved to /home/me/.config/viewport/settings.json');
-
-  /* A save the compositor refused. It answers with an `error` whose context is
-     `config.save`, and drawing that as the standing "not saved yet" hint is
-     how somebody walks away believing their settings are on disk and finds
-     them reverted at the next start. */
-  click(dialog().querySelector('.settings-save'));
-  emit({ type: 'error', context: 'config.save',
-    message: 'settings.json: Read-only file system' });
-  const failed = dialog().querySelector('.settings-hint');
-  check('a refused save is drawn in the compositor\'s own words',
-    failed?.textContent.includes('Read-only file system'));
-  check('and is not the standing not-saved-yet hint',
-    !failed?.textContent.includes('Save keeps them across a restart'));
-  check('and is marked as a failure rather than as a hint',
-    failed?.classList.contains('settings-hint-error'));
-
-  /* The next attempt clears it before any answer has arrived, so pressing
-     Save twice looks like two attempts rather than one lingering error. */
-  click(dialog().querySelector('.settings-save'));
-  check('trying again takes the failure off the line',
-    !dialog().querySelector('.settings-hint').textContent
-      .includes('Read-only file system'));
-  emit({ type: 'config.saved', path: '/home/me/.config/viewport/settings.json' });
-  check('and a save that works replaces it with where they went',
-    dialog().querySelector('.settings-hint').textContent ===
-      'Saved to /home/me/.config/viewport/settings.json');
-
-  /* A runtime setter the compositor refused. `output.configure` and
-     `config.wallpaper` answer with an `error` bearing their own context;
-     drawn only in the console, a refused rotation looked applied until the
-     panel's 13 s mirror retired the Keep bar, and a refused Arrange left half
-     the desk moved with no word. The footer carries it the same way a refused
-     save already does, saying what kind of thing did not happen. */
-  click(all(dialog(), 'settings-option').find((o) => o.textContent === '90°'));
-  emit({ type: 'error', context: 'output.configure',
-    message: 'DP-1: no such mode' });
-  const refusedChange = dialog().querySelector('.settings-hint');
-  check('a refused display change is drawn in the panel footer',
-    refusedChange?.textContent.includes('no such mode'));
-  check('and says it was not applied rather than not saved',
-    refusedChange?.textContent.startsWith('Not applied:'));
-  /* The configure was refused, so the compositor armed no revert and
-     nothing is waiting to be confirmed: the Keep bar the click raised
-     must retire with the refusal, or it would outlive the panel's close
-     (closeSettings preserves an outstanding question) and block Save in
-     the next block, whose premise is a panel opening with nothing refused. */
-  check('and the Keep bar retires with the refusal, since nothing was armed',
-    all(dialog(), 'settings-confirm').length === 0);
-  check('and Save is offered again, because there is nothing to confirm',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  emit({ type: 'error', context: 'config.wallpaper',
-    message: 'the wallpaper could not be set' });
-  check('a refused wallpaper is drawn there too',
-    dialog().querySelector('.settings-hint')?.textContent
-      .includes('the wallpaper could not be set'));
-
-  /* And a config message from anywhere — an editor saving the config file,
-     another client on the socket — redraws the switches under the hand. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 40, outer: 3, smart: true }, dark_mode: true });
-  check('a change from outside the panel reaches the panel',
-    controls('Between windows')[0]?.value === '40' &&
-      controls('Dark applications')[0]?.textContent === 'On');
-
-  /* Escape closes it, from wherever the caret ended up. The only global key
-     handler in the shell, and the panel is the only surface it is for. */
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-  check('Escape closes the panel',
-    globalThis.__shell.settingsEl.hidden === true);
-
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-  check('and pressing it again with nothing open does nothing at all',
-    globalThis.__shell.settingsEl.hidden === true);
-
-  /* A switched-off display's geometry rows stay drawn but shut.
-     *
-     * Naming a mode, a scale or a rotation for a dark head maps it back into
-     * the compositor's space and arms the revert (`apply/output.rs`), so a
-     * live row here would turn a standby monitor on under somebody who asked
-     * for it dark. The Enabled switch above is the way back on, and it alone
-     * stays live; everything geometry-named refuses at the handler too,
-     * because the stub's `click` dispatches straight to the listener and a
-     * real keyboard activation is no better behaved than that promise. */
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', make: '', model: 'Screen', serial: '',
-      physical_width_mm: 344, physical_height_mm: 194,
-      x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 0, usable_width: 1920, usable_height: 1080,
-      scale: 1, transform: 'normal', enabled: false,
-      modes: [
-        { width: 1920, height: 1080, refresh: 60000,
-          preferred: true, current: true },
-        { width: 1920, height: 1080, refresh: 143998,
-          preferred: false, current: false },
-      ] },
-    { name: 'HDMI-A-1', make: '', model: 'Second', serial: '',
-      physical_width_mm: 600, physical_height_mm: 340,
-      x: 1920, y: 0, width: 1280, height: 720,
-      usable_x: 1920, usable_y: 0, usable_width: 1280, usable_height: 720,
-      scale: 1, transform: 'normal', enabled: true,
-      modes: [{ width: 1280, height: 720, refresh: 60000,
-        preferred: true, current: true }] },
-  ] });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('a switched-off display still opens the panel',
-    globalThis.__shell.settingsEl.hidden === false);
-
-  const offSelect = all(dialog(), 'settings-select')[0];
-  check('and its mode row is drawn disabled',
-    offSelect?.disabled === true);
-  check('and says why',
-    offSelect?.title === 'Turn this display on to change this setting');
-  check('and still shows the value the head carries',
-    offSelect?.value === '1920x1080@60000');
-
-  const offScale = controls('Scale')[0]?.children ?? [];
-  check('and its scale row is drawn disabled',
-    offScale.length > 0 && offScale.every((b) => b.disabled === true));
-  check('with the carried scale still marked current',
-    offScale.some((b) => b._classes.has('active') && b.textContent === '1×'));
-
-  const offRotation = controls('Rotation')[0]?.children ?? [];
-  check('and its rotation row is drawn disabled',
-    offRotation.length > 0 && offRotation.every((b) => b.disabled === true));
-
-  const offRecommended = controls('Recommended scale')[0];
-  check('and the recommended-scale button is drawn disabled',
-    offRecommended?.disabled === true);
-
-  before = sent.length;
-  click(offScale.find((b) => b.textContent === '2×'));
-  check('clicking a scale on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-  check('and raises no Keep bar',
-    all(dialog(), 'settings-confirm').length === 0);
-
-  before = sent.length;
-  click(offRotation.find((b) => b.textContent === '90°'));
-  check('clicking a rotation on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-
-  before = sent.length;
-  click(offRecommended);
-  check('the recommended scale on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-
-  before = sent.length;
-  offSelect.value = '1920x1080@143998';
-  (offSelect.listeners.change ?? []).forEach((fn) => fn({ stopPropagation() {} }));
-  check('changing the mode on a dark display sends no configure',
-    !sent.slice(before).some((m) => m.type === 'output.configure'));
-  check('and leaves Save enabled, because nothing is outstanding',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  /* The way back on is the switch, which stays live: it is the one control
-     on a dark display that may name the head. */
-  const enabledSwitch = controls('Enabled')[0];
-  check('and the Enabled switch itself stays live',
-    enabledSwitch?.disabled !== true && enabledSwitch?.textContent === 'Off');
-  before = sent.length;
-  click(enabledSwitch);
-  check('and turning it on sends the power configure for that head',
-    sent.slice(before).some((m) => m.type === 'output.configure' &&
-      m.name === 'DP-1' && m.enabled === true));
-
-  /* That click is a real provisional change, so it arms the Keep question
-     (`settingsPending`) like any other: answer it, or the outstanding bar
-     and the blocked Save would follow the panel into the next block and
-     read as that block's own refusals. Keep is the answer that settles it
-     without needing the compositor to echo a layout. */
-  click(all(dialog(), 'settings-confirm-button')
-    .find((b) => b.textContent === 'Keep'));
-  check('and answering it leaves Save offered again',
-    dialog().querySelector('.settings-save')?.disabled === false);
-
-  /* Escape closes it again, so the teardown and the sections after this one
-     see the panel shut. */
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-
-  /* Put the desktop back the way the sections after this one expect it.
-     This block replaced the window rules and the monitor's mode list, and a
-     config message replaces the rules wholesale.
-
-     The four custom properties are removed by hand rather than sent as a
-     config message, because there is no message that removes one: a config
-     that omits `gaps` leaves whatever the last one set — deliberately, so a
-     reload cannot silently reset a value — and the stylesheet section further
-     down checks what `shell.css` itself declares, which is only visible with
-     nothing overriding it. */
-  for (const property of ['--gap', '--gap-outer', '--window-radius',
-    '--window-border']) {
-    document.documentElement.style.removeProperty(property);
-  }
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { smart: false }, border: { smart: false } });
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
-
-/* --- settings fields: a refused value is shown, not silently replaced ----
- *
- * The panel sends a value only once it has been committed, but it has to say
- * something about a value it will not send *before* that — a box that took
- * `-4` and only put the old number back when the caret left it looked as
- * though it had accepted one. These check the three halves of that promise:
- * the reason is drawn while it is being typed, Save is off while it stands,
- * and Escape is the way back to the value the compositor last applied.
- *
- * Checked through the drawn panel rather than through the validators, because
- * what this feature is for is what somebody looking at the dialog sees, and
- * the DOM here is stubbed just far enough to answer that.
- * --------------------------------------------------------------------- */
-
-{
-  const all = (root, cls) => {
-    const found = [];
-    const stack = [...root.children];
-    while (stack.length) {
-      const el = stack.shift();
-      if (el._classes.has(cls)) found.push(el);
-      stack.push(...el.children);
-    }
-    return found;
-  };
-  const dialog = () => globalThis.__shell.settingsEl.children[0];
-  const row = (label) => all(dialog(), 'settings-row')
-    .find((candidate) => candidate.children[0]?.textContent === label);
-  const field = (label) => row(label)?.children[1]?.children[0];
-  /* The refusal line, which exists only while there is something to refuse
-     and is drawn directly under the row it belongs to. */
-  const notice = (label) => {
-    const line = row(label)?.nextSibling;
-    return line?._classes.has('settings-invalid') ? line : undefined;
-  };
-  const save = () => dialog().querySelector('.settings-save');
-  const type = (input, value) => { input.value = value; input.dispatch('input'); };
-  const key = (input, name) => (input.listeners.keydown ?? []).forEach((fn) =>
-    fn({ key: name, preventDefault() {}, stopPropagation() {} }));
-  const click = (el) => (el.listeners.click ?? []).forEach((fn) =>
-    fn({ preventDefault() {}, stopPropagation() {} }));
-
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 8, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  check('the settings panel opens with nothing refused',
-    save().disabled === false && dialog().querySelector('.settings-invalid') === null);
-
-  /* Typed, not committed. This is the half that did not exist: the old commit
-     put the previous number back and said nothing, so the value somebody
-     typed simply vanished. */
-  let before = sent.length;
-  const inner = field('Between windows');
-  /* Past the ceiling the compositor itself enforces (`0..=1 << 20` in
-     `crates/viewport/src/apply/config.rs`), because below it the desktop is
-     already running the value and the box has to send it back — see the
-     compositor-echoed case at the end of this block. */
-  type(inner, '1048577');
-  check('an out-of-range gap says which bound it missed',
-    notice('Between windows')?.textContent === 'Cannot be more than 1048576.');
-  check('nothing is sent while it is out of range',
-    !sent.slice(before).some((m) => m.type === 'config.gaps'));
-  check('and Save will not write a setting the desktop is not running',
-    save().disabled === true);
-  check('the button says which kind of thing it wants',
-    save().title === 'Fix the settings the panel has refused before saving');
-
-  /* Typing over it is how it is fixed, and that has to take the line away
-     without the panel being rebuilt under the caret. */
-  type(inner, '24');
-  check('a value back in range takes the message away',
-    notice('Between windows') === undefined);
-  check('and Save is offered again', save().disabled === false);
-
-  /* A fraction of a pixel is refused rather than read as its whole part:
-     12.5 used to become 12 and go out, which is the same quiet substitution
-     by another route. */
-  before = sent.length;
-  type(inner, '12.5');
-  check('a fractional number is refused rather than truncated',
-    notice('Between windows')?.textContent ===
-      'Enter a whole number of pixels.');
-  (inner.listeners.change ?? []).forEach((fn) => fn({}));
-  check('and it does not commit its whole part',
-    !sent.slice(before).some((m) => m.type === 'config.gaps'));
-
-  /* Two fields at once: the gate stays shut until the last of them is fixed,
-     so one escape does not carry a second mistake into a settings file. */
-  type(inner, '');
-  type(field('Thickness'), '-1');
-  check('an empty box is refused rather than read as zero',
-    notice('Between windows')?.textContent ===
-      'Enter a whole number of pixels.');
-  check('and a second field is refused on its own terms',
-    notice('Thickness')?.textContent === 'Cannot be negative.');
-  check('Save stays off while any of them is refused',
-    save().disabled === true);
-  type(inner, '8');
-  check('fixing one of two leaves Save off', save().disabled === true);
-  type(field('Thickness'), '2');
-  check('and fixing the second opens it', save().disabled === false);
-
-  /* The guard is on the action as well as the drawing: a click that somehow
-     reaches the handler must not write the refused fields. */
-  type(inner, '-4');
-  before = sent.length;
-  click(save());
-  check('Save cannot be pressed into writing a refused value',
-    !sent.slice(before).some((m) => m.type === 'config.save'));
-  key(inner, 'Escape');
-  check('and Escape is still the way back to what is applied',
-    inner.value === '8' && save().disabled === false &&
-      notice('Between windows') === undefined);
-
-  /* The wallpaper is the other free-text field. Its shapes are the
-     compositor's own: a path, a URL, or a CSS value. A colour by name is the
-     one everybody gets wrong and the compositor refuses it, so it is refused
-     here rather than sent and turned down over the socket. */
-  const picture = field('Picture');
-  before = sent.length;
-  type(picture, 'black');
-  check('a colour by name is refused as it is typed',
-    notice('Picture')?.textContent ===
-      'A colour has to be written as #rrggbb or rgb(…), not by name.');
-  check('and Save waits for a wallpaper that means something',
-    save().disabled === true);
-  check('the reason is drawn under the picture row, not beside the box',
-    row('Picture').nextSibling === notice('Picture'));
-  key(picture, 'Enter');
-  check('Enter does not send a refused wallpaper',
-    !sent.slice(before).some((m) => m.type === 'config.wallpaper'));
-
-  /* Every shape the compositor accepts, each taken straight back out of the
-     refusal — the empty string included, because it is how a picture is taken
-     away. The last five are `looks_like_css` shapes a narrower check once
-     refused — nested parens, a vendor prefix, an underscore, a digit-led
-     name — which disabled Save panel-wide over a wallpaper the desktop was
-     already running. */
-  for (const value of ['#1a1b26', 'transparent', 'rgb(1,2,3)',
-    'linear-gradient(#1a1b26, #24283b)', 'url(/pic/wall.png)',
-    'file:///pic/w.png', '~/Pictures/w.png', '/pic/w.png',
-    'holiday (1).png', '',
-    'linear-gradient(rgb(26,27,38),rgb(36,40,59))',
-    '-webkit-linear-gradient(red,blue)', '_custom(x)', 'linear_gradient(x)',
-    '2d-gradient(x)']) {
-    type(picture, value);
-    check(`"${value}" is a wallpaper the compositor can be given`,
-      notice('Picture') === undefined && save().disabled === false);
-  }
-
-  type(picture, '~/Pictures/next.png');
-  before = sent.length;
-  key(picture, 'Enter');
-  check('a wallpaper that means something goes out on Enter',
-    sent.slice(before).find((m) => m.type === 'config.wallpaper')?.path
-      === '~/Pictures/next.png');
-
-  type(picture, 'black');
-  key(picture, 'Escape');
-  check('Escape puts the applied wallpaper back and takes the line with it',
-    picture.value === 'file:///pic/w.png' &&
-      notice('Picture') === undefined && save().disabled === false);
-
-  /* The latch that keeps `change` from repeating what `Enter` already sent is
-     set by a commit that sent something. A commit over the value the
-     compositor already has sends nothing, so it must not latch either: a box
-     that did kept the next edit as well, and went on dropping edits in
-     silence until Escape or a redraw replaced it. */
-  const unchanged = field('Around the edge');
-  before = sent.length;
-  unchanged.value = '2';
-  (unchanged.listeners.change ?? []).forEach((fn) => fn({}));
-  check('committing the value the compositor already has sends nothing',
-    !sent.slice(before).some((m) => m.type === 'config.gaps'));
-  before = sent.length;
-  unchanged.value = '5';
-  (unchanged.listeners.change ?? []).forEach((fn) => fn({}));
-  check('and the edit after it still goes out',
-    sent.slice(before).some((m) => m.type === 'config.gaps' && m.outer === 5));
-
-  /* The latch still does its own job: one edit, one commit. `change` and
-     `blur` both fire on the way out of a box that already sent on Enter. */
-  before = sent.length;
-  const once = field('Between windows');
-  once.value = '11';
-  key(once, 'Enter');
-  (once.listeners.change ?? []).forEach((fn) => fn({}));
-  (once.listeners.blur ?? []).forEach((fn) => fn({}));
-  check('Enter followed by the change and blur it causes sends once',
-    sent.slice(before).filter((m) => m.type === 'config.gaps').length === 1);
-
-  /* A redraw is built from what the compositor said, and every one of those
-     values was accepted — so it cannot leave a dead Save behind, and it does
-     not have to remember an argument about a box it has just replaced. */
-  type(field('Between windows'), '1048577');
-  check('a refused gap is showing before the redraw',
-    save().disabled === true);
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 8, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  check('a redraw from the compositor drops the refusal with the box',
-    dialog().querySelector('.settings-invalid') === null &&
-      save().disabled === false);
-
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-  check('and the panel still closes on Escape from anywhere else',
-    globalThis.__shell.settingsEl.hidden === true);
-
-  /* A value the compositor accepted on the way in is never one the panel
-     refuses on the way out. `config.gaps` is held to `0..=1 << 20` in the
-     compositor (`apply/config.rs`) and `config.border` to the same range, so a
-     gap of 4000 set from the config file or the CLI renders fine; a box that
-     refused it would turn Save off for every setting on the panel the moment
-     that box was committed, over a desktop that is working. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 4000, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  emit({ type: 'shell.command', command: 'settings', args: [] });
-  const echoed = field('Between windows');
-  check('a gap above 1000 that the compositor applied is drawn as it is',
-    echoed.value === '4000' &&
-      document.documentElement.style.getPropertyValue('--gap') === '4000px');
-  check('and the box declares the same ceiling the compositor enforces',
-    echoed.max === '1048576');
-  before = sent.length;
-  (echoed.listeners.change ?? []).forEach((fn) => fn({}));
-  check('committing a gap the compositor already applied is no refusal',
-    notice('Between windows') === undefined && save().disabled === false);
-  /* The edge of the range, exactly: the last pixel the compositor takes goes
-     out, the first one past it is refused here. A fresh box, because the one
-     above has spent its one commit — a real second edit follows a config echo,
-     which redraws the panel with a new box. */
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { inner: 4000, outer: 2, smart: false },
-    border: { radius: 6, width: 2, smart: false },
-    wallpaper: 'file:///pic/w.png', wallpaper_mode: 'fill' });
-  const edge = field('Between windows');
-  before = sent.length;
-  type(edge, '1048576');
-  check('the last value the compositor accepts is accepted here',
-    notice('Between windows') === undefined && save().disabled === false);
-  (edge.listeners.change ?? []).forEach((fn) => fn({}));
-  check('and it reaches the compositor',
-    sent.slice(before).some((m) =>
-      m.type === 'config.gaps' && m.inner === 1048576));
-  (documentListeners.keydown ?? []).forEach((fn) =>
-    fn({ key: 'Escape', preventDefault() {} }));
-
-  /* Put the desktop back the way the sections after this one expect it, the
-     same way the panel block above does: the gaps this block set are removed
-     by hand because no config message can remove one. */
-  for (const property of ['--gap', '--gap-outer', '--window-radius',
-    '--window-border']) {
-    document.documentElement.style.removeProperty(property);
-  }
-  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
-    gaps: { smart: false }, border: { smart: false } });
-  emit({ type: 'output.layout', outputs: [
-    { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true },
-  ] });
-}
-
-  {
-    /* W1E-12: an output.layout that leaves physical outputs and modes alone
-       still fires for every layer-shell surface. With settings open, only a
-       real display change may rebuild the dialog; the identical view.query
-       Config reply must not undo that guard either. */
-    const sh = globalThis.__shell;
-    const baseInfo = { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920, usable_height: 1050,
-      scale: 1, transform: 'normal', modes: [], enabled: true };
-    emit({ type: 'output.layout', outputs: [baseInfo] });
-    const wasOpen = !sh.settingsEl.hidden;
-    if (!wasOpen) emit({ type: 'shell.command', command: 'settings', args: [] });
-    const beforePanel = sh.settingsEl.children[0];
-    const cfg = { type: 'config', layout: mode, rules: HARNESS_RULES };
-    emit(cfg);
-    const settledPanel = sh.settingsEl.children[0];
-    emit({ type: 'output.layout', outputs: [{ ...baseInfo }] });
-    check('an unchanged output.layout leaves an open settings panel in place',
-      settledPanel !== undefined && sh.settingsEl.children[0] === settledPanel);
-    emit(cfg);
-    check('the identical Config reply to view.query leaves it in place too',
-      sh.settingsEl.children[0] === settledPanel);
-    emit({ type: 'output.layout', outputs: [{ ...baseInfo,
-      modes: [{ width: 1920, height: 1080, refresh: 60000, current: true }] }] });
-    check('a changed physical output/modes list redraws the settings panel',
-      beforePanel !== undefined && sh.settingsEl.children[0] !== settledPanel);
-    if (!wasOpen) emit({ type: 'shell.command', command: 'settings', args: [] });
-    emit({ type: 'output.layout', outputs: [baseInfo] });
-    emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  }
 
 /* --- the screen-share chooser ------------------------------------------
  *
@@ -10582,166 +6880,38 @@ if (mode === 'scrolling') {
       sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
   }
 
-  /* --- the power menu --- */
+  /* A pending arrangement change is flushed when the page goes away. */
   {
-    const dialog = () => globalThis.__shell.powerEl.children[0];
-    const rows = () => stops(dialog());
-
-    emit({ type: 'power.update', profiles: ['power-saver', 'balanced',
-      'performance'], profile: 'balanced', percentage: 80 });
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    check('opening the power menu asks for the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    /* Three profiles and five verbs, in the order they are drawn: a keyboard
-       that could reach the profiles and not Suspend would be a power menu a
-       keyboard could not use for the thing it is mostly used for. Lock is the
-       fifth, and the one this matters most for — the desk that cannot use a
-       pointer is the desk that cannot use an external locker either. */
-    check('every profile and every verb is a stop', rows().length === 8);
-    check('and it opens on the first', here(rows()) === 0);
-
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    /* `balanced` is the profile in force in this snapshot, and Enter on it
-       is now a no-op close rather than a re-send (t_cb0d37f1) — so this
-       check names the behaviour it can still prove through the keyboard:
-       the row is reached, activated, and the menu goes. The live send on a
-       non-current row is proved by the pointer check above (`power-saver`
-       is not in force) and by Settings' equivalent skip. */
-    check('Enter on the in-force profile row reaches its handler and the menu goes',
-      !sent.slice(before).some((m) => m.type === 'power.profile' &&
-        m.profile === 'balanced') &&
-      globalThis.__shell.powerEl.hidden === true);
-
-    /* The profile already in force is not a change, whichever finger asks:
-       a re-send would tell the daemon to set what it already has set, and
-       the keyboard reaches the same handler the pointer does, so the skip
-       is in the row's click and both inputs inherit it. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    check('t_cb0d37f1: Enter on the in-force profile sends no power.profile',
-      !sent.slice(before).some((m) => m.type === 'power.profile'));
-    check('t_cb0d37f1: and the menu goes anyway',
-      globalThis.__shell.powerEl.hidden === true);
-
-    /* The pointer travels the same row handler, so it inherits the skip. */
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    before = sent.length;
-    (rows()[1].listeners.click ?? []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
-    check('t_cb0d37f1: clicking the in-force profile sends no power.profile',
-      !sent.slice(before).some((m) => m.type === 'power.profile'));
-    check('t_cb0d37f1: and the menu goes anyway',
-      globalThis.__shell.powerEl.hidden === true);
-
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    key(dialog(), 'End');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    /* The last row is Quit, which goes out as its own message rather than as
-       a fourth power verb — see power.js. Reaching it from the keyboard is
-       the point: it is the row furthest from where the highlight starts. */
-    check('End reaches the last row and Enter takes it',
-      sent.slice(before).some((m) => m.type === 'quit'));
-
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape takes the power menu down without doing anything',
-      globalThis.__shell.powerEl.hidden === true &&
-      !sent.slice(before).some((m) => m.type === 'power.action'));
-
-    /* Opening the power menu takes the two radio pickers down with it, the
-       way each of them takes the other down: all three dock to the same
-       output, and the newest taking the keyboard would strand the older
-       listed and scanning, reachable by neither the arrows nor Escape.
-       What is checked is the whole close, not only the hidden flag — the
-       scan stops are what make a stranded picker harmless rather than
-       merely invisible, and the hand-back must not arrive after the power
-       menu's own request for the keyboard. */
-    emit({ type: 'shell.focus', accepted: true });
-    emit({ type: 'view.focused', id: 90 });
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('the network picker is up, for the strand below to strand',
-      globalThis.__shell.networkEl.hidden === false);
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const opened = sent.slice(before);
-    const focusAt = opened.findIndex((m) => m.type === 'shell.focus');
-    check('opening the power menu takes the network picker down',
-      globalThis.__shell.networkEl.hidden === true &&
-      opened.some((m) => m.type === 'network.scan' && m.enabled === false) &&
-      focusAt >= 0 &&
-      opened.findIndex((m) => m.type === 'network.scan' && m.enabled === false) < focusAt);
-    check('and the power menu is the one left up',
-      globalThis.__shell.powerEl.hidden === false);
-    emit({ type: 'shell.command', command: 'power', args: [] });
-
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    check('and the Bluetooth picker is up, for the same strand',
-      globalThis.__shell.bluetoothEl.hidden === false);
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    const openedBt = sent.slice(before);
-    const btFocusAt = openedBt.findIndex((m) => m.type === 'shell.focus');
-    check('opening the power menu takes the Bluetooth picker down',
-      globalThis.__shell.bluetoothEl.hidden === true &&
-      openedBt.some((m) => m.type === 'bluetooth.scan' && m.enabled === false) &&
-      btFocusAt >= 0 &&
-      openedBt.findIndex((m) => m.type === 'bluetooth.scan' && m.enabled === false) < btFocusAt);
-    check('and the power menu is still the one left up',
-      globalThis.__shell.powerEl.hidden === false);
-    emit({ type: 'shell.command', command: 'power', args: [] });
-
-    /* Quitting with an arrangement change still inside the one-second save
-       debounce. Nothing flushes it at quit, so the last second of arrangement
-       is lost: a window closed in it comes back as an unclaimed slot, one
-       opened comes back unplaced. */
-    emit({ type: 'view.added', id: 7901, title: 'quitprobe',
-      app_id: 'quitprobe', output: 'DP-1', min_width: 0, min_height: 0,
-      floating: true, width: 300, height: 200 });
-    emit({ type: 'view.focused', id: 7901 });
-    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
-    const quitRect = globalThis.__shell.floatingForTest(7901);
-
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'power', args: [] });
-    key(dialog(), 'End');
-    key(dialog(), 'Enter');
-    const afterQuit = sent.slice(before);
-    const savedAt = afterQuit.findIndex((m) => m.type === 'session.save');
-    const quitAt = afterQuit.findIndex((m) => m.type === 'quit');
-    let savedSlots = [];
-    try {
-      savedSlots = JSON.parse(afterQuit[savedAt]?.state ?? '{}').floating ?? [];
-    } catch (_) { savedSlots = []; }
-    const savedSlot = savedSlots.find((slot) => slot.app === 'quitprobe');
-    check('quitting sends the pending arrangement before it goes',
-      savedAt >= 0 && quitAt >= 0 && savedAt < quitAt);
-    check('with the rect the window was just moved to',
-      savedSlot?.x === quitRect?.x && savedSlot?.y === quitRect?.y);
-    check('and only that one change is written',
-      afterQuit.filter((m) => m.type === 'session.save').length === 1);
-
-    /* A page going away is the same loss, so it takes the same path. */
-    emit({ type: 'view.added', id: 7902, title: 'pagehideprobe',
+    emit({ type: 'view.added', id: 7901, title: 'pagehideprobe',
       app_id: 'pagehideprobe', output: 'DP-1', min_width: 0,
       min_height: 0, floating: true, width: 300, height: 200 });
-    before = sent.length;
+    emit({ type: 'view.focused', id: 7901 });
+    emit({ type: 'shell.command', command: 'window.move', args: ['right'] });
+    const movedRect = globalThis.__shell.floatingForTest(7901);
+
+    let before = sent.length;
     for (const fn of windowListeners.pagehide ?? []) fn({ type: 'pagehide' });
-    check('and the page going away flushes it too',
-      sent.slice(before).some((m) => m.type === 'session.save'));
+    const after = sent.slice(before);
+    const savedAt = after.findIndex((m) => m.type === 'session.save');
+    let savedSlots = [];
+    try {
+      savedSlots = JSON.parse(after[savedAt]?.state ?? '{}').floating ?? [];
+    } catch (_) { savedSlots = []; }
+    const savedSlot = savedSlots.find((slot) => slot.app === 'pagehideprobe');
+    check('the page going away flushes a pending arrangement change',
+      savedAt >= 0);
+    check('with the rect the window was just moved to',
+      savedSlot?.x === movedRect?.x && savedSlot?.y === movedRect?.y);
+    check('and only that one change is written',
+      after.filter((m) => m.type === 'session.save').length === 1);
 
     /* The layout is JSON inside a JSON field, so every quote in it is escaped
-       again on the way out: a layout the compositor's own 1 MiB state-file cap
-       would accept can still be nearly twice that on the wire, and the control
-       socket answers a line past MAX_PENDING by dropping the whole shell
-       connection rather than the one message. A save that cannot be framed
-       must therefore be refused in the shell, where the previous layout
-       survives, instead of sent and paid for with the desktop.
+     * again on the way out: a layout the compositor's own 1 MiB state-file cap
+     * would accept can still be nearly twice that on the wire, and the control
+     * socket answers a line past MAX_PENDING by dropping the whole shell
+     * connection rather than the one message. A save that cannot be framed
+     * must therefore be refused in the shell, where the previous layout
+     * survives, instead of sent and paid for with the desktop.
      *
      * The probe is sized from what the state actually charges for a quote
      * rather than from a guess, because that price is not the same on every
@@ -10788,9 +6958,7 @@ if (mode === 'scrolling') {
     check('and the shell says it is too large instead of losing the connection',
       warned.some((line) => /too large/.test(line)));
     emit({ type: 'view.removed', id: 7903 });
-
     emit({ type: 'view.removed', id: 7901 });
-    emit({ type: 'view.removed', id: 7902 });
   }
 
   /* --- the notification centre --- */
@@ -11019,267 +7187,6 @@ if (mode === 'scrolling') {
     emit({ type: 'view.focused', id: 90 });
   }
 
-  /* --- the wireless picker --- */
-  {
-    const dialog = () => globalThis.__shell.networkEl.children[0];
-    const rows = () => stops(dialog());
-
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, state: 'connected', ssid: 'kitchen', access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-        { ssid: 'office', strength: 70, security: 'wpa2', known: true, active: false },
-      ] });
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    /* The list used to be readable and not steerable: only the passphrase box
-       asked for the keyboard, and the box is under a row somebody had to
-       click to get. */
-    check('opening the wireless picker asks for the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    /* The radio switch and two networks. The switch is a stop because it is
-       the only control on a picker whose radio is off — a keyboard that could
-       not reach it could not turn the radio back on. */
-    check('the switch is a stop as well as the networks', rows().length === 3);
-    check('and it opens on the switch', here(rows()) === 0);
-
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Enter');
-    check('Enter on a saved network joins it',
-      sent.slice(before).some((m) => m.type === 'network.connect' &&
-        m.ssid === 'office'));
-
-    /* Named for a reader rather than left to the row's own text: the strength
-       is four bars in a private-use codepoint and the lock is another one. */
-    check('a network row is named in words',
-      rows()[1].getAttribute('aria-label') ===
-        'kitchen, connected, secured, signal 3 of 4');
-
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape closes the picker and gives the keyboard back',
-      globalThis.__shell.networkEl.hidden === true &&
-      sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
-  }
-
-  /* --- the wireless picker: Tab, the switch, and the box's own keys --- */
-  {
-    const dialog = () => globalThis.__shell.networkEl.children[0];
-    const rows = () => stops(dialog());
-    /* Tab is the same movement as an arrow here (see keys.js's keyNavKey): the
-       two pickers are modal, so a Tab that walked out of the dialog would
-       leave a highlight on a list nobody could steer and no way back in but
-       Escape. */
-    const tab = (el, shiftKey = false) => (el.listeners.keydown ?? [])
-      .forEach((fn) => fn({ key: 'Tab', shiftKey,
-        preventDefault() {}, stopPropagation() {} }));
-    /* A key with the two handlers it may call recorded, so that "this key is
-       text and not a chord" is a thing the harness can see: the field stops a
-       press from travelling on, and must not swallow the character itself. */
-    const typed = (el, k) => {
-      const seen = { prevented: 0, stopped: 0 };
-      (el.listeners.keydown ?? []).forEach((fn) => fn({ key: k,
-        preventDefault() { seen.prevented++; },
-        stopPropagation() { seen.stopped++; } }));
-      return seen;
-    };
-
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-        { ssid: 'office', strength: 70, security: 'wpa2', known: true, active: false },
-      ] });
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('the picker opens on the switch', here(rows()) === 0);
-
-    tab(dialog());
-    check('Tab moves the highlight down the list, the way Down does',
-      here(rows()) === 1);
-    tab(dialog(), true);
-    check('and Shift-Tab moves it back up', here(rows()) === 0);
-    tab(dialog(), true);
-    check('wrapping past the switch to the last row', here(rows()) === 2);
-    tab(dialog());
-    check('and round again to the radio switch', here(rows()) === 0);
-
-    let before = sent.length;
-    key(dialog(), ' ');
-    /* Absent `enabled` rather than the opposite of what was drawn: the switch
-       that the ring is on may already be a snapshot out of date. */
-    check('Space on the switch toggles the radio without saying which way',
-      sent.slice(before).some((m) => m.type === 'network.radio' &&
-        m.enabled === undefined));
-
-    tab(dialog());
-    tab(dialog());
-    check('the ring is on the second network', here(rows()) === 2);
-    before = sent.length;
-    key(dialog(), ' ');
-    check('and Space on a network row does what Enter does',
-      sent.slice(before).some((m) => m.type === 'network.connect' &&
-        m.ssid === 'office'));
-
-    /* The box, which is the one place in either picker where a key is text. */
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-        { ssid: 'neighbour', strength: 60, security: 'wpa2', known: false },
-      ] });
-    key(dialog(), 'Home');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'Enter');
-    const input = () => dialog().querySelector('.radio-input');
-    const join = () => dialog().querySelector('.radio-join');
-    check('the box takes the caret when it appears', input()?._focused === true);
-
-    const ringBefore = here(rows());
-    const typedIn = typed(input(), 'a');
-    check('a typed character is a character, not a chord',
-      typedIn.prevented === 0 && typedIn.stopped === 1);
-    key(input(), 'ArrowDown');
-    check('and neither moves the highlight out from under the box',
-      here(rows()) === ringBefore);
-
-    tab(input());
-    check('Tab from the field goes to Join rather than out of the picker',
-      join()?._focused === true);
-    tab(join());
-    check('and Tab there comes back to the field', input()?._focused === true);
-    check('with the highlight still on the row the box belongs to',
-      here(rows()) === ringBefore);
-
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape with the box up still closes the whole picker',
-      globalThis.__shell.networkEl.hidden === true &&
-      !sent.slice(before).some((m) => m.type === 'network.connect'));
-  }
-
-  /* --- the Bluetooth picker --- */
-  {
-    const dialog = () => globalThis.__shell.bluetoothEl.children[0];
-    const rows = () => stops(dialog());
-    const tab = (el, shiftKey = false) => (el.listeners.keydown ?? [])
-      .forEach((fn) => fn({ key: 'Tab', shiftKey,
-        preventDefault() {}, stopPropagation() {} }));
-
-    emit({ type: 'bluetooth.update', available: true, powered: true,
-      discovering: true, adapter: 'thinkpad', devices: [
-        { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', icon: 'input-mouse',
-          paired: true, trusted: true, connected: true },
-        { address: 'AA:BB:CC:DD:EE:02', name: 'headset', icon: 'audio-headset',
-          paired: true, trusted: true, connected: false },
-        { address: 'AA:BB:CC:DD:EE:03', name: 'speaker', icon: '',
-          paired: false, trusted: false, connected: false, rssi: -74 },
-      ] });
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    check('opening the Bluetooth picker asks for the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    check('its switch and every device are stops', rows().length === 4);
-    check('and it opens on the switch', here(rows()) === 0);
-
-    tab(dialog());
-    check('Tab reaches the first device', here(rows()) === 1);
-    tab(dialog(), true);
-    check('and Shift-Tab comes back to the switch', here(rows()) === 0);
-
-    before = sent.length;
-    key(dialog(), ' ');
-    check('Space on the switch toggles the adapter without saying which way',
-      sent.slice(before).some((m) => m.type === 'bluetooth.power' &&
-        m.enabled === undefined));
-
-    key(dialog(), 'Home');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    check('the ring is on the device that is only heard', here(rows()) === 3);
-    before = sent.length;
-    key(dialog(), ' ');
-    check('Space on a device connects it', sent.slice(before).some((m) =>
-      m.type === 'bluetooth.device' && m.address === 'AA:BB:CC:DD:EE:03' &&
-      m.action === 'connect'));
-
-    /* The cross on a paired device is the only way out of a pairing that went
-       wrong, and it used to be a control only a pointer could reach. */
-    key(dialog(), 'Home');
-    key(dialog(), 'ArrowDown');
-    key(dialog(), 'ArrowDown');
-    before = sent.length;
-    key(dialog(), 'Delete');
-    check('Delete forgets the paired device the keyboard is on',
-      sent.slice(before).some((m) => m.type === 'bluetooth.device' &&
-        m.address === 'AA:BB:CC:DD:EE:02' && m.action === 'forget'));
-    check('and does not connect it in the same breath',
-      !sent.slice(before).some((m) => m.action === 'connect'));
-
-    before = sent.length;
-    key(dialog(), 'Home');
-    key(dialog(), 'Delete');
-    check('while Delete on the switch forgets nothing',
-      !sent.slice(before).some((m) => m.type === 'bluetooth.device'));
-
-    before = sent.length;
-    key(dialog(), 'Escape');
-    check('Escape closes the Bluetooth picker and gives the keyboard back',
-      globalThis.__shell.bluetoothEl.hidden === true &&
-      sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 90));
-  }
-
-  /* --- opening one radio picker closes the other ----------------------
-   * The two are one surface twice, and they dock to the same output: two of
-   * them up is one dialog drawn over another, with both radios transmitting
-   * for a list the older of the two no longer lets anybody read — the newer
-   * one took the keyboard, so the arrows do not steer the older and Escape
-   * never reaches it. The settings panel and the launcher close what they
-   * are drawn over; these two closing each other is the same rule applied
-   * between the pair that has no other way in.
-   * ------------------------------------------------------------------- */
-  {
-    const netEl = () => globalThis.__shell.networkEl;
-    const btEl = () => globalThis.__shell.bluetoothEl;
-
-    emit({ type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [
-        { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-      ] });
-    emit({ type: 'bluetooth.update', available: true, powered: true,
-      discovering: true, adapter: 'thinkpad', devices: [] });
-
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('the wireless picker is up before the other is asked for',
-      netEl().hidden === false && netEl().children.length === 1);
-
-    let before = sent.length;
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    check('opening the Bluetooth picker takes the wireless one down',
-      netEl().hidden === true && netEl().children.length === 0);
-    check('and stops the scan it had running',
-      sent.slice(before).some((m) => m.type === 'network.scan' &&
-        m.enabled === false));
-    check('while the Bluetooth picker is the one on screen',
-      btEl().hidden === false && stops(btEl().children[0]).length > 0);
-    check('and the one the keyboard is on',
-      stops(btEl().children[0])[0]._focused === true);
-
-    before = sent.length;
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('opening the wireless picker takes the Bluetooth one down',
-      btEl().hidden === true && btEl().children.length === 0);
-    check('and stops the discovery it had running',
-      sent.slice(before).some((m) => m.type === 'bluetooth.scan' &&
-        m.enabled === false));
-    check('and keeps the keyboard on itself',
-      stops(netEl().children[0] ?? null)[0]?._focused === true);
-
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    check('and the toggle still closes the surface it opened',
-      netEl().hidden === true);
-  }
-
   /* --- the two surfaces whose keyboard is a text field --- */
   {
     /* The launcher is a list *and* a field, and the caret belongs in the
@@ -11343,36 +7250,6 @@ if (mode === 'scrolling') {
     check('the screen-share chooser neither takes the keyboard nor returns it',
       !sent.slice(before).some((m) => m.type === 'shell.focus' ||
         m.type === 'view.focus'));
-  }
-
-  /* The not-responding dialog is the one screencast-styled surface the shell
-     steers itself: its rows were click-only divs, so a keyboard user could
-     neither reach them nor answer. It takes the keyboard on the safe row
-     (Wait), arrows to Force Quit, and Escape answers Wait — the answer doing
-     nothing gives. */
-  {
-    emit({ type: 'view.added', id: 91, title: 'Other', app_id: 'other',
-      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-      width: 800, height: 600 });
-    emit({ type: 'view.focused', id: 91 });
-    let before = sent.length;
-    emit({ type: 'view.anr', id: 92, app_id: 'stuck', title: 'Stuck' });
-    check('the ANR dialog takes the keyboard',
-      sent.slice(before).some((m) => m.type === 'shell.focus'));
-    const dialog = globalThis.__shell.anrEl.children[0];
-    const rows = stops(dialog);
-    check('and opens on Wait, the safe answer', here(rows) === 0
-      && rows[0].getAttribute('aria-label') === 'Wait');
-    key(dialog, 'ArrowDown');
-    check('and the arrows reach Force Quit', here(rows) === 1);
-    before = sent.length;
-    key(dialog, 'Escape');
-    check('Escape answers Wait and gives the keyboard back',
-      globalThis.__shell.anrEl.hidden === true
-      && sent.slice(before).some((m) => m.type === 'view.anr_resolve'
-        && m.action === 'wait')
-      && sent.slice(before).some((m) => m.type === 'view.focus' && m.id === 91));
-    emit({ type: 'view.removed', id: 91 });
   }
 
   fire('click');
@@ -11696,34 +7573,8 @@ if (mode === 'scrolling') {
     empty.className = 'empty';
     check('the empty state lays out with flexbox',
       sheet.value(empty, 'display') === 'flex');
-
-    /* The keymap on a full config is fifty chords or more, which is taller
-       than the box it is drawn in. That box has been bounded since it was
-       written, and until now nothing could scroll it:
-
-       `.empty` is inert so a click on an empty desktop reaches the desktop,
-       and `pointer-events` is inherited -- so the wheel went through the list
-       to the page behind it. And a `columns: 2` box with a bounded height does
-       not scroll at all: it lays out a third column to the right, which with
-       `overflow-y` computing the other axis to `auto` put the rest of the
-       chords behind a horizontal scrollbar instead.
-
-       A wrapping flex row overflows downwards, which is what a bounded box
-       wants. Flex and not grid for the reason the sweep below exists: Servo
-       has no grid, and this is drawn by Servo. */
-    const keys = new El('pre');
-    keys.className = 'keys';
-    empty.append(keys);
-    check('the keymap wraps into rows rather than into columns',
-      sheet.value(keys, 'display') === 'flex'
-      && sheet.value(keys, 'flex-wrap') === 'wrap'
-      && sheet.value(keys, 'columns') === '');
-    check('and a keymap taller than its box scrolls',
-      sheet.value(keys, 'overflow-y') === 'auto'
-      && sheet.value(keys, 'max-height') !== '');
-    check('and takes the wheel, which the empty state around it does not',
-      sheet.value(keys, 'pointer-events') === 'auto'
-      && sheet.value(empty, 'pointer-events') === 'none');
+    check('the empty state is inert so clicks reach the desktop',
+      sheet.value(empty, 'pointer-events') === 'none');
 
     /* The focus ring.
      *
@@ -11740,8 +7591,7 @@ if (mode === 'scrolling') {
      * background of its own, and `.launcher-row` did until the rule that did
      * it was folded into this one. */
     for (const [what, cls] of [['a clipboard row', 'clipboard-row'],
-      ['a launcher row', 'launcher-row'], ['a power row', 'power-row'],
-      ['a tray menu row', 'tray-menu-row'], ['a network row', 'radio-row']]) {
+      ['a launcher row', 'launcher-row'], ['a tray menu row', 'tray-menu-row']]) {
       const row = new El('button');
       row.className = cls;
       const plain = sheet.value(row, 'outline-style');
@@ -11834,39 +7684,15 @@ if (mode === 'scrolling') {
     }
 
     /* `:focus-visible` is the browser's own ring for anything reached by Tab
-       rather than by the arrow keys — the settings panel's switches, the
-       calendar's arrows, the lock screen's buttons, the on-screen
-       keyboard's keys and the ANR dialog's rows. It is asserted with the
-       element in focus, which is the only state it applies in: without the
-       focus the rule matches nothing and the ring could be deleted without
-       any check noticing. */
+       rather than by the arrow keys — the lock screen's Unlock button. It is
+       asserted with the element in focus, which is the only state it applies
+       in: without the focus the rule matches nothing and the ring could be
+       deleted without any check noticing. */
     for (const [what, build] of [
-      ['a settings switch', () => {
-        const dlg = new El('div'); dlg.className = 'settings-dialog';
-        const b = new El('button'); b.className = 'settings-toggle';
-        dlg.append(b); documentElement.append(dlg); return b;
-      }],
-      ['a calendar arrow', () => {
-        const cal = new El('div'); cal.id = 'calendar';
-        const b = new El('button'); b.className = 'calendar-step';
-        cal.append(b); documentElement.append(cal); return b;
-      }],
-      ['an on-screen keyboard key', () => {
-        const box = new El('div'); box.id = 'osk';
-        const b = new El('button'); b.className = 'osk-key';
-        box.append(b); documentElement.append(box); return b;
-      }],
       ['the lock screen Unlock button', () => {
         const lock = new El('div'); lock.id = 'lock';
         const b = new El('button'); b.className = 'lock-unlock';
         lock.append(b); documentElement.append(lock); return b;
-      }],
-      ['an ANR row', () => {
-        const box = new El('div'); box.id = 'anr';
-        const dlg = new El('div'); dlg.className = 'screencast-dialog';
-        const r = new El('div'); r.className = 'screencast-source';
-        dlg.append(r); box.append(dlg); documentElement.append(box);
-        return r;
       }],
     ]) {
       const el = build();
@@ -12446,31 +8272,6 @@ if (mode === 'scrolling') {
 
   probe.remove();
 
-  /* The calendar hangs off the bar, so it has to be drawn over it — a dropdown
-     under the thing it drops from is a dropdown nobody can read. The other
-     half is the one the marked day depends on: `today` has to change how the
-     cell is drawn, or the one state in the grid is invisible and the whole
-     panel is a table of numbers. */
-  {
-    const dropdown = new El('div');
-    dropdown.id = 'calendar';
-    const layer = new El('div');
-    layer.className = 'bar';
-    check('the calendar is drawn over the bar it hangs from',
-      Number(sheet.value(dropdown, 'z-index'))
-        > Number(sheet.value(layer, 'z-index')));
-
-    const day = new El('span');
-    day.className = 'calendar-day';
-    const plain = snapshot(day);
-    day.className = 'calendar-day today';
-    check('and today is drawn differently from every other day',
-      snapshot(day) !== plain);
-    day.className = 'calendar-day adjacent';
-    check('as is a day belonging to the month next door',
-      snapshot(day) !== plain);
-  }
-
   /* Forced colours.
    *
    * `@media (forced-colors: active)` is where the platform takes the
@@ -12537,12 +8338,6 @@ if (mode === 'scrolling') {
     check('the row being shared is Highlight-filled',
       sheet.value(screencast, 'background-color', fc) === 'Highlight'
       && sheet.value(screencast, 'border-top-color', fc) === 'Highlight');
-    for (const cls of ['power-row active', 'radio-row active']) {
-      const row = syn(cls, 'button');
-      check(`a ${cls} row is Highlight-filled under forced colours`,
-        sheet.value(row, 'background-color', fc) === 'Highlight'
-        && sheet.value(row, 'color', fc) === 'HighlightText');
-    }
     const spots = syn('workspaces');
     const spot = syn('active', 'button');
     spots.append(spot);
@@ -12569,18 +8364,6 @@ if (mode === 'scrolling') {
         === 'CanvasText'
       && sheet.value(dividerEl, 'background-color', { hover: true })
         === '#ffffff14');
-
-    /* States drawn on a single colour: today is a Highlight fill whose text
-       defaults to the surface colour, and an on switch is the stock accent
-       everywhere. */
-    const today = syn('calendar-day today', 'span');
-    check('and today is HighlightText on Highlight',
-      sheet.value(today, 'background-color', fc) === 'Highlight'
-      && sheet.value(today, 'color', fc) === 'HighlightText');
-    const toggle = syn('settings-toggle on', 'button');
-    check('an on switch is drawn in Highlight rather than the stock accent',
-      sheet.value(toggle, 'border-top-color', fc) === 'Highlight'
-      && sheet.value(toggle, 'border-top-color') === '#7aa2f7');
 
     /* The bar, the dialogs and the desktop: no gradient against the
        palette, no shadow standing in for an edge, and no picture. */
@@ -12751,109 +8534,6 @@ if (mode === 'scrolling') {
     emit({ type: 'view.focused', id: 4 });
   }
 
-  /* The not-responding dialog: view.anr shows it, a click answers, and
-   * view.anr_resolved (or the window going) takes it down. */
-  {
-    const before = sent.length;
-    emit({ type: 'view.anr', id: 97, app_id: 'stuck', title: 'Stuck Window' });
-    check('view.anr shows the not-responding dialog', anrEl.hidden === false);
-    check('and names the window',
-      anrEl.querySelector('.screencast-help').textContent.includes('Stuck Window'));
-    check('and reports an overlay rectangle',
-      sent.slice(before).some((m) => m.type === 'shell.overlay'));
-
-    const rows = anrEl.querySelector('.screencast-list').children;
-    const mark = sent.length;
-    rows[1].click();
-    check('Force Quit sends view.anr_resolve quit',
-      sent.slice(mark).some((m) => m.type === 'view.anr_resolve'
-        && m.id === 97 && m.action === 'quit'));
-    check('and the dialog goes', anrEl.hidden === true);
-
-    emit({ type: 'view.anr', id: 98, app_id: 'slow', title: 'Slow' });
-    check('a second window shows the dialog again', anrEl.hidden === false);
-    emit({ type: 'view.anr_resolved', id: 98 });
-    check('view.anr_resolved hides it', anrEl.hidden === true);
-
-    emit({ type: 'view.anr', id: 99, app_id: 'gone', title: 'Gone' });
-    emit({ type: 'view.removed', id: 99 });
-    check('a window going takes its dialog with it', anrEl.hidden === true);
-  }
-
-  /* Two windows going quiet at once: the second view.anr used to replace
-   * the first dialog (and anrId) outright, so the first window was never
-   * shown at all — its resolve was ignored as stale and it was silently
-   * auto-waited when its grace ran out. The second must wait its turn:
-   * answering the first brings the queued one up, still naming its own
-   * window, and a resolve for a queued window (its grace, or its pong
-   * beating the dialog to it) drops it without disturbing the open one. */
-  {
-    const helpNames = (name) =>
-      anrEl.querySelector('.screencast-help')?.textContent.includes(name);
-    const waitRow = () => anrEl.querySelector('.screencast-list').children[0];
-
-    emit({ type: 'view.anr', id: 111, app_id: 'first', title: 'First Stuck' });
-    emit({ type: 'view.anr', id: 112, app_id: 'second', title: 'Second Stuck' });
-    check('a second ANR does not replace the open dialog',
-      anrEl.hidden === false && helpNames('First Stuck')
-      && !helpNames('Second Stuck'));
-
-    const answeredFirst = sent.length;
-    waitRow().click();
-    check('Wait answers the first window, not the second',
-      sent.slice(answeredFirst).some((m) => m.type === 'view.anr_resolve'
-        && m.id === 111 && m.action === 'wait'));
-    check('and the queued ANR comes up next, naming its own window',
-      anrEl.hidden === false && helpNames('Second Stuck'));
-
-    emit({ type: 'view.anr_resolved', id: 112 });
-    check('resolving the queued dialog then hides it', anrEl.hidden === true);
-
-    /* The compositor answering a queued window itself — grace expiry while
-       it waited its turn, or a pong that lands first — must drop it from
-       the queue, not advance past or hide the dialog that is up. */
-    emit({ type: 'view.anr', id: 113, app_id: 'first', title: 'First Again' });
-    emit({ type: 'view.anr', id: 114, app_id: 'second', title: 'Second Again' });
-    emit({ type: 'view.anr_resolved', id: 114 });
-    check('a queued ANR resolved underneath leaves the open one up',
-      anrEl.hidden === false && helpNames('First Again'));
-    waitRow().click();
-    check('and answering the open one does not resurrect the dropped one',
-      anrEl.hidden === true);
-
-    /* Likewise a queued window that goes away: dropped from the queue, so
-       answering the open dialog does not bring up a question about a
-       window that no longer exists. */
-    emit({ type: 'view.anr', id: 115, app_id: 'first', title: 'First Thrice' });
-    emit({ type: 'view.anr', id: 116, app_id: 'second', title: 'Second Thrice' });
-    emit({ type: 'view.removed', id: 116 });
-    check('a queued window going leaves the open dialog up',
-      anrEl.hidden === false && helpNames('First Thrice'));
-    waitRow().click();
-    check('and does not bring its dialog up afterwards', anrEl.hidden === true);
-  }
-
-  /* A dialog can now come down with no user action at all: the compositor
-   * answers an unanswered one as "wait" once its grace is up
-   * (crates/viewport/src/anr.rs, ANR_GRACE). It holds the keyboard while it is
-   * up, so an eased dialog that forgot to hand it back would swallow every key
-   * meant for the window underneath — the opposite of what easing it is for. */
-  {
-    emit({ type: 'view.added', id: 101, title: 'Behind', app_id: 'behind',
-      output: 'DP-1', min_width: 0, min_height: 0, floating: false,
-      width: 800, height: 600 });
-    emit({ type: 'view.focused', id: 101 });
-    emit({ type: 'view.anr', id: 100, app_id: 'stuck', title: 'Stuck' });
-    check('the dialog holds the keyboard it took', anrEl.hidden === false);
-    const easedFrom = sent.length;
-    emit({ type: 'view.anr_resolved', id: 100 });
-    check('a dialog the compositor eased takes itself down',
-      anrEl.hidden === true);
-    check('and hands the keyboard back to the window it took it from',
-      sent.slice(easedFrom).some((m) => m.type === 'view.focus' && m.id === 101));
-    emit({ type: 'view.removed', id: 101 });
-  }
-
   /* One relayout per frame while a hand is down, and the two ways that ends.
    *
    * Driven through gestureRelayout directly rather than through a drag: which
@@ -12889,7 +8569,7 @@ if (mode === 'scrolling') {
     check('three deltas ask for one frame, not three', frames.length === 1);
     check('and nothing is laid out until that frame comes', relayouts === 0);
 
-    frames.splice(0).forEach((fn) => fn(fakeClock));
+    frames.splice(0).forEach((fn) => fn(harness.clock));
     check('the frame lays the desk out once', relayouts === 1);
     check('and draws it without its animations while the hand is down',
       out.windowsEl.classList.contains('gesture'));
@@ -12908,7 +8588,7 @@ if (mode === 'scrolling') {
 
     /* And the ordinary ending: the compositor reports the button up. */
     gestureRelayout();
-    frames.splice(0).forEach((fn) => fn(fakeClock));
+    frames.splice(0).forEach((fn) => fn(harness.clock));
     check('a second gesture suppresses them again',
       isGesturing() && out.windowsEl.classList.contains('gesture'));
 
@@ -13086,19 +8766,18 @@ if (mode === 'scrolling') {
     sh.focusedIdForTest === A && focusedCls(A) && !focusedCls(B)
     && !sent.slice(expelAt).some((m) => m.type === 'view.focus' && m.id !== A));
 
-  /* Consume from a stacked neighbour takes its first window only; the rest
-   * of that column stays exactly where it was. */
+  /* Consume from a stacked neighbour takes its first window only; the lone
+   * window left behind collapses back to a plain column with the stack's width. */
   plant44([leaf(A, 1 / 2), stack(1 / 4, [leaf(B, 1 / 2), leaf(C, 1 / 2)])]);
   focus44(A);
   cmd44('layout.consume');
   check('consume from a stacked column takes its first window only',
     root44().children.length === 2 && colIds(0) === '4601,4602'
-    && colIds(1) === '4603' && root44().children[1].type === 'split'
-    && root44().children[1].children.length === 1);
+    && colIds(1) === '4603' && root44().children[1].type === 'leaf'
+    && colW(1) === 1 / 4);
 
-  /* That remainder is a one-window column split; expelling its last window
-   * replaces the split with the leaf in place rather than leaving an empty
-   * split for focus to step onto. */
+  /* That remainder is already a single leaf column; expelling it leaves it
+   * in place rather than leaving an empty split for focus to step onto. */
   const emptyAt = sent.length;
   focus44(C);
   cmd44('layout.expel');
@@ -13245,18 +8924,22 @@ if (mode === 'scrolling') {
   const sh = globalThis.__shell;
   const strip = sh.outputs.get('DP-1').notificationsEl;
   emit({ type: 'shell.command', command: 'workspace.switch', args: ['390'] });
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
   emit({ type: 'screencast.active', active: false });
   /* A live popup from an earlier check would be rehomed rather than counted
      against this one; clear the strip through the real path first. */
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['on'] });
-  emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+  emit({ type: 'screencast.active', active: true });
+  emit({ type: 'screencast.active', active: false });
   check('the popup strip is empty before the flood', strip.children.length === 0);
 
-  const realTo = global.gsap.to;
+  const realAnimate = El.prototype.animate;
   const realSetTimeout = global.setTimeout;
   let fallbacks = 0;
-  global.gsap.to = () => {}; // the exit tween never finishes
+  /* A hung animation: its `finished` promise never settles, so a normal exit
+     never removes the element and the 2s fallback timer is the only path out. */
+  El.prototype.animate = () => ({
+    playState: 'finished',
+    finished: new Promise(() => {}),
+  });
   global.setTimeout = (fn, ms) => {
     if (ms === 2000) fallbacks++;
     return realSetTimeout(fn, ms);
@@ -13267,7 +8950,8 @@ if (mode === 'scrolling') {
         summary: `flood ${i}`, body: '', urgency: 1, timeout: 0, actions: [] });
     }
   } finally {
-    global.gsap.to = realTo;
+    if (realAnimate) El.prototype.animate = realAnimate;
+    else delete El.prototype.animate;
     global.setTimeout = realSetTimeout;
   }
   check('a popup flood keeps the DOM at the cap', strip.children.length <= 8);
@@ -13278,29 +8962,14 @@ if (mode === 'scrolling') {
   }
 }
 
-/* U7: one throwing extension cannot wedge the desktop.
+/* U7: a bad config cannot wedge the desktop.
  *
- * The single 'viewport' listener runs third-party widget code inline on the
- * config path, and the initial-config gate sits at the end of that path: a
- * throw in a widget's mount used to abort the config message before the gate
- * opened, so every later view message queued in pendingViewReplay for ever —
- * the desktop came up with no windows and stayed that way, because the next
- * config threw at the same place. These are the layers that stop that: the
- * extension calls are contained, the dispatch is contained, and the gate opens
- * in a finally however the config's own pass went. */
+ * The initial-config gate sits at the end of the config pass: a throw part-way
+ * through must not abort the message before the gate opens, or every later
+ * view message queues in pendingViewReplay for ever. These checks pin the
+ * containment layers that keep the gate opening in a finally. */
 {
   const sh = globalThis.__shell;
-  let quietUpdates = 0;
-  sh.registerWidget('boom', {
-    mount() { throw new Error('boom mount'); },
-    update() { throw new Error('boom update'); },
-    destroy() { throw new Error('boom destroy'); },
-  });
-  sh.registerWidget('quiet', {
-    mount() {},
-    update() { quietUpdates += 1; },
-    destroy() { quietUpdates += 100; },
-  });
 
   /* Back to the state a fresh page starts in: no config has been applied, so
      view messages wait for the one that is coming. */
@@ -13311,41 +8980,17 @@ if (mode === 'scrolling') {
   check('a view arriving before the first config waits for it',
     !sh.views.has(901) && sh.pendingViewReplayForTest.length === 1);
 
-  emit({ type: 'config', layout: mode, bar_widgets: [
-    { type: 'custom', name: 'boom', options: {} },
-    { type: 'custom', name: 'quiet', options: {} },
-  ] });
-  check('a throwing widget mount cannot keep the config gate shut',
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  check('a clean config opens the initial-config gate',
     sh.initialConfigReadyForTest === true);
   check('and the held window is replayed onto the desktop',
     sh.views.has(901) && sh.pendingViewReplayForTest.length === 0);
-  check('the widget after the throwing one still mounted',
-    quietUpdates >= 1);
 
-  /* The per-tick update: one throw must not take the rest of the list down
-     with it, since the list is drawn on every status sample. */
-  const before = quietUpdates;
-  emit({ type: 'status.update', cpu: -1, memory: -1, load: 0,
-    net_rx: 0, net_tx: 0, disk_free: 0, disk_total: 0,
-    mounts: [], volume: 0.45, muted: false });
-  check('a throwing update does not stop the widgets after it',
-    quietUpdates > before);
-
-  /* Re-syncing the bar tears the dropped widget down; a throwing destroy is
-     contained the same way, and the sync must complete. */
-  let threw = null;
-  try {
-    emit({ type: 'config', layout: mode, bar_widgets: [
-      { type: 'custom', name: 'quiet', options: {} },
-    ] });
-  } catch (error) {
-    threw = error;
-  }
-  check('a throwing destroy cannot break a re-synced bar', !threw);
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
 
   /* A malformed message is data, not a script: no `type` to dispatch on is a
      message to drop, not a TypeError to raise into the page. */
-  threw = null;
+  let threw = null;
   try {
     for (const fn of windowListeners.viewport ?? []) fn({ detail: { nope: 1 } });
     for (const fn of windowListeners.viewport ?? []) fn({ detail: null });
@@ -13357,7 +9002,7 @@ if (mode === 'scrolling') {
   check('a message with no string type is dropped, not thrown', !threw);
 
   /* And the gate itself: a throw out of the config's own pass — here made by
-     failing the rule re-apply, which is one of the places extension code runs
+     failing the rule re-apply, which is one of the places config code runs
      — must still leave the desktop with its windows. */
   const realReapply = globalThis.reapplyWindowRules;
   globalThis.reapplyWindowRules = () => { throw new Error('pass exploded'); };
@@ -13684,7 +9329,7 @@ if (mode === 'scrolling') {
      sweeps them up can see them. */
   const busy = [];
   try {
-    const frame = () => frames.splice(0).forEach((fn) => fn(fakeClock));
+    const frame = () => frames.splice(0).forEach((fn) => fn(harness.clock));
 
     endGesture();
     relayouts = 0;
@@ -13749,315 +9394,9 @@ if (mode === 'scrolling') {
 }
 
 
-/* --- user shell extensions + live hot-reload -------------------------- */
+/* --- extension script URL gate and CSP ---------------------------------- */
 {
   const sh = globalThis.__shell;
-  const api = window.viewportExtensions;
-  const hasApi = typeof api === 'object' && typeof api.register === 'function';
-  check('window.viewportExtensions API is installed and frozen',
-    hasApi && Object.isFrozen(api));
-
-  /* Helper to simulate browser loading of the latest injected script tag for
-     an extension id, running `registerFn` while `document.currentScript` points
-     at that script tag, then firing `onload`. */
-  const finishScriptLoad = (id, registerFn) => {
-    const script = [...headEl.children].reverse().find(
-      (el) => el.tagName === 'script' && el.dataset.shellExtId === id,
-    );
-    if (!script) return false;
-    document.currentScript = script;
-    try {
-      registerFn();
-    } finally {
-      document.currentScript = null;
-    }
-    script.onload?.();
-    return true;
-  };
-
-  let pillMounts = 0;
-  let pillUnmounts = 0;
-  let pillCleanups = 0;
-  let lastSeenState = null;
-  let pillMountedText = '';
-  let sideMounts = 0;
-  let sideUnmounts = 0;
-  let overlayMounts = 0;
-
-  const pillV1 = {
-    id: 'workspace-pill',
-    name: 'Workspace Pill',
-    slot: 'bar-center',
-    script: 'file:///ext/workspace-pill/index.js?v=rev1',
-    style: 'file:///ext/workspace-pill/style.css?v=rev1',
-    revision: 'rev1',
-    options: { prefix: 'WS' },
-  };
-  const sideExt = {
-    id: 'side-badge',
-    name: 'Side Badge',
-    slot: 'bar-right',
-    script: 'file:///ext/side-badge/index.js?v=s1',
-    revision: 's1',
-  };
-  const overlayExt = {
-    id: 'hud-card',
-    name: 'HUD Card',
-    slot: 'overlay',
-    script: 'file:///ext/hud-card/index.js?v=o1',
-    revision: 'o1',
-  };
-
-  emit({ type: 'extensions.list', extensions: [pillV1, sideExt, overlayExt] });
-
-  const pillLinkV1 = headEl.children.find(
-    (el) => el.tagName === 'link' && el.dataset.shellExtId === 'workspace-pill',
-  );
-  check('extensions.list injects cache-busted stylesheet link into document.head',
-    pillLinkV1?.href === pillV1.style && pillLinkV1?.rel === 'stylesheet');
-
-  const loadedPillV1 = finishScriptLoad('workspace-pill', () => {
-    api.register('workspace-pill', {
-      mount(container, ctx) {
-        pillMounts++;
-        const span = document.createElement('span');
-        span.textContent = `v1:${ctx.options.prefix}`;
-        container.append(span);
-        pillMountedText = span.textContent;
-        const unsub = ctx.subscribe((state) => {
-          lastSeenState = state;
-        });
-        ctx.onCleanup(() => { pillCleanups++; });
-        return () => unsub();
-      },
-      unmount() {
-        pillUnmounts++;
-      },
-    });
-  });
-  const loadedSide = finishScriptLoad('side-badge', () => {
-    api.register('side-badge', {
-      mount(container) {
-        sideMounts++;
-        const el = document.createElement('span');
-        el.textContent = 'side';
-        container.append(el);
-      },
-      unmount() {
-        sideUnmounts++;
-      },
-    });
-  });
-  const loadedOverlay = finishScriptLoad('hud-card', () => {
-    api.register('hud-card', {
-      mount(container, ctx) {
-        overlayMounts++;
-        container.__rect = { left: 100, top: 100, width: 200, height: 80 };
-        ctx.setOverlayOptions({ passthrough: true, blur: true });
-      },
-    });
-  });
-
-  const out = sh.outputs.get('DP-1');
-  const centerSlot = out?.el?.querySelector('.ext-slot-bar-center');
-  const rightSlot = out?.el?.querySelector('.ext-slot-bar-right');
-  check('extensions mount into their declared slots (bar-center, bar-right, overlay)',
-    loadedPillV1 && loadedSide && loadedOverlay
-      && pillMounts === 1 && sideMounts === 1 && overlayMounts === 1
-      && centerSlot?.children.length === 1
-      && rightSlot?.children.length === 1
-      && pillMountedText === 'v1:WS'
-      && !extensionsOverlayEl.hidden
-      && extensionsOverlayEl.children.length === 1);
-
-  check('extension state snapshot is frozen and reflects live desktop state',
-    lastSeenState !== null
-      && Object.isFrozen(lastSeenState)
-      && Object.isFrozen(lastSeenState.windows)
-      && Object.isFrozen(lastSeenState.workspaces)
-      && Object.isFrozen(lastSeenState.status)
-      && lastSeenState.activeOutput === 'DP-1');
-
-  /* Reactive state updates reach subscribers on status, mpris, and power events. */
-  emit({
-    type: 'status.update', cpu: 42, memory: 60, load: 1.2,
-    net_rx: 10, net_tx: 20, disk_free: 100, disk_total: 200,
-    volume: 0.75, muted: false, mic_volume: 0.5, mic_muted: true, brightness: 0.9,
-  });
-  emit({
-    type: 'mpris.update',
-    player: {
-      id: 'p1', title: 'Track A', artist: 'Artist B', album: '',
-      status: 'playing', art: '', can_go_next: true, can_go_previous: true,
-      can_pause: true, can_play: true,
-    },
-  });
-  check('ctx.subscribe receives live status and mpris updates',
-    lastSeenState.status.cpu === 42
-      && lastSeenState.status.volume === 0.75
-      && lastSeenState.mpris?.title === 'Track A');
-
-  /* Overlay extension publishes a shell.overlay rect and hides while locked. */
-  const lastOverlayMsg = [...sent].reverse().find((m) => m.type === 'shell.overlay');
-  check('overlay extension registers a shell.overlay rectangle with its options',
-    lastOverlayMsg?.rects?.some(
-      (r) => r.x === 100 && r.y === 100 && r.width === 200 && r.passthrough === true && r.blur === true,
-    ));
-
-  sh.applySessionLock(77, true);
-  check('overlay extensions hide while the session is locked',
-    extensionsOverlayEl.hidden === true);
-  sh.applySessionUnlock();
-  check('overlay extensions restore when the session unlocks',
-    extensionsOverlayEl.hidden === false);
-
-  /* Surgical live hot-reload: edit workspace-pill to rev2 while keeping
-     side-badge unchanged -> workspace-pill unmounts, swaps head assets, and
-     remounts v2; side-badge is untouched! */
-  const pillV2 = {
-    ...pillV1,
-    script: 'file:///ext/workspace-pill/index.js?v=rev2',
-    style: 'file:///ext/workspace-pill/style.css?v=rev2',
-    revision: 'rev2',
-    options: { prefix: 'HOT' },
-  };
-  emit({
-    type: 'extensions.changed',
-    extensions: [pillV2, sideExt, overlayExt],
-    changed: ['workspace-pill'],
-    removed: [],
-  });
-  const loadedPillV2 = finishScriptLoad('workspace-pill', () => {
-    api.register('workspace-pill', {
-      mount(container, ctx) {
-        pillMounts++;
-        const span = document.createElement('span');
-        span.textContent = `v2:${ctx.options.prefix}`;
-        container.append(span);
-        pillMountedText = span.textContent;
-      },
-      unmount() {
-        pillUnmounts++;
-      },
-    });
-  });
-
-  const pillLinksNow = headEl.children.filter(
-    (el) => el.tagName === 'link' && el.dataset.shellExtId === 'workspace-pill',
-  );
-  const pillScriptsNow = headEl.children.filter(
-    (el) => el.tagName === 'script' && el.dataset.shellExtId === 'workspace-pill',
-  );
-  check('hot-reload unmounts v1, runs cleanup, swaps head assets, and mounts v2',
-    loadedPillV2
-      && pillUnmounts === 1
-      && pillCleanups === 1
-      && pillMounts === 2
-      && pillMountedText === 'v2:HOT'
-      && pillLinksNow.length === 1 && pillLinksNow[0].href === pillV2.style
-      && pillScriptsNow.length === 1 && pillScriptsNow[0].src === pillV2.script
-      && centerSlot.children.length === 1);
-  check('hot-reload leaves untouched extensions mounted without flickering',
-    sideMounts === 1 && sideUnmounts === 0);
-
-  /* Error isolation: a broken extension throwing in mount/subscribe/unmount
-     never crashes the shell or breaks healthy extensions. */
-  const brokenExt = {
-    id: 'broken-ext',
-    name: 'Broken Ext',
-    slot: 'desktop',
-    script: 'file:///ext/broken-ext/index.js?v=b1',
-    revision: 'b1',
-  };
-  const savedConsoleError = console.error;
-  let extErrorsLogged = 0;
-  console.error = () => { extErrorsLogged++; };
-  let shellCrashed = false;
-  try {
-    emit({
-      type: 'extensions.changed',
-      extensions: [pillV2, sideExt, overlayExt, brokenExt],
-      changed: ['broken-ext'],
-      removed: [],
-    });
-    finishScriptLoad('broken-ext', () => {
-      api.register('broken-ext', {
-        mount(_container, ctx) {
-          ctx.subscribe(() => { throw new Error('boom in subscriber'); });
-          throw new Error('boom in mount');
-        },
-      });
-    });
-  } catch (_) {
-    shellCrashed = true;
-  }
-  console.error = savedConsoleError;
-
-  const brokenMeta = api.list().find((entry) => entry.id === 'broken-ext');
-  const desktopSlot = out?.el?.querySelector('.ext-slot-desktop');
-  check('a throwing extension is isolated, records error status, and leaves no partial DOM',
-    !shellCrashed
-      && extErrorsLogged >= 2
-      && brokenMeta?.status === 'error'
-      && brokenMeta?.error === 'boom in mount'
-      && desktopSlot?.children.length === 0
-      && centerSlot?.children.length === 1);
-
-  /* window.viewportExtensions.reload() sends extensions.reload IPC request. */
-  const beforeReloadSend = sent.length;
-  api.reload('workspace-pill');
-  check('viewportExtensions.reload sends extensions.reload request',
-    sent.slice(beforeReloadSend).some(
-      (m) => m.type === 'extensions.reload' && m.id === 'workspace-pill',
-    ));
-
-  /* Multi-monitor hotplug mounts and cleanly unmounts per-output extensions. */
-  const mountsBeforeSecondOut = pillMounts;
-  const unmountsBeforeUnplug = pillUnmounts;
-  emit({
-    type: 'output.layout',
-    outputs: ['DP-1', 'DP-2'].map((name, idx) => ({
-      name, x: idx * 1920, y: 0, width: 1920, height: 1080,
-      usable_x: idx * 1920, usable_y: 30, usable_width: 1920,
-      usable_height: 1050, scale: 1, transform: 'normal', modes: [], enabled: true,
-    })),
-  });
-  check('adding a monitor mounts active per-output extensions onto it',
-    pillMounts === mountsBeforeSecondOut + 1);
-  emit({
-    type: 'output.layout',
-    outputs: [{
-      name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080,
-      usable_x: 0, usable_y: 30, usable_width: 1920,
-      usable_height: 1050, scale: 1, transform: 'normal', modes: [], enabled: true,
-    }],
-  });
-  check('unplugging a monitor cleanly unmounts its extension instances',
-    pillUnmounts === unmountsBeforeUnplug + 1);
-
-  /* Removing all extensions cleans up DOM, overlays, and head assets. */
-  emit({
-    type: 'extensions.changed',
-    extensions: [],
-    changed: [],
-    removed: ['workspace-pill', 'side-badge', 'hud-card', 'broken-ext'],
-  });
-  check('removing extensions cleans up slots, overlay, and head tags',
-    api.list().length === 0
-      && centerSlot.children.length === 0
-      && rightSlot.children.length === 0
-      && extensionsOverlayEl.hidden === true
-      && headEl.children.filter((el) => el.dataset?.shellExtId).length === 0);
-
-  /* --- CSP and extension-script URL gate -------------------------------
-   * The index.html CSP meta tag is the browser-enforced half; this section
-   * pins the page-level half and the markup it governs. A remote script URL
-   * must never reach a <script> element (commands.js already gatekeeps the
-   * layout/widget/wallpaper/notification families; extensions.js now applies
-   * the same gate, after rejecting it must not append anything to <head>
-   * either), and the page must ship no inline handler or unsafe-eval.
-   * The existing file:// extension above was allowed through this same code,
-   * so the gate is pinned from both sides. */
   const urlAllowed = sh.extensionScriptUrlAllowedForTest;
   check('extension script URL gate allows local file and loopback http',
     typeof urlAllowed === 'function'
@@ -14072,41 +9411,6 @@ if (mode === 'scrolling') {
       && urlAllowed('https://user:pass@127.0.0.1/x.js') === false
       && urlAllowed('javascript:alert(1)') === false
       && urlAllowed('data:text/javascript,alert(1)') === false);
-
-  {
-    const headBeforeRemote = headEl.children.length;
-    emit({
-      type: 'extensions.list',
-      extensions: [
-        pillV1,
-        {
-          id: 'remote-ext',
-          name: 'Remote Ext',
-          slot: 'bar-center',
-          script: 'https://evil.example/remote.js',
-          style: 'https://evil.example/remote.css',
-          revision: 'r1',
-        },
-      ],
-    });
-    const remoteHead = headEl.children.filter(
-      (el) => el.dataset?.shellExtId === 'remote-ext');
-    const injectedRemoteScript = remoteHead.some((el) => el.tagName === 'script');
-    const injectedRemoteStyle = remoteHead.some((el) => el.tagName === 'link');
-    /* Rejected extensions must not be applied (no manifest, no defs) and
-       must not reach <head>. A rejected script leaves no manifest behind
-       (so `list()` does not name it), but the rejection is recorded as an
-       error status a caller can observe. */
-    const remoteListed = api.list().some((entry) => entry.id === 'remote-ext');
-    const remoteError = sh.shellExtensionScriptRejectedForTest?.('remote-ext');
-    check('a remote extension script/style URL is rejected before any head injection',
-      !injectedRemoteScript && !injectedRemoteStyle && !remoteListed
-        && typeof remoteError === 'string' && remoteError.length > 0
-        && headEl.children.length >= headBeforeRemote);
-    /* Clean up anything the rejection left behind (it must leave nothing,
-       but a regression should not bleed into later sections). */
-    emit({ type: 'extensions.list', extensions: [] });
-  }
 
   {
     /* The CSP declared in index.html: present, restrictive where it matters,
@@ -14160,10 +9464,8 @@ if (mode === 'scrolling') {
 }
 
 if (mode === 'scrolling') {
-  /* Three half-width columns on a scrolling workspace place the divider gap
-     between column 0 and column 1 dead-centre at scroll=0; settling a swipe at
-     scroll=0 must land on a visible column rather than falling off the loop to
-     the last column in the strip. */
+  /* Put a few columns on workspace 7 for the overview thumbnail and scroll
+     offset checks that follow. */
   emit({ type: 'shell.command', command: 'workspace.switch', args: ['7'] });
   for (const id of [901, 902, 903]) {
     emit({
@@ -14173,14 +9475,6 @@ if (mode === 'scrolling') {
     });
   }
   emit({ type: 'view.focused', id: 901 });
-  globalThis.__shell.scrollOffsetsForTest.set(7, 0);
-  const beforeSwipe = sent.length;
-  emit({ type: 'gesture.begin', kind: 'swipe', fingers: 3 });
-  emit({ type: 'gesture.update', kind: 'swipe', fingers: 3, dx: 0, dy: 0 });
-  emit({ type: 'gesture.end', kind: 'swipe', fingers: 3, cancelled: false });
-  const settledFocus = sent.slice(beforeSwipe).find((m) => m.type === 'view.focus');
-  check('settling a swipe on the central divider gap does not jump to the last column',
-    settledFocus?.id === 901 || settledFocus?.id === 902);
 
   /* Changing layout.model on another workspace must not wipe workspace 7's
      saved scroll offset. */
@@ -14319,10 +9613,10 @@ emit({ type: 'view.removed', id: 4 });
     check('output.layout with no outputs list leaves the desktop alone',
       sh.outputs.size === outputsBefore && sh.outputs.has('DP-1'));
 
-    /* A usage report is a list of per-provider samples; a string is not one. */
-    const usage = quiet(() => emit({ type: 'ai.usage', usage: 'not-a-list' }));
+    /* Notification history entries are a list; a string is not one. */
+    const history = quiet(() => emit({ type: 'notification.history', entries: 'not-a-list' }));
     check('a known type with a wrong-typed member is dropped, not thrown',
-      usage.errors.length === 0);
+      history.errors.length === 0);
 
     /* A window id is an identity, so an object is not one: it must not become
        the focus, where every later layout would look it up and find nothing. */
@@ -14499,6 +9793,45 @@ emit({ type: 'view.removed', id: 4 });
   check('runtime layout extension activates after onload despite an earlier broken entry',
     globalThis.__shell.layoutMode === 'runtime-deck' && runtimeRenders > 0);
   emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+
+  /* wallpaper_extensions scripts still load through the manifest loader and
+     mount once the script registers and fires onload. */
+  {
+    const sh = globalThis.__shell;
+    let wallpaperApplies = 0;
+    emit({
+      type: 'config',
+      layout: mode,
+      rules: HARNESS_RULES,
+      wallpaper_oled_guard: 'off',
+      wallpaper_extension: 'live-bg',
+      wallpaper_extensions: [{ name: 'live-bg', url: 'file:///live-bg.js' }],
+    });
+    const wpScript = headEl.children.find(
+      (el) => el.tagName === 'script' && el.dataset?.wallpaperName === 'live-bg',
+    );
+    check('wallpaper_extensions appends its script tag to document.head',
+      wpScript?.src === 'file:///live-bg.js');
+    sh.registerWallpaper('live-bg', {
+      apply() { wallpaperApplies += 1; },
+      clear() {},
+    });
+    wpScript?.onload?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    check('wallpaper_extensions script mounts and applies after onload',
+      wpScript !== undefined
+        && sh.activeWallpaperExtensions.get('DP-1') === 'live-bg'
+        && wallpaperApplies === 1);
+    emit({
+      type: 'config',
+      layout: mode,
+      rules: HARNESS_RULES,
+      wallpaper_extension: '',
+      wallpaper_extensions: [],
+    });
+  }
 
   {
     const realDate = globalThis.Date;
@@ -14753,48 +10086,6 @@ emit({ type: 'view.removed', id: 4 });
      * mixed per-workspace layout dispatch, and non-finite input guards. */
     const sh = globalThis.__shell;
 
-    /* 2a. syncExtensionOverlays unhides #extensions-overlay BEFORE measuring
-     * overlay rects so freshly mounted overlay extensions emit non-empty
-     * shell.overlay rects on the first sync. */
-    emit({ type: 'session.unlock' });
-    const realOrigRect = extensionsOverlayEl.getBoundingClientRect;
-    extensionsOverlayEl.hidden = true;
-    emit({
-      type: 'extensions.list',
-      extensions: [{
-        id: 'u2-overlay',
-        slot: 'overlay',
-        script: 'file:///ext/u2-overlay/index.js?v=1',
-        revision: '1',
-      }],
-    });
-    const extScript = [...headEl.children].reverse().find(
-      (el) => el.tagName === 'script' && el.dataset?.shellExtId === 'u2-overlay',
-    );
-    document.currentScript = extScript;
-    try {
-      sh.viewportExtensions.register('u2-overlay', {
-        mount(container) {
-          container.getBoundingClientRect = () => (
-            extensionsOverlayEl.hidden
-              ? { left: 0, top: 0, width: 0, height: 0 }
-              : { left: 50, top: 60, width: 180, height: 90 }
-          );
-        },
-      });
-    } finally {
-      document.currentScript = null;
-    }
-    const atOverlay = sent.length;
-    extScript?.onload?.();
-    const overlayMsgs = sent.slice(atOverlay).filter((m) => m.type === 'shell.overlay');
-    const lastOverlay = overlayMsgs[overlayMsgs.length - 1];
-    check('syncExtensionOverlays unhides overlayRoot before setOverlay measures bounds',
-      !extensionsOverlayEl.hidden && Boolean(lastOverlay)
-      && lastOverlay.rects.some((r) => r.x === 50 && r.y === 60 && r.width === 180 && r.height === 90));
-    emit({ type: 'extensions.list', extensions: [] });
-    extensionsOverlayEl.getBoundingClientRect = realOrigRect;
-
     /* 2b. reapplyWindowRule deduplicates boolean/decorate rule emissions across
      * title churn, yet updates compositor when matching rule flips. */
     emit({
@@ -14879,7 +10170,6 @@ emit({ type: 'view.removed', id: 4 });
     const beforeFl = { ...sh.floatingForTest(1965) };
     emit({ type: 'shell.command', command: 'layout.move.delta', args: ['1965', 'NaN', '10'] });
     emit({ type: 'shell.command', command: 'layout.resize.delta', args: ['1965', 'Infinity', '10', 'right'] });
-    emit({ type: 'shell.command', command: 'gesture.scroll', args: ['NaN'] });
     const afterFl = sh.floatingForTest(1965);
     const allFiniteScrolls = [...sh.scrollOffsetsForTest.values()].every((v) => Number.isFinite(v));
     check('non-finite move, resize, and scroll deltas are rejected cleanly',
@@ -14919,7 +10209,7 @@ emit({ type: 'view.removed', id: 4 });
 
   {
     /* Unit 3 hardening: subpixel edge-snapping, -0 normalization, NaN/Infinity/i32
-     * coordinate guards across layouts/overlays/canvas/tray/calendar, and floating
+     * coordinate guards across layouts/overlays/canvas/tray, and floating
      * keepAspectRatio bounds. */
     const sh = globalThis.__shell;
 
@@ -15023,7 +10313,7 @@ emit({ type: 'view.removed', id: 4 });
       Boolean(flLayout) && flLayout.floating === true);
     emit({ type: 'view.removed', id: 1971 });
 
-    /* 3g. Unplugging second monitor closes trayMenuEl opened on it; 0 outputs closes calendar cleanly. */
+    /* 3g. Unplugging second monitor closes trayMenuEl opened on it; zero outputs is clean. */
     emit({
       type: 'output.layout',
       outputs: [
@@ -15052,11 +10342,8 @@ emit({ type: 'view.removed', id: 4 });
     check('unplugging the monitor trayMenuEl opened on closes trayMenuEl cleanly',
       trayOnDp2 && sh.trayMenuEl.hidden === true);
 
-    emit({ type: 'shell.command', command: 'calendar', args: [] });
-    const calOpened = sh.calendarEl.hidden === false;
     emit({ type: 'output.layout', outputs: [] });
-    check('zero outputs closes open calendar via closeCalendar cleanly',
-      calOpened && sh.calendarEl.hidden === true && sh.calendarEl.children.length === 0);
+    check('zero outputs leaves no stale outputs behind', sh.outputs.size === 0);
     emit({
       type: 'output.layout',
       outputs: [{
@@ -15072,8 +10359,8 @@ emit({ type: 'view.removed', id: 4 });
    *
    * Every keyboard surface in the shell now answers through the one set of
    * helpers in keys.js, so these checks cover the surfaces that have a
-   * handler (launcher, clipboard, and the document-level handler for the
-   * settings panel) rather than one picker's copy of the arithmetic. The
+   * handler (launcher, clipboard, and the document-level Escape handler)
+   * rather than one picker's copy of the arithmetic. The
    * DOM is stubbed: a "press" is a listener call with the event fields a
    * browser sets, including `ctrlKey`/`shiftKey`/`repeat` where the check
    * is about them. */
@@ -15168,32 +10455,33 @@ emit({ type: 'view.removed', id: 4 });
       && launcherPicker().hidden === true);
 
     /* Escape closes only the topmost open surface. Two surfaces up at
-       once — the clipboard picker opened over the notification centre,
-       the way a tray menu would sit over either — and one press takes
-       the last one opened down and leaves the one underneath standing. */
+       once — the clipboard picker opened over the notification centre used
+       to be the pair, but those three competing pickers now exclude each
+       other; the tray menu still sits over any of them. One press takes the
+       last one opened down and leaves the one underneath standing. */
     emit({ type: 'clipboard.history', entries: [{ id: 418, text: 'chord copy' }] });
     emit({ type: 'shell.command', command: 'notifications', args: [] });
-    emit({ type: 'shell.command', command: 'clipboard', args: [] });
+    emit({ type: 'tray.menu', id: ':1.9/StatusNotifierItem', x: 100, y: 30,
+      items: [{ id: 41, label: 'Open', kind: 'standard', enabled: true }] });
     const centreOpen = sh.notificationCentreEl.hidden === false;
-    const clipOpen = sh.clipboardEl.hidden === false;
+    const trayOpen = sh.trayMenuEl.hidden === false;
     check('t_418dcc4e: two surfaces can be open at once for the Escape check',
-      centreOpen && clipOpen);
+      centreOpen && trayOpen);
 
-    /* The clipboard's own handler is under the notification centre's in
-       the propagation order the stub models (both dialogs are bound, and
-       the stub fires every listener), so the stack is what decides: a
-       press delivered to the centre must not dismiss it while the
-       clipboard is on top of it. */
+    /* The centre's own dialog is under the tray menu's in the propagation
+       order the stub models (both dialogs are bound, and the stub fires
+       every listener), so the stack is what decides: a press delivered to
+       the centre must not dismiss it while the tray menu is on top of it. */
     const centreDialog = sh.notificationCentreEl.children[0];
     pressOn(centreDialog, { key: 'Escape' });
     check('t_418dcc4e: Escape delivered under the topmost surface dismisses nothing beneath it',
-      sh.notificationCentreEl.hidden === false && sh.clipboardEl.hidden === false);
+      sh.notificationCentreEl.hidden === false && sh.trayMenuEl.hidden === false);
 
     /* Through the document handler — the press that lands on no dialog —
        exactly the topmost surface goes. */
     docKeydown({ key: 'Escape' });
     check('t_418dcc4e: Escape closes only the topmost open surface',
-      sh.clipboardEl.hidden === true && sh.notificationCentreEl.hidden === false);
+      sh.trayMenuEl.hidden === true && sh.notificationCentreEl.hidden === false);
 
     /* A held Escape is the same press repeating: it must not then take
        the surface underneath down with it. */
@@ -15203,21 +10491,10 @@ emit({ type: 'view.removed', id: 4 });
     docKeydown({ key: 'Escape' });
     check('t_418dcc4e: the next real Escape closes the surface now on top',
       sh.notificationCentreEl.hidden === true);
-
-    /* And the settings panel, which binds no key-nav of its own: with no
-       key-nav surface up, the document handler is its Escape, and a
-       repeat of that press closes nothing twice. */
-    emit({ type: 'shell.command', command: 'settings', args: [] });
-    const settingsWasOpen = sh.settingsEl.hidden === false;
-    docKeydown({ key: 'Escape', repeat: true });
-    check('t_418dcc4e: an auto-repeat Escape leaves the settings panel standing',
-      settingsWasOpen && sh.settingsEl.hidden === false);
-    docKeydown({ key: 'Escape' });
-    check('t_418dcc4e: Escape closes the settings panel when nothing is over it',
-      settingsWasOpen && sh.settingsEl.hidden === true);
     docKeydown({ key: 'Escape' });
     check('t_418dcc4e: Escape with nothing open closes nothing',
-      sh.settingsEl.hidden === true && sh.launcherEl.hidden === true);
+      sh.clipboardEl.hidden === true && sh.notificationCentreEl.hidden === true
+        && sh.launcherEl.hidden === true);
 
     /* Arrow navigation on a one-item list wraps onto the same row and
        keeps the keyboard inside the surface: the row stays the
@@ -15304,138 +10581,10 @@ emit({ type: 'view.removed', id: 4 });
       trayMenu().hidden === true);
 
     /* Cleanup so the teardown below starts from closed surfaces. */
-    for (const close of ['launcher', 'clipboard', 'notifications', 'settings']) {
+    for (const close of ['launcher', 'clipboard', 'notifications']) {
       emit({ type: 'shell.command', command: close, args: [] });
     }
     emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
-  }
-
-  /* --- vpdebug gate & formatting (t_62b1c469) ---------------------------
-   * The debug overlay must be impossible to enable by accident: tracing is
-   * on only for exactly `?vpdebug=1`, a traced line never contains a bare
-   * undefined/NaN/Infinity (the words a placement bug would hide behind),
-   * and clearing the gate mid-run silences both vpdbg() and the heartbeat.
-   * The URL parse is exercised in fresh vm contexts because the gate is
-   * decided once at load from location.search; the live toggles and the
-   * heartbeat run against the shell already loaded above. */
-
-  {
-    const sh = globalThis.__shell;
-    const realInfo = console.info;
-    const dbgLines = [];
-    console.info = (...args) => dbgLines.push(args.join(' '));
-    const savedVPDBG = globalThis.VPDBG;
-    const realLocation = globalThis.location;
-    /* A quoted "NaN" is a formatted value; a bare one is the leak. The tag
-     * is data a caller chose, not a value the formatter produced, so it is
-     * stripped before the check (fmt-undefined carries the word itself). */
-    const bareBadToken = (line) =>
-      /(^|[^"A-Za-z])(undefined|NaN|Infinity)([^"A-Za-z]|$)/.test(
-        line.replace(/^\[vpdbg\] \S+ /, ''));
-
-    /* The gate parse, per URL, in an isolated context. */
-    const vm = require('vm');
-    const vpdebugSrc = fs.readFileSync(`${shellDir}/vpdebug.js`, 'utf8');
-    const loadGate = (search) => {
-      const ctx = { console: { info: () => {} },
-        performance: { now: () => 0 },
-        setTimeout: () => 0, setInterval: () => 0,
-        URLSearchParams };
-      ctx.globalThis = ctx;
-      ctx.window = ctx;
-      if (search !== undefined) ctx.location = { search };
-      vm.createContext(ctx);
-      vm.runInContext(vpdebugSrc, ctx);
-      return ctx;
-    };
-    const gateOff = ['', '?vpdebug=0', '?vpdebug', '?vpdebug=true',
-      '?vpdebug=2', '?x=1'].every((s) => loadGate(s).VPDBG !== true);
-    const gateOn = loadGate('?vpdebug=1').VPDBG === true
-      && loadGate('?a=2&vpdebug=1').VPDBG === true
-      && loadGate(undefined).VPDBG !== true;
-    check('vpdebug gate is on only for exactly ?vpdebug=1 and off for ?vpdebug=0, bare, other values, and no URL',
-      gateOff && gateOn);
-
-    /* The live gate as this harness loaded it: no location, so silent --
-     * and a truthy string gate value is not "on" either. */
-    globalThis.vpdbg('offtag', { a: 1 });
-    const silentAsLoaded = globalThis.VPDBG !== true && dbgLines.length === 0;
-    globalThis.VPDBG = 'off';
-    globalThis.vpdbg('offtag', { a: 1 });
-    check('vpdbg is a no-op in a normal run and for a non-true gate value',
-      silentAsLoaded && dbgLines.length === 0);
-
-    /* Formatting: finite numbers exact, null kept, missing and non-finite
-     * values present but never as a bare undefined/NaN/Infinity token. */
-    globalThis.VPDBG = true;
-    globalThis.vpdbg('fmt-undefined', undefined);
-    globalThis.vpdbg('fmt-nan', Number.NaN);
-    globalThis.vpdbg('fmt-mix', { a: undefined, b: Number.NaN, c: Infinity,
-      d: () => 1, f: null, g: 2.5 });
-    const fmtLines = dbgLines.slice();
-    dbgLines.length = 0;
-    const mixLine = fmtLines[2] ?? '';
-    check('vpdbg formats numbers and missing/non-finite values with no bare undefined/NaN/Infinity token',
-      fmtLines.length === 3
-      && fmtLines.every((l) => !bareBadToken(l))
-      && mixLine.includes('"g":2.5') && mixLine.includes('"f":null')
-      && mixLine.includes('"a":') && mixLine.includes('"b":')
-      && mixLine.includes('"c":') && mixLine.includes('"d":'));
-
-    const rectEl = { isConnected: true,
-      getBoundingClientRect: () => ({ left: 1.4, top: 2.6, width: 3.5, height: 4.4 }) };
-    const nanRectEl = { isConnected: true,
-      getBoundingClientRect: () => ({ left: Number.NaN, top: 0, width: 10, height: 10 }) };
-    check('vpdbgRect rounds a measured rect and is null for detached, missing, or NaN-measured elements',
-      JSON.stringify(globalThis.vpdbgRect(rectEl)) === '[1,3,4,4]'
-      && globalThis.vpdbgRect(nanRectEl) === null
-      && globalThis.vpdbgRect({ isConnected: false,
-        getBoundingClientRect: rectEl.getBoundingClientRect }) === null
-      && globalThis.vpdbgRect(null) === null);
-
-    /* The heartbeat against a view whose last-sent box and entrance
-     * measured to NaN, as a mid-teardown window can: still one clean line,
-     * with the finite numbers kept. Views are swapped out and back so no
-     * other check in this file notices. */
-    const savedViews = [...sh.views.entries()];
-    sh.views.clear();
-    sh.views.set(424242, {
-      el: { hidden: false }, viewport: rectEl, floating: null,
-      box: { x: Number.NaN, y: 10, width: 100, height: 50 },
-      clip: undefined,
-      entrance: { x: Number.NaN, y: 5, scale: Number.NaN },
-      entranceTween: false,
-    });
-    globalThis.vpdbgBeat?.();
-    const beatLines = dbgLines.slice();
-    dbgLines.length = 0;
-    sh.views.delete(424242);
-    for (const [id, v] of savedViews) sh.views.set(id, v);
-    check('heartbeat snapshot formats a NaN-measured view as one clean beat line with numbers kept',
-      typeof globalThis.vpdbgBeat === 'function'
-      && beatLines.length === 1
-      && beatLines[0].startsWith('[vpdbg] beat ')
-      && beatLines[0].includes('"t":')
-      && beatLines[0].includes('"id":424242')
-      && beatLines[0].includes('"width":100')
-      && !bareBadToken(beatLines[0]));
-
-    /* Toggling the gate off mid-run stops further output -- vpdbg and the
-     * heartbeat alike -- and back on resumes it. */
-    const beforeOff = dbgLines.length;
-    globalThis.VPDBG = false;
-    globalThis.vpdbg('offtag', { a: 1 });
-    globalThis.vpdbgBeat?.();
-    const offCount = dbgLines.length;
-    globalThis.VPDBG = true;
-    globalThis.vpdbg('ontag', { a: 1 });
-    check('toggling the gate off mid-run stops vpdbg and heartbeat output and back on resumes it',
-      offCount === beforeOff && dbgLines.length === offCount + 1);
-
-    globalThis.VPDBG = savedVPDBG;
-    if (realLocation === undefined) delete globalThis.location;
-    else globalThis.location = realLocation;
-    console.info = realInfo;
   }
 
   /* ------------------------------------------------------------------------
@@ -16207,121 +11356,16 @@ emit({ type: 'view.removed', id: 4 });
       !threw && warns >= 1);
   }
 
-  /* 7. Radio snapshots are sanitised like every other list: a non-array
-     *    `access_points`/`devices` refuses the message (the picker keeps the
-     *    last good snapshot instead of throwing mid-render), each row's fields
-     *    are clamped/typed so a bad strength paints a real bar rather than
-     *    'undefined', and a row with no name/address to act on is dropped. */
+  /* 7. `player` on an mpris.update is one player object (or absent), never an
+     *    array of players — `typeof [] === 'object'` would let a list slip
+     *    through a bare type check. */
   {
     const sanitize = sh.sanitizeInboundForTest;
-    const baseNet = { type: 'network.update', available: true, wireless: true,
-      enabled: true, access_points: [] };
-    check('network.update with a non-array access_points is refused',
-      sanitize({ ...baseNet, access_points: 42 }) === null
-      && sanitize({ ...baseNet, access_points: 'junk' }) === null);
-    check('network.update rows are kept only with a string ssid, strength clamped 0-100',
-      (() => {
-        const clean = sanitize({ ...baseNet, access_points: [
-          { ssid: 'good', strength: 88, security: 'wpa2', known: true, active: true },
-          null, 'str', { strength: 50 }, { ssid: 'over', strength: 500 },
-          { ssid: 'under', strength: -50 }, { ssid: 'bad', strength: 'hi' },
-          { ssid: 'nan', strength: NaN },
-        ] });
-        return clean && clean.access_points.length === 5
-          && clean.access_points.map((p) => p.ssid).join(',') === 'good,over,under,bad,nan'
-          && clean.access_points[0].strength === 88
-          && clean.access_points[1].strength === 100
-          && clean.access_points[2].strength === 0
-          && clean.access_points[3].strength === 0
-          && clean.access_points[4].strength === 0;
-      })());
-    check('network row text fields are typed, not painted verbatim',
-      (() => {
-        const clean = sanitize({ ...baseNet, access_points: [
-          { ssid: 'x', strength: 10, security: 42, known: 'yes', active: 1 },
-        ] });
-        const row = clean?.access_points?.[0];
-        return row && row.security === '' && row.known === false
-          && row.active === false;
-      })());
-    /* The live path: a refused snapshot leaves the last good one in place, and
-       a clamped one renders rows whose bars/labels are real text. */
-    emit({ ...baseNet, access_points: [
-      { ssid: 'kitchen', strength: 88, security: 'wpa2', known: true, active: true },
-    ] });
-    const quietNet = (fn) => {
-      const errors = []; const warnings = [];
-      const realError = console.error; const realWarn = console.warn;
-      console.error = (...a) => errors.push(a.join(' '));
-      console.warn = (...a) => warnings.push(a.join(' '));
-      try { fn(); } finally { console.error = realError; console.warn = realWarn; }
-      return { errors, warnings };
-    };
-    const refused = quietNet(() => emit({ ...baseNet, access_points: 42 }));
-    check('a refused network.update keeps the last snapshot and never throws in the handler',
-      sh.networkStateForTest?.access_points?.[0]?.ssid === 'kitchen'
-      && refused.errors.length === 0
-      && refused.warnings.some((l) => l.includes('network.update')));
-    emit({ ...baseNet, access_points: [{ ssid: 'wobbly', strength: 'hi' }] });
-    emit({ type: 'shell.command', command: 'network', args: [] });
-    const netDialog = globalThis.__shell.networkEl.children[0];
-    const wobblyLabel = netDialog?.children[1]?.children[0]?.children[0]?.children[1]?.textContent;
-    check('a network row with a bad strength still draws its name and a bar',
-      wobblyLabel === 'wobbly');
-    emit({ type: 'shell.command', command: 'network', args: [] });
-
-    const baseBt = { type: 'bluetooth.update', available: true, powered: true,
-      devices: [] };
-    check('bluetooth.update with a non-array devices is refused',
-      sanitize({ ...baseBt, devices: 42 }) === null
-      && sanitize({ ...baseBt, devices: 'junk' }) === null);
-    check('bluetooth rows are kept only with a string address, rssi clamped to i16',
-      (() => {
-        const clean = sanitize({ ...baseBt, devices: [
-          { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', icon: 'input-mouse',
-            paired: true, trusted: true, connected: true, rssi: -74 },
-          null, 'str', { name: 'no-address' },
-          { address: 'AA:BB:CC:DD:EE:02', rssi: 99999 },
-          { address: 'AA:BB:CC:DD:EE:03', rssi: NaN },
-          { address: 'AA:BB:CC:DD:EE:04', rssi: 'loud' },
-        ] });
-        return clean && clean.devices.length === 4
-          && clean.devices.map((d) => d.address).join(',').includes('EE:01')
-          && clean.devices[0].rssi === -74
-          && clean.devices[1].rssi === 32767
-          && !('rssi' in clean.devices[2]) && !('rssi' in clean.devices[3]);
-      })());
-    check('bluetooth row text/flag fields are typed, not painted verbatim',
-      (() => {
-        const clean = sanitize({ ...baseBt, devices: [
-          { address: 'AA:BB:CC:DD:EE:09', name: 42, icon: {}, paired: 'yes',
-            trusted: 1, connected: 1 },
-        ] });
-        const row = clean?.devices?.[0];
-        return row && row.name === '' && row.icon === ''
-          && row.paired === false && row.trusted === false && row.connected === false;
-      })());
-    emit({ ...baseBt, devices: [
-      { address: 'AA:BB:CC:DD:EE:01', name: 'mouse', paired: true, connected: true },
-    ] });
-    const refusedBt = quietNet(() => emit({ ...baseBt, devices: 42 }));
-    check('a refused bluetooth.update keeps the last snapshot and never throws in the handler',
-      sh.bluetoothStateForTest?.devices?.[0]?.address === 'AA:BB:CC:DD:EE:01'
-      && refusedBt.errors.length === 0
-      && refusedBt.warnings.some((l) => l.includes('bluetooth.update')));
-    emit({ ...baseBt, devices: [
-      { address: 'AA:BB:CC:DD:EE:07', name: '', rssi: 99999 },
-      { address: 'AA:BB:CC:DD:EE:08', name: 'quiet', rssi: NaN },
-    ] });
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
-    const btDialog = globalThis.__shell.bluetoothEl.children[0];
-    const btRows = btDialog?.children[1]?.children ?? [];
-    check('bluetooth rows draw address fallback and a clamped/absent rssi, never NaN dBm',
-      btRows.length === 2
-      && btRows[0].children[1].textContent === 'AA:BB:CC:DD:EE:07'
-      && btRows[0].children[2].textContent === '32767 dBm'
-      && btRows[1].children[2].textContent === '');
-    emit({ type: 'shell.command', command: 'bluetooth', args: [] });
+    check('mpris.update rejects an array player but accepts an object or none',
+      sanitize({ type: 'mpris.update', player: [] }) === null
+      && sanitize({ type: 'mpris.update', player: [{}] }) === null
+      && sanitize({ type: 'mpris.update', player: null }) !== null
+      && sanitize({ type: 'mpris.update', player: { id: 'mpv' } })?.player?.id === 'mpv');
   }
 
   /* 8. A notification is validated at ingestion. `urgency` past critical

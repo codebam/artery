@@ -13,7 +13,7 @@ namespace artery.state.render_frame
 // Lock override: fail-closed solid black until `session.lock.drawn` + 1 rendered frame,
 // or external `ext-session-lock-v1` lock surface.
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name, std.FromName)
 pub enum RenderBand {
     ShellBackdrop
     LayerBackground
@@ -88,9 +88,9 @@ pub fn effective_opacity(
     } else {
         policy.inactive
     }
-    let b = if base.is_nan() || base < 0.0 { 1.0 } else if base > 1.0 { 1.0 } else { base }
-    let r = if rule.is_nan() || rule < 0.0 { 1.0 } else { rule }
-    let g = if global.is_nan() || global < 0.0 { 1.0 } else { global.to_f32() }
+    let b = if base.is_nan() { 1.0 } else if base < 0.0 { 0.0 } else if base > 1.0 { 1.0 } else { base }
+    let r = if rule.is_nan() { 1.0 } else if rule < 0.0 { 0.0 } else if rule > 1.0 { 1.0 } else { rule }
+    let g = if global.is_nan() || global < 0.0 { 1.0 } else if global > 1.0 { 1.0 } else { global.to_f32() }
     let prod = b * r * g
     if prod.is_nan() { 1.0 } else if prod < 0.0 { 0.0 } else if prod > 1.0 { 1.0 } else { prod }
 }
@@ -135,7 +135,7 @@ pub fn redaction_bounds(
     if x2 <= x1 || y2 <= y1 {
         return artery.state.views.Rect {}
     }
-    let s = if scale > 0.0 && !scale.is_nan() { scale } else { 1.0 }
+    let s = if scale > 0.0 && !scale.is_nan() && !scale.is_infinite() { scale } else { 1.0 }
     let ox = output_geom.x.to_i64()
     let oy = output_geom.y.to_i64()
     let px1 = ((x1 - ox).to_f64() * s).floor().to_i64()
@@ -164,6 +164,7 @@ pub fn frame_for(
     locked: bool,
     lock_owned_by_shell: bool,
     lock_drawn_frames: u64,
+    lock_generation_match: bool,
     external_lock_surface_id: Option<u64>,
     capture_pass: bool,
     cursor_rect: Option<artery.state.views.Rect>,
@@ -187,7 +188,7 @@ pub fn frame_for(
                     frame.elements.push(DrawElement { band: .LockBlack, rect: out_geom })
                 }
             }
-        } else if lock_drawn_frames == 0 {
+        } else if lock_drawn_frames == 0 || !lock_generation_match {
             frame.fail_closed_black = true
             frame.elements.push(DrawElement { band: .LockBlack, rect: out_geom })
         } else {
@@ -206,24 +207,32 @@ pub fn frame_for(
     for i in 0..layers.len() {
         let l = layers[i]
         if l.mapped && l.output_name == output.name && (l.level == 0 || l.level == 1) {
+            let clipped = match l.rect.intersection(out_geom) {
+                .Some(c) => c,
+                .None => continue,
+            }
+            if clipped.is_empty() {
+                continue
+            }
             let b: RenderBand = if l.level == 0 { .LayerBackground } else { .LayerBottom }
-            let use_blur = l.blur && budget.admit(l.rect)
-            frame.elements.push(DrawElement { band: b, target_id: l.surface_id, rect: l.rect, blur: use_blur })
+            let use_blur = l.blur && budget.admit(clipped)
+            frame.elements.push(DrawElement { band: b, target_id: l.surface_id, rect: clipped, blur: use_blur })
         }
     }
 
     // Band 3: WindowFrame stack (Crop / Rounded / Rescale / BackgroundEffect / Redaction / Border).
+    // Single-pass id -> index lookup keeps composition O(stack + views).
+    let view_index: Map<u32, u64> = Map.new()
+    for v_idx in 0..views.len() {
+        let vid = views[v_idx].id
+        if !view_index.contains(vid) {
+            view_index.insert(vid, v_idx)
+        }
+    }
     for s_idx in 0..stack_order.len() {
         let vid = stack_order[s_idx]
-        let found: Option<u64> = .None
-        for v_idx in 0..views.len() {
-            if views[v_idx].id == vid {
-                found = .Some(v_idx)
-                break
-            }
-        }
-        let idx = match found {
-            .Some(k) => k
+        let idx = match view_index.lookup(vid) {
+            .Some(k) => k,
             .None => continue,
         }
         let v = views[idx]
@@ -242,7 +251,9 @@ pub fn frame_for(
             continue
         }
         if capture_pass && !v.capture_allowed {
-            let red = redaction_bounds(v.box_rect, v.clip, v.frame, out_geom, output.scale)
+            // OutputFrame.elements rects use logical global coordinates (like WindowSurface/Border);
+            // origin-0 geometry with unit scale yields logical global bounds without pixel scaling.
+            let red = redaction_bounds(v.box_rect, v.clip, v.frame, artery.state.views.Rect {}, 1.0)
             frame.elements.push(DrawElement {
                 band: .WindowRedaction,
                 target_id: v.id.to_u64(),
@@ -295,13 +306,30 @@ pub fn frame_for(
     for i in 0..ghosts.len() {
         let g = ghosts[i]
         if g.output_name == output.name && !g.is_done(now_ms) {
-            frame.elements.push(DrawElement {
-                band: .Ghost,
-                target_id: g.view_id.to_u64(),
-                rect: g.rect,
-                opacity: g.alpha(now_ms),
-                scale: g.scale(now_ms),
-            })
+            let clipped = match g.rect.intersection(out_geom) {
+                .Some(c) => c,
+                .None => continue,
+            }
+            if clipped.is_empty() {
+                continue
+            }
+            if capture_pass && !g.capture_allowed {
+                let red = redaction_bounds(g.rect, .None, .None, out_geom, output.scale)
+                frame.elements.push(DrawElement {
+                    band: .WindowRedaction,
+                    target_id: g.view_id.to_u64(),
+                    rect: red,
+                    redacted: true,
+                })
+            } else {
+                frame.elements.push(DrawElement {
+                    band: .Ghost,
+                    target_id: g.view_id.to_u64(),
+                    rect: clipped,
+                    opacity: g.alpha(now_ms),
+                    scale: g.scale(now_ms),
+                })
+            }
         }
     }
 
@@ -320,9 +348,16 @@ pub fn frame_for(
     for i in 0..layers.len() {
         let l = layers[i]
         if l.mapped && l.output_name == output.name && (l.level == 2 || l.level == 3) {
+            let clipped = match l.rect.intersection(out_geom) {
+                .Some(c) => c,
+                .None => continue,
+            }
+            if clipped.is_empty() {
+                continue
+            }
             let b: RenderBand = if l.level == 2 { .LayerTop } else { .LayerOverlay }
-            let use_blur = l.blur && budget.admit(l.rect)
-            frame.elements.push(DrawElement { band: b, target_id: l.surface_id, rect: l.rect, blur: use_blur })
+            let use_blur = l.blur && budget.admit(clipped)
+            frame.elements.push(DrawElement { band: b, target_id: l.surface_id, rect: clipped, blur: use_blur })
         }
     }
 
@@ -330,7 +365,7 @@ pub fn frame_for(
     if cursor_rect is .Some(cr) {
         frame.elements.push(DrawElement { band: .Cursor, rect: cr })
     }
-    if magnifier_zoom > 1.001 {
+    if magnifier_zoom > 1.001 && !magnifier_zoom.is_infinite() {
         frame.magnified = true
         frame.magnifier_zoom = magnifier_zoom
         frame.elements.push(DrawElement { band: .Magnifier, rect: out_geom, scale: magnifier_zoom })

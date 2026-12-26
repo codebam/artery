@@ -100,9 +100,6 @@ function applySessionLock(generation, canAuthenticate) {
     lockAnnounceText = '';
     if (lockAnnounceEl) lockAnnounceEl.textContent = '';
   }
-  /* The keyboard has to be able to come up *over* this, and it normally sits
-     below the pickers for reasons that stop applying the moment there are no
-     pickers. See the `:root.locked` rule in shell.css. */
   document.documentElement?.classList?.add('locked');
   /* A translucent lock screen shows the wallpaper through a scrim; the CSS
      hides the desktop furniture while locked so nothing sensitive shows
@@ -111,8 +108,8 @@ function applySessionLock(generation, canAuthenticate) {
     'lock-transparent', typeof lockTransparent !== 'undefined' && lockTransparent);
   renderLockScreen();
   if (typeof syncExtensionOverlays === 'function') syncExtensionOverlays();
-  /* The lock clock is minute-precision, and a session with no bar clock and
-     no calendar would otherwise have no reason to keep the one tick armed. */
+  /* The lock clock is minute-precision, and a session with no bar clock
+     would otherwise have no reason to keep the one tick armed. */
   armClockTick();
   lockAnnounceDrawn(generation);
 }
@@ -136,16 +133,9 @@ function applySessionUnlock() {
   document.documentElement?.classList?.remove('locked');
   document.documentElement?.classList?.remove('lock-transparent');
   if (typeof syncExtensionOverlays === 'function') syncExtensionOverlays();
-  /* The lock's claim on the tick is over; a visible bar clock (or an open
-     calendar) takes it back if it needs one. */
+  /* The lock's claim on the tick is over; a visible bar clock takes it back
+     if it needs one. */
   armClockTick();
-  /* The keyboard came up for the password box and has no reason to stay. A
-     desk with a hardware keyboard never saw it; a desk without one is looking
-     at half its screen taken by a keyboard over a desktop it can now use. */
-  if (typeof oskPinned !== 'undefined' && oskPinned) {
-    oskPinned = false;
-    syncOskVisibility();
-  }
   /* Re-measure and re-sync the desktop now that the lock screen is down:
      anything laid out or suppressed while locked — floating bar overlays,
      DPMS output replugs, or a custom theme that hid `.windows` — must recover
@@ -267,7 +257,7 @@ function announceLockState() {
 
 /* Try the password that is in the box. */
 function lockSubmit() {
-  if (!lockIsUp() || lockBusy) return;
+  if (!lockIsUp() || lockBusy || !lockCanAuthenticate) return;
   if (!lockPassword) return;
   lockBusy = true;
   lockError = '';
@@ -413,6 +403,7 @@ function renderLockScreen() {
      A lock screen with no clock is worth more than no lock screen. */
   const panes = outputs.size > 0 ? [...outputs.entries()] : [[null, null]];
 
+  let formMounted = false;
   for (const [name, output] of panes) {
     const pane = document.createElement('div');
     pane.className = 'lock-pane';
@@ -435,10 +426,18 @@ function renderLockScreen() {
     /* The box goes on one screen. Three password fields showing three
        different halves of the same password is worse than one that has to be
        looked at. */
-    if (name === active || name === null) {
+    if (!formMounted && (name === active || name === null)) {
       pane.append(lockForm());
+      formMounted = true;
     }
     lockEl.append(pane);
+  }
+  /* An unknown or stale active output, or a null one with outputs present,
+     matches no pane above. A lock screen with no password box has no way in
+     but another VT, so fall back to the first pane; never more than one box. */
+  if (!formMounted && lockEl.children.length > 0) {
+    lockEl.children[0].append(lockForm());
+    formMounted = true;
   }
   /* After the panes are attached, so the region is in the tree before its
      text changes, and so the password box is in the document before it is
@@ -461,13 +460,16 @@ function lockForm() {
      changes its mind about this field the moment the box says "Checking…". */
   input.setAttribute('aria-label', 'Password');
   input.placeholder = lockBusy ? 'Checking…' : 'Password';
-  input.disabled = lockBusy;
-  input.value = lockPassword;
+  input.disabled = lockBusy || !lockCanAuthenticate;
+  /* Never write the typed password back into the DOM while an attempt is in
+     flight: the field is disabled and empty until the answer lands. */
+  input.value = lockBusy ? '' : lockPassword;
   input.addEventListener('input', () => {
     lockPassword = input.value ?? '';
   });
   input.addEventListener('keydown', (e) => {
-    e.stopPropagation?.();
+    /* Let Tab bubble to the form's own trap below; anything else is ours. */
+    if (e.key !== 'Tab') e.stopPropagation?.();
     /* A held Enter repeats; submitting the password twice would ask the
        seat to unlock twice for one press. */
     if (isRepeatKeydown(e)) return;
@@ -487,34 +489,12 @@ function lockForm() {
   unlock.type = 'button';
   unlock.className = 'lock-unlock';
   unlock.textContent = 'Unlock';
-  unlock.disabled = lockBusy;
+  unlock.disabled = lockBusy || !lockCanAuthenticate;
   unlock.addEventListener('click', (e) => {
     e.stopPropagation?.();
     lockSubmit();
   });
   form.append(unlock);
-
-  /* The whole reason this screen is drawn here rather than by swaylock: a desk
-     with no keyboard can raise one. Offered whenever the on-screen keyboard is
-     not switched off outright — including in `manual` mode, where it does not
-     raise itself and this is the only thing that would. */
-  if (typeof oskMode === 'undefined' || oskMode !== 'off') {
-    const keyboard = document.createElement('button');
-    keyboard.type = 'button';
-    keyboard.className = 'lock-keyboard';
-    keyboard.textContent = '⌨';
-    keyboard.title = 'On-screen keyboard';
-    keyboard.addEventListener('click', (e) => {
-      e.stopPropagation?.();
-      oskPinned = !oskPinned;
-      syncOskVisibility();
-      /* Straight back to the box: the keyboard types into whatever the page
-         has focused, and that has to be the password field and not the button
-         that just raised it. */
-      focusLockInput();
-    });
-    form.append(keyboard);
-  }
 
   const message = document.createElement('div');
   message.className = 'lock-message';

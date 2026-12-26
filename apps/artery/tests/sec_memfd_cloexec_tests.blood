@@ -1,0 +1,161 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Regression tests for keymap and Wayland format-table memfd sealing and FD_CLOEXEC
+/// on created and duplicated file descriptors.
+///
+/// Linux fcntl(2) constants (arch-independent on Linux):
+/// - F_GETFD = 1, FD_CLOEXEC = 1
+/// - F_DUPFD_CLOEXEC = 1030
+/// - F_ADD_SEALS = 1033, F_GET_SEALS = 1034
+/// - F_SEAL_SEAL = 0x0001, F_SEAL_SHRINK = 0x0002, F_SEAL_GROW = 0x0004, F_SEAL_WRITE = 0x0008
+namespace artery.tests
+
+priv const MEMFD_SEC_F_GETFD: i32 = 1i32
+priv const MEMFD_SEC_F_DUPFD_CLOEXEC: i32 = 1030i32
+priv const MEMFD_SEC_F_ADD_SEALS: i32 = 1033i32
+priv const MEMFD_SEC_F_GET_SEALS: i32 = 1034i32
+priv const MEMFD_SEC_FD_CLOEXEC: i32 = 1i32
+priv const MEMFD_SEC_REQUIRED_SEALS: i32 = 15i32
+
+priv fn memfd_sec_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 needs { std.os.Libc } {
+    std.os.Libc.fcntl(fd, cmd, arg) catch {
+        std.os.Errno { code } => if code > 0i32 { 0i32 - code } else { code }
+    }
+}
+
+priv fn memfd_sec_assert_sealed_and_cloexec(fd: i32, expected_len: u64) needs { std.os.Libc, artery.sys.ArterySys } {
+    // F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE must all be present.
+    let seals = memfd_sec_fcntl(fd, MEMFD_SEC_F_GET_SEALS, 0i32)
+    assert seals >= 0i32
+    assert (seals & MEMFD_SEC_REQUIRED_SEALS) == MEMFD_SEC_REQUIRED_SEALS
+
+    // Original descriptor is close-on-exec.
+    let fd_flags = memfd_sec_fcntl(fd, MEMFD_SEC_F_GETFD, 0i32)
+    assert fd_flags >= 0i32
+    assert (fd_flags & MEMFD_SEC_FD_CLOEXEC) == MEMFD_SEC_FD_CLOEXEC
+
+    // Write after sealing is refused with an error (EPERM on Linux sealed memfd).
+    let extra: [u8; 8] = [120u8, 121u8, 122u8, 123u8, 120u8, 121u8, 122u8, 123u8]
+    let wn = artery.sys.ArterySys.fd_write(fd, extra, 8u64)
+    assert wn < 0i64
+
+    // F_SEAL_GROW and F_SEAL_SHRINK refuse ftruncate in both directions.
+    let ftruncate_fd = std.os.from_raw(fd)
+    let grow_blocked = try {
+        std.os.ftruncate(mut ftruncate_fd, expected_len + 4096u64)?
+        false
+    } catch {
+        std.os.Errno { .. } => true
+    }
+    assert grow_blocked
+    let shrink_len: u64 = if expected_len > 1u64 { expected_len - 1u64 } else { 0u64 }
+    let shrink_blocked = try {
+        std.os.ftruncate(mut ftruncate_fd, shrink_len)?
+        false
+    } catch {
+        std.os.Errno { .. } => true
+    }
+    assert shrink_blocked
+    // Reclaim ownership of raw fd without closing it twice (ftruncate only borrows mut).
+    let recovered = std.os.into_raw(move ftruncate_fd)
+    assert recovered == fd
+
+    // F_SEAL_SEAL blocks adding even an empty seal mask via F_ADD_SEALS.
+    let reseal_rc = memfd_sec_fcntl(fd, MEMFD_SEC_F_ADD_SEALS, 0i32)
+    assert reseal_rc < 0i32
+
+    // Duplicated descriptor via F_DUPFD_CLOEXEC carries FD_CLOEXEC and shares seals.
+    let dup_fd = memfd_sec_fcntl(fd, MEMFD_SEC_F_DUPFD_CLOEXEC, 3i32)
+    assert dup_fd >= 0i32
+    if dup_fd >= 0i32 {
+        let dup_flags = memfd_sec_fcntl(dup_fd, MEMFD_SEC_F_GETFD, 0i32)
+        assert dup_flags >= 0i32
+        assert (dup_flags & MEMFD_SEC_FD_CLOEXEC) == MEMFD_SEC_FD_CLOEXEC
+        let dup_seals = memfd_sec_fcntl(dup_fd, MEMFD_SEC_F_GET_SEALS, 0i32)
+        assert (dup_seals & MEMFD_SEC_REQUIRED_SEALS) == MEMFD_SEC_REQUIRED_SEALS
+        let _ = artery.sys.ArterySys.fd_close(dup_fd)
+    }
+}
+
+test "sec_keymap_memfd_is_sealed_readonly_and_cloexec" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        let payload = std.bytes.of_str("xkb_keymap {\n xkb_symbols { include \"basic\" };\n};\n")
+        let fd = artery.sys.ArterySys.create_keymap_fd(payload.view_of(), payload.len())
+        assert fd >= 0i32
+        if fd < 0i32 {
+            return
+        }
+
+        // Readable back from offset 0 after creation and sealing.
+        let out: [u8; 256] = [0u8; 256]
+        let nread = artery.sys.ArterySys.fd_read(fd, mut out, 256u64)
+        assert nread == payload.len().to_i64()
+        assert out[0] == payload.byte(0u64)
+
+        memfd_sec_assert_sealed_and_cloexec(fd, payload.len())
+        let _ = artery.sys.ArterySys.fd_close(fd)
+    }
+}
+
+test "sec_vein_memfd_with_bytes_is_sealed_readonly_and_cloexec" {
+    provide { vein.VeinSys, artery.sys.ArterySys, std.os.Libc } {
+        let payload: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        let fd = vein.VeinSys.wl_create_memfd_with_bytes(payload, std.ffi.CSize.from_u64(16u64))
+        assert fd >= 0i32
+        if fd < 0i32 {
+            return
+        }
+
+        let out: [u8; 32] = [0u8; 32]
+        let nread = artery.sys.ArterySys.fd_read(fd, mut out, 32u64)
+        assert nread == 16i64
+        assert out[0] == 1u8
+        assert out[15] == 16u8
+
+        memfd_sec_assert_sealed_and_cloexec(fd, 16u64)
+        vein.VeinSys.wl_close_fd(fd)
+    }
+}
+
+test "sec_scm_rights_duplicated_fd_has_cloexec" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        let pair = artery.sys.create_socketpair()
+        let .Ok(sv) = pair else { assert false; return }
+
+        let payload = std.bytes.of_str("scm-rights-cloexec-payload")
+        let src_fd = artery.sys.ArterySys.create_keymap_fd(payload.view_of(), payload.len())
+        assert src_fd >= 0i32
+        if src_fd < 0i32 {
+            let _ = artery.sys.ArterySys.fd_close(sv.a)
+            let _ = artery.sys.ArterySys.fd_close(sv.b)
+            return
+        }
+
+        // Clear CLOEXEC on the original to prove the received duplicate's CLOEXEC comes from recvmsg.
+        let _ = memfd_sec_fcntl(src_fd, 2i32, 0i32)
+        let msg: [u8; 1] = [88u8]
+        let sent = artery.sys.ArterySys.fd_send_with_fd(sv.a, msg, 1u64, src_fd)
+        assert sent >= 0i32
+
+        let rbuf: [u8; 64] = [0u8; 64]
+        let out_fds: [i32; 4] = [-1i32, -1i32, -1i32, -1i32]
+        let out_count: [u32; 1] = [0u32]
+        let got = artery.sys.ArterySys.fd_recv_with_fds(sv.b, mut rbuf, 64u64, mut out_fds, 4u32, mut out_count)
+        assert got == 1i64
+        assert out_count[0] == 1u32
+
+        let dup_fd = out_fds[0]
+        if dup_fd >= 0i32 {
+            assert dup_fd != src_fd
+            let flags = memfd_sec_fcntl(dup_fd, MEMFD_SEC_F_GETFD, 0i32)
+            assert flags >= 0i32
+            assert (flags & MEMFD_SEC_FD_CLOEXEC) == MEMFD_SEC_FD_CLOEXEC
+            let _ = artery.sys.ArterySys.fd_close(dup_fd)
+        } else {
+            assert false
+        }
+
+        let _ = artery.sys.ArterySys.fd_close(src_fd)
+        let _ = artery.sys.ArterySys.fd_close(sv.a)
+        let _ = artery.sys.ArterySys.fd_close(sv.b)
+    }
+}

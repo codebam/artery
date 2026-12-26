@@ -141,7 +141,6 @@ function makeShell(options = {}) {
       safeSessionColumnWidth, sessionWorkspaceId, sanitizeFloatingSlot,
       reviveNode, restoreSession, restoreSessionImpl, dropUnclaimedSlots,
       claimSlot, claimFloatSlot, clampRestoredFloatingRect, moveViewToWorkspace,
-      gestureScroll, gestureSettle,
       newSplit, newLeaf, walk, collapse, removeLeaf, workspaceRoot,
       workspaceOf, hasLayoutView, normaliseForLayout,
       safePseudoDimensions, dissolveSwallow,
@@ -153,7 +152,7 @@ function makeShell(options = {}) {
       },
       maps: {
         workspaceCatalog, workspaceRules, outputs, rememberedOutputWorkspaces,
-        physicalOutputs, views, workspaces, workspaceHomes, workspaceRuntime,
+        views, workspaces, workspaceHomes, workspaceRuntime,
         overlays, fullscreens, maximized, scrollOffsets,
       },
       getRestoringSession: () => restoringSession,
@@ -1745,170 +1744,4 @@ describe('session slots & gestures', () => {
     assert.equal(h2.api.getTreeGeneration(), gen2 + 1);
   });
 
-  it('gestureScroll rejects non-finite deltas, start offsets and overflowing sums', () => {
-    const h = makeShell();
-    h.api.maps.outputs.set('DP-1', { workspace: 1 });
-    h.controls.activeOutputName = 'DP-1';
-    h.api.maps.scrollOffsets.set(1, 100);
-    h.api.gestureScroll(20);
-    assert.equal(h.api.maps.scrollOffsets.get(1), 120);
-    assert.equal(h.api.getGestureWorkspace(), 1);
-    assert.equal(h.controls.gestureRelayoutCalls, 1);
-
-    h.api.gestureScroll(30, null, 50);
-    assert.equal(h.api.maps.scrollOffsets.get(1), 80);
-    assert.equal(h.controls.gestureRelayoutCalls, 2);
-
-    h.api.maps.scrollOffsets.set(1, 20);
-    h.api.gestureScroll(-100);
-    assert.equal(h.api.maps.scrollOffsets.get(1), 0);
-    assert.equal(h.controls.gestureRelayoutCalls, 3);
-
-    const bad = makeShell();
-    bad.api.maps.outputs.set('DP-1', { workspace: 1 });
-    bad.controls.activeOutputName = 'DP-1';
-    bad.api.maps.scrollOffsets.set(1, 50);
-    for (const dx of [Infinity, -Infinity, NaN]) {
-      bad.api.gestureScroll(dx);
-      assert.equal(bad.api.maps.scrollOffsets.get(1), 50);
-      assert.equal(bad.api.getGestureWorkspace(), null);
-      bad.api.gestureScroll(10, null, dx);
-      assert.equal(bad.api.maps.scrollOffsets.get(1), 50);
-    }
-    assert.equal(bad.controls.gestureRelayoutCalls, 0);
-    assert.equal(bad.api.getGestureWorkspace(), null);
-
-    /* Two finite values whose sum overflows must not poison the stored offset. */
-    bad.api.maps.scrollOffsets.set(1, Number.MAX_VALUE);
-    bad.api.gestureScroll(Number.MAX_VALUE);
-    assert.equal(bad.api.maps.scrollOffsets.get(1), Number.MAX_VALUE);
-    assert.equal(bad.api.getGestureWorkspace(), null);
-    bad.api.gestureScroll(Number.MAX_VALUE, null, Number.MAX_VALUE);
-    assert.equal(bad.api.maps.scrollOffsets.get(1), Number.MAX_VALUE);
-    assert.equal(bad.controls.gestureRelayoutCalls, 0);
-
-    /* Missing output and non-scrolling layout are no-ops. */
-    const missing = makeShell();
-    missing.controls.activeOutputName = 'NONE';
-    missing.api.gestureScroll(10);
-    assert.equal(missing.api.maps.scrollOffsets.size, 0);
-    assert.equal(missing.controls.gestureRelayoutCalls, 0);
-
-    const notScrolling = makeShell();
-    notScrolling.api.maps.outputs.set('DP-1', { workspace: 1 });
-    notScrolling.controls.activeOutputName = 'DP-1';
-    notScrolling.api.setLayoutMode('extension-layout');
-    notScrolling.api.gestureScroll(10);
-    assert.equal(notScrolling.api.maps.scrollOffsets.size, 0);
-    assert.equal(notScrolling.api.getGestureWorkspace(), null);
-    assert.equal(notScrolling.controls.gestureRelayoutCalls, 0);
-  });
-
-  it('gestureSettle falls back to a finite column width when width is NaN', () => {
-    const h = makeShell();
-    h.api.maps.workspaceRules.set(2, { gaps: { inner: 10 } });
-    h.controls.areas.set(2, { left: 0, right: 1000 });
-    const root = h.api.newSplit('horizontal');
-    const col0 = h.api.newLeaf(11);
-    col0.width = NaN;
-    const col1 = h.api.newLeaf(12);
-    col1.width = 0.5;
-    const col2 = h.api.newLeaf(13);
-    col2.width = 0.5;
-    root.children.push(col0, col1, col2);
-    h.api.maps.workspaces.set(2, root);
-    for (const id of [11, 12, 13]) h.api.maps.views.set(id, { floating: null });
-    h.api.maps.scrollOffsets.set(2, 0);
-    h.api.setGestureWorkspace(2);
-    const relayoutBefore = h.controls.relayoutCalls;
-
-    h.api.gestureSettle();
-    assert.equal(h.api.getGestureWorkspace(), null);
-    assert.equal(h.controls.relayoutCalls, relayoutBefore + 1);
-    assert.equal(h.sent.length, 1);
-    assert.deepStrictEqual(h.sent[0], { type: 'view.focus', id: 12 });
-  });
-
-  it('gestureSettle only focuses an existing non-negative view id', () => {
-    /* A column whose first leaf is an unclaimed negative slot must not focus it. */
-    const h = makeShell();
-    h.api.maps.workspaceRules.set(2, { gaps: { inner: 10 } });
-    h.controls.areas.set(2, { left: 100, right: 1100 });
-    const root = h.api.newSplit('horizontal');
-    const column = h.api.newSplit('vertical');
-    const slotLeaf = h.api.newLeaf(-1);
-    slotLeaf.app = 'pending';
-    const validLeaf = h.api.newLeaf(21);
-    column.children.push(slotLeaf, validLeaf);
-    root.children.push(column);
-    h.api.maps.workspaces.set(2, root);
-    h.api.maps.views.set(21, { floating: null });
-    h.api.maps.scrollOffsets.set(2, 0);
-    h.api.setGestureWorkspace(2);
-    const relayoutBefore = h.controls.relayoutCalls;
-    h.api.gestureSettle();
-    assert.equal(h.api.getGestureWorkspace(), null);
-    assert.equal(h.controls.relayoutCalls, relayoutBefore + 1);
-    assert.equal(h.sent.length, 0);
-
-    /* A removed positive id is not focused either; a live one is. */
-    const removed = makeShell();
-    removed.api.maps.workspaceRules.set(2, { gaps: { inner: 10 } });
-    removed.controls.areas.set(2, { left: 0, right: 1000 });
-    const removedRoot = removed.api.newSplit('horizontal');
-    const removedColumn = removed.api.newSplit('vertical');
-    const goneLeaf = removed.api.newLeaf(15);
-    const liveLeaf = removed.api.newLeaf(32);
-    removedColumn.children.push(goneLeaf, liveLeaf);
-    removedRoot.children.push(removedColumn);
-    removed.api.maps.workspaces.set(2, removedRoot);
-    removed.api.maps.views.set(32, { floating: null });
-    removed.api.maps.scrollOffsets.set(2, 0);
-    removed.api.setGestureWorkspace(2);
-    const removedRelayout = removed.controls.relayoutCalls;
-    removed.api.gestureSettle();
-    assert.equal(removed.controls.relayoutCalls, removedRelayout + 1);
-    assert.equal(removed.sent.length, 0);
-
-    const live = makeShell();
-    live.api.maps.workspaceRules.set(2, { gaps: { inner: 10 } });
-    live.controls.areas.set(2, { left: 0, right: 1000 });
-    const liveRoot = live.api.newSplit('horizontal');
-    const liveColumn = live.api.newSplit('vertical');
-    liveColumn.children.push(live.api.newLeaf(31), live.api.newLeaf(32));
-    liveRoot.children.push(liveColumn);
-    live.api.maps.workspaces.set(2, liveRoot);
-    live.api.maps.views.set(31, { floating: null });
-    live.api.maps.views.set(32, { floating: null });
-    live.api.maps.scrollOffsets.set(2, 0);
-    live.api.setGestureWorkspace(2);
-    live.api.gestureSettle();
-    assert.equal(live.sent.length, 1);
-    assert.deepStrictEqual(live.sent[0], { type: 'view.focus', id: 31 });
-
-    /* Null gesture workspace, empty columns and missing area are no-ops. */
-    const guard = makeShell();
-    guard.api.setGestureWorkspace(null);
-    guard.api.gestureSettle();
-    assert.equal(guard.controls.relayoutCalls, 0);
-    assert.equal(guard.sent.length, 0);
-
-    guard.api.maps.workspaceRules.set(2, { gaps: { inner: 10 } });
-    guard.controls.areas.set(2, { left: 0, right: 1000 });
-    const guardRoot = guard.api.newSplit('horizontal');
-    guardRoot.children.push(guard.api.newLeaf(50));
-    guard.api.maps.workspaces.set(2, guardRoot);
-    guard.api.setGestureWorkspace(2);
-    const guardRelayout = guard.controls.relayoutCalls;
-    guard.api.gestureSettle();
-    assert.equal(guard.controls.relayoutCalls, guardRelayout);
-    assert.equal(guard.sent.length, 0);
-
-    guard.api.maps.views.set(50, { floating: null });
-    guard.controls.areas.delete(2);
-    guard.api.setGestureWorkspace(2);
-    guard.api.gestureSettle();
-    assert.equal(guard.controls.relayoutCalls, guardRelayout);
-    assert.equal(guard.sent.length, 0);
-  });
 });

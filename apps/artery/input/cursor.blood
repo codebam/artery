@@ -14,6 +14,7 @@ pub struct CursorState {
     pub size: u32 = 24
     pub hide_after_ms: u64 = 0
     pub last_pointer_ms: u64 = 0
+    pub has_pointer_activity: bool = false
     pub idle_hidden: bool = false
     pub status: CursorStatus = .Default
     pub tablet_status: Option<CursorStatus> = .None
@@ -27,7 +28,10 @@ pub fn CursorState.new() -> CursorState {
 
 /// Record pointer motion/button/scroll activity. Returns `true` if cursor was hidden and must be shown.
 pub fn CursorState.note_pointer_activity(mut r#self: CursorState, now_ms: u64) -> bool {
-    r#self.last_pointer_ms = now_ms
+    if !r#self.has_pointer_activity || now_ms >= r#self.last_pointer_ms {
+        r#self.last_pointer_ms = now_ms
+    }
+    r#self.has_pointer_activity = true
     if r#self.idle_hidden {
         r#self.idle_hidden = false
         return true
@@ -44,29 +48,64 @@ pub fn CursorState.tick_idle_hide(mut r#self: CursorState, now_ms: u64) -> bool 
         }
         return false
     }
-    if r#self.last_pointer_ms == 0u64 {
+    if !r#self.has_pointer_activity {
         r#self.last_pointer_ms = now_ms
         return false
     }
-    if !r#self.idle_hidden && now_ms >= r#self.last_pointer_ms + r#self.hide_after_ms {
+    // Subtract before comparing so large `last_pointer_ms + hide_after_ms` cannot overflow u64.
+    if !r#self.idle_hidden && now_ms >= r#self.last_pointer_ms && (now_ms - r#self.last_pointer_ms) >= r#self.hide_after_ms {
         r#self.idle_hidden = true
         return true
     }
     false
 }
 
+/// Normalize a pointer coordinate before integer conversion: NaN/Inf fall back to 0.0 and
+/// extreme finite values are clamped so `.round().to_i64()` stays well-defined.
+priv fn normalize_pointer_coord(v: f64) -> f64 {
+    if v.is_nan() || v.is_infinite() {
+        0.0
+    } else if v > 1_000_000_000_000_000.0 {
+        1_000_000_000_000_000.0
+    } else if v < -1_000_000_000_000_000.0 {
+        -1_000_000_000_000_000.0
+    } else {
+        v
+    }
+}
+
 pub fn CursorState.render_rect(r#self: CursorState, pointer_x: f64, pointer_y: f64) -> artery.state.views.Rect {
-    let sz = if r#self.size == 0 { 24 } else { r#self.size.to_i32() }
-    let hx: i32 = match r#self.status {
-        .Surface { hotspot_x, .. } => hotspot_x
-        _ => r#self.hotspot_x,
+    // Clamp before `.to_i32()` because that conversion wraps silently for values > i32::MAX.
+    let sz: i32 = if r#self.size == 0 {
+        24
+    } else if r#self.size > 2_147_483_647u32 {
+        2_147_483_647
+    } else {
+        r#self.size.to_i32()
     }
-    let hy: i32 = match r#self.status {
-        .Surface { hotspot_y, .. } => hotspot_y
-        _ => r#self.hotspot_y,
+    let eff_hidden: bool = match r#self.tablet_status {
+        .Some(.Hidden) => true,
+        .Some(_) => false,
+        .None => match r#self.status {
+            .Hidden => true,
+            _ => false,
+        },
     }
+    let (hx, hy): (i32, i32) = match r#self.tablet_status {
+        .Some(.Surface { hotspot_x, hotspot_y, .. }) => (hotspot_x, hotspot_y),
+        .Some(_) => (r#self.hotspot_x, r#self.hotspot_y),
+        .None => match r#self.status {
+            .Surface { hotspot_x, hotspot_y, .. } => (hotspot_x, hotspot_y),
+            _ => (r#self.hotspot_x, r#self.hotspot_y),
+        },
+    }
+    let px = normalize_pointer_coord(pointer_x)
+    let py = normalize_pointer_coord(pointer_y)
     // i64 clamping prevents overflow when client passes i32::MIN hotspot.
-    let rx = artery.state.views.clamp_i32(pointer_x.round().to_i64() - hx.to_i64())
-    let ry = artery.state.views.clamp_i32(pointer_y.round().to_i64() - hy.to_i64())
+    let rx = artery.state.views.clamp_i32(px.round().to_i64() - hx.to_i64())
+    let ry = artery.state.views.clamp_i32(py.round().to_i64() - hy.to_i64())
+    if eff_hidden {
+        return artery.state.views.Rect { x: rx, y: ry, width: 0, height: 0 }
+    }
     artery.state.views.Rect { x: rx, y: ry, width: sz, height: sz }
 }

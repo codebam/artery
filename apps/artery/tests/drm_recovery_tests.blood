@@ -1,0 +1,122 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for GPU recovery ladder transitions, explicit mutable-borrow updates
+/// on DRM submission paths, and DRM connector name formatting.
+namespace artery.tests
+
+test "drm_recovery ladder walks deterministic escalation states and resets on success" {
+    let ladder = vein.backend.GpuRecoveryLadder.new()
+    assert ladder.state == .Healthy
+    assert ladder.consecutive_failures == 0u32
+    assert ladder.max_flip_retries == 3u32
+
+    assert ladder.on_failure() == .PageFlipRetry
+    assert ladder.consecutive_failures == 1u32
+    assert ladder.on_failure() == .PageFlipRetry
+    assert ladder.consecutive_failures == 2u32
+    assert ladder.on_failure() == .ModesetReconfigure
+    assert ladder.consecutive_failures == 3u32
+    assert ladder.on_failure() == .DeviceReopen
+    assert ladder.consecutive_failures == 4u32
+    assert ladder.on_failure() == .FallbackRenderer
+    assert ladder.consecutive_failures == 5u32
+
+    // Terminal fallback is sticky across further failures until an explicit success.
+    assert ladder.on_failure() == .FallbackRenderer
+    assert ladder.consecutive_failures == 6u32
+
+    ladder.on_success()
+    assert ladder.state == .Healthy
+    assert ladder.consecutive_failures == 0u32
+
+    // Custom retry budget escalates earlier when configured below the default.
+    ladder.max_flip_retries = 2u32
+    assert ladder.on_failure() == .PageFlipRetry
+    assert ladder.on_failure() == .ModesetReconfigure
+}
+
+test "drm_recovery flip result accounting ignores transient busy outcomes" {
+    let ladder = vein.backend.GpuRecoveryLadder.new()
+
+    // rc == 1 means flip-in-flight / EBUSY, not a GPU fault.
+    assert ladder.on_flip_result(1i32) == .Healthy
+    assert ladder.consecutive_failures == 0u32
+
+    assert ladder.on_flip_result(-11i32) == .PageFlipRetry
+    assert ladder.consecutive_failures == 1u32
+    assert ladder.on_flip_result(1i32) == .PageFlipRetry
+    assert ladder.consecutive_failures == 1u32
+
+    // rc == 0 is a submitted present and clears accumulated strikes.
+    assert ladder.on_flip_result(0i32) == .Healthy
+    assert ladder.consecutive_failures == 0u32
+}
+
+test "drm_recovery explicit mutable ladder survives DrmDevice Copy bindings" {
+    let rt_drm: Option<vein.backend.DrmDevice> = .Some(vein.backend.DrmDevice {
+        handle: 0u64,
+        fd: -1i32,
+    })
+    let ladder = vein.backend.GpuRecoveryLadder.new()
+
+    provide { vein.backend.VeinBackendSys } {
+        // Binding by value copies the lightweight handle/fd descriptor; recovery state
+        // lives in `ladder` outside the Option and is mutated via `mut ladder` borrow.
+        if rt_drm is .Some(d) {
+            let copy_d = d
+            // Atomic test-only probes must not perturb recovery state, even on failure.
+            let rc_probe = copy_d.atomic_modeset_commit(1u32, 1u32, 0u32, 0u32, 0u32, true, false, 0u64, mut ladder)
+            assert rc_probe < 0i32
+            assert ladder.state == .Healthy
+            assert ladder.consecutive_failures == 0u32
+
+            let rc1 = copy_d.atomic_modeset_commit(1u32, 1u32, 0u32, 0u32, 0u32, false, false, 0u64, mut ladder)
+            assert rc1 < 0i32
+            assert ladder.state == .PageFlipRetry
+            assert ladder.consecutive_failures == 1u32
+
+            let rc2 = d.present_fb_with_recovery(1u32, 1u32, 0u32, 42u32, mut ladder)
+            assert rc2 < 0i32
+            assert ladder.consecutive_failures == 2u32
+
+            // Query-only present (fb_id == 0) must not perturb recovery state.
+            let _ = d.present_fb_with_recovery(1u32, 1u32, 0u32, 0u32, mut ladder)
+            assert ladder.consecutive_failures == 2u32
+
+            let rc3 = d.try_page_flip_ex_with_recovery(1u32, 42u32, false, mut ladder)
+            assert rc3 < 0i32
+            assert ladder.consecutive_failures == 3u32
+            assert ladder.state == .ModesetReconfigure
+        }
+    }
+
+    assert ladder.consecutive_failures == 3u32
+    assert ladder.state == .ModesetReconfigure
+}
+
+test "drm_recovery connector name mapping covers standard DRM types and fallback" {
+    assert vein.backend.drm_connector_name(1u32, 1u32, 100u32) == "VGA-1"
+    assert vein.backend.drm_connector_name(2u32, 1u32, 100u32) == "DVI-I-1"
+    assert vein.backend.drm_connector_name(3u32, 2u32, 100u32) == "DVI-D-2"
+    assert vein.backend.drm_connector_name(4u32, 3u32, 100u32) == "DVI-A-3"
+    assert vein.backend.drm_connector_name(5u32, 1u32, 100u32) == "Composite-1"
+    assert vein.backend.drm_connector_name(6u32, 1u32, 100u32) == "SVIDEO-1"
+    assert vein.backend.drm_connector_name(7u32, 1u32, 100u32) == "LVDS-1"
+    assert vein.backend.drm_connector_name(8u32, 1u32, 100u32) == "Component-1"
+    assert vein.backend.drm_connector_name(9u32, 1u32, 100u32) == "DIN-1"
+    assert vein.backend.drm_connector_name(10u32, 1u32, 100u32) == "DP-1"
+    assert vein.backend.drm_connector_name(10u32, 4u32, 999u32) == "DP-4"
+    assert vein.backend.drm_connector_name(11u32, 1u32, 100u32) == "HDMI-A-1"
+    assert vein.backend.drm_connector_name(12u32, 1u32, 100u32) == "HDMI-B-1"
+    assert vein.backend.drm_connector_name(13u32, 1u32, 100u32) == "TV-1"
+    assert vein.backend.drm_connector_name(14u32, 1u32, 100u32) == "eDP-1"
+    assert vein.backend.drm_connector_name(15u32, 2u32, 100u32) == "Virtual-2"
+    assert vein.backend.drm_connector_name(16u32, 1u32, 100u32) == "DSI-1"
+    assert vein.backend.drm_connector_name(17u32, 1u32, 100u32) == "DPI-1"
+    assert vein.backend.drm_connector_name(18u32, 1u32, 100u32) == "Writeback-1"
+    assert vein.backend.drm_connector_name(19u32, 1u32, 100u32) == "SPI-1"
+    assert vein.backend.drm_connector_name(20u32, 1u32, 100u32) == "USB-1"
+
+    // Unknown / zero types fall back to conn_id (the global DRM object id).
+    assert vein.backend.drm_connector_name(0u32, 5u32, 77u32) == "DRM-77"
+    assert vein.backend.drm_connector_name(21u32, 5u32, 1234u32) == "DRM-1234"
+}

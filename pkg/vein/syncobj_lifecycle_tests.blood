@@ -1,0 +1,237 @@
+namespace vein
+
+priv fn syl_add_surface(
+    mut m: dmabuf.SyncobjManager,
+    sync_obj_id: u64,
+    surf_id: u64,
+    client_id: u64,
+) {
+    m.surfaces.insert(
+        sync_obj_id,
+        dmabuf.SyncobjSurfaceState.new_for_client(sync_obj_id, surf_id, client_id),
+    )
+    m.surface_to_obj.insert(surf_id, sync_obj_id)
+}
+
+priv fn syl_set_both(
+    mut m: dmabuf.SyncobjManager,
+    surf_id: u64,
+    acquire: dmabuf.SyncPoint,
+    release: dmabuf.SyncPoint,
+) {
+    let .Some(sync_obj_id) = m.surface_to_obj.get_cloned(surf_id) else {
+        return
+    }
+    if m.surfaces.get_cloned(sync_obj_id) is .Some(st) {
+        let next = st
+        next.acquire = .Some(acquire)
+        next.release = .Some(release)
+        m.surfaces.insert(sync_obj_id, next)
+    }
+}
+
+priv fn syl_signaled_point(m: dmabuf.SyncobjManager, timeline_id: u64) -> u64 {
+    if m.timelines.get_view(timeline_id) is .Some(tl) {
+        return tl.signaled_point
+    }
+    0u64
+}
+
+test "syncobj SyncPoint.new packs 64-bit point from hi and lo words" {
+    let a = dmabuf.SyncPoint.new(7u64, 0x0000_0001u32, 0x8000_0002u32)
+    assert a.timeline_id == 7u64
+    assert a.point == 0x0000_0001_8000_0002u64
+
+    let b = dmabuf.SyncPoint.new(8u64, 0u32, 5u32)
+    assert b.timeline_id == 8u64
+    assert b.point == 5u64
+
+    let c = dmabuf.SyncPoint.new(9u64, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32)
+    assert c.point == 0xFFFF_FFFF_FFFF_FFFFu64
+
+    let d = dmabuf.SyncPoint.new(10u64, 0x1234_5678u32, 0x0000_0000u32)
+    assert d.point == 0x1234_5678_0000_0000u64
+}
+
+test "syncobj signal_timeline is monotonic and ignores lower points" {
+    let mgr = dmabuf.SyncobjManager.new()
+    mgr.register_external_timeline(100u64, 1u64)
+    assert syl_signaled_point(mgr, 100u64) == 0u64
+
+    mgr.signal_timeline(100u64, 10u64)
+    assert syl_signaled_point(mgr, 100u64) == 10u64
+
+    // Lower point is ignored; equal point keeps the same value.
+    mgr.signal_timeline(100u64, 5u64)
+    assert syl_signaled_point(mgr, 100u64) == 10u64
+    mgr.signal_timeline(100u64, 10u64)
+    assert syl_signaled_point(mgr, 100u64) == 10u64
+
+    // Strictly higher point advances the timeline.
+    mgr.signal_timeline(100u64, 11u64)
+    assert syl_signaled_point(mgr, 100u64) == 11u64
+
+    // Unknown timeline is not created by signaling.
+    mgr.signal_timeline(999u64, 50u64)
+    assert !mgr.timelines.contains(999u64)
+    assert mgr.timelines.len() == 1u64
+}
+
+test "syncobj is_point_signaled is false for unknown timelines and respects boundary" {
+    let mgr = dmabuf.SyncobjManager.new()
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(500u64, 0u32, 0u32))
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(500u64, 0u32, 77u32))
+
+    mgr.register_external_timeline(500u64, 1u64)
+    assert mgr.is_point_signaled(dmabuf.SyncPoint.new(500u64, 0u32, 0u32))
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(500u64, 0u32, 1u32))
+
+    mgr.signal_timeline(500u64, 0x0000_0001_0000_0005u64)
+    assert mgr.is_point_signaled(dmabuf.SyncPoint.new(500u64, 0u32, 5u32))
+    assert mgr.is_point_signaled(dmabuf.SyncPoint.new(500u64, 1u32, 5u32))
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(500u64, 1u32, 6u32))
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(600u64, 0u32, 0u32))
+}
+
+test "syncobj pending points and take_surface_points drain surface state" {
+    let mgr = dmabuf.SyncobjManager.new()
+    let surf: u64 = 10u64
+    let so: u64 = 200u64
+    let tl: u64 = 300u64
+    mgr.register_external_timeline(tl, 1u64)
+    syl_add_surface(mut mgr, so, surf, 1u64)
+    let acq = dmabuf.SyncPoint.new(tl, 0u32, 1u32)
+    let rel = dmabuf.SyncPoint.new(tl, 0u32, 2u32)
+    syl_set_both(mut mgr, surf, acq, rel)
+
+    assert mgr.pending_acquire(surf) == .Some(acq)
+    assert mgr.pending_release(surf) == .Some(rel)
+
+    // Unknown surface has no pending points and drains to (None, None).
+    assert mgr.pending_acquire(999u64).is_none()
+    assert mgr.pending_release(999u64).is_none()
+    let (ua, ur) = mgr.take_surface_points(999u64)
+    assert ua.is_none()
+    assert ur.is_none()
+
+    let (a1, r1) = mgr.take_surface_points(surf)
+    assert a1 == .Some(acq)
+    assert r1 == .Some(rel)
+    assert mgr.pending_acquire(surf).is_none()
+    assert mgr.pending_release(surf).is_none()
+
+    // Second drain returns nothing; surface mapping itself is preserved.
+    let (a2, r2) = mgr.take_surface_points(surf)
+    assert a2.is_none()
+    assert r2.is_none()
+    assert mgr.surface_to_obj.contains(surf)
+    assert mgr.surfaces.contains(so)
+}
+
+test "syncobj register_external_timeline seeds idle fd and zero signaled point" {
+    let mgr = dmabuf.SyncobjManager.new()
+    mgr.register_external_timeline(300u64, 7u64)
+    assert mgr.timelines.len() == 1u64
+    if mgr.timelines.get_view(300u64) is .Some(tl) {
+        assert tl.obj_id == 300u64
+        assert tl.client_id == 7u64
+        assert tl.fd == -1i32
+        assert tl.signaled_point == 0u64
+    } else {
+        assert false
+    }
+    assert mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 0u32))
+    assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 1u32))
+}
+
+test "syncobj remove_surface clears surface mapping and pending points" {
+    let mgr = dmabuf.SyncobjManager.new()
+    let surf: u64 = 11u64
+    let so: u64 = 201u64
+    let tl: u64 = 301u64
+    mgr.register_external_timeline(tl, 1u64)
+    syl_add_surface(mut mgr, so, surf, 1u64)
+    syl_set_both(mut mgr, surf, dmabuf.SyncPoint.new(tl, 0u32, 1u32), dmabuf.SyncPoint.new(tl, 0u32, 2u32))
+
+    mgr.remove_surface(surf)
+    assert !mgr.surface_to_obj.contains(surf)
+    assert !mgr.surfaces.contains(so)
+    assert mgr.pending_acquire(surf).is_none()
+    assert mgr.pending_release(surf).is_none()
+    assert mgr.surface_obj_id(surf) == 0u64
+    assert mgr.validate_commit(surf, true, true).is_none()
+
+    // Timeline survives and unknown surface removal is a no-op.
+    assert mgr.timelines.contains(tl)
+    mgr.remove_surface(999u64)
+    assert mgr.timelines.len() == 1u64
+    assert mgr.surfaces.len() == 0u64
+}
+
+test "syncobj on_client_disconnect isolates timelines and surfaces per client" {
+    provide { VeinSys } {
+        let mgr = dmabuf.SyncobjManager.new()
+        // Client 1 owns timeline 300 and surface sync obj 200 for wl_surface 10.
+        mgr.register_external_timeline(300u64, 1u64)
+        mgr.signal_timeline(300u64, 7u64)
+        syl_add_surface(mut mgr, 200u64, 10u64, 1u64)
+        let c1_acq = dmabuf.SyncPoint.new(300u64, 0u32, 1u32)
+        let c1_rel = dmabuf.SyncPoint.new(300u64, 0u32, 2u32)
+        syl_set_both(mut mgr, 10u64, c1_acq, c1_rel)
+
+        // Client 2 owns timeline 400 and surface sync obj 201 for wl_surface 20.
+        mgr.register_external_timeline(400u64, 2u64)
+        mgr.signal_timeline(400u64, 9u64)
+        syl_add_surface(mut mgr, 201u64, 20u64, 2u64)
+        let c2_acq = dmabuf.SyncPoint.new(400u64, 0u32, 3u32)
+        let c2_rel = dmabuf.SyncPoint.new(400u64, 0u32, 4u32)
+        syl_set_both(mut mgr, 20u64, c2_acq, c2_rel)
+
+        mgr.on_client_disconnect(1u64)
+
+        // Client 1 state is gone.
+        assert !mgr.timelines.contains(300u64)
+        assert !mgr.surfaces.contains(200u64)
+        assert !mgr.surface_to_obj.contains(10u64)
+        assert mgr.pending_acquire(10u64).is_none()
+
+        // Client 2 state and pending points are intact.
+        assert mgr.timelines.contains(400u64)
+        assert mgr.surfaces.contains(201u64)
+        assert mgr.surface_to_obj.contains(20u64)
+        assert syl_signaled_point(mgr, 400u64) == 9u64
+        assert mgr.pending_acquire(20u64) == .Some(c2_acq)
+        assert mgr.pending_release(20u64) == .Some(c2_rel)
+        assert mgr.is_point_signaled(dmabuf.SyncPoint.new(400u64, 0u32, 9u32))
+        assert !mgr.is_point_signaled(dmabuf.SyncPoint.new(300u64, 0u32, 0u32))
+
+        // Disconnecting client 2 clears the remainder.
+        mgr.on_client_disconnect(2u64)
+        assert mgr.timelines.len() == 0u64
+        assert mgr.surfaces.len() == 0u64
+        assert mgr.surface_to_obj.len() == 0u64
+    }
+}
+
+test "syncobj validate_commit allows equal points on distinct timelines" {
+    let mgr = dmabuf.SyncobjManager.new()
+    let surf: u64 = 12u64
+    let so: u64 = 202u64
+    let tl_a: u64 = 302u64
+    let tl_b: u64 = 402u64
+    mgr.register_external_timeline(tl_a, 1u64)
+    mgr.register_external_timeline(tl_b, 1u64)
+    syl_add_surface(mut mgr, so, surf, 1u64)
+
+    // Same numeric point value is legal when acquire and release use different timelines.
+    let acq = dmabuf.SyncPoint.new(tl_a, 0u32, 7u32)
+    let rel = dmabuf.SyncPoint.new(tl_b, 0u32, 7u32)
+    syl_set_both(mut mgr, surf, acq, rel)
+    assert mgr.validate_commit(surf, true, true).is_none()
+
+    // Even acquire > release is legal across distinct timelines.
+    let acq_hi = dmabuf.SyncPoint.new(tl_a, 0u32, 9u32)
+    let rel_lo = dmabuf.SyncPoint.new(tl_b, 0u32, 2u32)
+    syl_set_both(mut mgr, surf, acq_hi, rel_lo)
+    assert mgr.validate_commit(surf, true, true).is_none()
+}

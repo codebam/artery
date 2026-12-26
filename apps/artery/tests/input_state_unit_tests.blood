@@ -1,0 +1,1001 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit and boundary tests for the pure input state modules:
+/// constraints, cursor, gestures, magnify, idle, and input state root.
+namespace artery.tests
+
+test "constraint state activation release clear and deferred refresh transitions" {
+    let c = artery.input.constraints.ConstraintState.new()
+    assert c.active is .None
+    assert c.remembered_confinement.len() == 0u64
+    assert !c.pointer_refresh_pending
+
+    let locked_rect = artery.state.views.Rect { x: 10, y: 20, width: 30, height: 40 }
+    c.activate(101u64, .Locked, locked_rect)
+    assert c.pointer_refresh_pending
+    assert c.remembered_confinement.get_cloned(101u64) == .None
+    if c.active is .Some(ac) {
+        assert ac.surface_id == 101u64
+        assert ac.kind == .Locked
+        assert ac.active
+        assert ac.region_rect == locked_rect
+    }
+
+    // Unrelated surface release leaves the active constraint and pending flag untouched.
+    c.pointer_refresh_pending = false
+    c.release_for_surface(999u64)
+    assert c.active is .Some(_)
+    assert !c.pointer_refresh_pending
+
+    // Matching surface release clears active and schedules a deferred refresh.
+    c.release_for_surface(101u64)
+    assert c.active is .None
+    assert c.pointer_refresh_pending
+
+    // Releasing with no active constraint is a no-op for the pending flag.
+    c.pointer_refresh_pending = false
+    c.release_for_surface(101u64)
+    assert c.active is .None
+    assert !c.pointer_refresh_pending
+
+    // Confined activation is remembered across release.
+    let confined_rect = artery.state.views.Rect { x: 0, y: 0, width: 1, height: 1 }
+    c.activate(202u64, .Confined, confined_rect)
+    assert c.remembered_confinement.get_cloned(202u64) == .Some(confined_rect)
+    assert c.pointer_refresh_pending
+
+    // Activating another constraint overwrites active and arms pending again.
+    c.pointer_refresh_pending = false
+    let third_rect = artery.state.views.Rect { x: 5, y: 6, width: 7, height: 8 }
+    c.activate(303u64, .Locked, third_rect)
+    assert c.pointer_refresh_pending
+    if c.active is .Some(ac) {
+        assert ac.surface_id == 303u64
+        assert ac.kind == .Locked
+        assert ac.region_rect == third_rect
+    }
+    assert c.remembered_confinement.get_cloned(303u64) == .None
+    assert c.remembered_confinement.get_cloned(202u64) == .Some(confined_rect)
+
+    // clear_all clears active and schedules refresh but keeps remembered confinement.
+    c.clear_all()
+    assert c.active is .None
+    assert c.pointer_refresh_pending
+    assert c.remembered_confinement.get_cloned(202u64) == .Some(confined_rect)
+    assert c.remembered_confinement.get_cloned(303u64) == .None
+
+    // clear_all is idempotent for state and always re-arms pending.
+    c.pointer_refresh_pending = false
+    c.clear_all()
+    assert c.active is .None
+    assert c.pointer_refresh_pending
+}
+
+test "constraint clamp_pointer covers 1x1 negative-origin empty inactive and locked rects" {
+    let c = artery.input.constraints.ConstraintState.new()
+    let box = artery.state.views.Rect { x: 100, y: 200, width: 800, height: 600 }
+
+    // No active constraint passes coordinates through unchanged.
+    let (px, py) = c.clamp_pointer(50.0, 1000.0)
+    assert px == 50.0 && py == 1000.0
+
+    c.activate(1u64, .Confined, box)
+    let (ix, iy) = c.clamp_pointer(150.0, 250.0)
+    assert ix == 150.0 && iy == 250.0
+    let (in_x, in_y) = c.clamp_pointer(899.0, 799.0)
+    assert in_x == 899.0 && in_y == 799.0
+    let (lo_x, lo_y) = c.clamp_pointer(99.9, 199.9)
+    assert lo_x == 100.0 && lo_y == 200.0
+    let (hi_x, hi_y) = c.clamp_pointer(900.0, 800.0)
+    assert hi_x == 899.0 && hi_y == 799.0
+
+    // 1x1 rect clamps every coordinate onto its single pixel.
+    let one = artery.state.views.Rect { x: 10, y: 20, width: 1, height: 1 }
+    c.activate(2u64, .Confined, one)
+    let (o1x, o1y) = c.clamp_pointer(99.0, -99.0)
+    assert o1x == 10.0 && o1y == 20.0
+    let (o2x, o2y) = c.clamp_pointer(10.0, 20.0)
+    assert o2x == 10.0 && o2y == 20.0
+
+    // Negative-origin rect clamps both below-min and above-max boundaries.
+    let neg = artery.state.views.Rect { x: -100, y: -50, width: 200, height: 100 }
+    c.activate(3u64, .Confined, neg)
+    let (n1x, n1y) = c.clamp_pointer(-200.0, -200.0)
+    assert n1x == -100.0 && n1y == -50.0
+    let (n2x, n2y) = c.clamp_pointer(200.0, 200.0)
+    assert n2x == 99.0 && n2y == 49.0
+    let (n3x, n3y) = c.clamp_pointer(-100.0, 49.0)
+    assert n3x == -100.0 && n3y == 49.0
+
+    // activate() ignores empty rects (zero or negative dimension) rather than
+    // replacing the current constraint or leaking a remembered entry.
+    c.pointer_refresh_pending = false
+    c.activate(4u64, .Confined, artery.state.views.Rect { x: 0, y: 0, width: 0, height: 100 })
+    assert !c.pointer_refresh_pending
+    assert c.remembered_confinement.get_cloned(4u64) == .None
+    if c.active is .Some(ac) {
+        assert ac.surface_id == 3u64
+    } else {
+        assert false
+    }
+
+    // Even if an empty region_rect is present on ActiveConstraint, clamp_pointer
+    // passes coordinates through unchanged.
+    c.active = .Some(artery.input.constraints.ActiveConstraint {
+        surface_id: 4u64,
+        kind: .Confined,
+        region_rect: artery.state.views.Rect { x: 0, y: 0, width: 0, height: 100 },
+        active: true,
+    })
+    let (e1x, e1y) = c.clamp_pointer(123.5, 456.5)
+    assert e1x == 123.5 && e1y == 456.5
+    c.active = .Some(artery.input.constraints.ActiveConstraint {
+        surface_id: 5u64,
+        kind: .Confined,
+        region_rect: artery.state.views.Rect { x: 0, y: 0, width: 10, height: -5 },
+        active: true,
+    })
+    let (e2x, e2y) = c.clamp_pointer(321.5, -654.5)
+    assert e2x == 321.5 && e2y == -654.5
+
+    // Non-finite coordinates snap to the confinement box center so NaN/Inf
+    // cannot bypass confinement.
+    c.activate(8u64, .Confined, box)
+    let (nan_x, inf_y) = c.clamp_pointer(std.f64.NAN, std.f64.INFINITY)
+    assert nan_x == 499.5 && inf_y == 499.5
+
+    // Inactive constraint entries also pass coordinates through unchanged.
+    c.active = .Some(artery.input.constraints.ActiveConstraint {
+        surface_id: 6u64,
+        kind: .Confined,
+        region_rect: box,
+        active: false,
+    })
+    let (a_x, a_y) = c.clamp_pointer(0.0, 1000.0)
+    assert a_x == 0.0 && a_y == 1000.0
+
+    // Locked constraints are not remembered for confinement but clamp_pointer still
+    // clamps them while active (the module does not branch on kind here).
+    c.activate(7u64, .Locked, box)
+    assert c.remembered_confinement.get_cloned(7u64) == .None
+    let (l_x, l_y) = c.clamp_pointer(0.0, 1000.0)
+    assert l_x == 100.0 && l_y == 799.0
+}
+
+test "cursor defaults pointer activity wake and idle-hide boundaries" {
+    let cur = artery.input.cursor.CursorState.new()
+    assert cur.theme == "default"
+    assert cur.size == 24u32
+    assert cur.hide_after_ms == 0u64
+    assert cur.last_pointer_ms == 0u64
+    assert !cur.idle_hidden
+    assert cur.status is .Default
+    assert cur.tablet_status is .None
+    assert cur.hotspot_x == 0i32 && cur.hotspot_y == 0i32
+
+    // hide_after_ms == 0 clears stale idle_hidden and never reports a transition.
+    cur.idle_hidden = true
+    assert !cur.tick_idle_hide(1000u64)
+    assert !cur.idle_hidden
+
+    cur.hide_after_ms = 1000u64
+    assert !cur.note_pointer_activity(100u64)
+    assert cur.last_pointer_ms == 100u64
+
+    // Backwards timestamps never hide the cursor.
+    assert !cur.tick_idle_hide(50u64)
+    assert !cur.idle_hidden
+
+    // Exact hide boundary hides once, then remains false on further ticks.
+    assert !cur.tick_idle_hide(1099u64)
+    assert cur.tick_idle_hide(1100u64)
+    assert cur.idle_hidden
+    assert !cur.tick_idle_hide(1300u64)
+
+    // An explicit note_pointer_activity(0) on a fresh cursor starts the idle
+    // window at t=0 rather than being treated as an uninitialized sentinel.
+    let cur_t0 = artery.input.cursor.CursorState.new()
+    cur_t0.hide_after_ms = 1000u64
+    assert !cur_t0.note_pointer_activity(0u64)
+    assert cur_t0.last_pointer_ms == 0u64
+    assert !cur_t0.tick_idle_hide(999u64)
+    assert cur_t0.tick_idle_hide(1000u64)
+    assert cur_t0.last_pointer_ms == 0u64
+    assert cur_t0.idle_hidden
+
+    // Waking a hidden cursor reports true and clears idle_hidden; while visible
+    // note_pointer_activity reports false.
+    assert cur.note_pointer_activity(10500u64)
+    assert cur.last_pointer_ms == 10500u64
+    assert !cur.idle_hidden
+    assert !cur.note_pointer_activity(10600u64)
+
+    // Backwards timestamps (including 0 after prior activity) do not regress last_pointer_ms.
+    assert !cur.note_pointer_activity(0u64)
+    assert !cur.note_pointer_activity(10500u64)
+    assert cur.last_pointer_ms == 10600u64
+}
+
+test "cursor render_rect status precedence hotspot clamping Hidden and tablet status" {
+    let cur = artery.input.cursor.CursorState.new()
+    cur.hotspot_x = 5i32
+    cur.hotspot_y = 7i32
+    assert cur.render_rect(100.0, 100.0) == artery.state.views.Rect {
+        x: 95, y: 93, width: 24, height: 24,
+    }
+
+    // size == 0 falls back to 24.
+    cur.size = 0u32
+    assert cur.render_rect(100.0, 100.0) == artery.state.views.Rect {
+        x: 95, y: 93, width: 24, height: 24,
+    }
+
+    // CursorStatus.Surface hotspots take precedence over default hotspot fields.
+    cur.size = 32u32
+    cur.status = .Surface { surface_id: 9u64, hotspot_x: 10i32, hotspot_y: 20i32 }
+    assert cur.render_rect(200.0, 300.0) == artery.state.views.Rect {
+        x: 190, y: 280, width: 32, height: 32,
+    }
+
+    // Named status falls back to default hotspot fields; Hidden returns a zero-sized rect.
+    cur.status = .Named("pointer")
+    assert cur.render_rect(200.0, 300.0) == artery.state.views.Rect {
+        x: 195, y: 293, width: 32, height: 32,
+    }
+    cur.status = .Hidden
+    assert cur.render_rect(200.0, 300.0) == artery.state.views.Rect {
+        x: 195, y: 293, width: 0, height: 0,
+    }
+
+    // i32::MIN hotspot clamps to i32::MAX instead of overflowing.
+    let min_i32: i32 = -2_147_483_648
+    let max_i32: i32 = 2_147_483_647
+    cur.size = 24u32
+    cur.status = .Surface { surface_id: 1u64, hotspot_x: min_i32, hotspot_y: min_i32 }
+    let clamped_hi = cur.render_rect(100.0, 100.0)
+    assert clamped_hi.x == max_i32 && clamped_hi.y == max_i32
+    assert clamped_hi.width == 24 && clamped_hi.height == 24
+
+    // i32::MAX hotspot with negative pointer clamps to i32::MIN.
+    cur.status = .Surface { surface_id: 2u64, hotspot_x: max_i32, hotspot_y: max_i32 }
+    let clamped_lo = cur.render_rect(-100.0, -100.0)
+    assert clamped_lo.x == min_i32 && clamped_lo.y == min_i32
+
+    // tablet_status overrides `status` for hotspot and visibility when .Some(...).
+    let cur2 = artery.input.cursor.CursorState.new()
+    assert cur2.tablet_status is .None
+    cur2.tablet_status = .Some(.Surface {
+        surface_id: 77u64, hotspot_x: 7i32, hotspot_y: 8i32,
+    })
+    assert cur2.tablet_status is .Some(_)
+    if cur2.tablet_status is .Some(ts) {
+        let thx = match ts {
+            .Surface { hotspot_x, .. } => hotspot_x
+            _ => 0
+        }
+        assert thx == 7
+    }
+    assert cur2.render_rect(100.0, 100.0) == artery.state.views.Rect {
+        x: 93, y: 92, width: 24, height: 24,
+    }
+    cur2.status = .Surface { surface_id: 78u64, hotspot_x: 1i32, hotspot_y: 2i32 }
+    assert cur2.render_rect(100.0, 100.0) == artery.state.views.Rect {
+        x: 93, y: 92, width: 24, height: 24,
+    }
+    cur2.tablet_status = .Some(.Hidden)
+    assert cur2.render_rect(100.0, 100.0) == artery.state.views.Rect {
+        x: 100, y: 100, width: 0, height: 0,
+    }
+}
+
+test "gesture tracker recognizes all four swipe directions with finger matching" {
+    let tracker = artery.input.gestures.GestureTracker.new()
+    assert tracker.active_fingers == 0u32
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+    assert tracker.threshold == 80.0
+    assert tracker.bindings.is_empty()
+
+    let binds: Vec<artery.input.gestures.GestureBinding> = [
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Left, action_command: "ws.prev" },
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Right, action_command: "ws.next" },
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Up, action_command: "ws.up" },
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Down, action_command: "ws.down" },
+        artery.input.gestures.GestureBinding { fingers: 4u32, direction: .Left, action_command: "four.left" },
+    ]
+    tracker.bindings = move binds
+
+    tracker.begin(3u32)
+    tracker.update(-100.0, 0.0)
+    assert tracker.end(false) == .Some("ws.prev")
+
+    tracker.begin(3u32)
+    tracker.update(100.0, 0.0)
+    assert tracker.end(false) == .Some("ws.next")
+
+    tracker.begin(3u32)
+    tracker.update(0.0, -100.0)
+    assert tracker.end(false) == .Some("ws.up")
+
+    tracker.begin(3u32)
+    tracker.update(0.0, 100.0)
+    assert tracker.end(false) == .Some("ws.down")
+
+    // Finger counts must match exactly and cannot borrow another binding.
+    tracker.begin(2u32)
+    tracker.update(100.0, 0.0)
+    assert tracker.end(false) == .None
+
+    tracker.begin(4u32)
+    tracker.update(-100.0, 0.0)
+    assert tracker.end(false) == .Some("four.left")
+
+    tracker.begin(4u32)
+    tracker.update(100.0, 0.0)
+    assert tracker.end(false) == .None
+
+    tracker.begin(5u32)
+    tracker.update(100.0, 0.0)
+    assert tracker.end(false) == .None
+}
+
+test "gesture tracker suppresses sub-threshold and handles cancellation inactive and overlapping begins" {
+    let binds: Vec<artery.input.gestures.GestureBinding> = [
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Left, action_command: "left" },
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Right, action_command: "right" },
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Up, action_command: "up" },
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Down, action_command: "down" },
+        artery.input.gestures.GestureBinding { fingers: 4u32, direction: .Left, action_command: "four.left" },
+    ]
+    let tracker = artery.input.gestures.GestureTracker.new()
+    tracker.bindings = move binds
+
+    // Sub-threshold movement on either or both axes is suppressed.
+    tracker.begin(3u32)
+    tracker.update(79.9, 0.0)
+    assert tracker.end(false) == .None
+
+    tracker.begin(3u32)
+    tracker.update(0.0, -79.9)
+    assert tracker.end(false) == .None
+
+    tracker.begin(3u32)
+    tracker.update(79.9, 79.9)
+    assert tracker.end(false) == .None
+
+    // Exact threshold passes (suppression uses strict `<`).
+    tracker.begin(3u32)
+    tracker.update(80.0, 0.0)
+    assert tracker.end(false) == .Some("right")
+
+    tracker.begin(3u32)
+    tracker.update(0.0, 80.0)
+    assert tracker.end(false) == .Some("down")
+
+    // Diagonal ax == ay ties break toward horizontal axis.
+    tracker.begin(3u32)
+    tracker.update(100.0, 100.0)
+    assert tracker.end(false) == .Some("right")
+
+    tracker.begin(3u32)
+    tracker.update(-100.0, 100.0)
+    assert tracker.end(false) == .Some("left")
+
+    tracker.begin(3u32)
+    tracker.update(100.0, -100.0)
+    assert tracker.end(false) == .Some("right")
+
+    // Cancelled gesture resets all accumulators and returns None.
+    tracker.begin(3u32)
+    tracker.update(500.0, 500.0)
+    assert tracker.end(true) == .None
+    assert tracker.active_fingers == 0u32
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+
+    // update while inactive is a no-op; end with fingers == 0 is None and
+    // leaves the accumulators cleared.
+    tracker.begin(0u32)
+    tracker.update(100.0, 100.0)
+    assert tracker.active_fingers == 0u32
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+    assert tracker.end(false) == .None
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+
+    let fresh = artery.input.gestures.GestureTracker.new()
+    fresh.update(100.0, 0.0)
+    assert fresh.active_fingers == 0u32
+    assert fresh.accum_dx == 0.0 && fresh.accum_dy == 0.0
+    assert fresh.end(false) == .None
+
+    // update after end also sees active_fingers == 0 and is ignored.
+    tracker.begin(3u32)
+    tracker.update(100.0, 0.0)
+    assert tracker.end(false) == .Some("right")
+    tracker.update(100.0, 0.0)
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+
+    // Overlapping begin restarts the gesture and discards prior accumulation.
+    tracker.begin(3u32)
+    tracker.update(50.0, 50.0)
+    tracker.begin(4u32)
+    assert tracker.active_fingers == 4u32
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+    tracker.update(-100.0, 0.0)
+    assert tracker.end(false) == .Some("four.left")
+}
+
+test "gesture tracker threshold zero-negative and non-finite deltas" {
+    let binds: Vec<artery.input.gestures.GestureBinding> = [
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Left, action_command: "left" },
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Right, action_command: "right" },
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Up, action_command: "up" },
+        artery.input.gestures.GestureBinding { fingers: 3u32, direction: .Down, action_command: "down" },
+    ]
+    let tracker = artery.input.gestures.GestureTracker.new()
+    tracker.bindings = move binds
+
+    // Non-positive thresholds are never valid suppression floors; end rejects
+    // them even when the accumulated delta would otherwise map to a direction.
+    tracker.threshold = 0.0
+    tracker.begin(3u32)
+    tracker.update(0.0, 0.0)
+    assert tracker.end(false) == .None
+
+    tracker.begin(3u32)
+    tracker.update(-0.001, 0.0)
+    assert tracker.end(false) == .None
+
+    tracker.threshold = -5.0
+    tracker.begin(3u32)
+    tracker.update(0.0, 0.0)
+    assert tracker.end(false) == .None
+
+    tracker.begin(3u32)
+    tracker.update(0.0, -0.001)
+    assert tracker.end(false) == .None
+
+    // Non-finite thresholds are rejected as well.
+    let nan = std.f64.NAN
+    let inf = std.f64.INFINITY
+    let ninf = std.f64.NEG_INFINITY
+
+    tracker.threshold = nan
+    tracker.begin(3u32)
+    tracker.update(100.0, 0.0)
+    assert tracker.end(false) == .None
+
+    tracker.threshold = inf
+    tracker.begin(3u32)
+    tracker.update(100.0, 0.0)
+    assert tracker.end(false) == .None
+
+    tracker.threshold = ninf
+    tracker.begin(3u32)
+    tracker.update(100.0, 0.0)
+    assert tracker.end(false) == .None
+
+    // Non-finite deltas are ignored by update so accumulators stay untouched,
+    // and end returns .None.
+    tracker.threshold = 80.0
+    tracker.begin(3u32)
+    tracker.update(nan, 0.0)
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+    assert tracker.end(false) == .None
+
+    tracker.begin(3u32)
+    tracker.update(0.0, nan)
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+    assert tracker.end(false) == .None
+
+    tracker.begin(3u32)
+    tracker.update(nan, nan)
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+    assert tracker.end(false) == .None
+
+    tracker.begin(3u32)
+    tracker.update(inf, 0.0)
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+    assert tracker.end(false) == .None
+
+    tracker.begin(3u32)
+    tracker.update(ninf, 0.0)
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+    assert tracker.end(false) == .None
+
+    tracker.begin(3u32)
+    tracker.update(0.0, inf)
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+    assert tracker.end(false) == .None
+
+    tracker.begin(3u32)
+    tracker.update(0.0, ninf)
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+    assert tracker.end(false) == .None
+
+    tracker.begin(3u32)
+    tracker.update(inf, inf)
+    assert tracker.accum_dx == 0.0 && tracker.accum_dy == 0.0
+    assert tracker.end(false) == .None
+
+    // A finite update mixed with a non-finite one keeps only the finite delta.
+    tracker.begin(3u32)
+    tracker.update(100.0, 0.0)
+    tracker.update(nan, inf)
+    assert tracker.accum_dx == 100.0 && tracker.accum_dy == 0.0
+    assert tracker.end(false) == .Some("right")
+
+    // Zero accumulated delta is rejected even with a positive threshold.
+    tracker.begin(3u32)
+    tracker.update(0.0, 0.0)
+    assert tracker.end(false) == .None
+}
+
+test "magnify state step constants clamping and Reset center behavior" {
+    let m = artery.input.magnify.MagnifyState.new()
+    assert m.zoom == 1.0
+    assert m.center_x == 0.0 && m.center_y == 0.0
+    assert !m.is_active()
+    assert artery.input.magnify.MIN_ZOOM == 1.0
+    assert artery.input.magnify.MAX_ZOOM == 8.0
+    assert artery.input.magnify.ZOOM_STEP == 0.25
+
+    m.apply_step(.In, 120.0, 240.0)
+    assert m.zoom == 1.25
+    assert m.center_x == 120.0 && m.center_y == 240.0
+    assert m.is_active()
+
+    m.apply_step(.Out, 10.0, 20.0)
+    assert m.zoom == 1.0
+    assert m.center_x == 10.0 && m.center_y == 20.0
+    assert !m.is_active()
+
+    // Out clamps at MIN_ZOOM but still records the pointer center.
+    m.apply_step(.Out, 30.0, 40.0)
+    assert m.zoom == 1.0
+    assert m.center_x == 30.0 && m.center_y == 40.0
+
+    // Reset restores zoom and center to their defaults.
+    m.apply_step(.Reset, 0.0, 0.0)
+    assert m.zoom == 1.0
+    assert m.center_x == 0.0 && m.center_y == 0.0
+    assert !m.is_active()
+
+    // In clamps at MAX_ZOOM.
+    let hi = artery.input.magnify.MagnifyState.new()
+    hi.zoom = 7.75
+    hi.apply_step(.In, 5.0, 6.0)
+    assert hi.zoom == 8.0
+    assert hi.center_x == 5.0 && hi.center_y == 6.0
+    hi.apply_step(.In, 7.0, 8.0)
+    assert hi.zoom == 8.0
+    assert hi.center_x == 7.0 && hi.center_y == 8.0
+
+    // is_active uses a strict > 1.001 boundary.
+    let b = artery.input.magnify.MagnifyState.new()
+    b.zoom = 1.001
+    assert !b.is_active()
+    b.zoom = 1.0009999
+    assert !b.is_active()
+    b.zoom = 1.0010001
+    assert b.is_active()
+}
+
+test "magnify state delta clamping and non-finite deltas and pointer coordinates" {
+    let m = artery.input.magnify.MagnifyState.new()
+    m.apply_delta(0.5, 11.0, 22.0)
+    assert m.zoom == 1.5
+    assert m.center_x == 11.0 && m.center_y == 22.0
+
+    m.apply_delta(-10.0, -1.0, -2.0)
+    assert m.zoom == 1.0
+    assert m.center_x == -1.0 && m.center_y == -2.0
+
+    m.apply_delta(100.0, 3.0, 4.0)
+    assert m.zoom == 8.0
+    assert m.center_x == 3.0 && m.center_y == 4.0
+
+    m.apply_delta(0.0, 5.0, 6.0)
+    assert m.zoom == 8.0
+    assert m.center_x == 5.0 && m.center_y == 6.0
+
+    // NaN delta is ignored; zoom, centers, and activity are left untouched.
+    m.apply_delta(std.f64.NAN, 7.0, 8.0)
+    assert m.zoom == 8.0
+    assert m.center_x == 5.0 && m.center_y == 6.0
+    assert m.is_active()
+
+    // Infinite deltas are ignored as well and never poison zoom or centers.
+    m.apply_delta(std.f64.INFINITY, 9.0, 10.0)
+    assert m.zoom == 8.0
+    assert m.center_x == 5.0 && m.center_y == 6.0
+
+    m.apply_delta(std.f64.NEG_INFINITY, 9.0, 10.0)
+    assert m.zoom == 8.0
+    assert m.center_x == 5.0 && m.center_y == 6.0
+
+    let mi = artery.input.magnify.MagnifyState.new()
+    mi.zoom = 2.0
+    mi.apply_delta(std.f64.INFINITY, 11.0, 12.0)
+    assert mi.zoom == 2.0
+    assert mi.center_x == 0.0 && mi.center_y == 0.0
+
+    mi.apply_delta(std.f64.NEG_INFINITY, 13.0, 14.0)
+    assert mi.zoom == 2.0
+    assert mi.center_x == 0.0 && mi.center_y == 0.0
+
+    // Non-finite pointer coordinates do not overwrite the stored center, while
+    // zoom clamping still applies to finite deltas and steps.
+    let p = artery.input.magnify.MagnifyState.new()
+    p.apply_step(.In, std.f64.NAN, 50.0)
+    assert p.zoom == 1.25
+    assert p.center_x == 0.0 && p.center_y == 0.0
+
+    p.apply_step(.In, 10.0, std.f64.INFINITY)
+    assert p.zoom == 1.5
+    assert p.center_x == 0.0 && p.center_y == 0.0
+
+    p.apply_step(.In, 10.0, 20.0)
+    assert p.zoom == 1.75
+    assert p.center_x == 10.0 && p.center_y == 20.0
+
+    p.apply_step(.Out, std.f64.NEG_INFINITY, 30.0)
+    assert p.zoom == 1.5
+    assert p.center_x == 10.0 && p.center_y == 20.0
+
+    p.apply_delta(0.25, 25.0, std.f64.INFINITY)
+    assert p.zoom == 1.75
+    assert p.center_x == 10.0 && p.center_y == 20.0
+
+    p.apply_delta(0.25, std.f64.NAN, 30.0)
+    assert p.zoom == 2.0
+    assert p.center_x == 10.0 && p.center_y == 20.0
+}
+
+test "idle dim_level linear ramp fallback bounds and NaN" {
+    let fresh = artery.input.idle.IdleState.new()
+    assert fresh.blank_after_ms == 0u64
+    assert fresh.lock_after_ms == 0u64
+    assert fresh.dim_after_ms == 0u64
+    assert fresh.dim_floor == 0.0
+    assert fresh.current_dim == 1.0
+    assert fresh.last_activity_ms == 0u64
+    assert !fresh.blanked_for_idle && !fresh.locked_for_idle
+    assert !fresh.inhibited && fresh.inhibitors.is_empty()
+    assert fresh.dim_level(1_000_000u64) == 1.0
+
+    let idle = artery.input.idle.IdleState.new()
+    idle.dim_after_ms = 90_000u64
+    idle.dim_floor = 0.2
+    idle.blank_after_ms = 120_000u64
+    idle.notify_activity(10_000u64)
+
+    // Exactly at dim_after_ms still full brightness.
+    assert idle.dim_level(100_000u64) == 1.0
+    let early = idle.dim_level(100_001u64)
+    assert early < 1.0 && early > 0.99
+    let mid = idle.dim_level(115_000u64)
+    assert mid > 0.59 && mid < 0.61
+    assert idle.dim_level(130_000u64) == 0.2
+    assert idle.dim_level(200_000u64) == 0.2
+
+    // blank_after_ms == 0 falls back to dim_after_ms + 60s.
+    let fb = artery.input.idle.IdleState.new()
+    fb.dim_after_ms = 10_000u64
+    fb.dim_floor = 0.0
+    fb.blank_after_ms = 0u64
+    fb.notify_activity(1_000u64)
+    assert fb.dim_level(11_000u64) == 1.0
+    assert fb.dim_level(41_000u64) == 0.5
+    assert fb.dim_level(71_000u64) == 0.0
+
+    // blank_after_ms <= dim_after_ms also falls back to dim_after_ms + 60s.
+    let eq = artery.input.idle.IdleState.new()
+    eq.dim_after_ms = 10_000u64
+    eq.blank_after_ms = 10_000u64
+    eq.dim_floor = 0.0
+    eq.notify_activity(1_000u64)
+    assert eq.dim_level(41_000u64) == 0.5
+    assert eq.dim_level(71_000u64) == 0.0
+
+    // dim_floor below 0 clamps to 0; above 1 clamps to 1.
+    let lo = artery.input.idle.IdleState.new()
+    lo.dim_after_ms = 1_000u64
+    lo.blank_after_ms = 2_000u64
+    lo.dim_floor = -0.5
+    lo.notify_activity(100u64)
+    assert lo.dim_level(1_600u64) == 0.5
+    assert lo.dim_level(2_100u64) == 0.0
+
+    let hi = artery.input.idle.IdleState.new()
+    hi.dim_after_ms = 1_000u64
+    hi.blank_after_ms = 2_000u64
+    hi.dim_floor = 1.5
+    hi.notify_activity(100u64)
+    assert hi.dim_level(1_600u64) == 1.0
+    assert hi.dim_level(2_100u64) == 1.0
+
+    // NaN dim_floor is sanitized to 0.0 so an invalid floor cannot poison current_dim.
+    let nanf = artery.input.idle.IdleState.new()
+    nanf.dim_after_ms = 1_000u64
+    nanf.blank_after_ms = 2_000u64
+    nanf.dim_floor = std.f64.NAN
+    nanf.notify_activity(100u64)
+    assert nanf.dim_level(1_600u64) == 0.5
+    assert nanf.dim_level(2_100u64) == 0.0
+
+    // Inhibited dim_level returns 1.0 until the last inhibitor is removed.
+    idle.add_inhibitor(77u64)
+    assert idle.dim_level(200_000u64) == 1.0
+    idle.remove_inhibitor(77u64)
+    assert idle.dim_level(200_000u64) == 0.2
+
+    // Uninitialized activity and dim_after_ms == 0 are "no dim" paths; a notify_activity(0)
+    // timestamp of 0 is a valid anchor tracked by activity_initialized.
+    let z = artery.input.idle.IdleState.new()
+    z.dim_after_ms = 100u64
+    z.blank_after_ms = 200u64
+    z.dim_floor = 0.0
+    assert !z.activity_initialized
+    assert z.dim_level(1_000_000u64) == 1.0
+    z.notify_activity(0u64)
+    assert z.last_activity_ms == 0u64
+    assert z.activity_initialized
+    assert z.dim_level(1_000_000u64) == 0.0
+    z.dim_after_ms = 0u64
+    assert z.dim_level(1_000_000u64) == 1.0
+}
+
+test "idle inhibitors lock blank transitions and activity reset" {
+    let idle = artery.input.idle.IdleState.new()
+    assert idle.inhibitors.is_empty() && !idle.inhibited
+
+    // Dedup and id 0 handling.
+    idle.add_inhibitor(10u64)
+    assert idle.inhibitors.len() == 1u64 && idle.inhibitors.contains(10u64)
+    assert idle.inhibited
+    idle.add_inhibitor(10u64)
+    assert idle.inhibitors.len() == 1u64
+    idle.add_inhibitor(20u64)
+    idle.add_inhibitor(0u64)
+    assert idle.inhibitors.len() == 3u64
+    assert idle.inhibitors.contains(20u64) && idle.inhibitors.contains(0u64)
+
+    // Removing an unknown id leaves the set intact.
+    idle.remove_inhibitor(999u64)
+    assert idle.inhibitors.len() == 3u64 && idle.inhibited
+
+    idle.remove_inhibitor(10u64)
+    assert idle.inhibitors.len() == 2u64
+    assert !idle.inhibitors.contains(10u64)
+    assert idle.inhibitors.contains(20u64)
+    assert idle.inhibited
+
+    idle.remove_inhibitor(20u64)
+    idle.remove_inhibitor(0u64)
+    assert idle.inhibitors.is_empty()
+    assert !idle.inhibited
+
+    // Blank then Lock transitions, each firing exactly once.
+    let s = artery.input.idle.IdleState.new()
+    s.blank_after_ms = 5_000u64
+    s.lock_after_ms = 10_000u64
+    assert s.tick(1_000u64) == .None
+    assert s.last_activity_ms == 1_000u64
+    assert s.tick(5_999u64) == .None
+    assert s.tick(6_000u64) == .Blank
+    assert s.blanked_for_idle && !s.locked_for_idle
+    assert s.tick(7_000u64) == .None
+    assert s.tick(11_000u64) == .Lock
+    assert s.locked_for_idle
+    assert s.tick(12_000u64) == .None
+
+    // When lock deadline <= blank deadline and both cross together, Blank fires
+    // first so .Blank is never skipped ahead of .Lock, then Lock on the next tick.
+    let both = artery.input.idle.IdleState.new()
+    both.blank_after_ms = 1_000u64
+    both.lock_after_ms = 1_000u64
+    assert both.tick(1_000u64) == .None
+    assert both.tick(2_000u64) == .Blank
+    assert !both.locked_for_idle && both.blanked_for_idle
+    assert both.tick(2_001u64) == .Lock
+    assert both.blanked_for_idle && both.locked_for_idle
+    assert both.tick(2_002u64) == .None
+
+    // notify_activity clears blank/lock and restores dim before timers re-arm.
+    s.notify_activity(20_000u64)
+    assert s.last_activity_ms == 20_000u64
+    assert !s.blanked_for_idle && !s.locked_for_idle
+    assert s.current_dim == 1.0
+    assert s.tick(24_999u64) == .None
+    assert s.tick(25_000u64) == .Blank
+    assert s.tick(30_000u64) == .Lock
+
+    // Inhibited tick keeps full dim, suppresses lock/blank, and refreshes the
+    // activity anchor so releasing the inhibitor does not count the inhibited
+    // interval as idle time.
+    let inh = artery.input.idle.IdleState.new()
+    inh.blank_after_ms = 100u64
+    inh.lock_after_ms = 200u64
+    inh.notify_activity(1_000u64)
+    inh.add_inhibitor(1u64)
+    inh.current_dim = 0.5
+    assert inh.tick(50_000u64) == .None
+    assert inh.current_dim == 1.0
+    assert inh.last_activity_ms == 50_000u64
+    assert !inh.blanked_for_idle && !inh.locked_for_idle
+    inh.remove_inhibitor(1u64)
+    assert inh.tick(50_099u64) == .None
+    assert inh.tick(50_100u64) == .Blank
+    assert inh.tick(50_200u64) == .Lock
+
+    // Zero thresholds never fire.
+    let zt = artery.input.idle.IdleState.new()
+    assert zt.tick(1_000u64) == .None
+    assert zt.tick(1_000_000u64) == .None
+    assert !zt.blanked_for_idle && !zt.locked_for_idle
+
+    // tick updates current_dim from dim_level each call.
+    let d = artery.input.idle.IdleState.new()
+    d.dim_after_ms = 1_000u64
+    d.blank_after_ms = 2_000u64
+    d.dim_floor = 0.0
+    d.notify_activity(1_000u64)
+    assert d.tick(1_500u64) == .None
+    assert d.current_dim == 1.0
+    assert d.tick(2_500u64) == .None
+    assert d.current_dim > 0.49 && d.current_dim < 0.51
+    assert d.tick(3_000u64) == .Blank
+    assert d.current_dim == 0.0
+}
+
+test "idle extreme u64 timestamps and clock rollbacks" {
+    let max = std.u64.MAX
+    let idle = artery.input.idle.IdleState.new()
+    idle.dim_after_ms = 1_000u64
+    idle.blank_after_ms = 2_000u64
+    idle.lock_after_ms = 3_000u64
+    idle.dim_floor = 0.0
+    idle.notify_activity(1u64)
+
+    // Max timestamp saturates the elapsed calculation without overflow.
+    assert idle.dim_level(max) == 0.0
+    assert idle.tick(max) == .Lock
+    assert idle.current_dim == 0.0
+    assert idle.locked_for_idle && !idle.blanked_for_idle
+    assert idle.tick(max) == .Blank
+    assert idle.blanked_for_idle
+    assert idle.tick(max) == .None
+
+    // Timestamp equal to u64::MAX with last_activity at max has zero elapsed.
+    let at_max = artery.input.idle.IdleState.new()
+    at_max.blank_after_ms = 100u64
+    at_max.lock_after_ms = 100u64
+    at_max.notify_activity(max)
+    assert at_max.tick(max) == .None
+    assert at_max.last_activity_ms == max
+    assert !at_max.locked_for_idle && !at_max.blanked_for_idle
+
+    // First tick at max initializes last_activity_ms without overflow.
+    let init = artery.input.idle.IdleState.new()
+    init.blank_after_ms = 1u64
+    init.lock_after_ms = 1u64
+    assert init.tick(max) == .None
+    assert init.last_activity_ms == max
+    assert init.tick(max) == .None
+    assert !init.blanked_for_idle && !init.locked_for_idle
+
+    // Clock rollbacks clamp elapsed to 0 and never move last_activity forward.
+    let rb = artery.input.idle.IdleState.new()
+    rb.dim_after_ms = 500u64
+    rb.blank_after_ms = 1_000u64
+    rb.lock_after_ms = 2_000u64
+    rb.dim_floor = 0.0
+    rb.notify_activity(10_000u64)
+    assert rb.dim_level(9_000u64) == 1.0
+    rb.current_dim = 0.25
+    assert rb.tick(9_000u64) == .None
+    assert rb.current_dim == 1.0
+    assert rb.last_activity_ms == 10_000u64
+    assert !rb.locked_for_idle && !rb.blanked_for_idle
+}
+
+test "input state defaults release_grabs move_pointer clamping and idle wake" {
+    let input = artery.input.InputState.new()
+    assert input.keyboard_focus == .None
+    assert input.modifiers == 0u32
+    assert input.active_mode == ""
+    assert input.pointer_x == 0.0 && input.pointer_y == 0.0
+    assert !input.grab_active
+    assert input.bindings.is_empty()
+    assert input.cursor.theme == "default" && input.cursor.size == 24u32
+    assert input.magnify.zoom == 1.0 && !input.magnify.is_active()
+    assert input.idle.dim_after_ms == 0u64
+    assert !input.idle.inhibited && input.idle.inhibitors.is_empty()
+    assert input.constraints.active is .None
+    assert !input.constraints.pointer_refresh_pending
+    assert input.gestures.active_fingers == 0u32
+    assert input.gestures.bindings.is_empty()
+    assert input.anr.enabled && input.anr.pending.len() == 0u64
+
+    // release_grabs clears active grab/constraint, arms refresh, keeps remembered confinement.
+    let rect = artery.state.views.Rect { x: 100, y: 200, width: 800, height: 600 }
+    input.grab_active = true
+    input.constraints.activate(55u64, .Confined, rect)
+    assert input.constraints.pointer_refresh_pending
+    input.release_grabs()
+    assert !input.grab_active
+    assert input.constraints.active is .None
+    assert input.constraints.pointer_refresh_pending
+    assert input.constraints.remembered_confinement.get_cloned(55u64) == .Some(rect)
+
+    // Calling release_grabs again still re-arms pending.
+    input.constraints.pointer_refresh_pending = false
+    input.release_grabs()
+    assert !input.grab_active
+    assert input.constraints.pointer_refresh_pending
+
+    // move_pointer without constraints passes through and wakes idle activity.
+    let input2 = artery.input.InputState.new()
+    input2.idle.blank_after_ms = 1_000u64
+    input2.idle.lock_after_ms = 2_000u64
+    input2.idle.dim_after_ms = 500u64
+    input2.idle.dim_floor = 0.0
+    input2.idle.notify_activity(100u64)
+    assert input2.idle.tick(1_200u64) == .Blank
+    assert input2.idle.blanked_for_idle
+    assert input2.idle.current_dim == 0.0
+    input2.move_pointer(10.5, -20.5, 1_300u64)
+    assert input2.pointer_x == 10.5 && input2.pointer_y == -20.5
+    assert input2.idle.last_activity_ms == 1_300u64
+    assert !input2.idle.blanked_for_idle && !input2.idle.locked_for_idle
+    assert input2.idle.current_dim == 1.0
+
+    // move_pointer clamps to the active confinement box while waking idle.
+    let input3 = artery.input.InputState.new()
+    let box = artery.state.views.Rect { x: 100, y: 200, width: 800, height: 600 }
+    input3.constraints.activate(66u64, .Confined, box)
+    input3.move_pointer(50.0, 1_000.0, 500u64)
+    assert input3.pointer_x == 100.0 && input3.pointer_y == 799.0
+    assert input3.idle.last_activity_ms == 500u64
+    input3.move_pointer(2_000.0, 10.0, 600u64)
+    assert input3.pointer_x == 899.0 && input3.pointer_y == 200.0
+    assert input3.idle.last_activity_ms == 600u64
+
+    // Locked constraints clamp through move_pointer too (actual module behavior).
+    input3.constraints.activate(67u64, .Locked, box)
+    input3.move_pointer(0.0, 0.0, 700u64)
+    assert input3.pointer_x == 100.0 && input3.pointer_y == 200.0
+    assert input3.constraints.remembered_confinement.get_cloned(67u64) == .None
+}
+
+test "keyboard focus Wayland and X11 variant equality semantics" {
+    let none: artery.input.KeyboardFocus = .None
+    assert none == artery.input.KeyboardFocus.None
+
+    let w1 = artery.input.KeyboardFocus.Wayland { surface_id: 10u64, view_id: 2u32 }
+    let w2 = artery.input.KeyboardFocus.Wayland { surface_id: 10u64, view_id: 2u32 }
+    let w3 = artery.input.KeyboardFocus.Wayland { surface_id: 11u64, view_id: 2u32 }
+    let w4 = artery.input.KeyboardFocus.Wayland { surface_id: 10u64, view_id: 3u32 }
+    assert w1 == w2
+    assert w1 != w3
+    assert w1 != w4
+
+    let x1 = artery.input.KeyboardFocus.X11 { window_id: 10u32, view_id: 2u32 }
+    let x2 = artery.input.KeyboardFocus.X11 { window_id: 10u32, view_id: 2u32 }
+    let x3 = artery.input.KeyboardFocus.X11 { window_id: 11u32, view_id: 2u32 }
+    assert x1 == x2
+    assert x1 != x3
+
+    // Same numeric payload in Wayland and X11 variants must not compare equal.
+    assert w1 != x1
+    assert x1 != artery.input.KeyboardFocus.Wayland { surface_id: 10u64, view_id: 2u32 }
+    assert w1 != none
+    assert x1 != none
+
+    let input = artery.input.InputState.new()
+    input.keyboard_focus = w1
+    assert input.keyboard_focus == w1
+    assert input.keyboard_focus != x1
+    input.keyboard_focus = x1
+    assert input.keyboard_focus == x1
+    input.keyboard_focus = .None
+    assert input.keyboard_focus == none
+}

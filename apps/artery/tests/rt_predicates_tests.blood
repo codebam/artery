@@ -1,0 +1,609 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Runtime predicate and lookup tests for `apps/artery/runtime.blood`:
+/// 1. `is_builtin_locked` full truth table (lock state, shell ownership, external lock).
+/// 2. `all_drm_outputs_blanked` / `has_dirty_awake_drm_output` DRM presence and DPMS/dirty matrices.
+/// 3. `surface_xdg_geometry_origin` via pointer motion (missing/zero/positive/negative/zero-size).
+/// 4. `surface_client_id` via `focus_wl_surface` keyboard enter/leave routing.
+/// 5. `output_bounds_for_rect` via `configure_toplevel[_with_state]` across multiple monitors.
+namespace artery.tests
+
+priv struct RtpWireEvent {
+    pub obj_id: u32
+    pub opcode: u32
+    pub body: Vec<u8>
+}
+
+priv fn rtp_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn rtp_new_test_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-rt-predicates",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn rtp_destroy_test_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+/// Flush `d` and parse all complete Wayland wire frames sent to `client_fd`.
+priv fn rtp_read_wire_events(client_fd: i32, d: vein.wl.Display) -> Vec<RtpWireEvent> needs { vein.VeinSys, artery.sys.ArterySys } {
+    d.flush()
+    let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+    let raw: Vec<u8> = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let _ = artery.sys.ArterySys.fd_poll(client_fd, 1i32, 20i32)
+    loop {
+        let n = artery.sys.ArterySys.fd_read(client_fd, mut scratch, 4096u64)
+        if n <= 0 { break }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+    }
+    let out: Vec<RtpWireEvent> = []
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let obj_id = rtp_read_u32_le(raw.view_of(), pos)
+        let word1 = rtp_read_u32_le(raw.view_of(), pos + 4u64)
+        let opcode = word1 & 0xffffu32
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > raw.len() { break }
+        let body = raw.view_of()[pos + 8u64..pos + size].to_vec()
+        out.push(RtpWireEvent { obj_id, opcode, body })
+        pos += size
+    }
+    out
+}
+
+/// Decode the `(surface_x, surface_y)` 24.8 fixed payload from a wl_pointer enter/motion event.
+priv fn rtp_pointer_fixed_xy(evs: [RtpWireEvent]) -> (u32, u32) {
+    let x = 0u32
+    let y = 0u32
+    let found = false
+    for ev in evs {
+        if ev.opcode == vein.proto.EV_WL_POINTER_ENTER && ev.body.len() == 16u64 {
+            x = rtp_read_u32_le(ev.body.view_of(), 8u64)
+            y = rtp_read_u32_le(ev.body.view_of(), 12u64)
+            found = true
+            break
+        }
+        if ev.opcode == vein.proto.EV_WL_POINTER_MOTION && ev.body.len() == 12u64 {
+            x = rtp_read_u32_le(ev.body.view_of(), 4u64)
+            y = rtp_read_u32_le(ev.body.view_of(), 8u64)
+            found = true
+            break
+        }
+    }
+    assert found
+    (x, y)
+}
+
+/// Decode `xdg_toplevel.configure_bounds(width, height)` args as raw u32 bit patterns.
+priv fn rtp_bounds_event(evs: [RtpWireEvent]) -> (u32, u32) {
+    let w = 0u32
+    let h = 0u32
+    let found = false
+    for ev in evs {
+        if ev.opcode == vein.proto.EV_XDG_TOPLEVEL_CONFIGURE_BOUNDS {
+            assert ev.body.len() == 8u64
+            w = rtp_read_u32_le(ev.body.view_of(), 0u64)
+            h = rtp_read_u32_le(ev.body.view_of(), 4u64)
+            found = true
+            break
+        }
+    }
+    assert found
+    (w, h)
+}
+
+/// Collect wl_keyboard enter/leave opcodes in wire order.
+priv fn rtp_keyboard_events(evs: [RtpWireEvent]) -> Vec<u32> {
+    let ops: Vec<u32> = []
+    for ev in evs {
+        if ev.opcode == vein.proto.EV_WL_KEYBOARD_ENTER || ev.opcode == vein.proto.EV_WL_KEYBOARD_LEAVE {
+            ops.push(ev.opcode)
+        }
+    }
+    ops
+}
+
+priv fn rtp_push_drm_output(mut rt: artery.runtime.ArteryRuntime, dpms_on: bool, dirty: bool) {
+    rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+        connector_id: 1u32,
+        crtc_id: 1u32,
+        mode_idx: 0u32,
+        x: 0u32,
+        y: 0u32,
+        width: 1920u32,
+        height: 1080u32,
+        refresh_mhz: 60000i32,
+        name: "DP-1",
+        dpms_on: dpms_on,
+        dirty: dirty,
+    })
+}
+
+priv fn rtp_push_xdg_surface_geometry(
+    mut rt: artery.runtime.ArteryRuntime,
+    surf_id: u64,
+    client_id: u64,
+    gx: i32,
+    gy: i32,
+    gw: i32,
+    gh: i32,
+) {
+    rt.handlers.xdg.surfaces.push(vein.handlers.XdgSurfaceRecord {
+        obj_id: 0u64,
+        surface_id: surf_id,
+        client_id: client_id,
+        wm_base_id: 0u64,
+        window_id: 0u64,
+        pending_serial: 0u32,
+        acked_serial: 0u32,
+        sent_serials: [],
+        geometry: vein.desktop.Rect.new(gx, gy, gw, gh),
+        has_role: true,
+        role_obj_id: 0u64,
+        initial_configure_sent: true,
+    })
+}
+
+priv fn rtp_push_toplevel_record(
+    mut rt: artery.runtime.ArteryRuntime,
+    toplevel_obj: u64,
+    xdg_surf_obj: u64,
+    surf_id: u64,
+    client_id: u64,
+) {
+    rt.handlers.xdg.toplevels.push(vein.handlers.XdgToplevelRecord {
+        obj_id: toplevel_obj,
+        client_id: client_id,
+        xdg_surface_id: xdg_surf_obj,
+        surface_id: surf_id,
+        window_id: 0u64,
+        title: "",
+        app_id: "",
+        tag: "",
+        description: "",
+        tag_dirty: false,
+        parent_toplevel_id: 0u64,
+        parent_surface_id: 0u64,
+        parent_is_foreign: false,
+        min_w: 0i32,
+        min_h: 0i32,
+        max_w: 0i32,
+        max_h: 0i32,
+        maximized: false,
+        fullscreen: false,
+        fullscreen_output_obj_id: 0u64,
+        pending_state: vein.handlers.PendingToplevelState {
+            fullscreen: false,
+            maximized: false,
+            fullscreen_output_obj_id: 0u64,
+        },
+        minimized: false,
+        modal: false,
+        pending_icon_name: "",
+        pending_icon_buffer_obj_id: 0u64,
+        pending_icon_dirty: false,
+        current_icon_name: "",
+        current_icon_buffer_obj_id: 0u64,
+        wm_capabilities_sent: true,
+    })
+}
+
+priv fn rtp_dispatch_pointer_abs(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    x: f64,
+    y: f64,
+    now_ms: u64,
+) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
+    rt.dbus_state.pending_injected_inputs.push(.PointerMotionAbsolute { stream_id: 0u32, x: x, y: y })
+    rt.dispatch_injected_portal_inputs(mut state, now_ms)
+}
+
+priv fn rtp_configure_bounds_via_toplevel(
+    mut rt: artery.runtime.ArteryRuntime,
+    client_fd: i32,
+    toplevel_obj: u64,
+    xdg_surf_obj: u64,
+    w: i32,
+    h: i32,
+) -> (u32, u32) needs { vein.VeinSys, artery.sys.ArterySys } {
+    rt.configure_toplevel(toplevel_obj, xdg_surf_obj, w, h)
+    let evs = rtp_read_wire_events(client_fd, rt.display)
+    rtp_bounds_event(evs.view_of())
+}
+
+test "is_builtin_locked truth table covers lock ownership and external lock precedence" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = rtp_new_test_runtime()?
+        let state = new_test_state()
+
+        // Bits: 0=lock_power.locked, 1=lock_owned_by_shell,
+        //       2=session_lock.locked, 3=session_lock.builtin_locked.
+        // is_external_locked() == session_lock.locked && !session_lock.builtin_locked.
+        for bits in 0..16u64 {
+            let locked = (bits & 1u64) != 0u64
+            let owned = (bits & 2u64) != 0u64
+            let sl_locked = (bits & 4u64) != 0u64
+            let sl_builtin = (bits & 8u64) != 0u64
+            state.lock_power.locked = locked
+            state.lock_power.lock_owned_by_shell = owned
+            rt.handlers.session_lock.locked = sl_locked
+            rt.handlers.session_lock.builtin_locked = sl_builtin
+            let external = sl_locked && !sl_builtin
+            let expected = locked && owned && !external
+            assert rt.is_builtin_locked(state) == expected
+        }
+
+        rtp_destroy_test_runtime(move rt)
+    }
+}
+
+test "all_drm_outputs_blanked and has_dirty_awake_drm_output cover DRM presence and DPMS/dirty matrices" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = rtp_new_test_runtime()?
+
+        // No DRM device + empty outputs -> neither predicate is true.
+        assert rt.drm.is_none()
+        assert rt.drm_outputs.is_empty()
+        assert !rt.all_drm_outputs_blanked()
+        assert !rt.has_dirty_awake_drm_output()
+
+        // No DRM device + awake/dirty output: blanked stays false (device gate),
+        // but has_dirty_awake_drm_output only inspects output slots and is true.
+        rtp_push_drm_output(mut rt, true, true)
+        assert !rt.all_drm_outputs_blanked()
+        assert rt.has_dirty_awake_drm_output()
+
+        // DRM device present + empty outputs -> all_drm_outputs_blanked is false.
+        rt.drm = .Some(vein.backend.DrmDevice {
+            handle: 0u64,
+            fd: -1i32,
+        })
+        rt.drm_outputs = []
+        assert !rt.all_drm_outputs_blanked()
+        assert !rt.has_dirty_awake_drm_output()
+
+        // Single-output DPMS_ON x dirty truth table.
+        rtp_push_drm_output(mut rt, true, true)
+        assert !rt.all_drm_outputs_blanked()
+        assert rt.has_dirty_awake_drm_output()
+
+        rt.drm_outputs = []
+        rtp_push_drm_output(mut rt, true, false)
+        assert !rt.all_drm_outputs_blanked()
+        assert !rt.has_dirty_awake_drm_output()
+
+        rt.drm_outputs = []
+        rtp_push_drm_output(mut rt, false, true)
+        assert rt.all_drm_outputs_blanked()
+        assert !rt.has_dirty_awake_drm_output()
+
+        rt.drm_outputs = []
+        rtp_push_drm_output(mut rt, false, false)
+        assert rt.all_drm_outputs_blanked()
+        assert !rt.has_dirty_awake_drm_output()
+
+        // Mixed multi-output cases.
+        rt.drm_outputs = []
+        rtp_push_drm_output(mut rt, true, false)
+        rtp_push_drm_output(mut rt, true, true)
+        assert !rt.all_drm_outputs_blanked()
+        assert rt.has_dirty_awake_drm_output()
+
+        rt.drm_outputs = []
+        rtp_push_drm_output(mut rt, true, false)
+        rtp_push_drm_output(mut rt, false, true)
+        assert !rt.all_drm_outputs_blanked()
+        assert !rt.has_dirty_awake_drm_output()
+
+        rt.drm_outputs = []
+        rtp_push_drm_output(mut rt, false, false)
+        rtp_push_drm_output(mut rt, false, true)
+        assert rt.all_drm_outputs_blanked()
+        assert !rt.has_dirty_awake_drm_output()
+
+        rt.drm_outputs = []
+        rtp_push_drm_output(mut rt, false, false)
+        rtp_push_drm_output(mut rt, false, false)
+        assert rt.all_drm_outputs_blanked()
+        assert !rt.has_dirty_awake_drm_output()
+
+        rtp_destroy_test_runtime(move rt)
+    }
+}
+
+test "surface_xdg_geometry_origin clamps and falls back through pointer motion" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
+        let rt = rtp_new_test_runtime()?
+        let state = new_test_state()
+
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let client_fd = fds[1]
+        let cid = rt.display.create_client_fd(fds[0], 0u32)
+        assert cid != 0u64
+        let surf_obj = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_SURFACE, vein.proto.VERSION_WL_SURFACE)
+        let ptr_obj = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_POINTER, vein.proto.VERSION_WL_POINTER)
+        assert surf_obj != 0u64 && ptr_obj != 0u64
+
+        let st = vein.compositor.SurfaceState.new(surf_obj, cid)
+        rt.compositor.surfaces.insert(surf_obj, move st)
+        rt.wl_pointers.push(ptr_obj)
+        rt.ptr_clients.insert(ptr_obj, cid)
+
+        // View origin (100,100), so local pointer coords are pointer - (100,100) + geometry origin.
+        let rect = artery.state.views.Rect { x: 100, y: 100, width: 400, height: 300 }
+        let _ = add_placed_view(mut state, surf_obj, "app", "Geometry", rect, false)
+
+        // Missing XdgSurfaceRecord -> fallback origin (0,0): (150,120) -> (50,20).
+        rtp_dispatch_pointer_abs(mut rt, mut state, 150.0, 120.0, 1000u64)
+        let evs = rtp_read_wire_events(client_fd, rt.display)
+        let (px, py) = rtp_pointer_fixed_xy(evs.view_of())
+        assert px == 12800u32
+        assert py == 5120u32
+
+        // Explicit zero origin with positive geometry size -> (0,0): (160,130) -> (60,30).
+        rt.handlers.xdg.surfaces = []
+        rtp_push_xdg_surface_geometry(mut rt, surf_obj, cid, 0i32, 0i32, 100i32, 100i32)
+        rtp_dispatch_pointer_abs(mut rt, mut state, 160.0, 130.0, 1010u64)
+        let evs = rtp_read_wire_events(client_fd, rt.display)
+        let (px2, py2) = rtp_pointer_fixed_xy(evs.view_of())
+        assert px2 == 15360u32
+        assert py2 == 7680u32
+
+        // Positive geometry origin (12,24): (170,140) -> (70+12,40+24) = (82,64).
+        rt.handlers.xdg.surfaces = []
+        rtp_push_xdg_surface_geometry(mut rt, surf_obj, cid, 12i32, 24i32, 200i32, 150i32)
+        rtp_dispatch_pointer_abs(mut rt, mut state, 170.0, 140.0, 1020u64)
+        let evs = rtp_read_wire_events(client_fd, rt.display)
+        let (px3, py3) = rtp_pointer_fixed_xy(evs.view_of())
+        assert px3 == 20992u32
+        assert py3 == 16384u32
+
+        // Negative geometry origin is preserved: (180,150) -> (80-30,50-40) = (50,10).
+        rt.handlers.xdg.surfaces = []
+        rtp_push_xdg_surface_geometry(mut rt, surf_obj, cid, -30i32, -40i32, 200i32, 150i32)
+        rtp_dispatch_pointer_abs(mut rt, mut state, 180.0, 150.0, 1030u64)
+        let evs = rtp_read_wire_events(client_fd, rt.display)
+        let (px4, py4) = rtp_pointer_fixed_xy(evs.view_of())
+        assert px4 == 12800u32
+        assert py4 == 2560u32
+
+        // Zero-width geometry is ignored -> fallback (0,0): (190,160) -> (90,60).
+        rt.handlers.xdg.surfaces = []
+        rtp_push_xdg_surface_geometry(mut rt, surf_obj, cid, 50i32, 60i32, 0i32, 150i32)
+        rtp_dispatch_pointer_abs(mut rt, mut state, 190.0, 160.0, 1040u64)
+        let evs = rtp_read_wire_events(client_fd, rt.display)
+        let (px5, py5) = rtp_pointer_fixed_xy(evs.view_of())
+        assert px5 == 23040u32
+        assert py5 == 15360u32
+
+        // Zero-height geometry is ignored -> fallback (0,0): (200,170) -> (100,70).
+        rt.handlers.xdg.surfaces = []
+        rtp_push_xdg_surface_geometry(mut rt, surf_obj, cid, 50i32, 60i32, 150i32, 0i32)
+        rtp_dispatch_pointer_abs(mut rt, mut state, 200.0, 170.0, 1050u64)
+        let evs = rtp_read_wire_events(client_fd, rt.display)
+        let (px6, py6) = rtp_pointer_fixed_xy(evs.view_of())
+        assert px6 == 25600u32
+        assert py6 == 17920u32
+
+        // Earlier zero-size record for the same surface is skipped; later valid record wins (7,8):
+        // (210,180) -> (110+7,80+8) = (117,88).
+        rt.handlers.xdg.surfaces = []
+        rtp_push_xdg_surface_geometry(mut rt, surf_obj, cid, 99i32, 99i32, 0i32, 100i32)
+        rtp_push_xdg_surface_geometry(mut rt, surf_obj, cid, 7i32, 8i32, 150i32, 150i32)
+        rtp_dispatch_pointer_abs(mut rt, mut state, 210.0, 180.0, 1060u64)
+        let evs = rtp_read_wire_events(client_fd, rt.display)
+        let (px7, py7) = rtp_pointer_fixed_xy(evs.view_of())
+        assert px7 == 29952u32
+        assert py7 == 22528u32
+
+        // No matching record -> fallback (0,0): (220,190) -> (120,90).
+        rt.handlers.xdg.surfaces = []
+        rtp_dispatch_pointer_abs(mut rt, mut state, 220.0, 190.0, 1070u64)
+        let evs = rtp_read_wire_events(client_fd, rt.display)
+        let (px8, py8) = rtp_pointer_fixed_xy(evs.view_of())
+        assert px8 == 30720u32
+        assert py8 == 23040u32
+
+        let _ = artery.sys.ArterySys.fd_close(client_fd)
+        rtp_destroy_test_runtime(move rt)
+    }
+}
+
+test "surface_client_id routes keyboard focus events across clients and unknown surfaces" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = rtp_new_test_runtime()?
+
+        // Two real Wayland clients, each with a keyboard and a surface resource.
+        let fds_a: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_a) == 0i32
+        let cid_a = rt.display.create_client_fd(fds_a[0], 0u32)
+        assert cid_a != 0u64
+        let surf_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_WL_SURFACE, 6u32)
+        let kbd_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_WL_KEYBOARD, 9u32)
+        assert surf_a != 0u64 && kbd_a != 0u64
+
+        let fds_b: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_b) == 0i32
+        let cid_b = rt.display.create_client_fd(fds_b[0], 0u32)
+        assert cid_b != 0u64
+        let surf_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_WL_SURFACE, 6u32)
+        let kbd_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_WL_KEYBOARD, 9u32)
+        assert surf_b != 0u64 && kbd_b != 0u64
+
+        let st_a = vein.compositor.SurfaceState.new(surf_a, cid_a)
+        rt.compositor.surfaces.insert(surf_a, move st_a)
+        let st_b = vein.compositor.SurfaceState.new(surf_b, cid_b)
+        rt.compositor.surfaces.insert(surf_b, move st_b)
+
+        // Surface mapped with client_id == 0, plus an id missing from the surface map.
+        let surf_zero: u64 = 900001u64
+        let st_zero = vein.compositor.SurfaceState.new(surf_zero, 0u64)
+        rt.compositor.surfaces.insert(surf_zero, move st_zero)
+        let unknown_surf: u64 = 900002u64
+
+        rt.wl_keyboards.push(kbd_a)
+        rt.wl_keyboards.push(kbd_b)
+        rt.lc.kbd_clients.insert(kbd_a, cid_a)
+        rt.lc.kbd_clients.insert(kbd_b, cid_b)
+
+        // 1. Unknown surface -> surface_client_id returns 0: focus updates, no keyboard events.
+        rt.focus_wl_surface(unknown_surf)
+        assert rt.focused_wl_surface == unknown_surf
+        let evs_a = rtp_read_wire_events(fds_a[1], rt.display)
+        let evs_b = rtp_read_wire_events(fds_b[1], rt.display)
+        assert evs_a.is_empty()
+        assert evs_b.is_empty()
+
+        // 2. Known surface with client_id 0 -> returns 0: still no keyboard events.
+        rt.focus_wl_surface(surf_zero)
+        assert rt.focused_wl_surface == surf_zero
+        let evs_a2 = rtp_read_wire_events(fds_a[1], rt.display)
+        let evs_b2 = rtp_read_wire_events(fds_b[1], rt.display)
+        assert evs_a2.is_empty()
+        assert evs_b2.is_empty()
+
+        // 3. Surface owned by client A -> only A's keyboard receives ENTER.
+        rt.focus_wl_surface(surf_a)
+        assert rt.focused_wl_surface == surf_a
+        let evs_a3 = rtp_read_wire_events(fds_a[1], rt.display)
+        let evs_b3 = rtp_read_wire_events(fds_b[1], rt.display)
+        let ops_a3 = rtp_keyboard_events(evs_a3.view_of())
+        assert ops_a3.len() == 1u64
+        assert ops_a3[0] == vein.proto.EV_WL_KEYBOARD_ENTER
+        assert evs_b3.is_empty()
+
+        // 4. Switch to surface owned by client B -> LEAVE on A, ENTER on B.
+        rt.focus_wl_surface(surf_b)
+        assert rt.focused_wl_surface == surf_b
+        let evs_a4 = rtp_read_wire_events(fds_a[1], rt.display)
+        let evs_b4 = rtp_read_wire_events(fds_b[1], rt.display)
+        let ops_a4 = rtp_keyboard_events(evs_a4.view_of())
+        let ops_b4 = rtp_keyboard_events(evs_b4.view_of())
+        assert ops_a4.len() == 1u64
+        assert ops_a4[0] == vein.proto.EV_WL_KEYBOARD_LEAVE
+        assert ops_b4.len() == 1u64
+        assert ops_b4[0] == vein.proto.EV_WL_KEYBOARD_ENTER
+
+        // 5. Focus 0 -> LEAVE on B, A silent (surface_client_id(0) early return, old lookup used).
+        rt.focus_wl_surface(0u64)
+        assert rt.focused_wl_surface == 0u64
+        let evs_a5 = rtp_read_wire_events(fds_a[1], rt.display)
+        let evs_b5 = rtp_read_wire_events(fds_b[1], rt.display)
+        assert evs_a5.is_empty()
+        let ops_b5 = rtp_keyboard_events(evs_b5.view_of())
+        assert ops_b5.len() == 1u64
+        assert ops_b5[0] == vein.proto.EV_WL_KEYBOARD_LEAVE
+
+        let _ = artery.sys.ArterySys.fd_close(fds_a[1])
+        let _ = artery.sys.ArterySys.fd_close(fds_b[1])
+        rtp_destroy_test_runtime(move rt)
+    }
+}
+
+test "output_bounds_for_rect picks the monitor containing the rect center and falls back" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
+        let rt = rtp_new_test_runtime()?
+        let state = new_test_state()
+
+        // Real client with xdg_toplevel + xdg_surface resources so configure_bounds reaches the wire.
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let client_fd = fds[1]
+        let cid = rt.display.create_client_fd(fds[0], 0u32)
+        assert cid != 0u64
+        let toplevel_obj = vein.wl.create_server_resource(cid, vein.proto.IFACE_XDG_TOPLEVEL, 5u32)
+        let xdg_surf_obj = vein.wl.create_server_resource(cid, vein.proto.IFACE_XDG_SURFACE, 5u32)
+        assert toplevel_obj != 0u64 && xdg_surf_obj != 0u64
+        rtp_push_toplevel_record(mut rt, toplevel_obj, xdg_surf_obj, 0u64, cid)
+
+        // Replace the default output with a three-monitor layout:
+        //   A = scale 2 (3200x1800 physical) -> logical (0,0,1600,900)
+        //   B = 2560x1440 at (+1600,+0)      -> logical (1600,0,2560,1440)
+        //   C = 800x600 at (+1600,+1440)     -> logical (1600,1440,800,600)
+        rt.space.remove_output(1u64)
+        let out_a = vein.desktop.Output.new(11u64, "DP-1", "Artery", "Test A", "0001", 508i32, 286i32, 3200i32, 1800i32, 60000i32)
+        out_a.scale = 2i32
+        rt.space.add_output(move out_a)
+        let out_b = vein.desktop.Output.new(12u64, "DP-2", "Artery", "Test B", "0002", 508i32, 286i32, 2560i32, 1440i32, 60000i32)
+        out_b.x = 1600i32
+        out_b.y = 0i32
+        rt.space.add_output(move out_b)
+        let out_c = vein.desktop.Output.new(13u64, "DP-3", "Artery", "Test C", "0003", 508i32, 286i32, 800i32, 600i32, 60000i32)
+        out_c.x = 1600i32
+        out_c.y = 1440i32
+        rt.space.add_output(move out_c)
+        rt.fb_width = 1366u32
+        rt.fb_height = 768u32
+
+        // Center (100,50) inside A -> logical bounds (1600,900).
+        let (bw_a, bh_a) = rtp_configure_bounds_via_toplevel(mut rt, client_fd, toplevel_obj, xdg_surf_obj, 200i32, 100i32)
+        assert bw_a == 1600u32
+        assert bh_a == 900u32
+
+        // Center (2000,1000) inside B -> (2560,1440).
+        let (bw_b, bh_b) = rtp_configure_bounds_via_toplevel(mut rt, client_fd, toplevel_obj, xdg_surf_obj, 4000i32, 2000i32)
+        assert bw_b == 2560u32
+        assert bh_b == 1440u32
+
+        // Center (2000,1600) inside C -> (800,600).
+        let (bw_c, bh_c) = rtp_configure_bounds_via_toplevel(mut rt, client_fd, toplevel_obj, xdg_surf_obj, 4000i32, 3200i32)
+        assert bw_c == 800u32
+        assert bh_c == 600u32
+
+        // Center exactly on A's right edge x=1600 belongs to B (half-open [x, x+w)) -> (2560,1440).
+        let (bw_edge, bh_edge) = rtp_configure_bounds_via_toplevel(mut rt, client_fd, toplevel_obj, xdg_surf_obj, 3200i32, 0i32)
+        assert bw_edge == 2560u32
+        assert bh_edge == 1440u32
+
+        // Center (3000,5000) outside every output -> fallback to outputs[0] (A) -> (1600,900).
+        let (bw_out, bh_out) = rtp_configure_bounds_via_toplevel(mut rt, client_fd, toplevel_obj, xdg_surf_obj, 6000i32, 10000i32)
+        assert bw_out == 1600u32
+        assert bh_out == 900u32
+
+        // Negative view origin (-500,-400,200x100 => center -400,-350) also falls back to A.
+        let neg_rect = artery.state.views.Rect { x: -500, y: -400, width: 200, height: 100 }
+        let neg_vid = add_placed_view(mut state, 7777u64, "offscreen", "Neg", neg_rect, false)
+        rt.configure_toplevel_with_state(state, toplevel_obj, xdg_surf_obj, neg_vid, 200i32, 100i32)
+        let evs_neg = rtp_read_wire_events(client_fd, rt.display)
+        let (bw_neg, bh_neg) = rtp_bounds_event(evs_neg.view_of())
+        assert bw_neg == 1600u32
+        assert bh_neg == 900u32
+
+        // No outputs at all -> fallback to framebuffer dimensions (1366x768).
+        rt.space.outputs = []
+        let (bw_fb, bh_fb) = rtp_configure_bounds_via_toplevel(mut rt, client_fd, toplevel_obj, xdg_surf_obj, 200i32, 100i32)
+        assert bw_fb == 1366u32
+        assert bh_fb == 768u32
+
+        let _ = artery.sys.ArterySys.fd_close(client_fd)
+        rtp_destroy_test_runtime(move rt)
+    }
+}

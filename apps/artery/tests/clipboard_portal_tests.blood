@@ -1,0 +1,390 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Consolidated clipboard portal hardening tests:
+/// MIME preference/case-variants/dedup/scan-cap, SetSelection ownership semantics,
+/// Start consent freeze, write claim/finish hardening, local takeover broadcasts,
+/// and TLV signal encoder object-path validation/arg counts.
+namespace artery.tests
+
+test "clipboard mime preference variants dedup and raw scan cap" {
+    provide { artery.sys.ArterySys } {
+        // Exact and common whitespace/case UTF-8 variants resolve to the preferred text MIME.
+        let exact = artery.services.clipboard_text_mime(
+            ["image/png", "text/plain", "text/plain;charset=utf-8"],
+        )
+        assert exact is .Some(m) && m == "text/plain;charset=utf-8"
+
+        let upper = artery.services.clipboard_text_mime(["text/plain;charset=UTF-8"])
+        assert upper is .Some(m) && m == "text/plain;charset=UTF-8"
+
+        let spaced = artery.services.clipboard_text_mime(["text/plain; charset=utf-8"])
+        assert spaced is .Some(m) && m == "text/plain; charset=utf-8"
+
+        let shouting = artery.services.clipboard_text_mime(["TEXT/PLAIN; CHARSET=UTF-8"])
+        assert shouting is .Some(m) && m == "TEXT/PLAIN; CHARSET=UTF-8"
+
+        // Charset-qualified text/plain ranks above bare text/plain; UTF8_STRING above STRING.
+        let pref = artery.services.clipboard_text_mime(["text/plain", "text/plain; charset=UTF-8"])
+        assert pref is .Some(m) && m == "text/plain; charset=UTF-8"
+        let x11 = artery.services.clipboard_text_mime(["STRING", "UTF8_STRING"])
+        assert x11 is .Some(m) && m == "UTF8_STRING"
+
+        assert artery.services.clipboard_text_mime(["image/png"]) is .None
+        assert artery.services.clipboard_text_mime([]) is .None
+
+        let cb = artery.services.ClipboardPortalState.new()
+        assert cb.request_clipboard("/s/mime")
+        assert cb.grant_session("/s/mime", true)
+
+        // Invalid entries are dropped and valid duplicates collapse.
+        let dedup = cb.set_selection_at("/s/mime", ["text/plain", "", "text/plain", "image/png"], 100u64)
+        let .Ok(dr) = dedup else { assert false; return }
+        assert dr.mimes.len() == 2u64
+        assert dr.mimes[0] == "text/plain"
+        assert dr.mimes[1] == "image/png"
+
+        // bound_mimes caps raw scanning at MAX_CLIPBOARD_MIMES * 4 (128): 128 duplicate
+        // entries followed by a distinct valid MIME must not reach the distinct entry.
+        let many: Vec<str> = []
+        for _ in 0..(artery.services.MAX_CLIPBOARD_MIMES * 4u64) {
+            many.push("text/plain")
+        }
+        many.push("image/png")
+        let capped = cb.set_selection_at("/s/mime", many, 200u64)
+        let .Ok(cr) = capped else { assert false; return }
+        assert cr.mimes.len() == 1u64
+        assert cr.mimes[0] == "text/plain"
+    }
+}
+
+test "clipboard set_selection_at non-text empty clear and invalid-only" {
+    provide { artery.sys.ArterySys } {
+        let cb = artery.services.ClipboardPortalState.new()
+        assert cb.request_clipboard("/s/sel")
+        assert cb.grant_session("/s/sel", true)
+
+        // Text selection allocates an owner serial and transfer signal.
+        let text = cb.set_selection_at("/s/sel", ["text/plain"], 1000u64)
+        let .Ok(tr) = text else { assert false; return }
+        assert tr.transfer_signal is .Some(_)
+        assert cb.owners.len() == 1u64
+
+        // Non-text selection keeps ownership, clears previous transfer, and emits no transfer.
+        let nontext = cb.set_selection_at("/s/sel", ["image/png"], 2000u64)
+        let .Ok(nt) = nontext else { assert false; return }
+        assert nt.mimes.len() == 1u64 && nt.mimes[0] == "image/png"
+        assert nt.owner_signals.len() == 1u64 && nt.owner_signals[0].session_is_owner
+        assert nt.transfer_signal is .None
+        assert cb.owners.len() == 0u64
+        assert cb.outstanding.len() == 0u64
+
+        // Non-empty input containing only invalid MIMEs is an error, not a clear.
+        let invalid = cb.set_selection_at("/s/sel", [""], 3000u64)
+        assert invalid is .Err(_)
+        let long_mime = std.text.repeat("a", artery.services.MAX_CLIPBOARD_MIME_LEN + 1u64)
+        let oversized = cb.set_selection_at("/s/sel", [long_mime], 3100u64)
+        assert oversized is .Err(_)
+        let .Some(entry) = cb.sessions.get_cloned("/s/sel") else { assert false; return }
+        assert entry.owns_selection
+        assert entry.mimes.len() == 1u64 && entry.mimes[0] == "image/png"
+
+        // Intentional empty list clears ownership and emits one owner-lost signal.
+        let cleared = cb.set_selection_at("/s/sel", [], 4000u64)
+        let .Ok(cl) = cleared else { assert false; return }
+        assert cl.mimes.len() == 0u64
+        assert cl.owner_signals.len() == 1u64 && !cl.owner_signals[0].session_is_owner
+        let .Some(cleared_entry) = cb.sessions.get_cloned("/s/sel") else { assert false; return }
+        assert !cleared_entry.owns_selection
+        assert cleared_entry.mimes.len() == 0u64
+
+        // Clearing again when already clear emits no redundant signal.
+        let cleared_again = cb.set_selection_at("/s/sel", [], 4100u64)
+        let .Ok(cl2) = cleared_again else { assert false; return }
+        assert cl2.owner_signals.len() == 0u64
+    }
+}
+
+test "clipboard grant_session freezes Start consent" {
+    let cb = artery.services.ClipboardPortalState.new()
+
+    // Granting before RequestClipboard starts the session disabled and freezes it.
+    assert !cb.grant_session("/s/unreq", true)
+    assert !cb.is_requested("/s/unreq")
+    assert !cb.is_enabled("/s/unreq")
+    assert !cb.request_clipboard("/s/unreq")
+    assert !cb.request_clipboard("/s/unreq")
+    assert !cb.is_requested("/s/unreq")
+
+    // Request before Start is held pending, then granted at Start and frozen.
+    assert cb.request_clipboard("/s/ok")
+    assert !cb.is_enabled("/s/ok")
+    assert cb.grant_session("/s/ok", true)
+    assert cb.is_requested("/s/ok")
+    assert cb.is_enabled("/s/ok")
+    assert !cb.request_clipboard("/s/ok")
+
+    // Denied Start keeps clipboard disabled and rejects late requests.
+    assert cb.request_clipboard("/s/deny")
+    assert !cb.grant_session("/s/deny", false)
+    assert !cb.is_enabled("/s/deny")
+    assert !cb.request_clipboard("/s/deny")
+    assert !cb.is_enabled("/s/deny")
+}
+
+test "clipboard claim_selection_write unknown wrong-session expired and reader cap" {
+    provide { artery.sys.ArterySys } {
+        let cb = artery.services.ClipboardPortalState.new()
+        assert cb.request_clipboard("/s/a")
+        assert cb.grant_session("/s/a", true)
+        assert cb.request_clipboard("/s/b")
+        assert cb.grant_session("/s/b", true)
+
+        // Unknown serial.
+        assert cb.claim_selection_write("/s/a", 999u32, -1i32, -1i32, 1000u64) == .Unknown
+
+        // Wrong session does not consume the outstanding serial.
+        let set_a = cb.set_selection_at("/s/a", ["text/plain"], 1000u64)
+        let .Ok(sr_a) = set_a else { assert false; return }
+        let .Some(ts_a) = sr_a.transfer_signal else { assert false; return }
+        assert cb.claim_selection_write("/s/b", ts_a.serial, -1i32, -1i32, 1100u64) == .Unknown
+        assert cb.claim_selection_write("/s/a", ts_a.serial, -1i32, -1i32, 1100u64) == .Ready
+        let done_a = cb.finish_selection_write("/s/a", ts_a.serial, true)
+        assert done_a is .Ok(true)
+        assert cb.active_readers == 0u64
+
+        // Expired outstanding transfer is rejected and clears ownership/mimes.
+        let set_exp = cb.set_selection_at("/s/a", ["text/plain"], 2000u64)
+        let .Ok(sr_exp) = set_exp else { assert false; return }
+        let .Some(ts_exp) = sr_exp.transfer_signal else { assert false; return }
+        let expiry_now = 2000u64 + artery.services.CLIPBOARD_TRANSFER_TTL_MS + 1u64
+        assert cb.claim_selection_write("/s/a", ts_exp.serial, -1i32, -1i32, expiry_now) == .Expired
+        assert cb.owners.len() == 0u64
+        let .Some(exp_entry) = cb.sessions.get_cloned("/s/a") else { assert false; return }
+        assert !exp_entry.owns_selection
+        assert exp_entry.mimes.len() == 0u64
+
+        // Fill the bounded reader pool with 8 writing transfers from distinct sessions.
+        let cap_sessions: Vec<str> = [
+            "/s/cap0", "/s/cap1", "/s/cap2", "/s/cap3",
+            "/s/cap4", "/s/cap5", "/s/cap6", "/s/cap7",
+        ]
+        let idx = 0u64
+        let cap0_serial = 0u32
+        for h in cap_sessions {
+            assert cb.request_clipboard(h)
+            assert cb.grant_session(h, true)
+            let set_cap = cb.set_selection_at(h, ["text/plain"], 3000u64 + idx)
+            let .Ok(sr_cap) = set_cap else { assert false; return }
+            let .Some(ts_cap) = sr_cap.transfer_signal else { assert false; return }
+            assert cb.claim_selection_write(h, ts_cap.serial, -1i32, -1i32, 3100u64 + idx) == .Ready
+            if idx == 0u64 {
+                cap0_serial = ts_cap.serial
+            }
+            idx += 1u64
+        }
+        assert cb.active_readers == artery.services.MAX_CLIPBOARD_READERS
+        assert cb.writing.len() == artery.services.MAX_CLIPBOARD_READERS
+
+        // 9th concurrent transfer hits the reader cap before creating a pipe.
+        assert cb.request_clipboard("/s/cap8")
+        assert cb.grant_session("/s/cap8", true)
+        let set_cap8 = cb.set_selection_at("/s/cap8", ["text/plain"], 3200u64)
+        let .Ok(sr_cap8) = set_cap8 else { assert false; return }
+        let .Some(ts_cap8) = sr_cap8.transfer_signal else { assert false; return }
+        let over_cap = cb.begin_selection_write_at("/s/cap8", ts_cap8.serial, 3300u64)
+        assert over_cap is .Err(_)
+        assert cb.active_readers == artery.services.MAX_CLIPBOARD_READERS
+        assert cb.outstanding.contains(ts_cap8.serial)
+
+        // A new SetSelection supersedes stale in-flight writing entries and decrements readers.
+        let supersede = cb.set_selection_at("/s/cap0", ["image/png"], 3400u64)
+        assert supersede is .Ok(_)
+        assert cb.active_readers == artery.services.MAX_CLIPBOARD_READERS - 1u64
+        assert !cb.writing.contains(cap0_serial)
+        assert cb.writing.len() == artery.services.MAX_CLIPBOARD_READERS - 1u64
+    }
+}
+
+test "clipboard finish_selection_write mismatch failure and mimes clearing" {
+    provide { artery.sys.ArterySys } {
+        let cb = artery.services.ClipboardPortalState.new()
+        assert cb.request_clipboard("/s/w1")
+        assert cb.grant_session("/s/w1", true)
+        assert cb.request_clipboard("/s/w2")
+        assert cb.grant_session("/s/w2", true)
+
+        let set1 = cb.set_selection_at("/s/w1", ["text/plain", "image/png"], 1000u64)
+        let .Ok(sr1) = set1 else { assert false; return }
+        let .Some(ts1) = sr1.transfer_signal else { assert false; return }
+        assert cb.claim_selection_write("/s/w1", ts1.serial, -1i32, -1i32, 1100u64) == .Ready
+        assert cb.active_readers == 1u64
+
+        // Finishing another session's serial preserves the write entry and reader count.
+        let mismatch = cb.finish_selection_write("/s/w2", ts1.serial, true)
+        assert mismatch is .Err(_)
+        assert cb.writing.contains(ts1.serial)
+        assert cb.active_readers == 1u64
+
+        let unknown = cb.finish_selection_write("/s/w1", 4242u32, true)
+        assert unknown is .Err(_)
+
+        // success=false still releases the write slot and clears stale ownership/mimes.
+        let failed = cb.finish_selection_write("/s/w1", ts1.serial, false)
+        assert failed is .Ok(false)
+        assert cb.active_readers == 0u64
+        let .Some(entry1) = cb.sessions.get_cloned("/s/w1") else { assert false; return }
+        assert !entry1.owns_selection
+        assert entry1.mimes.len() == 0u64
+
+        // A successful write also clears owner state and mimes.
+        let set2 = cb.set_selection_at("/s/w1", ["text/plain"], 2000u64)
+        let .Ok(sr2) = set2 else { assert false; return }
+        let .Some(ts2) = sr2.transfer_signal else { assert false; return }
+        assert cb.claim_selection_write("/s/w1", ts2.serial, -1i32, -1i32, 2100u64) == .Ready
+        let ok = cb.finish_selection_write("/s/w1", ts2.serial, true)
+        assert ok is .Ok(true)
+        assert cb.active_readers == 0u64
+        let .Some(entry2) = cb.sessions.get_cloned("/s/w1") else { assert false; return }
+        assert !entry2.owns_selection
+        assert entry2.mimes.len() == 0u64
+    }
+}
+
+test "clipboard local selection takeover broadcasts to enabled sessions" {
+    provide { artery.sys.ArterySys } {
+        let cb = artery.services.ClipboardPortalState.new()
+        assert cb.request_clipboard("/s/own")
+        assert cb.grant_session("/s/own", true)
+        assert cb.request_clipboard("/s/other")
+        assert cb.grant_session("/s/other", true)
+        assert cb.request_clipboard("/s/off")
+        assert !cb.grant_session("/s/off", false)
+
+        let set_own = cb.set_selection_at("/s/own", ["text/plain"], 1000u64)
+        let .Ok(sr_own) = set_own else { assert false; return }
+        let .Some(ts_own) = sr_own.transfer_signal else { assert false; return }
+        assert cb.claim_selection_write("/s/own", ts_own.serial, -1i32, -1i32, 1100u64) == .Ready
+        assert cb.active_readers == 1u64
+
+        let sigs = cb.on_local_selection_changed(["text/plain", "image/png", "text/plain"])
+        assert sigs.len() == 2u64
+        let saw_own = false
+        let saw_other = false
+        for sig in sigs {
+            assert !sig.session_is_owner
+            assert sig.mime_types.len() == 2u64
+            assert sig.mime_types[0] == "text/plain"
+            assert sig.mime_types[1] == "image/png"
+            if sig.session_handle == "/s/own" { saw_own = true }
+            if sig.session_handle == "/s/other" { saw_other = true }
+            assert sig.session_handle != "/s/off"
+        }
+        assert saw_own
+        assert saw_other
+
+        let .Some(own_entry) = cb.sessions.get_cloned("/s/own") else { assert false; return }
+        assert !own_entry.owns_selection
+        assert own_entry.mimes.len() == 0u64
+        assert cb.owners.len() == 0u64
+        assert cb.outstanding.len() == 0u64
+        assert cb.writing.len() == 0u64
+        assert cb.active_readers == 0u64
+    }
+}
+
+test "clipboard tlv encoders validate object paths and arg counts" {
+    // SelectionTransfer: valid path encodes 3 args and round-trips.
+    let transfer = artery.services.ClipboardTransferSignal {
+        session_handle: "/rd/sess",
+        mime_type: "text/plain",
+        serial: 7u32,
+    }
+    let enc = artery.services.encode_selection_transfer(transfer)
+    assert enc.arg_count == 3u32
+    let dec = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
+    let transfer_ok = try {
+        let p = if dec.read_u8()? != artery_dbus.TAG_PATH { "" } else { dec.read_raw_str()? }
+        let m = dec.read_str()?
+        let s = dec.read_u32()?
+        p == "/rd/sess" && m == "text/plain" && s == 7u32
+    } catch {
+        _ => false
+    }
+    assert transfer_ok
+    assert dec.remaining() == 0u64
+
+    // Empty and relative paths are replaced with "/" before push_path; arg count stays 3.
+    let empty_path = artery.services.encode_selection_transfer(
+        artery.services.ClipboardTransferSignal {
+            session_handle: "",
+            mime_type: "text/plain",
+            serial: 8u32,
+        },
+    )
+    assert empty_path.arg_count == 3u32
+    let dec_empty = artery_dbus.TlvDecoder.new(empty_path.buf.view_of().to_vec())
+    let empty_ok = try {
+        let p = if dec_empty.read_u8()? != artery_dbus.TAG_PATH { "" } else { dec_empty.read_raw_str()? }
+        let m = dec_empty.read_str()?
+        let s = dec_empty.read_u32()?
+        p == "/" && m == "text/plain" && s == 8u32
+    } catch {
+        _ => false
+    }
+    assert empty_ok
+    assert dec_empty.remaining() == 0u64
+
+    let relative_path = artery.services.encode_selection_transfer(
+        artery.services.ClipboardTransferSignal {
+            session_handle: "rd/sess",
+            mime_type: "UTF8_STRING",
+            serial: 9u32,
+        },
+    )
+    assert relative_path.arg_count == 3u32
+    let dec_rel = artery_dbus.TlvDecoder.new(relative_path.buf.view_of().to_vec())
+    let rel_ok = try {
+        let p = if dec_rel.read_u8()? != artery_dbus.TAG_PATH { "" } else { dec_rel.read_raw_str()? }
+        p == "/"
+    } catch {
+        _ => false
+    }
+    assert rel_ok
+
+    // SelectionOwnerChanged: path + options array = 2 top-level args.
+    let owner = artery.services.encode_selection_owner_changed(
+        artery.services.ClipboardOwnerSignal {
+            session_handle: "/rd/sess",
+            mime_types: ["text/plain", "image/png"],
+            session_is_owner: true,
+        },
+    )
+    assert owner.arg_count == 2u32
+    let dec_owner = artery_dbus.TlvDecoder.new(owner.buf.view_of().to_vec())
+    let owner_ok = try {
+        let p = if dec_owner.read_u8()? != artery_dbus.TAG_PATH { "" } else { dec_owner.read_raw_str()? }
+        let (sig, count) = dec_owner.enter_array()?
+        p == "/rd/sess" && sig == "{sv}" && count == 2u32
+    } catch {
+        _ => false
+    }
+    assert owner_ok
+
+    // Invalid owner-changed path falls back to "/" and still keeps both top-level args.
+    let bad_owner = artery.services.encode_selection_owner_changed(
+        artery.services.ClipboardOwnerSignal {
+            session_handle: "",
+            mime_types: [],
+            session_is_owner: false,
+        },
+    )
+    assert bad_owner.arg_count == 2u32
+    let dec_bad_owner = artery_dbus.TlvDecoder.new(bad_owner.buf.view_of().to_vec())
+    let bad_owner_ok = try {
+        let p = if dec_bad_owner.read_u8()? != artery_dbus.TAG_PATH { "" } else { dec_bad_owner.read_raw_str()? }
+        let (sig, count) = dec_bad_owner.enter_array()?
+        p == "/" && sig == "{sv}" && count == 2u32
+    } catch {
+        _ => false
+    }
+    assert bad_owner_ok
+}

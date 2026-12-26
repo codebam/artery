@@ -25,11 +25,15 @@ VIEWPORT=${1:?usage: output-order.test.sh VIEWPORT}
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tests/support/ipc-trust.sh"
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 2
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 
 cleanup() {
+	if [ -n "${cleanup_done:-}" ]; then
+		return
+	fi
+	cleanup_done=1
 	# By pid, never by name: this runs on developer machines where the session
 	# itself is very often another viewport.
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
@@ -42,7 +46,7 @@ cleanup() {
 	fi
 	rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 unset WAYLAND_DISPLAY
 unset DISPLAY
@@ -54,13 +58,13 @@ export WLR_RENDERER=${VP_RENDERER:-vulkan}
 
 # The control socket treats a same-UID process as untrusted unless it is the
 # shell this compositor started or the compositor binary itself. This test
-# drives the socket from python3, so name that executable as trusted, exactly
-# as the cargo test harness names its own. Debug builds honour the variable;
-# a release build refuses it, and require_ipc_trust_exe below skips (77) with
-# the reason named rather than failing at the first privileged request.
+# drives the socket from python3, so name that executable as trusted. Debug
+# builds honour the variable; a release build refuses it, and
+# require_ipc_trust_exe below skips (77) with the reason named rather than
+# failing at the first privileged request.
 export VIEWPORT_IPC_TRUST_EXE="$(command -v python3)"
 
-printf '{ "layout": "tiling" }\n' >"$WORK/config.json"
+printf '{ "layout": "scrolling" }\n' >"$WORK/config.json"
 
 "$VIEWPORT" --headless -c "$WORK/config.json" >"$LOG" 2>&1 &
 COMPOSITOR_PID=$!

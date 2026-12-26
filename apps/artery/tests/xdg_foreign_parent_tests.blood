@@ -4,28 +4,238 @@
 /// and `view.parent` wire event round-trip without nulls.
 namespace artery.tests
 
-test "xdg-foreign parenting updates child parent_id and round-trips view.parent event" {
-    let state = new_test_state()
-    let rect_p = artery.state.views.Rect { x: 0, y: 0, width: 1000, height: 700 }
-    let rect_c = artery.state.views.Rect { x: 200, y: 150, width: 400, height: 300 }
-    let parent_id = add_placed_view(mut state, 1001, "org.app.main", "Main", rect_p, false)
-    let child_id = add_placed_view(mut state, 1002, "org.freedesktop.portal", "Open File", rect_c, false)
-
-    if state.views.find_index(child_id) is .Some(idx) {
-        assert state.views.items[idx].parent_id == .None
-        state.views.items[idx].parent_id = .Some(parent_id)
-        assert state.views.items[idx].parent_id == .Some(parent_id)
+priv fn xdg_parent_mk_req(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    new_obj_id: u64,
+    args: [vein.wl.RawArg],
+    move payload: Vec<u8>,
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
     }
+    vein.wl.WlEvent { raw, payload }
+}
 
-    let ev: artery_ipc.Event = .ViewParent { id: child_id, parent: .Some(parent_id) }
-    let line = ev.to_json_line()
-    assert line.contains("\"type\":\"view.parent\"")
-    assert line.contains("\"id\":$child_id")
-    assert line.contains("\"parent\":$parent_id")
-    assert artery_ipc.Event.from_json_str(line) == .Ok(ev)
+priv fn xdg_parent_mk_bind(client_id: u64, obj_id: u64, iface_idx: u32) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_GLOBAL_BIND
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    vein.wl.WlEvent { raw, payload: [] }
+}
 
-    let unparent: artery_ipc.Event = .ViewParent { id: child_id, parent: .None }
-    let uline = unparent.to_json_line()
-    assert !uline.contains(":null")
-    assert artery_ipc.Event.from_json_str(uline) == .Ok(unparent)
+priv fn xdg_parent_spawn_toplevel(
+    mut xdg: vein.handlers.XdgShellState,
+    mut space: vein.desktop.Space,
+    client_id: u64,
+    wm_base: u64,
+    wl_surf: u64,
+    xdg_surf: u64,
+    tl_obj: u64,
+) needs { vein.VeinSys } {
+    let _ = xdg.handle_event(xdg_parent_mk_bind(client_id, wm_base, vein.proto.IFACE_XDG_WM_BASE), mut space)
+    let _ = xdg.handle_event(
+        xdg_parent_mk_req(
+            client_id,
+            wm_base,
+            vein.proto.IFACE_XDG_WM_BASE,
+            vein.proto.REQ_XDG_WM_BASE_GET_XDG_SURFACE,
+            xdg_surf,
+            [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(wl_surf)],
+            [],
+        ),
+        mut space,
+    )
+    let _ = xdg.handle_event(
+        xdg_parent_mk_req(
+            client_id,
+            xdg_surf,
+            vein.proto.IFACE_XDG_SURFACE,
+            vein.proto.REQ_XDG_SURFACE_GET_TOPLEVEL,
+            tl_obj,
+            [vein.wl.RawArg.empty()],
+            [],
+        ),
+        mut space,
+    )
+}
+
+priv fn new_xdg_parent_test_runtime() -> artery.runtime.ArteryRuntime
+    needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys }
+    fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-xdg-parent",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn destroy_xdg_parent_test_runtime(move rt: artery.runtime.ArteryRuntime)
+    needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+test "xdg-foreign parenting updates child parent_id through runtime handler and round-trips view.parent event" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.render.VeinRenderSys,
+        vein.backend.VeinBackendSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+    } {
+        let rt = new_xdg_parent_test_runtime()?
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect_p = artery.state.views.Rect { x: 0, y: 0, width: 1000, height: 700 }
+        let rect_c = artery.state.views.Rect { x: 200, y: 150, width: 400, height: 300 }
+        let parent_surf = 1001u64
+        let child_surf = 1002u64
+        let parent_id = add_placed_view(mut state, parent_surf, "org.app.main", "Main", rect_p, false)
+        let child_id = add_placed_view(mut state, child_surf, "org.freedesktop.portal", "Open File", rect_c, false)
+
+        let .Some(initial_idx) = state.views.find_index(child_id) else { assert false; return }
+        assert state.views.items[initial_idx].parent_id == .None
+
+        // Drive the real xdg-foreign-v2 handler: export parent, import it, then parent child.
+        let xdg = vein.handlers.XdgShellState.new()
+        let space = vein.desktop.Space.new()
+        xdg_parent_spawn_toplevel(mut xdg, mut space, 1u64, 10u64, parent_surf, 2001u64, 3001u64)
+        xdg_parent_spawn_toplevel(mut xdg, mut space, 2u64, 20u64, child_surf, 2002u64, 3002u64)
+        let _ = xdg.handle_event(
+            xdg_parent_mk_req(
+                1u64,
+                600u64,
+                vein.proto.IFACE_ZXDG_EXPORTER_V2,
+                vein.proto.REQ_ZXDG_EXPORTER_V2_EXPORT_TOPLEVEL,
+                602u64,
+                [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(parent_surf)],
+                [],
+            ),
+            mut space,
+        )
+        assert xdg.exports.len() == 1u64
+        let handle = xdg.exports[0].handle.clone()
+        let p_ok: Vec<u8> = []
+        let a_ok = vein.wl.push_str(mut p_ok, handle)
+        let _ = xdg.handle_event(
+            xdg_parent_mk_req(
+                2u64,
+                700u64,
+                vein.proto.IFACE_ZXDG_IMPORTER_V2,
+                vein.proto.REQ_ZXDG_IMPORTER_V2_IMPORT_TOPLEVEL,
+                702u64,
+                [vein.wl.RawArg.empty(), a_ok],
+                move p_ok,
+            ),
+            mut space,
+        )
+        assert xdg.imports.len() == 1u64
+        let _ = xdg.handle_event(
+            xdg_parent_mk_req(
+                2u64,
+                702u64,
+                vein.proto.IFACE_ZXDG_IMPORTED_V2,
+                vein.proto.REQ_ZXDG_IMPORTED_V2_SET_PARENT_OF,
+                0u64,
+                [vein.wl.RawArg.obj(child_surf)],
+                [],
+            ),
+            mut space,
+        )
+        assert xdg.pending_parent_changes.len() == 1u64
+        let parent_change = xdg.pending_parent_changes[0]
+        assert parent_change.child_surface_id == child_surf
+        assert parent_change.parent_surface_id == parent_surf
+
+        // Feed the handler's pending change through the runtime drain that owns view state.
+        rt.handlers.xdg.pending_parent_changes.push(parent_change)
+        rt.dispatch_wayland_events(mut state, 1_000_000_000u64)
+        let .Some(child_idx) = state.views.find_index(child_id) else { assert false; return }
+        assert state.views.items[child_idx].parent_id == .Some(parent_id)
+        let lines = take_client_lines(mut state, shell)
+        let saw_parent = false
+        for line in lines {
+            if line.contains("\"type\":\"view.parent\"") && line.contains("\"id\":$child_id") && line.contains("\"parent\":$parent_id") {
+                saw_parent = true
+            }
+        }
+        assert saw_parent
+
+        // Destroying the imported object unparents the child and clears view.parent.
+        let _ = xdg.handle_event(
+            xdg_parent_mk_req(
+                2u64,
+                702u64,
+                vein.proto.IFACE_ZXDG_IMPORTED_V2,
+                vein.proto.REQ_ZXDG_IMPORTED_V2_DESTROY,
+                0u64,
+                [],
+                [],
+            ),
+            mut space,
+        )
+        assert xdg.pending_parent_changes.len() == 2u64
+        let unparent_change = xdg.pending_parent_changes[1]
+        assert unparent_change.child_surface_id == child_surf
+        assert unparent_change.parent_surface_id == 0u64
+        rt.handlers.xdg.pending_parent_changes.push(unparent_change)
+        rt.dispatch_wayland_events(mut state, 2_000_000_000u64)
+        let .Some(child_idx2) = state.views.find_index(child_id) else { assert false; return }
+        assert state.views.items[child_idx2].parent_id == .None
+        let lines2 = take_client_lines(mut state, shell)
+        let saw_unparent = false
+        for line in lines2 {
+            if line.contains("\"type\":\"view.parent\"") && line.contains("\"id\":$child_id") && line.contains("\"parent\":null") {
+                saw_unparent = true
+            }
+        }
+        assert saw_unparent
+        destroy_xdg_parent_test_runtime(move rt)
+
+        // view.parent wire event round-trip without nulls.
+        let ev: artery_ipc.Event = .ViewParent { id: child_id, parent: .Some(parent_id) }
+        let line = ev.to_json_line()
+        assert line.contains("\"type\":\"view.parent\"")
+        assert line.contains("\"id\":$child_id")
+        assert line.contains("\"parent\":$parent_id")
+        assert artery_ipc.Event.from_json_str(line) == .Ok(ev)
+
+        let unparent: artery_ipc.Event = .ViewParent { id: child_id, parent: .None }
+        let uline = unparent.to_json_line()
+        assert !uline.contains(":null")
+        assert artery_ipc.Event.from_json_str(uline) == .Ok(unparent)
+    }
 }

@@ -225,16 +225,34 @@ function liftedFrameRect(view, area) {
  * drawn square and borderless. The stylesheet rounds the frame and the
  * compositor crops the client, so the compositor has to be told what CSS
  * decided via `square`. A workspace's `decorate: false` implies no border
- * while rounding stays its own `no_rounding` rule. Applied before the
- * unchanged-geometry early return so a rule change updates classes even when
- * the rect does not move. */
-function applyWorkspaceAppearance(id, view) {
-  const workspace = workspaceOf(id);
+ * while rounding stays its own `no_rounding` rule. */
+function workspaceAppearanceFor(workspace) {
   const wsAppearance = workspaceRule(workspace);
   const wsBare = wsAppearance.decorate === false;
-  const wsNoBorder = wsBare || wsAppearance.no_border === true;
-  const wsNoRounding = wsAppearance.no_rounding === true;
-  if (view.el) {
+  return {
+    wsNoBorder: wsBare || wsAppearance.no_border === true,
+    wsNoRounding: wsAppearance.no_rounding === true,
+  };
+}
+
+/* Apply the appearance classes outside a measure pass. DOM writes invalidate
+ * the cached layout a pass is reading, so reportAllGeometry pre-syncs them
+ * before beginMeasurePass(). */
+function syncWorkspaceAppearance(id, view) {
+  if (!view.el || measurePass) return;
+  const { wsNoBorder, wsNoRounding } = workspaceAppearanceFor(workspaceOf(id));
+  view.el.classList.toggle('ws-no-border', wsNoBorder);
+  view.el.classList.toggle('ws-no-rounding', wsNoRounding);
+}
+
+/* Applied before the unchanged-geometry early return so a rule change updates
+ * classes even when the rect does not move. During a measure pass this is
+ * read-only: reportAllGeometry has already synced the classes before beginning
+ * the pass, and nothing in the pass may write to the DOM. */
+function applyWorkspaceAppearance(id, view) {
+  const workspace = workspaceOf(id);
+  const { wsNoBorder, wsNoRounding } = workspaceAppearanceFor(workspace);
+  if (view.el && !measurePass) {
     view.el.classList.toggle('ws-no-border', wsNoBorder);
     view.el.classList.toggle('ws-no-rounding', wsNoRounding);
   }
@@ -250,7 +268,7 @@ function sameReportedGeometry(view, box, scale, clip, frame, floating, square) {
     && view.reportedSquare === square;
 }
 
-function retractVisibleOnce(id, view, why) {
+function retractVisibleOnce(id, view) {
   /* Only on the visible-to-invisible edge, matching the hide path in
      syncViewsState: `view.box` is the last state reported to the compositor,
      so a zero-rect or hidden view emits the retraction once instead of every
@@ -259,7 +277,6 @@ function retractVisibleOnce(id, view, why) {
     view.box = null;
     view.measuredSize = null;
     send({ type: 'view.visible', id, visible: false });
-    vpdbg('visible', { id, visible: false, why });
   }
   return false;
 }
@@ -308,19 +325,19 @@ function reportGeometry(id) {
   const view = views.get(id);
   if (!view) return false;
   if (view.el?.hidden || view.el?.isConnected === false) {
-    return retractVisibleOnce(id, view, 'hidden');
+    return retractVisibleOnce(id, view);
   }
 
   const rect = measureOf(view.viewport);
   if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)
       || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
-    return retractVisibleOnce(id, view, 'non-finite-rect');
+    return retractVisibleOnce(id, view);
   }
   /* An entrance may scale the window; the compositor is told the real
      client size and that scale. */
   const scale = view.entrance?.scale ?? 1;
   if (!Number.isFinite(scale) || scale <= 0) {
-    return retractVisibleOnce(id, view, 'invalid-scale');
+    return retractVisibleOnce(id, view);
   }
   const inFlight = layoutInFlight();
   const prevW = view.box ? view.box.width : null;
@@ -337,7 +354,7 @@ function reportGeometry(id) {
   };
   if (inset.left === null || inset.top === null
       || inset.right === null || inset.bottom === null) {
-    return retractVisibleOnce(id, view, 'overflow-rect');
+    return retractVisibleOnce(id, view);
   }
   const box = {
     x: inset.left,
@@ -348,7 +365,7 @@ function reportGeometry(id) {
 
   if (box.width === null || box.height === null
       || box.width <= 0 || box.height <= 0) {
-    return retractVisibleOnce(id, view, 'zero-rect');
+    return retractVisibleOnce(id, view);
   }
 
   /* Lifted: floating windows or a fullscreen window covering its output.
@@ -381,8 +398,6 @@ function reportGeometry(id) {
   if (floating) message.floating = true;
   if (square) message.square = true;
   send(message);
-  vpdbg('layout', { id, x: box.x, y: box.y, w: box.width, h: box.height,
-    scale, clip, floating, square });
   return true;
 }
 
@@ -434,6 +449,24 @@ let pumpRemaining = 0;
 let pumpDeadline = 0;
 let pumpLastStep = 0;
 let pumping = false;
+/* The watchdog and the one-shot post-ceiling look are module-scope timers so
+   stopping or re-arming a bout can cancel the previous chain: rapid
+   stop/restart cycles used to leave overlapping watchdogs and redundant
+   reportAllGeometry sweeps behind them. `null` means no pending timer; keep
+   the test stubs in mind, which may hand out 0 as a timer id. */
+let pumpWatchdogTimer = null;
+let pumpFinalTimer = null;
+
+function clearPumpTimers() {
+  if (pumpWatchdogTimer !== null) {
+    clearTimeout(pumpWatchdogTimer);
+    pumpWatchdogTimer = null;
+  }
+  if (pumpFinalTimer !== null) {
+    clearTimeout(pumpFinalTimer);
+    pumpFinalTimer = null;
+  }
+}
 
 /* Whether a transition is still running on something whose rectangle the
    compositor is told about: the strip's scroll and the windows' FLIP. Idle
@@ -509,8 +542,6 @@ function flipFrom(before) {
 
     offsets.push([id, view.el, dx, dy]);
   }
-
-  vpdbg('flip', { windows: offsets.length, strips: strips.length });
 
   /* A spring cannot be a CSS transition, so the slide is sampled here — the
      pump is measuring these rects every frame either way, and the compositor
@@ -607,15 +638,12 @@ function pendingStrips() {
 }
 
 function releaseStrips() {
-  const targets = [];
   for (const strip of pendingStrips()) {
     const target = Number(strip.dataset.scroll);
     if (Number.isFinite(target)) {
       strip.style.transform = `translateX(${-target}px)`;
-      targets.push(target);
     }
   }
-  vpdbg('strip-release', { targets });
 }
 
 /* Measure every window on screen and tell the compositor where it is.
@@ -628,6 +656,11 @@ function releaseStrips() {
  * pumpGeometry reads to decide the layout is still going. */
 function reportAllGeometry() {
   let changed = false;
+  /* Workspace appearance class toggles are DOM writes; do them before the
+     measure pass starts rather than while cached rectangles are being read. */
+  for (const [id, view] of views) {
+    if (!view.el.hidden) syncWorkspaceAppearance(id, view);
+  }
   beginMeasurePass();
   try {
     for (const [id, view] of views) {
@@ -640,7 +673,6 @@ function reportAllGeometry() {
 }
 
 function pumpGeometry() {
-  vpdbg('pump-arm', {});
   pumpRemaining = PUMP_IDLE_FRAMES;
   /* Both counters are reset, not just the idle one: a relayout landing while a
      pump winds down joins the running loop, and a window opening mid-pump used
@@ -651,6 +683,9 @@ function pumpGeometry() {
   pumpArmedAt = pumpNow();
   pumpDeadline = pumpArmedAt + PUMP_MAX_MS;
   if (pumping) return;
+  /* A fresh bout replaces any stale watchdog or fallback timer left by the
+     previous one rather than stacking another chain beside it. */
+  clearPumpTimers();
   pumping = true;
 
   let frames = 0;
@@ -674,27 +709,37 @@ function pumpGeometry() {
       requestAnimationFrame(step);
     } else {
       pumping = false;
-      vpdbg('pump-stop', {
-        frames, idle: pumpRemaining <= 0, inFlight,
-        ms: Math.round(pumpLastStep - pumpArmedAt),
-      });
+      /* Cancelling here, on the transition to stopped, is what keeps a late
+         watchdog tick from starting a second chain when the next bout arms. */
+      clearPumpTimers();
       /* One last look after the ceiling, for the transition that lands just
          past it: cheap, deduplicated, and the difference between a settled
          desktop and a window drawn where it was a second ago. */
-      if (inFlight) setTimeout(() => reportAllGeometry(), 250);
+      if (inFlight) {
+        pumpFinalTimer = setTimeout(() => {
+          pumpFinalTimer = null;
+          reportAllGeometry();
+        }, 250);
+      }
     }
   };
   /* The watchdog steps the pump when frames stop arriving. It reschedules
      only while a pump is running, so an idle desktop pays one timer tick per
-     bout, not a permanent loop. */
+     bout, not a permanent loop. Its id lives at module scope so stopping (or
+     the next arm) can cancel the pending tick. */
   const watchdog = () => {
+    pumpWatchdogTimer = null;
     if (!pumping) return;
     if (pumpNow() - pumpLastStep >= PUMP_WATCHDOG_MS) step();
-    setTimeout(watchdog, PUMP_WATCHDOG_MS);
+    /* step may just have stopped the pump and cleared the timers; do not
+       schedule the next tick after it has. */
+    if (pumping) pumpWatchdogTimer = setTimeout(watchdog, PUMP_WATCHDOG_MS);
   };
 
   requestAnimationFrame(step);
-  setTimeout(watchdog, PUMP_WATCHDOG_MS);
+  /* requestAnimationFrame may run synchronously in tests and finish the bout
+     before returning; only arm the watchdog if a pump is really running. */
+  if (pumping) pumpWatchdogTimer = setTimeout(watchdog, PUMP_WATCHDOG_MS);
 }
 
 /* A gesture in progress: a window being dragged or resized by hand, or the
@@ -863,7 +908,6 @@ function fadeIn(id, category = 'windows_in') {
      visibility pass and once from the arrival pass that knows what a switch
      is — and two tweens fighting over one opacity is a fade that stutters. */
   if (view.entranceTween) {
-    vpdbg('fade-busy', { id, category });
     return false;
   }
 
@@ -927,8 +971,6 @@ function fadeIn(id, category = 'windows_in') {
     view.el.style.transform = '';
     reportGeometry(id);
   });
-
-  vpdbg('fade', { id, category, style, move, started, resting });
 
   /* The window was just told to be invisible. If no tween is going to bring it
      back up — a shell whose tween engine did not load is the way that happens
@@ -1042,7 +1084,16 @@ function flareFocus(el) {
     void el.offsetWidth;
   }
   el.classList.add('focus-flare');
-  setTimeout(() => el.classList.remove('focus-flare'), FLARE_MS);
+  /* Refocusing before the previous flare has ended must not let the old
+     timer take the class off early; keep one pending timer per element. */
+  if (el._flareTimer != null) clearTimeout(el._flareTimer);
+  const token = (el._flareToken ?? 0) + 1;
+  el._flareToken = token;
+  el._flareTimer = setTimeout(() => {
+    if (el._flareToken !== token) return;
+    el._flareTimer = null;
+    el.classList.remove('focus-flare');
+  }, FLARE_MS);
 }
 
 function sameBox(a, b) {
@@ -1270,7 +1321,6 @@ function syncOutputBar(name, output, fullscreenHere) {
   output.barShown = onScreen;
   output.el.classList.toggle('bar-hidden', hidden);
   if (revealed) animateBarIn(output);
-  if (!onScreen) closeCalendarOff(output);
   if (fullscreenHere) suppressNotificationPopups(output);
   output.el.classList.toggle('bar-auto', barMode === 'auto');
   const barFloats = barMode === 'auto' && onScreen;
@@ -1295,10 +1345,15 @@ function syncViewsState(shown) {
     const wasVisible = !view.el.hidden;
     view.el.hidden = !visible;
     if (visible && !wasVisible && fadeIn(id, 'workspaces')) faded.add(id);
-    if (!visible && view.box !== null) {
-      view.box = null;
-      send({ type: 'view.visible', id, visible: false });
-      vpdbg('visible', { id, visible: false, why: 'off-screen' });
+    if (!visible) {
+      /* Hiding makes any cached measurement stale, whether or not a
+         view.layout was last reported; retractVisibleOnce does the same on
+         the geometry path. */
+      view.measuredSize = null;
+      if (view.box !== null) {
+        view.box = null;
+        send({ type: 'view.visible', id, visible: false });
+      }
     }
     /* Before the class is set, so this reads the previous frame's answer: the
        flare belongs to focus moving, not to the window being re-rendered while
@@ -1317,8 +1372,6 @@ function syncViewsState(shown) {
 }
 
 function relayoutAll() {
-  syncGestureCapture();
-
   const modesInUse = new Set([...outputs.values()].map(
     (output) => layoutModeOf(output.workspace)));
   const layoutPlans = prepareLayoutPlans(modesInUse);
@@ -1366,14 +1419,6 @@ function relayoutAll() {
   }
 }
 
-/* Claim only what the active layout can consume. Repeated relayouts are the
- * common case, so the whole-list request leaves only when that answer changes. */
-function syncGestureCapture() {
-  const output = outputs.get(activeOutputName());
-  const mode = layoutModeOf(output?.workspace ?? activeWorkspace());
-  const gestures = mode === 'scrolling' ? [{ kind: 'swipe', fingers: 3 }] : [];
-  const declaration = JSON.stringify(gestures);
-  if (declaration === gestureCaptureDeclaration) return;
-  gestureCaptureDeclaration = declaration;
-  send({ type: 'gesture.capture', gestures });
-}
+/* Live touchpad gesture capture is gone; outputs.js still calls this when the
+ * active output changes, so it stays as a no-op. */
+function syncGestureCapture() {}

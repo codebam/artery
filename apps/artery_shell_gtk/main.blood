@@ -21,44 +21,79 @@ pub extern service GtkShim {
         transparent: i32,
         inspector: i32,
         degraded: i32,
-        user: Option<std.ffi.Ptr<u8>>,
-        on_message: Option<std.ffi.Ptr<u8>>,
-        check_origin: Option<std.ffi.Ptr<u8>>,
+        ipc_fd: i32,
+        width: i32,
+        height: i32,
+        user: u64,
+        on_message: Option<std.ffi.CFn<fn(u64, Option<std.ffi.CStr>) -> ()>>,
+        check_origin: Option<std.ffi.CFn<fn(u64, Option<std.ffi.CStr>) -> i32>>,
     ) -> i32 = "artery_gtk_run"
+    priv fn queue_outbound(fd: i32, json: std.ffi.CStr) -> i32 = "artery_gtk_queue_outbound"
+    priv fn eval_script(script: std.ffi.CStr) -> i32 = "artery_gtk_eval_script"
+    @c_symbol("artery_gtk_on_js_message_cb")
+    priv fn on_message_ptr() -> std.ffi.CFn<fn(u64, Option<std.ffi.CStr>) -> ()>
+    @c_symbol("artery_gtk_check_origin_cb")
+    priv fn check_origin_ptr() -> std.ffi.CFn<fn(u64, Option<std.ffi.CStr>) -> i32>
 }
 
 pub fn gtk_available() -> bool needs { GtkShim } {
     GtkShim.available() != 0
 }
 
-/// Drain non-blocking IPC events and dispatch reload/quit state transitions.
-priv fn pump_ipc_once(
-    ipc_fd: i32,
-    mut reader: artery.bridge.LineReader,
-    mut queue: artery.bridge.EventQueue,
-    mut outbound: artery.bridge.Outbound,
-    mut origin: OriginGate,
-    mut loaded: bool,
-    mut drain: Drain,
-) -> i32 needs { artery.bridge.BridgeSys } {
-    match artery.bridge.pump_ipc_lines(ipc_fd, mut reader, mut outbound) {
-        .Closed => return -1i32
-        .Quit => return 1i32
-        .Lines(lines) => {
-            for ln in lines {
-                if artery.bridge.is_reload(ln) {
-                    let _ = forced_reload(if loaded { .Shell } else { .Fallback }, origin.allows())
-                    loaded = false
-                    let _ = drain.finish()
-                } else if deliver_live_must_queue(loaded, drain, queue) {
-                    let _ = queue.push(ln)
-                }
-            }
-            if loaded && !queue.is_empty() && drain.claim() {
-                let _ = drain.finish()
-            }
-            0i32
+/// Origin policy shared by `OriginGate` and the native `notify::uri` callback.
+pub fn origin_uri_allowed(uri: str) -> bool {
+    artery_ipc.shell_url_allowed(uri)
+}
+
+/// Script-message callback invoked from the GTK main loop for allowed-origin JS posts.
+/// `user` carries the non-blocking compositor `ipc_fd`; queues a newline-terminated outbound frame.
+@c_fn("artery_gtk_on_js_message_cb")
+fn on_js_message_cb(user: u64, json: Option<std.ffi.CStr>) -> () {
+    let .Some(cs) = json else { return }
+    if user <= 2147483647u64 {
+        provide { GtkShim } {
+            let _ = GtkShim.queue_outbound(user.to_i32(), cs)
         }
+    }
+}
+
+/// Origin callback invoked on `notify::uri` so C caches `origin_allowed` for JS and reload gating.
+@c_fn("artery_gtk_check_origin_cb")
+fn check_origin_cb(user: u64, uri: Option<std.ffi.CStr>) -> i32 {
+    let _ = user
+    let .Some(cs) = uri else { return 0i32 }
+    let s = cs.to_str() catch { std.Malformed { .. } => return 0i32 }
+    let g = OriginGate.new()
+    g.update_uri(.Some(s))
+    if g.allows() { 1i32 } else { 0i32 }
+}
+
+/// Classify one complete compositor IPC line for the C unix-fd `GSource` pump.
+/// Returns -1 to ignore (blank line), 1 for `shell.reload`, 2 for `quit`, 0 for a deliverable event.
+pub fn classify_ipc_line(line: str) -> i32 {
+    if line.trim().is_empty() { return -1i32 }
+    if artery.bridge.is_quit_event(line) { return 2i32 }
+    if artery.bridge.is_reload(line) { return 1i32 }
+    0i32
+}
+
+/// C-ABI entry called by the GTK fd watch (`-2` means malformed UTF-8: close IPC).
+@export("artery_gtk_ipc_line_kind")
+pub fn ipc_line_kind_export(line: Option<std.ffi.CStr>) -> i32 {
+    let .Some(cs) = line else { return -2i32 }
+    let text = cs.to_str() catch { std.Malformed { .. } => return -2i32 }
+    classify_ipc_line(text)
+}
+
+/// C-ABI entry called by the GTK fd watch to evaluate a compositor event into the WebKit view.
+@export("artery_gtk_deliver_event")
+pub fn deliver_event_export(json: Option<std.ffi.CStr>) -> i32 {
+    provide { GtkShim, std.mem.Arena } {
+        let .Some(cs) = json else { return -1i32 }
+        let text = cs.to_str() catch { std.Malformed { .. } => return -1i32 }
+        let script = artery_ipc.dispatch(text)
+        let cscript = std.ffi.CStr.from_str(script) catch { std.Malformed { .. } => return -1i32 }
+        GtkShim.eval_script(cscript)
     }
 }
 
@@ -96,6 +131,7 @@ pub fn forced_reload(showing: Showing, origin_allowed: bool) -> Reload {
 
 /// Single-flight coordinator ensuring only one asynchronous queue drain runs at a time.
 /// A commit arriving mid-drain sets `again` so the ending pass restarts in FIFO order.
+@repr(C)
 @derive(Copy, Eq, Show)
 pub struct Drain {
     priv active: bool
@@ -126,6 +162,22 @@ pub fn Drain.finish(mut d: Drain) -> bool {
     restart
 }
 
+/// C ABI bridge so the GTK loop drives `Drain` single-flight state transitions.
+@export("artery_gtk_drain_init")
+pub fn drain_init_export(mut d: Drain) {
+    d = Drain.new()
+}
+
+@export("artery_gtk_drain_claim")
+pub fn drain_claim_export(mut d: Drain) -> i32 {
+    if d.claim() { 1i32 } else { 0i32 }
+}
+
+@export("artery_gtk_drain_finish")
+pub fn drain_finish_export(mut d: Drain) -> i32 {
+    if d.finish() { 1i32 } else { 0i32 }
+}
+
 /// Cached origin-policy gate updated on `notify::uri`.
 @derive(Copy, Eq, Show)
 pub struct OriginGate {
@@ -138,7 +190,7 @@ pub fn OriginGate.new() -> OriginGate {
 
 pub fn OriginGate.update_uri(mut g: OriginGate, uri: Option<str>) {
     match uri {
-        .Some(u) => g.allowed = .Some(artery_ipc.shell_url_allowed(u))
+        .Some(u) => g.allowed = .Some(origin_uri_allowed(u))
         .None => g.allowed = .None
     }
 }
@@ -148,8 +200,75 @@ pub fn OriginGate.allows(g: OriginGate) -> bool {
 }
 
 /// Determine whether a live event must queue behind an active drain or unloaded page.
-pub fn deliver_live_must_queue(loaded: bool, drain: Drain, queue: artery.bridge.EventQueue) -> bool {
-    !loaded || drain.is_active() || !queue.is_empty()
+pub fn deliver_live_must_queue(loaded: bool, drain: Drain, queue_len: u64) -> bool {
+    !loaded || drain.is_active() || queue_len > 0u64
+}
+
+@export("artery_gtk_live_must_queue")
+pub fn live_must_queue_export(loaded: i32, d: Drain, queue_len: u64) -> i32 {
+    if deliver_live_must_queue(loaded != 0i32, d, queue_len) { 1i32 } else { 0i32 }
+}
+
+@export("artery_gtk_reload_in_place")
+pub fn reload_in_place_export(loaded: i32, origin_allowed: i32) -> i32 {
+    let showing: Showing = if loaded != 0i32 { .Shell } else { .Fallback }
+    match forced_reload(showing, origin_allowed != 0i32) {
+        .InPlace => 1i32
+        _ => 0i32
+    }
+}
+
+/// Apply one compositor IPC line to the queue/drain state.
+/// Reload lines compute the forced `Reload` transition, drop events queued for
+/// the previous document, and unload the shell view; non-reload lines return `.None`.
+pub fn apply_ipc_line(
+    mut queue: artery.bridge.EventQueue,
+    origin: OriginGate,
+    mut loaded: bool,
+    mut drain: Drain,
+    line: str,
+) -> Option<Reload> {
+    if artery.bridge.is_reload(line) {
+        let action = forced_reload(if loaded { .Shell } else { .Fallback }, origin.allows())
+        queue.clear()
+        loaded = false
+        if drain.is_active() {
+            let _ = drain.finish()
+        }
+        return .Some(action)
+    }
+    if deliver_live_must_queue(loaded, drain, queue.len()) {
+        let _ = queue.push(line)
+    }
+    .None
+}
+
+/// Drain the pre-load event queue in one single-flight pass once the shell page
+/// is loaded. The drain is only finished after the queue has actually emptied;
+/// returns the drained events in FIFO order for delivery.
+pub fn drain_ready_queue(
+    mut queue: artery.bridge.EventQueue,
+    loaded: bool,
+    mut drain: Drain,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if !loaded || queue.is_empty() {
+        return out
+    }
+    let more = drain.claim()
+    while more {
+        while true {
+            let .Some(event) = queue.pop() else { break }
+            out.push(move event)
+        }
+        let restart = drain.finish()
+        if restart && !queue.is_empty() {
+            more = drain.claim()
+        } else {
+            more = false
+        }
+    }
+    out
 }
 
 /// Entry point for the out-of-process WebKitGTK shell.
@@ -168,35 +287,43 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let transparent = artery.bridge.env_flag("VIEWPORT_SHELL_TRANSPARENT")
         let degraded = artery.bridge.env_flag("WEBKIT_DISABLE_DMABUF_RENDERER")
 
+        if !gtk_available() {
+            std.sys.Stdio.eprintln("artery_shell_gtk: GTK4/WebKitGTK 6.0 headers not compiled in (${opts.url}, ${win_size.width}x${win_size.height})")
+            return 1
+        }
+
         let ipc_fd = artery.bridge.connect_socket(opts.socket)
         if ipc_fd < 0 {
             std.sys.Stdio.eprintln("artery_shell_gtk: failed to connect to ${opts.socket}")
             return 1
         }
 
-        let origin = OriginGate.new()
-        origin.update_uri(.Some(opts.url.clone()))
-        let reader = artery.bridge.LineReader.new()
-        let queue = artery.bridge.EventQueue.new(512u64)
         let outbound = artery.bridge.Outbound.new()
-        let drain = Drain.new()
-        let loaded = false
         let _ = artery.bridge.send_startup_queries(ipc_fd, mut outbound)
-
-        if !gtk_available() {
-            std.sys.Stdio.eprintln("artery_shell_gtk: GTK4/WebKitGTK 6.0 headers not compiled in (${opts.url}, ${win_size.width}x${win_size.height})")
-            artery.bridge.close_fd(ipc_fd)
-            return 1
-        }
-
-        // Drain any immediate compositor snapshot before entering GTK main loop.
-        let _ = pump_ipc_once(ipc_fd, mut reader, mut queue, mut outbound, mut origin, mut loaded, mut drain)
 
         let fallback_html = "<!doctype html><html><body><h1>Viewport Shell</h1><p>Reloading...</p></body></html>"
         let rc = provide { std.mem.Arena } {
-            let curl = std.ffi.CStr.from_str(opts.url) catch { std.Malformed { .. } => c"" }
-            let cguard = std.ffi.CStr.from_str(artery_ipc.SUBFRAME_GUARD) catch { std.Malformed { .. } => c"" }
-            let cfb = std.ffi.CStr.from_str(fallback_html) catch { std.Malformed { .. } => c"" }
+            let curl = std.ffi.CStr.from_str(opts.url) catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("artery_shell_gtk: shell URL contains an embedded NUL byte")
+                    artery.bridge.close_fd(ipc_fd)
+                    return 1
+                }
+            }
+            let cguard = std.ffi.CStr.from_str(artery_ipc.SUBFRAME_GUARD) catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("artery_shell_gtk: subframe guard JS contains an embedded NUL byte")
+                    artery.bridge.close_fd(ipc_fd)
+                    return 1
+                }
+            }
+            let cfb = std.ffi.CStr.from_str(fallback_html) catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("artery_shell_gtk: fallback HTML contains an embedded NUL byte")
+                    artery.bridge.close_fd(ipc_fd)
+                    return 1
+                }
+            }
             GtkShim.run(
                 curl,
                 cguard,
@@ -204,9 +331,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 if transparent { 1i32 } else { 0i32 },
                 if opts.inspector { 1i32 } else { 0i32 },
                 if degraded { 1i32 } else { 0i32 },
-                .None,
-                .None,
-                .None,
+                ipc_fd,
+                win_size.width.to_i32(),
+                win_size.height.to_i32(),
+                ipc_fd.to_u64(),
+                .Some(GtkShim.on_message_ptr()),
+                .Some(GtkShim.check_origin_ptr()),
             )
         }
         // Preserve exit codes 87 (RETRY_WITHOUT_DMABUF) / 88 (DEGRADED_EXHAUSTED).
