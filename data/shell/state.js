@@ -265,7 +265,6 @@ const outputs = new Map(); // name -> desktop elements + workspace + barHidden
  * screen starts on the configured workspace and the arrangement it was showing
  * is hosted by nobody; the next save then writes that reset into the file. */
 const rememberedOutputWorkspaces = new Map(); // name -> workspace
-const physicalOutputs = new Map(); // name -> physical head info, including mirrors/off
 /* The film currently set as the wallpaper, or null when there is not one.
  * The media element is per output, but the setting is one value, so it lives
  * here where a desktop created by a later output.layout can be given it. */
@@ -377,35 +376,7 @@ let mprisPlayer = null;
  * or null when nothing has arrived. Only sent while a battery widget is
  * on the bar — lid policy can still run without one. */
 let powerState = null;
-/* The settings panel: whether it is on screen, which window had the keyboard
- * before it took it, whether a display change is waiting to be confirmed, and
- * where the last save went (null when there has not been one this opening).
- *
- * The panel keeps no copy of any setting. Everything it draws comes out of
- * `shellConfig` and the outputs map below, so a value it has just sent is not
- * shown until the compositor has echoed it back — see settings.js for why. */
-let settingsOpen = false;
-let settingsRestoreId = null;
-let settingsConfirming = false;
-let settingsSaved = null;
-/* Why the last thing the panel asked for did not happen, in the compositor's
- * words, or null when it has not been refused. It carries the `error` context
- * (`config.save`, `output.configure`, `config.wallpaper`) so the footer can
- * say "Not saved" for a file that was not written and "Not applied" for a
- * change the compositor refused. Kept apart from settingsSaved so a refusal
- * cannot be drawn as the standing "not saved yet" hint — somebody reading
- * that walks away believing the settings are on disk. */
-let settingsSaveError = null;
-/* The last `config` event, whole.
- *
- * Every other consumer of that message pulls out the one field it cares about
- * and lands it somewhere — a CSS custom property, a class on the document, a
- * variable here — which is right for the things that are *applied*. The
- * settings panel needs the opposite: the values as the compositor last stated
- * them, so it can draw a switch in the position it is really in rather than in
- * the position the page happens to have rendered. Reading them back out of the
- * stylesheet would be a parser nobody needs, and would answer with the
- * shell's fallback where the compositor said nothing. */
+/* The last `config` event, whole, as the compositor last stated it. */
 let shellConfig = {};
 /* The clipboard history, as the compositor last sent it, and whether the
  * picker is on screen. The entries are kept whether or not it is open, because
@@ -539,20 +510,18 @@ function registerWidget(name, descriptor) {
   commitExtensionRegistration('widget', name, descriptor, widgetRegistry, widgetLoadGeneration);
 }
 
-/* An extension may declare its options so the settings panel can draw them as
- * real controls. The schema is an array of { key, type, ... } entries; absent
- * is fine (the extension just has no panel controls). A malformed schema is
- * refused at registration so a bad script cannot break the panel later. The
- * shape is shared by every extension family that carries options — wallpaper
- * and widget — so the panel reads them the same way.
+/* An extension may declare its options schema. The schema is an array of
+ * { key, type, ... } entries; absent is fine. A malformed schema is refused at
+ * registration so a bad script cannot break consumers later. The shape is
+ * shared by every extension family that carries options — wallpaper and
+ * widget.
  *
  * The numeric bounds are checked here as well as the key and type: a `NaN`
  * or string `min` made every `<`/`>` comparison false, silently disabling
- * the panel's refusal of out-of-range values, and a `step` of zero or less
- * cannot be stepped by at all. A `default` the entry itself would refuse is
- * a schema contradicting itself, so it is refused here too. `choice`
- * needs its list, and a type the panel does not draw is refused rather
- * than silently never appearing. */
+ * out-of-range checks, and a `step` of zero or less cannot be stepped by at
+ * all. A `default` the entry itself would refuse is a schema contradicting
+ * itself, so it is refused here too. `choice` needs its list, and a type the
+ * schema layer does not understand is refused rather than silently ignored. */
 function validOptionsSchema(options) {
   if (options === undefined) return true;
   if (!Array.isArray(options)) return false;
@@ -844,7 +813,6 @@ const clipboardEl = document.getElementById('clipboard');
 const launcherEl = document.getElementById('launcher');
 const notificationCentreEl = document.getElementById('notification-centre');
 const calendarEl = document.getElementById('calendar');
-const settingsEl = document.getElementById('settings');
 const lockEl = document.getElementById('lock');
 const desktopTemplate = document.getElementById('desktop-template');
 const windowTemplate = document.getElementById('window-template');

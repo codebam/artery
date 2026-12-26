@@ -108,8 +108,8 @@ function normalizeChord(input) {
 
 /* Whether two chords — either side an event or a string — are the same
  * chord. The comparison every surface that matches a chord by hand should
- * be making (and the one the network passphrase box, the settings field
- * boxes and the lock box make below, through `isKeyChord`): so a binding
+ * be making (and the one the network passphrase box and the lock box make
+ * below, through `isKeyChord`): so a binding
  * written "Shift+Ctrl+x" fires on the same press as one written
  * "Ctrl+Shift+x", whichever way round the user was holding them. */
 function chordsEqual(a, b) {
@@ -148,8 +148,8 @@ function isRepeatKeydown(event) {
  * should take down. Escape at the document level (commands.js) asks this
  * stack which surface is topmost instead of closing the one surface it
  * happens to know about, so a press closes exactly one surface: the last
- * one opened, never the settings panel underneath a picker that opened
- * after it, and never every open surface at once. */
+ * one opened, never a picker underneath another that opened after it, and
+ * never every open surface at once. */
 const keyNavStack = [];
 function keyNavTop() {
   return keyNavStack.length ? keyNavStack[keyNavStack.length - 1] : null;
