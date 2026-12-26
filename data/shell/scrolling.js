@@ -1,10 +1,9 @@
 /* SPDX-License-Identifier: MIT
  *
- * The scrolling layout, and the overview.
+ * The scrolling layout.
  *
  * niri's model: an endless strip of columns that scrolls to follow focus, where
- * opening a window never resizes the ones already open. The overview lives here
- * because it is the same problem — every workspace laid out at once, scaled.
+ * opening a window never resizes the ones already open.
  *
  * One of the ordered scripts that make up the shell; see index.html for the
  * load order and shell.md for what the whole is meant to do.
@@ -17,10 +16,227 @@
  * given: opening a window never reflows the ones already there, it just makes
  * the strip longer. The view scrolls to keep the focused column on screen.
  *
- * The tree still holds the structure — the root's children are the columns —
- * so everything that walks or edits it keeps working. What differs is the
- * rendering: fixed widths and a scroll offset instead of flex-grow.
+ * The column stack still uses the shared tree shape: the workspace root is a
+ * horizontal split whose children are the columns, and a multi-window column
+ * is a vertical split of leaves. Nothing here computes a rectangle — flexbox
+ * lays out a column's stack and geometry.js measures where it landed.
  * --------------------------------------------------------------------- */
+
+function newSplit(dir) {
+  return { type: 'split', dir, children: [], weight: 1, layout: 'split', active: 0 };
+}
+
+function newLeaf(id) {
+  return { type: 'leaf', id, weight: 1 };
+}
+
+function workspaceRoot(n) {
+  if (ensureWorkspace(n) === null) return newSplit('horizontal');
+  if (!workspaces.has(n)) workspaces.set(n, newSplit('horizontal'));
+  return workspaces.get(n);
+}
+
+function* walk(node, parent = null) {
+  if (node.type === 'leaf') {
+    yield [node, parent];
+    return;
+  }
+  for (const child of node.children) yield* walk(child, node);
+}
+
+/* Leaf positions, keyed by `treeGeneration`, with the same verification as
+ * before so a structural edit that forgot to bump the generation costs a walk
+ * rather than returning a stale parent. */
+let leafIndex = new Map();
+let leafIndexGeneration = -1;
+
+function rebuildLeafIndex() {
+  leafIndex.clear();
+  for (const [n, root] of workspaces) {
+    for (const [leaf, parent] of walk(root)) {
+      leafIndex.set(leaf.id, { leaf, parent, workspace: n, root });
+    }
+  }
+  leafIndexGeneration = treeGeneration;
+}
+
+function findLeaf(id) {
+  const cached = leafIndexGeneration === treeGeneration
+    ? leafIndex.get(id) : null;
+  if (cached && cached.leaf.id === id &&
+      cached.parent.children.includes(cached.leaf) &&
+      workspaces.get(cached.workspace) === cached.root) {
+    return cached;
+  }
+  rebuildLeafIndex();
+  return leafIndex.get(id) ?? null;
+}
+
+function leavesOf(n) {
+  const root = workspaces.get(n);
+  return root ? [...walk(root)].map(([leaf]) => leaf) : [];
+}
+
+/* The fullscreen window on a workspace, if any. */
+function fullscreenOn(workspace) {
+  return workspace !== null && workspace !== undefined
+    ? fullscreens.get(workspace) ?? null : null;
+}
+
+function isFullscreen(id) {
+  if (id == null) return false;
+  return fullscreenOn(workspaceOf(id)) === id;
+}
+
+function forgetFullscreen(id) {
+  let forgotten = false;
+  for (const [workspace, kept] of [...fullscreens]) {
+    if (kept !== id) continue;
+    fullscreens.delete(workspace);
+    forgotten = true;
+  }
+  return forgotten;
+}
+
+function maximizedOn(workspace) {
+  return workspace !== null && workspace !== undefined
+    ? maximized.get(workspace) ?? null : null;
+}
+
+function isMaximized(id) {
+  if (id == null) return false;
+  return maximizedOn(workspaceOf(id)) === id;
+}
+
+function isMinimized(id) {
+  return id != null && views.get(id)?.minimized === true;
+}
+
+/* Which workspace a window is on, in the strip or floating. */
+function workspaceOf(id) {
+  const floating = floatingOf(id);
+  if (floating) return floating.workspace;
+  return findLeaf(id)?.workspace ?? null;
+}
+
+/* Every window on a workspace: strip columns first, floating over the top. */
+function idsOf(n) {
+  const ids = leavesOf(n).map((leaf) => leaf.id)
+    .filter((id) => views.has(id) && !views.get(id)?.special);
+  for (const [id, floating] of floatingEntries()) {
+    if (floating.workspace === n) ids.push(id);
+  }
+  return ids;
+}
+
+function findParentOf(node, target) {
+  if (node.type === 'leaf') return null;
+  if (node.children.includes(target)) return node;
+  for (const child of node.children) {
+    const found = findParentOf(child, target);
+    if (found) return found;
+  }
+  return null;
+}
+
+/* Drop empty stacks and inline lone nested stacks. A workspace root is never
+ * inlined: its children are the strip's columns, and flattening a single
+ * multi-window column into the root would turn its stack into columns. */
+function collapse(node, isRoot = false) {
+  if (node.type === 'leaf') return;
+  node.children.forEach((child) => collapse(child));
+  node.children = node.children.filter(
+    (c) => c.type === 'leaf' || c.children.length > 0);
+
+  if (node.children.length === 1 && node.children[0].type === 'split' && !isRoot) {
+    const only = node.children[0];
+    node.dir = only.dir;
+    node.children = only.children;
+  }
+
+  if (node.children.length === 1) {
+    node.children[0].weight = 1;
+  }
+}
+
+function removeLeaf(id) {
+  const found = findLeaf(id);
+  if (!found) return;
+  found.parent.children =
+    found.parent.children.filter((c) => c.id !== id);
+  collapse(workspaces.get(found.workspace), true);
+}
+
+/* A new window is a new column placed just right of the focused one, with the
+ * default column width. Nothing already open changes size. */
+function insertLeaf(workspace, id) {
+  const root = workspaceRoot(workspace);
+  root.dir = 'horizontal';
+  const leaf = newLeaf(id);
+  leaf.width = COLUMN_WIDTHS[1];
+  const index = root.children.findIndex(containsFocus);
+  root.children.splice(index < 0 ? root.children.length : index + 1, 0, leaf);
+}
+
+function containsFocus(node) {
+  if (focusedId == null) return false;
+  if (node.type === 'leaf') return node.id === focusedId;
+  return [...walk(node)].some(([leaf]) => leaf.id === focusedId);
+}
+
+function hasLayoutView(node) {
+  if (node.type === 'leaf') return views.has(node.id) && !isMinimized(node.id);
+  return [...walk(node)].some(([leaf]) => views.has(leaf.id) && !isMinimized(leaf.id));
+}
+
+/* Render one column's vertical stack (or a subtree handed to a layout
+ * extension). Columns themselves are laid out horizontally by renderStrip. */
+function renderTree(node) {
+  if (node.type === 'leaf') {
+    const view = views.get(node.id);
+    if (!view || isMinimized(node.id)) return null;
+    renderedIds.add(node.id);
+    const pseudo = view.pseudotile;
+    const active = Boolean(pseudo) && !isFullscreen(node.id)
+      && layoutModeOf(renderingWorkspace ?? workspaceOf(node.id)) === 'scrolling';
+    view.el.classList.toggle('pseudotiled', active);
+    if (!active) {
+      view.el.style.flexGrow = String(node.weight ?? 1);
+      Object.assign(view.el.style, {
+        width: '', height: '',
+        maxWidth: view.maxWidth > 0 ? `${view.maxWidth}px` : '',
+        maxHeight: view.maxHeight > 0 ? `${view.maxHeight}px` : '',
+        minWidth: view.minWidth > 0 ? `${view.minWidth}px` : '',
+        minHeight: view.minHeight > 0 ? `${view.minHeight}px` : '',
+      });
+      return view.el;
+    }
+
+    const slot = document.createElement('div');
+    slot.className = 'pseudotile-slot';
+    slot.style.flexGrow = String(node.weight ?? 1);
+    Object.assign(view.el.style, {
+      flexGrow: '0',
+      width: `${Math.max(pseudo.width, view.minWidth || 1)}px`,
+      height: `${Math.max(pseudo.height, view.minHeight || 1)}px`,
+      maxWidth: '100%', maxHeight: '100%', minWidth: '0', minHeight: '0',
+    });
+    slot.append(view.el);
+    return slot;
+  }
+
+  const el = document.createElement('div');
+  el.className = `split ${node.dir}`;
+  el.style.flexGrow = String(node.weight ?? 1);
+
+  const rendered = [];
+  for (const child of node.children) {
+    const childEl = renderTree(child);
+    if (childEl) rendered.push(childEl);
+  }
+  for (const childEl of rendered) el.append(childEl);
+  return rendered.length > 0 ? el : null;
+}
 
 /* Column widths as a fraction of the output, cycled by layout.column.width.
  * Same set as niri's default preset list. */
@@ -122,27 +338,21 @@ function edgeGapPx(workspace) {
 
 const COLUMN_HEIGHTS = [1 / 3, 1 / 2, 2 / 3, 1];
 
-/* `area` may be supplied by the caller. The overview renders a strip into a
- * container that is not in the document yet, and an unattached element measures
- * zero — which collapsed every column to nothing and left the windows sized by
- * their own content instead of by the layout. */
-function renderStrip(root, output, area = null) {
+function renderStrip(root, output) {
   const strip = document.createElement('div');
   strip.className = 'strip';
 
-  if (area === null) {
-    /* The measured rect is the border box, and `.windows` is padded by the
-       edge gap (inner + outer) on every side. Sizing columns against it makes
-       a full-width column two gaps wider than the space it can actually occupy
-       — it overflowed the right edge and never sat centred. The strip lives
-       inside the padding, so that is what it has to be measured against. */
-    const rect = output.windowsEl.getBoundingClientRect();
-    if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
-      return strip;
-    }
-    const pad = edgeGapPx(output.workspace);
-    area = { width: rect.width - pad * 2, height: rect.height - pad * 2 };
+  /* The measured rect is the border box, and `.windows` is padded by the
+     edge gap (inner + outer) on every side. Sizing columns against it makes
+     a full-width column two gaps wider than the space it can actually occupy
+     — it overflowed the right edge and never sat centred. The strip lives
+     inside the padding, so that is what it has to be measured against. */
+  const rect = output.windowsEl.getBoundingClientRect();
+  if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
+    return strip;
   }
+  const pad = edgeGapPx(output.workspace);
+  const area = { width: rect.width - pad * 2, height: rect.height - pad * 2 };
   if (!Number.isFinite(area.width) || !Number.isFinite(area.height)) {
     return strip;
   }
@@ -246,25 +456,20 @@ function renderStrip(root, output, area = null) {
   return columns.length > 0 ? strip : null;
 }
 
-/* Reshape existing workspaces when the layout model changes at runtime.
- *
- * The two models share the tree but read it differently: the strip needs the
- * root to be horizontal with one child per column, and each column to carry a
- * width. Coming back the other way, those widths are meaningless and the tabbed
- * containers a strip never has are left alone. Without this a switch mid-session
- * renders a tree the new model cannot make sense of. */
+/* Normalise a workspace's root and columns to the strip's shape: a horizontal
+ * root whose children are columns, each column at a width and vertical stacks
+ * stacked vertically. Used on config and layout changes and after a restore. */
 function normaliseForLayout(workspace = null) {
   for (const [n, root] of workspaces) {
     if (workspace !== null && workspace !== n) continue;
-    if (layoutModeOf(n) === 'scrolling') {
-      root.dir = 'horizontal';
-      root.layout = 'split';
-      for (const column of root.children) {
-        if (column.width === undefined) column.width = COLUMN_WIDTHS[1];
-        if (column.type === 'split') column.dir = 'vertical';
+    root.dir = 'horizontal';
+    root.layout = 'split';
+    for (const column of root.children) {
+      if (column.width === undefined) column.width = COLUMN_WIDTHS[1];
+      if (column.type === 'split') {
+        column.dir = 'vertical';
+        column.layout = 'split';
       }
-    } else {
-      for (const column of root.children) delete column.width;
     }
   }
   if (workspace !== null) {
@@ -272,201 +477,6 @@ function normaliseForLayout(workspace = null) {
   } else {
     scrollOffsets.clear();
   }
-}
-
-/* Every workspace at once, laid out as a grid of miniature desktops.
- *
- * Each thumbnail renders the workspace's real tree — the same renderTree and
- * renderStrip used for the live layout — inside a container sized to the output
- * and then scaled down. That is what makes the miniatures accurate rather than
- * an approximation of the layout: they *are* the layout, drawn smaller.
- *
- * The windows inside are real surfaces. The compositor shrinks them for us,
- * told through the scale on view.layout, so nothing is asked to resize. */
-/* Which workspaces each output shows in the overview.
- *
- * A window element exists once in the DOM, so a workspace can only be drawn on
- * one screen — rendering every workspace on every output would have each grid
- * steal the windows from the last. Dealing them out instead means both monitors
- * are used, which is the point of having two.
- *
- * Each output keeps the workspace it is currently displaying, so the thumbnail
- * of what you were just looking at is on the screen you were looking at. The
- * rest are dealt round-robin in order. */
-function overviewAssignment() {
-  /* Every workspace, not only the occupied ones. An overview is how you get
-     somewhere, and the empty workspace you want to move a window to has to be
-     visible to be a target. It also keeps the grid a grid: with one workspace
-     in use the alternative is a single cell at almost full size, which looks
-     like nothing happened. */
-  const names = [...outputs.keys()];
-  const assignment = new Map(names.map((name) => [name, []]));
-  /* No outputs, no grid: there is no name to deal a workspace to. */
-  if (names.length === 0) return assignment;
-
-  const remaining = sortedWorkspaceIds();
-  for (const name of names) {
-    const own = outputs.get(name).workspace;
-    const at = remaining.indexOf(own);
-    if (at >= 0) {
-      remaining.splice(at, 1);
-      assignment.get(name).push(own);
-    }
-  }
-
-  let turn = 0;
-  for (const n of remaining) {
-    assignment.get(names[turn % names.length]).push(n);
-    turn++;
-  }
-
-  for (const list of assignment.values()) list.sort((a, b) => a - b);
-  return assignment;
-}
-
-function renderOverview(output, list) {
-  const grid = document.createElement('div');
-  grid.className = 'overview';
-
-  if (list.length === 0) return grid;
-  const area = output.windowsEl.getBoundingClientRect();
-  if (!area || !Number.isFinite(area.width) || !Number.isFinite(area.height)
-      || area.width <= 0 || area.height <= 0) {
-    return grid;
-  }
-
-  /* Squarish grid: enough columns that the thumbnails stay wide rather than
-     tall, since an output is wider than it is high. */
-  const columns = Math.ceil(Math.sqrt(list.length)) || 1;
-  const rows = Math.ceil(list.length / columns);
-
-  /* Each thumbnail is a picture of a monitor, so it is shaped like one.
-   *
-   * The grid tracks are whatever shape the grid is divided into, which on an
-   * ultrawide with four workspaces is nothing like the output: the miniature
-   * inside was scaled to fit and pinned to the top left, so every thumbnail
-   * was a monitor-shaped image in the corner of a differently-shaped box, with
-   * dead space down one side. Sizing the box from the output's own ratio makes
-   * the two the same thing, and the miniature then fills it exactly.
-   *
-   * The gaps and the padding come out of the available space first — they are
-   * `--gap * 2` in the stylesheet, and a track worked out without them is wider
-   * than the track that gets laid out, which puts the last column off the edge. */
-  const spacing = gapPx() * 2;
-  const trackWidth = (area.width - spacing * (columns + 1)) / columns;
-  const trackHeight = (area.height - spacing * (rows + 1)) / rows;
-  const ratio = area.width / area.height;
-  /* Whichever of the two runs out first, so the box fits its track in both
-     directions and keeps the ratio. */
-  const thumbWidth = Math.max(0, Math.min(trackWidth, trackHeight * ratio));
-  const thumbHeight = ratio > 0 ? thumbWidth / ratio : 0;
-  const scale = thumbWidth / area.width;
-  if (!Number.isFinite(scale) || scale <= 0) return grid;
-
-  grid.style.gridTemplateColumns = `repeat(${columns}, 1fr)`;
-  /* Explicit rows as well, so the tracks are even and the last row is the
-     same height as the others rather than being sized by its content — which
-     is what decides whether the grid reads as centred. */
-  grid.style.gridTemplateRows = `repeat(${rows}, 1fr)`;
-
-  /* And the same overview for an engine that has no grid — Servo, today. The
-     two declarations above are dropped there and `@supports not (display:
-     grid)` in shell.css lays the thumbnails out as a wrapping flex row
-     instead; what that needs from here is the width one full row takes, or it
-     wraps wherever the output's width happens to run out. Ceiled, because the
-     track arithmetic makes `columns` of them fit exactly and a fraction over
-     wraps a row one thumbnail early.
-
-     Asked of the engine rather than assumed: this is the one thing the
-     stylesheet cannot tell the script. An engine too old to answer at all is
-     treated as having no grid, which costs it a layout it can do and gives it
-     a desktop either way. */
-  if (!(typeof CSS === 'object' && CSS.supports
-        && CSS.supports('display', 'grid'))) {
-    grid.style.maxWidth =
-      `${Math.ceil(columns * thumbWidth + (columns + 1) * spacing)}px`;
-    grid.style.marginInline = 'auto';
-  }
-
-  for (const n of list) {
-    const cell = document.createElement('div');
-    cell.className = 'thumb'
-      + (n === output.workspace ? ' current' : '')
-      + (idsOf(n).length === 0 ? ' empty-workspace' : '');
-
-    const label = document.createElement('span');
-    label.className = 'thumb-label';
-    label.textContent = String(n);
-    cell.append(label);
-
-    /* The box is the monitor's shape, and centred in its track by the grid's
-       `place-items` — a thumbnail that fills its track would not need this,
-       and one that keeps a ratio always has slack in one direction. */
-    cell.style.width = `${thumbWidth}px`;
-    cell.style.height = `${thumbHeight}px`;
-
-    const inner = document.createElement('div');
-    inner.className = 'thumb-inner';
-    inner.style.width = `${area.width}px`;
-    inner.style.height = `${area.height}px`;
-    inner.style.transform = `scale(${scale})`;
-
-    const root = workspaces.get(n);
-    const prevRendering = renderingWorkspace;
-    renderingWorkspace = n;
-    let rendered = null;
-    try {
-      rendered = root
-        ? (layoutModeOf(n) === 'scrolling'
-          ? renderStrip(root, { ...output, workspace: n },
-            { width: area.width, height: area.height })
-          : renderTree(root))
-        : null;
-    } finally {
-      renderingWorkspace = prevRendering;
-    }
-    if (rendered) inner.append(rendered);
-
-    /* Floating windows belong to the thumbnail of their own workspace too. */
-    for (const [id, floating, view] of floatingEntries()) {
-      if (floating.workspace !== n || isMinimized(id)) continue;
-      view.el.classList.add('floating');
-      Object.assign(view.el.style, {
-        left: `${floating.x}px`, top: `${floating.y}px`,
-        width: `${floating.width}px`, height: `${floating.height}px`,
-      });
-      inner.append(view.el);
-      renderedIds.add(id);
-    }
-
-    /* Everything drawn in this thumbnail is drawn at its scale, and clipped to
-       the thumbnail rather than to the whole output — otherwise a window whose
-       layout overflows spills across its neighbours, since the surfaces the
-       compositor draws are not bounded by the thumbnail's `overflow: hidden`. */
-    for (const id of idsOf(n)) {
-      /* Not every leaf has a window: a restored session leaves slots in the
-         tree for applications that have not come back yet. */
-      const view = views.get(id);
-      if (view) view.overview = { scale, cell };
-    }
-
-    overviewThumbs.set(n, cell);
-
-    cell.append(inner);
-    cell.addEventListener('mousedown', () => {
-      /* Switch the output the thumbnail is on, not whichever was last active:
-         clicking a workspace on the right monitor means you want it there. */
-      setOverview(false);
-      setActiveOutput(output.name);
-      /* The workspace already showing is not a switch: `switchWorkspace`
-         treats "already there" as auto-back-and-forth and would take you to
-         the previous workspace instead of just closing the overview. */
-      if (output.workspace !== n) switchWorkspace(output.name, n);
-    });
-    grid.append(cell);
-  }
-
-  return grid;
 }
 
 /* ------------------------------------------------------------------------

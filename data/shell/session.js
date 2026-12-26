@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * Remembering the layout, restoring slots, and workspace/overview transitions.
+ * Remembering the layout, restoring slots, and workspace transitions.
  *
  * The saved blob is this file's own format; the compositor stores and returns it
  * without interpreting it. Slots are how a restored layout waits for the
@@ -16,34 +16,89 @@
 /* Serialise a subtree, replacing each window with the application that was in
  * it. A leaf whose application is unknown — a slot that was never claimed — is
  * dropped rather than written back out, or an application that never returns
- * would haunt the layout across every future restart. */
-function serialiseNode(node) {
-  if (node.type === 'leaf') {
-    const view = views.get(node.id);
-    const swallowed = view?.swallowParent != null
-      ? views.get(view.swallowParent) : null;
-    const identity = swallowed ?? view;
-    const app = swallowed
-      ? (swallowed.app_id || swallowed.title || swallowed.tag)
-      : (view ? (view.app_id || view.title || view.tag) : node.app);
-    if (!app) return null;
-    return {
-      type: 'leaf', app,
-      ...(identity?.tag ? { tag: identity.tag } : (node.tag ? { tag: node.tag } : {})),
-      weight: node.weight ?? 1,
-      ...(node.width !== undefined ? { width: node.width } : {}),
-      ...(identity?.pseudotile ? { pseudotile: identity.pseudotile }
-        : (node.pseudotile ? { pseudotile: node.pseudotile } : {})),
-    };
+ * would haunt the layout across every future restart.
+ *
+ * Like reviveNode, the walk is iterative on an explicit stack: depth is
+ * derived from the node budget (MAX_SESSION_DEPTH), so a restored chain can
+ * be thousands of levels deep and recursing here would overflow the call
+ * stack. */
+function serialiseNode(root) {
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return null;
+
+  let serialisedRoot = null;
+  const rootFrame = { node: root, split: null, children: null,
+    entered: false, next: 0 };
+  const stack = [rootFrame];
+
+  const attach = (todo, serialised) => {
+    if (!serialised) return;
+    if (!todo) {
+      serialisedRoot = serialised;
+      return;
+    }
+    todo.split.children.push(serialised);
+  };
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    const { node } = frame;
+
+    if (!frame.entered) {
+      frame.entered = true;
+      if (node.type === 'leaf') {
+        const view = views.get(node.id);
+        const swallowed = view?.swallowParent != null
+          ? views.get(view.swallowParent) : null;
+        const identity = swallowed ?? view;
+        const app = swallowed
+          ? (swallowed.app_id || swallowed.title || swallowed.tag)
+          : (view ? (view.app_id || view.title || view.tag) : node.app);
+        stack.pop();
+        if (app) {
+          attach(stack[stack.length - 1] ?? null, {
+            type: 'leaf', app,
+            ...(identity?.tag ? { tag: identity.tag } : (node.tag ? { tag: node.tag } : {})),
+            weight: node.weight ?? 1,
+            ...(node.width !== undefined ? { width: node.width } : {}),
+            ...(identity?.pseudotile ? { pseudotile: identity.pseudotile }
+              : (node.pseudotile ? { pseudotile: node.pseudotile } : {})),
+          });
+        }
+        continue;
+      }
+
+      /* Anything neither leaf nor split was not written by this shell; drop
+         it rather than inventing an empty split. */
+      if (node.type !== 'split') {
+        stack.pop();
+        continue;
+      }
+
+      frame.split = {
+        type: 'split', dir: node.dir, layout: 'split',
+        weight: node.weight ?? 1, active: node.active ?? 0, children: [],
+        ...(node.width !== undefined ? { width: node.width } : {}),
+      };
+      frame.children = Array.isArray(node.children) ? node.children : [];
+      frame.next = 0;
+    }
+
+    if (frame.next < frame.children.length) {
+      const child = frame.children[frame.next++];
+      if (child && typeof child === 'object' && !Array.isArray(child)) {
+        stack.push({ node: child, split: null, children: null,
+          entered: false, next: 0 });
+      }
+      continue;
+    }
+
+    const split = frame.split;
+    stack.pop();
+    attach(stack[stack.length - 1] ?? null,
+      split.children.length > 0 ? split : null);
   }
 
-  const children = node.children.map(serialiseNode).filter(Boolean);
-  if (children.length === 0) return null;
-  return {
-    type: 'split', dir: node.dir, layout: node.layout ?? 'split',
-    weight: node.weight ?? 1, active: node.active ?? 0, children,
-    ...(node.width !== undefined ? { width: node.width } : {}),
-  };
+  return serialisedRoot;
 }
 
 function serialiseSession() {
@@ -55,19 +110,7 @@ function serialiseSession() {
     workspace_homes: Object.fromEntries(workspaceHomes),
     workspace_state: Object.fromEntries(workspaceRuntime),
     notification_dnd: notificationDndManual,
-    /* Where everything sits on the canvas's planes, and where each plane is
-       being looked at from. Written whatever the layout is, so that switching
-       away from the canvas and restarting does not lose the arrangement — the
-       tree survives a layout switch for the same reason, and the plane is as
-       much a layout as the tree is. Empty until something has run the canvas,
-       and skipped entirely when it is, so the file gains nothing for a desktop
-       that never uses it. */
-    canvas: serialiseCanvas(),
   };
-  if (saved.canvas.places.length === 0
-    && Object.keys(saved.canvas.viewports).length === 0) {
-    delete saved.canvas;
-  }
 
   for (const [n, root] of workspaces) {
     const tree = serialiseNode(root);
@@ -96,15 +139,24 @@ function serialiseSession() {
     });
   }
   for (const [name, output] of outputs) {
-    saved.outputs[name] = {
-      workspace: output.workspace,
-      ...(output.previous != null ? { previous: output.previous } : {}),
-    };
+    /* defineProperty rather than assignment: an output named "__proto__"
+       would otherwise invoke Object.prototype's setter and silently write
+       nothing (or replace the map's prototype). */
+    Object.defineProperty(saved.outputs, name, {
+      value: {
+        workspace: output.workspace,
+        ...(output.previous != null ? { previous: output.previous } : {}),
+      },
+      enumerable: true, configurable: true, writable: true,
+    });
   }
   return saved;
 }
 
 let saveTimer = null;
+/* Pending timeout that gives up on restored slots, tracked so a re-restore or
+ * an explicit drop can cancel the old handle instead of leaking it. */
+let slotTimeoutId = null;
 
 /* The control socket's line cap: `MAX_PENDING` in `crates/viewport/src/framing.rs`.
  * A client that crosses it is disconnected — the whole shell connection, not
@@ -132,8 +184,8 @@ const MAX_SAVE_FRAME_BYTES = (1 << 20) - (4 << 10);
  * budget. A nest of any shape holds depth <= nodes - 1, because every level
  * on the path to a leaf is a node — so the deepest tree the budget allows
  * is 9999 levels, and `MAX_SESSION_DEPTH = MAX_SESSION_NODES - 1` is
- * exactly that bound. It has to be: spiral and bsp build a right-leaning
- * nest whose depth is N-1 for N windows (dynamic.js `nest`), so an
+ * exactly that bound. It has to be: a chain of N windows can form a nest
+ * whose depth is N-1, so an
  * independent depth cap of 64 truncated every such workspace past 64
  * windows on restore, silently losing the tail. The node budget alone is
  * what keeps the walk finite — a chain deeper than the budget spends it
@@ -162,7 +214,7 @@ const MAX_SESSION_ENTRIES = 4096;
  * before `slice()` drops the tail would defeat this cap and could stall or OOM
  * startup, since `session.restore` arrives before the initial Config. */
 function forEachSessionEntry(map, visit) {
-  if (!map || typeof map !== 'object') return;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return;
   let count = 0;
   for (const key in map) {
     if (!Object.hasOwn(map, key)) continue;
@@ -172,194 +224,35 @@ function forEachSessionEntry(map, visit) {
   }
 }
 
-/* The restore contract, and the part of it the compositor's checker
- * (`check_layout` in `crates/viewport/src/session.rs`) shares, enforced on
- * both sides of the file where they overlap:
- *
- *   - `version` is the integer 1 exactly — not 1.0, not "1", not anything
- *     else. The checker refuses to write a header it is not, and `JSON.parse`
- *     reads 1.0 as the integer 1, so the integer test alone would accept
- *     bytes the checker refuses; the raw token is checked instead (see
- *     `firstVersionToken`).
- *   - no duplicate top-level `version` key. `JSON.parse` is last-wins, so
- *     `{"version":2,"version":1,...}` restores as version 1 here while the
- *     checker, which validates every occurrence, refuses to write it. The
- *     same bytes must not save on one side and restore differently on the
- *     other.
- *   - `workspaces` is an object, and there is no duplicate top-level
- *     `workspaces` key. These are the shell's own: the restore below reads
- *     its trees from `workspaces`, so a document without one restores as
- *     nothing. The checker neither requires nor reads it — a blob can be a
- *     bare version header — and a workspace tree the shell cannot restore is
- *     refused here, on the way back in.
- *
- * `saved` is the `JSON.parse` result; `text` is the raw document. Returns the
- * refusal reason, or null when this restore can use the document.
- * The scan is a shallow token walk over the top level only — it never
- * descends into a value, so nesting bounded by `MAX_SESSION_DEPTH` on the
- * tree walk is untouched, and a document too large to be a layout at all is
- * refused by size before this runs (the compositor's 1 MiB cap). */
-function layoutContractRefusal(saved, text) {
+/* Shape this restore needs from a parsed session document: an object with
+ * `version: 1` and a `workspaces` map to read trees from. Standard JSON.parse
+ * rules apply to the text itself — syntax errors throw, duplicate keys are
+ * last-wins, and `1.0`/`1e0` parse to the number 1.
+ * Returns the refusal reason, or null when the document can be used. */
+function sessionSchemaRefusal(saved) {
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
     return 'not an object';
   }
-  if (!Number.isInteger(saved.version) || saved.version !== 1) {
+  if (saved.version !== 1) {
     return `version ${JSON.stringify(saved.version)}`;
   }
   if (!saved.workspaces || typeof saved.workspaces !== 'object'
       || Array.isArray(saved.workspaces)) {
     return 'workspaces is not an object';
   }
-  const permission = topLevelKeyCounts(text);
-  if (permission === null) return 'not a single JSON object';
-  const { version, workspaces } = permission;
-  if (version !== 1) return `duplicate "version" key (${version} times)`;
-  if (workspaces !== 1) return `duplicate "workspaces" key (${workspaces} times)`;
-  /* The integer-token rule: `1.0`/`1e0` parse to 1 above but are not the
-   * integer the checker requires. The raw token is the first `version`
-   * value, which — the duplicate check having passed — is the only one. */
-  const token = firstVersionToken(text);
-  if (token !== '1') return `non-integer version token ${JSON.stringify(token)}`;
   return null;
-}
-
-/* Count the top-level `version`/`workspaces` keys in a JSON document text,
- * by walking the top-level tokens only. Returns null when the text is not a
- * single object a token walk can read (the `JSON.parse` above has already
- * rejected those, so this is a belt over the braces). Strings are skipped
- * with escapes honoured, so a key-like word inside a value never counts. */
-function topLevelKeyCounts(text) {
-  let i = 0;
-  const skipWs = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i++; };
-  const skipString = () => {
-    i++; // opening quote
-    while (i < text.length) {
-      const c = text[i++];
-      if (c === '\\') i++;
-      else if (c === '"') return true;
-    }
-    return false;
-  };
-  const readString = () => {
-    const start = i;
-    if (!skipString()) return null;
-    try { return JSON.parse(text.slice(start, i)); } catch { return null; }
-  };
-  const skipValue = () => {
-    skipWs();
-    const c = text[i];
-    if (c === '"') return skipString();
-    if (c === '{' || c === '[') {
-      let depth = 0;
-      while (i < text.length) {
-        const ch = text[i++];
-        if (ch === '"') {
-          i--;
-          if (!skipString()) return false;
-        } else if (ch === '{' || ch === '[') depth++;
-        else if (ch === '}' || ch === ']') {
-          depth--;
-          if (depth === 0) return true;
-        }
-      }
-      return false;
-    }
-    // A bare token (number, true, false, null): to the next delimiter.
-    while (i < text.length && !',}] \t\n\r'.includes(text[i])) i++;
-    return true;
-  };
-  skipWs();
-  if (text[i] !== '{') return null;
-  i++;
-  const counts = { version: 0, workspaces: 0 };
-  skipWs();
-  if (text[i] === '}') return counts;
-  for (;;) {
-    skipWs();
-    if (text[i] !== '"') return null;
-    const key = readString();
-    if (key === null) return null;
-    skipWs();
-    if (text[i] !== ':') return null;
-    i++;
-    if (key === 'version') counts.version++;
-    else if (key === 'workspaces') counts.workspaces++;
-    if (!skipValue()) return null;
-    skipWs();
-    if (text[i] === ',') { i++; continue; }
-    if (text[i] === '}') return counts;
-    return null;
-  }
-}
-
-/* The raw token of the first top-level `version` value, or null when there
- * is none the walk can read. Same token walk as `topLevelKeyCounts`. */
-function firstVersionToken(text) {
-  let i = 0;
-  const skipWs = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i++; };
-  const skipString = () => {
-    i++;
-    while (i < text.length) {
-      const c = text[i++];
-      if (c === '\\') i++;
-      else if (c === '"') return true;
-    }
-    return false;
-  };
-  const skipValue = () => {
-    skipWs();
-    const c = text[i];
-    if (c === '"') return skipString();
-    if (c === '{' || c === '[') {
-      let depth = 0;
-      while (i < text.length) {
-        const ch = text[i++];
-        if (ch === '"') { i--; if (!skipString()) return false; }
-        else if (ch === '{' || ch === '[') depth++;
-        else if (ch === '}' || ch === ']') { depth--; if (depth === 0) return true; }
-      }
-      return false;
-    }
-    while (i < text.length && !',}] \t\n\r'.includes(text[i])) i++;
-    return true;
-  };
-  skipWs();
-  if (text[i] !== '{') return null;
-  i++;
-  skipWs();
-  if (text[i] === '}') return null;
-  for (;;) {
-    skipWs();
-    if (text[i] !== '"') return null;
-    const start = i;
-    if (!skipString()) return null;
-    let key;
-    try { key = JSON.parse(text.slice(start, i)); } catch { return null; }
-    skipWs();
-    if (text[i] !== ':') return null;
-    i++;
-    skipWs();
-    if (key === 'version') {
-      const tokenStart = i;
-      if (!skipValue()) return null;
-      return text.slice(tokenStart, i).trim();
-    }
-    if (!skipValue()) return null;
-    skipWs();
-    if (text[i] === ',') { i++; continue; }
-    return null;
-  }
 }
 
 /* A saved number only becomes layout state if it is a finite number; NaN and
  * Infinity parse (1e400 parses to Infinity) and reach the DOM style as a
  * string no layout can recover from. */
+const SESSION_MIN_WEIGHT = 0.15;
+
 function safeSessionWeight(value) {
   if (!Number.isFinite(value) || value <= 0) return 1;
-  /* The floor a divider drag already applies. A restored 0.01 would otherwise
-     let shiftWeightBetween clamp against total - MIN_WEIGHT and write a
-     negative flex-grow on the first drag. */
-  return Math.max(MIN_WEIGHT, Math.min(value, MAX_SESSION_WEIGHT));
+  /* Restored weights stay above a small floor so a stacked column never
+     serialises a zero flex-grow share back into the session file. */
+  return Math.max(SESSION_MIN_WEIGHT, Math.min(value, MAX_SESSION_WEIGHT));
 }
 
 /* Column widths in the scrolling strip are shares of the output, clamped the
@@ -367,6 +260,14 @@ function safeSessionWeight(value) {
 function safeSessionColumnWidth(value) {
   if (!Number.isFinite(value)) return null;
   return Math.max(0.1, Math.min(value, 1));
+}
+
+/* A saved workspace ID arrives as a JSON value. Boolean is rejected rather
+ * than coerced: Number(true) is workspace 1, which is not a workspace anyone
+ * named. */
+function sessionWorkspaceId(value) {
+  if (typeof value === 'boolean') return null;
+  return Number(value);
 }
 
 /* One floating slot, with every drawn field checked. Fields that do not pass
@@ -378,46 +279,16 @@ function sanitizeFloatingSlot(slot) {
     workspace: Number(slot.workspace),
   };
   if (typeof slot.tag === 'string' && slot.tag) clean.tag = slot.tag;
-  for (const key of ['x', 'y', 'width', 'height']) {
-    if (Number.isFinite(slot[key])) clean[key] = slot[key];
-  }
+  if (Number.isFinite(slot.x)) clean.x = slot.x;
+  if (Number.isFinite(slot.y)) clean.y = slot.y;
+  if (Number.isFinite(slot.width) && slot.width > 0) clean.width = slot.width;
+  if (Number.isFinite(slot.height) && slot.height > 0) clean.height = slot.height;
   if (typeof slot.output === 'string') clean.output = slot.output;
   if (typeof slot.special === 'string' && slot.special) clean.special = slot.special;
   if (typeof slot.hidden === 'boolean') clean.hidden = slot.hidden;
   const pseudo = safePseudoDimensions(slot.pseudotile);
   if (pseudo) clean.pseudotile = pseudo;
   return clean;
-}
-
-/* The canvas's saved places and viewports, with the same suspicion applied.
- * restoreCanvas already rejects some of this, but a finite check here is what
- * keeps a wild number from becoming a world coordinate that is multiplied by
- * zoom and turned back into window geometry. */
-function sanitizeCanvasState(saved) {
-  if (!saved || typeof saved !== 'object') return { places: [], viewports: {} };
-  const inCanvasBounds = (value) =>
-    Number.isFinite(value) && Math.abs(value) <= MAX_CANVAS_COORD;
-  const places = (Array.isArray(saved.places) ? saved.places : [])
-    .slice(0, MAX_SESSION_NODES)
-    .filter((slot) => slot && typeof slot === 'object'
-      && typeof slot.app === 'string' && slot.app
-      && inCanvasBounds(slot.x) && inCanvasBounds(slot.y)
-      && inCanvasBounds(slot.width) && slot.width > 0
-      && inCanvasBounds(slot.height) && slot.height > 0)
-    .map((slot) => ({
-      app: slot.app,
-      workspace: Number(slot.workspace),
-      x: slot.x, y: slot.y, width: slot.width, height: slot.height,
-    }));
-  const viewports = {};
-  forEachSessionEntry(saved.viewports, (workspace, viewport) => {
-    if (!viewport || typeof viewport !== 'object'
-        || !inCanvasBounds(viewport.x) || !inCanvasBounds(viewport.y)) return;
-    viewports[workspace] = {
-      x: viewport.x, y: viewport.y, zoom: viewport.zoom,
-    };
-  });
-  return { places, viewports };
 }
 
 /* The bytes the socket will count for this frame. A title or application name
@@ -534,9 +405,18 @@ function reviveNode(root, budget = { nodes: 0 }) {
       const weight = safeSessionWeight(node.weight);
 
       if (node.type === 'leaf') {
+        const hasApp = typeof node.app === 'string' && node.app !== '';
+        const hasTag = typeof node.tag === 'string' && node.tag !== '';
+        /* A slot with neither an application nor a tag can never be claimed
+           by claimSlot/claimFloatSlot, so it would sit as a phantom leaf until
+           the timeout; drop it now. The visit's budget has been charged. */
+        if (!hasApp && !hasTag) {
+          stack.pop();
+          continue;
+        }
         const leaf = newLeaf(nextSlotId--);
-        if (typeof node.app === 'string') leaf.app = node.app;
-        if (typeof node.tag === 'string' && node.tag) leaf.tag = node.tag;
+        if (hasApp) leaf.app = node.app;
+        if (hasTag) leaf.tag = node.tag;
         leaf.weight = weight;
         const width = safeSessionColumnWidth(node.width);
         if (width !== null) leaf.width = width;
@@ -556,7 +436,7 @@ function reviveNode(root, budget = { nodes: 0 }) {
       }
 
       const split = newSplit(node.dir === 'vertical' ? 'vertical' : 'horizontal');
-      split.layout = typeof node.layout === 'string' ? node.layout : 'split';
+      split.layout = 'split';
       split.weight = weight;
       frame.split = split;
       frame.active = Number.isInteger(node.active) && node.active >= 0 ? node.active : 0;
@@ -572,6 +452,10 @@ function reviveNode(root, budget = { nodes: 0 }) {
       if (child && typeof child === 'object' && !Array.isArray(child)) {
         stack.push({ node: child, depth: frame.depth + 1, split: null,
           todo: frame, entered: false, active: 0, next: 0 });
+      } else {
+        /* A non-object child is skipped, but still spends the budget: an
+           array of primitives must not be walked for free. */
+        budget.nodes += 1;
       }
       continue;
     }
@@ -611,16 +495,12 @@ function restoreSessionImpl(text) {
      already announced as "restoring layout", so a desktop that came back
      empty used to have that announcement as its last line and nothing saying
      why nothing was restored. Each one names itself and its reason. */
-  /* The header is shared with the compositor's checker, and the rules below
-     it are this restore's own: a document the checker would refuse to write
-     (a duplicate `version` key, a non-integer version token) is refused here
-     too, and so is a `workspaces` this shell cannot read its trees from —
-     the checker does not require that key, so a bare header can be saved and
-     still land here. See `layoutContractRefusal`. */
-  const contract = layoutContractRefusal(saved, text);
-  if (contract !== null) {
+  /* A bare version header with no `workspaces` map restores nothing here, so
+     the schema check refuses it before any state (including DND) is touched. */
+  const refusal = sessionSchemaRefusal(saved);
+  if (refusal !== null) {
     console.warn('viewport: not restoring the saved layout: the document '
-      + `does not match the layout contract (${contract}, this shell reads `
+      + `does not match the session schema (${refusal}, this shell reads `
       + 'version 1)');
     return;
   }
@@ -653,13 +533,13 @@ function restoreSessionImpl(text) {
 
   for (const entry of Array.isArray(saved.workspace_catalog)
     ? saved.workspace_catalog.slice(0, MAX_WORKSPACES) : []) {
-    ensureWorkspace(Number(entry?.id), entry?.name);
+    ensureWorkspace(sessionWorkspaceId(entry?.id), entry?.name);
   }
 
   const budget = { nodes: 0 };
   forEachSessionEntry(saved.workspaces, (n, tree) => {
     if (budget.nodes >= MAX_SESSION_NODES) return false;
-    const workspace = ensureWorkspace(Number(n));
+    const workspace = ensureWorkspace(sessionWorkspaceId(n));
     if (workspace === null || !tree || typeof tree !== 'object') return;
 
     /* A workspace root is always a split — every function that touches the
@@ -681,37 +561,36 @@ function restoreSessionImpl(text) {
     if (revived && revived.type === 'split' && revived.children.length === 0) {
       revived = null;
     }
-    if (revived) workspaces.set(workspace, revived);
+    if (revived) {
+      workspaces.set(workspace, revived);
+      normaliseForLayout(workspace);
+      treeGeneration++;
+    }
   });
   floatSlots = (Array.isArray(saved.floating) ? saved.floating : [])
     .slice(0, MAX_SESSION_NODES)
     .filter((slot) => slot && typeof slot === 'object' && !Array.isArray(slot)
-      && typeof slot.app === 'string' && slot.app
-      && ensureWorkspace(Number(slot.workspace)) !== null)
+      && ((typeof slot.app === 'string' && slot.app !== '')
+        || (typeof slot.tag === 'string' && slot.tag !== ''))
+      && ensureWorkspace(sessionWorkspaceId(slot.workspace)) !== null)
     .map(sanitizeFloatingSlot);
   forEachSessionEntry(saved.workspace_homes, (n, name) => {
-    const workspace = Number(n);
+    const workspace = sessionWorkspaceId(n);
     if (ensureWorkspace(workspace) !== null
         && typeof name === 'string') workspaceHomes.set(workspace, name);
   });
   forEachSessionEntry(saved.workspace_state, (n, state) => {
-    const workspace = Number(n);
+    const workspace = sessionWorkspaceId(n);
     if (ensureWorkspace(workspace) === null || !state || typeof state !== 'object') return;
     const restored = {};
     if (LAYOUT_MODES.includes(state.layout)) restored.layout = state.layout;
-    if (TILING_MODES.includes(state.tiling_mode)) restored.tiling_mode = state.tiling_mode;
     if (Object.keys(restored).length > 0) workspaceRuntime.set(workspace, restored);
   });
-  /* And the canvas's planes, whose places wait to be claimed by the windows as
-     they are replayed exactly as the floating rects above do. A file written
-     before this existed has no `canvas` key and restores nothing, which is the
-     same as never having run the layout. */
-  restoreCanvas(sanitizeCanvasState(saved.canvas));
 
   forEachSessionEntry(saved.outputs, (name, state) => {
     if (!state || typeof state !== 'object') return;
     const output = outputs.get(name);
-    const workspace = ensureWorkspace(Number(state.workspace));
+    const workspace = ensureWorkspace(sessionWorkspaceId(state.workspace));
     if (workspace === null) return;
     /* Remembered even when the monitor is not attached right now — the file
        is read on a page that may have been reloaded while a DisplayPort
@@ -720,38 +599,63 @@ function restoreSessionImpl(text) {
     rememberedOutputWorkspaces.set(name, workspace);
     if (output) {
       output.workspace = workspace;
-      const previous = ensureWorkspace(Number(state.previous));
-      if (previous !== null) output.previous = previous;
+      const previous = ensureWorkspace(sessionWorkspaceId(state.previous));
+      /* Going back to where the output already is would make previous a
+         no-op destination; set it only when it names another workspace. */
+      if (previous !== null && previous !== workspace) output.previous = previous;
     }
   });
 
+  if (slotTimeoutId !== null) {
+    clearTimeout(slotTimeoutId);
+    slotTimeoutId = null;
+  }
   /* Nothing is showing yet — every leaf is a slot — but the workspace
      assignment and the shape are in place for the windows to arrive into. */
-  if (slotsPending > 0 || floatSlots.length > 0 || canvasSlots.length > 0) {
-    setTimeout(dropUnclaimedSlots, SLOT_TIMEOUT_MS);
+  if (slotsPending > 0 || floatSlots.length > 0) {
+    slotTimeoutId = setTimeout(() => {
+      slotTimeoutId = null;
+      dropUnclaimedSlots();
+    }, SLOT_TIMEOUT_MS);
   }
   relayoutAll();
 }
 
 /* Give up on slots nothing came back for. */
 function dropUnclaimedSlots() {
+  if (slotTimeoutId !== null) {
+    clearTimeout(slotTimeoutId);
+    slotTimeoutId = null;
+  }
   floatSlots = [];
-  /* And the places on the canvas's planes, for the same reason: a window
-     opened an hour after the restart should be put where a new window goes,
-     not handed the rect of something that closed during it. */
-  dropCanvasSlots();
   if (slotsPending === 0) return;
   slotsPending = 0;
 
-  for (const [n, root] of workspaces) {
-    let removed = false;
-    for (const [leaf] of walk(root)) {
-      if (leaf.id < 0) {
-        removeLeaf(leaf.id);
-        removed = true;
+  /* Prune every negative-id leaf in one iterative pass per tree, then
+     collapse once per changed tree. The old removeLeaf-per-slot walk rebuilt
+     the whole leaf index for each slot (O(N^2) on a restore with many slots). */
+  for (const [, root] of workspaces) {
+    let pruned = false;
+    const stack = [root];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || node.type !== 'split') continue;
+      const kept = [];
+      for (const child of node.children) {
+        if (child && child.type === 'leaf') {
+          if (child.id < 0) {
+            pruned = true;
+            continue;
+          }
+          kept.push(child);
+        } else if (child && typeof child === 'object') {
+          kept.push(child);
+          stack.push(child);
+        }
       }
+      node.children = kept;
     }
-    if (removed) collapse(root, true, n);
+    if (pruned) collapse(root, true);
   }
   treeGeneration++;
   relayoutAll();
@@ -770,7 +674,7 @@ function dropUnclaimedSlots() {
  * and the saved layout is a better answer to that than the order the
  * applications happened to start in. */
 function claimSlot(id, app, tag = null) {
-  if (slotsPending === 0 || !app) return false;
+  if (slotsPending === 0 || (!app && !tag)) return false;
 
   for (const [n, root] of workspaces) {
     for (const [leaf] of walk(root)) {
@@ -793,7 +697,7 @@ function claimSlot(id, app, tag = null) {
 /* The place a floating window left behind, if it had one. Returns the rect to
  * reopen it at, or null. */
 function claimFloatSlot(id, app, tag = null) {
-  if (floatSlots.length === 0 || !app) return null;
+  if (floatSlots.length === 0 || (!app && !tag)) return null;
 
   const at = floatSlots.findIndex((slot) => slot.tag ? slot.tag === tag : slot.app === app);
   if (at < 0) return null;
@@ -835,43 +739,26 @@ function clampRestoredFloatingRect(slot) {
   }
 }
 
-/* Move one window to a workspace, without it having to be focused first. The
- * overview can act on any window on screen, not just the current one. */
+/* Move one window to a workspace, without it having to be focused first. */
 function moveViewToWorkspace(id, n) {
+  if (!views.has(id)) return false;
   n = ensureWorkspace(Number(n));
   if (n === null) return false;
-  dissolveSwallow(id);
   const from = workspaceOf(id);
   if (from === n) return false;
+  dissolveSwallow(id);
 
   const floating = floatingOf(id);
   if (floating) {
     floating.workspace = n;
   } else {
     removeLeaf(id);
-    /* Arriving on a workspace whose only window is a group joins that group,
-       when the rule asks for it — Hyprland's `group:group_on_movetoworkspace`,
-       which is what makes a move into a workspace holding one tabbed container
-       become another tab of it rather than a window beside it. */
-    const arriving = workspaceRoot(n);
-    const visible = visibleLeaves(arriving)
-      .filter((leaf) => views.has(leaf.id) && !isMinimized(leaf.id));
-    const only = visible.length === 1 ? findLeaf(visible[0].id) : null;
-    if (groupOnMoveToWorkspaceEnabled === true && only
-        && isGroup(only.parent) && !only.parent.locked) {
-      const group = only.parent;
-      group.children.push(newLeaf(id));
-      group.active = group.children.length - 1;
-      treeGeneration++;
-    } else if (layoutModeOf(n) === 'scrolling') {
-      const root = workspaceRoot(n);
-      root.dir = 'horizontal';
-      const leaf = newLeaf(id);
-      leaf.width = COLUMN_WIDTHS[1];
-      root.children.push(leaf);
-    } else {
-      workspaceRoot(n).children.push(newLeaf(id));
-    }
+    /* Arriving on a workspace lands as a new column at the end of its strip. */
+    const root = workspaceRoot(n);
+    root.dir = 'horizontal';
+    const leaf = newLeaf(id);
+    leaf.width = COLUMN_WIDTHS[1];
+    root.children.push(leaf);
   }
 
   /* Fullscreen is recorded per workspace, so it has to travel with the window.
@@ -888,83 +775,8 @@ function moveViewToWorkspace(id, n) {
     maximized.set(n, id);
   }
 
-  /* And on the canvas, where the window has a place, that place has to be
-     rewritten for the plane it is arriving on: the two planes share no origin,
-     so the same numbers name a different spot. See canvasCarry — it is a no-op
-     in every other layout. */
-  canvasCarry(id, from, n);
-
   treeGeneration++;
   return true;
-}
-
-/* Pressing a window in the overview either takes you to it or moves it.
- *
- * Which one is decided on release, by where the pointer ended up: released over
- * the thumbnail it started in, it is a click and you go there; released over a
- * different one, the window is moved to that workspace and the overview stays
- * open so you can keep arranging. Dragging is the only gesture available here
- * — the compositor routes all input to the shell while the overview is up, so
- * the window under the pointer never sees any of this. */
-function beginOverviewDrag(event, id) {
-  event.preventDefault();
-  event.stopPropagation();
-
-  const view = views.get(id);
-  const from = view?.overview?.cell;
-  view?.el.classList.add('dragging-overview');
-
-  const thumbAt = (x, y) => {
-    for (const [n, cell] of overviewThumbs) {
-      const r = cell.getBoundingClientRect();
-      if (x >= r.left && x < r.left + r.width &&
-          y >= r.top && y < r.top + r.height) {
-        return { workspace: n, cell };
-      }
-    }
-    return null;
-  };
-
-  const onUp = (up) => {
-    window.removeEventListener('mouseup', onUp);
-    view?.el.classList.remove('dragging-overview');
-
-    const target = thumbAt(up.clientX, up.clientY);
-    if (target !== null && target.cell !== from) {
-      if (moveViewToWorkspace(id, target.workspace)) {
-        send({ type: 'view.focus', id });
-        relayoutAll();
-      }
-      return;
-    }
-
-    /* A click: go to the window. The output showing the overview is the one
-       that takes you there. */
-    const workspace = workspaceOf(id);
-    setOverview(false);
-    if (workspace !== null) {
-      const name = activeOutputName();
-      setActiveOutput(name);
-      switchWorkspace(name, workspace);
-    }
-    send({ type: 'view.focus', id });
-  };
-
-  window.addEventListener('mouseup', onUp);
-}
-
-function setOverview(active) {
-  if (overviewActive === active) return;
-  overviewActive = active;
-
-  if (!active) {
-    clearOverviewState();
-  }
-
-  /* The compositor routes input to the shell while this is up: the windows on
-     screen are miniatures, and a click on one means "go there". */
-  send({ type: 'shell.overview', active });
-  relayoutAll();
 }
 
 /* Move the strip under the fingers. Live input supplies a cumulative screen
@@ -979,11 +791,14 @@ function gestureScroll(dx, capturedWorkspace = null, startOffset = null) {
   const workspace = capturedWorkspace ?? output.workspace;
   if (capturedWorkspace === null && layoutModeOf(workspace) !== 'scrolling') return;
 
-  gestureWorkspace = workspace;
   const at = startOffset ?? (scrollOffsets.get(workspace) ?? 0);
+  const next = at + dx;
   /* Clamped in renderStrip against the real strip length, which is only known
-     once the columns have been measured. */
-  scrollOffsets.set(workspace, Math.max(0, at + dx));
+     once the columns have been measured. Never store a non-finite offset: an
+     overflowing delta would otherwise poison every later scroll position. */
+  if (!Number.isFinite(next)) return;
+  gestureWorkspace = workspace;
+  scrollOffsets.set(workspace, Math.max(0, next));
   gestureRelayout();
 }
 
@@ -1013,8 +828,10 @@ function gestureSettle() {
   let landed = columns[columns.length - 1];
   for (let i = 0; i < columns.length; i++) {
     const column = columns[i];
+    const share = Number.isFinite(column.width)
+      ? column.width : COLUMN_WIDTHS[1];
     const width = Math.max(1,
-      Math.round((contentWidth + gap) * (column.width ?? COLUMN_WIDTHS[1]) - gap));
+      Math.round((contentWidth + gap) * share - gap));
     const cutoff = i + 1 < columns.length
       ? offset + width + gap / 2
       : Infinity;
@@ -1027,10 +844,12 @@ function gestureSettle() {
 
   /* An empty column has no leaf to focus. Reviving prunes those, but a tree
      can still be emptied by a live command between renders. */
-  const first = landed.type === 'leaf' ? null : [...walk(landed)][0];
+  const first = landed.type === 'leaf' ? null : walk(landed).next().value;
   if (landed.type !== 'leaf' && !first) return;
   const id = landed.type === 'leaf' ? landed.id : first[0].id;
-  send({ type: 'view.focus', id });
+  /* A negative id is still an unclaimed slot, and a removed view has no
+     window to focus; neither belongs on the compositor's focus channel. */
+  if (id >= 0 && views.has(id)) send({ type: 'view.focus', id });
   relayoutAll();
 }
 

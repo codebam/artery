@@ -81,19 +81,6 @@ function handleShellCommand(command, args) {
     case 'window.focus_parent':
       focusParent();
       break;
-    /* Lock the container the focused window is in against new arrivals, or
-       unlock it. Hyprland's `deny_from_group`, and the half of it that can be
-       a chord — the rule matcher is the other. Nothing happens on a plain
-       split, which has no tabs to protect. */
-    case 'group.lock': {
-      if (focusedId == null) break;
-      const parent = findLeaf(focusedId)?.parent;
-      if (isGroup(parent)) {
-        parent.locked = !parent.locked;
-        relayoutAll();
-      }
-      break;
-    }
     case 'rule.toggle': {
       const name = arg;
       if (!name) break;
@@ -122,71 +109,19 @@ function handleShellCommand(command, args) {
     case 'window.move': {
       if (focusedId == null && selectedIds.size === 0) break;
 
-      /* On the canvas a window is moved across the plane rather than through a
-         tree, and running off the edge of the screen is not running out of
-         workspace — the plane has no edge, and the view follows. Falling
-         through to moveViewToOutput would carry the window to the other
-         monitor the first time it reached the edge of this one, which is a
-         plane that is not infinite after all. */
-      if (layoutModeOf() === 'canvas') {
-        if (focusedId != null) canvasMoveFocused(arg);
-        break;
-      }
-
-      if (layoutModeOf() === 'scrolling') {
-        if (selectedIds.size > 0) {
-          if (!scrollMoveSelected(arg) && focusedId != null) {
-            moveViewToOutput(focusedId, arg);
-          }
-        } else if (focusedId != null) {
-          if (!scrollMove(arg, focusedId)) {
-            moveViewToOutput(focusedId, arg);
-          }
-        }
-        break;
-      }
-
-      if (selectedContainer != null && selectedContainer !== workspaces.get(activeWorkspace())) {
-        if (!moveContainer(selectedContainer, arg) && focusedId != null) {
+      if (selectedIds.size > 0) {
+        if (!scrollMoveSelected(arg) && focusedId != null) {
           moveViewToOutput(focusedId, arg);
         }
       } else if (focusedId != null) {
-        if (isFloating(focusedId)) {
-          const step = 40;
-          moveByDelta(focusedId,
-            arg === 'left' ? -step : arg === 'right' ? step : 0,
-            arg === 'up' ? -step : arg === 'down' ? step : 0);
-        } else if (!moveLeaf(focusedId, arg)) {
+        if (!scrollMove(arg, focusedId)) {
           moveViewToOutput(focusedId, arg);
-        } else {
-          relayoutAll();
         }
       }
       break;
     }
-    case 'layout.split':
-      pendingSplit = arg === 'vertical' ? 'vertical' : 'horizontal';
-      break;
-    /* Switch arrangement without editing the config file. No argument cycles,
-       which is what a single key wants to do; a name picks one outright. */
-    case 'layout.mode': {
-      const workspace = activeWorkspace();
-      const current = tilingModeOf(workspace);
-      const next = TILING_MODES.includes(arg)
-        ? arg
-        : TILING_MODES[(TILING_MODES.indexOf(current) + 1) % TILING_MODES.length];
-      if (next !== current) {
-        setWorkspaceRuntime(workspace, 'tiling_mode', next);
-        /* Nothing to invalidate: the next relayout works out what the shape
-           should be and compares it against what is there. */
-        relayoutAll();
-      }
-      break;
-    }
-    /* Switch layout model without editing the config file. No argument cycles,
-       which is what a single key wants to do; a name picks one outright. The
-       tree survives the switch — every model reads the same one — so this is a
-       change of presentation and not of what is open. */
+    /* Switch to or cycle layout presentation (built-in scrolling or a
+       registered layout extension). */
     case 'layout.model': {
       const workspace = activeWorkspace();
       const current = layoutModeOf(workspace);
@@ -258,12 +193,6 @@ function handleShellCommand(command, args) {
     case 'bar.toggle':
       toggleBar();
       break;
-    case 'layout.toggle':
-      toggleLayout();
-      break;
-    case 'layout.resize':
-      resizeFocused(arg);
-      break;
     case 'window.fullscreen.set': {
       /* A client asked to go fullscreen itself, e.g. a video player. */
       const id = Number(args[0]);
@@ -311,69 +240,38 @@ function handleShellCommand(command, args) {
       break;
     }
     case 'layout.resize.delta': {
-      const dx = Number(args[0]);
-      const dy = Number(args[1]);
-      const amount = Number(args[2]);
-      if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(amount)) {
-        resizeByDelta(dx, dy, amount, args[3]);
+      const id = Number(args[0]);
+      const dx = Number(args[1]);
+      const dy = Number(args[2]);
+      if (Number.isFinite(id) && Number.isFinite(dx) && Number.isFinite(dy)) {
+        resizeByDelta(id, dx, dy, args[3]);
       }
       break;
     }
     case 'layout.move.delta': {
-      const dx = Number(args[0]);
-      const dy = Number(args[1]);
-      const amount = Number(args[2]);
-      if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(amount)) {
-        moveByDelta(dx, dy, amount);
+      const id = Number(args[0]);
+      const dx = Number(args[1]);
+      const dy = Number(args[2]);
+      if (Number.isFinite(id) && Number.isFinite(dx) && Number.isFinite(dy)) {
+        moveByDelta(id, dx, dy);
       }
       break;
     }
-    /* Mod4 + left drag on the desktop, where there is no window to take hold
-       of. Only the canvas has a view to move, so it is a no-op everywhere else
-       — the compositor cannot tell which layout is running and should not have
-       to guess. */
-    case 'canvas.pan.delta': {
-      const dx = Number(args[0]);
-      const dy = Number(args[1]);
-      if (Number.isFinite(dx) && Number.isFinite(dy)) canvasPanBy(dx, dy);
-      break;
-    }
-    /* The button that was driving any of the three above came up. Nothing
-       moves; what ends is the gesture, and with it the coalescing and the
-       suppressed animations. */
+    /* The button that was driving an active drag came up. Nothing moves;
+       what ends is the gesture, and with it the coalescing and the suppressed
+       animations. */
     case 'layout.drag.end':
-      /* Before the layout is settled: a window dropped on a group joins it
-         instead of staying where the hand left it. Hyprland's
-         `group:drag_into_group`; a no-op when nothing was dragged. */
-      finishWindowDrag();
       endGesture();
       break;
     case 'layout.float.toggle':
       toggleFloating(focusedId);
       break;
-    case 'layout.tabbed':
-      setContainerLayout('tabbed');
-      break;
-    case 'layout.stacked':
-      setContainerLayout('stacked');
-      break;
 
-    /* Scrolling layout, and the canvas for `next`/`prev`. Bound only when the
-       compositor is configured for one of them, but harmless to receive
-       otherwise.
-
-       Two layouts answer this because two layouts have windows the compositor
-       cannot see: a column scrolled off the strip and a window panned off the
-       plane are both reported as not on screen, and the compositor's own
-       cycle walks what is on screen. Everywhere else Mod4+Tab stays where it
-       has always been. */
+    /* A column scrolled off the strip is reported as not on screen, so the
+       shell walks the strip's focus order rather than only what is visible. */
     case 'layout.focus':
       clearSelection();
-      if (layoutModeOf() === 'canvas') {
-        canvasFocusStep(arg !== 'prev');
-      } else {
-        scrollFocus(arg);
-      }
+      scrollFocus(arg);
       break;
     case 'layout.consume':
       consumeWindow();
@@ -397,51 +295,7 @@ function handleShellCommand(command, args) {
       gestureSettle();
       endGesture();
       break;
-    case 'layout.overview':
-      setOverview(!overviewActive);
-      break;
 
-    /* Solar. Bound only when the compositor is configured for it, and each of
-       these is a no-op in the other two layouts rather than an error: a chord
-       left over in someone's config file should do nothing, not log. */
-    case 'solar.ray':
-      if (layoutModeOf() === 'solar') {
-        clearSelection();
-        solarRay(arg);
-      }
-      break;
-    case 'solar.spin':
-      if (layoutModeOf() === 'solar') solarSpin(Number(arg) < 0 ? -1 : 1);
-      break;
-    case 'solar.slingshot':
-      if (layoutModeOf() === 'solar') solarSlingshot();
-      break;
-    case 'solar.mass':
-      if (layoutModeOf() === 'solar') solarMass(Number(arg) < 0 ? -1 : 1);
-      break;
-    case 'solar.field':
-      if (layoutModeOf() === 'solar') solarToggleField();
-      break;
-
-    /* Canvas. Bound only when the compositor is configured for it, and each of
-       these is a no-op in the other layouts rather than an error — the same
-       bargain solar's chords make. canvasTarget() is where that no-op lives,
-       so nothing here has to ask twice. */
-    case 'canvas.pan':
-      canvasPanDirection(arg);
-      break;
-    case 'canvas.zoom':
-      canvasZoom(arg);
-      break;
-    case 'canvas.fit':
-      canvasFit();
-      break;
-    case 'canvas.home':
-      canvasHome();
-      break;
-    case 'canvas.fill':
-      canvasFillFocused();
-      break;
     case 'output.hdr':
       /* No state of its own: the compositor owns whether an output is in HDR,
          and toggling is asking it to flip whatever it currently has. */
@@ -480,12 +334,6 @@ function handleLiveGesture(message) {
       };
       gestureWorkspace = output.workspace;
       gestureRelayout();
-    } else if (message.kind === 'pinch' && message.fingers === 2) {
-      const pinch = canvasPinchBegin();
-      if (pinch) {
-        liveGesture = { kind: 'pinch', pinch };
-        gestureRelayout();
-      }
     }
     return;
   }
@@ -497,8 +345,6 @@ function handleLiveGesture(message) {
       if (Number.isFinite(dx)) {
         gestureScroll(-dx, liveGesture.workspace, liveGesture.start);
       }
-    } else {
-      canvasPinchUpdate(liveGesture.pinch, Number(message.scale));
     }
     return;
   }
@@ -506,18 +352,13 @@ function handleLiveGesture(message) {
   if (message.type !== 'gesture.end') return;
   const gesture = liveGesture;
   liveGesture = null;
-  if (gesture.kind === 'swipe') {
-    if (message.cancelled) {
-      scrollOffsets.set(gesture.workspace, gesture.start);
-      gestureWorkspace = null;
-      endGesture(true);
-    } else {
-      gestureSettle();
-      endGesture();
-    }
+  if (message.cancelled) {
+    scrollOffsets.set(gesture.workspace, gesture.start);
+    gestureWorkspace = null;
+    endGesture(true);
   } else {
-    if (message.cancelled) canvasPinchCancel(gesture.pinch);
-    endGesture(message.cancelled);
+    gestureSettle();
+    endGesture();
   }
 }
 
@@ -528,8 +369,6 @@ function cancelLiveGesture() {
   if (gesture.kind === 'swipe') {
     scrollOffsets.set(gesture.workspace, gesture.start);
     gestureWorkspace = null;
-  } else {
-    canvasPinchCancel(gesture.pinch);
   }
   endGesture(true);
 }
@@ -1304,7 +1143,7 @@ function finishLayoutConfig(message, skipDuplicateConfig = false) {
     LAYOUT_MODES.splice(0, LAYOUT_MODES.length, ...availableModes);
     const available = BUILTIN_LAYOUT_MODES.includes(message.layout) || declared.has(message.layout);
     const next = available && layoutRegistry.has(message.layout)
-      ? message.layout : 'tiling';
+      ? message.layout : 'scrolling';
     if (next !== layoutMode) {
       layoutMode = next;
       normaliseForLayout();
@@ -1385,9 +1224,6 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
     lastMotionSignature = motionSignature;
     applyMotion(effectiveMotion);
   }
-  /* Whether a new window joins the tabbed container it was opened from.
-     Absent leaves the shell's own axis rule. */
-  applyGroup(message.group);
   const workspaceRulesSignature = configSignatureOf(message.workspaces);
   if (workspaceRulesSignature !== lastWorkspaceRulesSignature) {
     lastWorkspaceRulesSignature = workspaceRulesSignature;
@@ -1525,16 +1361,6 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
   /* Absent means on, matching the compositor's own default: only an
      explicit false keeps focus on the monitor it is on. */
   focusCrossesOutputs = message.focus_crosses_outputs !== false;
-  /* Absent is manual: the tree of splits this has always built. A mode
-     arriving while windows are open rearranges them on the next relayout,
-     so switching it in the config file and reloading is enough. */
-  {
-    const next = TILING_MODES.includes(message.tiling_mode)
-      ? message.tiling_mode : 'manual';
-    if (next !== tilingMode) {
-      tilingMode = next;
-    }
-  }
   /* Load every explicitly declared extension before selecting one. The
    * initial session/view replay is gated in finishLayoutConfig above.
    *
@@ -1649,26 +1475,17 @@ function dispatchViewport(message) {
       const view = views.get(message.id);
       if (view) {
         view.parent = Number.isFinite(message.parent) ? message.parent : null;
-        /* The canvas placed it in the middle of the view for want of anything
-           better; now there is something better. A no-op in every other
-           layout, and for a window someone has since moved themselves. */
-        if (canvasReparented(message.id)) relayoutAll();
       }
       break;
     }
 
-    /* The client was configured at a different size from the one asked for,
-       because it would not go as small as the layout wanted. The canvas holds
-       a rectangle that *is* the client's size, so it has to take the correction
-       — otherwise everything measured against that rectangle, a dialog centred
-       on it most visibly, is out by the difference. */
     case 'view.configured': {
       const configuredWidth = Number(message.width);
       const configuredHeight = Number(message.height);
-      const canvasChanged = canvasConfigured(message.id, configuredWidth, configuredHeight);
-      const viewChanged = typeof handleViewConfigured === 'function'
-        && handleViewConfigured(message.id, configuredWidth, configuredHeight);
-      if (canvasChanged || viewChanged) relayoutAll();
+      if (typeof handleViewConfigured === 'function'
+          && handleViewConfigured(message.id, configuredWidth, configuredHeight)) {
+        relayoutAll();
+      }
       break;
     }
 
@@ -1690,16 +1507,6 @@ function dispatchViewport(message) {
          that click looks like from here, and an open menu has to go with it. */
       closeTrayMenu();
       focusedId = nextId;
-      /* The whole state transition for the matrix layout: one splice, and the
-         relayout at the bottom of this case reads the array as it now stands.
-         Kept here rather than inside that layout's own plan because the
-         history is what was focused *in what order*, which a plan built from
-         the current focus alone cannot recover. */
-      matrixFocused(focusedId);
-      /* And the canvas pans to whatever was just focused, if it is not already
-         on screen. Here rather than in its own plan for the same reason: the
-         plan is a function of where the view is, and this is what moves it. */
-      canvasFocused(focusedId);
       const found = focusedId != null ? findLeaf(focusedId) : null;
       /* A floating window is not a tree leaf, but focusing it is still the
          user moving to the monitor hosting its workspace. Without this a
@@ -1977,7 +1784,7 @@ function deliverViewportMessage(message) {
     if (clean.type === 'config' && !initialConfigReady) {
       try {
         /* Loaded as if the extensions were all in: the ones that did load are
-           registered, and finishLayoutConfig falls back to tiling for a layout
+           registered, and finishLayoutConfig falls back to scrolling for a layout
            that never got as far as registering itself. */
         finishLayoutConfig(clean);
       } catch (recoveryError) {
