@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -26,6 +27,39 @@
 #define ARTERY_CDP_READ_FD 3
 #define ARTERY_CDP_WRITE_FD 4
 #define ARTERY_CDP_MAX_MESSAGE (64u * 1024u * 1024u)
+
+static volatile sig_atomic_t g_chromium_stopping = 0;
+
+static void chromium_on_stop_signal(int sig)
+{
+    (void)sig;
+    g_chromium_stopping = 1;
+}
+
+/* Install SIGTERM/SIGINT handlers that latch a stop flag for the Blood event loop. */
+void artery_chromium_catch_signals(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = chromium_on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
+    /* A dead browser closes the fd 3 pipe; surface EPIPE to write_cdp instead of
+     * terminating the shell before it can stop the child and clean up its profile. */
+    struct sigaction pipe_sa;
+    memset(&pipe_sa, 0, sizeof(pipe_sa));
+    pipe_sa.sa_handler = SIG_IGN;
+    sigemptyset(&pipe_sa.sa_mask);
+    pipe_sa.sa_flags = 0;
+    (void)sigaction(SIGPIPE, &pipe_sa, NULL);
+}
+
+int artery_chromium_is_stopping(void)
+{
+    return g_chromium_stopping ? 1 : 0;
+}
 
 /* Create a pipe with O_CLOEXEC on both ends (uses pipe2 on Linux). */
 int artery_chromium_pipe_cloexec(int *out_read, int *out_write)
@@ -295,37 +329,34 @@ int artery_chromium_spawn(
     return 0;
 }
 
-/* Write one JSON command followed by a NUL byte terminator to Chromium's fd 3 pipe.
- * Returns 0 on success, -errno on error. */
+/* Write up to `len` NUL-framed CDP bytes to Chromium's fd 3 pipe without blocking.
+ * The caller is responsible for including the trailing NUL terminator in `buf`;
+ * an unterminated buffer is rejected so malformed framing never reaches Chromium.
+ * Returns the number of bytes accepted (>= 0, 0 on EAGAIN/EWOULDBLOCK), or -errno. */
 int artery_chromium_write_cdp(int write_fd, const uint8_t *buf, size_t len)
 {
     if (write_fd < 0 || (buf == NULL && len > 0)) {
         return -EINVAL;
     }
-    if (len > 0 && memchr(buf, '\0', len) != NULL) {
+    if (len == 0) {
+        return 0;
+    }
+    if (buf[len - 1] != 0) {
         return -EINVAL;
     }
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = write(write_fd, buf + done, len - done);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -errno;
-        }
-        done += (size_t)n;
-    }
-    uint8_t nul = 0;
+    size_t chunk = len > (size_t)INT_MAX ? (size_t)INT_MAX : len;
     for (;;) {
-        ssize_t n = write(write_fd, &nul, 1);
-        if (n == 1) {
-            return 0;
+        ssize_t n = write(write_fd, buf, chunk);
+        if (n >= 0) {
+            return (int)n;
         }
-        if (n < 0 && errno == EINTR) {
+        if (errno == EINTR) {
             continue;
         }
-        return n < 0 ? -errno : -EIO;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -errno;
     }
 }
 
@@ -417,8 +448,26 @@ int artery_chromium_parse_wayland_fd(const char *env_val)
     return (int)v;
 }
 
+/* Set O_NONBLOCK on a pipe descriptor so parent-side I/O never stalls.
+ * Returns 0 on success, -errno on failure. */
+static int set_pipe_nonblock(int fd)
+{
+    if (fd < 0) {
+        return 0;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) {
+        return -errno;
+    }
+    if (fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
 /* Spawn Chromium from a NUL-separated flat argument buffer (each arg NUL-terminated).
- * Sets O_NONBLOCK on *out_read_fd so the Blood poll loop never blocks on partial reads.
+ * Sets O_NONBLOCK on both *out_read_fd and *out_write_fd so the Blood poll loop
+ * never blocks on partial reads or a stalled fd 3 CDP write.
  * On failure after the child has been spawned (fcntl error), the child and its pipes
  * are torn down and the output parameters are reset to -1. */
 int artery_chromium_spawn_flat(
@@ -475,9 +524,12 @@ int artery_chromium_spawn_flat(
     if (rc != 0) {
         return rc;
     }
-    int fl = fcntl(*out_read_fd, F_GETFL, 0);
-    if (fl < 0 || fcntl(*out_read_fd, F_SETFL, fl | O_NONBLOCK) != 0) {
-        int saved = errno;
+    int nb = set_pipe_nonblock(*out_read_fd);
+    if (nb == 0) {
+        nb = set_pipe_nonblock(*out_write_fd);
+    }
+    if (nb != 0) {
+        int saved = -nb;
         if (*out_write_fd >= 0) {
             close(*out_write_fd);
         }
@@ -520,5 +572,40 @@ int artery_chromium_poll_two(int fd_a, int fd_b, int timeout_ms)
     if (pfds[1].revents & POLLIN) mask |= 2;
     if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) mask |= 4;
     if (pfds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) mask |= 8;
+    return mask;
+}
+
+/* Poll three fds simultaneously: fd_a/fd_b readable, and fd_write writable when
+ * want_write is nonzero (so POLLOUT is only requested while CDP bytes are queued).
+ * Returns bitmask:
+ *   bit 0 (1): fd_a readable, bit 1 (2): fd_b readable,
+ *   bit 2 (4): fd_a hup/err,  bit 3 (8): fd_b hup/err,
+ *   bit 4 (16): fd_write writable, bit 5 (32): fd_write hup/err. */
+int artery_chromium_poll_three(
+    int fd_a,
+    int fd_b,
+    int fd_write,
+    int want_write,
+    int timeout_ms)
+{
+    struct pollfd pfds[3];
+    pfds[0].fd = fd_a;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    pfds[1].fd = fd_b;
+    pfds[1].events = POLLIN;
+    pfds[1].revents = 0;
+    pfds[2].fd = fd_write;
+    pfds[2].events = want_write ? POLLOUT : 0;
+    pfds[2].revents = 0;
+    int r = poll(pfds, 3, timeout_ms);
+    if (r <= 0) return 0;
+    int mask = 0;
+    if (pfds[0].revents & POLLIN) mask |= 1;
+    if (pfds[1].revents & POLLIN) mask |= 2;
+    if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) mask |= 4;
+    if (pfds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) mask |= 8;
+    if (want_write && (pfds[2].revents & POLLOUT)) mask |= 16;
+    if (pfds[2].revents & (POLLHUP | POLLERR | POLLNVAL)) mask |= 32;
     return mask;
 }
