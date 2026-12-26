@@ -2,13 +2,18 @@
  *
  * The servoshell bridge pump, run in a Node vm against a fake window.
  *
- * The script is injected into the page by `viewport-shell-servoshell`
- * (`crates/viewport-shell-servoshell/src/script.rs`). Its long-poll `/events`
- * pump is the only place `shell.reload` reaches the page, so the batch it
- * receives has to stop at the reload item: the items after it belong to the
- * page the navigation is creating, and polling again from the old page would
- * race the new page for them. The test extracts the `tail` raw string straight
- * from `script.rs` so it executes the real generated pump rather than a copy.
+ * The script is injected into the page by `artery_shell_servoshell`
+ * (`apps/artery_shell_servoshell/main.blood`, `bridge_script`). Its long-poll
+ * `/events` pump is the only place `shell.reload` reaches the page, so the
+ * batch it receives has to stop at the reload item: the items after it belong
+ * to the page the navigation is creating, and polling again from the old page
+ * would race the new page for them. The test extracts the `tail` JavaScript
+ * straight from `main.blood` so it executes the real generated pump rather
+ * than a copy.
+ *
+ * It also checks that 403/503 responses halt polling without parsing plain
+ * text, and that one malformed event payload does not drop the rest of a
+ * batch.
  *
  *   node tests/servoshell-script.test.js
  *
@@ -24,23 +29,34 @@ function check(label, ok, detail = '') {
   if (!ok) failures++;
 }
 
-const scriptRs = fs.readFileSync(
-  path.join(__dirname, '..', 'crates', 'viewport-shell-servoshell', 'src', 'script.rs'),
+const source = fs.readFileSync(
+  path.join(__dirname, '..', 'apps', 'artery_shell_servoshell', 'main.blood'),
   'utf8',
 );
-const tailMatch = scriptRs.match(/let tail = r#"([\s\S]*?)"#;/);
-if (!tailMatch) {
-  console.error('FAIL could not find `let tail = r#"..."#;` in script.rs');
+const bridgeFn = source.match(/pub fn bridge_script[\s\S]*?\n}/);
+if (!bridgeFn) {
+  console.error('FAIL could not find `pub fn bridge_script` in main.blood');
   process.exit(1);
 }
-const tail = tailMatch[1];
+const tail = [];
+const pushRe = /tail_b\.push_str\("((?:[^"\\]|\\.)*)"\)/g;
+let pushMatch;
+while ((pushMatch = pushRe.exec(bridgeFn[0])) !== null) {
+  tail.push(JSON.parse(`"${pushMatch[1]}"`));
+}
+if (tail.length === 0) {
+  console.error('FAIL could not extract tail_b.push_str lines from bridge_script');
+  process.exit(1);
+}
+const tailJs = tail.join('');
 
-/* Run the extracted pump with a fetch whose first response is `batch` and
-   whose second request never settles (so a pump loop stops instead of
-   spinning on resolved 204s). */
-async function runPump(batch) {
+/* Run the extracted pump with a fake fetch. `responses[i]` describes the
+   i-th request; once responses run out, the fetch never settles so a pump
+   loop stops instead of spinning on resolved 204s. */
+async function runPump(responses) {
   const calls = [];
   const events = [];
+  const timers = [];
   let reloads = 0;
   const sandbox = {
     ORIGIN: 'http://127.0.0.1:4321',
@@ -59,21 +75,29 @@ async function runPump(batch) {
     },
     fetch(url) {
       calls.push(url);
-      if (calls.length === 1) {
-        return Promise.resolve({
-          status: 200,
-          json: () => Promise.resolve(batch),
-        });
+      const spec = responses[calls.length - 1];
+      if (!spec) {
+        return new Promise(() => {});
       }
-      return new Promise(() => {});
+      return Promise.resolve({
+        status: spec.status,
+        ok: spec.ok,
+        json() {
+          if (spec.jsonThrows) {
+            return Promise.reject(new Error('json() must not be called'));
+          }
+          return Promise.resolve(spec.batch);
+        },
+      });
     },
-    setTimeout,
+    setTimeout(fn, ms) { timers.push({ fn, ms }); },
     console,
   };
-  vm.runInNewContext(tail, sandbox, { filename: 'servoshell-bridge-tail.js' });
+  vm.runInNewContext(tailJs, sandbox, { filename: 'servoshell-bridge-tail.js' });
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
-  return { calls, events, reloads };
+  await new Promise((resolve) => setImmediate(resolve));
+  return { calls, events, timers, reloads };
 }
 
 (async () => {
@@ -82,13 +106,17 @@ async function runPump(batch) {
      (that event belongs to the new page), and issue no second /events poll
      from this page. */
   {
-    const { calls, events, reloads } = await runPump({
-      next: 2,
-      items: [
-        { kind: 'reload' },
-        { kind: 'event', data: '{"type":"shell.command","command":"launcher"}' },
-      ],
-    });
+    const { calls, events, reloads } = await runPump([{
+      status: 200,
+      ok: true,
+      batch: {
+        next: 2,
+        items: [
+          { kind: 'reload' },
+          { kind: 'event', data: '{"type":"shell.command","command":"launcher"}' },
+        ],
+      },
+    }]);
     check('the reload item reloads the page once', reloads === 1, `reloads=${reloads}`);
     check('no event after the reload item is dispatched to the old page',
       events.length === 0, `dispatched ${events.length} event(s)`);
@@ -102,13 +130,17 @@ async function runPump(batch) {
   /* An ordinary batch keeps its ordering and keeps polling: the fix must not
      turn every batch into a one-shot. */
   {
-    const { calls, events, reloads } = await runPump({
-      next: 2,
-      items: [
-        { kind: 'event', data: '{"type":"view.focused","id":1}' },
-        { kind: 'event', data: '{"type":"output.layout","outputs":[]}' },
-      ],
-    });
+    const { calls, events, reloads } = await runPump([{
+      status: 200,
+      ok: true,
+      batch: {
+        next: 2,
+        items: [
+          { kind: 'event', data: '{"type":"view.focused","id":1}' },
+          { kind: 'event', data: '{"type":"output.layout","outputs":[]}' },
+        ],
+      },
+    }]);
     check('an ordinary batch does not reload', reloads === 0);
     check('an ordinary batch dispatches every item in order',
       events.length === 2
@@ -118,6 +150,55 @@ async function runPump(batch) {
     check('an ordinary batch polls again from the returned offset',
       calls.length === 2
         && calls[1] === 'http://127.0.0.1:4321/events?after=2&fresh=0',
+      `calls=${JSON.stringify(calls)}`);
+  }
+
+  /* 403/503 replies are plain text: do not call r.json() and do not retry. */
+  for (const status of [403, 503]) {
+    const { calls, events, timers } = await runPump([{
+      status,
+      ok: false,
+      jsonThrows: true,
+    }]);
+    check(`${status} halts polling without calling r.json()`,
+      calls.length === 1 && events.length === 0 && timers.length === 0,
+      `calls=${calls.length} events=${events.length} timers=${timers.length}`);
+  }
+
+  /* Non-ok replies other than 403/503 retry without parsing plain text. */
+  {
+    const { calls, timers } = await runPump([{
+      status: 500,
+      ok: false,
+      jsonThrows: true,
+    }]);
+    check('other non-ok replies skip r.json() and schedule a retry',
+      calls.length === 1 && timers.length === 1 && timers[0].ms === 250,
+      `calls=${calls.length} timers=${timers.length}`);
+  }
+
+  /* A malformed item must not throw out of the pump or drop later items. */
+  {
+    const { calls, events } = await runPump([{
+      status: 200,
+      ok: true,
+      batch: {
+        next: 3,
+        items: [
+          { kind: 'event', data: '{not json' },
+          { kind: 'event', data: '{"type":"view.focused","id":1}' },
+          { kind: 'event', data: '{"type":"output.layout","outputs":[]}' },
+        ],
+      },
+    }]);
+    check('a malformed item does not drop the rest of the batch',
+      events.length === 2
+        && events[0].detail.type === 'view.focused'
+        && events[1].detail.type === 'output.layout',
+      `events=${JSON.stringify(events.map((e) => e.detail?.type))}`);
+    check('the pump continues after a guarded batch',
+      calls.length === 2
+        && calls[1] === 'http://127.0.0.1:4321/events?after=3&fresh=0',
       `calls=${JSON.stringify(calls)}`);
   }
 

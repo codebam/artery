@@ -306,6 +306,9 @@ pub fn handle_bridge_request(
     }
 
     if req.method == "POST" && req.path == "/send" {
+        if body.len() != declared {
+            return (BridgeResponse { status: 400, content_type: "text/plain", body: "body length does not match content-length", keep_alive: false }, sent)
+        }
         if query_value(req.query, "batch") == .Some("1") {
             let lines = body.split("\n")
             for line in lines {
@@ -320,8 +323,14 @@ pub fn handle_bridge_request(
     }
 
     if req.method == "GET" && req.path == "/events" {
-        let after_str = query_value(req.query, "after") ?? "0"
-        let after = std.num.parse_u64(after_str) ?? 0
+        let after: u64 = match query_value(req.query, "after") {
+            .None => 0
+            .Some(after_str) => std.num.parse_u64(after_str) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    return (BridgeResponse { status: 400, content_type: "text/plain", body: "after must be an unsigned integer", keep_alive: false }, sent)
+                }
+            }
+        }
         let fresh = query_value(req.query, "fresh") == .Some("1")
         let batch = log.since(after, fresh)
         if batch.count == 0 {
@@ -362,7 +371,9 @@ pub fn format_http_response(resp: BridgeResponse) -> str {
     out.push_str("Access-Control-Allow-Headers: X-Viewport-Token, Content-Type\r\n")
     out.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
     out.push_str("Access-Control-Max-Age: 86400\r\n")
-    out.push_str("Content-Length: ${resp.body.len()}\r\n")
+    if resp.status != 204 {
+        out.push_str("Content-Length: ${resp.body.len()}\r\n")
+    }
     out.push_str("Connection: $conn\r\n")
     out.push_str(ct_header)
     out.push_str("\r\n")
@@ -396,15 +407,25 @@ pub fn bridge_script(port: u16, token: str) -> str {
     tail_b.push_str("      cache: 'no-store',\n")
     tail_b.push_str("      headers: { 'X-Viewport-Token': TOKEN },\n")
     tail_b.push_str("    })\n")
-    tail_b.push_str("      .then(function (r) { return r.status === 204 ? null : r.json(); })\n")
+    tail_b.push_str("      .then(function (r) {\n")
+    tail_b.push_str("        if (r.status === 204) { return null; }\n")
+    tail_b.push_str("        if (r.status === 403 || r.status === 503) { return false; }\n")
+    tail_b.push_str("        if (r.ok === false) { throw new Error('viewport: bridge returned ' + r.status); }\n")
+    tail_b.push_str("        return r.json();\n")
+    tail_b.push_str("      })\n")
     tail_b.push_str("      .then(function (batch) {\n")
+    tail_b.push_str("        if (batch === false) { return; }\n")
     tail_b.push_str("        if (batch) {\n")
     tail_b.push_str("          after = batch.next;\n")
     tail_b.push_str("          fresh = 0;\n")
     tail_b.push_str("          for (var i = 0; i < batch.items.length; i++) {\n")
     tail_b.push_str("            var item = batch.items[i];\n")
     tail_b.push_str("            if (item.kind === 'reload') { window.location.reload(); return; }\n")
-    tail_b.push_str("            window.dispatchEvent(new CustomEvent('viewport', { detail: JSON.parse(item.data) }));\n")
+    tail_b.push_str("            try {\n")
+    tail_b.push_str("              window.dispatchEvent(new CustomEvent('viewport', { detail: JSON.parse(item.data) }));\n")
+    tail_b.push_str("            } catch (e) {\n")
+    tail_b.push_str("              console.error('viewport: dropped malformed event', e);\n")
+    tail_b.push_str("            }\n")
     tail_b.push_str("          }\n")
     tail_b.push_str("        }\n")
     tail_b.push_str("        pump();\n")
@@ -535,7 +556,10 @@ priv fn serve_http_conn(
         }
     }
     for i in 0..sent.len() {
-        let _ = outbound.send(sent[i])
+        if !outbound.send(sent[i]) {
+            resp = BridgeResponse { status: 503, content_type: "text/plain", body: "outbound queue unavailable", keep_alive: false }
+            break
+        }
     }
     let wire = format_http_response(resp)
     let _ = try std.sys.Net.send(conn_fd, std.bytes.of_str(wire).view_of())
@@ -600,7 +624,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pro
             }
         }
 
-        let bin = std.sys.Env.var("VIEWPORT_SERVOSHELL_BIN") ?? "servoshell"
+        let bin = match std.sys.Env.var("VIEWPORT_SERVOSHELL_BIN") {
+            .Some(v) if !v.is_empty() => v
+            _ => "servoshell"
+        }
         let extra = artery.bridge.extra_args_env("VIEWPORT_SERVOSHELL_ARGS")
         let cmd_args = build_servoshell_args(opts, dir.path, extra.view_of())
         let spawn_argv: Vec<str> = [bin.clone(), "--window-size=${win_size.width}x${win_size.height}"]
