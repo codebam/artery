@@ -2385,18 +2385,72 @@ static size_t collect_app_dirs(char dirs[16][512]) {
     return n;
 }
 
+#define DESKTOP_SEEN_MAX 128u
+#define DESKTOP_SEEN_SLOTS 256u
+#define DESKTOP_ICON_URL_CAP 24576u
+
+static uint32_t desktop_name_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) {
+        h ^= (uint8_t)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int desktop_seen_contains(
+    const char seen[DESKTOP_SEEN_MAX][128],
+    const int *slots,
+    size_t nseen,
+    const char *name
+) {
+    if (nseen == 0u) return 0;
+    const uint32_t mask = DESKTOP_SEEN_SLOTS - 1u;
+    const uint32_t h = desktop_name_hash(name) & mask;
+    for (size_t probe = 0; probe < DESKTOP_SEEN_SLOTS; probe++) {
+        const int idx = slots[(h + (uint32_t)probe) & mask];
+        if (idx < 0) return 0;
+        if (strcmp(seen[idx], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static void desktop_seen_insert(
+    char seen[DESKTOP_SEEN_MAX][128],
+    int *slots,
+    size_t *nseen,
+    const char *name
+) {
+    if (*nseen >= DESKTOP_SEEN_MAX) return;
+    const uint32_t mask = DESKTOP_SEEN_SLOTS - 1u;
+    const uint32_t h = desktop_name_hash(name) & mask;
+    for (size_t probe = 0; probe < DESKTOP_SEEN_SLOTS; probe++) {
+        const uint32_t slot = (h + (uint32_t)probe) & mask;
+        if (slots[slot] < 0) {
+            const size_t idx = *nseen;
+            snprintf(seen[idx], 128, "%s", name);
+            slots[slot] = (int)idx;
+            *nseen = idx + 1u;
+            return;
+        }
+    }
+}
+
 int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_t out_cap) {
     if (!out_buf || out_cap < 4) return -EINVAL;
     char *dst = (char *)out_buf;
     size_t pos = 0;
     dst[pos++] = '[';
 
-    char *icon_url = (char *)malloc(24576u);
-    if (!icon_url) return -ENOMEM;
+    /* Reused per-thread scratch for the base64 icon data URL; avoids a 24 KiB
+       malloc/free on every scan and is safe across concurrent callers. */
+    static _Thread_local char icon_url[DESKTOP_ICON_URL_CAP];
 
     char dirs[16][512];
     size_t ndirs = collect_app_dirs(dirs);
-    char seen[128][128];
+    char seen[DESKTOP_SEEN_MAX][128];
+    int seen_slots[DESKTOP_SEEN_SLOTS];
+    for (size_t i = 0; i < DESKTOP_SEEN_SLOTS; i++) seen_slots[i] = -1;
     size_t nseen = 0;
     size_t emitted = 0;
 
@@ -2407,27 +2461,21 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
         while ((ent = readdir(d)) != NULL && emitted < 64) {
             size_t nlen = strlen(ent->d_name);
             if (nlen < 9 || strcmp(ent->d_name + nlen - 8, ".desktop") != 0) continue;
-            int dup = 0;
-            for (size_t si = 0; si < nseen; si++) {
-                if (strcmp(seen[si], ent->d_name) == 0) { dup = 1; break; }
-            }
-            if (dup) continue;
+            if (desktop_seen_contains(seen, seen_slots, nseen, ent->d_name)) continue;
             char full[1024];
             snprintf(full, sizeof(full), "%s/%s", dirs[di], ent->d_name);
             char name[256], detail[256], exec_cmd[512], icon_name[256];
             if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd), icon_name, sizeof(icon_name)) != 0) {
                 continue;
             }
-            if (nseen < 128) {
-                snprintf(seen[nseen++], sizeof(seen[0]), "%s", ent->d_name);
-            }
+            desktop_seen_insert(seen, seen_slots, &nseen, ent->d_name);
             if (filter && filter[0]) {
                 if (!str_contains_ci(name, filter) && !str_contains_ci(detail, filter) && !str_contains_ci(ent->d_name, filter)) {
                     continue;
                 }
             }
             icon_url[0] = '\0';
-            resolve_icon_url(icon_name, icon_url, 24576u);
+            resolve_icon_url(icon_name, icon_url, DESKTOP_ICON_URL_CAP);
             /* Reserve 2 bytes for closing ']' and NUL; build transactionally into cur. */
             const size_t body_cap = out_cap - 2u;
             for (int with_icon = (icon_url[0] != '\0') ? 1 : 0; with_icon >= 0; with_icon--) {
@@ -2456,7 +2504,6 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
         closedir(d);
     }
 
-    free(icon_url);
     dst[pos++] = ']';
     dst[pos] = '\0';
     return (int32_t)pos;
