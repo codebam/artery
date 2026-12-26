@@ -1,0 +1,405 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Gap and security tests for `apps/artery/ipc/server.blood` real-socket lifecycle, trust, and framing.
+namespace artery.tests
+
+priv fn remove_gap_dir_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn close_gap_fd_quiet(fd: i32) needs { artery.sys.ArterySys } {
+    if fd >= 0 {
+        let _ = artery.sys.ArterySys.fd_close(fd)
+    }
+}
+
+priv fn gap_connect_nonblock(path: str) -> TestSocketClient needs { artery.sys.ArterySys } {
+    let fd = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return TestSocketClient { fd: -1 } }
+        artery.sys.ArterySys.unix_connect(cp, 1)
+    }
+    assert fd >= 0
+    let _ = artery.sys.ArterySys.fd_set_nonblock(fd, 1)
+    TestSocketClient { fd: fd }
+}
+
+priv fn gap_write_str(fd: i32, text: str) needs { artery.sys.ArterySys } {
+    let raw = std.bytes.of_str(text)
+    let view_b = raw.view_of()
+    let off = 0u64
+    while off < view_b.len() {
+        let n = artery.sys.ArterySys.fd_write(fd, view_b[off..], view_b.len() - off)
+        if n > 0 {
+            off += n.to_u64()
+        } else if n < 0 && (0 - n) == 11 {
+            let _ = artery.sys.ArterySys.fd_poll(fd, artery.sys.POLL_OUT, 500)
+        } else {
+            assert false
+            break
+        }
+    }
+}
+
+test "gap_ipc_server default_socket_path honors runtime dir and display fallbacks" {
+    provide { std.sys.Env.Test } {
+        assert artery.ipc.server.default_socket_path() is .None
+
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "")
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-3")
+        assert artery.ipc.server.default_socket_path() is .None
+
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1234")
+        std.sys.Env.Test.unset("WAYLAND_DISPLAY")
+        assert artery.ipc.server.default_socket_path() == .Some("/run/user/1234/viewport-wayland-0.sock")
+
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "")
+        assert artery.ipc.server.default_socket_path() == .Some("/run/user/1234/viewport-wayland-0.sock")
+
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-7")
+        assert artery.ipc.server.default_socket_path() == .Some("/run/user/1234/viewport-wayland-7.sock")
+    }
+}
+
+test "gap_ipc_server configured_trust_exe rejects release override and canonicalizes debug paths" {
+    provide { artery.sys.ArterySys } {
+        assert artery.ipc.server.configured_trust_exe(.None, false) is .None
+        assert artery.ipc.server.configured_trust_exe(.Some(""), false) is .None
+        assert artery.ipc.server.configured_trust_exe(.Some("/proc/self/exe"), false) is .None
+
+        assert artery.ipc.server.configured_trust_exe(.None, true) is .None
+        assert artery.ipc.server.configured_trust_exe(.Some(""), true) is .None
+        assert artery.ipc.server.configured_trust_exe(.Some("/nonexistent/artery-trust-exe-gap"), true) is .None
+
+        let expected = artery.sys.resolve_realpath("/proc/self/exe")
+        assert expected is .Some(_)
+        assert artery.ipc.server.configured_trust_exe(.Some("/proc/self/exe"), true) == expected
+
+        let server = artery.ipc.server.IpcServer.new()
+        let is_debug = artery.sys.ArterySys.is_debug_build() != 0
+        server.configure_trust_exe(.Some("/proc/self/exe"))
+        assert server.trust_exe == artery.ipc.server.configured_trust_exe(.Some("/proc/self/exe"), is_debug)
+        server.configure_trust_exe(.None)
+        assert server.trust_exe is .None
+    }
+}
+
+test "gap_ipc_server listen and shutdown create private socket and reject bad paths" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("gap-ipc-listen")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer remove_gap_dir_quiet(dir.path)
+
+        let path = std.path.join(dir.path, "control.sock")
+        let server = artery.ipc.server.IpcServer.new()
+        assert server.listen(path) is .Ok(())
+        assert server.listen_fd >= 0
+        assert server.socket_path == .Some(path.clone())
+        assert server.self_exe == artery.sys.read_self_exe()
+        assert artery.msg.socket.validate_socket(path) is .Ok(())
+
+        let nul_bytes = std.bytes.Bytes.new()
+        nul_bytes.push_str("bad")
+        nul_bytes.push_byte(0u8)
+        nul_bytes.push_str("path")
+        let nul_path = nul_bytes.to_str() ?? ""
+        let bad_server = artery.ipc.server.IpcServer.new()
+        let bad_res = bad_server.listen(nul_path)
+        assert bad_res is .Err(_)
+        if bad_res is .Err(e) { assert e.contains("NUL") }
+        assert bad_server.listen_fd < 0
+
+        // unix_listen creates missing parent directories (0700) and a private socket inside them.
+        let nested_server = artery.ipc.server.IpcServer.new()
+        let nested_path = std.path.join(dir.path, "created-parent/nested.sock")
+        assert nested_server.listen(nested_path) is .Ok(())
+        assert artery.msg.socket.validate_socket(nested_path) is .Ok(())
+        nested_server.shutdown()
+        assert nested_server.listen_fd == -1
+
+        // A regular file in the parent path cannot become a directory: listen must fail cleanly.
+        let blocker_file = std.path.join(dir.path, "not-a-dir")
+        std.sys.Fs.write(blocker_file, b"regular file")?
+        let block_res = bad_server.listen(std.path.join(blocker_file, "child.sock"))
+        assert block_res is .Err(_)
+        assert bad_server.listen_fd < 0
+
+        server.shutdown()
+        assert server.listen_fd == -1
+        assert server.socket_path is .None
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}
+
+test "gap_ipc_server accept_pending classifies self shell trust_exe and untrusted peers" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("gap-ipc-accept")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer remove_gap_dir_quiet(dir.path)
+        let path = std.path.join(dir.path, "accept.sock")
+
+        let idle = artery.ipc.server.IpcServer.new()
+        idle.accept_pending()
+        assert idle.clients.is_empty()
+
+        let server = artery.ipc.server.IpcServer.new()
+        assert server.listen(path) is .Ok(())
+        defer server.shutdown()
+
+        let c1 = TestSocketClient.connect(path)
+        let .Ok(client1) = c1 else { assert false; return }
+        defer client1.close()
+        server.accept_pending()
+        assert server.clients.len() == 1
+        let id1 = server.clients[0].id
+        // Peer is this test process, so its exe matches server.self_exe.
+        assert server.is_client_trusted(id1)
+        assert !server.is_client_shell(id1)
+        assert server.is_client_trusted(0)
+        assert !server.is_client_trusted(999_999)
+        assert !server.is_client_shell(999_999)
+
+        server.accept_pending()
+        assert server.clients.len() == 1
+
+        server.shell_pid = artery.sys.ArterySys.getpid()
+        let c2 = TestSocketClient.connect(path)
+        let .Ok(client2) = c2 else { assert false; return }
+        defer client2.close()
+        server.accept_pending()
+        assert server.clients.len() == 2
+        let id2 = server.clients[1].id
+        assert id2 != id1
+        assert server.is_client_shell(id2)
+        assert server.is_client_trusted(id2)
+        assert !server.is_client_shell(id1)
+
+        server.shell_pid = -1
+        server.self_exe = .Some("/nonexistent/impostor-self")
+        server.trust_exe = .None
+        let c3 = TestSocketClient.connect(path)
+        let .Ok(client3) = c3 else { assert false; return }
+        defer client3.close()
+        server.accept_pending()
+        assert server.clients.len() == 3
+        let id3 = server.clients[2].id
+        assert !server.is_client_trusted(id3)
+        assert !server.is_client_shell(id3)
+
+        server.trust_exe = artery.sys.read_self_exe()
+        let c4 = TestSocketClient.connect(path)
+        let .Ok(client4) = c4 else { assert false; return }
+        defer client4.close()
+        server.accept_pending()
+        assert server.clients.len() == 4
+        let id4 = server.clients[3].id
+        assert server.is_client_trusted(id4)
+        assert !server.is_client_shell(id4)
+    }
+}
+
+test "gap_ipc_server send_to has_pending_tx and flush_client deliver framed lines" {
+    provide { artery.sys.ArterySys } {
+        let pair_res = artery.sys.create_socketpair()
+        let .Ok(pair) = pair_res else { assert false; return }
+        defer close_gap_fd_quiet(pair.b)
+        let _ = artery.sys.ArterySys.fd_set_nonblock(pair.a, 1)
+        defer close_gap_fd_quiet(pair.a)
+
+        let server = artery.ipc.server.IpcServer.new()
+        server.clients.push(artery.ipc.server.IpcClient { id: 42, fd: pair.a })
+        assert !server.has_pending_tx()
+
+        server.send_to(42, "{\"type\":\"one\"}")
+        server.send_to(42, "{\"type\":\"two\"}\n")
+        server.send_to(999, "not-for-this-client")
+        assert server.has_pending_tx()
+        assert (server.clients[0].tx_buf.to_str()?) == "{\"type\":\"one\"}\n{\"type\":\"two\"}\n"
+
+        // A dead peer must not make pending tx appear live.
+        server.clients[0].dead = true
+        assert !server.has_pending_tx()
+        server.clients[0].dead = false
+
+        server.flush_client(0, 1000)
+        assert !server.has_pending_tx()
+        assert server.clients[0].tx_buf.is_empty()
+        assert server.clients[0].stalled_since_ms is .None
+
+        // Empty flush is a no-op and clears any prior stall timestamp.
+        server.clients[0].stalled_since_ms = .Some(10u64)
+        server.flush_client(0, 2000)
+        assert server.clients[0].stalled_since_ms is .None
+        server.flush_and_reap(3000)
+        assert server.clients.len() == 1
+
+        let scratch: [u8; 256] = [0; 256]
+        let n = artery.sys.ArterySys.fd_read(pair.b, mut scratch, 256)
+        let expected = std.bytes.of_str("{\"type\":\"one\"}\n{\"type\":\"two\"}\n")
+        assert n == expected.len().to_i64()
+        assert scratch[0..n.to_u64()] == expected.view_of()
+    }
+}
+
+test "gap_ipc_server flush_client handles partial writes EAGAIN stalls and peer EPIPE" {
+    provide { std.sys.SystemProcess, artery.sys.ArterySys } {
+        std.sys.Process.ignore_sigpipe()
+
+        // Large nonblocking write fills the socket send buffer, producing a partial write then EAGAIN.
+        let pair_res = artery.sys.create_socketpair()
+        let .Ok(pair) = pair_res else { assert false; return }
+        defer close_gap_fd_quiet(pair.b)
+        let _ = artery.sys.ArterySys.fd_set_nonblock(pair.a, 1)
+
+        let server = artery.ipc.server.IpcServer.new()
+        server.clients.push(artery.ipc.server.IpcClient { id: 1, fd: pair.a })
+        let chunk: Vec<u8> = std.Vec.filled(65_536u64, 120u8)
+        for i in 0..128 {
+            server.clients[0].tx_buf.push_bytes(chunk.view_of())
+        }
+        let initial = server.clients[0].tx_buf.len()
+        assert initial > artery.ipc.server.MAX_BACKLOG * 4
+
+        // Partial writes advance tx_off rather than shrinking tx_buf until compaction.
+        server.flush_client(0, 1000)
+        let pending_after_first = server.clients[0].tx_buf.len() - server.clients[0].tx_off
+        assert pending_after_first < initial
+        assert pending_after_first > artery.ipc.server.MAX_BACKLOG
+        assert server.clients[0].stalled_since_ms is .None
+
+        for i in 0..2000 {
+            if server.clients[0].stalled_since_ms is .Some(_) {
+                break
+            }
+            server.flush_client(0, 2000)
+        }
+        assert server.clients[0].stalled_since_ms is .Some(_)
+        let t0 = server.clients[0].stalled_since_ms ?? 2000u64
+        server.flush_client(0, t0 + artery.ipc.server.STUCK_TIMEOUT_MS - 1)
+        assert !server.clients[0].dead
+        server.flush_client(0, t0 + artery.ipc.server.STUCK_TIMEOUT_MS)
+        assert server.clients[0].dead
+        server.flush_and_reap(10_000)
+        assert server.clients.is_empty()
+
+        // Writing to a disconnected peer fails (EPIPE/ECONNRESET) and reaps on flush_and_reap.
+        let dead_pair_res = artery.sys.create_socketpair()
+        let .Ok(dead_pair) = dead_pair_res else { assert false; return }
+        close_gap_fd_quiet(dead_pair.b)
+        let _ = artery.sys.ArterySys.fd_set_nonblock(dead_pair.a, 1)
+
+        let server2 = artery.ipc.server.IpcServer.new()
+        server2.clients.push(artery.ipc.server.IpcClient { id: 9, fd: dead_pair.a })
+        server2.send_to(9, "discarded-on-dead-peer")
+        server2.flush_client(0, 50)
+        assert server2.clients[0].dead
+        assert !server2.has_pending_tx()
+        server2.flush_and_reap(60)
+        assert server2.clients.is_empty()
+    }
+}
+
+test "gap_ipc_server accept_and_read frames partial lines caps dispatch and reaps EOF" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("gap-ipc-read")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer remove_gap_dir_quiet(dir.path)
+        let path = std.path.join(dir.path, "read.sock")
+
+        let server = artery.ipc.server.IpcServer.new()
+        assert server.listen(path) is .Ok(())
+        defer server.shutdown()
+        assert server.accept_and_read(0).is_empty()
+
+        let c_res = TestSocketClient.connect(path)
+        let .Ok(client) = c_res else { assert false; return }
+        defer client.close()
+
+        assert server.accept_and_read(10).is_empty()
+        assert server.clients.len() == 1
+        let id = server.clients[0].id
+
+        gap_write_str(client.fd, "alpha")
+        assert server.accept_and_read(0).is_empty()
+        gap_write_str(client.fd, " beta\n\nsecond\npartial-third")
+        let batch1 = server.accept_and_read(0)
+        assert batch1.len() == 2
+        assert batch1[0].0 == id
+        assert batch1[0].1 == "alpha beta"
+        assert batch1[1].1 == "second"
+
+        gap_write_str(client.fd, " tail\n")
+        let batch2 = server.accept_and_read(0)
+        assert batch2.len() == 1
+        assert batch2[0].1 == "partial-third tail"
+
+        // MAX_DISPATCH_PER_READ bounds per-tick line extraction without losing the tail.
+        let burst = std.bytes.Bytes.new()
+        for i in 0..40 {
+            burst.push_str("line-$i\n")
+        }
+        gap_write_str(client.fd, burst.to_str() ?? "")
+        let cap1 = server.accept_and_read(0)
+        assert cap1.len() == artery.ipc.server.MAX_DISPATCH_PER_READ
+        assert cap1[0].1 == "line-0"
+        assert cap1[cap1.len() - 1].1 == "line-31"
+        let cap2 = server.accept_and_read(0)
+        assert cap2.len() == 40 - artery.ipc.server.MAX_DISPATCH_PER_READ
+        assert cap2[0].1 == "line-32"
+        assert cap2[cap2.len() - 1].1 == "line-39"
+
+        // flush_and_reap flushes live outbound queues and retains the live client.
+        server.send_to(id, "{\"type\":\"pong\"}")
+        assert server.has_pending_tx()
+        server.flush_and_reap(100)
+        assert server.clients.len() == 1
+        assert !server.has_pending_tx()
+        assert client.recv_line(500) == .Ok("{\"type\":\"pong\"}")
+
+        // Peer disconnect -> accept_and_read marks dead -> flush_and_reap closes and removes.
+        client.close()
+        assert server.accept_and_read(0).is_empty()
+        assert server.clients.len() == 1
+        assert server.clients[0].dead
+        server.flush_and_reap(200)
+        assert server.clients.is_empty()
+    }
+}
+
+test "gap_ipc_server oversized inbound line exceeding MAX_PENDING_IN is killed without dispatch" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("gap-ipc-oversize")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer remove_gap_dir_quiet(dir.path)
+        let path = std.path.join(dir.path, "oversize.sock")
+
+        let server = artery.ipc.server.IpcServer.new()
+        assert server.listen(path) is .Ok(())
+        defer server.shutdown()
+
+        let client = gap_connect_nonblock(path)
+        defer client.close()
+        assert server.accept_and_read(0).is_empty()
+        assert server.clients.len() == 1
+
+        let chunk: Vec<u8> = std.Vec.filled(65_536u64, 97u8)
+        let total_lines = 0u64
+        for guard in 0..20_000 {
+            if server.clients.is_empty() || server.clients[0].dead {
+                break
+            }
+            let n = artery.sys.ArterySys.fd_write(client.fd, chunk.view_of(), chunk.len())
+            if n < 0 && (0 - n) != 11 {
+                break
+            }
+            total_lines += server.accept_and_read(0).len()
+        }
+        assert server.clients.len() == 1
+        assert server.clients[0].dead
+        assert server.clients[0].rx_buf.len() <= artery.ipc.server.MAX_PENDING_IN
+        assert total_lines == 0
+
+        server.flush_and_reap(500)
+        assert server.clients.is_empty()
+    }
+}
