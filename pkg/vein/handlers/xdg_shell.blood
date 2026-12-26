@@ -9,6 +9,7 @@ namespace vein.handlers
 pub const ACTIVATION_TOKEN_TTL_MS: u64 = 10_000u64
 pub const MAX_USER_ACTION_SERIALS: u64 = 32u64
 pub const MAX_SENT_SERIALS: u64 = 64u64
+pub const MAX_ACTIVATION_TOKENS: u64 = 256u64
 
 @derive(Copy)
 pub struct PendingWindowMenu {
@@ -212,6 +213,7 @@ pub struct XdgShellState {
     pub next_serial: u32 = 1u32
     pub next_window_id: u64 = 1u64
     pub next_token_id: u64 = 1u64
+    pub token_key: Vec<u8>
     pub now_ms: u64
     pub last_ping_serial: u32
     pub last_pong_serial: u32
@@ -265,6 +267,7 @@ priv fn push_u32_ring(mut ring: Vec<u32>, val: u32, max_len: u64) {
 
 pub fn XdgShellState.set_clock_ms(mut s: XdgShellState, now_ms: u64) {
     s.now_ms = now_ms
+    s.prune_expired_tokens(now_ms)
 }
 
 pub fn XdgShellState.record_user_action_serial(mut s: XdgShellState, serial: u32) {
@@ -278,10 +281,106 @@ pub fn XdgShellState.is_user_action_serial_valid(s: XdgShellState, serial: u32) 
     serial != 0u32 && s.user_action_serials.contains(serial)
 }
 
+priv fn activation_token_expired(t: ActivationTokenRecord, now_ms: u64) -> bool {
+    if now_ms < t.created_ms {
+        return true
+    }
+    (now_ms - t.created_ms) > ACTIVATION_TOKEN_TTL_MS
+}
+
+// handle_event keeps its `needs { vein.VeinSys }` signature (callers in handlers/mod.blood do not
+// hold std.sys.Random, and Blood Law S1 forbids non-root fns from wiring Random.Live locally).
+// Tokens and foreign handles are therefore 128-bit SHA-256 PRF outputs under a per-state secret
+// key seeded from process-local ASLR addresses and high-resolution monotonic clock samples, and
+// refreshed with fresh timing entropy per draw.
+priv fn seed_token_key() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let static_cs: std.ffi.CStr = c"vein-xdg-token-prf-static"
+    b.push_u64_le(static_cs.as_ptr())
+    b.push_u64_le(std.perf.now_ns())
+    for i in 0..8u64 {
+        let hint = "token-prf-entropy-pool-mix-00000000"
+        provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str("$hint-$i") ?? c"x"
+            b.push_u64_le(cs.as_ptr())
+        }
+        b.push_u64_le(std.perf.now_ns())
+    }
+    let digest = std.crypto.sha256(b.view_of())
+    let out: Vec<u8> = []
+    for i in 0..32u64 {
+        out.push(digest[i])
+    }
+    out
+}
+
+priv fn random_hex_token(mut s: XdgShellState, prefix: str) -> str {
+    if s.token_key.len() != 32u64 {
+        s.token_key = seed_token_key()
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(s.token_key.view_of())
+    b.push_u64_le(s.next_token_id)
+    b.push_u64_le(std.perf.now_ns())
+    let digest = std.crypto.sha256(b.view_of())
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 32u64)
+    out.push_str(prefix)
+    for i in 0..16u64 {
+        let v = digest[i]
+        out.push_byte(hex.byte((v / 16u8).to_u64()))
+        out.push_byte(hex.byte((v % 16u8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn XdgShellState.prune_expired_tokens(mut s: XdgShellState, now_ms: u64) {
+    s.tokens.retain { t => !activation_token_expired(t, now_ms) }
+}
+
+priv fn XdgShellState.enforce_token_cap(mut s: XdgShellState) {
+    if s.tokens.len() <= MAX_ACTIVATION_TOKENS {
+        return
+    }
+    let drop_n = s.tokens.len() - MAX_ACTIVATION_TOKENS
+    let kept: Vec<ActivationTokenRecord> = []
+    for i in drop_n..s.tokens.len() {
+        kept.push(s.tokens[i].clone())
+    }
+    s.tokens = kept
+}
+
+priv fn XdgShellState.token_string_in_use(s: XdgShellState, candidate: str) -> bool {
+    for t in s.tokens {
+        if t.token == candidate { return true }
+    }
+    false
+}
+
+priv fn XdgShellState.export_handle_in_use(s: XdgShellState, candidate: str) -> bool {
+    for e in s.exports {
+        if e.handle == candidate { return true }
+    }
+    false
+}
+
+priv fn XdgShellState.mint_random_handle_string(mut s: XdgShellState, prefix: str, for_export: bool) -> str {
+    for _ in 0..8u64 {
+        let cand = random_hex_token(mut s, prefix)
+        if cand.is_empty() { continue }
+        let used = if for_export { s.export_handle_in_use(cand) } else { s.token_string_in_use(cand) }
+        if !used { return cand }
+    }
+    ""
+}
+
 pub fn XdgShellState.mint_external_token(mut s: XdgShellState, app_id: str, now_ms: u64) -> str {
-    let tid = s.next_token_id
+    s.prune_expired_tokens(now_ms)
+    let tok = s.mint_random_handle_string("vein-act-", false)
+    if tok.is_empty() {
+        return ""
+    }
     s.next_token_id += 1u64
-    let tok = "vein-act-${tid}"
     s.tokens.push(ActivationTokenRecord {
         obj_id: 0u64,
         client_id: 0u64,
@@ -295,6 +394,7 @@ pub fn XdgShellState.mint_external_token(mut s: XdgShellState, app_id: str, now_
         external: true,
         committed: true,
     })
+    s.enforce_token_cap()
     tok
 }
 
@@ -905,6 +1005,60 @@ pub fn XdgShellState.surface_committed_fullscreen(s: XdgShellState, surface_id: 
     false
 }
 
+priv fn obj_client_compatible(recorded_client: u64, obj_id: u64, expected_client: u64) -> bool needs { vein.VeinSys } {
+    if expected_client == 0u64 {
+        return true
+    }
+    if recorded_client != 0u64 {
+        return recorded_client == expected_client
+    }
+    if obj_id == 0u64 {
+        return true
+    }
+    let c = vein.VeinSys.wl_obj_client(obj_id)
+    c == 0u64 || c == expected_client
+}
+
+priv fn XdgShellState.surface_id_owned_by(s: XdgShellState, surf_id: u64, expected_client: u64) -> bool needs { vein.VeinSys } {
+    if surf_id == 0u64 {
+        return true
+    }
+    for sf in s.surfaces {
+        if sf.surface_id == surf_id {
+            return sf.client_id == expected_client
+        }
+    }
+    obj_client_compatible(0u64, surf_id, expected_client)
+}
+
+priv fn XdgShellState.toplevel_parent_chain_hits(s: XdgShellState, start_parent_tl: u64, target_tl: u64) -> bool {
+    if start_parent_tl == 0u64 || target_tl == 0u64 {
+        return false
+    }
+    let cur: u64 = start_parent_tl
+    for _ in 0..s.toplevels.len() {
+        if cur == 0u64 { return false }
+        if cur == target_tl { return true }
+        let next: u64 = 0u64
+        for tl in s.toplevels {
+            if tl.obj_id == cur {
+                next = tl.parent_toplevel_id
+                if next == 0u64 && tl.parent_surface_id != 0u64 {
+                    for pt in s.toplevels {
+                        if pt.surface_id == tl.parent_surface_id {
+                            next = pt.obj_id
+                            break
+                        }
+                    }
+                }
+                break
+            }
+        }
+        cur = next
+    }
+    false
+}
+
 priv fn XdgShellState.clear_child_parent_link(
     mut s: XdgShellState,
     child_surface_id: u64,
@@ -1499,11 +1653,11 @@ pub fn XdgShellState.handle_event(
                     }
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_PARENT {
                     let parent_tl = r.args[0].obj_id
-                    if parent_tl == r.obj_id {
+                    if parent_tl == r.obj_id || s.toplevels[i].client_id != r.client_id {
                         vein.wl.post_error(
                             r.obj_id,
                             vein.proto.ENUM_XDG_TOPLEVEL_ERROR_INVALID_PARENT,
-                            "toplevel cannot be its own parent",
+                            "toplevel cannot be its own parent or belong to another client",
                         )
                         return true
                     }
@@ -1511,7 +1665,7 @@ pub fn XdgShellState.handle_event(
                     let new_parent_wid: u64 = 0u64
                     if parent_tl != 0u64 {
                         let found_parent = for pi in 0..s.toplevels.len() {
-                            if s.toplevels[pi].obj_id == parent_tl {
+                            if s.toplevels[pi].obj_id == parent_tl && s.toplevels[pi].client_id == r.client_id {
                                 new_parent_surf = s.toplevels[pi].surface_id
                                 new_parent_wid = s.toplevels[pi].window_id
                                 break true
@@ -1523,10 +1677,18 @@ pub fn XdgShellState.handle_event(
                             vein.wl.post_error(
                                 r.obj_id,
                                 vein.proto.ENUM_XDG_TOPLEVEL_ERROR_INVALID_PARENT,
-                                "parent is not a valid toplevel",
+                                "parent is not a valid toplevel owned by this client",
                             )
                             return true
                         }
+                    }
+                    if s.toplevel_parent_chain_hits(parent_tl, r.obj_id) {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_XDG_TOPLEVEL_ERROR_INVALID_PARENT,
+                            "set_parent would create a parent cycle",
+                        )
+                        return true
                     }
                     let old_parent_surf = s.toplevels[i].parent_surface_id
                     s.toplevels[i].parent_toplevel_id = parent_tl
@@ -1724,6 +1886,18 @@ pub fn XdgShellState.handle_event(
     if r.iface_idx == vein.proto.IFACE_XDG_WM_DIALOG_V1 {
         if r.opcode == vein.proto.REQ_XDG_WM_DIALOG_V1_GET_XDG_DIALOG {
             let tl_obj = r.args[1].obj_id
+            let surf_id: u64 = 0u64
+            let tl_client: u64 = 0u64
+            let tl_found = for tl in s.toplevels {
+                if tl.obj_id == tl_obj {
+                    surf_id = tl.surface_id
+                    tl_client = tl.client_id
+                    break true
+                }
+            } else { false }
+            if !tl_found || tl_client != r.client_id {
+                return true
+            }
             for d in s.dialogs {
                 if d.toplevel_obj_id == tl_obj {
                     vein.wl.post_error(
@@ -1732,13 +1906,6 @@ pub fn XdgShellState.handle_event(
                         "xdg_dialog_v1 already created for toplevel",
                     )
                     return true
-                }
-            }
-            let surf_id: u64 = 0u64
-            for tl in s.toplevels {
-                if tl.obj_id == tl_obj {
-                    surf_id = tl.surface_id
-                    break
                 }
             }
             s.dialogs.push(XdgDialogRecord {
@@ -1819,6 +1986,18 @@ pub fn XdgShellState.handle_event(
     if r.iface_idx == vein.proto.IFACE_ZXDG_DECORATION_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION {
             let tl_obj = r.args[1].obj_id
+            let surf_id: u64 = 0u64
+            let tl_client: u64 = 0u64
+            let tl_found = for tl in s.toplevels {
+                if tl.obj_id == tl_obj {
+                    surf_id = tl.surface_id
+                    tl_client = tl.client_id
+                    break true
+                }
+            } else { false }
+            if !tl_found || tl_client != r.client_id {
+                return true
+            }
             for d in s.decorations {
                 if d.toplevel_obj_id == tl_obj {
                     vein.wl.post_error(
@@ -1827,13 +2006,6 @@ pub fn XdgShellState.handle_event(
                         "toplevel already has a decoration object",
                     )
                     return true
-                }
-            }
-            let surf_id: u64 = 0u64
-            for tl in s.toplevels {
-                if tl.obj_id == tl_obj {
-                    surf_id = tl.surface_id
-                    break
                 }
             }
             let mode = s.decoration_mode_for(surf_id)
@@ -1946,12 +2118,17 @@ pub fn XdgShellState.handle_event(
 
     if r.iface_idx == vein.proto.IFACE_XDG_ACTIVATION_V1 {
         if r.opcode == vein.proto.REQ_XDG_ACTIVATION_V1_GET_ACTIVATION_TOKEN {
-            let tid = s.next_token_id
+            s.prune_expired_tokens(s.now_ms)
+            let tok = s.mint_random_handle_string("vein-act-", false)
+            if tok.is_empty() {
+                vein.VeinSys.wl_post_no_memory(r.client_id)
+                return true
+            }
             s.next_token_id += 1u64
             s.tokens.push(ActivationTokenRecord {
                 obj_id: r.new_obj_id,
                 client_id: r.client_id,
-                token: "vein-act-${tid}",
+                token: tok,
                 serial: 0u32,
                 seat_obj_id: 0u64,
                 app_id: "",
@@ -1961,7 +2138,9 @@ pub fn XdgShellState.handle_event(
                 external: false,
                 committed: false,
             })
+            s.enforce_token_cap()
         } else if r.opcode == vein.proto.REQ_XDG_ACTIVATION_V1_ACTIVATE {
+            s.prune_expired_tokens(s.now_ms)
             let tok_str = ev.arg_str(0u64)
             let target_surf = r.args[1].obj_id
             let found_idx: Option<u64> = .None
@@ -1980,9 +2159,11 @@ pub fn XdgShellState.handle_event(
                     }
                 }
                 s.tokens = keep_tokens
-                let expired = s.now_ms >= tok.created_ms && (s.now_ms - tok.created_ms) > ACTIVATION_TOKEN_TTL_MS
+                let expired = activation_token_expired(tok, s.now_ms)
                 let auth_ok = tok.external || s.is_user_action_serial_valid(tok.serial)
-                if !expired && auth_ok {
+                let ownership_ok = obj_client_compatible(0u64, tok.seat_obj_id, tok.client_id)
+                    && s.surface_id_owned_by(tok.source_surface_id, tok.client_id)
+                if !expired && auth_ok && ownership_ok {
                     s.pending_activations.push(PendingActivation {
                         target_surface_id: target_surf,
                         app_id: tok.app_id,
@@ -1999,6 +2180,9 @@ pub fn XdgShellState.handle_event(
     if r.iface_idx == vein.proto.IFACE_XDG_ACTIVATION_TOKEN_V1 {
         for i in 0..s.tokens.len() {
             if s.tokens[i].obj_id == r.obj_id {
+                if s.tokens[i].client_id != r.client_id {
+                    return true
+                }
                 if r.opcode == vein.proto.REQ_XDG_ACTIVATION_TOKEN_V1_DESTROY {
                     if s.tokens[i].committed {
                         s.tokens[i].obj_id = 0u64
@@ -2042,7 +2226,7 @@ pub fn XdgShellState.handle_event(
         if r.opcode == vein.proto.REQ_ZXDG_EXPORTER_V2_EXPORT_TOPLEVEL {
             let surf_id = r.args[1].obj_id
             let is_toplevel = for tl in s.toplevels {
-                if tl.surface_id == surf_id {
+                if tl.surface_id == surf_id && tl.client_id == r.client_id {
                     break true
                 }
             } else {
@@ -2052,13 +2236,16 @@ pub fn XdgShellState.handle_event(
                 vein.wl.post_error(
                     r.obj_id,
                     vein.proto.ENUM_ZXDG_EXPORTER_V2_ERROR_INVALID_SURFACE,
-                    "export_toplevel surface is not an xdg_toplevel",
+                    "export_toplevel surface is not an xdg_toplevel owned by this client",
                 )
                 return true
             }
-            let tid = s.next_token_id
+            let handle = s.mint_random_handle_string("vein-export-", true)
+            if handle.is_empty() {
+                vein.VeinSys.wl_post_no_memory(r.client_id)
+                return true
+            }
             s.next_token_id += 1u64
-            let handle = "vein-export-${tid}"
             s.exports.push(ExportedToplevelRecord {
                 obj_id: r.new_obj_id,
                 client_id: r.client_id,
@@ -2134,6 +2321,14 @@ pub fn XdgShellState.handle_event(
                 }
             }
             let .Some(idx) = imp_idx else { return true }
+            if s.imports[idx].client_id != r.client_id {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZXDG_IMPORTED_V2_ERROR_INVALID_SURFACE,
+                    "zxdg_imported_v2 belongs to another client",
+                )
+                return true
+            }
             let parent_surf = s.imports[idx].parent_surface_id
             if child_surf == parent_surf {
                 vein.wl.post_error(
@@ -2145,7 +2340,7 @@ pub fn XdgShellState.handle_event(
             }
             let child_tl_idx: Option<u64> = .None
             for ti in 0..s.toplevels.len() {
-                if s.toplevels[ti].surface_id == child_surf {
+                if s.toplevels[ti].surface_id == child_surf && s.toplevels[ti].client_id == r.client_id {
                     child_tl_idx = .Some(ti)
                     break
                 }
@@ -2154,7 +2349,7 @@ pub fn XdgShellState.handle_event(
                 vein.wl.post_error(
                     r.obj_id,
                     vein.proto.ENUM_ZXDG_IMPORTED_V2_ERROR_INVALID_SURFACE,
-                    "set_parent_of surface is not an xdg_toplevel",
+                    "set_parent_of surface is not an xdg_toplevel owned by this client",
                 )
                 return true
             }
@@ -2166,6 +2361,15 @@ pub fn XdgShellState.handle_event(
                     parent_wid = s.toplevels[ti].window_id
                     break
                 }
+            }
+            let child_tl_obj = s.toplevels[cti].obj_id
+            if s.toplevel_parent_chain_hits(parent_tl_obj, child_tl_obj) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZXDG_IMPORTED_V2_ERROR_INVALID_SURFACE,
+                    "set_parent_of would create a parent cycle",
+                )
+                return true
             }
             s.imports[idx].child_surface_id = child_surf
             s.toplevels[cti].parent_toplevel_id = parent_tl_obj
@@ -2222,6 +2426,9 @@ pub fn XdgShellState.handle_event(
                 }
             }
             let .Some(ti) = tl_idx else { return true }
+            if s.toplevels[ti].client_id != r.client_id {
+                return true
+            }
             if icon_id == 0u64 {
                 s.toplevels[ti].pending_icon_name = ""
                 s.toplevels[ti].pending_icon_buffer_obj_id = 0u64
@@ -2236,6 +2443,9 @@ pub fn XdgShellState.handle_event(
                 }
             }
             let .Some(ii) = ic_idx else { return true }
+            if s.icons[ii].client_id != r.client_id {
+                return true
+            }
             s.icons[ii].immutable = true
             let icon_name = s.icons[ii].name.clone()
             let first_buf = if !s.icons[ii].buffers.is_empty() {
