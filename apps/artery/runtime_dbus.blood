@@ -218,6 +218,120 @@ pub fn DbusRuntimeState.new() -> DbusRuntimeState {
     DbusRuntimeState {}
 }
 
+/// True when the global idle-inhibit hold table is at `MAX_INHIBIT_HOLDS`.
+pub fn inhibit_hold_cap_reached(d: DbusRuntimeState) -> bool {
+    d.inhibit_holds.len() >= MAX_INHIBIT_HOLDS
+}
+
+/// True when portal/ScreenSaver inhibit flags request idle inhibition (bit 3 = `INHIBIT_IDLE_FLAG`).
+pub fn inhibit_flags_request_idle(flags: u32) -> bool {
+    (flags & INHIBIT_IDLE_FLAG) != 0u32
+}
+
+/// Allocate the next non-zero inhibit cookie, wrapping past `u32::MAX` back to 1.
+pub fn allocate_inhibit_cookie(mut d: DbusRuntimeState) -> u32 {
+    let cookie = d.next_inhibit_cookie
+    d.next_inhibit_cookie = cookie.wrapping_add(1u32)
+    if d.next_inhibit_cookie == 0u32 { d.next_inhibit_cookie = 1u32 }
+    cookie
+}
+
+/// Store an inhibit hold when below `MAX_INHIBIT_HOLDS` and register its idle inhibitor.
+pub fn store_inhibit_hold(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    cookie: u32,
+    owner: str,
+    app: str,
+    reason: str,
+    req_path: str,
+) -> bool {
+    if inhibit_hold_cap_reached(d) { return false }
+    d.inhibit_holds.push(InhibitHold {
+        cookie,
+        owner: owner.clone(),
+        app: app.clone(),
+        reason: reason.clone(),
+        req_path: req_path.clone(),
+    })
+    state.input.idle.add_inhibitor(cookie.to_u64())
+    true
+}
+
+/// Portal Inhibit flow: reject at cap before allocating a cookie; returns the new cookie.
+pub fn try_add_portal_inhibit(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    owner: str,
+    app: str,
+    reason: str,
+    req_path: str,
+) -> Option<u32> {
+    if inhibit_hold_cap_reached(d) { return .None }
+    let cookie = allocate_inhibit_cookie(mut d)
+    let _ = store_inhibit_hold(mut d, mut state, cookie, owner, app, reason, req_path)
+    .Some(cookie)
+}
+
+/// ScreenSaver Inhibit flow: always advances the cookie; returns (cookie, stored).
+pub fn add_screensaver_inhibit(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    owner: str,
+    app: str,
+    reason: str,
+) -> (u32, bool) {
+    let cookie = allocate_inhibit_cookie(mut d)
+    let stored = store_inhibit_hold(mut d, mut state, cookie, owner, app, reason, "")
+    (cookie, stored)
+}
+
+/// Release an inhibit hold owned by `owner` with matching `cookie`; returns true if removed.
+pub fn release_inhibit_by_cookie(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    cookie: u32,
+    owner: str,
+) -> bool {
+    let keep: Vec<InhibitHold> = []
+    let removed = false
+    for i in 0..d.inhibit_holds.len() {
+        let h = d.inhibit_holds[i]
+        if h.cookie == cookie && h.owner == owner {
+            state.input.idle.remove_inhibitor(cookie.to_u64())
+            removed = true
+        } else {
+            keep.push(h.clone())
+        }
+    }
+    d.inhibit_holds = keep
+    removed
+}
+
+/// Release inhibit holds matching a portal Request.Close `req_path`; returns removed count.
+pub fn release_inhibits_by_req_path(
+    mut d: DbusRuntimeState,
+    mut state: artery.state.ArteryState,
+    req_path: str,
+    sender: str,
+    is_fe: bool,
+) -> u64 {
+    let keep: Vec<InhibitHold> = []
+    let removed: u64 = 0u64
+    for i in 0..d.inhibit_holds.len() {
+        let h = d.inhibit_holds[i]
+        let owned = (!h.owner.is_empty() && h.owner == sender) || is_fe
+        if !h.req_path.is_empty() && h.req_path == req_path && owned {
+            state.input.idle.remove_inhibitor(h.cookie.to_u64())
+            removed += 1u64
+        } else {
+            keep.push(h.clone())
+        }
+    }
+    d.inhibit_holds = keep
+    removed
+}
+
 // ---------------------------------------------------------------------------
 // Generic helpers & JSON wire types
 // ---------------------------------------------------------------------------
@@ -409,11 +523,11 @@ priv struct BluetoothUpdateMsg {
 }
 
 @derive(std.Json)
-priv struct ApprovedShortcutWire {
-    id: str = ""
-    description: str = ""
+pub struct ApprovedShortcutWire {
+    pub id: str = ""
+    pub description: str = ""
     @std.Json(alias: "trigger")
-    chord: str = ""
+    pub chord: str = ""
 }
 
 @derive(std.Json)
@@ -455,12 +569,12 @@ priv fn send_ipc_error(mut state: artery.state.ArteryState, client_id: u64, cont
     state.ipc.send_to(client_id, std.json.encode(IpcErrorMsg { context: context.clone(), message: message.clone() }))
 }
 
-priv fn raw_id_u64(raw: str) -> Option<u64> {
+pub fn raw_id_u64(raw: str) -> Option<u64> {
     if raw.is_empty() { return .None }
     try { .Some(std.json.decode<u64>(raw)?) } catch { std.json.Bad { .. } => .None }
 }
 
-priv fn raw_id_str_opt(raw: str) -> Option<str> {
+pub fn raw_id_str_opt(raw: str) -> Option<str> {
     if raw.is_empty() { return .None }
     try { .Some(std.json.decode<str>(raw)?) } catch { std.json.Bad { .. } => .None }
 }
@@ -1937,21 +2051,10 @@ priv fn handle_method_call(
                     let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
                 }
             }
-            if rt.dbus_state.inhibit_holds.len() < MAX_INHIBIT_HOLDS {
-                let cookie = rt.dbus_state.next_inhibit_cookie
-                rt.dbus_state.next_inhibit_cookie = cookie.wrapping_add(1u32)
-                if rt.dbus_state.next_inhibit_cookie == 0u32 { rt.dbus_state.next_inhibit_cookie = 1u32 }
-                let safe_app = artery.services.truncate_utf8(app_id, 256u64)
-                let safe_reason = artery.services.truncate_utf8(reason, 256u64)
-                rt.dbus_state.inhibit_holds.push(InhibitHold {
-                    cookie,
-                    owner: msg.sender.clone(),
-                    app: safe_app.clone(),
-                    reason: safe_reason.clone(),
-                    req_path: req_path.clone(),
-                })
-                state.input.idle.add_inhibitor(cookie.to_u64())
-                if (flags & INHIBIT_IDLE_FLAG) != 0u32 {
+            let safe_app = artery.services.truncate_utf8(app_id, 256u64)
+            let safe_reason = artery.services.truncate_utf8(reason, 256u64)
+            if try_add_portal_inhibit(mut rt.dbus_state, mut state, msg.sender, safe_app, safe_reason, req_path) is .Some(_) {
+                if inhibit_flags_request_idle(flags) {
                     artery.sys.log_err("inhibit: $safe_app is holding the screen awake ($safe_reason)")
                 }
             }
@@ -2135,17 +2238,7 @@ priv fn handle_portal_request_close(
     let is_fe = is_authorized_portal_frontend(mut rt, dc, msg.sender)
 
     // 1. Release Inhibit hold matching req_path.
-    let keep_holds: Vec<InhibitHold> = []
-    for i in 0..rt.dbus_state.inhibit_holds.len() {
-        let h = rt.dbus_state.inhibit_holds[i]
-        let owned = portal_owner_matches(h.owner, msg.sender, is_fe)
-        if !h.req_path.is_empty() && h.req_path == rpath && owned {
-            state.input.idle.remove_inhibitor(h.cookie.to_u64())
-        } else {
-            keep_holds.push(h.clone())
-        }
-    }
-    rt.dbus_state.inhibit_holds = keep_holds
+    let _ = release_inhibits_by_req_path(mut rt.dbus_state, mut state, rpath, msg.sender, is_fe)
 
     // 2. Cancel pending ScreenCast pick matching req_path (only when owned by caller or frontend).
     if rt.dbus_state.pending_pick is .Some(pk) {
@@ -2541,18 +2634,8 @@ priv fn handle_screensaver_call(
         let d = artery_dbus.TlvDecoder.new(msg.body.clone())
         let app = try { d.read_str()? } catch { std.Malformed { .. } => "unknown" }
         let reason = tlv_read_str(mut d) ?? ""
-        let cookie = rt.dbus_state.next_inhibit_cookie
-        rt.dbus_state.next_inhibit_cookie = cookie.wrapping_add(1u32)
-        if rt.dbus_state.next_inhibit_cookie == 0u32 { rt.dbus_state.next_inhibit_cookie = 1u32 }
-        if rt.dbus_state.inhibit_holds.len() < MAX_INHIBIT_HOLDS {
-            rt.dbus_state.inhibit_holds.push(InhibitHold {
-                cookie,
-                owner: msg.sender.clone(),
-                app: app.clone(),
-                reason: reason.clone(),
-                req_path: "",
-            })
-            state.input.idle.add_inhibitor(cookie.to_u64())
+        let (cookie, stored) = add_screensaver_inhibit(mut rt.dbus_state, mut state, msg.sender, app, reason)
+        if stored {
             artery.sys.log_err("$app is holding the screen awake ($reason)")
         }
         let r = artery_dbus.TlvEncoder.new()
@@ -2563,16 +2646,7 @@ priv fn handle_screensaver_call(
     if msg.member == "UnInhibit" {
         let d = artery_dbus.TlvDecoder.new(msg.body.clone())
         let cookie = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
-        let keep: Vec<InhibitHold> = []
-        for i in 0..rt.dbus_state.inhibit_holds.len() {
-            let h = rt.dbus_state.inhibit_holds[i]
-            if h.cookie == cookie && h.owner == msg.sender {
-                state.input.idle.remove_inhibitor(cookie.to_u64())
-            } else {
-                keep.push(h.clone())
-            }
-        }
-        rt.dbus_state.inhibit_holds = keep
+        let _ = release_inhibit_by_cookie(mut rt.dbus_state, mut state, cookie, msg.sender)
         reply_empty(dc, msg)
         return
     }
@@ -5505,12 +5579,12 @@ priv fn handle_bluetooth_device(
 // Service IPC verbs called from main loop
 // ---------------------------------------------------------------------------
 
-priv fn parse_approved_shortcuts_json(raw: [u8]) -> Option<Vec<artery.services.GrantedShortcut>> {
+pub fn parse_approved_shortcuts_json(raw: [u8]) -> Option<Vec<artery.services.GrantedShortcut>> {
     let req = try { std.json.decode_bytes<ServiceIpcReq>(raw)? } catch { std.json.Bad { .. } => return .None }
     convert_approved_shortcuts(req.approved)
 }
 
-priv fn convert_approved_shortcuts(raw: Option<Vec<ApprovedShortcutWire>>) -> Option<Vec<artery.services.GrantedShortcut>> {
+pub fn convert_approved_shortcuts(raw: Option<Vec<ApprovedShortcutWire>>) -> Option<Vec<artery.services.GrantedShortcut>> {
     let .Some(items) = raw else { return .None }
     let out: Vec<artery.services.GrantedShortcut> = []
     for item in items {
@@ -6012,11 +6086,11 @@ pub fn handle_service_ipc(
 // org.freedesktop.impl.portal.Screenshot (v2)
 // ---------------------------------------------------------------------------
 
-priv fn screenshot_dir() -> str needs { std.sys.Env, artery.sys.ArterySys } {
+pub fn screenshot_dir() -> str needs { std.sys.Env, artery.sys.ArterySys } {
     "${runtime_base_dir()}/artery-screenshots"
 }
 
-priv fn reap_old_screenshots() needs { std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
+pub fn reap_old_screenshots() needs { std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
     let dir = screenshot_dir()
     let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
     if !exists { return }
@@ -6142,7 +6216,41 @@ priv fn handle_portal_screenshot(
 // PipeWire ScreenCast frame push + cursor metadata + privacy redaction
 // ---------------------------------------------------------------------------
 
-priv fn push_stream_cursor(
+/// Whether a ScreenCast stream requested cursor metadata instead of embedded/hidden cursors.
+pub fn stream_cursor_wants_metadata(d: DbusRuntimeState, node_id: u32) -> bool {
+    let cm = d.stream_cursor_modes.get_cloned(node_id) ?? artery.services.CURSOR_MODE_EMBEDDED
+    cm == artery.services.CURSOR_MODE_METADATA
+}
+
+/// Compute stream-relative cursor position and visibility (locked or out-of-bounds cursors are hidden).
+pub fn stream_cursor_position(
+    state: artery.state.ArteryState,
+    origin_x: i32,
+    origin_y: i32,
+    cw: i32,
+    ch: i32,
+) -> (i32, i32, i32) {
+    let cx = state.input.pointer_x.to_i32() - origin_x
+    let cy = state.input.pointer_y.to_i32() - origin_y
+    let visible = if cx >= 0i32 && cy >= 0i32 && cx < cw && cy < ch && !state.lock_power.locked { 1i32 } else { 0i32 }
+    (cx, cy, visible)
+}
+
+/// Compute the cursor metadata update for a stream, or None when the stream is not in metadata mode.
+pub fn stream_cursor_update_for(
+    d: DbusRuntimeState,
+    state: artery.state.ArteryState,
+    node_id: u32,
+    origin_x: i32,
+    origin_y: i32,
+    cw: i32,
+    ch: i32,
+) -> Option<(i32, i32, i32)> {
+    if !stream_cursor_wants_metadata(d, node_id) { return .None }
+    .Some(stream_cursor_position(state, origin_x, origin_y, cw, ch))
+}
+
+fn push_stream_cursor(
     rt: artery.runtime.ArteryRuntime,
     state: artery.state.ArteryState,
     st: artery.services.ScreencastStream,
@@ -6151,13 +6259,10 @@ priv fn push_stream_cursor(
     cw: i32,
     ch: i32,
 ) needs { artery.services.ArteryPwSys } {
-    let cm = rt.dbus_state.stream_cursor_modes.get_cloned(st.node_id) ?? artery.services.CURSOR_MODE_EMBEDDED
-    if cm != artery.services.CURSOR_MODE_METADATA {
-        return
-    }
-    let cx = state.input.pointer_x.to_i32() - origin_x
-    let cy = state.input.pointer_y.to_i32() - origin_y
-    let visible = if cx >= 0i32 && cy >= 0i32 && cx < cw && cy < ch && !is_locked_any(rt, state) { 1i32 } else { 0i32 }
+    let .Some((cx, cy, pos_visible)) = stream_cursor_update_for(
+        rt.dbus_state, state, st.node_id, origin_x, origin_y, cw, ch,
+    ) else { return }
+    let visible = if is_locked_any(rt, state) { 0i32 } else { pos_visible }
     let empty_px: [u8; 0] = []
     artery.services.ArteryPwSys.pw_video_set_cursor(
         st.handle,

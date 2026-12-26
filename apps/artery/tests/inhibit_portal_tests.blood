@@ -1,0 +1,184 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// org.freedesktop.impl.portal.Inhibit and org.freedesktop.ScreenSaver idle-hold
+/// tracking, cap invariants, idle flag gating, and cookie wrap-around.
+namespace artery.tests
+
+test "portal inhibit tracks holds, gates idle flag, caps at MAX_INHIBIT_HOLDS, and releases on request close" {
+    assert artery.runtime_dbus.MAX_INHIBIT_HOLDS == 64u64
+    assert artery.runtime_dbus.INHIBIT_IDLE_FLAG == 8u32
+    // INHIBIT_IDLE_FLAG is bit 3: 8 requests idle inhibit, 7/16 do not.
+    assert (8u32 & artery.runtime_dbus.INHIBIT_IDLE_FLAG) != 0u32
+    assert (7u32 & artery.runtime_dbus.INHIBIT_IDLE_FLAG) == 0u32
+    assert (16u32 & artery.runtime_dbus.INHIBIT_IDLE_FLAG) == 0u32
+    assert artery.runtime_dbus.inhibit_flags_request_idle(8u32)
+    assert artery.runtime_dbus.inhibit_flags_request_idle(9u32)
+    assert artery.runtime_dbus.inhibit_flags_request_idle(0xffffffffu32)
+    assert !artery.runtime_dbus.inhibit_flags_request_idle(0u32)
+    assert !artery.runtime_dbus.inhibit_flags_request_idle(7u32)
+    assert !artery.runtime_dbus.inhibit_flags_request_idle(16u32)
+
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    let state = new_test_state()
+    assert !artery.runtime_dbus.inhibit_hold_cap_reached(d)
+
+    // First portal Inhibit allocates cookie 1 and records every hold field.
+    let c1 = artery.runtime_dbus.try_add_portal_inhibit(
+        mut d, mut state, ":1.7", "org.example.Player", "watching video", "/req/i1",
+    )
+    assert c1 == .Some(1u32)
+    assert d.next_inhibit_cookie == 2u32
+    assert d.inhibit_holds.len() == 1u64
+    assert d.inhibit_holds[0].cookie == 1u32
+    assert d.inhibit_holds[0].owner == ":1.7"
+    assert d.inhibit_holds[0].app == "org.example.Player"
+    assert d.inhibit_holds[0].reason == "watching video"
+    assert d.inhibit_holds[0].req_path == "/req/i1"
+    assert state.input.idle.inhibited
+    assert state.input.idle.inhibitors.len() == 1u64
+    assert state.input.idle.inhibitors[0] == 1u64
+
+    // Second portal Inhibit consumes cookie 2 and tracks a second idle inhibitor.
+    let c2 = artery.runtime_dbus.try_add_portal_inhibit(
+        mut d, mut state, ":1.7", "org.example.Other", "portal inhibit", "/req/i2",
+    )
+    assert c2 == .Some(2u32)
+    assert d.next_inhibit_cookie == 3u32
+    assert d.inhibit_holds.len() == 2u64
+    assert d.inhibit_holds[1].cookie == 2u32
+    assert d.inhibit_holds[1].reason == "portal inhibit"
+    assert state.input.idle.inhibitors.len() == 2u64
+
+    // Fill to one below cap, then verify the cap edge and overflow.
+    while d.inhibit_holds.len() < artery.runtime_dbus.MAX_INHIBIT_HOLDS - 1u64 {
+        let idx = d.inhibit_holds.len().to_u32()
+        d.inhibit_holds.push(artery.runtime_dbus.InhibitHold {
+            cookie: 1000u32 + idx,
+            owner: ":1.70",
+            app: "org.example.Fill",
+            reason: "fill",
+            req_path: "/req/fill-$idx",
+        })
+    }
+    assert d.inhibit_holds.len() == 63u64
+    assert !artery.runtime_dbus.inhibit_hold_cap_reached(d)
+
+    // 64th hold is accepted and consumes the next cookie.
+    let c64 = artery.runtime_dbus.try_add_portal_inhibit(
+        mut d, mut state, ":1.7", "org.example.Edge", "edge", "/req/i64",
+    )
+    assert c64 == .Some(3u32)
+    assert d.inhibit_holds.len() == 64u64
+    assert artery.runtime_dbus.inhibit_hold_cap_reached(d)
+    assert d.inhibit_holds[63].cookie == 3u32
+    assert d.inhibit_holds[63].req_path == "/req/i64"
+    assert d.next_inhibit_cookie == 4u32
+    assert state.input.idle.inhibitors.len() == 3u64
+
+    // 65th hold is rejected: cookie is NOT allocated and idle inhibitors are unchanged.
+    let c65 = artery.runtime_dbus.try_add_portal_inhibit(
+        mut d, mut state, ":1.7", "org.example.Overflow", "overflow", "/req/i65",
+    )
+    assert c65 is .None
+    assert d.inhibit_holds.len() == 64u64
+    assert d.next_inhibit_cookie == 4u32
+    assert state.input.idle.inhibitors.len() == 3u64
+    for i in 0..d.inhibit_holds.len() {
+        assert d.inhibit_holds[i].app != "org.example.Overflow"
+    }
+
+    // Request.Close release respects ownership and req_path.
+    assert artery.runtime_dbus.release_inhibits_by_req_path(
+        mut d, mut state, "/req/i64", ":1.9", false,
+    ) == 0u64
+    assert d.inhibit_holds.len() == 64u64
+    assert state.input.idle.inhibitors.len() == 3u64
+
+    assert artery.runtime_dbus.release_inhibits_by_req_path(
+        mut d, mut state, "/req/i1", ":1.7", false,
+    ) == 1u64
+    assert d.inhibit_holds.len() == 63u64
+    for i in 0..d.inhibit_holds.len() {
+        assert d.inhibit_holds[i].req_path != "/req/i1"
+    }
+    assert !state.input.idle.inhibitors.contains(1u64)
+    assert state.input.idle.inhibited
+}
+
+test "screensaver inhibit tracks holds, enforces cap, removes only own cookie, and wraps cookie to 1" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    let state = new_test_state()
+
+    // First ScreenSaver Inhibit allocates cookie 1 and stores owner/app/reason.
+    let (cookie1, stored1) = artery.runtime_dbus.add_screensaver_inhibit(
+        mut d, mut state, ":1.20", "org.example.Saver", "slideshow",
+    )
+    assert cookie1 == 1u32
+    assert stored1
+    assert d.next_inhibit_cookie == 2u32
+    assert d.inhibit_holds.len() == 1u64
+    assert d.inhibit_holds[0].cookie == 1u32
+    assert d.inhibit_holds[0].owner == ":1.20"
+    assert d.inhibit_holds[0].app == "org.example.Saver"
+    assert d.inhibit_holds[0].reason == "slideshow"
+    assert d.inhibit_holds[0].req_path == ""
+    assert state.input.idle.inhibitors.contains(1u64)
+
+    // UnInhibit with a different sender must not remove the hold.
+    assert !artery.runtime_dbus.release_inhibit_by_cookie(mut d, mut state, 1u32, ":1.21")
+    assert d.inhibit_holds.len() == 1u64
+    assert state.input.idle.inhibitors.contains(1u64)
+
+    // Owner UnInhibit removes the hold and its idle inhibitor.
+    assert artery.runtime_dbus.release_inhibit_by_cookie(mut d, mut state, 1u32, ":1.20")
+    assert d.inhibit_holds.is_empty()
+    assert !state.input.idle.inhibitors.contains(1u64)
+    assert !state.input.idle.inhibited
+
+    // Cookie wraps past u32 max back to 1 (never 0).
+    d.next_inhibit_cookie = 4294967295u32
+    let (cookie_max, stored_max) = artery.runtime_dbus.add_screensaver_inhibit(
+        mut d, mut state, ":1.20", "org.example.Saver", "pre-wrap",
+    )
+    assert cookie_max == 4294967295u32
+    assert stored_max
+    assert d.next_inhibit_cookie == 1u32
+    assert d.inhibit_holds.len() == 1u64
+    assert d.inhibit_holds[0].cookie == 4294967295u32
+
+    let (cookie_after, stored_after) = artery.runtime_dbus.add_screensaver_inhibit(
+        mut d, mut state, ":1.20", "org.example.Saver", "post-wrap",
+    )
+    assert cookie_after == 1u32
+    assert stored_after
+    assert d.next_inhibit_cookie == 2u32
+    assert d.inhibit_holds.len() == 2u64
+    assert d.inhibit_holds[1].cookie == 1u32
+
+    // Fill to MAX_INHIBIT_HOLDS; ScreenSaver advances cookie but does not store overflow.
+    while d.inhibit_holds.len() < artery.runtime_dbus.MAX_INHIBIT_HOLDS {
+        let idx = d.inhibit_holds.len().to_u32()
+        d.inhibit_holds.push(artery.runtime_dbus.InhibitHold {
+            cookie: 2000u32 + idx,
+            owner: ":1.22",
+            app: "org.example.Fill",
+            reason: "fill",
+            req_path: "",
+        })
+    }
+    assert d.inhibit_holds.len() == 64u64
+    assert artery.runtime_dbus.inhibit_hold_cap_reached(d)
+    assert d.next_inhibit_cookie == 2u32
+    let inhibitors_before = state.input.idle.inhibitors.len()
+    let (cookie_capped, stored_capped) = artery.runtime_dbus.add_screensaver_inhibit(
+        mut d, mut state, ":1.20", "org.example.Overflow", "overflow",
+    )
+    assert cookie_capped == 2u32
+    assert !stored_capped
+    assert d.inhibit_holds.len() == 64u64
+    // ScreenSaver allocates the cookie before checking the cap, so next advances once.
+    assert d.next_inhibit_cookie == 3u32
+    assert state.input.idle.inhibitors.len() == inhibitors_before
+    for i in 0..d.inhibit_holds.len() {
+        assert d.inhibit_holds[i].app != "org.example.Overflow"
+    }
+}
