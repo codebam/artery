@@ -3,12 +3,13 @@
 #
 # The version is written in more places than a bump remembers, because
 # most of them cannot inherit it from apps/artery/package.blood: the
-# workspace pin in flake.nix; package.json and package-lock.json, whose
-# two version fields npm writes independently; docs/viewport.1, which is
-# installed as the manual page; and any workspace member manifest under
-# apps/ or pkg/ that pins a version of its own. Bump one and miss another
-# and the mismatch ships: a package reporting a version no tag was cut
-# from.
+# workspace pin in flake.nix; the toolchain pin in workspace.blood
+# (against bloodToolchain's version in flake.nix); package.json and
+# package-lock.json, whose two version fields npm writes independently;
+# the manual page (docs/artery.1 or docs/viewport.1), which is installed
+# as the manual page; and any workspace member manifest under apps/ or
+# pkg/ that pins a version of its own. Bump one and miss another and the
+# mismatch ships: a package reporting a version no tag was cut from.
 #
 #   scripts/check-versions.sh
 #
@@ -43,17 +44,104 @@ check_one() {
   fi
 }
 
-# blood_version <file> — extract `version: "..."` from a Blood package manifest.
-blood_version() {
-  python3 - "$1" <<'PY'
+# check_pair <a_name> <a_val> <b_name> <b_val> — two sites must agree with
+# each other (not necessarily with the release version, e.g. toolchain pins).
+check_pair() {
+  local a_name="$1" a_val="$2" b_name="$3" b_val="$4"
+  if [ -z "$a_val" ] || [ -z "$b_val" ] || [ "$a_val" != "$b_val" ]; then
+    echo "check-versions: $a_name is ${a_val:-unset}, $b_name is ${b_val:-unset}" >&2
+    status=1
+  fi
+}
+
+# blood_block_fields <kind> <file> — parse Blood source into top-level
+# `<key>\t<value>` string fields directly inside the first `Kind { ... }`
+# block (depth 1), skipping comments, strings and nested blocks. Emitted
+# as Python source via blood_fields_py so each caller shares one parser.
+blood_fields_py() {
+  cat <<'PY'
 import re
+
+def blood_tokens(text):
+    """Lex Blood into identifiers, punctuation and string values,
+    dropping // line comments and keeping string bodies atomic."""
+    tokens = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif c == '"':
+            j = i + 1
+            buf = []
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    buf.append(text[j + 1])
+                    j += 2
+                elif text[j] == '"':
+                    j += 1
+                    break
+                else:
+                    buf.append(text[j])
+                    j += 1
+            tokens.append(("str", "".join(buf)))
+            i = j
+        elif c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            tokens.append(("id", text[i:j]))
+            i = j
+        elif c in "{}:,":
+            tokens.append((c, c))
+            i += 1
+        else:
+            i += 1
+    return tokens
+
+def blood_block_strings(text, kind):
+    """Fields set to string literals at depth 1 of `kind { ... }`,
+    returned as {key: value} in source order (first occurrence wins)."""
+    tokens = blood_tokens(text)
+    fields = {}
+    for i in range(len(tokens) - 1):
+        if tokens[i] != ("id", kind) or tokens[i + 1][0] != "{":
+            continue
+        depth = 0
+        j = i + 1
+        while j < len(tokens):
+            ttype, tval = tokens[j]
+            if ttype == "{":
+                depth += 1
+            elif ttype == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif (depth == 1 and ttype == "id"
+                  and j + 2 < len(tokens)
+                  and tokens[j + 1][0] == ":"
+                  and tokens[j + 2][0] == "str"):
+                fields.setdefault(tval, tokens[j + 2][1])
+            j += 1
+        break
+    return fields
+PY
+}
+
+# blood_version <file> — extract `version: "..."` from the top-level
+# `Package { ... }` block of a Blood package manifest (ignoring any
+# nested or dependency `version:` fields and comments).
+blood_version() {
+  python3 - "$1" <<PY
+$(blood_fields_py)
 import sys
 
 path = sys.argv[1]
 try:
-    text = open(path, encoding="utf-8").read()
-    m = re.search(r'(?m)^\s*version:\s*"([^"]+)"', text)
-    print(m.group(1) if m else "")
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    print(blood_block_strings(text, "Package").get("version", ""))
 except Exception as exc:
     print(f"check-versions: {path}: {exc}", file=sys.stderr)
     print()
@@ -99,31 +187,177 @@ PY
 # Manifests without a `version:` field inherit the workspace release and
 # are not listed.
 blood_manifest_versions() {
-  python3 - <<'PY'
+  python3 - <<PY
+$(blood_fields_py)
 import glob
-import re
 
 for path in sorted(glob.glob("apps/*/package.blood") + glob.glob("pkg/*/package.blood")):
-    text = open(path, encoding="utf-8").read()
-    version = re.search(r'(?m)^\s*version:\s*"([^"]+)"', text)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            fields = blood_block_strings(fh.read(), "Package")
+    except Exception as exc:
+        print(f"check-versions: {path}: {exc}", file=sys.stderr)
+        continue
+    version = fields.get("version", "")
     if not version:
         continue
-    name = re.search(r'(?m)^\s*name:\s*"([^"]+)"', text)
-    print(f"{path}\t{name.group(1) if name else ''}\t{version.group(1)}")
+    print(f"{path}\t{fields.get('name', '')}\t{version}")
 PY
 }
 
-# man_version — the version docs/viewport.1's `.TH` line names in its
-# release field (`"viewport 0.13.0"`, the fourth field and what `man`
-# reports on the header line), or empty when it names none. The page
-# ships as `man viewport`, so a bump that misses it ships a manual
-# claiming the old release.
-man_version() {
+# workspace_toolchain — extract `toolchain: "..."` from workspace.blood's
+# top-level `Workspace { ... }` block.
+workspace_toolchain() {
+  python3 - <<PY
+$(blood_fields_py)
+import sys
+
+path = "workspace.blood"
+try:
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    print(blood_block_strings(text, "Workspace").get("toolchain", ""))
+except Exception as exc:
+    print(f"check-versions: {path}: {exc}", file=sys.stderr)
+    print()
+PY
+}
+
+# flake_toolchain_version — extract `version = "..."` directly inside the
+# `bloodToolchain` derivation attrset in flake.nix. Comments and Nix
+# indented strings ('' ... '') are dropped and double-quoted strings
+# skipped before brace-depth matching, so braces in shell snippets or
+# comments cannot throw the block bounds off.
+flake_toolchain_version() {
   python3 - <<'PY'
 import re
-import shlex
+import sys
 
-for line in open("docs/viewport.1", encoding="utf-8"):
+path = "flake.nix"
+try:
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        elif text[i] == "#":
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif text.startswith("''", i):
+            i += 2
+            while i < n:
+                if text.startswith("'''", i):
+                    i += 3
+                elif text.startswith("''\\", i) and i + 2 < n:
+                    i += 3
+                elif text.startswith("''", i):
+                    i += 2
+                    break
+                else:
+                    i += 1
+        elif text[i] == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif text[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append(text[i:j])
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    stripped = "".join(out)
+
+    # Brace depth at every offset and string spans.
+    depth_at = [0] * (len(stripped) + 1)
+    spans = []
+    depth = 0
+    i, n = 0, len(stripped)
+    while i < n:
+        depth_at[i] = depth
+        if stripped[i] == '"':
+            j = i + 1
+            while j < n:
+                depth_at[j] = depth
+                if stripped[j] == "\\" and j + 1 < n:
+                    depth_at[j + 1] = depth
+                    j += 2
+                elif stripped[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            spans.append((i, j))
+            i = j
+            continue
+        if stripped[i] == "{":
+            depth += 1
+        elif stripped[i] == "}" and depth:
+            depth -= 1
+        i += 1
+    depth_at[n] = depth
+
+    value = ""
+    for m in re.finditer(r'(?<![\w.])bloodToolchain\s*=\s*[^{;]*\{', stripped):
+        if any(s <= m.start() < e for s, e in spans):
+            continue
+        open_pos = m.end() - 1
+        base_depth = depth_at[open_pos]
+        close_pos = None
+        for pos in range(open_pos + 1, n):
+            if depth_at[pos] == base_depth + 1 and stripped[pos] == "}":
+                close_pos = pos
+                break
+        if close_pos is None:
+            continue
+        ver_re = re.compile(r'(?<![\w.])version\s*=\s*"([^"]+)"')
+        for vm in ver_re.finditer(stripped, open_pos + 1, close_pos):
+            if depth_at[vm.start()] == base_depth + 1:
+                value = vm.group(1)
+                break
+        break
+    print(value)
+except Exception as exc:
+    print(f"check-versions: {path}: {exc}", file=sys.stderr)
+    print()
+PY
+}
+
+# man_version [file] — the version the manual page's `.TH` line names in
+# its release field (`"viewport 0.13.0"` or `"artery 0.13.0"`), or empty
+# (with a warning on stderr, never a traceback) when the page is missing,
+# unreadable, or names none. Without an argument, prefers docs/artery.1
+# when present and falls back to docs/viewport.1.
+man_version() {
+  python3 - "$@" <<'PY'
+import os
+import re
+import shlex
+import sys
+
+if len(sys.argv) > 1:
+    candidates = [sys.argv[1]]
+else:
+    candidates = ["docs/artery.1", "docs/viewport.1"]
+
+path = next((p for p in candidates if os.path.isfile(p)), candidates[-1])
+try:
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.readlines()
+except Exception as exc:
+    print(f"check-versions: {path}: {exc}", file=sys.stderr)
+    print()
+    raise SystemExit(0)
+
+for line in lines:
     if not line.startswith(".TH"):
         continue
     try:
@@ -131,7 +365,7 @@ for line in open("docs/viewport.1", encoding="utf-8"):
     except ValueError:
         break
     for field in fields[2:]:
-        release = re.match(r"viewport[ \t]+(v?\d+(?:\.\d+)+)", field)
+        release = re.match(r"(?:artery|viewport)[ \t]+(v?\d+(?:\.\d+)+)", field, re.IGNORECASE)
         if release:
             print(release.group(1).lstrip("v"))
             raise SystemExit(0)
@@ -150,7 +384,8 @@ if [ -z "$expected" ]; then
   exit 1
 fi
 
-check_one "workspace.blood (exists)" "$([ -f workspace.blood ] && echo "$expected" || echo missing)"
+check_pair "workspace.blood (toolchain)" "$(workspace_toolchain)" \
+  "flake.nix (bloodToolchain.version)" "$(flake_toolchain_version)"
 check_one "flake.nix (workspaceVersion)" "$(flake_workspace_version)"
 
 # Every workspace member manifest under apps/ and pkg/ that pins a
@@ -177,6 +412,10 @@ check_one "package-lock.json" \
 check_one "package-lock.json (packages.\"\")" \
   "$(json_version package-lock.json packages "" version)"
 
-check_one "docs/viewport.1" "$(man_version)"
+man_page="docs/viewport.1"
+if [ -f docs/artery.1 ]; then
+  man_page="docs/artery.1"
+fi
+check_one "$man_page" "$(man_version "$man_page")"
 
 exit "$status"
