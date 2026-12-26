@@ -76,7 +76,7 @@ of what was asked.
 
 | Message | Payload |
 | --- | --- |
-| `config` | `layout` (a built-in or declared extension), optional `layout_extensions[]` of `{name,url}` with local paths already resolved, optional `widget_extensions[]` of `{name,url}` with local paths already resolved (the scripts a `custom` bar widget loads by name, so a widget named in `bar_widgets` or `bar_items` as `type: custom` has something to run), `logo`, `tutorial`, `binds[]` of `chord`, `action`, optional `mode` and optional `description` (what the config file's `bindd` said the binding is for, shown in place of the action wherever bindings are listed) — the keymap as the compositor will really act on it, in the order it matches; optional `bar`, `bar_blur` (whether the floating `auto` bar blurs the windows behind it; always present, and absent from the config file means on), optional `rules[]`, optional `theme{}`, optional `wallpaper` (the desktop background: a URL, already resolved and encoded, a CSS value such as `#1a1b26` or a gradient, or a video URL the shipped shell plays as an animated wallpaper) and `wallpaper_mode` (`fill`, `fit`, `stretch`, `center` or `tile`; absent is `fill`; a video in `tile` fills the screen, since a film cannot repeat), optional `clock{locale,hour12,format}` (how the bar writes the clock and the calendar under it — a BCP 47 tag, a twelve/twenty-four-hour choice, and a strftime-style template; absent means the shell uses the locale its engine runs under, which is the one thing the compositor cannot name for it), `osk` (`"auto"`, `"manual"` or `"off"` — whether the on-screen keyboard may raise itself, and whether `Mod4+Shift+k` still works if not; always present, unlike most of this message, since the compositor always has some answer for it), and `dark_mode` (whether applications are being told to draw themselves dark; always present, for the same reason `osk` is, and painted by nothing in the shell — it is the settings panel's switch reading its own position), optional `wallpaper_extensions[]`, `notification_extensions[]`, optional `notification_extension`, `gaps`, `border`, `cursor`, `opacity`, `motion`, `group`, `bar_widgets`, `bar_items`, `focus_crosses_outputs`, `tiling_mode`, `workspaces`, `background_terminal`, optional `wallpaper_extension`, `wallpaper_options`, `output_wallpapers`, `wallpaper_oled_guard`, `game_mode`, `lock_transparent`, `decorations`, `layer_rules`, `tray`, `clipboard_history`, `icon_theme`, `idle`, `lid`, `keyboard`, `input`, `notifications`, `magnify`, optional `extensions{enabled,hot_reload,enable,disable}` — the full `Config` payload is defined in `crates/viewport-ipc/src/event/config.rs` |
+| `config` | `layout` (a built-in or declared extension), optional `layout_extensions[]` of `{name,url}` with local paths already resolved, optional `widget_extensions[]` of `{name,url}` with local paths already resolved (the scripts a `custom` bar widget loads by name, so a widget named in `bar_widgets` or `bar_items` as `type: custom` has something to run), `logo`, `tutorial`, `binds[]` of `chord`, `action`, optional `mode` and optional `description` (what the config file's `bindd` said the binding is for, shown in place of the action wherever bindings are listed) — the keymap as the compositor will really act on it, in the order it matches; optional `bar`, `bar_blur` (whether the floating `auto` bar blurs the windows behind it; always present, and absent from the config file means on), optional `rules[]`, optional `theme{}`, optional `wallpaper` (the desktop background: a URL, already resolved and encoded, a CSS value such as `#1a1b26` or a gradient, or a video URL the shipped shell plays as an animated wallpaper) and `wallpaper_mode` (`fill`, `fit`, `stretch`, `center` or `tile`; absent is `fill`; a video in `tile` fills the screen, since a film cannot repeat), optional `clock{locale,hour12,format}` (how the bar writes the clock and the calendar under it — a BCP 47 tag, a twelve/twenty-four-hour choice, and a strftime-style template; absent means the shell uses the locale its engine runs under, which is the one thing the compositor cannot name for it), `osk` (`"auto"`, `"manual"` or `"off"` — whether the on-screen keyboard may raise itself, and whether `Mod4+Shift+k` still works if not; always present, unlike most of this message, since the compositor always has some answer for it), and `dark_mode` (whether applications are being told to draw themselves dark; always present, for the same reason `osk` is, and painted by nothing in the shell — it is the settings panel's switch reading its own position), optional `wallpaper_extensions[]`, `notification_extensions[]`, optional `notification_extension`, `gaps`, `border`, `cursor`, `opacity`, `motion`, `group`, `bar_widgets`, `bar_items`, `focus_crosses_outputs`, `tiling_mode`, `workspaces`, `background_terminal`, optional `wallpaper_extension`, `wallpaper_options`, `output_wallpapers`, `wallpaper_oled_guard`, `game_mode`, `lock_transparent`, `decorations`, `layer_rules`, `tray`, `clipboard_history`, `icon_theme`, `idle`, `lid`, `keyboard`, `input`, `notifications`, `magnify`, optional `extensions{enabled,hot_reload,enable,disable}` — the full `Config` payload is defined in `pkg/artery_ipc/snapshots.blood` (`Config` struct; the live JSON emitted by `view.query`/`config.query` is formatted by `format_config_event` in `apps/artery/apply/config.blood`) |
 | `config.saved` | `path` — the runtime settings were written down, in answer to `config.save`. The path is in it because the overlay file is a thing to go and look at, or to delete when the config file should be in charge again |
 | `modifiers` | `logo` (whether Mod4 is held; only sent while `bar` is `"auto"`) |
 | `view.added` | `id`, `title`, `app_id`, optional stable xdg-toplevel `tag`, `output` (name of the output it opened on), `replay`, `xwayland` (true for an X11 client under Xwayland, which a rule can match on and the shell cannot work out for itself), `content` (`"game"`, `"video"`, `"photo"` or `"none"`, what the client says it is showing through `wp_content_type_v1`; a later change arrives on `view.props`), `floating`, compositor-owned `minimized`, `width`, `height`, `min_width`, `min_height`, `parent` when this window is a dialog of another, optional nearest-first `ancestors` containing only view IDs whose native Wayland process ancestry was verified by the compositor, optional `rect` (`x`, `y`, `width`, `height` in layout pixels: the last `view.layout` resolved rectangle) and optional `pid` (the kernel-reported Wayland client process). `rect` and `pid` are carried only in a trusted client's `view.query` reply; a live announcement, an untrusted query and a window the shell has not laid out yet omit both, so an untrusted read is byte-identical to the older message. For an X11 window `pid` is absent — Xwayland's pid is not the application's, and `_NET_WM_PID` is client-supplied |
@@ -216,6 +216,10 @@ Also accepted on the UNIX socket, which speaks the same message set.
 | `output.confirm` | — the screen came back and somebody can read it: cancel the pending revert. See below |
 | `output.revert` | — and the other answer: put the monitors back now rather than waiting out the deadline. Nothing pending is not a refusal, because the deadline may have fired a moment earlier |
 | `output.hdr` | optional `name` (default: active output), optional `enabled` (absent toggles) |
+| `output.vrr` | optional `name` (default: active output), and optional `vrr` or `mode` (string mode: `off`, `always`, `fullscreen`, `game-or-video`; also accepts `on`/`true`/`1` for `always`, `2` for `fullscreen`, `game_or_video`/`auto`/`3` for `game-or-video`, and maps unrecognized strings to `off`) or `enabled` (boolean: `true` → `always`, `false` → `off`). With none of `vrr`/`mode`/`enabled` given, toggles the current VRR policy (`off` ↔ `always`). Sets per-output VRR policy immediately, syncs VRR, repaints and broadcasts `output.layout`. An unknown output name is refused with an `error` (`output.vrr: no such output <name>`) |
+| `output.gamma` | optional `name` (when omitted or empty, applies to all outputs; when named, sets that output and refuses an unknown `name` with an `error`), optional `temperature` (Kelvin, clamped to 1000–25000 K; the compositor also reads wire aliases `temp`, `kelvin`, `gamma`, though `artery msg -t` only accepts `--temperature`), optional `enabled` (boolean: when `temperature` is absent, `true` selects 4000 K and `false` resets to 6500 K). With neither `temperature` (or its aliases) nor `enabled`, refused with an `error` (`missing temperature`). Queues the DRM gamma LUT update and repaints |
+| `night_light` | same handler and fields as `output.gamma` (optional `name`, `temperature` clamped to 1000–25000 K, optional `enabled` for 4000 K on / 6500 K off when `temperature` is absent) — convenience wire type for night-light colour temperature (`artery msg -t night_light --temperature 4000`, or `--enabled true` / `--enabled false`) |
+| `output.power` | optional `name` (default: active output; unknown name refused with an `error` `output.power: no such output <name>`), optional `on` (boolean), optional `enabled` (boolean), or optional `state` (string `"on"`/`"true"`/`"1"` or `"off"`/`"false"`/`"0"`). With none given, toggles the output's current power state. Sets the output's power flag, queues the DRM power apply, repaints and broadcasts `output.layout` |
 | `output.active` | `name` — which output the shell considers active |
 | `gesture.capture` | `gestures[]` of `kind` (`swipe` or `pinch`) and `fingers` — replace the live gesture kinds the shell owns. Empty releases all of them. Ownership is frozen at begin; changing this list cannot split a sequence already in progress |
 | `output.query` | — |
@@ -265,6 +269,9 @@ Also accepted on the UNIX socket, which speaks the same message set.
 | `config.input` | `device` (`vendor:product:name`, or `*` for all; an empty name is refused), and optional `tap`, `tap_drag`, `natural_scroll`, `left_handed`, `middle_emulation`, `disable_while_typing`, `accel_speed` (outside -1 to 1 is refused), `accel_profile` (`adaptive` or `flat`), `click_method` (`button_areas` or `clickfinger`), `scroll_method` (`none`, `two_finger`, `edge` or `on_button_down`), `scroll_factor` (zero is refused), `emulate_discrete_scroll`, `scroll_button` (an evdev button code — the middle button is 274, not X11's 2), `scroll_button_lock`, `drag_3fg` — set libinput settings for one device at runtime, as one entry of the `input` block in the config file. An entry that does not exist yet is created, and the connected devices are reconfigured at once. Only the fields given change. The current value is in the `config` event's `input` |
 | `config.notifications` | optional `sound_file`, optional `sound_name` (either blank is silence), optional `history`, optional `dnd` — set what a notification that names no sound of its own sounds like, how many the centre keeps, and whether popups are suppressed by hand, at runtime, as the `notifications` block in the config file. The sound player is re-read and a lowered history drops the oldest entries there and then; `dnd` is drawn by the shell, which is handed it in the re-sent `config`. Only the fields given change. The current value is in the `config` event's `notifications`, and `config.save` writes it to `settings.json` |
 | `config.magnify` | optional `step`, optional `max` (a non-finite or non-positive value is refused) — set the screen magnifier's step and ceiling at runtime, as the `magnify` block in the config file. A lowered ceiling below where the screen is brings the picture back down to meet it; the event carries the clamped, effective values. Only the fields given change. The current value is in the `config` event's `magnify` |
+| `config.query` | — asks for the current configuration. Answers the asking connection alone with a `config` event (formatted by `format_config_event` in `apps/artery/apply/config.blood`) without rebroadcasting to other clients. Read-only: allowed to untrusted control-socket clients (`apps/artery/ipc/gates.blood`) |
+| `config.reload` | — refresh configuration-dependent state without restarting. In the live Blood handler (`apps/artery/apply/config.blood`) sets `auto_hdr_pending` and `needs_render` so auto-HDR policy is re-evaluated and a frame is rendered; also listed in `apps/artery/msg/table.blood` for `artery msg -t config.reload` |
+| `settings.apply` | `patch` (a JSON object, e.g. `artery msg -t settings.apply --patch '{"corner_radius":8}'`) — apply a runtime settings overlay at runtime. The overlay shape is `SettingsOverlay` (`apps/artery/config/settings.blood`, merged by `apply_overlay`); the live Blood socket handler in `apps/artery/apply/config.blood` currently marks `auto_hdr_pending` and `needs_render` |
 | `config.save` | — write the runtime settings down so they survive a restart. Answers with `config.saved`, or an `error`. See below |
 | `extensions.query` | — ask for the active discovered user shell extensions (`extensions.list`). Read-only |
 | `extensions.reload` | optional `id` — rescan extension directories and broadcast `extensions.changed` with a bumped revision for `id` (or every active extension when omitted), triggering live hot-reload in the shell |
@@ -309,7 +316,7 @@ the focus, the keybinding filter and the shell's overlays, in that order.
 positive right — and turns each into the fifteen units and hundred and twenty
 a wheel detent carries, so a scripted scroll reaches a client as the same
 event a turned wheel is. Both clamp their counts to ±255 notches at parse
-time (`MAX_WHEEL_NOTCHES` in `viewport-ipc`): a physical wheel reports a
+time (`MAX_WHEEL_NOTCHES` in `pkg/artery_ipc/request.blood`): a physical wheel reports a
 handful of detents per event, and an `i32` of notches is a scroll no hand
 produced, handed whole to the focused window or to a tray item.
 
@@ -342,7 +349,7 @@ that started mid-lock can find out. Reads, the session's own lock lifecycle
 (`session.lock`, `session.lock.query`, `session.lock.drawn`, `session.unlock`)
 and the panel setters are still answered, so a lock screen can draw itself and
 offer its own bar. The allow list and the reason for each family live beside
-the gate in `apply.rs`, and a test walks every `Request` variant so a new one
+the gate in `apps/artery/ipc/gates.blood` (called from `dispatch_line` in `apps/artery/ipc/server.blood`), and a test walks every `Request` variant so a new one
 is classified before it can inherit the hole.
 
 The compositor does trust a reconnection of its own binary: that is how
@@ -437,214 +444,94 @@ s.sendall(json.dumps(
 ).encode() + b"\n")
 ```
 
-### Persistent MCP bridge (`viewport mcp`)
+### MCP stdio server (`artery-mcp`)
 
-`viewport mcp` is a long-lived stdio MCP server that keeps **one** control-socket
-connection open for the whole session instead of spawning `viewport msg` per
-message. It is a subcommand of the compositor rather than a separate binary, so
-`/proc/<pid>/exe` is the compositor's own executable and the trust model above
-classifies it as trusted without a token. `viewport msg` itself is unchanged.
+`artery-mcp` (also installed as `viewport-mcp`, a symlink to the same binary) is
+the live MCP server in `apps/artery_mcp/main.blood` (`namespace artery.mcp`). It
+speaks newline-delimited JSON-RPC 2.0 over stdin/stdout: `initialize` reports
+`protocolVersion: "2025-06-18"` and `serverInfo` `{name: "artery-mcp", version:
+"0.13.0"}`, and `ping`, `tools/list` and `notifications/initialized` are handled;
+unknown JSON-RPC methods fail with `-32601`. It is a **separate binary**, not a
+subcommand of `artery` or `viewport` (there is no `viewport mcp` or `artery mcp`
+subcommand in `apps/artery/main.blood`). Run it with optional `--socket PATH`
+(or `--socket=PATH`) and `--help`:
 
-Socket discovery is `viewport msg`'s (`crates/viewport/src/msg/socket.rs`):
-`$VIEWPORT_SOCKET`, then `$XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock`, then
-the newest private `viewport-*.sock` with `SO_PEERCRED` + `/proc/<pid>/exe`
-peer authentication. `--socket PATH` overrides it. The connection is opened
-lazily on the first tool that needs it, and the barrier semantics for no-reply
-requests are the CLI's: messages are written in order behind
-`{"type":"viewport.msg.barrier"}`, and the barrier's own refusal confirms
-everything in front of it was handled.
-
-The server exposes one MCP tool, `viewport`, whose `action` is:
-
-| Action | Payload |
-| --- | --- |
-| `capture` | optional `since` (a previous `snapshot_id` or seq), `elements` (bool, default true; false skips the AT-SPI walk and returns `elements: []`, `elements_omitted: true`), `window` filter (window id, token, or app_id/title substring), `max_elements` (default 256, ceiling 10000), `max_text` (default 4096, ceiling 65536), `depth` (default 16, ceiling 64), and optional `pretty: true` (tool JSON is compact by default). Sends one `view.query` and returns `snapshot_id` (opaque `s` + eight hex digits), `seq`, `full`/`delta`, `focused`, windows as `{id, token, title, app_id, output, rect, pid, focused, minimized, floating, tag?, elements, elements_count, elements_truncated?, elements_code?}`, the `changed` ids and `removed` ids, and an `a11y` summary (`available`, `windows_served`, and `code`/`message` when the AX rung is degraded; `enabled: false` when `elements` was false). A trusted reader gets the `rect` and `pid` card 3 added. `elements` is the window's real AT-SPI tree indexed for the AX rung (see § AT-SPI element tokens); when the bounded walk stops at an element/depth/text limit the window carries `elements_truncated: true` and `elements_count` is the number of elements returned; on the degraded path `elements` is `[]` and capture carries a top-level `code`. `since` sends `view.query` with the mapped seq, so the reply is a delta (`full:false`) unless the compositor's 32-snapshot history has aged it out (then it falls back to a full snapshot honestly). A delta emits only changed windows (compositor `view.added` changes plus a flipped `focused` flag) and `removed` ids; unchanged windows are omitted and their cached `elements` reused instead of re-walking AT-SPI, and an aged-out/unknown id is refused with `stale_snapshot`. |
-| `click` | `element` (element token or integer index + `token`) for the background AX rung, or `token` (or `x`/`y`) for seat injection, optional `button` (`left`/`right`/`middle`, default left), optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). With `element`, calls AT-SPI `DoAction` on the accessible (the click/press/activate action) and verifies by re-reading the window tree; `path:"ax"`, `verified`/`effect` from that read-back. Element-path clicks refuse `button`/`x`/`y`, and a string element token refuses a redundant `token`. A window-token click focuses that window with `view.focus` and then injects `input.pointer` + `input.button` press/release through the seat, the same messages `viewport msg` sends (`path:"foreground"`, `verified:false`). With a token alone it clicks the window's placed centre; with a token plus both `x` and `y`, those are window-local pixels from the placed rect's top-left and the click lands at `(rect.x + x, rect.y + y)` (out-of-bounds, non-finite or one-coordinate-only offsets are refused as `invalid_argument`, never silently centred). Raw layout `x`/`y` without a token is `path:"pixel"` and resolves the snapshot window under `(x, y)` to send `view.focus` before the press, so later `type`/`key` reach the clicked window when the snapshot names one. (Synthetic `input.button` enters at the pointer grab rather than the backend's click-to-focus gate, so the explicit focus is what gives the clicked window the keyboard.) |
-| `scroll` | `token` or `x`/`y` (not both: `token` with either coordinate is `invalid_argument`), `dx`/`dy` wheel notches (positive right/up), optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). Moves the pointer when a point is named, then sends `input.scroll`; `path:"pixel"`, `verified:false`. `element` and `button` are refused. |
-| `type` | `text` (up to 2000 chars; `\n` = Return, `\t` = Tab), optional `element` (AT-SPI `EditableText.InsertText` at the caret, verified by Text read-back, `path:"ax"`), optional `token` (focuses that window and types through `osk.key`, `path:"foreground"`, `verified:false`), optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). A string element token refuses a redundant `token`; element-path type refuses `button`/`x`/`y`, and token/foreground type refuses `x`/`y`/`button`. Seat typing goes through `osk.key` keysyms, the same path `data/shell/osk.js` and the dsh plugin use; shifted characters wrap a real Shift_L press. |
-| `key` | `key` (a name like `Return`/`Escape`/`F5`, a single character, or a `+` chord like `ctrl+shift+t`), optional `token`, optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). `element`/`x`/`y`/`button` are refused. Modifiers press in canonical order (ctrl, alt, shift, super), the key taps, modifiers release in reverse; `path:"foreground"` with a token, `path:"pixel"` without, `verified:false`. |
-| `set_value` | `value` plus either `element` or `token`, optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). With `element`, writes AT-SPI `Value.CurrentValue` (numbers: sliders/scroll bars/spin buttons) or `EditableText.SetTextContents` (strings: inputs) and reports `path:"ax"`, `verified`/`effect` from the value/text read-back; a string element token refuses a redundant `token`, and `x`/`y`/`button` are refused. With only `token`, the documented foreground fallback focuses the window, selects all with ctrl+a, types the value through `osk.key`, and says `stub` + `path:"foreground"` + `verified:false` in its result rather than pretending to be a widget setter. |
-| `move` | `x`, `y`, optional `capture_after` (boolean or `"summary"`/`"diff"`/`"full"`). Pointer motion only; `token`, `element` and `button` are refused. |
-| `wait_for` | `events[]` (default `["view.focused"]`; e.g. `view.added`, `view.props`), optional `id`, optional `timeout_ms` (default 2000, max 60000; larger values are refused with `invalid_argument` instead of silently clamped). Watches the same connection's broadcast stream (and the recent-event backlog collected while waiting for replies) and returns `{matched, from_backlog, event, waited_ms}` or `{matched:false, from_backlog:false, timeout:true}`; when several backlog events match, the newest is returned. |
-| `run_steps` | `steps[]` of 1–64 `{action, ...}` objects (`click`, `scroll`, `type`, `key`, `set_value`, `move`, `wait_for`). Every step's shape, action, selectors and required fields are validated before any action executes, so a malformed/unsupported/conflicting later step has no earlier side effects; step-level `capture_after` is refused (`invalid_argument`) because run_steps appends one trailing diff `observe` captured with `since` the baseline snapshot. Runs in order, stops at the first runtime failure, and includes the observe. A failed step gives `ok:false`, `failed_step`, the step's `code`, and still includes the observe. More than 64 steps is `invalid_argument`. |
-| `screenshot` | Image content (base64 PNG) plus metadata. Optional `output` (alias `screen`) selects one output by name (`grim -o`), optional `window` (a window token or integer id from the latest capture; `window_id` and `token` are accepted as aliases) crops to that window's placed rect (`grim -g`), and optional `scale` in `(0.0, 1.0]` passes grim's image scale factor (`-s`, aspect ratio preserved) for smaller images; with no selector it captures the full desktop. `output` and `window` are mutually exclusive; a stale or unknown window selector is refused before spawn, and a selector-free screenshot opens no control socket. **Documented fallback: grim**, spawned once per image (`grim -t png -`, path from `$VIEWPORT_MCP_GRIM` then `$MCP_VIEWPORT_GRIM` then `grim`). The bridge recovers `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY` from the compositor's runtime socket names when a service-launched harness has none, as the Node transport did. An in-process wlr-screencopy client would need `wayland-protocols-wlr` as a runtime dependency (today a dev-dependency only), so it is not used here; screenshots alone spawn, capture/actions stay on the persistent socket. |
-
-Tokens (`^s[0-9a-f]{8}:[0-9]+$`, and element tokens
-`^s[0-9a-f]{8}:[0-9]+:e[0-9]+$`) are per-window / per-element and per-snapshot:
-every new capture — including the `after_capture` a tool call embeds — issues a
-fresh `snapshot_id` and expires the previous snapshot's tokens. Acting with an
-expired token is refused with `stale_token`; a token whose window is gone is
-`no_such_view`; a token whose window has no placed rect is `no_rect`; an
-element index outside the captured list is `no_such_element`, unless the
-window's element list is empty because the accessibility bridge degraded, in
-which case the window's degradation code (`a11y_unavailable`, `a11y_no_app` or
-`a11y_no_pid`, etc.) is preserved; a malformed token or invalid click offset
-(non-finite, out of the token window's rect, or only one of `x`/`y` with a
-token) is `invalid_argument`, as are conflicting/unsupported per-action
-selectors. The action is never sent for a refused argument or token.
-
-### AT-SPI element tokens
-
-Each window in `capture` gets an `elements` list minted from its real AT-SPI
-tree. The pid comes from the trusted `view.added` `pid` (card 3), never from a
-caller; the bridge asks `org.a11y.Bus.GetAddress` on the session bus, connects
-to the accessibility bus, reads the registry's root children, and correlates
-each application's unique bus name to its Unix pid with
-`org.freedesktop.DBus.GetConnectionUnixProcessID` — the same pid→app
-correlation cua-driver uses. It then walks the application's window subtree
-(matched by the compositor title when an app has several windows) breadth- and
-size-bounded (defaults 256 elements, depth 16, text 4096 chars; per-call
-`max_elements`/`depth`/`max_text` override them within the hard ceilings),
-assigning each accessible an `index` and the token `sXXXXXXXX:ID:eN`. A
-truncated walk reports `elements_truncated: true` and `elements_count` (the
-number of elements returned) on the window. An element carries `{index, token,
-role, name, description?, interfaces, actions?, value?, value_text?, text?,
-editable}`. `value` is `org.a11y.atspi.Value.CurrentValue`; `text` is the Text
-content of an editable / text element; `actions` are the AT-SPI action names.
-
-Dependency decision: the bridge speaks the `org.a11y.atspi` D-Bus interfaces
-directly through the **zbus 6 already in this crate** (portals, Bluetooth)
-rather than adding the `atspi` crate (which would pull a second zbus/zvariant
-generation and a glib binding stack for what is five interfaces and one
-registry lookup). No new crate or `Cargo.lock` dependency is added.
-`crates/viewport` is GPL-3.0-or-later; the bridge lives there and nothing from
-it is copied into an MIT crate.
-
-The AX rung is background and honest:
-
-- `click(element=...)` selects the element's click/press/activate action
-  (`default.activate` for a window; a label's clipboard/selection actions are
-  never picked) and calls `org.a11y.atspi.Action.DoAction`. The verdict is
-  `verified: true` / `effect: "confirmed"` only when a fresh tree read-back in
-  the same window changed; otherwise `verified: false` / `unverifiable`.
-- `set_value(element=...)` writes `org.a11y.atspi.Value.CurrentValue` (numeric,
-  role slider/scroll bar/spin button/etc.) or
-  `org.a11y.atspi.EditableText.SetTextContents` (string, inputs) and compares
-  the read-back property/text with what was asked for.
-- `type(element=...)` inserts at the caret through
-  `org.a11y.atspi.EditableText.InsertText` and compares the read-back text with
-  the expected insertion.
-- Every action result says which rung served it: `path: "ax"` (AT-SPI,
-  background, `verified` only from AX read-back), `path: "foreground"` (window
-  token focused the window and injected seat input, `verified: false`), or
-  `path: "pixel"` (raw seat injection at coordinates, `verified: false`).
-  `effect` on the seat rungs remains derived from focus metadata, with a
-  separate `focus` verdict described below.
-
-Fallback ladder (structured, never a hang):
-
-- No session bus / no `org.a11y.Bus` / accessibility bus unreachable: capture
-  still returns `ok: true` and the window-rect tokens, with each window's
-  `elements: []`, `elements_code: "a11y_unavailable"`, the `a11y.available:
-  false` summary, and a top-level `code: "a11y_unavailable"`. The pixel /
-  foreground rung is still offered. AX actions refuse with `a11y_unavailable`
-  (message names the fallback).
-- A11y bus reachable but no registered application owns the window's pid
-  (toolkit accessibility off, or an XWayland app without an AT-SPI bridge):
-  `elements: []`, `elements_code: "a11y_no_app"`, top-level `code` when no
-  window was served; window-rect tokens still work (card 6 shape).
-- An element with no activation action / not editable / not settable refuses
-  with `a11y_no_action`, `a11y_not_editable`, or `a11y_not_settable` and names
-  the fallback rung; a D-Bus refusal is `a11y_action_refused`. Calling with an
-  element token from an earlier snapshot is `stale_token`; an index outside the
-  captured list is `no_such_element`, but when the list is empty because the
-  AX rung degraded the window's `elements_code` (`a11y_unavailable`,
-  `a11y_no_app`, `a11y_no_pid`, ...) is returned instead.
-
-Headless verification environment (nixos-server has no live desktop; the test
-`crates/viewport/tests/mcp_atspi.rs` starts all of this itself):
-
-```sh
-# short private runtime dir: the a11y bus socket lives inside it
-RUNTIME=$(mktemp -d /tmp/vpaXXXXXX); chmod 700 "$RUNTIME"
-ATSPI=$(nix build --no-link --print-out-paths nixpkgs#at-spi2-core | tail -1)
-unset WAYLAND_DISPLAY DISPLAY NO_AT_BRIDGE
-export XDG_RUNTIME_DIR="$RUNTIME"
-export XDG_DATA_DIRS="$ATSPI/share:${XDG_DATA_DIRS:-}"
-# Force dbus-daemon for the accessibility bus launcher: under dbus-broker the
-# launcher's activation of org.a11y.atspi.Registry fails ("unit failed").
-export ATSPI_DBUS_IMPLEMENTATION=dbus-daemon
-# private session bus (tests/private-session.conf has no host activation)
-dbus-daemon --config-file tests/private-session.conf --nofork --print-address &
-export DBUS_SESSION_BUS_ADDRESS=<printed address>
-"$ATSPI/libexec/at-spi-bus-launcher" --launch-immediately &
-viewport --headless --width 1280 --height 720 &
-export WAYLAND_DISPLAY=wayland-1
-GDK_BACKEND=wayland GTK_A11Y=atspi <gtk4 fixture> &
+```json
+{
+  "command": "artery-mcp",
+  "args": ["--socket", "/run/user/1000/viewport-wayland-1.sock"]
+}
 ```
 
-`at-spi2-core` is only a runtime dependency (launcher/registry), not a
-Viewport build input; `pkg-config gtk4` (already in `nix develop .#rust`) is
-needed to compile the test fixture. The test prints `skipped:` where the
-launcher or GTK4 dev files are absent, like the other headless suites.
+Socket path resolution is `resolve_socket_path` in `apps/artery_mcp/main.blood`:
+a non-empty `--socket` wins, then `$ARTERY_SOCKET`, then `$VIEWPORT_SOCKET`, then
+`$XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock` if it exists, then
+`$XDG_RUNTIME_DIR/artery-$WAYLAND_DISPLAY.sock` if it exists, and finally the
+`viewport-$WAYLAND_DISPLAY.sock` path (`WAYLAND_DISPLAY` defaults to `wayland-0`).
+The path is resolved once at startup. Unlike `artery msg`'s discovery
+(`apps/artery/msg/socket.blood`), `artery-mcp` does not pick the newest socket in
+`$XDG_RUNTIME_DIR` or check the socket's 0600 mode or peer executable.
 
-Every input action can ask for `capture_after`. Boolean `true` (and the explicit
-`"diff"` string) runs a delta `view.query` with `since` the snapshot the action
-started from and puts it under `after_capture`. `"summary"` is a lightweight
-metadata-only delta (`summary: true`, window cards without `elements`),
-`"full"` embeds a full capture, and `false`/absent skips the after-capture. The
-`focus` object and `effect` verdict are derived from that capture and kept
-separate: `focus` reports `{target, before, after, changed, verdict}` where
-`verdict` is `changed`, `already_focused`, `focus_lost`, `suspected_noop` or
-`unverifiable`; `effect` is `confirmed` only when focus actually changed to
-the target. An already-focused target leaves `effect: "unverifiable"` rather
-than falsely confirming a no-op, a missing after-capture leaves it
-`unverifiable` (and actions window metadata cannot confirm, such as a wheel
-turn, stay `unverifiable`), and `suspected_noop` means the after-capture shows
-the expected focus change did not happen.
+Each `tools/call` opens a **fresh** control-socket connection (`send_to_socket`),
+sends one NDJSON request, waits up to 2000 ms (`DEFAULT_TIMEOUT_MS`) for its reply
+mode, and closes the connection — it does not keep one persistent socket open.
+Results are MCP `content: [{type: "text", text: ...}]` blocks with `isError` true
+or false. Bad tool arguments, unknown tool names, connection failures, timeouts
+and compositor `error` replies return `isError: true` (as a tool result, not a
+JSON-RPC error object).
 
-**Locked sessions** are refused as a structured `session_locked` code, not a
-hang or a silent no-op. The compositor now answers `input.*` while locked with a
-structured `error`, and the bridge also watches `session.lock` / `session.unlock`
-broadcasts on its connection, draining queued broadcasts before acting. Because
-a connection made after a lock has already started receives no lock edge, the
-bridge asks the compositor's authoritative state with `session.lock.query` on
-every action check (and resets its observed state on connect/reconnect); the
-answer is `session.lock.state.locked`. Reads (`capture`, `wait_for`) still work
-while locked; mutating actions return `session_locked`. `osk.key` while locked
-is only accepted from the shell connection that draws the built-in lock screen,
-so the bridge's `type`/`key`/`set_value` seat fallback and `viewport msg` cannot
-reach the lock-screen password field; an unmap-able keysym (for example one the
-active non-US layout does not produce) comes back as a compositor `osk.key`
-error rather than `ok: true` with nothing injected.
+**Trust caveat.** Because `artery-mcp` is its own executable, its
+`/proc/<pid>/exe` is not the compositor binary, so the control-socket server
+classifies it as **untrusted** on a release session (unless a debug build was
+started with `VIEWPORT_IPC_TRUST_EXE` naming the resolved `artery-mcp` binary;
+see [Control-socket trust](#control-socket-trust)). In practice that means:
 
-Structured failure codes are `invalid_argument`, `stale_token`,
-`stale_snapshot`, `no_such_view`, `no_such_element`, `no_rect`,
-`session_locked`, `unsupported_action`, `compositor_unavailable`,
-`socket_refused`, `compositor_disconnected`, `refused` (with the compositor's
-own context and message), `timeout`, `protocol_error`, `screenshot_failed`,
-`unknown_tool`, and the AT-SPI codes `a11y_unavailable`, `a11y_no_app`,
-`a11y_no_pid`, `a11y_no_action`, `a11y_not_editable`, `a11y_not_settable` and
-`a11y_action_refused`.
+- Read-only queries on the untrusted allow-list (`reads_only` in
+  `apps/artery/ipc/gates.blood`: `view.query`, `output.query`, `config.query`,
+  `session.lock.query`, `clipboard.query`, `notification.list`,
+  `extensions.query`) are answered.
+- `artery_query` with `target: "session"` sends `session.query`, which is **not**
+  in `reads_only`, so an untrusted connection gets `{"type":"error","context":"ipc","message":"untrusted client"}`
+  back and the tool returns `isError: true`.
+- Privileged `artery_send` requests (`shell.exec`, synthetic `input.*`,
+  `config.save`, `session.unlock`, etc.) are likewise refused with that
+  untrusted-client `error` on a default session.
 
-### Bridge efficiency (measured)
+`tools/list` (`tools_list_result`, lines 211–224 of `apps/artery_mcp/main.blood`)
+exposes **exactly two tools**:
 
-`scripts/bench-cua-mcp.py` runs the same headless scripted task — capture →
-click the GTK4 fixture's button → type `bench` into its entry → capture_after
-— against the Node `mcp-viewport` server (one `grim` per screenshot and one
-`viewport msg` per control message), the persistent bridge, and the
-bridge+AT-SPI element rung, on `nixos-server` with 5 fresh-fixture runs per
-path. The full harness output, per-step medians and method are in
-`docs/cua-efficiency-benchmark.md`; the design comparison to cua-driver is in
-`docs/cua-model-comparison.md`. Measured (median wall time; spawns counted by
-wrappers around the real clients):
+| Tool | Arguments | Behaviour |
+| --- | --- | --- |
+| `artery_query` | `target` (required string enum: `views`, `outputs`, `config`, `lock`, `session`) | Sends the fixed IPC request for that target (`QueryTarget.request_json`): `views` → `{"type":"view.query"}`, `outputs` → `{"type":"output.query"}`, `config` → `{"type":"config.query"}`, `lock` → `{"type":"session.lock.query"}`, `session` → `{"type":"session.query"}`. Returns the reply text; for `views` that is a JSON array of the snapshot messages collected up to and including `artery.snapshot.complete` (or `viewport.snapshot.complete`). A missing or unknown `target` returns `isError: true`. |
+| `artery_send` | `request` (required JSON object with a non-empty string `type` field) | Sends `request` verbatim to the compositor and returns the reply matched by `reply_mode_for` (below). A missing/non-object `request` or a missing/empty `type` returns `isError: true`. |
 
-| Path | MCP tool calls | Bridge round-trips | `viewport msg` spawns | `grim` spawns | Wall time | Image bytes | Text/JSON bytes |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Node `mcp-viewport` | 5 | 0 | 16 | 2 | 423.0 ms | 62357 | 427 |
-| `viewport mcp` bridge | 5 | 5 | 0 | 0 | 7.4 ms | 0 | 2308 |
-| bridge + AT-SPI | 4 | 4 | 0 | 0 | 930.6 ms | 0 | 72738 |
+Reply matching in `reply_mode_for` (`apps/artery_mcp/main.blood`):
 
-The bridge turns 18 child processes into 0 for the scripted task (16 →
-0 `viewport msg` spawns), at 7.4 ms against the Node path's 423.0 ms. A
-bridge `capture` returns the structured snapshot and no image bytes; a
-`screenshot` still spawns `grim` once (measured ~31.8 KB / 1 spawn), so
-substituting screenshots for both capture steps gives 2 `grim` spawns on the
-bridge versus 18 total (2 `grim` + 16 `viewport msg`) on the Node path. The
-AT-SPI rung also spawns 0 but is slower on this fixture (930.6 ms) because
-each capture walks the real 56-element GTK accessibility tree over D-Bus and
-each AX action compares a fresh read-back tree; it is the background/occluded
-input rung, not a faster seat.
+- `view.query` collects lines into a JSON array until `artery.snapshot.complete`
+  or `viewport.snapshot.complete` (or on timeout/EOF once at least one line has
+  been read).
+- These requests return the first matching reply type:
+  `output.query` → `output.layout`, `config.query` → `config`,
+  `config.save` → `config.saved`, `session.query` → `session.restore`,
+  `session.lock.query` → `session.lock.state`, `launcher.query` → `launcher.list`,
+  `clipboard.query` → `clipboard.history`, `notification.list` → `notification.history`,
+  `extensions.query` → `extensions.list`, `extensions.reload` → `extensions.changed`.
+- Every other request type writes `{"type":"artery.msg.barrier"}` behind the
+  request on the same connection. The compositor answers that barrier with an
+  `error` whose `context` is `artery.msg.barrier` (or `viewport.msg.barrier`),
+  confirming every message ahead of it was dispatched in order; the tool then
+  returns `{"ok":true,"type":"<request type>"}`. Any earlier `error` line is
+  surfaced instead with `isError: true` and the compositor's error JSON as text.
+
+The server is a thin stdio-to-socket bridge: it has no accessibility-tree
+walker, no high-level widget action tools, no element tokens, and no built-in
+screenshot tool of its own. Callers that want seat input compose `artery_send`
+requests such as `view.focus`, `input.pointer`, `input.button`, `input.key` and
+`input.scroll`, subject to the untrusted-client and session-lock gates above.
+Tests for the live server are in `apps/artery_mcp/mcp_tests.blood` (tool list and protocol lifecycle,
+CLI and socket-path precedence, invalid-argument `isError` results, and live
+socketpair `exchange_fd` exchanges for single replies, multi-line snapshots and
+barrier acks).
 
 A member of the wrong type refuses the whole message: serde cannot apply
 part of a body, so nothing in it reaches a handler and the `error` names the
@@ -748,7 +635,8 @@ The saved `extensions` policy is the effective one (`enabled`, `hot_reload`,
 `enable`, `disable`), never `dirs`: the file's own scan directories stand,
 so a runtime disable survives the restart instead of silently reverting.
 See `docs/configuration.md` for the file and the ordering, and
-`crates/viewport/src/settings.rs` for the reasoning.
+`apps/artery/config/settings.blood` (`SettingsOverlay`) and `apps/artery/apply/config.blood`
+(`config.save`) for the Blood implementation.
 
 ### Drawing in front of the windows
 
@@ -934,7 +822,7 @@ worth leaving on when diagnosing the shell.
 an animation is one line per window per frame. That is formatted I/O inside the
 layout path and a log that grows by megabytes a minute, so it is separate. Pass
 it when chasing a geometry bug and not otherwise. (There are no `--debug` or
-`--trace` flags; `OPTIONS` in `crates/viewport/src/main.rs` has neither, and an
+`--trace` flags; `OPTIONS` in `apps/artery/main.blood` has neither, and an
 unknown `--*` flag is only warned about and ignored.)
 
 ### Overview
