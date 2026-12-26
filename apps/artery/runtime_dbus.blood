@@ -27,6 +27,12 @@ pub const SCREENSHOT_MAX_AGE_NS: i64 = 300_000_000_000i64
 pub const SCREENSHOT_REAP_INTERVAL_MS: u64 = 60_000u64
 pub const MAX_CLIPBOARD_BYTES: u64 = 4_194_304u64
 pub const RESTORE_STATE_REL_PATH: str = "viewport/screencast-restore.json"
+/// Maximum SNI IconPixmap entries accepted for a single tray item.
+pub const MAX_PIXMAP_COUNT: u64 = 16u64
+/// Maximum accepted width or height for an SNI IconPixmap entry.
+pub const MAX_PIXMAP_DIM: u32 = 512u32
+/// Maximum accepted ARGB32 payload for one SNI IconPixmap (512 * 512 * 4).
+pub const MAX_PIXMAP_BYTES: u64 = 1_048_576u64
 
 pub struct InhibitHold {
     pub cookie: u32
@@ -573,13 +579,14 @@ priv fn reply_fd_and_close(
     conn: artery_dbus.DbusConn,
     msg: artery_dbus.DbusMessage,
     fd: i32,
-) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena } {
+) -> bool needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena } {
     let r = artery.services.encode_eis_fd_reply(fd)
-    let _ = send_reply_ok(conn, msg.sender, msg.serial, r)
+    let ok = send_reply_ok(conn, msg.sender, msg.serial, r)
     // libdbus duplicates the FD in dbus_message_iter_append_basic; close our copy.
     if fd >= 0i32 {
         let _ = artery.sys.ArterySys.fd_close(fd)
     }
+    ok
 }
 
 priv fn emit_signal_safe(
@@ -611,28 +618,50 @@ priv fn state_home_dir() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-priv fn runtime_base_dir() -> str needs { std.sys.Env, artery.sys.ArterySys } {
-    let raw_dir = match std.sys.Env.var("XDG_RUNTIME_DIR") {
-        .Some(v) => if v.is_empty() { "" } else { v }
-        .None => ""
+priv fn runtime_base_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(raw_dir) = std.sys.Env.var("XDG_RUNTIME_DIR") else { return .None }
+    // Fail closed: never synthesize a predictable /tmp/artery-runtime-<euid> path or accept relative paths.
+    if raw_dir.is_empty() || !raw_dir.starts_with("/") {
+        return .None
     }
-    if !raw_dir.is_empty() {
-        if raw_dir.len() > 1u64 && raw_dir.byte(raw_dir.len() - 1u64) == '/' {
-            raw_dir[0u64..(raw_dir.len() - 1u64)].clone()
-        } else {
-            raw_dir
-        }
+    let trimmed = if raw_dir.len() > 1u64 && raw_dir.byte(raw_dir.len() - 1u64) == '/' {
+        raw_dir[0u64..(raw_dir.len() - 1u64)].clone()
     } else {
-        "/tmp/artery-runtime-${artery.sys.ArterySys.geteuid()}"
+        raw_dir
     }
+    .Some(trimmed)
 }
 
-priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
-    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-    if exists { return true }
-    let _ = try { std.sys.Fs.make_dir_all(path)?; } catch { std.sys.IoError { .. } => return false }
+priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs, artery.sys.ArterySys } {
+    if path.is_empty() {
+        return false
+    }
+    // Single atomic mkdir at 0o700 (never make_dir_all + default-umask window). On EEXIST or
+    // any other error we fall through and strictly verify the existing path with lstat below.
     let _ = try { std.sys.Fs.create_dir_mode(path, 0o700u32)?; true } catch { std.sys.IoError { .. } => false }
-    true
+
+    // lstat semantics: symlinks report FileKind.Symlink, never Dir; non-directories report their kind.
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    if st.kind != std.sys.FileKind.Dir {
+        return false
+    }
+    if st.mode == 0u16 || (st.mode & 0o077u16) != 0u16 {
+        return false
+    }
+
+    // ArterySys.validate_unix_socket runs lstat and populates out_uid/out_mode (mode & 0777)
+    // before its S_ISSOCK branch (returning 2 for directories, 1 for symlinks, >=0 on lstat success).
+    // We read its lstat uid and cross-check kind == Dir above so symlinks/non-dirs are refused.
+    let uid: [u32; 1] = [0xffffffffu32]
+    let raw_mode: [u32; 1] = [0u32]
+    let rc = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        artery.sys.ArterySys.validate_unix_socket(cp, mut uid, mut raw_mode)
+    }
+    if rc < 0i32 {
+        return false
+    }
+    uid[0] == artery.sys.ArterySys.geteuid() && (raw_mode[0] & 0o077u32) == 0u32
 }
 
 priv fn write_state_json(rel_path: str, json: str) needs { std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
@@ -641,6 +670,9 @@ priv fn write_state_json(rel_path: str, json: str) needs { std.sys.Env, std.sys.
     let slash = full.rfind("/") catch { NotFound => return }
     let parent: view str = full[0..slash]
     let parent_owned = parent.to_owned()
+    if !(try { std.sys.Fs.exists(base)? } catch { std.sys.IoError { .. } => false }) {
+        let _ = try { std.sys.Fs.make_dir_all(base)?; true } catch { std.sys.IoError { .. } => return }
+    }
     if !ensure_private_dir(parent_owned) {
         return
     }
@@ -940,7 +972,7 @@ priv fn close_ei_receiver_for(mut d: DbusRuntimeState, sess_path: str) needs { v
 }
 
 /// Notify Clipboard portal sessions that the local desktop took selection ownership.
-pub fn notify_local_selection_changed(mut d: DbusRuntimeState, mimes: Vec<str>) {
+pub fn notify_local_selection_changed(mut d: DbusRuntimeState, mimes: Vec<str>) needs { artery.sys.ArterySys } {
     d.pending_remote_clip_mimes = []
     d.pending_remote_clip_bytes = []
     d.pending_remote_clip_ready = false
@@ -1556,19 +1588,7 @@ pub fn poll_dbus(
         }
     }
 
-    // Snapshot writing pipe read FDs before reaping expired clipboard transfers so none leak.
-    let before_fds: Vec<(u32, i32)> = []
-    rt.dbus_state.clipboard_portal.writing.for_each { serial, tr =>
-        if tr.read_fd >= 0i32 {
-            before_fds.push((serial, tr.read_fd))
-        }
-    }
     let expired_clip = rt.dbus_state.clipboard_portal.reap_expired_transfers(now_ms)
-    for pair in before_fds {
-        if !rt.dbus_state.clipboard_portal.writing.contains(pair.0) {
-            let _ = artery.sys.ArterySys.fd_close(pair.1)
-        }
-    }
     for gone in expired_clip {
         rt.dbus_state.pending_owner_signals.push(artery.services.ClipboardOwnerSignal {
             session_handle: gone.clone(),
@@ -2551,6 +2571,110 @@ priv fn handle_snw_call(
     reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown StatusNotifierWatcher method")
 }
 
+/// Validate one SNI IconPixmap entry: positive dimensions within
+/// MAX_PIXMAP_DIM, a checked u64 pixel-byte product <= MAX_PIXMAP_BYTES, and an
+/// exact byte-length match so malformed entries cannot drive allocation.
+pub fn tray_pixmap_entry_allowed(pw: u32, ph: u32, blen: u64) -> bool {
+    if pw == 0u32 || ph == 0u32 { return false }
+    if pw > MAX_PIXMAP_DIM || ph > MAX_PIXMAP_DIM { return false }
+    let pixels = pw.to_u64() * ph.to_u64()
+    if pixels > MAX_PIXMAP_BYTES / 4u64 { return false }
+    let expected = pixels * 4u64
+    if expected > MAX_PIXMAP_BYTES { return false }
+    blen == expected
+}
+
+/// Skip an already-entered `ay` payload without allocating. Every TLV byte
+/// element is TAG_BYTE (1 byte) + value (1 byte); refuse to advance past data.
+priv fn skip_tray_pixmap_bytes(mut d: artery_dbus.TlvDecoder, blen: u64) -> bool {
+    let need = blen * 2u64
+    if d.remaining() < need { return false }
+    d.pos += need
+    true
+}
+
+/// Decode a bounded SNI `IconPixmap` array (`a(iiay)`). At most MAX_PIXMAP_COUNT
+/// entries and MAX_PIXMAP_BYTES per entry are retained; oversized or malformed
+/// entries are skipped without allocating their payload.
+pub fn decode_tray_pixmaps(
+    mut d: artery_dbus.TlvDecoder,
+    pcount: u32,
+) -> Vec<(u32, u32, Vec<u8>)> {
+    let pixmaps: Vec<(u32, u32, Vec<u8>)> = []
+    let accepted_bytes: u64 = 0u64
+    let total_budget = MAX_PIXMAP_BYTES * MAX_PIXMAP_COUNT
+    for _ in 0..pcount.to_u64() {
+        let sfc = try { d.enter_struct()? } catch { std.Malformed { .. } => break }
+        let pw: u32 = 0u32
+        let ph: u32 = 0u32
+        let pbytes: Vec<u8> = []
+        let pending_bytes: u64 = 0u64
+        let entry_malformed = false
+        for sfi in 0..sfc.to_u64() {
+            if sfi == 0u64 {
+                let wi = try { d.read_i32()? } catch {
+                    std.Malformed { .. } => {
+                        entry_malformed = true
+                        break
+                    }
+                }
+                pw = if wi > 0i32 { wi.to_u32() } else { 0u32 }
+            } else if sfi == 1u64 {
+                let hi = try { d.read_i32()? } catch {
+                    std.Malformed { .. } => {
+                        entry_malformed = true
+                        break
+                    }
+                }
+                ph = if hi > 0i32 { hi.to_u32() } else { 0u32 }
+            } else if sfi == 2u64 {
+                let blen = try { d.enter_array()?.1 } catch {
+                    std.Malformed { .. } => {
+                        entry_malformed = true
+                        break
+                    }
+                }
+                let blen64 = blen.to_u64()
+                let can_store = pixmaps.len() < MAX_PIXMAP_COUNT
+                    && tray_pixmap_entry_allowed(pw, ph, blen64)
+                    && accepted_bytes + blen64 <= total_budget
+                if can_store {
+                    let read_ok = true
+                    for _ in 0..blen64 {
+                        let bv = try { d.read_byte()? } catch {
+                            std.Malformed { .. } => {
+                                read_ok = false
+                                break
+                            }
+                        }
+                        pbytes.push(bv)
+                    }
+                    if !read_ok {
+                        entry_malformed = true
+                        break
+                    }
+                    pending_bytes = blen64
+                } else if !skip_tray_pixmap_bytes(mut d, blen64) {
+                    entry_malformed = true
+                    break
+                }
+            } else if !tlv_skip_one(mut d) {
+                entry_malformed = true
+                break
+            }
+        }
+        if !entry_malformed
+            && pixmaps.len() < MAX_PIXMAP_COUNT
+            && accepted_bytes + pending_bytes <= total_budget
+            && tray_pixmap_entry_allowed(pw, ph, pending_bytes)
+        {
+            accepted_bytes += pending_bytes
+            pixmaps.push((pw, ph, pbytes))
+        }
+    }
+    pixmaps
+}
+
 priv fn fetch_tray_item_props(
     mut rt: artery.runtime.ArteryRuntime,
     dc: artery_dbus.DbusConn,
@@ -2612,33 +2736,7 @@ priv fn fetch_tray_item_props(
             }
         } else if prop == "IconPixmap" {
             let pcount = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0u32 }
-            let pixmaps: Vec<(u32, u32, Vec<u8>)> = []
-            for _ in 0..pcount.to_u64() {
-                let sfc = try { d.enter_struct()? } catch { std.Malformed { .. } => break }
-                let pw: u32 = 0u32
-                let ph: u32 = 0u32
-                let pbytes: Vec<u8> = []
-                for sfi in 0..sfc.to_u64() {
-                    if sfi == 0 {
-                        let wi = try { d.read_i32()? } catch { std.Malformed { .. } => 0i32 }
-                        pw = if wi > 0i32 { wi.to_u32() } else { 0u32 }
-                    } else if sfi == 1 {
-                        let hi = try { d.read_i32()? } catch { std.Malformed { .. } => 0i32 }
-                        ph = if hi > 0i32 { hi.to_u32() } else { 0u32 }
-                    } else if sfi == 2 {
-                        let blen = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0u32 }
-                        for _ in 0..blen.to_u64() {
-                            let bv = try { d.read_byte()? } catch { std.Malformed { .. } => break }
-                            pbytes.push(bv)
-                        }
-                    } else {
-                        let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
-                    }
-                }
-                if pw > 0u32 && ph > 0u32 {
-                    pixmaps.push((pw, ph, pbytes))
-                }
-            }
+            let pixmaps = decode_tray_pixmaps(mut d, pcount)
             if artery.services.choose_pixmap_url(pixmaps.view_of(), artery.services.TRAY_ICON_SIZE) is .Some(url) {
                 item.icon_url = url
             }
@@ -3573,16 +3671,16 @@ pub fn handle_screencast_pick_key(
     false
 }
 
-priv fn resolve_pipewire_socket() -> str needs { std.sys.Env, artery.sys.ArterySys } {
+priv fn resolve_pipewire_socket() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("PIPEWIRE_REMOTE") is .Some(pr) && !pr.is_empty() {
         if pr.starts_with("/") {
-            return pr
+            return .Some(pr)
         }
-        let base = runtime_base_dir()
-        return "$base/$pr"
+        let .Some(base) = runtime_base_dir() else { return .None }
+        return .Some("$base/$pr")
     }
-    let base = runtime_base_dir()
-    "$base/pipewire-0"
+    let .Some(base) = runtime_base_dir() else { return .None }
+    .Some("$base/pipewire-0")
 }
 
 priv fn handle_portal_screencast(
@@ -3602,7 +3700,10 @@ priv fn handle_portal_screencast(
     let d = artery_dbus.TlvDecoder.new(msg.body.clone())
     if msg.member == "OpenPipeWireRemote" {
         let _sess = tlv_read_str(mut d) ?? ""
-        let sock_path = resolve_pipewire_socket()
+        let .Some(sock_path) = resolve_pipewire_socket() else {
+            reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", "XDG_RUNTIME_DIR is unset or invalid")
+            return
+        }
         let cpath = try { std.ffi.CStr.from_str(sock_path)? } catch {
             std.Malformed { .. } => {
                 reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", "invalid pipewire socket path")
@@ -3614,7 +3715,7 @@ priv fn handle_portal_screencast(
             reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", "no pipewire socket at $sock_path")
             return
         }
-        reply_fd_and_close(dc, msg, pw_fd)
+        let _ = reply_fd_and_close(dc, msg, pw_fd)
         return
     }
     if msg.member == "CreateSession" {
@@ -4009,7 +4110,7 @@ priv fn handle_portal_remote_desktop(
             session_path: sess_path,
             server: move srv,
         })
-        reply_fd_and_close(dc, msg, client_fd)
+        let _ = reply_fd_and_close(dc, msg, client_fd)
         return
     }
 
@@ -4239,7 +4340,7 @@ priv fn handle_portal_clipboard(
         let sess_path = tlv_read_str(mut d) ?? ""
         let serial = try { d.read_u32()? } catch { std.Malformed { .. } => 0u32 }
         match rt.dbus_state.clipboard_portal.begin_selection_write_at(sess_path, serial, now_ms) {
-            .Ok(write_fd) => reply_fd_and_close(dc, msg, write_fd)
+            .Ok(write_fd) => { let _ = reply_fd_and_close(dc, msg, write_fd) }
             .Err(e) => reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", e)
         }
         return
@@ -4277,16 +4378,27 @@ priv fn handle_portal_clipboard(
     if msg.member == "SelectionRead" {
         let sess_path = tlv_read_str(mut d) ?? ""
         let mime = tlv_read_str(mut d) ?? ""
+        // Enforce pool cap (queued pipe write FDs + active readers) before allocating pipe FDs.
+        if !artery.services.clipboard_read_slot_available(
+            rt.dbus_state.pending_clip_reads.len(),
+            rt.dbus_state.clipboard_portal.active_readers,
+        ) {
+            reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", "too many clipboard transfers in flight")
+            return
+        }
         match rt.dbus_state.clipboard_portal.begin_selection_read(sess_path, mime) {
             .Ok(req) => {
                 let rfd = req.read_fd
-                reply_fd_and_close(dc, msg, rfd)
-                rt.dbus_state.pending_clip_reads.push(artery.services.ClipboardReadRequest {
-                    session_handle: req.session_handle,
-                    mime: req.mime,
-                    read_fd: -1i32,
-                    write_fd: req.write_fd,
-                })
+                if reply_fd_and_close(dc, msg, rfd) {
+                    rt.dbus_state.pending_clip_reads.push(artery.services.ClipboardReadRequest {
+                        session_handle: req.session_handle,
+                        mime: req.mime,
+                        read_fd: -1i32,
+                        write_fd: req.write_fd,
+                    })
+                } else if req.write_fd >= 0i32 {
+                    let _ = artery.sys.ArterySys.fd_close(req.write_fd)
+                }
             }
             .Err(e) => reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", e)
         }
@@ -4678,7 +4790,7 @@ priv fn handle_portal_input_capture(
                     session_path: sess_path,
                     server: move srv,
                 })
-                reply_fd_and_close(dc, msg, client_fd)
+                let _ = reply_fd_and_close(dc, msg, client_fd)
             }
             .Err(e) => reply_err(dc, msg, "org.freedesktop.DBus.Error.Failed", e)
         }
@@ -4965,7 +5077,74 @@ priv fn decode_ssid_bytes(mut d: artery_dbus.TlvDecoder) -> str {
     for _ in cap..len.to_u64() {
         let _ = try { d.read_byte()? } catch { std.Malformed { .. } => break }
     }
-    bytes.to_str() ?? ""
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Validate a WPA-PSK passphrase before attaching `key-mgmt="wpa-psk"`:
+/// empty (open network), 8..=63 printable ASCII characters, or a 64-char hex key.
+priv fn validate_wpa_psk_passphrase(passphrase: str) -> Result<(), str> {
+    if passphrase.is_empty() {
+        return .Ok(())
+    }
+    let n = passphrase.len()
+    if n == 64 {
+        for i in 0..64u64 {
+            let b = passphrase.byte(i)
+            let hex = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+            if !hex {
+                return .Err("WPA-PSK 64-character key must be hexadecimal")
+            }
+        }
+        return .Ok(())
+    }
+    if n < 8 || n > 63 {
+        return .Err("WPA-PSK passphrase must be 8..63 ASCII characters or a 64-character hex key")
+    }
+    for i in 0..n {
+        let b = passphrase.byte(i)
+        if b < 0x20u8 || b > 0x7eu8 {
+            return .Err("WPA-PSK passphrase must be printable ASCII")
+        }
+    }
+    .Ok(())
+}
+
+/// Pure decision for whether a BlueZ discovery toggle is requested. The caller
+/// applies `target` only when StartDiscovery/StopDiscovery succeeds.
+priv fn bt_discovery_transition(discovering: bool, powered: bool, want_opt: Option<bool>) -> Option<bool> {
+    let .Some(want) = want_opt else { return .None }
+    if want && !discovering && powered {
+        return .Some(true)
+    }
+    if !want && discovering {
+        return .Some(false)
+    }
+    .None
+}
+
+/// A BlueZ device path is actionable only if it is a direct `/dev_*` child of the
+/// current adapter AND present in the cached GetManagedObjects device list.
+priv fn is_cached_bt_device_path(adapter_path: str, dev_path: str, cached: Vec<CachedBtDevice>) -> bool {
+    if adapter_path.is_empty() || !adapter_path.starts_with("/") || adapter_path.ends_with("/") {
+        return false
+    }
+    if dev_path.is_empty() {
+        return false
+    }
+    let prefix = "$adapter_path/dev_"
+    if !dev_path.starts_with(prefix) || dev_path.len() <= prefix.len() {
+        return false
+    }
+    let rest = dev_path[prefix.len()..]
+    if rest.is_empty() || rest.contains("/") {
+        return false
+    }
+    for c in cached {
+        if c.path == dev_path {
+            return true
+        }
+    }
+    false
 }
 
 priv fn handle_network_scan(
@@ -5126,12 +5305,20 @@ priv fn handle_network_connect(
         send_ipc_error(mut state, client_id, "network.connect", e)
         return
     }
+    if validate_wpa_psk_passphrase(passphrase) is .Err(e) {
+        send_ipc_error(mut state, client_id, "network.connect", e)
+        return
+    }
     let sc = match rt.dbus_state.sys_conn {
         .Some(c) => c
-        .None => return
+        .None => {
+            send_ipc_error(mut state, client_id, "network.connect", "system D-Bus is unavailable")
+            return
+        }
     }
     let _ = provide { std.mem.Arena } {
         if !name_has_owner(sc, artery.services.NM_BUS) {
+            send_ipc_error(mut state, client_id, "network.connect", "NetworkManager is unavailable")
             return
         }
         if rt.dbus_state.nm_wifi_device.is_empty() {
@@ -5164,6 +5351,8 @@ priv fn handle_network_connect(
         let v_wifi = artery_dbus.TlvEncoder.new(); v_wifi.push_array("{sv}", wifi_sec)
         outer.push_dict_entry(k_wifi, v_wifi)
 
+        // `wpa-psk` is emitted only after WPA-PSK bounds/encoding validation above;
+        // enterprise/SAE security is never silently coerced into invalid PSK params.
         if !passphrase.is_empty() {
             let sec_sec = artery_dbus.TlvEncoder.new()
             push_dict_str(mut sec_sec, "key-mgmt", "wpa-psk")
@@ -5297,13 +5486,10 @@ priv fn handle_bluetooth_scan(
         rt.dbus_state.bt_adapter_path = adapter_path.clone()
         rt.dbus_state.bt_devices = move cached
         if !adapter_path.is_empty() {
-            if enabled_opt is .Some(want) {
-                if want && !discovering && powered {
-                    let _ = dbus_call_opt(sc, artery.services.BLUEZ_BUS, adapter_path, "org.bluez.Adapter1", "StartDiscovery", artery_dbus.TlvEncoder.new(), 500i32)
-                    discovering = true
-                } else if !want && discovering {
-                    let _ = dbus_call_opt(sc, artery.services.BLUEZ_BUS, adapter_path, "org.bluez.Adapter1", "StopDiscovery", artery_dbus.TlvEncoder.new(), 500i32)
-                    discovering = false
+            if bt_discovery_transition(discovering, powered, enabled_opt) is .Some(target) {
+                let method = if target { "StartDiscovery" } else { "StopDiscovery" }
+                if dbus_call_opt(sc, artery.services.BLUEZ_BUS, adapter_path, "org.bluez.Adapter1", method, artery_dbus.TlvEncoder.new(), 500i32) is .Some(_) {
+                    discovering = target
                 }
             }
         }
@@ -5356,7 +5542,7 @@ priv fn handle_bluetooth_device(
             }
         }
     }
-    if dev_path.is_empty() || rt.dbus_state.bt_adapter_path.is_empty() {
+    if !is_cached_bt_device_path(rt.dbus_state.bt_adapter_path, dev_path, rt.dbus_state.bt_devices) {
         return
     }
     let _ = provide { std.mem.Arena } {
@@ -5876,12 +6062,13 @@ pub fn handle_service_ipc(
 // org.freedesktop.impl.portal.Screenshot (v2)
 // ---------------------------------------------------------------------------
 
-priv fn screenshot_dir() -> str needs { std.sys.Env, artery.sys.ArterySys } {
-    "${runtime_base_dir()}/artery-screenshots"
+priv fn screenshot_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(base) = runtime_base_dir() else { return .None }
+    .Some("$base/artery-screenshots")
 }
 
 priv fn reap_old_screenshots() needs { std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
-    let dir = screenshot_dir()
+    let .Some(dir) = screenshot_dir() else { return }
     let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
     if !exists { return }
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
@@ -5972,7 +6159,11 @@ priv fn handle_portal_screenshot(
         }
     }
 
-    let dir = screenshot_dir()
+    let .Some(dir) = screenshot_dir() else {
+        artery.sys.log_err("portal screenshot: XDG_RUNTIME_DIR is unset or invalid")
+        reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        return
+    }
     if !ensure_private_dir(dir) {
         artery.sys.log_err("portal screenshot: failed to create $dir")
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
@@ -6036,6 +6227,47 @@ priv fn push_stream_cursor(
     )
 }
 
+priv fn screencast_window_state_capturable(
+    capture_allowed: bool,
+    mapped: bool,
+    visible: bool,
+    minimized: bool,
+) -> bool {
+    capture_allowed && mapped && visible && !minimized
+}
+
+/// Compute `(lx, ly, cw, ch)` of the visible clip inside `(ox, oy, ow, oh)`.
+/// When the source origin precedes the output origin (`rx < ox` or `ry < oy`), the
+/// off-output overhang is subtracted from the requested size so capture is neither
+/// shifted onto neighbouring pixels nor widened past the window's visible extent.
+/// Returns `0` for `cw`/`ch` (caller must skip) when nothing overlaps the output.
+priv fn screencast_output_clip(
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    ox: i32,
+    oy: i32,
+    ow: i32,
+    oh: i32,
+) -> (i32, i32, i32, i32) {
+    let rxi = rx.to_i64()
+    let ryi = ry.to_i64()
+    let oxi = ox.to_i64()
+    let oyi = oy.to_i64()
+    let over_x = if rxi < oxi { oxi - rxi } else { 0i64 }
+    let over_y = if ryi < oyi { oyi - ryi } else { 0i64 }
+    let lx64 = std.num.max(0i64, rxi - oxi)
+    let ly64 = std.num.max(0i64, ryi - oyi)
+    let cw64 = std.num.min(rw.to_i64() - over_x, ow.to_i64() - lx64)
+    let ch64 = std.num.min(rh.to_i64() - over_y, oh.to_i64() - ly64)
+    let lx = if lx64 > 2147483647i64 { 2147483647i32 } else { lx64.to_i32() }
+    let ly = if ly64 > 2147483647i64 { 2147483647i32 } else { ly64.to_i32() }
+    let cw = if cw64 <= 0i64 { 0i32 } else { std.num.min(cw64, 2147483647i64).to_i32() }
+    let ch = if ch64 <= 0i64 { 0i32 } else { std.num.min(ch64, 2147483647i64).to_i32() }
+    (lx, ly, cw, ch)
+}
+
 /// Push the current BGRA framebuffer to each active PipeWire ScreenCast stream,
 /// throttled to ~30fps (`SCREENCAST_MIN_INTERVAL_NS`) per stream.
 /// Redacts `!capture_allowed` windows on both Vulkan fast path and fallback readback path.
@@ -6091,11 +6323,19 @@ pub fn push_screencast_frames(
                 let rw_want: i32 = st.width.to_i32()
                 let rh_want: i32 = st.height.to_i32()
                 if st.source_type == artery.services.SOURCE_WINDOW && st.view_id != 0u32 {
+                    let ok_view = false
                     if state.views.find_index(st.view_id) is .Some(vidx) {
-                        let vr = state.views.items[vidx].box_rect
-                        rx_global = vr.x
-                        ry_global = vr.y
+                        let v = state.views.items[vidx]
+                        if screencast_window_state_capturable(v.capture_allowed, v.mapped, v.visible, v.minimized) {
+                            rx_global = v.box_rect.x
+                            ry_global = v.box_rect.y
+                            rw_want = v.box_rect.width
+                            rh_want = v.box_rect.height
+                            ok_view = true
+                        }
                     }
+                    // Never stream stale coordinates when the window vanished or is private/unmapped.
+                    if !ok_view { continue }
                 }
                 let found_oi: Option<u64> = .None
                 for oi in 0..rt.drm_outputs.len() {
@@ -6120,10 +6360,7 @@ pub fn push_screencast_frames(
                     let oy = o.y.to_i32()
                     let ow = o.width.to_i32()
                     let oh = o.height.to_i32()
-                    let lx = std.num.max(0i32, rx_global - ox)
-                    let ly = std.num.max(0i32, ry_global - oy)
-                    let cw = std.num.min(rw_want, ow - lx)
-                    let ch = std.num.min(rh_want, oh - ly)
+                    let (lx, ly, cw, ch) = screencast_output_clip(rx_global, ry_global, rw_want, rh_want, ox, oy, ow, oh)
                     if target_id != 0u64 && cw > 0i32 && ch > 0i32 {
                         let need_b = cw.to_u64() * ch.to_u64() * 4u64
                         if rt.dbus_state.cast_buf.len() < need_b {
@@ -6160,12 +6397,15 @@ pub fn push_screencast_frames(
                                 w: cw,
                                 h: ch,
                             }]
-                            let _prc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..need_b], cw.to_u32() * 4u32, dmg.view_of(), now_ns)
+                            // artery_pw_video_push_shm returns 0 only when a frame was queued (1 = skipped, <0 = error).
+                            let prc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..need_b], cw.to_u32() * 4u32, dmg.view_of(), now_ns)
+                            if prc == 0i32 {
+                                st.last_push_ns = now_ns
+                                rt.dbus_state.pw_streams[i] = st
+                            }
                         }
                     }
                 }
-                st.last_push_ns = now_ns
-                rt.dbus_state.pw_streams[i] = st
             }
         }
     }
@@ -6194,22 +6434,32 @@ pub fn push_screencast_frames(
         }
         let sx = st.src_x
         let sy = st.src_y
+        let rw_want: i32 = st.width.to_i32()
+        let rh_want: i32 = st.height.to_i32()
         if st.source_type == artery.services.SOURCE_WINDOW && st.view_id != 0u32 {
+            let ok_view = false
             if state.views.find_index(st.view_id) is .Some(vidx) {
-                let vr = state.views.items[vidx].box_rect
-                sx = vr.x
-                sy = vr.y
+                let v = state.views.items[vidx]
+                if screencast_window_state_capturable(v.capture_allowed, v.mapped, v.visible, v.minimized) {
+                    sx = v.box_rect.x
+                    sy = v.box_rect.y
+                    rw_want = v.box_rect.width
+                    rh_want = v.box_rect.height
+                    ok_view = true
+                }
             }
+            if !ok_view { continue }
         }
-        let cx = if sx < 0i32 { 0u32 } else if sx.to_u32() >= rt.fb_width { 0u32 } else { sx.to_u32() }
-        let cy = if sy < 0i32 { 0u32 } else if sy.to_u32() >= rt.fb_height { 0u32 } else { sy.to_u32() }
-        let avail_w = rt.fb_width - cx
-        let avail_h = rt.fb_height - cy
-        let copy_w = if st.width > 0u32 && st.width <= avail_w { st.width } else { avail_w }
-        let copy_h = if st.height > 0u32 && st.height <= avail_h { st.height } else { avail_h }
-        if copy_w == 0u32 || copy_h == 0u32 {
+        let rw_eff = if rw_want > 0i32 { rw_want } else { rt.fb_width.to_i32() }
+        let rh_eff = if rh_want > 0i32 { rh_want } else { rt.fb_height.to_i32() }
+        let (lx, ly, copy_w_i, copy_h_i) = screencast_output_clip(sx, sy, rw_eff, rh_eff, 0i32, 0i32, rt.fb_width.to_i32(), rt.fb_height.to_i32())
+        if copy_w_i <= 0i32 || copy_h_i <= 0i32 {
             continue
         }
+        let cx = lx.to_u32()
+        let cy = ly.to_u32()
+        let copy_w = copy_w_i.to_u32()
+        let copy_h = copy_h_i.to_u32()
 
         // Copy region into reusable cast_buf so redacting !capture_allowed windows never mutates rt.framebuffer.
         let row_bytes = copy_w.to_u64() * 4u64
@@ -6257,9 +6507,12 @@ pub fn push_screencast_frames(
             w: cw_i,
             h: ch_i,
         }]
-        let _rc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..out_bytes], row_bytes.to_u32(), dmg.view_of(), now_ns)
-        st.last_push_ns = now_ns
-        rt.dbus_state.pw_streams[i] = st
+        let rc_push = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..out_bytes], row_bytes.to_u32(), dmg.view_of(), now_ns)
+        // artery_pw_video_push_shm returns 0 only when a frame was queued (1 = skipped, <0 = error).
+        if rc_push == 0i32 {
+            st.last_push_ns = now_ns
+            rt.dbus_state.pw_streams[i] = st
+        }
     }
 }
 
@@ -6338,22 +6591,24 @@ test "ei sender socketpair polls injected input and broadcasts modifiers" {
 }
 
 test "clipboard portal hooks queue owner signals and remote selection handoff" {
-    let d = DbusRuntimeState.new()
-    assert d.clipboard_portal.request_clipboard("/sess/c1")
-    assert d.clipboard_portal.grant_session("/sess/c1", true)
-    assert d.clipboard_portal.set_selection_at("/sess/c1", ["text/plain"], 10u64) is .Ok(_)
+    provide { artery.sys.ArterySys } {
+        let d = DbusRuntimeState.new()
+        assert d.clipboard_portal.request_clipboard("/sess/c1")
+        assert d.clipboard_portal.grant_session("/sess/c1", true)
+        assert d.clipboard_portal.set_selection_at("/sess/c1", ["text/plain"], 10u64) is .Ok(_)
 
-    d.pending_remote_clip_mimes = ["text/plain"]
-    d.pending_remote_clip_bytes = [104u8, 105u8]
-    d.pending_remote_clip_ready = true
-    let taken = take_pending_remote_selection(mut d)
-    assert taken is .Some(_)
-    assert take_pending_remote_selection(mut d) is .None
+        d.pending_remote_clip_mimes = ["text/plain"]
+        d.pending_remote_clip_bytes = [104u8, 105u8]
+        d.pending_remote_clip_ready = true
+        let taken = take_pending_remote_selection(mut d)
+        assert taken is .Some(_)
+        assert take_pending_remote_selection(mut d) is .None
 
-    notify_local_selection_changed(mut d, ["text/plain;charset=utf-8"])
-    assert d.pending_owner_signals.len() == 1u64
-    assert !d.pending_owner_signals[0].session_is_owner
-    assert drain_pending_clipboard_reads(mut d).is_empty()
+        notify_local_selection_changed(mut d, ["text/plain;charset=utf-8"])
+        assert d.pending_owner_signals.len() == 1u64
+        assert !d.pending_owner_signals[0].session_is_owner
+        assert drain_pending_clipboard_reads(mut d).is_empty()
+    }
 }
 
 test "try_match_global_shortcut emits Activated and Deactivated" {
@@ -6462,4 +6717,361 @@ test "sync_portal_cursor, parse_approved_shortcuts_json, and sleep pending flags
     d.sleep_wake_pending = true
     assert take_sleep_wake_pending(mut d)
     assert !take_sleep_wake_pending(mut d)
+}
+
+priv fn build_icon_pixmap_payload(entries: Vec<(i32, i32, Vec<u8>)>) -> Vec<u8> {
+    let arr = artery_dbus.TlvEncoder.new()
+    for i in 0..entries.len() {
+        let entry = artery_dbus.TlvEncoder.new()
+        entry.push_i32(entries[i].0)
+        entry.push_i32(entries[i].1)
+        entry.push_byte_array(entries[i].2.view_of())
+        arr.push_struct(entry)
+    }
+    let outer = artery_dbus.TlvEncoder.new()
+    outer.push_array("(iiay)", arr)
+    outer.buf.view_of().to_vec()
+}
+
+priv fn decode_icon_pixmap_payload(move raw: Vec<u8>) -> Vec<(u32, u32, Vec<u8>)> {
+    let d = artery_dbus.TlvDecoder.new(move raw)
+    let pcount = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0u32 }
+    decode_tray_pixmaps(mut d, pcount)
+}
+
+test "tray IconPixmap bounds reject oversized and mismatched entries, keep valid icon" {
+    // Unit-check the exact bounds predicate first.
+    assert tray_pixmap_entry_allowed(2u32, 2u32, 16u64)
+    assert !tray_pixmap_entry_allowed(2u32, 2u32, 15u64)
+    assert !tray_pixmap_entry_allowed(2u32, 2u32, 17u64)
+    assert !tray_pixmap_entry_allowed(0u32, 2u32, 0u64)
+    assert !tray_pixmap_entry_allowed(2u32, 0u32, 0u64)
+    assert tray_pixmap_entry_allowed(MAX_PIXMAP_DIM, MAX_PIXMAP_DIM, MAX_PIXMAP_BYTES)
+    assert !tray_pixmap_entry_allowed(MAX_PIXMAP_DIM, MAX_PIXMAP_DIM, MAX_PIXMAP_BYTES + 1u64)
+    assert !tray_pixmap_entry_allowed(MAX_PIXMAP_DIM + 1u32, 1u32, (MAX_PIXMAP_DIM + 1u32).to_u64() * 4u64)
+    assert !tray_pixmap_entry_allowed(1u32, MAX_PIXMAP_DIM + 1u32, (MAX_PIXMAP_DIM + 1u32).to_u64() * 4u64)
+    // Overflow-prone hostile dimensions must fail closed before any multiply.
+    assert !tray_pixmap_entry_allowed(4_294_967_295u32, 4_294_967_295u32, 0u64)
+
+    let tiny: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let valid: Vec<u8> = [
+        0u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        255u8, 0u8, 0u8, 255u8,
+        255u8, 255u8, 255u8, 255u8,
+    ]
+    let entries: Vec<(i32, i32, Vec<u8>)> = [
+        (513i32, 1i32, tiny.clone()),   // oversized dimension -> skipped
+        (-4i32, 4i32, tiny.clone()),    // negative dimension -> skipped
+        (2i32, 2i32, tiny.clone()),     // pw*ph*4 != blen -> skipped
+        (2i32, 2i32, valid.clone()),    // valid 2x2 ARGB32
+    ]
+    let decoded = decode_icon_pixmap_payload(build_icon_pixmap_payload(entries))
+    assert decoded.len() == 1u64
+    assert decoded[0].0 == 2u32
+    assert decoded[0].1 == 2u32
+    assert decoded[0].2.len() == 16u64
+    let url = artery.services.choose_pixmap_url(decoded.view_of(), artery.services.TRAY_ICON_SIZE)
+    assert url is .Some(_)
+    if url is .Some(u) {
+        assert u.starts_with("data:image/png;base64,")
+    }
+}
+
+test "tray IconPixmap count is capped at 16 and declared huge payloads allocate nothing" {
+    let pixel: Vec<u8> = [10u8, 20u8, 30u8, 255u8]
+    let entries: Vec<(i32, i32, Vec<u8>)> = []
+    for _ in 0..24 {
+        entries.push((1i32, 1i32, pixel.clone()))
+    }
+    let decoded = decode_icon_pixmap_payload(build_icon_pixmap_payload(entries))
+    assert decoded.len() == MAX_PIXMAP_COUNT
+    assert MAX_PIXMAP_COUNT <= 16u64
+
+    // Hostile entry claims a 512x512 pixmap (1 MiB) but supplies a truncated
+    // byte array: skip path refuses to read past the buffer and returns cleanly.
+    let bad = artery_dbus.TlvEncoder.new()
+    bad.push_i32(512i32)
+    bad.push_i32(512i32)
+    bad.buf.push_byte(artery_dbus.TAG_ARRAY)
+    bad.buf.push_u32_le(1u32)
+    bad.buf.push_str("y")
+    bad.buf.push_u32_le(4_294_967_295u32)
+    bad.arg_count += 1u32
+    let arr = artery_dbus.TlvEncoder.new()
+    arr.push_struct(bad)
+    let outer = artery_dbus.TlvEncoder.new()
+    outer.push_array("(iiay)", arr)
+    let truncated = decode_icon_pixmap_payload(outer.buf.view_of().to_vec())
+    assert truncated.is_empty()
+}
+
+test "screencast SOURCE_WINDOW capturability gates private, unmapped, invisible, minimized" {
+    assert screencast_window_state_capturable(true, true, true, false)
+    assert !screencast_window_state_capturable(false, true, true, false)
+    assert !screencast_window_state_capturable(true, false, true, false)
+    assert !screencast_window_state_capturable(true, true, false, false)
+    assert !screencast_window_state_capturable(true, true, true, true)
+}
+
+test "screencast_output_clip subtracts negative-origin overhang and clamps live size" {
+    // Window partly off the left/top edge: origin clamps to 0 and size shrinks by overhang.
+    let (lx1, ly1, cw1, ch1) = screencast_output_clip(-50i32, -20i32, 800i32, 600i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert lx1 == 0i32 && ly1 == 0i32 && cw1 == 750i32 && ch1 == 580i32
+
+    // Live window size (not stale stream width) is respected for interior windows.
+    let (lx2, ly2, cw2, ch2) = screencast_output_clip(100i32, 120i32, 640i32, 360i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert lx2 == 100i32 && ly2 == 120i32 && cw2 == 640i32 && ch2 == 360i32
+
+    // Overhang relative to a non-zero monitor origin.
+    let (lx3, ly3, cw3, ch3) = screencast_output_clip(1900i32, 1050i32, 400i32, 300i32, 1920i32, 0i32, 1920i32, 1080i32)
+    assert lx3 == 0i32 && ly3 == 1050i32 && cw3 == 380i32 && ch3 == 30i32
+
+    // Right/bottom clipping and fully off-screen sources (no wrap back to origin 0).
+    let (lx4, _, cw4, _) = screencast_output_clip(1800i32, 100i32, 400i32, 300i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert lx4 == 1800i32 && cw4 == 120i32
+    let (_, _, cw5, _) = screencast_output_clip(2500i32, 100i32, 800i32, 600i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert cw5 == 0i32
+
+    // Extreme negative origin cannot trap on i32 negation/overflow.
+    let (_, _, cw6, ch6) = screencast_output_clip(-2147483648i32, -2147483648i32, 800i32, 600i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert cw6 == 0i32 && ch6 == 0i32
+}
+
+test "SelectionRead pool cap accounts for pending_clip_reads plus active_readers" {
+    let d = DbusRuntimeState.new()
+    let max_r = artery.services.MAX_CLIPBOARD_READERS
+    // With active readers present, fewer queued pending_clip_reads are allowed before pipe().
+    d.clipboard_portal.active_readers = 3u64
+    for i in 0..(max_r - 3u64) {
+        d.pending_clip_reads.push(artery.services.ClipboardReadRequest {
+            session_handle: "/sess/s",
+            mime: "text/plain",
+            read_fd: -1i32,
+            write_fd: -1i32,
+        })
+        let expected_more = i + 1u64 < max_r - 3u64
+        assert artery.services.clipboard_read_slot_available(d.pending_clip_reads.len(), d.clipboard_portal.active_readers) == expected_more
+    }
+    assert !artery.services.clipboard_read_slot_available(d.pending_clip_reads.len(), d.clipboard_portal.active_readers)
+}
+
+priv fn test_rt_dir_mode(path: str) -> Option<u32> needs { std.os.Libc } {
+    let st = std.os.lstat(path) catch { std.os.Errno { .. } => return .None }
+    .Some(std.sys.stat_mode(st).to_u32())
+}
+
+priv fn test_rt_chmod_path(path: str, mode: u32) -> bool needs { std.os.Libc } {
+    let fd = std.os.Libc.open(path, 0i32, 0u32) catch { std.os.Errno { .. } => return false }
+    let ok = try { std.os.fchmod(fd, mode)?; true } catch { std.os.Errno { .. } => false }
+    let closed = try { std.os.close(std.os.from_raw(fd))?; true } catch { std.os.Errno { .. } => false }
+    ok && closed
+}
+
+priv fn test_rt_rm_quiet(path: str) needs { std.os.Libc } {
+    std.os.unlink_quiet(path)
+}
+
+priv fn test_rt_rmdir_checked(path: str) -> bool needs { std.os.Libc } {
+    try { std.os.rmdir(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+test "ensure_private_dir creates 0700 dirs and rejects symlinks and permissive modes" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        provide { std.sys.Env.Test, std.sys.SystemFs } {
+            let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let base = "$tmp_base/artery-priv-dir-test-${artery.sys.ArterySys.getpid()}-${artery.sys.ArterySys.monotonic_ns()}"
+            std.os.mkdir(base, 0o700u32) catch { std.os.Errno { .. } => assert false }
+            assert test_rt_chmod_path(base, 0o700u32)
+
+            // Fresh directory is created with 0o700 and re-verifying it is idempotent.
+            let fresh = "$base/fresh"
+            assert ensure_private_dir(fresh)
+            if test_rt_dir_mode(fresh) is .Some(m) {
+                assert (m & 0o170000u32) == 0o040000u32
+                assert (m & 0o777u32) == 0o700u32
+            } else {
+                assert false
+            }
+            assert ensure_private_dir(fresh)
+
+            // Pre-existing group/world-accessible directories are refused, not chmodded behind their back.
+            let group_dir = "$base/group"
+            std.os.mkdir(group_dir, 0o700u32) catch { std.os.Errno { .. } => assert false }
+            assert test_rt_chmod_path(group_dir, 0o750u32)
+            assert !ensure_private_dir(group_dir)
+            assert test_rt_chmod_path(group_dir, 0o777u32)
+            assert !ensure_private_dir(group_dir)
+
+            // Symlink to a private 0700 target is refused and left intact.
+            let link_path = "$base/link"
+            std.os.symlink(fresh, link_path) catch { std.os.Errno { .. } => assert false }
+            assert !ensure_private_dir(link_path)
+            if test_rt_dir_mode(link_path) is .Some(m) {
+                assert (m & 0o170000u32) == 0o120000u32
+            } else {
+                assert false
+            }
+            assert ensure_private_dir(fresh)
+
+            // Dangling symlink (would be ENOENT under stat) is also refused and not replaced.
+            let dangling = "$base/dangling"
+            std.os.symlink("$base/nonexistent-target", dangling) catch { std.os.Errno { .. } => assert false }
+            assert !ensure_private_dir(dangling)
+            if test_rt_dir_mode(dangling) is .Some(m) {
+                assert (m & 0o170000u32) == 0o120000u32
+            } else {
+                assert false
+            }
+
+            // Regular file at path is refused and left intact.
+            let file_path = "$base/plainfile"
+            std.sys.Fs.write(file_path, [109u8, 97u8, 114u8, 107u8]) catch { std.sys.IoError { .. } => assert false }
+            assert !ensure_private_dir(file_path)
+            if test_rt_dir_mode(file_path) is .Some(m) {
+                assert (m & 0o170000u32) == 0o100000u32
+            } else {
+                assert false
+            }
+
+            test_rt_rm_quiet(dangling)
+            test_rt_rm_quiet(link_path)
+            test_rt_rm_quiet(file_path)
+            assert test_rt_rmdir_checked(group_dir)
+            assert test_rt_rmdir_checked(fresh)
+            assert test_rt_rmdir_checked(base)
+        }
+    }
+}
+
+test "runtime_base_dir fails closed without XDG_RUNTIME_DIR and never falls back to /tmp" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        std.sys.Env.Test.unset("XDG_RUNTIME_DIR")
+        std.sys.Env.Test.unset("PIPEWIRE_REMOTE")
+        assert runtime_base_dir() is .None
+        assert screenshot_dir() is .None
+        assert resolve_pipewire_socket() is .None
+
+        // Empty and relative XDG_RUNTIME_DIR values are equally unsafe.
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "")
+        assert runtime_base_dir() is .None
+        assert screenshot_dir() is .None
+        assert resolve_pipewire_socket() is .None
+
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "relative-runtime")
+        assert runtime_base_dir() is .None
+        assert resolve_pipewire_socket() is .None
+
+        // Relative PIPEWIRE_REMOTE cannot be resolved without a runtime dir; absolute still works.
+        std.sys.Env.Test.set("PIPEWIRE_REMOTE", "pipewire-custom")
+        assert resolve_pipewire_socket() is .None
+        std.sys.Env.Test.set("PIPEWIRE_REMOTE", "/run/user/1000/pipewire-0")
+        assert resolve_pipewire_socket() == .Some("/run/user/1000/pipewire-0")
+
+        // Valid XDG_RUNTIME_DIR resolves and trims a trailing slash, never touching /tmp/artery-runtime-*.
+        std.sys.Env.Test.unset("PIPEWIRE_REMOTE")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000/")
+        assert runtime_base_dir() == .Some("/run/user/1000")
+        assert screenshot_dir() == .Some("/run/user/1000/artery-screenshots")
+        assert resolve_pipewire_socket() == .Some("/run/user/1000/pipewire-0")
+    }
+}
+
+test "decode_ssid_bytes decodes non-UTF-8 SSIDs lossily instead of dropping them" {
+    // Latin-1 "Caf\xe9" is a valid 802.11 SSID but invalid UTF-8.
+    let raw_latin1: Vec<u8> = [0x43u8, 0x61u8, 0x66u8, 0xe9u8, 0x73u8]
+    let enc1 = artery_dbus.TlvEncoder.new()
+    enc1.push_byte_array(raw_latin1.view_of())
+    let tlv1: Vec<u8> = []
+    for i in 0..enc1.buf.len() { tlv1.push(enc1.buf.view_of()[i]) }
+    let d1 = artery_dbus.TlvDecoder.new(move tlv1)
+    let ssid1 = decode_ssid_bytes(mut d1)
+    assert !ssid1.is_empty()
+    assert ssid1.contains("Caf")
+    assert ssid1 != "Caf"
+
+    let utf8 = std.bytes.of_str("CaféNet")
+    let enc2 = artery_dbus.TlvEncoder.new()
+    enc2.push_byte_array(utf8.view_of())
+    let tlv2: Vec<u8> = []
+    for i in 0..enc2.buf.len() { tlv2.push(enc2.buf.view_of()[i]) }
+    let d2 = artery_dbus.TlvDecoder.new(move tlv2)
+    assert decode_ssid_bytes(mut d2) == "CaféNet"
+
+    let long_parts: Vec<str> = ["0123456789", "0123456789", "0123456789", "0123456789"]
+    let long_raw = std.bytes.of_str(std.text.join(long_parts, ""))
+    let enc3 = artery_dbus.TlvEncoder.new()
+    enc3.push_byte_array(long_raw.view_of())
+    let tlv3: Vec<u8> = []
+    for i in 0..enc3.buf.len() { tlv3.push(enc3.buf.view_of()[i]) }
+    let d3 = artery_dbus.TlvDecoder.new(move tlv3)
+    assert decode_ssid_bytes(mut d3) == "01234567890123456789012345678901"
+}
+
+test "validate_wpa_psk_passphrase enforces 8..63 ASCII or 64 hex bounds" {
+    assert validate_wpa_psk_passphrase("") is .Ok(())
+    assert validate_wpa_psk_passphrase("12345678") is .Ok(())
+    assert validate_wpa_psk_passphrase("correct horse battery staple") is .Ok(())
+
+    let b63 = std.bytes.Bytes.new()
+    for _ in 0..63u64 { b63.push_byte(97u8) }
+    let p63 = b63.to_str() ?? ""
+    assert p63.len() == 63
+    assert validate_wpa_psk_passphrase(p63) is .Ok(())
+
+    let hex_parts: Vec<str> = []
+    for _ in 0..4u64 { hex_parts.push("0123456789abcdef") }
+    let hex64 = std.text.join(hex_parts, "")
+    assert hex64.len() == 64
+    assert validate_wpa_psk_passphrase(hex64) is .Ok(())
+    assert validate_wpa_psk_passphrase("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF") is .Ok(())
+
+    // Too short, too long, 64-char non-hex, non-ASCII, and control characters fail.
+    assert validate_wpa_psk_passphrase("1234567") is .Err(_)
+    let b65 = std.bytes.Bytes.new()
+    for _ in 0..65u64 { b65.push_byte(97u8) }
+    assert validate_wpa_psk_passphrase(b65.to_str() ?? "") is .Err(_)
+
+    let g64 = std.bytes.Bytes.new()
+    for _ in 0..64u64 { g64.push_byte(103u8) }
+    assert validate_wpa_psk_passphrase(g64.to_str() ?? "") is .Err(_)
+
+    assert validate_wpa_psk_passphrase("pässwörter123") is .Err(_)
+    assert validate_wpa_psk_passphrase("1234\t6789") is .Err(_)
+}
+
+test "bt_discovery_transition and is_cached_bt_device_path gate BlueZ state changes" {
+    assert bt_discovery_transition(false, true, .Some(true)) == .Some(true)
+    assert bt_discovery_transition(false, false, .Some(true)) is .None
+    assert bt_discovery_transition(true, true, .Some(true)) is .None
+    assert bt_discovery_transition(true, true, .Some(false)) == .Some(false)
+    assert bt_discovery_transition(false, true, .Some(false)) is .None
+    assert bt_discovery_transition(false, true, .None) is .None
+
+    let cached: Vec<CachedBtDevice> = [CachedBtDevice {
+        path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF",
+        address: "AA:BB:CC:DD:EE:FF",
+    }]
+    assert is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", cached)
+    // Wrong adapter, malformed prefixes, nested paths, and uncached devices are refused.
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0evil/dev_AA_BB_CC_DD_EE_FF", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0/device_AA_BB_CC_DD_EE_FF", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0/dev_", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/extra", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0", "/org/bluez/hci0/dev_11_22_33_44_55_66", cached)
+    assert !is_cached_bt_device_path("", "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", cached)
+    assert !is_cached_bt_device_path("/org/bluez/hci0/", "/org/bluez/hci0//dev_AA_BB_CC_DD_EE_FF", cached)
+}
+
+test "send_ipc_error delivers context and message to target client tx_buf" {
+    let state = artery.state.ArteryState.new(1920u32, 1080u32)
+    state.ipc.clients.push(artery.ipc.server.IpcClient { id: 7u64, fd: -1i32 })
+    state.ipc.clients.push(artery.ipc.server.IpcClient { id: 9u64, fd: -1i32 })
+    send_ipc_error(mut state, 7u64, "network.connect", "NetworkManager is unavailable")
+    let delivered = std.text.from_utf8_lossy(state.ipc.clients[0].tx_buf.view_of())
+    assert delivered.contains("\"type\":\"error\"")
+    assert delivered.contains("\"context\":\"network.connect\"")
+    assert delivered.contains("NetworkManager is unavailable")
+    assert state.ipc.clients[1].tx_buf.len() == 0
 }
