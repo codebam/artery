@@ -1295,10 +1295,10 @@ void artery_sys_flush_stdio(void) {
 }
 
 int32_t artery_sys_is_debug_build(void) {
-#ifdef ARTERY_RELEASE
-    return 0;
-#else
+#if defined(ARTERY_DEBUG) && !defined(ARTERY_RELEASE)
     return 1;
+#else
+    return 0;
 #endif
 }
 

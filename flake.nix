@@ -156,7 +156,10 @@
         } ''
           set -euo pipefail
           mkdir -p $out
-          cflags=""
+          # Release builds define -DARTERY_RELEASE explicitly; debug-only escape
+          # hatches (VIEWPORT_IPC_TRUST_EXE, VIEWPORT_UNSAFE_NO_CONSENT) require an
+          # opt-in -DARTERY_DEBUG build without -DARTERY_RELEASE.
+          cflags="-DARTERY_RELEASE"
           ldflags=""
           for pkg in wayland-server libdrm gbm egl glesv2 vulkan libseat libudev libinput xkbcommon xcb xcb-icccm xcb-ewmh xcb-xfixes xcb-composite xcb-render xcb-res dbus-1 libpipewire-0.3 gtk4 webkitgtk-6.0 glib-2.0 gobject-2.0; do
             if ! pkg-config --exists "$pkg"; then
@@ -174,7 +177,7 @@
 
         bloodCc = pkgs.writeShellScriptBin "blood-cc" ''
           set -euo pipefail
-          extra_cflags="$(cat ${arteryCFlags}/cflags)"
+          extra_cflags="-DARTERY_RELEASE $(cat ${arteryCFlags}/cflags)"
           extra_ldflags="$(cat ${arteryCFlags}/ldflags)"
           is_probe=0
           is_compile_only=0
@@ -518,6 +521,9 @@ EOF
           shellHook = ''
             export PATH="$HOME/.blood/bin:$PATH"
             export BLOOD_CC="${bloodCc}/bin/blood-cc"
+            # bloodCc compiles C shims with -DARTERY_RELEASE; mirror that in the
+            # environment so release-gate tests see the active build mode.
+            export ARTERY_RELEASE=1
             export BLOOD_PKG_ALLOW_LOCAL=1
             export WAYLAND_XML="${pkgs.wayland-scanner}/share/wayland/wayland.xml"
             export WAYLAND_PROTOCOLS_DIR="${pkgs.wayland-protocols}/share/wayland-protocols"
