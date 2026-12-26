@@ -14,6 +14,9 @@ pub const MIN_XKB_KEYMAP: str = """
     };
     """
 
+/// Maximum byte size accepted for a PNG/SVG icon file read from disk (1 MiB).
+pub const XDG_ICON_MAX_FILE_BYTES: u64 = 1_048_576u64
+
 pub struct ShmSurfacePixels {
     pub surface_id: u64
     pub width: u32
@@ -4193,6 +4196,154 @@ pub fn ArteryRuntime.popup_owner_view_capture_allowed(
     false
 }
 
+/// Capture-redaction gate for `zwp_input_method_v2` popup surfaces.
+/// Resolves the target text-input / focused view and returns its `capture_allowed` flag.
+/// Fails closed (`false`) when the target view cannot be confirmed.
+pub fn im_popup_capture_allowed(
+    state: artery.state.ArteryState,
+    target_surface_id: u64,
+) -> bool {
+    if target_surface_id == 0u64 {
+        return false
+    }
+    for vi in 0..state.views.items.len() {
+        if state.views.items[vi].surface_id == target_surface_id {
+            return state.views.items[vi].capture_allowed
+        }
+    }
+    false
+}
+
+/// Capture-redaction gate for XWayland `override_redirect` window surfaces.
+/// Resolves owner via `x11_links`, matching view `surface_id`/`x11_win`, or the owning
+/// Wayland client (`capture_allowed` required on all of that client's known views).
+/// Fails closed (`false`) when the owner cannot be confirmed.
+pub fn ArteryRuntime.xw_or_capture_allowed(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    x11_win: u32,
+    xsurf: u64,
+) -> bool {
+    if xsurf == 0u64 {
+        return false
+    }
+    if x11_win != 0u32 {
+        for li in 0..rt.x11_links.len() {
+            if rt.x11_links[li].x11_win == x11_win {
+                if state.views.find_index(rt.x11_links[li].view_id) is .Some(vidx) {
+                    return state.views.items[vidx].capture_allowed
+                }
+                return false
+            }
+        }
+    }
+    for vi in 0..state.views.items.len() {
+        let v = state.views.items[vi]
+        if v.surface_id == xsurf || (x11_win != 0u32 && v.x11_win == x11_win) {
+            return v.capture_allowed
+        }
+    }
+    let cid = rt.surface_client_id(xsurf)
+    if cid == 0u64 {
+        return false
+    }
+    let found = false
+    for vi in 0..state.views.items.len() {
+        let v = state.views.items[vi]
+        if v.surface_id != 0u64 && rt.surface_client_id(v.surface_id) == cid {
+            found = true
+            if !v.capture_allowed {
+                return false
+            }
+        }
+    }
+    found
+}
+
+/// Capture-redaction gate for the active drag-and-drop icon surface.
+/// Resolves owner via `dnd_origin_surface_id` view, icon surface view, or
+/// `dnd_source_client_id` / `dnd_origin_client_id` views (all must allow capture).
+/// Fails closed (`false`) when the source view/client cannot be confirmed.
+pub fn ArteryRuntime.dnd_icon_capture_allowed(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    icon_surface_id: u64,
+) -> bool {
+    if icon_surface_id == 0u64 {
+        return false
+    }
+    let origin_surf = rt.handlers.selection.dnd_origin_surface_id
+    if origin_surf != 0u64 {
+        for vi in 0..state.views.items.len() {
+            if state.views.items[vi].surface_id == origin_surf {
+                return state.views.items[vi].capture_allowed
+            }
+        }
+    }
+    for vi in 0..state.views.items.len() {
+        if state.views.items[vi].surface_id == icon_surface_id {
+            return state.views.items[vi].capture_allowed
+        }
+    }
+    let src_cid = if rt.handlers.selection.dnd_source_client_id != 0u64 {
+        rt.handlers.selection.dnd_source_client_id
+    } else {
+        rt.handlers.selection.dnd_origin_client_id
+    }
+    if src_cid == 0u64 {
+        return false
+    }
+    let found = false
+    for vi in 0..state.views.items.len() {
+        let v = state.views.items[vi]
+        if v.surface_id != 0u64 && rt.surface_client_id(v.surface_id) == src_cid {
+            found = true
+            if !v.capture_allowed {
+                return false
+            }
+        }
+    }
+    found
+}
+
+/// Compute `(w, h)` in composited logical pixels for painting a solid redaction rect
+/// over `surf_id` (capped by `max_w`/`max_h` when positive). `(0, 0)` means bounds unknown.
+priv fn ArteryRuntime.surface_redact_rect_size(
+    rt: ArteryRuntime,
+    surf_id: u64,
+    max_w: i32,
+    max_h: i32,
+) -> (i32, i32) {
+    let w: i32 = 0i32
+    let h: i32 = 0i32
+    let scale_i: i32 = 1i32
+    if rt.compositor.surfaces.get_view(surf_id) is .Some(s) {
+        if s.current.buffer_scale > 1i32 { scale_i = s.current.buffer_scale }
+        if s.current.viewport_dst is .Some(vd) {
+            if vd.w > 0i32 { w = vd.w }
+            if vd.h > 0i32 { h = vd.h }
+        }
+    }
+    if w <= 0i32 || h <= 0i32 {
+        if rt.find_surface_pixels(surf_id) is .Some(pi) {
+            let sp = rt.surface_pixels[pi]
+            if w <= 0i32 { w = sp.width.to_i32() / scale_i }
+            if h <= 0i32 { h = sp.height.to_i32() / scale_i }
+        } else if rt.dmabuf_surface_dims.get_cloned(surf_id) is .Some((dw, dh)) {
+            if w <= 0i32 { w = dw.to_i32() / scale_i }
+            if h <= 0i32 { h = dh.to_i32() / scale_i }
+        } else if rt.single_pixel_surfaces.contains(surf_id) {
+            if w <= 0i32 { w = if max_w > 0 { max_w } else { 1i32 } }
+            if h <= 0i32 { h = if max_h > 0 { max_h } else { 1i32 } }
+        }
+    }
+    if w <= 0i32 { w = max_w }
+    if h <= 0i32 { h = max_h }
+    if w < 0i32 { w = 0i32 }
+    if h < 0i32 { h = 0i32 }
+    (w, h)
+}
+
 /// Resolve an `xdg_popup`'s global screen placement `(screen_x, screen_y, src_x, src_y, w, h)`
 /// by walking nested popup parents up to the owning toplevel view (or layer surface).
 /// Returns `.None` if the owning toplevel view is currently hidden or minimized.
@@ -7567,6 +7718,20 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
     for imi in 0..rt.handlers.input_ext.im_popups.len() {
         let imp = rt.handlers.input_ext.im_popups[imi]
         let (imx, imy) = rt.im_popup_origin(state, imp)
+        let im_target_surf = if rt.handlers.input_ext.ti_focused_surface_id != 0u64 {
+            rt.handlers.input_ext.ti_focused_surface_id
+        } else {
+            rt.focused_wl_surface
+        }
+        if redact_private && !im_popup_capture_allowed(state, im_target_surf) {
+            let (iw, ih) = rt.surface_redact_rect_size(imp.surface_id, 0i32, 0i32)
+            if iw > 0i32 && ih > 0i32 {
+                artery.runtime_lock_clip.fill_rect_alpha(
+                    mut rt.framebuffer, fw, fh, imx, imy, iw, ih, 0u8, 0u8, 0u8, 255u8
+                )
+            }
+            continue
+        }
         rt.composite_surface_tree(imp.surface_id, imx, imy, 0i32, 0i32, 0i32, true)
     }
     if rt.x11wm is .Some(wm) {
@@ -7579,6 +7744,15 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
                 xw.wl_surface_id
             }
             if xsurf != 0u64 {
+                if redact_private && !rt.xw_or_capture_allowed(state, xw.x11_win, xsurf) {
+                    let (orw, orh) = rt.surface_redact_rect_size(xsurf, xw.width, xw.height)
+                    if orw > 0i32 && orh > 0i32 {
+                        artery.runtime_lock_clip.fill_rect_alpha(
+                            mut rt.framebuffer, fw, fh, xw.x, xw.y, orw, orh, 0u8, 0u8, 0u8, 255u8
+                        )
+                    }
+                    continue
+                }
                 rt.composite_surface_tree(xsurf, xw.x, xw.y, xw.width, xw.height, 0i32, true)
             }
         }
@@ -7628,12 +7802,23 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
 
     // Composite active DnD icon surface at pointer position.
     if rt.handlers.selection.dnd_active && rt.handlers.selection.dnd_icon_surface_id != 0u64 {
-        rt.composite_surface_tree(
-            rt.handlers.selection.dnd_icon_surface_id,
-            state.input.pointer_x.to_i32(),
-            state.input.pointer_y.to_i32(),
-            0i32, 0i32, 0i32, true
-        )
+        let dnd_icon_surf = rt.handlers.selection.dnd_icon_surface_id
+        let dnd_x = state.input.pointer_x.to_i32()
+        let dnd_y = state.input.pointer_y.to_i32()
+        if redact_private && !rt.dnd_icon_capture_allowed(state, dnd_icon_surf) {
+            let (dw, dh) = rt.surface_redact_rect_size(dnd_icon_surf, 0i32, 0i32)
+            if dw > 0i32 && dh > 0i32 {
+                artery.runtime_lock_clip.fill_rect_alpha(
+                    mut rt.framebuffer, fw, fh, dnd_x, dnd_y, dw, dh, 0u8, 0u8, 0u8, 255u8
+                )
+            }
+        } else {
+            rt.composite_surface_tree(
+                dnd_icon_surf,
+                dnd_x, dnd_y,
+                0i32, 0i32, 0i32, true
+            )
+        }
     }
 }
 
@@ -10583,13 +10768,29 @@ pub fn ArteryRuntime.handle_security_context_event(mut rt: ArteryRuntime, tok: u
     true
 }
 
-priv fn resolve_xdg_icon_data_url(icon_name: str, shm_buf_obj: u64, mut shm: vein.compositor.ShmState) -> Option<str> needs { vein.VeinSys, std.sys.Env, std.sys.Fs } {
+/// Read an icon file (PNG/SVG) via `std.sys.Fs.read_regular_bounded`, refusing non-regular
+/// files and any file larger than `XDG_ICON_MAX_FILE_BYTES` before allocating a read buffer.
+pub fn read_xdg_icon_file_bounded(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let b = try {
+        std.sys.Fs.read_regular_bounded(path, XDG_ICON_MAX_FILE_BYTES)?
+    } catch {
+        _ => return .None
+    }
+    if b.len() > XDG_ICON_MAX_FILE_BYTES {
+        return .None
+    }
+    .Some(move b)
+}
+
+pub fn resolve_xdg_icon_data_url(icon_name: str, shm_buf_obj: u64, mut shm: vein.compositor.ShmState) -> Option<str> needs { vein.VeinSys, std.sys.Env, std.sys.Fs } {
     if shm_buf_obj != 0u64 {
         let copied = try {
             Option<vein.compositor.ShmCopyResult>.Some(shm.copy_buffer(shm_buf_obj, 0u64)?)
         } catch {
             _ => Option<vein.compositor.ShmCopyResult>.None
         }
+        // Always release the client SHM buffer once copied (or copy failed), before any early return.
+        vein.wl.post_event(shm_buf_obj, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
         if copied is .Some(res) {
             let w = res.meta.width
             let h = res.meta.height
@@ -10633,7 +10834,7 @@ priv fn resolve_xdg_icon_data_url(icon_name: str, shm_buf_obj: u64, mut shm: vei
             for ei in 0..exts.len() {
                 let ext = exts[ei]
                 let flat = std.path.join(base, "$icon_name.$ext")
-                if (try { Option<Vec<u8>>.Some(std.sys.Fs.read(flat)?) } catch { _ => Option<Vec<u8>>.None }) is .Some(bytes) {
+                if read_xdg_icon_file_bounded(flat) is .Some(bytes) {
                     if ext == "png" {
                         if artery.services.png_data_url(bytes.view_of()) is .Some(u) { return .Some(u) }
                     } else if artery.services.svg_to_png_data_url(bytes.view_of(), 48u64) is .Some(u) {
@@ -10642,7 +10843,7 @@ priv fn resolve_xdg_icon_data_url(icon_name: str, shm_buf_obj: u64, mut shm: vei
                 }
                 for si in 0..sizes.len() {
                     let p = std.path.join(std.path.join(base, sizes[si]), "$icon_name.$ext")
-                    if (try { Option<Vec<u8>>.Some(std.sys.Fs.read(p)?) } catch { _ => Option<Vec<u8>>.None }) is .Some(bytes) {
+                    if read_xdg_icon_file_bounded(p) is .Some(bytes) {
                         if ext == "png" {
                             if artery.services.png_data_url(bytes.view_of()) is .Some(u) { return .Some(u) }
                         } else if artery.services.svg_to_png_data_url(bytes.view_of(), 48u64) is .Some(u) {
