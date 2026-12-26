@@ -110,11 +110,16 @@ mode=""
 # Viewport it has to be asked for over the control socket.
 #
 # That connection used to be disqualifying — an open control socket pinned a
-# core, so measuring through it measured the spin. Fixed in ipc.rs, and the
-# flag is safe against a build that has the fix. It stays opt-in because a run
-# against an older binary would be back to measuring the spin, and because the
-# config already gets the window to the same size without asking anyone.
+# core, so measuring through it measured the spin. Fixed in the control socket
+# request handling, and the flag is safe against a build that has the fix. It
+# stays opt-in because a run against an older binary would be back to
+# measuring the spin, and because the config already gets the window to the
+# same size without asking anyone.
 fullscreen=0
+# Hard ceiling for a single vkcube client. A run that would take longer is
+# already bogus — the compositor is hung — and must not hang the harness
+# forever. Overridable for unusually slow hardware.
+client_timeout=${BENCH_CLIENT_TIMEOUT:-300}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -123,13 +128,41 @@ while [ $# -gt 0 ]; do
             only=$2; shift 2 ;;
         --runs)
             [ $# -ge 2 ] || { echo "--runs needs an argument" >&2; exit 2; }
-            runs=$2; shift 2 ;;
+            runs=$2; shift 2
+            case "$runs" in
+                '' | *[!0-9]*)
+                    echo "--runs must be a positive integer (got '$runs')." >&2
+                    exit 2
+                    ;;
+            esac
+            if [ -z "${runs//0/}" ]; then
+                echo "--runs must be a positive integer (got '$runs')." >&2
+                exit 2
+            fi
+            ;;
         --scale)
             [ $# -ge 2 ] || { echo "--scale needs an argument" >&2; exit 2; }
-            scale=$2; shift 2 ;;
+            scale=$2; shift 2
+            if [[ ! "$scale" =~ ^([0-9]+([.][0-9]+)?|[.][0-9]+)$ ]] ||
+                [ -z "${scale//[0.]/}" ]; then
+                echo "--scale must be a positive number (got '$scale')." >&2
+                exit 2
+            fi
+            ;;
         --clients)
             [ $# -ge 2 ] || { echo "--clients needs an argument" >&2; exit 2; }
-            clients=$2; shift 2 ;;
+            clients=$2; shift 2
+            case "$clients" in
+                '' | *[!0-9]*)
+                    echo "--clients must be a positive integer (got '$clients')." >&2
+                    exit 2
+                    ;;
+            esac
+            if [ -z "${clients//0/}" ]; then
+                echo "--clients must be a positive integer (got '$clients')." >&2
+                exit 2
+            fi
+            ;;
         --output)
             [ $# -ge 2 ] || { echo "--output needs an argument" >&2; exit 2; }
             output=$2; shift 2 ;;
@@ -171,6 +204,14 @@ if [ -n "$mode" ] && ! [[ "$mode" =~ ^[0-9]+x[0-9]+(@[0-9]+(\.[0-9]+)?(Hz)?)?$ ]
     printf '%s\n' "--mode must match ^[0-9]+x[0-9]+(@[0-9]+(\.[0-9]+)?(Hz)?)?\$ (rejected unsafe value)" >&2
     exit 2
 fi
+
+case "$only" in
+    viewport | sway | niri | both | all) ;;
+    *)
+        echo "--only must be one of: viewport, sway, niri, both, all (got '$only')." >&2
+        exit 2
+        ;;
+esac
 
 # A second monitor needs two of them, and nested there is only ever one: both
 # compositors open a single window on the host, so `--second` there would place
@@ -260,7 +301,7 @@ if [ -z "$vkcube" ] || [ ! -x "$vkcube" ]; then
     exit 1
 fi
 
-# Which Viewport to measure: the newest one there is, and say which.
+# Which Artery to measure: the newest one there is, and say which.
 #
 # `result` is whatever `nix build` last produced, which is not the same thing
 # as the tree that is checked out — a benchmark run against a symlink from
@@ -269,8 +310,8 @@ fi
 # broken because `result` predated the fix by a day.
 if [ -z "$viewport_bin" ]; then
     newest=""
-    for candidate in "$root/result/bin/viewport" "$root/target/release/viewport" \
-        "$root/target/debug/viewport"; do
+    for candidate in "$root/result/bin/artery" "$root/build/artery" \
+        "$root/result/bin/viewport"; do
         [ -x "$candidate" ] || continue
         if [ -z "$newest" ] || [ "$candidate" -nt "$newest" ]; then
             newest=$candidate
@@ -279,48 +320,49 @@ if [ -z "$viewport_bin" ]; then
     viewport_bin=$newest
 fi
 if includes_viewport && { [ -z "$viewport_bin" ] || [ ! -x "$viewport_bin" ]; }; then
-    echo "no viewport binary: build one, or pass --viewport PATH" >&2
+    echo "no artery binary: build one, or pass --viewport PATH" >&2
     exit 1
 fi
 
 # Placing a client on a chosen monitor goes through the shell, because the
-# shell is what decides which output a window opens on. A binary with no
-# shell in it has nothing to ask, so both clients would open on one screen
-# and the report would name two.
+# shell is what decides which output a window opens on. A binary with no shell
+# in it has nothing to ask, so both clients would open on one screen and the
+# report would name two.
 #
-# Warned about rather than refused: the string being looked for lives in
-# the in-process WPE shell only (`#[cfg(feature = "wpe")] start_shell`), so
-# its absence proves nothing on its own. Packaged builds run the shell
-# out of process (webkitgtk/chromium/cef/servoshell siblings beside the
-# compositor) and are wrapped by makeWrapper scripts in which the string
-# does not appear at all — the real binary is a sibling the wrapper execs.
-# Both place clients perfectly well. A cargo test run, on the other hand,
-# rebuilds target/debug without the feature, and then there may really be
-# no shell to ask: that case is caught for real, and fatally, by place_on,
-# which reads the shell.command reply rather than trusting the request.
-if [ -n "$second" ] && includes_viewport &&
-    ! grep -qa "starting the shell at" "$viewport_bin"; then
-    echo "warning: no in-process WPE shell string in $viewport_bin." >&2
-    echo "--second places each client by asking the shell which monitor to" >&2
-    echo "open the next window on. That is fine for a packaged build (shell" >&2
-    echo "out of process, found beside the compositor) but not for a build" >&2
-    echo "with no shell at all, e.g. target/debug overwritten by cargo test." >&2
-    echo "If there is no shell, placement will fail in place_on rather than" >&2
-    echo "quietly measuring one screen twice. A WPE build is:" >&2
-    echo "  nix develop .#wpe --command cargo build --release -p viewport --features wpe" >&2
+# Warned about rather than refused: the Blood build launches its shell out of
+# process, from a sibling `artery-shell-<backend>` (or `viewport-shell-*`)
+# program selected by the package wrapper or `--shell-backend`. If none sits
+# beside the compositor, placement will fail in place_on rather than quietly
+# measuring one screen twice.
+if [ -n "$second" ] && includes_viewport; then
+    bin_dir=$(dirname "$viewport_bin")
+    shell_found=""
+    for candidate in "$bin_dir"/artery-shell-* "$bin_dir"/viewport-shell-*; do
+        [ -x "$candidate" ] || continue
+        shell_found=$candidate
+        break
+    done
+    if [ -z "$shell_found" ]; then
+        echo "warning: no shell binary found beside $viewport_bin." >&2
+        echo "--second places each client by asking the shell which monitor to" >&2
+        echo "open the next window on. If no shell program is available, placement" >&2
+        echo "will fail in place_on rather than quietly measuring one screen twice." >&2
+        echo "Build one with:" >&2
+        echo "  nix develop .#default --command blood build artery.shell.chromium.main -o build/artery-shell-chromium" >&2
+    fi
 fi
 
-# A cargo-built binary dlopens libvulkan, libgbm and libEGL rather than linking
-# them, so it needs the dev shell's library path at run time and not only at
-# build time — the same trap run-drm.sh exists to avoid. Getting it wrong
+# A raw Blood build in build/ dlopens libvulkan, libgbm and libEGL rather than
+# linking them, so it needs the dev shell's library path at run time and not
+# only at build time — the same trap run-drm.sh avoids. Getting it wrong
 # produces "Failed to load the Vulkan library", which names nothing useful.
-# `result/bin/viewport` is a wrapper that sets its own and needs none of this.
+# `result/bin/artery` is a wrapper that sets its own and needs none of this.
 case "$viewport_bin" in
-    "$root"/target/*)
+    "$root"/build/*)
         if [ -z "${LD_LIBRARY_PATH:-}" ]; then
             echo "warning: $viewport_bin needs the dev shell's library path." >&2
-            echo "  nix develop --command $0 $*" >&2
-            echo "(or --viewport $root/result/bin/viewport to measure the packaged build)" >&2
+            echo "  nix develop .#default --command $0 $*" >&2
+            echo "(or --viewport $root/result/bin/artery to measure the packaged build)" >&2
         fi
         ;;
 esac
@@ -386,7 +428,7 @@ tree_of() {
     for task in "/proc/$pid/task/"*; do
         [ -d "$task" ] || continue
         # shellcheck disable=SC2046 # pids are numeric; word splitting is the point
-        for kid in $(cat "$task/children" 2>/dev/null); do
+        for kid in $(cat "$task/children" 2>/dev/null || true); do
             tree_of "$kid"
         done
     done
@@ -443,12 +485,41 @@ kill_background_helpers() {
     done
     sampler_pid=""
     verify_pid=""
+    fullscreener_pid=""
     for pid in "${client_pids[@]:-}"; do
         [ -n "$pid" ] || continue
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
     client_pids=()
+}
+
+# Wait for a child PID, but kill it if it outlives the timeout. A hung
+# compositor can leave vkcube blocked forever in a Wayland round-trip, and an
+# unbounded `wait` then hangs the whole harness with it. The watchdog is a
+# background subshell that sleeps, sends TERM, then KILL; the caller cancels it
+# once the child has exited so no sleep outlives the pass.
+wait_pid_timeout() {
+    local pid=$1 seconds=$2 watchdog status
+    (
+        sleep_pid=""
+        trap '[ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null; exit 0' TERM INT
+        sleep "$seconds" &
+        sleep_pid=$!
+        if wait "$sleep_pid" 2>/dev/null; then
+            kill -TERM "$pid" 2>/dev/null || exit 0
+            sleep 1 &
+            sleep_pid=$!
+            wait "$sleep_pid" 2>/dev/null || true
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    ) &
+    watchdog=$!
+    status=0
+    wait "$pid" || status=$?
+    kill "$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
+    return "$status"
 }
 
 # When a process began, in clock ticks since boot: field 22 of /proc/pid/stat,
@@ -601,22 +672,39 @@ PY
 
 # Why a compositor that just started is already gone.
 #
-# The library path is the usual answer and the one the log is worst at: a
-# cargo-built binary dlopens libvulkan, so without the dev shell it fails with
+# The library path is the usual answer and the one the log is worst at: a raw
+# Blood build dlopens libvulkan, so without the dev shell it fails with
 # "Failed to load the Vulkan library" among a thousand lines of tracing.
 viewport_died() {
     echo >&2
     sed 's/\x1b\[[0-9;]*m//g' "$comp_log" | grep -iE 'error|failed|panic' | tail -5 >&2
     echo >&2
     case "$viewport_bin" in
-        "$root"/target/*)
-            echo "$viewport_bin is cargo-built and dlopens libvulkan, libgbm and libEGL," >&2
+        "$root"/build/*)
+            echo "$viewport_bin is a raw Blood build and dlopens libvulkan, libgbm and libEGL," >&2
             echo "so it needs the dev shell at run time:" >&2
             echo >&2
-            echo "  nix develop --command $0 $*" >&2
+            echo "  nix develop .#default --command $0 $*" >&2
             ;;
         *) echo "full log: $comp_log" >&2 ;;
     esac
+}
+
+# A snapshot of the Wayland sockets currently in the runtime directory, with
+# inode numbers. Compared before and after launching a compositor, this finds
+# the socket it opened. Inodes matter: a runtime directory collects the
+# sockets of every session that ever ran, and a new compositor reusing an old
+# name unlinks and recreates the file, so a name-only diff would see nothing.
+wayland_socket_snapshot() {
+    find "$runtime" -maxdepth 1 -type s -name 'wayland-*' \
+        -printf '%f %i\n' 2>/dev/null | sort || true
+}
+
+wayland_display_since() {
+    local before=$1 after
+    after=$(wayland_socket_snapshot)
+    comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") |
+        awk 'NR == 1 { print $1 }'
 }
 
 start_sway() {
@@ -679,13 +767,15 @@ EOF
     # reaches the environment of processes sway itself starts. Watching the
     # runtime directory needs neither.
     #
-    # By timestamp and not by name. A runtime directory collects the socket
-    # files of every session that ever ran, and the compositor started second
-    # takes the lowest free number — which is usually a name that is already
-    # sitting there. Comparing the listing before against the listing after
-    # therefore found nothing at all, and waited twenty seconds to say so.
-    local stamp=$outdir/.stamp
-    : >"$stamp"
+    # Snapshot the sockets and their inodes before launching, then diff that
+    # against the same listing while waiting. A runtime directory collects the
+    # socket files of every session that ever ran, and the compositor started
+    # second takes the lowest free number — which is usually a name that is
+    # already sitting there. Including the inode catches an old socket file
+    # unlinked and replaced under the same name, without racing filesystem
+    # timestamp granularity.
+    local before_sockets
+    before_sockets=$(wayland_socket_snapshot)
 
     # No setsid, for the reason given in start_viewport.
     env "${vars[@]}" sway -c "$cfg" >"$comp_log" 2>&1 &
@@ -693,8 +783,7 @@ EOF
 
     local waited=0
     while [ $waited -lt 200 ]; do
-        comp_display=$(find "$runtime" -maxdepth 1 -type s -name 'wayland-*' -newer "$stamp" \
-            -printf '%f\n' 2>/dev/null | head -1)
+        comp_display=$(wayland_display_since "$before_sockets")
         [ -n "$comp_display" ] && break
         kill -0 "$comp_pid" 2>/dev/null || { echo "sway exited; see $comp_log" >&2; return 1; }
         sleep 0.1
@@ -747,8 +836,9 @@ EOF
 
     # Same socket-watching as sway, and for the same reason: the display name
     # only reaches the environment of processes the compositor itself starts.
-    local stamp=$outdir/.stamp
-    : >"$stamp"
+    # Snapshot before launch and diff the socket list (name + inode) after.
+    local before_sockets
+    before_sockets=$(wayland_socket_snapshot)
 
     # With WAYLAND_DISPLAY or DISPLAY set, niri nests. It has no flag for the
     # backend — unlike sway, which takes WLR_BACKENDS, and Viewport, which
@@ -767,8 +857,7 @@ EOF
 
     local waited=0
     while [ $waited -lt 200 ]; do
-        comp_display=$(find "$runtime" -maxdepth 1 -type s -name 'wayland-*' -newer "$stamp" \
-            -printf '%f\n' 2>/dev/null | head -1)
+        comp_display=$(wayland_display_since "$before_sockets")
         [ -n "$comp_display" ] && break
         kill -0 "$comp_pid" 2>/dev/null || { echo "niri exited; see $comp_log" >&2; return 1; }
         sleep 0.1
@@ -901,7 +990,7 @@ stop_compositor() {
     # Clear scratch files left by an early EXIT; the final rm at the end of
     # the script handles the normal path.
     [ -n "$outdir" ] && rm -f "$outdir/.gpu-samples" "$outdir/.geometry" \
-        "$outdir/.stamp" "$outdir/.outputs.json" "$outdir/.workspaces.json" \
+        "$outdir/.outputs.json" "$outdir/.workspaces.json" \
         "$outdir/.measure-row" 2>/dev/null || true
     if [ -z "$comp_pid" ]; then
         if [ -n "$sway_sock_dir" ]; then
@@ -1094,6 +1183,11 @@ one_pass() {
     local mode=$1 n=$2 count=$3
     pass_wall="" pass_comp_ticks=0 pass_tree_ticks=0 pass_gpu_mean=0
 
+    if [ -z "$comp_pid" ] || ! kill -0 "$comp_pid" 2>/dev/null; then
+        echo "compositor is not running before the pass; see $comp_log" >&2
+        return 1
+    fi
+
     local gpu_file=$outdir/.gpu-samples
     : >"$gpu_file"
     # GPU busy is a gauge, not a counter, so it has to be sampled across the
@@ -1127,8 +1221,8 @@ one_pass() {
     # and keep its stderr in the results dir.
     local client_failed=0
     for i in "${!pids[@]}"; do
-        if ! wait "${pids[$i]}"; then
-            echo "vkcube client $i exited non-zero; see $outdir/.vkcube-$i.log" >&2
+        if ! wait_pid_timeout "${pids[$i]}" "$client_timeout"; then
+            echo "vkcube client $i exited non-zero or timed out after ${client_timeout}s; see $outdir/.vkcube-$i.log" >&2
             cat "$outdir/.vkcube-$i.log" >&2
             client_failed=1
         fi
@@ -1142,6 +1236,14 @@ one_pass() {
     fi
     client_pids=()
 
+    if ! kill -0 "$comp_pid" 2>/dev/null; then
+        echo "compositor exited during the pass; see $comp_log" >&2
+        kill "$sampler" 2>/dev/null || true
+        wait "$sampler" 2>/dev/null || true
+        sampler_pid=""
+        return 1
+    fi
+
     end=$(date +%s.%N)
     local after_comp after_tree
     after_comp=$(ticks_of "$comp_pid")
@@ -1151,11 +1253,15 @@ one_pass() {
     wait "$sampler" 2>/dev/null || true
     sampler_pid=""
 
-    local gpu_mean
-    gpu_mean=$(awk '{s += $1; c++} END {print c ? s / c : 0}' "$gpu_file")
+    local gpu_mean comp_delta tree_delta
+    gpu_mean=$(awk 'NF >= 1 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ {s += $1; c++} END {print c ? s / c : 0}' "$gpu_file")
     pass_wall=$(awk -v start="$start" -v end="$end" 'BEGIN { printf "%.6f", end - start }')
-    pass_comp_ticks=$(( after_comp - before_comp ))
-    pass_tree_ticks=$(( after_tree - before_tree ))
+    comp_delta=$(( after_comp - before_comp ))
+    tree_delta=$(( after_tree - before_tree ))
+    if [ "$comp_delta" -lt 0 ]; then comp_delta=0; fi
+    if [ "$tree_delta" -lt 0 ]; then tree_delta=0; fi
+    pass_comp_ticks=$comp_delta
+    pass_tree_ticks=$tree_delta
     pass_gpu_mean=$gpu_mean
 }
 
@@ -1302,7 +1408,8 @@ PY
                 echo "which monitor to open a window on, so every client would" >&2
                 echo "land on one screen and the run would report two." >&2
                 echo >&2
-                echo "  nix develop .#wpe --command cargo build --release -p viewport --features wpe" >&2
+                echo "  nix develop .#default --command blood build artery.main -o build/artery" >&2
+                echo "  nix build .#default   # packaged build at result/bin/artery" >&2
                 exit 1
             fi
             ;;
@@ -1451,7 +1558,7 @@ except Exception as e:
             # view.query replays every mapped window with the output it is on.
             # That field used to be one guess for the whole list — the output a
             # *new* window would open on — which is why this could not be asked
-            # before; see notify_views in state.rs.
+            # before; see view.query in apps/artery/apply/view.blood.
             python3 - "$runtime/viewport-$comp_display.sock" <<'PY' >>"$plog" 2>&1 || true
 import json, socket, sys, time
 s = socket.socket(socket.AF_UNIX)
@@ -1503,6 +1610,11 @@ PY
 one_pass_mm() {
     local mode_a=$1 count_a=$2 mode_b=$3 count_b=$4
     mm_wall_a="" mm_wall_b="" mm_comp_ticks=0 mm_tree_ticks=0 mm_gpu_mean=0
+
+    if [ -z "$comp_pid" ] || ! kill -0 "$comp_pid" 2>/dev/null; then
+        echo "compositor is not running before the pass; see $comp_log" >&2
+        return 1
+    fi
 
     local gpu_file=$outdir/.gpu-samples
     : >"$gpu_file"
@@ -1571,15 +1683,15 @@ one_pass_mm() {
     local verify_pid_local=$verify_pid
 
     local client_failed=0
-    if ! wait "$pid_b"; then
-        echo "vkcube client (second screen) exited non-zero; see $outdir/.vkcube-b.log" >&2
+    if ! wait_pid_timeout "$pid_b" "$client_timeout"; then
+        echo "vkcube client (second screen) exited non-zero or timed out after ${client_timeout}s; see $outdir/.vkcube-b.log" >&2
         cat "$outdir/.vkcube-b.log" >&2
         client_failed=1
     fi
     local end_b
     end_b=$(date +%s.%N)
-    if ! wait "$pid_a"; then
-        echo "vkcube client (busy screen) exited non-zero; see $outdir/.vkcube-a.log" >&2
+    if ! wait_pid_timeout "$pid_a" "$client_timeout"; then
+        echo "vkcube client (busy screen) exited non-zero or timed out after ${client_timeout}s; see $outdir/.vkcube-a.log" >&2
         cat "$outdir/.vkcube-a.log" >&2
         client_failed=1
     fi
@@ -1595,21 +1707,29 @@ one_pass_mm() {
     wait "$verify_pid_local" 2>/dev/null || true
     verify_pid=""
 
+    if ! kill -0 "$comp_pid" 2>/dev/null; then
+        echo "compositor exited during the pass; see $comp_log" >&2
+        return 1
+    fi
     if [ "$client_failed" -ne 0 ]; then
         return 1
     fi
 
-    local after_comp after_tree gpu_mean
+    local after_comp after_tree gpu_mean comp_delta tree_delta
     after_comp=$(ticks_of "$comp_pid")
     after_tree=$(tree_ticks "$comp_pid")
-    gpu_mean=$(awk '{s += $1; c++} END {print c ? s / c : 0}' "$gpu_file")
+    gpu_mean=$(awk 'NF >= 1 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ {s += $1; c++} END {print c ? s / c : 0}' "$gpu_file")
 
-    mm_wall_a=$(awk -v sa="$start_a" -v ea="$end_a" -v sb="$start_b" -v eb="$end_b" \
+    mm_wall_a=$(awk -v sa="$start_a" -v ea="$end_a" \
         'BEGIN { printf "%.6f", ea - sa }')
     mm_wall_b=$(awk -v sb="$start_b" -v eb="$end_b" \
         'BEGIN { printf "%.6f", eb - sb }')
-    mm_comp_ticks=$(( after_comp - before_comp ))
-    mm_tree_ticks=$(( after_tree - before_tree ))
+    comp_delta=$(( after_comp - before_comp ))
+    tree_delta=$(( after_tree - before_tree ))
+    if [ "$comp_delta" -lt 0 ]; then comp_delta=0; fi
+    if [ "$tree_delta" -lt 0 ]; then tree_delta=0; fi
+    mm_comp_ticks=$comp_delta
+    mm_tree_ticks=$tree_delta
     mm_gpu_mean=$gpu_mean
 }
 
@@ -1694,12 +1814,24 @@ measure() {
 measure_idle() {
     local seconds=$1
     local before_comp before_tree after_comp after_tree
+    if [ -z "$comp_pid" ] || ! kill -0 "$comp_pid" 2>/dev/null; then
+        echo "compositor is not running; cannot measure idle" >&2
+        return 1
+    fi
     before_comp=$(ticks_of "$comp_pid")
     before_tree=$(tree_ticks "$comp_pid")
     sleep "$seconds"
+    if ! kill -0 "$comp_pid" 2>/dev/null; then
+        echo "compositor exited while measuring idle; see $comp_log" >&2
+        return 1
+    fi
     after_comp=$(ticks_of "$comp_pid")
     after_tree=$(tree_ticks "$comp_pid")
-    awk -v comp="$(( after_comp - before_comp ))" -v tree="$(( after_tree - before_tree ))" \
+    local comp_delta=$(( after_comp - before_comp ))
+    local tree_delta=$(( after_tree - before_tree ))
+    if [ "$comp_delta" -lt 0 ]; then comp_delta=0; fi
+    if [ "$tree_delta" -lt 0 ]; then tree_delta=0; fi
+    awk -v comp="$comp_delta" -v tree="$tree_delta" \
         -v clock="$clock" -v seconds="$seconds" \
         'BEGIN { printf "%.1f %.1f", comp * 100 / clock / seconds, tree * 100 / clock / seconds }'
 }
@@ -1912,7 +2044,7 @@ case "$only" in
     all) bench_one viewport; bench_one sway; bench_one niri ;;
     *) bench_one "$only" ;;
 esac
-rm -f "$outdir/.gpu-samples" "$outdir/.geometry" "$outdir/.stamp" \
+rm -f "$outdir/.gpu-samples" "$outdir/.geometry" \
     "$outdir/.outputs.json" "$outdir/.workspaces.json" "$outdir/.measure-row" \
     "$outdir"/.vkcube-*.log
 
@@ -1953,7 +2085,16 @@ numeric = [
 
 
 def median(key, field):
-    return statistics.median(float(r[field]) for r in rows[key])
+    values = []
+    for row in rows[key]:
+        cell = (row.get(field) or "").strip()
+        if not cell:
+            continue
+        try:
+            values.append(float(cell))
+        except ValueError:
+            continue
+    return statistics.median(values) if values else 0.0
 
 
 scenarios = []
@@ -2063,12 +2204,18 @@ raw, out, primary, secondary = sys.argv[1:5]
 rows = defaultdict(list)
 order = []
 with open(raw) as f:
-    header = next(f).rstrip("\n").split("\t")
+    header_line = f.readline()
+    if not header_line:
+        sys.exit(0)
+    header = header_line.rstrip("\n").split("\t")
     for line in f:
-        row = dict(zip(header, line.rstrip("\n").split("\t")))
+        cells = line.rstrip("\n").split("\t")
+        if len(cells) != len(header):
+            continue
+        row = dict(zip(header, cells))
         if row.get("role") != "measured":
             continue
-        key = (row["scenario"], row["compositor"])
+        key = (row.get("scenario", ""), row.get("compositor", ""))
         if key not in rows:
             order.append(key)
         rows[key].append(row)
@@ -2078,7 +2225,15 @@ if not order:
 
 
 def median(key, field):
-    values = [float(r[field]) for r in rows[key] if r.get(field)]
+    values = []
+    for r in rows[key]:
+        cell = (r.get(field) or "").strip()
+        if not cell:
+            continue
+        try:
+            values.append(float(cell))
+        except ValueError:
+            continue
     return statistics.median(values) if values else 0.0
 
 
