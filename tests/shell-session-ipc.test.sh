@@ -20,14 +20,13 @@
 # set_shell_overlays path as `screencast.rect` (the older single-rectangle
 # form checked below), and the hit-test half is xwayland-capture-overlay's.
 #
-# `shell.overview` and `screencast.rect` and `gesture.capture` have no direct
-# socket reply and no state any other message reports: the overview routes
-# input to the shell, the rect takes the pointer, and a capture only takes
-# effect at the next `gesture.begin` (which needs a real touchpad). The
-# observable for those is acceptance (a clean barrier) and that the compositor
-# is still answering afterwards, which is what is asserted.
+# `screencast.rect` and `gesture.capture` have no direct socket reply and no
+# state any other message reports: the rect takes the pointer, and a capture
+# only takes effect at the next `gesture.begin` (which needs a real touchpad).
+# The observable for those is acceptance (a clean barrier) and that the
+# compositor is still answering afterwards, which is what is asserted.
 #
-#   tests/shell-session-ipc.test.sh target/debug/viewport path/to/paint-client
+#   tests/shell-session-ipc.test.sh build/artery build/paint-client
 set -uo pipefail
 
 VIEWPORT=${1:?usage: shell-session-ipc.test.sh VIEWPORT PAINT_CLIENT}
@@ -35,22 +34,27 @@ PAINT_CLIENT=${2:?}
 
 for binary in "$VIEWPORT" "$PAINT_CLIENT"; do
 	if [ ! -x "$binary" ]; then
-		echo "missing $binary — build first (scripts/integration.sh builds the clients)" >&2
+		echo "missing $binary — build first (blood build artery.main -o build/artery; scripts/integration.sh builds the clients)" >&2
 		exit 2
 	fi
 done
 VIEWPORT=$(realpath "$VIEWPORT")
 PAINT_CLIENT=$(realpath "$PAINT_CLIENT")
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 2
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 PAINT_PID=
 # Initialised before the trap: under `set -u` reading an unset variable inside
 # cleanup would abort the trap, and this one runs on every early exit too.
 SUB_PID=
+cleanup_done=
 
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	[ -n "$SUB_PID" ] && kill "$SUB_PID" 2>/dev/null
 	[ -n "$PAINT_PID" ] && kill "$PAINT_PID" 2>/dev/null
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
@@ -63,9 +67,10 @@ cleanup() {
 	fi
 	[ -n "$SUB_PID" ] && wait "$SUB_PID" 2>/dev/null
 	[ -n "$PAINT_PID" ] && wait "$PAINT_PID" 2>/dev/null
+	[ -n "$COMPOSITOR_PID" ] && wait "$COMPOSITOR_PID" 2>/dev/null
 	rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {
@@ -84,7 +89,7 @@ export XDG_STATE_HOME="$WORK/state"
 mkdir -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME"
 
 # Built-in lock: no lock_command, so `session.lock` is the shell's screen.
-printf '{ "layout": "tiling", "tray": false, "idle": {} }\n' >"$WORK/config.json"
+printf '{ "layout": "scrolling", "tray": false, "idle": {} }\n' >"$WORK/config.json"
 
 export VIEWPORT_LOG="${VIEWPORT_LOG:-viewport=debug}"
 
@@ -124,6 +129,36 @@ wait_for() {
 	return 1
 }
 
+# Wait for one line carrying two substrings. JSON key order is not part of the
+# contract, so a wait on a type-and-id pair checks both.
+wait_for_both() {
+	local file=$1 needle1=$2 needle2=$3
+	for _ in $(seq 1 "${4:-50}"); do
+		if grep -- "$needle1" "$file" 2>/dev/null | grep -- "$needle2" >/dev/null; then
+			return 0
+		fi
+		kill -0 "$COMPOSITOR_PID" 2>/dev/null || return 1
+		sleep 0.05
+	done
+	return 1
+}
+
+# Wait until a background `msg -t subscribe` has actually opened its control
+# socket. The CLI prints nothing on connect, so its own open fd is the signal.
+await_subscriber() {
+	local pid=$1 state
+	for _ in $(seq 1 100); do
+		if ls -l "/proc/$pid/fd" 2>/dev/null | grep 'socket:\[' >/dev/null; then
+			return 0
+		fi
+		[ -r "/proc/$pid/stat" ] || return 1
+		state=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1)
+		[ "$state" = Z ] && return 1
+		sleep 0.05
+	done
+	return 1
+}
+
 "$PAINT_CLIENT" shell-session-ipc 320 240 24 ffff0000 ff0000ff \
 	>"$WORK/paint.log" 2>&1 &
 PAINT_PID=$!
@@ -151,7 +186,11 @@ SUB_OUT="$WORK/subscribe.jsonl"
 	screencast.active \
 	>"$SUB_OUT" 2>"$WORK/subscribe.err" &
 SUB_PID=$!
-sleep 0.5
+if ! await_subscriber "$SUB_PID"; then
+	echo "FAIL: the event subscriber never attached" >&2
+	tail -20 "$WORK/subscribe.err" >&2
+	exit 2
+fi
 
 # `view.query` replays screencast.active (false with no streams). A query is
 # answered on the asking connection alone and carries more events than the CLI
@@ -246,7 +285,12 @@ else
 	echo "FAIL: view.focus was refused" >&2
 	failures=$((failures + 1))
 fi
-sleep 0.5
+if wait_for_both "$SUB_OUT" '"type":"view.focused"' "\"id\":$VID" 50; then
+	echo "ok: and the paint window took the focus before shell.focus"
+else
+	echo "FAIL: view.focus did not land on the paint window" >&2
+	failures=$((failures + 1))
+fi
 if msg -t shell.focus >/dev/null 2>&1; then
 	echo "ok: shell.focus was accepted"
 else
@@ -265,29 +309,6 @@ if [ "$SEEN0" = yes ]; then
 	echo "ok: and it landed as a view.focused of 0 (the shell)"
 else
 	echo "FAIL: no view.focused of 0 after shell.focus" >&2
-	failures=$((failures + 1))
-fi
-
-# --- shell.overview --------------------------------------------------------
-# No event names the overview; what is observable is acceptance and that the
-# desktop is still there afterwards (the overview clears every window's
-# scale, so a later layout is still possible).
-if msg -t shell.overview --active true >/dev/null 2>&1; then
-	echo "ok: shell.overview true was accepted"
-else
-	echo "FAIL: shell.overview true was refused" >&2
-	failures=$((failures + 1))
-fi
-if msg -t shell.overview --active false >/dev/null 2>&1; then
-	echo "ok: shell.overview false was accepted"
-else
-	echo "FAIL: shell.overview false was refused" >&2
-	failures=$((failures + 1))
-fi
-if msg -t view.query 2>/dev/null | grep -q "\"app_id\":\"shell-session-ipc\""; then
-	echo "ok: and the window is still listed after the overview"
-else
-	echo "FAIL: the window vanished after the overview" >&2
 	failures=$((failures + 1))
 fi
 

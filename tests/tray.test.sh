@@ -3,26 +3,26 @@
 #
 # The system tray, end to end, without a display.
 #
-# What is tested is the half that cannot be tested in Rust: a real application
-# registering a real item on a real bus, the compositor fetching what it looks
-# like, and a click travelling back the other way. The unit tests cover the
-# shapes — a key, a tooltip, a PNG — and none of them proves that anything ever
-# reached the bus.
+# What is tested is the half that cannot be tested in the Blood unit tests: a
+# real application registering a real item on a real bus, the compositor
+# fetching what it looks like, and a click travelling back the other way. The
+# unit tests cover the shapes — a key, a tooltip, a PNG — and none of them
+# proves that anything ever reached the bus.
 #
 # It runs on a session bus of its own. The compositor claims
 # org.kde.StatusNotifierWatcher, and on a machine already running a desktop
 # that name is taken: a test that joined the live bus would test nothing, and
 # one that took the name would break the session it was running in.
 #
-#   tests/tray.test.sh target/debug/viewport target/debug/examples/tray-item
-set -u
+#   tests/tray.test.sh build/artery build/tray-item
+set -uo pipefail
 
-viewport=${1:-target/debug/viewport}
-item=${2:-target/debug/examples/tray-item}
+viewport=${1:-build/artery}
+item=${2:-build/tray-item}
 
 for binary in "$viewport" "$item"; do
 	if [ ! -x "$binary" ]; then
-		echo "missing $binary — build first" >&2
+		echo "missing $binary — build first (blood build artery.main -o build/artery; scripts/integration.sh builds the helper)" >&2
 		exit 2
 	fi
 done
@@ -78,14 +78,19 @@ if [ "${VIEWPORT_TRAY_TEST_BUS:-}" != yes ]; then
 	exec dbus-run-session --config-file="$bus_config" -- "$0" "$viewport" "$item"
 fi
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 item_pid=
 subscribe_pid=
+cleanup_done=
 
 # By PID, and named ones at that. Pattern matching on "viewport" has killed a
 # live session more than once, and this script runs on the same machine as one.
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	[ -n "$subscribe_pid" ] && kill "$subscribe_pid" 2>/dev/null
 	[ -n "$item_pid" ] && kill "$item_pid" 2>/dev/null
 	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
@@ -94,7 +99,7 @@ cleanup() {
 	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {
@@ -121,17 +126,53 @@ since_mark() {
 	# No mark yet means no phase has acted, so nothing here can be what an
 	# action caused: answering yes would be the whole-file match again.
 	[ -n "$item_mark" ] || return 1
-	tail -n +"$((item_mark + 1))" "$workdir/item.log" 2>/dev/null | grep -q -- "$1"
+	tail -n +"$((item_mark + 1))" "$workdir/item.log" 2>/dev/null | grep -- "$1" >/dev/null
+}
+
+# Bounded condition polling (0.05s ticks). A fixed sleep assumes a machine's
+# speed; these stop as soon as the condition holds and fail early if the
+# process being watched has gone away.
+wait_for_file() {
+	local file=$1 needle=$2 tries=${3:-100} pid=${4:-}
+	for _ in $(seq 1 "$tries"); do
+		grep -q -- "$needle" "$file" 2>/dev/null && return 0
+		if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+			return 1
+		fi
+		sleep 0.05
+	done
+	return 1
+}
+
+wait_since_mark() {
+	local needle=$1 tries=${2:-100}
+	for _ in $(seq 1 "$tries"); do
+		since_mark "$needle" && return 0
+		sleep 0.05
+	done
+	return 1
+}
+
+# Wait until a background `msg -t subscribe` has actually opened its control
+# socket. The CLI prints nothing on connect, so its own open fd is the signal.
+await_subscriber() {
+	local pid=$1 state
+	for _ in $(seq 1 100); do
+		if ls -l "/proc/$pid/fd" 2>/dev/null | grep 'socket:\[' >/dev/null; then
+			return 0
+		fi
+		[ -r "/proc/$pid/stat" ] || return 1
+		state=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1)
+		[ "$state" = Z ] && return 1
+		sleep 0.05
+	done
+	return 1
 }
 
 log="$workdir/viewport.log"
 "$viewport" --headless >"$log" 2>&1 &
 viewport_pid=$!
-for _ in $(seq 1 100); do
-	grep -q "claimed org.kde.StatusNotifierWatcher" "$log" && break
-	kill -0 "$viewport_pid" 2>/dev/null || break
-	sleep 0.1
-done
+wait_for_file "$log" "claimed org.kde.StatusNotifierWatcher" 100 "$viewport_pid"
 if ! grep -q "claimed org.kde.StatusNotifierWatcher" "$log"; then
 	echo "the compositor never claimed the watcher name; its log:" >&2
 	tail -20 "$log" >&2
@@ -148,23 +189,20 @@ fi
 "$viewport" msg --socket "$socket" --timeout 10 -t subscribe tray.update \
 	>"$workdir/events.json" 2>&1 &
 subscribe_pid=$!
-sleep 0.5
+if ! await_subscriber "$subscribe_pid"; then
+	echo "the tray.update subscriber never attached; its output:" >&2
+	tail -20 "$workdir/events.json" >&2
+	exit 2
+fi
 
 "$item" Nextcloud >"$workdir/item.log" 2>&1 &
 item_pid=$!
-for _ in $(seq 1 100); do
-	grep -q "^registered " "$workdir/item.log" && break
-	kill -0 "$item_pid" 2>/dev/null || break
-	sleep 0.1
-done
+wait_for_file "$workdir/item.log" "^registered " 100 "$item_pid"
 service=$(grep -o "^registered .*" "$workdir/item.log" | cut -d' ' -f2)
 check "the item registered itself" yes "$([ -n "$service" ] && echo yes || echo no)"
 
 # The update the shell would have drawn.
-for _ in $(seq 1 100); do
-	grep -q '"tray.update"' "$workdir/events.json" && break
-	sleep 0.1
-done
+wait_for_file "$workdir/events.json" '"tray.update"' 100
 kill "$subscribe_pid" 2>/dev/null
 wait "$subscribe_pid" 2>/dev/null
 subscribe_pid=
@@ -191,10 +229,7 @@ check "the item is named by its owner and its path" yes \
 	--button primary --x 40 --y 30 >/dev/null 2>&1
 "$viewport" msg --socket "$socket" -t tray.scroll --id "$id" --delta 1 \
 	--orientation vertical >/dev/null 2>&1
-for _ in $(seq 1 100); do
-	grep -q "^scroll " "$workdir/item.log" && break
-	sleep 0.1
-done
+wait_for_file "$workdir/item.log" "^scroll " 100
 
 check "a click reaches the application, with where the icon was" "activate 40 30" \
 	"$(grep -o '^activate .*' "$workdir/item.log" | tail -1)"
@@ -212,13 +247,14 @@ check "the item says it has a menu this compositor can draw" yes \
 "$viewport" msg --socket "$socket" --timeout 10 -t subscribe tray.menu \
 	>"$workdir/menu.json" 2>&1 &
 subscribe_pid=$!
-sleep 0.5
+if ! await_subscriber "$subscribe_pid"; then
+	echo "the tray.menu subscriber never attached; its output:" >&2
+	tail -20 "$workdir/menu.json" >&2
+	exit 2
+fi
 "$viewport" msg --socket "$socket" -t tray.activate --id "$id" \
 	--button menu --x 40 --y 30 >/dev/null 2>&1
-for _ in $(seq 1 100); do
-	grep -q '"tray.menu"' "$workdir/menu.json" && break
-	sleep 0.1
-done
+wait_for_file "$workdir/menu.json" '"tray.menu"' 100
 kill "$subscribe_pid" 2>/dev/null
 wait "$subscribe_pid" 2>/dev/null
 subscribe_pid=
@@ -257,13 +293,14 @@ check "a row marked invisible is not sent at all" no \
 "$viewport" msg --socket "$socket" --timeout 10 -t subscribe tray.menu.closed \
 	>"$workdir/menu-closed.json" 2>&1 &
 subscribe_pid=$!
-sleep 0.5
+if ! await_subscriber "$subscribe_pid"; then
+	echo "the tray.menu.closed subscriber never attached; its output:" >&2
+	tail -20 "$workdir/menu-closed.json" >&2
+	exit 2
+fi
 "$viewport" msg --socket "$socket" -t tray.menu.key --id "$id" --key down --item 4 \
 	>/dev/null 2>&1
-for _ in $(seq 1 100); do
-	grep -q "^menu event 4 hovered" "$workdir/item.log" && break
-	sleep 0.1
-done
+wait_for_file "$workdir/item.log" "^menu event 4 hovered" 100
 check "stepping onto a row with the keyboard hovers it at the application" yes \
 	"$(grep -q "^menu event 4 hovered" "$workdir/item.log" && echo yes || echo no)"
 
@@ -273,12 +310,10 @@ check "stepping onto a row with the keyboard hovers it at the application" yes \
 	>/dev/null 2>&1
 "$viewport" msg --socket "$socket" -t tray.menu.key --id "$id" --key escape \
 	>/dev/null 2>&1
-for _ in $(seq 1 100); do
-	grep -q '"tray.menu.closed"' "$workdir/menu-closed.json" && break
-	sleep 0.1
-done
+wait_for_file "$workdir/menu-closed.json" '"tray.menu.closed"' 100
 kill "$subscribe_pid" 2>/dev/null
 wait "$subscribe_pid" 2>/dev/null
+subscribe_pid=
 check "escape closes the open submenus and answers tray.menu.closed on the socket" yes \
 	"$(grep -q "^menu event 5 opened" "$workdir/item.log" && grep -q "^menu event 5 closed" "$workdir/item.log" && grep -q '"tray.menu.closed"' "$workdir/menu-closed.json" && echo yes || echo no)"
 # `tray.menu.key escape` has already told the application the menu closed and
@@ -287,10 +322,7 @@ check "escape closes the open submenus and answers tray.menu.closed on the socke
 mark_item_log
 "$viewport" msg --socket "$socket" -t tray.activate --id "$id" \
 	--button menu --x 40 --y 30 >/dev/null 2>&1
-for _ in $(seq 1 100); do
-	since_mark "^menu about to show" && break
-	sleep 0.1
-done
+wait_since_mark "^menu about to show" 100
 check "the pointer path reopens the menu with a fresh fetch" yes \
 	"$(since_mark '^menu about to show' && echo yes || echo no)"
 
@@ -300,10 +332,7 @@ mark_item_log
 "$viewport" msg --socket "$socket" -t tray.menu.click --id "$id" --item 6 \
 	>/dev/null 2>&1
 "$viewport" msg --socket "$socket" -t tray.menu.closed --id "$id" >/dev/null 2>&1
-for _ in $(seq 1 100); do
-	since_mark "^menu event 0 closed" && break
-	sleep 0.1
-done
+wait_since_mark "^menu event 0 closed" 100
 check "choosing a row reaches the application as a click on that row" yes \
 	"$(since_mark '^menu event 6 clicked' && echo yes || echo no)"
 check "and a menu dismissed without a choice is reported too" yes \
@@ -314,10 +343,7 @@ check "and a menu dismissed without a choice is reported too" yes \
 kill "$item_pid" 2>/dev/null
 wait "$item_pid" 2>/dev/null
 item_pid=
-for _ in $(seq 1 100); do
-	grep -q "tray: 0 item" "$log" && break
-	sleep 0.1
-done
+wait_for_file "$log" "tray: 0 item" 100
 check "an item whose application exits leaves the tray" yes \
 	"$(grep -q "tray: 0 item" "$log" && echo yes || echo no)"
 
@@ -328,18 +354,11 @@ check "an item whose application exits leaves the tray" yes \
 # ---------------------------------------------------------------------------
 "$item" --no-menu Steam >"$workdir/plain.log" 2>&1 &
 item_pid=$!
-for _ in $(seq 1 100); do
-	grep -q "^registered " "$workdir/plain.log" && break
-	kill -0 "$item_pid" 2>/dev/null || break
-	sleep 0.1
-done
+wait_for_file "$workdir/plain.log" "^registered " 100 "$item_pid"
 plain=$(grep -o "^registered .*" "$workdir/plain.log" | cut -d' ' -f2)/StatusNotifierItem
 "$viewport" msg --socket "$socket" -t tray.activate --id "$plain" \
 	--button menu --x 40 --y 30 >/dev/null 2>&1
-for _ in $(seq 1 100); do
-	grep -q "^menu " "$workdir/plain.log" && break
-	sleep 0.1
-done
+wait_for_file "$workdir/plain.log" "^menu " 100
 check "an item with no menu object is asked to draw its own" "menu 40 30" \
 	"$(grep -o '^menu .*' "$workdir/plain.log" | tail -1)"
 kill "$item_pid" 2>/dev/null
@@ -360,11 +379,7 @@ echo '{ "tray": false }' >"$workdir/off.json"
 off="$workdir/off.log"
 "$viewport" --headless --config "$workdir/off.json" >"$off" 2>&1 &
 viewport_pid=$!
-for _ in $(seq 1 100); do
-	grep -q "control socket at" "$off" && break
-	kill -0 "$viewport_pid" 2>/dev/null || break
-	sleep 0.1
-done
+wait_for_file "$off" "control socket at" 100 "$viewport_pid"
 
 check "the watcher name is left alone" no \
 	"$(grep -q "claimed org.kde.StatusNotifierWatcher" "$off" && echo yes || echo no)"

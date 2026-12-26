@@ -3,9 +3,9 @@
 #
 # The view.* messages, end to end, without a shell.
 #
-# The unit tests in viewport-ipc cover how each message parses. What they cannot
-# cover is the half this file is about: that a request sent with
-# `viewport msg` is accepted (a no-reply message is accepted when the barrier
+# The Blood unit tests in `pkg/artery_ipc` cover how each message parses. What
+# they cannot cover is the half this file is about: that a request sent with
+# `artery msg` is accepted (a no-reply message is accepted when the barrier
 # behind it comes back clean, a refusal is a non-zero exit with the reason on
 # stderr), and that the window the request names visibly changes state — a
 # focus lands as a `view.focused`, a minimize lands as the `minimized` flag
@@ -25,15 +25,12 @@
 # create one. The paint popup is a popup, not a dialog view. The message is
 # listed in docs/ipc-coverage.md as not testable with these clients.
 #
-# Three messages are sent with `--raw` because `viewport msg -t` does not
-# offer them at all: `view.opacity_rule`, `view.tearing` and
-# `view.idle_inhibit` are missing from the `TYPES` table in
-# crates/viewport/src/msg.rs (see FIXES.md). Their `-t` form is checked below
-# as a known failure, and `--raw` — which is still `viewport msg`, and still
-# goes through the compositor's own parser — is what the functional checks use.
+# `view.opacity_rule`, `view.tearing` and `view.idle_inhibit` are in the typed
+# `msg -t` table (`apps/artery/msg/table.blood`) as well as accepted over
+# `--raw`; both forms are checked below.
 #
-#   tests/view-ipc.test.sh target/debug/viewport \
-#     path/to/paint-client path/to/foreign-toplevel-client
+#   tests/view-ipc.test.sh build/artery build/paint-client \
+#     build/foreign-toplevel-client
 set -uo pipefail
 
 VIEWPORT=${1:?usage: view-ipc.test.sh VIEWPORT PAINT_CLIENT FT_CLIENT}
@@ -42,7 +39,7 @@ FT_CLIENT=${3:?}
 
 for binary in "$VIEWPORT" "$PAINT_CLIENT" "$FT_CLIENT"; do
 	if [ ! -x "$binary" ]; then
-		echo "missing $binary — build first (scripts/integration.sh builds the clients)" >&2
+		echo "missing $binary — build first (blood build artery.main -o build/artery; scripts/integration.sh builds the clients)" >&2
 		exit 2
 	fi
 done
@@ -50,7 +47,7 @@ VIEWPORT=$(realpath "$VIEWPORT")
 PAINT_CLIENT=$(realpath "$PAINT_CLIENT")
 FT_CLIENT=$(realpath "$FT_CLIENT")
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 2
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 PAINT_PID=
@@ -58,10 +55,15 @@ UNMAP_PID=
 FOOT_PID=
 WATCH_PID=
 SUB_PID=
+cleanup_done=
 
 # By PID only. Pattern matching on "viewport" has killed a live session more
 # than once and this runs on the same machine as one.
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	[ -n "$SUB_PID" ] && kill "$SUB_PID" 2>/dev/null
 	[ -n "$FOOT_PID" ] && kill "$FOOT_PID" 2>/dev/null
 	[ -n "$PAINT_PID" ] && kill "$PAINT_PID" 2>/dev/null
@@ -75,9 +77,15 @@ cleanup() {
 		done
 		kill -KILL "$COMPOSITOR_PID" 2>/dev/null
 	fi
+	[ -n "$SUB_PID" ] && wait "$SUB_PID" 2>/dev/null
+	[ -n "$FOOT_PID" ] && wait "$FOOT_PID" 2>/dev/null
+	[ -n "$PAINT_PID" ] && wait "$PAINT_PID" 2>/dev/null
+	[ -n "$UNMAP_PID" ] && wait "$UNMAP_PID" 2>/dev/null
+	[ -n "$WATCH_PID" ] && wait "$WATCH_PID" 2>/dev/null
+	[ -n "$COMPOSITOR_PID" ] && wait "$COMPOSITOR_PID" 2>/dev/null
 	rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {
@@ -91,11 +99,11 @@ check() {
 }
 
 # Whether a check that needs a package this machine may not have is allowed to
-# skip. It is not, in CI: the CI job runs under `nix develop .#rust`, whose
-# package list (flake.nix) has no `foot` — that lives in `workstationShell` —
-# so a check gated on `command -v foot` reported a quiet SKIP on every
-# automated run, and a regression in the thing it checks was green there.
-# `CI` therefore turns such a skip into a failure; `VIEWPORT_STRICT_TESTS=1`
+# skip. It is not, in CI: the CI job runs under `nix develop`, whose package
+# list (flake.nix) has no `foot` — that lives in `workstationShell` — so a
+# check gated on `command -v foot` reported a quiet SKIP on every automated
+# run, and a regression in the thing it checks was green there. `CI`
+# therefore turns such a skip into a failure; `VIEWPORT_STRICT_TESTS=1`
 # does the same explicitly, which is what scripts/integration.sh sets from CI
 # so the policy has one owner, and `VIEWPORT_STRICT_TESTS=0` forces a skip for
 # a CI-shaped run that genuinely cannot have the dependency.
@@ -131,7 +139,7 @@ export XDG_RUNTIME_DIR="$WORK/run"
 export XDG_STATE_HOME="$WORK/state"
 mkdir -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME"
 
-printf '{ "layout": "tiling", "tray": false }\n' >"$WORK/config.json"
+printf '{ "layout": "scrolling", "tray": false }\n' >"$WORK/config.json"
 
 # Debug so the placement line below is visible. A value from the caller wins.
 export VIEWPORT_LOG="${VIEWPORT_LOG:-viewport=debug}"
@@ -163,7 +171,6 @@ SUB_OUT="$WORK/subscribe.jsonl"
 	view.focused view.props view.removed view.configured shell.command \
 	>"$SUB_OUT" 2>"$WORK/subscribe.err" &
 SUB_PID=$!
-sleep 0.5
 
 msg() {
 	"$VIEWPORT" msg --socket "$SOCKET" "$@"
@@ -229,7 +236,7 @@ wait_for() {
 wait_for_both() {
 	local file=$1 needle1=$2 needle2=$3
 	for _ in $(seq 1 "${4:-50}"); do
-		if grep -- "$needle1" "$file" 2>/dev/null | grep -q -- "$needle2"; then
+		if grep -- "$needle1" "$file" 2>/dev/null | grep -- "$needle2" >/dev/null; then
 			return 0
 		fi
 		kill -0 "$COMPOSITOR_PID" 2>/dev/null || return 1
@@ -238,13 +245,89 @@ wait_for_both() {
 	return 1
 }
 
+# Wait until a background process (`msg -t subscribe` or the watch client) has
+# opened its control/Wayland socket. The CLI prints nothing on connect, so its
+# own open fd is the readiness signal.
+await_socket_fd() {
+	local pid=$1 state
+	for _ in $(seq 1 100); do
+		if ls -l "/proc/$pid/fd" 2>/dev/null | grep 'socket:\[' >/dev/null; then
+			return 0
+		fi
+		[ -r "/proc/$pid/stat" ] || return 1
+		state=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1)
+		[ "$state" = Z ] && return 1
+		sleep 0.05
+	done
+	return 1
+}
+
+# Wait for a line carrying two substrings that appears after line mark $4.
+wait_for_both_since() {
+	local file=$1 needle1=$2 needle2=$3 mark=$4
+	for _ in $(seq 1 "${5:-50}"); do
+		if tail -n +"$((mark + 1))" "$file" 2>/dev/null |
+			grep -- "$needle1" | grep -- "$needle2" >/dev/null; then
+			return 0
+		fi
+		kill -0 "$COMPOSITOR_PID" 2>/dev/null || return 1
+		sleep 0.05
+	done
+	return 1
+}
+
+# Bounded quiet window for a negative assertion: returns 1 early if $2 appears
+# in $1 after line mark $3.
+wait_absent_since() {
+	local file=$1 needle=$2 mark=$3 tries=${4:-10}
+	for _ in $(seq 1 "$tries"); do
+		if tail -n +"$((mark + 1))" "$file" 2>/dev/null |
+			grep -- "$needle" >/dev/null; then
+			return 1
+		fi
+		sleep 0.05
+	done
+	return 0
+}
+
+# Wait (bounded) until a client has drained queued Wayland events and gone
+# back to sleep; a process that has already exited counts as quiet.
+wait_client_quiet() {
+	local pid=$1 quiet=0 state
+	for _ in $(seq 1 40); do
+		kill -0 "$pid" 2>/dev/null || return 0
+		if [ -r "/proc/$pid/stat" ]; then
+			state=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1)
+			[ "$state" = Z ] && return 0
+			if [ "$state" = S ]; then
+				quiet=$((quiet + 1))
+				[ "$quiet" -ge 2 ] && return 0
+			else
+				quiet=0
+			fi
+		fi
+		sleep 0.05
+	done
+	return 0
+}
+
+if ! await_socket_fd "$SUB_PID"; then
+	echo "FAIL: the event subscriber never attached" >&2
+	tail -20 "$WORK/subscribe.err" >&2
+	exit 2
+fi
+
 # The foreign-toplevel watch client: started before anything maps, and prints
 # the first toplevel's state once per change. Socket-driven fullscreen /
 # maximized / minimized must land here.
 WATCH_OUT="$WORK/watch.log"
 "$FT_CLIENT" watch >"$WATCH_OUT" 2>"$WORK/watch.err" &
 WATCH_PID=$!
-sleep 0.5
+if ! await_socket_fd "$WATCH_PID"; then
+	echo "FAIL: the foreign-toplevel watch client never attached" >&2
+	tail -20 "$WORK/watch.err" >&2
+	exit 2
+fi
 
 # retitle lets the props check produce an identity change on cue.
 "$PAINT_CLIENT" viewport-view-ipc 320 240 24 ffff0000 ff0000ff retitle \
@@ -298,9 +381,9 @@ check "and the window is still listed afterwards" "$VID" \
 # `view.configured` for every frame: an ordinary (in-minimum) size is silent.
 # The file is truncated in place so this can only see what this layout did.
 SUB_MARK=$(wc -l <"$SUB_OUT")
-sleep 0.5
+wait_absent_since "$SUB_OUT" '"type":"view.configured"' "$SUB_MARK" 10 || true
 check "an in-minimum layout says nothing about being configured" no \
-	"$(tail -n +"$((SUB_MARK + 1))" "$SUB_OUT" 2>/dev/null | grep -q '"type":"view.configured"' && echo yes || echo no)"
+	"$(tail -n +"$((SUB_MARK + 1))" "$SUB_OUT" 2>/dev/null | grep '"type":"view.configured"' >/dev/null && echo yes || echo no)"
 
 # --- view.focus -----------------------------------------------------------
 if msg -t view.focus --id "$VID" >/dev/null 2>&1; then
@@ -549,9 +632,9 @@ check "and a fresh view.query agrees" yes \
 # needs a client that advertises one; foot does (6x13). Without foot there is
 # nothing to clamp: on a developer machine that is a SKIP, but under CI it is
 # a failure, because CI is the only place this check is otherwise unasserted
-# and `nix develop .#rust` never has foot (see `strict_tests` above).
+# and `nix develop` never has foot (see `strict_tests` above).
 if command -v foot >/dev/null 2>&1; then
-	foot -c /dev/null -e sleep 30 >"$WORK/foot.log" 2>&1 &
+	foot -c /dev/null -e tail -f /dev/null >"$WORK/foot.log" 2>&1 &
 	FOOT_PID=$!
 	for _ in $(seq 1 100); do
 		if msg -t view.query 2>/dev/null | grep -q '"app_id":"foot"'; then
@@ -586,8 +669,9 @@ if command -v foot >/dev/null 2>&1; then
 			echo "FAIL: view.close for foot was refused" >&2
 			failures=$((failures + 1))
 		fi
-		sleep 0.5
+		wait_for_both "$SUB_OUT" '"type":"view.removed"' "\"id\":$FOOT_VID" 50 || true
 		kill "$FOOT_PID" 2>/dev/null
+		wait "$FOOT_PID" 2>/dev/null
 		FOOT_PID=
 	else
 		skip_or_fail "foot never mapped, so the view.configured clamp is unchecked"
@@ -602,8 +686,9 @@ fi
 # path a hand takes and the compositor stays up and responsive. Focus the
 # paint window again first so the keys land on a client that ignores them
 # rather than on the shell page.
+SUB_MARK=$(wc -l <"$SUB_OUT")
 msg -t view.focus --id "$VID" >/dev/null 2>&1
-sleep 0.3
+wait_for_both_since "$SUB_OUT" '"type":"view.focused"' "\"id\":$VID" "$SUB_MARK" 50 || true
 if msg -t input.key --keycode 34 --pressed true >/dev/null 2>&1 &&
 	msg -t input.key --keycode 34 --pressed false >/dev/null 2>&1; then
 	echo "ok: input.key press/release was accepted"
@@ -656,7 +741,7 @@ check "and the real window is still listed" "$VID" \
 	"$(view_id_for "viewport-view-ipc")"
 
 # --- error paths: refused at the prompt, nothing sent ----------------------
-# Parse-level failures are refused by `viewport msg` itself (exit 2, usage on
+# Parse-level failures are refused by `artery msg` itself (exit 2, usage on
 # stderr) before anything is sent. Handler-level refusals are exit 1. Both
 # are checked by what the client reports, which is what a person at a prompt
 # sees.
@@ -696,13 +781,14 @@ for _ in $(seq 1 100); do
 done
 if [ -n "$UVID" ]; then
 	echo "ok: unmap-remap test window mapped as view $UVID"
+	wait_for "$WORK/unmap-paint.log" '^mapped$' 50 || true
 	msg -t view.layout --id "$UVID" --x 0 --y 0 --width 320 --height 240 >/dev/null 2>&1
 	msg -t view.focus --id "$UVID" >/dev/null 2>&1
-	# Let paint-client read and ack the configures queued by view.layout and
-	# view.focus before SIGUSR2 marks it unmapped (paint-client exits on any
-	# configure that arrives after unmapped is set, since it polls every 50ms).
+	# Let paint-client drain and ack the configures queued by view.layout and
+	# view.focus before SIGUSR2 marks it unmapped (bounded quiet wait rather
+	# than a fixed sleep).
 	wait_for_both "$SUB_OUT" '"type":"view.focused"' "\"id\":$UVID" 50 || true
-	sleep 0.5
+	wait_client_quiet "$UNMAP_PID"
 	kill -USR2 "$UNMAP_PID"
 	if wait_for "$WORK/unmap-paint.log" '^unmapped$' 50 &&
 		wait_for_both "$SUB_OUT" '"type":"view.removed"' "\"id\":$UVID" 50; then
@@ -754,13 +840,19 @@ else
 	echo "FAIL: unmap-remap test window never mapped" >&2
 	failures=$((failures + 1))
 fi
-[ -n "$UNMAP_PID" ] && kill "$UNMAP_PID" 2>/dev/null
-UNMAP_PID=
+if [ -n "$UNMAP_PID" ]; then
+	kill "$UNMAP_PID" 2>/dev/null
+	wait "$UNMAP_PID" 2>/dev/null
+	UNMAP_PID=
+fi
 
 # --- view.close ------------------------------------------------------------
 # Last of this window's messages: after this there is no view to drive.
-kill "$WATCH_PID" 2>/dev/null
-WATCH_PID=
+if [ -n "$WATCH_PID" ]; then
+	kill "$WATCH_PID" 2>/dev/null
+	wait "$WATCH_PID" 2>/dev/null
+	WATCH_PID=
+fi
 if msg -t view.close --id "$VID" >/dev/null 2>&1; then
 	echo "ok: view.close was accepted"
 else
