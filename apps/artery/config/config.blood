@@ -3,6 +3,87 @@ namespace artery.config
 
 pub const MAX_CONFIG_VALUE_BYTES: u64 = 1_048_576
 pub const MAX_CONFIG_VALUE_DEPTH: u64 = 32
+/// Maximum number of per-output entries accepted from the `outputs` object.
+pub const MAX_OUTPUT_CONFIGS: u64 = 64
+
+/// Clamp a JSON integer to a non-negative i32 range (saturating at 0 / i32::MAX).
+priv fn clamp_non_negative_i32(v: i64) -> i32 {
+    if v <= 0i64 {
+        0i32
+    } else if v >= std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else {
+        v.to_i32()
+    }
+}
+
+/// Clamp a cursor size so zero is refused and values cannot wrap past u32::MAX.
+priv fn clamp_cursor_size(v: u64) -> u32 {
+    if v == 0u64 {
+        1u32
+    } else if v >= std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        v.to_u32()
+    }
+}
+
+/// True when `v` is neither NaN nor an infinity.
+priv fn is_finite_f64(v: f64) -> bool {
+    !v.is_nan() && !v.is_infinite()
+}
+
+/// XWayland scale must be finite and strictly positive.
+priv fn is_valid_xwayland_scale(v: f64) -> bool {
+    is_finite_f64(v) && v > 0.0
+}
+
+/// Clamp an opacity multiplier to finite [0.0, 1.0]; NaN means fully opaque.
+priv fn clamp_opacity(v: f64) -> f64 {
+    if v.is_nan() {
+        1.0
+    } else if v <= 0.0 {
+        0.0
+    } else if v >= 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Drop motion durations that are negative, NaN, or infinite.
+priv fn sanitize_motion_ms(v: Option<f64>) -> Option<f64> {
+    match v {
+        .Some(x) if is_finite_f64(x) && x >= 0.0 => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Spring mass/stiffness must be finite and strictly positive.
+priv fn sanitize_spring_positive(v: Option<f64>) -> Option<f64> {
+    match v {
+        .Some(x) if is_finite_f64(x) && x > 0.0 => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Spring damping must be finite and non-negative.
+priv fn sanitize_spring_non_negative(v: Option<f64>) -> Option<f64> {
+    match v {
+        .Some(x) if is_finite_f64(x) && x >= 0.0 => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Only documented VRR modes (and their legacy aliases) are accepted.
+priv fn is_valid_vrr_mode(s: str) -> bool {
+    match s {
+        "off" | "always" | "fullscreen" | "game-or-video" => true,
+        "on" | "true" | "1" | "2" | "game_or_video" | "auto" | "3" => true,
+        "false" | "0" => true,
+        _ => false,
+    }
+}
 
 /// Per-output config entry matching `crates/viewport/src/config.rs::OutputConfig`.
 @derive(std.Json)
@@ -51,20 +132,6 @@ pub struct MotionConfig {
     pub duration_ms: Option<f64> = .None
     pub style: Option<str> = .None
     pub bezier: Option<[f64; 4]> = .None
-    pub spring_mass: Option<f64> = .None
-    pub spring_stiffness: Option<f64> = .None
-    pub spring_damping: Option<f64> = .None
-    pub fade_dim_ms: Option<f64> = .None
-    pub fade_popups_ms: Option<f64> = .None
-}
-
-@derive(std.Json)
-priv struct MotionConfigJson {
-    pub enabled: Option<bool> = .None
-    @std.Json(alias: "duration")
-    pub duration_ms: Option<f64> = .None
-    pub style: Option<str> = .None
-    pub bezier: Option<Vec<f64>> = .None
     pub spring_mass: Option<f64> = .None
     pub spring_stiffness: Option<f64> = .None
     pub spring_damping: Option<f64> = .None
@@ -158,10 +225,47 @@ pub fn parse_pixel_format(s: str) -> Result<str, str> {
     }
 }
 
+/// Pre-parse structural scan: true once `{`/`[` nesting exceeds
+/// MAX_CONFIG_VALUE_DEPTH. Braces/brackets inside JSON strings (and bytes after
+/// a string escape `\`) are ignored. Runs iteratively before any recursive JSON
+/// parser/decoder so deeply nested inputs are rejected without stack growth.
+priv fn config_nesting_exceeds_limit(text: str) -> bool {
+    let n = text.len()
+    let depth = 0u64
+    let in_str = false
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if in_str && b == 92u8 {
+            // Escaped byte (e.g. \" or \\): skip both bytes so an escaped quote
+            // cannot terminate the string early.
+            i = i + 2
+        } else {
+            if in_str {
+                if b == 34u8 { in_str = false }
+            } else {
+                if b == 34u8 {
+                    in_str = true
+                } else if b == 123u8 || b == 91u8 {
+                    depth = depth + 1
+                    if depth > MAX_CONFIG_VALUE_DEPTH { return true }
+                } else if b == 125u8 || b == 93u8 {
+                    if depth > 0 { depth = depth - 1 }
+                }
+            }
+            i = i + 1
+        }
+    }
+    false
+}
+
 /// Parse bootstrap config JSON string. Unknown keys are ignored for forward compat.
 pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     if text.len() > MAX_CONFIG_VALUE_BYTES {
         return .Err("config exceeds maximum size of $MAX_CONFIG_VALUE_BYTES bytes")
+    }
+    if config_nesting_exceeds_limit(text) {
+        return .Err("config nesting exceeds maximum depth of $MAX_CONFIG_VALUE_DEPTH")
     }
     let raw = std.bytes.of_str(text)
     let root = std.json.Cursor.new(raw.view_of())
@@ -193,7 +297,7 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     }
     cfg.enable_anr_dialog = root.opt_bool("enable_anr_dialog") catch { std.json.Bad { .. } => .None }
     if (root.opt_f64("xwayland_scale") catch { std.json.Bad { .. } => .None }) is .Some(xs) {
-        if !xs.is_nan() { cfg.xwayland_scale = .Some(xs) }
+        if is_valid_xwayland_scale(xs) { cfg.xwayland_scale = .Some(xs) }
     }
     if (root.opt_field("xwayland") catch { std.json.Bad { .. } => .None }) is .Some(xw) {
         if (xw.opt_field("scale") catch { std.json.Bad { .. } => .None }) is .Some(sf) {
@@ -205,7 +309,7 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                             cfg.xwayland_scale_auto = true
                         } else if !sc_str.is_empty() {
                             let parsed = std.num.parse_f64(sc_str) catch { std.Malformed { .. } => 0.0 }
-                            if parsed >= 1.0 && !parsed.is_nan() {
+                            if is_valid_xwayland_scale(parsed) {
                                 cfg.xwayland_scale = .Some(parsed)
                             }
                         }
@@ -213,7 +317,7 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                 }
                 .Number => {
                     let sc_num = sf.as_f64() catch { std.json.Bad { .. } => 0.0 }
-                    if sc_num >= 1.0 && !sc_num.is_nan() {
+                    if is_valid_xwayland_scale(sc_num) {
                         cfg.xwayland_scale = .Some(sc_num)
                     }
                 }
@@ -222,13 +326,13 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
         }
     }
     if (root.opt_field("gaps") catch { std.json.Bad { .. } => .None }) is .Some(g) {
-        if (g.opt_i64("inner") catch { std.json.Bad { .. } => .None }) is .Some(gi) { cfg.gaps_inner = gi.to_i32() }
-        if (g.opt_i64("outer") catch { std.json.Bad { .. } => .None }) is .Some(go) { cfg.gaps_outer = go.to_i32() }
+        if (g.opt_i64("inner") catch { std.json.Bad { .. } => .None }) is .Some(gi) { cfg.gaps_inner = clamp_non_negative_i32(gi) }
+        if (g.opt_i64("outer") catch { std.json.Bad { .. } => .None }) is .Some(go) { cfg.gaps_outer = clamp_non_negative_i32(go) }
         if (g.opt_bool("smart") catch { std.json.Bad { .. } => .None }) is .Some(gs) { cfg.gaps_smart = gs }
     }
     if (root.opt_field("border") catch { std.json.Bad { .. } => .None }) is .Some(bd) {
-        if (bd.opt_i64("width") catch { std.json.Bad { .. } => .None }) is .Some(bw) { cfg.border_width = bw.to_i32() }
-        if (bd.opt_i64("radius") catch { std.json.Bad { .. } => .None }) is .Some(br) { cfg.corner_radius = .Some(br.to_i32()) }
+        if (bd.opt_i64("width") catch { std.json.Bad { .. } => .None }) is .Some(bw) { cfg.border_width = clamp_non_negative_i32(bw) }
+        if (bd.opt_i64("radius") catch { std.json.Bad { .. } => .None }) is .Some(br) { cfg.corner_radius = .Some(clamp_non_negative_i32(br)) }
         if (bd.opt_bool("smart") catch { std.json.Bad { .. } => .None }) is .Some(bs) { cfg.border_smart = bs }
     }
     cfg.wallpaper = root.opt_str("wallpaper") catch { std.json.Bad { .. } => .None }
@@ -236,14 +340,14 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     cfg.wallpaper_extension = root.opt_str("wallpaper_extension") catch { std.json.Bad { .. } => .None }
     cfg.cursor_theme = root.opt_str("cursor_theme") catch { std.json.Bad { .. } => .None }
     if (root.opt_u64("cursor_size") catch { std.json.Bad { .. } => .None }) is .Some(cs) {
-        cfg.cursor_size = .Some(cs.to_u32())
+        cfg.cursor_size = .Some(clamp_cursor_size(cs))
     }
     if (root.opt_i64("cursor_hide_after_ms") catch { std.json.Bad { .. } => .None }) is .Some(chm) {
         if chm >= 0 { cfg.cursor_hide_after_ms = .Some(chm.to_u64()) }
     }
     if (root.opt_field("cursor") catch { std.json.Bad { .. } => .None }) is .Some(cur_obj) {
         if (cur_obj.opt_str("theme") catch { std.json.Bad { .. } => .None }) is .Some(ct) { cfg.cursor_theme = .Some(ct) }
-        if (cur_obj.opt_u64("size") catch { std.json.Bad { .. } => .None }) is .Some(cs) { cfg.cursor_size = .Some(cs.to_u32()) }
+        if (cur_obj.opt_u64("size") catch { std.json.Bad { .. } => .None }) is .Some(cs) { cfg.cursor_size = .Some(clamp_cursor_size(cs)) }
         if (cur_obj.opt_i64("hide_after_ms") catch { std.json.Bad { .. } => .None }) is .Some(chm) {
             if chm >= 0 { cfg.cursor_hide_after_ms = .Some(chm.to_u64()) }
         }
@@ -251,7 +355,7 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     cfg.shell_backend = root.opt_str("shell_backend") catch { std.json.Bad { .. } => .None }
     cfg.lid_action = root.opt_str("lid_action") catch { std.json.Bad { .. } => .None }
     if (root.opt_i64("corner_radius") catch { std.json.Bad { .. } => .None }) is .Some(cr) {
-        cfg.corner_radius = .Some(cr.to_i32())
+        cfg.corner_radius = .Some(clamp_non_negative_i32(cr))
     }
     cfg.dark_mode = root.opt_bool("dark_mode") catch { std.json.Bad { .. } => .None }
     cfg.tray = root.opt_bool("tray") catch { std.json.Bad { .. } => .None }
@@ -288,28 +392,50 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
         }
     }
     if (root.opt_field("motion") catch { std.json.Bad { .. } => .None }) is .Some(m) {
-        if (try { Option<MotionConfigJson>.Some(m.decode<MotionConfigJson>()?) } catch { std.json.Bad { .. } => .None }) is .Some(mc) {
-            let bez: Option<[f64; 4]> = match mc.bezier {
-                .Some(b) if b.len() == 4 => .Some([b[0], b[1], b[2], b[3]])
-                _ => .None,
+        let mc = MotionConfig {}
+        mc.enabled = m.opt_bool("enabled") catch { std.json.Bad { .. } => .None }
+        let dur_primary = m.opt_f64("duration") catch { std.json.Bad { .. } => .None }
+        let dur = if dur_primary is .Some(v) {
+            Option<f64>.Some(v)
+        } else {
+            m.opt_f64("duration_ms") catch { std.json.Bad { .. } => .None }
+        }
+        mc.duration_ms = sanitize_motion_ms(dur)
+        mc.style = m.opt_str("style") catch { std.json.Bad { .. } => .None }
+        if (m.opt_field("bezier") catch { std.json.Bad { .. } => .None }) is .Some(bcur) {
+            let arr = bcur
+            let vals: Vec<f64> = []
+            loop {
+                if vals.len() >= 5u64 { break }
+                match (arr.next_elem() catch { std.json.Bad { .. } => .None }) {
+                    .Some(el) => {
+                        if (try { Option<f64>.Some(el.as_f64()?) } catch { std.json.Bad { .. } => .None }) is .Some(bv) {
+                            vals.push(bv)
+                        } else {
+                            vals.clear()
+                            break
+                        }
+                    }
+                    .None => break,
+                }
             }
-            cfg.motion = MotionConfig {
-                enabled: mc.enabled,
-                duration_ms: mc.duration_ms,
-                style: mc.style,
-                bezier: bez,
-                spring_mass: mc.spring_mass,
-                spring_stiffness: mc.spring_stiffness,
-                spring_damping: mc.spring_damping,
-                fade_dim_ms: mc.fade_dim_ms,
-                fade_popups_ms: mc.fade_popups_ms,
+            if vals.len() == 4u64 && is_finite_f64(vals[0]) && is_finite_f64(vals[1]) && is_finite_f64(vals[2]) && is_finite_f64(vals[3]) {
+                mc.bezier = .Some([vals[0], vals[1], vals[2], vals[3]])
             }
         }
+        mc.spring_mass = sanitize_spring_positive(m.opt_f64("spring_mass") catch { std.json.Bad { .. } => .None })
+        mc.spring_stiffness = sanitize_spring_positive(m.opt_f64("spring_stiffness") catch { std.json.Bad { .. } => .None })
+        mc.spring_damping = sanitize_spring_non_negative(m.opt_f64("spring_damping") catch { std.json.Bad { .. } => .None })
+        mc.fade_dim_ms = sanitize_motion_ms(m.opt_f64("fade_dim_ms") catch { std.json.Bad { .. } => .None })
+        mc.fade_popups_ms = sanitize_motion_ms(m.opt_f64("fade_popups_ms") catch { std.json.Bad { .. } => .None })
+        cfg.motion = mc
     }
     if (root.opt_field("opacity") catch { std.json.Bad { .. } => .None }) is .Some(op) {
-        if (try { Option<OpacityConfig>.Some(op.decode<OpacityConfig>()?) } catch { std.json.Bad { .. } => .None }) is .Some(oc) {
-            cfg.opacity = oc
-        }
+        let oc = OpacityConfig {}
+        if (op.opt_f64("active") catch { std.json.Bad { .. } => .None }) is .Some(v) { oc.active = clamp_opacity(v) }
+        if (op.opt_f64("inactive") catch { std.json.Bad { .. } => .None }) is .Some(v) { oc.inactive = clamp_opacity(v) }
+        if (op.opt_f64("fullscreen") catch { std.json.Bad { .. } => .None }) is .Some(v) { oc.fullscreen = clamp_opacity(v) }
+        cfg.opacity = oc
     }
     // Parse window rules array ("rules": [{ "app_id": ..., "capture": false, ... }]).
     if (root.opt_field("rules") catch { std.json.Bad { .. } => .None }) is .Some(rcur) {
@@ -329,9 +455,12 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     // Parse outputs object ("outputs": { "DP-1": { "hdr": true }, ... }).
     if (root.opt_field("outputs") catch { std.json.Bad { .. } => .None }) is .Some(ocur) {
         let obj = ocur
+        let out_count = 0u64
         loop {
+            if out_count >= MAX_OUTPUT_CONFIGS { break }
             match (obj.next_field() catch { std.json.Bad { .. } => .None }) {
                 .Some(f) => {
+                    out_count = out_count + 1
                     if (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(oname) {
                         let oc = f.value
                         if (oc.opt_bool("hdr") catch { std.json.Bad { .. } => .None }) is .Some(hval) {
@@ -341,7 +470,10 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                             match (vf.kind() catch { std.json.Bad { .. } => .Null }) {
                                 .Str => {
                                     if (try { Option<str>.Some(vf.as_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(vstr) {
-                                        cfg.output_vrr.insert(oname.clone(), vstr)
+                                        let vt = vstr.trim()
+                                        if is_valid_vrr_mode(vt) {
+                                            cfg.output_vrr.insert(oname.clone(), vt.clone())
+                                        }
                                     }
                                 }
                                 .Bool => {
@@ -467,4 +599,57 @@ pub fn ConfigWatcher.close(mut r#self: ConfigWatcher) needs { artery.sys.ArteryS
         r#self.inotify_fd = -1
         r#self.watch_fd = -1
     }
+}
+
+priv fn repeat_config_token(token: str, count: u64) -> str fails { std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..count {
+        buf.push_str(token)
+    }
+    buf.to_str()?
+}
+
+test "parse_config_json enforces MAX_CONFIG_VALUE_DEPTH on nested objects" {
+    let open32 = repeat_config_token("{", MAX_CONFIG_VALUE_DEPTH)?
+    let close32 = repeat_config_token("}", MAX_CONFIG_VALUE_DEPTH)?
+    let at_cap = "${open32}\"x\":1${close32}"
+    assert parse_config_json(at_cap) is .Ok
+
+    let open33 = repeat_config_token("{", MAX_CONFIG_VALUE_DEPTH + 1)?
+    let close33 = repeat_config_token("}", MAX_CONFIG_VALUE_DEPTH + 1)?
+    let over_cap = "${open33}\"x\":1${close33}"
+    match parse_config_json(over_cap) {
+        .Err(msg) => assert msg.contains("depth"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "parse_config_json enforces MAX_CONFIG_VALUE_DEPTH on mixed arrays and strings" {
+    let open31 = repeat_config_token("[", MAX_CONFIG_VALUE_DEPTH - 1)?
+    let close31 = repeat_config_token("]", MAX_CONFIG_VALUE_DEPTH - 1)?
+    let arr_at_cap = "{\"v\":${open31}1${close31}}"
+    assert parse_config_json(arr_at_cap) is .Ok
+
+    let open32 = repeat_config_token("[", MAX_CONFIG_VALUE_DEPTH)?
+    let close32 = repeat_config_token("]", MAX_CONFIG_VALUE_DEPTH)?
+    let arr_over_cap = "{\"v\":${open32}1${close32}}"
+    assert parse_config_json(arr_over_cap) is .Err
+
+    // Brackets inside a JSON string, including after escaped quotes, do not nest.
+    let brackets = repeat_config_token("[{", 200)?
+    let text_with_escaped_quotes = "{\"layout\":\"\\\"${brackets}\\\"\"}"
+    let parsed = parse_config_json(text_with_escaped_quotes)
+    match parsed {
+        .Ok(c) => {
+            let layout = c.layout ?? ""
+            assert layout.len() == 402
+        }
+        .Err(_) => assert false,
+    }
+
+    // Very deep hostile nesting is rejected pre-parse without stack overflow.
+    let opens = repeat_config_token("[", 20000)?
+    let closes = repeat_config_token("]", 20000)?
+    let huge = "${opens}${closes}"
+    assert parse_config_json(huge) is .Err
 }

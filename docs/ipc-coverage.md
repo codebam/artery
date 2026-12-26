@@ -12,39 +12,44 @@ integration tests. The companion reference is `docs/ipc.md` (the protocol
 tables) and `docs/ipc.md`'s two tables are the source of the enumeration;
 this file is the audit of what is exercised end-to-end (a real compositor,
 started headless, driven over the control socket) versus what is only parsed
-(serde unit tests in `crates/viewport-ipc`) or only exercised on the shell
+(wire/JSON unit tests in `pkg/artery_ipc/ipc_tests.blood`) or only exercised on the shell
 side (`tests/shell.test.js` stubs the DOM — it never starts a compositor).
 
 ## How the count was done
 
-- **159 distinct wire names at current tip** (115 `Request` variants in
-  `crates/viewport-ipc/src/request.rs` and 48 `Event` variants in
-  `crates/viewport-ipc/src/event.rs`; `session.lock`, `session.unlock`,
-  `shell.command` and `tray.menu.closed` appear in both). The original
-  2026-11-11 sweep below covered the 115 wire types that existed then
-  (74 `Request` + 41 `Event`); variants added since (`view.blur`,
-  `view.confine_pointer`, `view.anr_resolve`, `view.decorations`,
+- **159 distinct wire names in the schema** (115 `Request` variants in
+  `pkg/artery_ipc/request.blood` and 48 `Event` variants in
+  `pkg/artery_ipc/event.blood`, declared in `pkg/artery_ipc/schema.blood`;
+  `session.lock`, `session.unlock`, `shell.command` and `tray.menu.closed`
+  appear in both). In addition, the `artery msg -t` CLI table
+  `apps/artery/msg/table.blood` has 89 specs (including `output.vrr`,
+  `output.gamma`, `night_light`, `output.power`, `config.query`,
+  `config.reload` and `settings.apply`), all of which have rows below or in
+  `docs/ipc.md`. The original 2026-11-11 sweep below covered the 115 wire
+  types that existed then (74 `Request` + 41 `Event`); variants added since
+  (`view.blur`, `view.confine_pointer`, `view.anr_resolve`, `view.decorations`,
   `view.anr`, `view.anr_resolved`, and the 32 runtime `config.*` setters)
   are listed in `docs/ipc.md` and exercised in
-  `crates/viewport/tests/control_socket.rs`, `anr_dialog.rs`,
-  `confine_pointer_rule.rs`, and `tests/shell.test.js`. Every variant has
-  a row in the tables below — the `control_socket` test
-  `every_wire_name_is_enumerated_in_the_coverage_audit` fails if a variant
-  is added without one — and each row names the headless test that drives
-  it (or why none can). The page bridge (`js.rs` / `BRIDGE_SHIM`) carries
-  the same set as the UNIX socket, so "both transports" adds no new names.
+  `apps/artery/tests/control_socket_tests.blood`, `anr_dialog_tests.blood`,
+  `confine_pointer_rule_tests.blood`, and `tests/shell.test.js`. Each row names
+  the headless test that drives it (or why none can); the 115/48/159 wire
+  vocabulary itself is guarded by `pkg/artery_ipc/ipc_tests.blood`
+  (`every_request_type_is_known`, `wire_vocabulary_counts_and_bidirectional_set_are_exact`),
+  and CLI table coverage by `apps/artery/tests/msg_cli_tests.blood`. The page
+  bridge (`pkg/artery_ipc/js.blood` / `BRIDGE_SHIM`) carries the same set as
+  the UNIX socket, so "both transports" adds no new names.
 - **Integration means headless `apply` + wire**: a test that starts
   a `--headless` compositor and sends the message over the control socket
-  (`viewport msg` in `tests/*.test.sh`, raw lines in
-  `crates/viewport/tests/*.rs` via `common`), then asserts the answer fields
+  (`artery msg` / `viewport msg` in `tests/*.test.sh`, raw lines in
+  `apps/artery/tests/*_tests.blood` via `common.blood` / `dispatch_json`), then asserts the answer fields
   *and* an observable state change (the next query's reply, a subscribed
   event, a foreign-toplevel state, a file, or a log line). Pure serde
   round-trips and `shell.test.js` behaviour are useful but are not counted
   as integration here.
 - **Existing before this audit** counted both harnesses: the shell suite
   (`tests/*.test.sh` via `scripts/integration.sh`) and the Rust suite
-  (`crates/viewport/tests/control_socket.rs`, `msg_cli.rs`, `wallpaper.rs`,
-  `background.rs`). The gaps below were the ones neither exercised.
+  (`apps/artery/tests/control_socket_tests.blood`, `msg_cli_tests.blood`,
+  `wallpaper_tests.blood`, `background_tests.blood`). The gaps below were the ones neither exercised.
 - **New tests** are all shell tests sending via `viewport msg` (`-t` or
   `--raw`, which is still `viewport msg` through the compositor's own
   parser), following the existing conventions: private runtime/state dirs,
@@ -65,7 +70,7 @@ type, field the message does not have) are refused at the prompt with exit 2
 and never reach the compositor; handler-level refusals are exit 1 with
 `"viewport msg: <context>: <reason>"` on stderr (the `error` event the
 compositor answered with, read out from behind the barrier in
-`msg.rs`). Nonexistent view/notification ids are silently ignored (exit 0)
+`apps/artery/msg/msg.blood`). Nonexistent view/notification ids are silently ignored (exit 0)
 everywhere — a stale id is a race, not a refusal — and the tests assert
 acceptance plus liveness rather than an error.
 
@@ -78,7 +83,7 @@ acceptance plus liveness rather than an error.
 | `view.fullscreen` | — (foreign protocol only) | `view-ipc` (foreign `fullscreen=1/0` + `window.fullscreen.set` replay) | pass |
 | `view.maximized` | — (foreign protocol only) | `view-ipc` (foreign `maximized=1/0`) | pass |
 | `view.minimized` | — (foreign protocol only) | `view-ipc` (foreign + replayed `minimized` flag + focus drop) | pass |
-| `view.focus` | untrusted refusal only (`control_socket.rs`) | `view-ipc` (functional: `view.focused`) | pass |
+| `view.focus` | untrusted refusal only (`control_socket_tests.blood`) | `view-ipc` (functional: `view.focused`) | pass |
 | `view.close` | — (foreign `close()` is protocol, not socket) | `view-ipc` (`view.removed` + client exits) | pass |
 | `view.opacity` | — | `view-ipc` (accept; render-only state; out-of-range clamped) | pass (acceptance) |
 | `view.opacity_rule` | — | `view-ipc` (`-t` and `--raw`) | pass |
@@ -86,18 +91,18 @@ acceptance plus liveness rather than an error.
 | `view.tearing` | — | `view-ipc` (`-t` and `--raw`) | pass |
 | `view.blur` | `window-rule-blur` (shell-resolved rule end to end) | `view-ipc` (`-t` and `--raw`, with the window still listed) | pass |
 | `view.idle_inhibit` | — | `view-ipc` (`-t` and `--raw`) | pass |
-| `view.confine_pointer` | `confine_pointer_rule.rs` (confines while focused; a client's own pointer lock still wins) | — | pass (existing) |
-| `view.anr_resolve` | `anr_dialog.rs` (`wait` leaves the window running and re-asks; `quit` closes it with the unresponsive error) | — | pass (existing) |
+| `view.confine_pointer` | `confine_pointer_rule_tests.blood` (confines while focused; a client's own pointer lock still wins) | — | pass (existing) |
+| `view.anr_resolve` | `anr_dialog_tests.blood` (`wait` leaves the window running and re-asks; `quit` closes it with the unresponsive error) | — | pass (existing) |
 | `view.decorations` | — | `view-ipc` (`-t` with `decorate: false`, and `--raw` with it absent — `null` hands the decision back; window still listed) | pass (acceptance) |
 | `view.query` | `control_socket`, `msg_cli`, `capture`, warp tests | helper in every new test | pass |
-| `background.focus` | `background.rs` (log: keyboard moves) | — | pass (existing) |
+| `background.focus` | `background_tests.blood` (log: keyboard moves) | — | pass (existing) |
 | `shell.focus` | — | `shell-session-ipc` (`view.focused` 0) | pass |
 | `screencast.rect` | — | `shell-session-ipc` (accept; same `set_shell_overlays` path as `shell.overlay`) | pass (acceptance) |
 | `shell.overview` | — | `shell-session-ipc` (accept; window still listed) | pass (acceptance) |
 | `session.save` | — | `shell-session-ipc` (round-trip via `session.query`) | pass |
 | `session.query` | — | `shell-session-ipc` (`session.restore` fields) | pass |
-| `session.lock.query` | — | `mcp_bridge` (authoritative unlocked/locked answer to a fresh connection) | pass |
-| `session.lock.state` | — | `mcp_bridge` (`session.lock.query` answer, locked false then true) | pass |
+| `session.lock.query` | `control_socket_tests.blood` (pipelined query answers `session.lock.state`) | `mcp_tests.blood` (`live_socketpair_query_and_send` exchanges `session.lock.query` for `session.lock.state`) | pass |
+| `session.lock.state` | `control_socket_tests.blood` (`session.lock.query` answer) | `mcp_tests.blood` (`session.lock.state` reply decoded over socketpair) | pass |
 | `session.lock` | `lock-builtin` (black screen + log) | `shell-session-ipc` (`session.lock` event fields) | pass |
 | `session.lock.drawn` | `lock-builtin` | `shell-session-ipc` (stale dropped + current heard, log) | pass |
 | `session.unlock` | `lock-builtin` (wrong password stays locked) | `shell-session-ipc` (stale dropped; wrong password → `session.lock.error`) | pass (valid-password unlock needs real credentials, see below) |
@@ -119,9 +124,9 @@ acceptance plus liveness rather than an error.
 | `osk.key` | — | `services-ipc` (down/up acceptance) | pass (acceptance) |
 | `network.scan` | — | `services-ipc` (`network.update` fields) | pass |
 | `network.connect` | — | `services-ipc` (unknown ssid acceptance); missing ssid usage error | pass |
-| `network.disconnect` | — | `dbus_service_ipc.rs` (mock NM wireless device: `Disconnect` called + `network.update` fields) | pass |
-| `network.radio` | — | `dbus_service_ipc.rs` (mock NM `WirelessEnabled` written + `network.update` fields) | pass |
-| `bluetooth.power` | — | `dbus_service_ipc.rs` (mock BlueZ `Powered` written with the picker open + `bluetooth.update` fields) | pass |
+| `network.disconnect` | — | `dbus_service_ipc_tests.blood` (mock NM wireless device: `Disconnect` called + `network.update` fields) | pass |
+| `network.radio` | — | `dbus_service_ipc_tests.blood` (mock NM `WirelessEnabled` written + `network.update` fields) | pass |
+| `bluetooth.power` | — | `dbus_service_ipc_tests.blood` (mock BlueZ `Powered` written with the picker open + `bluetooth.update` fields) | pass |
 | `bluetooth.scan` | — | `services-ipc` (`bluetooth.update` fields) | pass |
 | `bluetooth.device` | — | `services-ipc` (unknown action ignored, acceptance) | pass |
 | `tray.menu.click` | `tray.test.sh` | — | pass (existing) |
@@ -132,6 +137,10 @@ acceptance plus liveness rather than an error.
 | `workspace.list` | `xkcd workspace.test.sh` (`workspace.test.sh`) | — | pass (existing) |
 | `output.configure` | `control_socket` (mirror, scale, revert) | — | pass (existing) |
 | `output.hdr` | `msg_cli` (unknown output) | `config-output-ipc` (unknown output, and the headless renderer refusal). Success needs a colour-managed renderer, the drm backend and a capable head, so headless can only refuse — and the renderer is the first reason. | pass (error paths) |
+| `output.vrr` | — | — (spec in `msg/table.blood`, handler in `apply/output.blood`; no test currently sends `output.vrr` by wire name) | **not tested on socket** |
+| `output.gamma` | — | — (shares handler with `night_light` in `apply/output.blood`; no test currently sends `output.gamma` by wire name) | **not tested on socket** |
+| `night_light` | — | — (shares handler with `output.gamma` in `apply/output.blood`; no test currently sends `night_light` by wire name) | **not tested on socket** |
+| `output.power` | — | — (spec in `msg/table.blood`, handler in `apply/output.blood`; no test currently sends `output.power` by wire name) | **not tested on socket** |
 | `output.confirm` | `output-revert` (Keep holds past the deadline; shell expiry mirror in `shell.test.js`), `control_socket` | — | pass |
 | `output.revert` | `output-revert` (timer expiry with no answer restores the previous mode), `control_socket` | — | pass |
 | `output.active` | — | `config-output-ipc` (active flags; unknown refused) | pass |
@@ -151,7 +160,7 @@ acceptance plus liveness rather than an error.
 | `quit` | `control_socket`, `msg_cli` | — | pass (existing) |
 | `config.gaps` | `control_socket` (persistence only) | `config-output-ipc` (next-config fields; atomic refusal) | pass |
 | `config.border` | — | `config-output-ipc` (next-config fields; atomic refusal) | pass |
-| `config.wallpaper` | `wallpaper.rs` | `config-output-ipc` (shell parity: fields, atomic refusals, removal) | pass |
+| `config.wallpaper` | `wallpaper_tests.blood` | `config-output-ipc` (shell parity: fields, atomic refusals, removal) | pass |
 | `config.wallpaper_options` | — | `control_socket` `the_remaining_config_setters_land_and_read_back` (options object read back whole; absent clears it) | pass |
 | `config.dark_mode` | `control_socket` + `appearance.test.sh` | — | pass (existing) |
 | `config.game_mode` | — | `control_socket` (named value absolute; absent toggles) | pass |
@@ -175,7 +184,7 @@ acceptance plus liveness rather than an error.
 | `config.icon_theme` | — | `control_socket` (theme read back off the `config` event) | pass (read-back) |
 | `config.theme` | — | `control_socket` (replacement object read back whole) | pass (read-back) |
 | `config.rules` | — | `control_socket` (replacement rule set read back whole) | pass (read-back) |
-| `config.layer_rules` | `msg_cli` (empty replacement over `viewport msg -t`, success only); `layer_rules.rs` (file reload adopts policy, no socket setter) | `control_socket` (empty replacement reads back as `[]`; a set that does not compile refused whole) | pass |
+| `config.layer_rules` | `msg_cli` (empty replacement over `viewport msg -t`, success only); `layer_rules_tests.blood` (file reload adopts policy, no socket setter) | `control_socket` (empty replacement reads back as `[]`; a set that does not compile refused whole) | pass |
 | `config.decorations` | — | `control_socket` (`client` read back off the `config` event) | pass (read-back) |
 | `config.workspaces` | `msg_cli` (empty replacement over `viewport msg -t`, success only) | `control_socket` (numbered rule read back off the `config` event) | pass |
 | `config.opacity` | — | `control_socket` (multipliers read back; a negative refused whole) | pass |
@@ -185,6 +194,9 @@ acceptance plus liveness rather than an error.
 | `config.input` | `control_socket` (per-device entry read back; unnamed device refused) | — | pass (existing) |
 | `config.notifications` | `control_socket` (sound/history read back) | — | pass (existing) |
 | `config.magnify` | `control_socket` (step/ceiling read back, clamped; non-positive refused) | — | pass (existing) |
+| `config.query` | `control_socket_tests.blood` (pipelined `config.query` answered with `config` to requester; also in read-only untrusted allow-list in `gates.blood`) | `msg_cli_tests.blood` (`reply_for` maps `config.query` to `config`, spec in table) | pass |
+| `config.reload` | — | `shell_watch_tests.blood` (`config.reload` sets `auto_hdr_pending` and `needs_render`); `msg_cli_tests.blood` (table spec) | pass (in-process dispatch) |
+| `settings.apply` | `wallpaper_tests.blood` (`artery.config.settings.apply_overlay` merges a settings patch into config; does not drive the socket message) | — (`apply/config.blood` handler currently only marks `auto_hdr_pending` and `needs_render`) | pass (overlay unit test only; socket path untested) |
 | `config.save` | `control_socket` (persistence) | `config-output-ipc` (`config.saved` path, overlay contents, config untouched) | pass |
 | `extensions.query` | — | `control_socket` `the_extension_messages_round_trip_over_the_socket` (answers `extensions.list` naming the discovered probe) | pass |
 | `extensions.reload` | — | `control_socket` (named reload broadcasts `extensions.changed` with a bumped revision; a malformed id refused) | pass |
@@ -196,7 +208,7 @@ exit 2), missing fields, wrongly-typed fields, fields a message does not
 have, handler refusals (exit 1 with the `error` context), and nonexistent
 ids (silently ignored, exit 0, still listed/alive). The compositor-side
 `error` event for malformed JSON / unknown type / non-string type is
-already covered in `control_socket.rs`; it cannot be produced through
+already covered in `control_socket_tests.blood` (`pkg/artery_ipc/ipc_tests.blood` also checks parse errors); it cannot be produced through
 `viewport msg`, which refuses those before sending anything.
 
 ## Compositor → shell (events)
@@ -205,8 +217,8 @@ already covered in `control_socket.rs`; it cannot be produced through
 | --- | --- | --- | --- |
 | `view.added` | `control_socket` (watchdog), `xwayland-float` (subscribe), `view.query` | `view-ipc` (fields) | pass |
 | `view.removed` | — | `view-ipc` (after `view.close`) | pass |
-| `view.anr` | `anr_dialog.rs` (a window that does not pong is flagged; `view.query` replays the still-flagged window) | — | pass (existing) |
-| `view.anr_resolved` | `anr_dialog.rs` (a late pong takes the dialog down) | — | pass (existing) |
+| `view.anr` | `anr_dialog_tests.blood` (a window that does not pong is flagged; `view.query` replays the still-flagged window) | — | pass (existing) |
+| `view.anr_resolved` | `anr_dialog_tests.blood` (a late pong takes the dialog down) | — | pass (existing) |
 | `view.props` | `shell.test.js` only | `view-ipc` (retitle → props + query agree) | pass |
 | `view.parent` | — | `xdg_foreign_parent` (real `xdg-foreign-v2` export/import: `set_parent_of` on a mapped child → `{"type":"view.parent","id":<child>,"parent":<parent>}`) | pass |
 | `view.configured` | — | `view-ipc` (Foot 1x1 → 6x13; in-minimum silence) | pass |
@@ -229,7 +241,7 @@ already covered in `control_socket.rs`; it cannot be produced through
 | `clipboard.history` | `clipboard.test.sh` | — | pass (existing) |
 | `launcher.list` | — | `config-output-ipc` | pass |
 | `mpris.update` | `mpris.test.sh` | — | pass (existing) |
-| `power.update` | — | `dbus_service_ipc.rs` (mock UPower read after a forced refresh via `config.lid`, `power.update` fields) | pass |
+| `power.update` | — | `dbus_service_ipc_tests.blood` (mock UPower read after a forced refresh via `config.lid`, `power.update` fields) | pass |
 | `osk.wanted` | — | — (needs `zwp_text_input_v3` + touch + `auto`; headless settles `wanted: false` and would only assert the false edge) | **not tested (hardware)** |
 | `network.update` | — | `services-ipc` | pass |
 | `bluetooth.update` | — | `services-ipc` | pass |
@@ -241,13 +253,19 @@ already covered in `control_socket.rs`; it cannot be produced through
 | `gesture.begin`/`gesture.update`/`gesture.end` | — | — (need a real touchpad; `gesture.capture` only declares ownership) | **not tested (hardware)** |
 | `screencast.pick`/`screencast.pick.done` | — | — (need a portal chooser drawn by a shell; the restore suite drives the portal over D-Bus, not these socket events) | **not tested (chooser)** |
 | `screencast.active` | — | `shell-session-ipc` (replay: `active: false`) | pass |
-| `shortcuts.pick`/`shortcuts.pick.done` | — | — (need the portal + a chooser dialogue; see `global_shortcuts.rs` for the bus half) | **not tested (chooser)** |
+| `shortcuts.pick`/`shortcuts.pick.done` | — | — (need the portal + a chooser dialogue; see `global_shortcuts_tests.blood` for the bus half) | **not tested (chooser)** |
 | `shell.reload` | — | `tests/shell-reload.test.sh` (an atomic save of the watched page under `--watch-shell` emits `shell.reload` within 5s) | pass |
 | `extensions.list` | — | `control_socket` `the_extension_messages_round_trip_over_the_socket` (answer to `extensions.query`; also replayed by `view.query`) | pass |
 | `extensions.changed` | — | `control_socket` (broadcast by `extensions.reload` with the bumped revision, and by `config.extensions` disabling the probe) | pass |
 | `error` | `control_socket` (malformed, unknown, bad type) + `msg_cli` (`--raw`) | new error paths via `viewport msg` (exit 2 / exit 1 strings) | pass |
 
 ## Documentation gaps closed alongside
+
+2026-12 sync: added the seven `apps/artery/msg/table.blood` specs that were
+missing from both pages — `output.vrr`, `output.gamma`, `night_light`,
+`output.power`, `config.query`, `config.reload` and `settings.apply` — and
+replaced the stale pre-port Rust crate source and test paths with their Blood
+equivalents in `pkg/artery_ipc/` and `apps/artery/tests/`.
 
 `docs/ipc.md` was missing rows for `ai.login`, `shell.exec`,
 `status.refresh`, `view.tearing`, `view.idle_inhibit` (shell →

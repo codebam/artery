@@ -143,7 +143,6 @@ function redockOpenOverlays() {
     if (typeof closeNetworkPicker === 'function') closeNetworkPicker();
     if (typeof closeBluetoothPicker === 'function') closeBluetoothPicker();
     if (typeof closeSettings === 'function') closeSettings();
-    if (typeof hideOsk === 'function') hideOsk();
     if (typeof hideScreencastPicker === 'function' && typeof screencastPick !== 'undefined'
         && screencastPick) {
       hideScreencastPicker();
@@ -151,11 +150,6 @@ function redockOpenOverlays() {
     if (typeof hideShortcutsPicker === 'function' && typeof shortcutsPick !== 'undefined'
         && shortcutsPick) {
       hideShortcutsPicker();
-    }
-    if (typeof hideAnrDialog === 'function' && typeof anrId !== 'undefined'
-        && (anrId !== 0
-          || (typeof anrQueue !== 'undefined' && anrQueue.length > 0))) {
-      hideAnrDialog();
     }
     return;
   }
@@ -176,9 +170,7 @@ function redockOpenOverlays() {
     [networkEl, 'network'],
     [bluetoothEl, 'bluetooth'],
     [settingsEl, 'settings'],
-    [oskEl, 'osk'],
     [screencastEl, 'screencast'],
-    [anrEl, 'anr'],
   ]) {
     if (!el || el.hidden) continue;
     dockToOutput(el);
@@ -641,8 +633,6 @@ function removeWorkspace(n) {
   scrollOffsets.delete(n);
   fullscreens.delete(n);
   maximized.delete(n);
-  canvasViewports.delete(n);
-  canvasSlots = canvasSlots.filter((slot) => slot.workspace !== n);
   for (const output of outputs.values()) {
     if (output.previous === n) output.previous = null;
   }
@@ -809,7 +799,10 @@ function moveViewToOutput(id, direction) {
 
   removeLeaf(id);
   const leaf = newLeaf(id);
-  workspaceRoot(output.workspace).children.push(leaf);
+  leaf.width = COLUMN_WIDTHS[1];
+  const root = workspaceRoot(output.workspace);
+  root.dir = 'horizontal';
+  root.children.push(leaf);
 
   /* Fullscreen is recorded per workspace, and carrying a window to the next
      monitor carries it onto that monitor's workspace — so the record has to

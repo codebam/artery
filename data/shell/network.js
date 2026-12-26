@@ -132,8 +132,8 @@ function renderNetworkPicker() {
      it lands in the middle of the desk — between two monitors, on the usual
      two-monitor desk. `#network-picker` is only the docking box; the dialog
      inside it is what `.radio-dialog`'s flex centring puts in the middle of
-     that box, the same way osk.js docks the keyboard over the output being
-     typed into — see renderOsk's own comment there. */
+     that box, the same way every other picker here docks over the output it
+     belongs to. */
   dockToOutput(networkEl);
 
   const dialog = document.createElement('div');

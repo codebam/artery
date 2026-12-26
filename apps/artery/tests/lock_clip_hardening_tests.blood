@@ -1,0 +1,277 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security regression tests for clipboard non-blocking pipe writes, UTF-8 boundary
+/// truncation with `truncated` flag, JSON control-byte escaping, and lock command fallback.
+namespace artery.tests
+
+@derive(std.Json)
+struct TestClipHistEntry {
+    pub id: u64
+    pub text: str
+    pub truncated: bool
+}
+
+@derive(std.Json)
+struct TestClipHistReply {
+    pub entries: Vec<TestClipHistEntry>
+}
+
+test "clipboard history JSON escapes all control bytes and round-trips" {
+    let raw = std.bytes.Bytes.new()
+    for b in 0..32u64 {
+        raw.push_byte(b.to_u8())
+    }
+    raw.push_str("\"\\")
+    raw.push_str("é😀end")
+    let text = raw.to_str()?
+
+    let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+    lc.clip_history.push(artery.runtime_lock_clip.ClipHistoryEntry {
+        id: 7u64,
+        text: text.clone(),
+        mimes: ["text/plain;charset=utf-8"],
+        truncated: true,
+    })
+
+    let js = artery.runtime_lock_clip.format_clipboard_history(lc)
+    for i in 0..js.len() {
+        assert js.byte(i) >= 0x20u8
+    }
+    assert js.contains("\\u0000")
+    assert js.contains("\\u0001")
+    assert js.contains("\\b")
+    assert js.contains("\\f")
+    assert js.contains("\\u000b")
+    assert js.contains("\\u001f")
+    assert js.contains("\\t")
+    assert js.contains("\\n")
+    assert js.contains("\\\"")
+    assert js.contains("\\\\")
+
+    let decoded = std.json.decode<TestClipHistReply>(js)?
+    assert decoded.entries.len() == 1u64
+    assert decoded.entries[0].text == text
+    assert decoded.entries[0].truncated
+    assert decoded.entries[0].id == 7u64
+}
+
+test "internal clipboard receive writes nonblockingly and queues remainder without stalling" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let sel = vein.handlers.SelectionState.new()
+        // Larger than any default Linux pipe capacity so the first tick must leave remainder queued.
+        let total_bytes: u64 = 1_114_112u64
+        for i in 0..total_bytes {
+            lc.internal_clip_bytes.push((i % 251u64).to_u8())
+        }
+
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.pipe(mut fds) == 0i32
+        let rfd = fds[0]
+        sel.pending_receives.push(vein.handlers.PendingReceive {
+            client_id: 1u64,
+            source_id: 0u64,
+            is_internal: true,
+            is_primary: false,
+            mime: "text/plain;charset=utf-8",
+            fd: fds[1],
+        })
+
+        let t0 = artery.sys.ArterySys.monotonic_ns()
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 1000u64)
+        let dt_ms = (artery.sys.ArterySys.monotonic_ns() - t0) / 1_000_000u64
+        assert dt_ms < 500u64
+        assert lc.pending_clip_writes.len() == 1u64
+        assert lc.pending_clip_writes[0].off < total_bytes
+
+        let received: Vec<u8> = []
+        let rscratch: [u8; 16384] = [0; 16384]
+        let tick = 0u64
+        while tick < 500u64 {
+            loop {
+                let n = artery.sys.ArterySys.fd_read(rfd, mut rscratch, 16384u64)
+                if n <= 0i64 { break }
+                for k in 0..n.to_u64() {
+                    received.push(rscratch[k])
+                }
+            }
+            if lc.pending_clip_writes.is_empty() && received.len() >= total_bytes {
+                break
+            }
+            artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 1010u64 + tick * 10u64)
+            tick += 1u64
+        }
+        loop {
+            let n = artery.sys.ArterySys.fd_read(rfd, mut rscratch, 16384u64)
+            if n <= 0i64 { break }
+            for k in 0..n.to_u64() {
+                received.push(rscratch[k])
+            }
+        }
+
+        assert lc.pending_clip_writes.is_empty()
+        assert received.len() == total_bytes
+        let mismatches = 0u64
+        for i in 0..total_bytes {
+            if received[i] != lc.internal_clip_bytes[i] { mismatches += 1u64 }
+        }
+        assert mismatches == 0u64
+        let _ = artery.sys.ArterySys.fd_close(rfd)
+    }
+}
+
+test "internal clipboard queued writes expire for hostile non-reading clients and clear on forget" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let sel = vein.handlers.SelectionState.new()
+        for i in 0..1_114_112u64 {
+            lc.internal_clip_bytes.push(0x61u8)
+        }
+
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.pipe(mut fds) == 0i32
+        sel.pending_receives.push(vein.handlers.PendingReceive {
+            client_id: 1u64,
+            source_id: 0u64,
+            is_internal: true,
+            is_primary: false,
+            mime: "text/plain;charset=utf-8",
+            fd: fds[1],
+        })
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 1000u64)
+        assert lc.pending_clip_writes.len() == 1u64
+
+        // Client never reads: compositor must drop the pending write after timeout.
+        let later = 1000u64 + artery.runtime_lock_clip.CLIP_WRITE_TIMEOUT_MS + 50u64
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, later)
+        assert lc.pending_clip_writes.is_empty()
+
+        // Second pipe: forget_clipboard closes and drops pending writes.
+        let fds2: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.pipe(mut fds2) == 0i32
+        sel.pending_receives.push(vein.handlers.PendingReceive {
+            client_id: 1u64,
+            source_id: 0u64,
+            is_internal: true,
+            is_primary: false,
+            mime: "text/plain;charset=utf-8",
+            fd: fds2[1],
+        })
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, later + 100u64)
+        assert lc.pending_clip_writes.len() == 1u64
+        artery.runtime_lock_clip.forget_clipboard(mut lc, mut sel)
+        assert lc.pending_clip_writes.is_empty()
+
+        let _ = artery.sys.ArterySys.fd_close(fds[0])
+        let _ = artery.sys.ArterySys.fd_close(fds2[0])
+    }
+}
+
+test "oversized clipboard capture truncates on clean UTF-8 boundary with truncated flag" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let sel = vein.handlers.SelectionState.new()
+        let mimes: Vec<str> = ["text/plain;charset=utf-8"]
+        let pfds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.pipe(mut pfds) == 0i32
+        let pair_a = pfds[0]
+        let pair_b = pfds[1]
+        lc.active_clip_pipes.push(artery.runtime_lock_clip.ActiveClipPipe {
+            fd: pair_a,
+            buf: [],
+            mimes: mimes.clone(),
+            started_ms: 1000u64,
+            truncated: false,
+        })
+
+        let cap = artery.runtime_lock_clip.MAX_CLIP_BYTES
+        let a_count = cap - 2u64
+        let payload: Vec<u8> = []
+        for i in 0..a_count {
+            payload.push(0x61u8)
+        }
+        // 4-byte UTF-8 emoji (U+1F600) straddles the 1 MiB cap.
+        payload.push(0xf0u8)
+        payload.push(0x9fu8)
+        payload.push(0x98u8)
+        payload.push(0x80u8)
+        for i in 0..4096u64 {
+            payload.push(0x62u8)
+        }
+
+        let off = 0u64
+        let tick = 0u64
+        while off < payload.len() && !lc.active_clip_pipes.is_empty() && tick < 5000u64 {
+            while off < payload.len() {
+                let n = artery.sys.ArterySys.fd_write(pair_b, payload.view_of()[off..], payload.len() - off)
+                if n > 0i64 {
+                    off += n.to_u64()
+                } else {
+                    break
+                }
+            }
+            artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 1000u64)
+            tick += 1u64
+        }
+        let _ = artery.sys.ArterySys.fd_close(pair_b)
+        if !lc.active_clip_pipes.is_empty() {
+            artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 1000u64)
+        }
+
+        assert lc.active_clip_pipes.is_empty()
+        assert lc.clip_history.len() == 1u64
+        assert lc.clip_history[0].truncated
+        assert lc.clip_history[0].text.len() == a_count
+        assert lc.clip_history[0].text == std.text.repeat("a", a_count)
+
+        // Normal small UTF-8 capture remains untruncated and intact.
+        let pfds2: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.pipe(mut pfds2) == 0i32
+        lc.active_clip_pipes.push(artery.runtime_lock_clip.ActiveClipPipe {
+            fd: pfds2[0],
+            buf: [],
+            mimes: mimes.clone(),
+            started_ms: 2000u64,
+            truncated: false,
+        })
+        let small = "héllo 😀 world"
+        let sb = std.bytes.of_str(small)
+        assert artery.sys.ArterySys.fd_write(pfds2[1], sb.view_of(), sb.len()) == sb.len().to_i64()
+        let _ = artery.sys.ArterySys.fd_close(pfds2[1])
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 2000u64)
+        assert lc.active_clip_pipes.is_empty()
+        assert lc.clip_history.len() == 2u64
+        assert lc.clip_history[0].text == small
+        assert !lc.clip_history[0].truncated
+    }
+}
+
+test "external lock command spawn failure logs and falls back to built-in lock screen" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let state = new_test_state()
+        // Empty command fails spawn_sh immediately with EINVAL without forking.
+        state.lock_power.mode = artery.state.lock_power.LockMode.Command("")
+        state.lock_power.perform_lock_now()
+        assert state.lock_power.locked
+        assert !state.lock_power.lock_owned_by_shell
+
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let sl = vein.handlers.SessionLockState.new()
+        let ie = vein.handlers.InputExtState.new()
+        let sp = vein.desktop.Space.new()
+
+        artery.runtime_lock_clip.tick_lock_idle_and_heal(mut lc, mut state, mut sl, mut ie, sp, 1000u64)
+        assert state.lock_power.locked
+        assert state.lock_power.lock_owned_by_shell
+        assert sl.locked
+        assert sl.builtin_locked
+        assert !sl.is_external_locked()
+        assert state.lock_power.lock_broadcast_generation == state.lock_power.lock_generation
+        assert lc.spawned_lock_gen == state.lock_power.lock_generation
+
+        // Subsequent ticks of same generation do not respawn or clear built-in fallback.
+        artery.runtime_lock_clip.tick_lock_idle_and_heal(mut lc, mut state, mut sl, mut ie, sp, 1016u64)
+        assert state.lock_power.locked
+        assert state.lock_power.lock_owned_by_shell
+        assert sl.builtin_locked
+    }
+}

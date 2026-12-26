@@ -1004,9 +1004,6 @@ pub fn OutputMgmtState.handle_event(
                     break
                 }
             }
-            if matched_idx is .None && s.lease_cards.len() > 0u64 {
-                matched_idx = .Some(0u64)
-            }
             if matched_idx is .Some(ci) {
                 let card_index = s.lease_cards[ci].card_index
                 let drm_fd = s.lease_cards[ci].drm_fd
@@ -1538,11 +1535,21 @@ pub fn OutputMgmtState.handle_event(
     if r.iface_idx == vein.proto.IFACE_WP_DRM_LEASE_DEVICE_V1 {
         if r.opcode == vein.proto.REQ_WP_DRM_LEASE_DEVICE_V1_CREATE_LEASE_REQUEST {
             let card_idx: u32 = 0u32
+            let found_dev = false
             for dev in s.lease_devices {
-                if dev.obj_id == r.obj_id {
+                if dev.obj_id == r.obj_id && dev.client_id == r.client_id {
                     card_idx = dev.card_index
+                    found_dev = true
                     break
                 }
+            }
+            if !found_dev {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "lease request on unbound lease device",
+                )
+                return true
             }
             s.lease_requests.push(DrmLeaseRequestRecord {
                 obj_id: r.new_obj_id,
@@ -1571,12 +1578,26 @@ pub fn OutputMgmtState.handle_event(
     if r.iface_idx == vein.proto.IFACE_WP_DRM_LEASE_REQUEST_V1 {
         for i in 0..s.lease_requests.len() {
             if s.lease_requests[i].obj_id == r.obj_id {
+                if r.client_id != s.lease_requests[i].client_id {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                        "lease request belongs to a different client",
+                    )
+                    return true
+                }
                 if r.opcode == vein.proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR {
                     let conn_obj = r.args[0].obj_id
                     let conn_id: u32 = 0u32
                     let conn_card: u32 = s.lease_requests[i].card_index
                     let found_handle = for ch in s.lease_connectors {
                         if ch.obj_id == conn_obj {
+                            if ch.withdrawn {
+                                break false
+                            }
+                            if ch.client_id != r.client_id {
+                                break false
+                            }
                             conn_id = ch.connector_id
                             conn_card = ch.card_index
                             break true
@@ -1584,16 +1605,21 @@ pub fn OutputMgmtState.handle_event(
                     } else {
                         false
                     }
-                    if found_handle && conn_card != s.lease_requests[i].card_index {
+                    if !found_handle {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_WP_DRM_LEASE_REQUEST_V1_ERROR_WRONG_DEVICE,
+                            "connector handle is unknown, withdrawn, or owned by another client",
+                        )
+                        return true
+                    }
+                    if conn_card != s.lease_requests[i].card_index {
                         vein.wl.post_error(
                             r.obj_id,
                             vein.proto.ENUM_WP_DRM_LEASE_REQUEST_V1_ERROR_WRONG_DEVICE,
                             "connector belongs to a different drm lease device",
                         )
                         return true
-                    }
-                    if !found_handle {
-                        conn_id = conn_obj.to_u32()
                     }
                     for c in s.lease_requests[i].connectors {
                         if c == conn_id {
@@ -1607,6 +1633,12 @@ pub fn OutputMgmtState.handle_event(
                     }
                     s.lease_requests[i].connectors.push(conn_id)
                 } else if r.opcode == vein.proto.REQ_WP_DRM_LEASE_REQUEST_V1_SUBMIT {
+                    if s.session_locked {
+                        s.lease_requests.retain { lr => lr.obj_id != r.obj_id }
+                        vein.wl.post_event(r.new_obj_id, vein.proto.EV_WP_DRM_LEASE_V1_FINISHED, [], [])
+                        vein.wl.destroy_resource(r.obj_id)
+                        return true
+                    }
                     if s.lease_requests[i].connectors.len() == 0u64 {
                         vein.wl.post_error(
                             r.obj_id,

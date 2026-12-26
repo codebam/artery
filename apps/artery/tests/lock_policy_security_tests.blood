@@ -1,0 +1,148 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security regression tests for PAM NUL passwords, lock_delay overflow,
+/// external lock finish confusion, window rule clamping, and foreign-toplevel focus drop.
+namespace artery.tests
+
+test "lock_policy_security: PAM verify fails closed on NUL password without opening PAM" {
+    provide { artery.sys.ArterySys } {
+        let auth = artery.state.lock_power.PamAuthenticator.new()
+        let v = auth.verify(42, "correct-password\0suffix")
+        assert !v.ok
+        assert v.generation == 42
+        assert auth.pam_handle == 0u64
+        assert auth.open_error is .None
+    }
+}
+
+test "lock_policy_security: PAM submit_async rejects NUL password without queueing worker" {
+    provide { artery.sys.ArterySys } {
+        let auth = artery.state.lock_power.PamAuthenticator.new()
+        let res = auth.submit_async(77, "hunter2\0admin")
+        assert res.is_some()
+        if res is .Some(v) {
+            assert !v.ok
+            assert v.generation == 77
+        } else {
+            assert false
+        }
+        assert !auth.in_flight()
+    }
+}
+
+test "lock_policy_security: request_lock overflow fails closed and locks immediately" {
+    let s = artery.state.lock_power.LockPowerState.new()
+    s.lock_delay_ms = 10_000
+    s.lock_next_stays_blanked = true
+    s.request_lock(std.u64.MAX - 500)
+    assert s.locked
+    assert s.lock_delay_deadline_ms is .None
+    assert s.outputs_blanked
+
+    // Non-overflowing delay still schedules normally without locking yet.
+    let s2 = artery.state.lock_power.LockPowerState.new()
+    s2.lock_delay_ms = 5_000
+    s2.request_lock(1_000)
+    assert !s2.locked
+    assert s2.lock_delay_deadline_ms == .Some(6_000)
+}
+
+test "lock_policy_security: perform_lock_now and unlock clear stale lock surface and drawn generation" {
+    let s = artery.state.lock_power.LockPowerState.new()
+    s.external_lock_surface_id = .Some(555)
+    s.lock_drawn_generation = 3
+    s.lock_drawn_frames = 4
+    s.perform_lock_now()
+    assert s.locked
+    assert s.external_lock_surface_id is .None
+    assert s.lock_drawn_generation == 0
+    assert s.lock_drawn_frames == 0
+
+    let gen = s.lock_generation
+    s.mark_drawn(gen)
+    s.on_frame_presented()
+    assert s.lock_drawn_generation == gen
+    s.external_lock_surface_id = .Some(556)
+    s.unlock()
+    assert !s.locked
+    assert s.external_lock_surface_id is .None
+    assert s.lock_drawn_generation == 0
+    assert s.lock_drawn_frames == 0
+}
+
+test "lock_policy_security: session_lock_finished never unlocks shell-owned lock" {
+    let state = new_test_state()
+    state.lock_session_now()
+    assert state.lock_power.locked
+    assert state.lock_power.lock_owned_by_shell
+
+    artery.handlers.on_session_lock_finished(mut state)
+    assert state.lock_power.locked
+
+    artery.handlers.on_session_lock_surface_created(mut state, 888)
+    assert state.lock_power.locked
+    assert !state.lock_power.lock_owned_by_shell
+    artery.handlers.on_session_lock_finished(mut state)
+    assert !state.lock_power.locked
+}
+
+test "lock_policy_security: on_xdg_toplevel_mapped clamps rule opacity and applies rect and hdr rules" {
+    let state = new_test_state()
+    state.config.rules.push(artery.config.rules.WindowRule {
+        app_id_pattern: .Some("foot"),
+        opacity: .Some(4.5),
+        no_auto_hdr: .Some(true),
+        x: .Some(12),
+        y: .Some(34),
+        width: .Some(640),
+        height: .Some(480),
+    })
+    state.config.rules.push(artery.config.rules.WindowRule {
+        app_id_pattern: .Some("lowwin"),
+        opacity: .Some(-2.0),
+    })
+    let vid = artery.handlers.on_xdg_toplevel_mapped(mut state, 9001, "foot", "Terminal", .None)
+    if state.views.find_index(vid) is .Some(idx) {
+        assert state.views.items[idx].rule_opacity == 1.0
+        assert state.views.items[idx].rule_no_auto_hdr
+        assert state.views.items[idx].placed
+        assert state.views.items[idx].box_rect.x == 12
+        assert state.views.items[idx].box_rect.y == 34
+        assert state.views.items[idx].box_rect.width == 640
+        assert state.views.items[idx].box_rect.height == 480
+    } else {
+        assert false
+    }
+    assert state.auto_hdr_pending
+
+    let vid2 = artery.handlers.on_xdg_toplevel_mapped(mut state, 9002, "lowwin", "Low", .None)
+    if state.views.find_index(vid2) is .Some(idx2) {
+        assert state.views.items[idx2].rule_opacity == 0.0
+    } else {
+        assert false
+    }
+}
+
+test "minimize_idle_focus: foreign-toplevel minimize drops focused_view_id (lock_policy_security)" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 10, y: 10, width: 400, height: 300 }
+    let vid = add_placed_view(mut state, 9010, "term", "Focus", rect, false)
+    state.focused_view_id = vid
+    state.input.keyboard_focus = .Wayland { surface_id: 9010, view_id: vid }
+
+    artery.handlers.policy.on_foreign_toplevel_state(mut state, vid, .None, .Some(true))
+    assert state.focused_view_id == artery.state.views.NO_VIEW
+    assert state.input.keyboard_focus is .None
+    if state.views.find_index(vid) is .Some(idx) {
+        assert state.views.items[idx].minimized
+    } else {
+        assert false
+    }
+
+    // Restoring minimized=false does not resurrect focus, and non-focused minimize keeps current focus.
+    let vid2 = add_placed_view(mut state, 9011, "term", "Other", rect, false)
+    state.focused_view_id = vid2
+    artery.handlers.policy.on_foreign_toplevel_state(mut state, vid, .None, .Some(false))
+    assert state.focused_view_id == vid2
+    artery.handlers.policy.on_foreign_toplevel_state(mut state, vid, .None, .Some(true))
+    assert state.focused_view_id == vid2
+}

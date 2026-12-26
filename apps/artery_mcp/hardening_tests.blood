@@ -1,0 +1,146 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Security regression tests for artery_mcp guardrails, size caps, and lifecycle gating.
+namespace artery.mcp;
+
+test "mcp_requires_initialize_before_tools_list_and_call" {
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        let server = jsonrpc.Server.new(McpHandler { allow_write: true })
+
+        let list_before = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", "/nonexistent.sock", 50)
+        assert list_before is .Some(s) && s.contains("-32002") && !s.contains("\"result\"")
+
+        let call_before = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"artery_query\",\"arguments\":{\"target\":\"views\"}}}", "/nonexistent.sock", 50)
+        assert call_before is .Some(s) && s.contains("-32002") && s.contains("\"id\":2") && !s.contains("\"result\"")
+
+        let _ = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\"}")
+        let list_after = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}", "/nonexistent.sock", 50)
+        assert list_after is .Some(s) && s.contains("\"artery_query\"") && s.contains("\"artery_send\"")
+
+        // notifications/initialized alone also marks handler initialized.
+        let server2 = jsonrpc.Server.new(McpHandler {})
+        let _ = server2.handle_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert server2.handler().initialized
+        let list2 = handle_line(mut server2, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", "/nonexistent.sock", 50)
+        assert list2 is .Some(s) && s.contains("\"artery_query\"")
+    }
+}
+
+test "mcp_artery_send_gated_behind_allow_write" {
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        // Default parse_tool_action denies artery_send without allow_write.
+        let denied = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\",\"id\":1}}")
+        assert denied is .Err(m) && m.contains("--allow-write")
+
+        let default_list = tools_list_result()
+        assert default_list.tools.len() == 1u64
+        let write_list = tools_list_result(true)
+        assert write_list.tools.len() == 2u64
+
+        let allowed = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\",\"id\":1}}", true)
+        assert allowed is .Ok(a) && a.req_json == "{\"type\":\"view.focus\",\"id\":1}"
+
+        // Server default: tools/call artery_send rejected before socket connect.
+        let server = jsonrpc.Server.new(McpHandler {})
+        let _ = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")
+        let call_denied = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"artery_send\",\"arguments\":{\"request\":{\"type\":\"view.focus\",\"id\":1}}}}", "/tmp/artery-mcp-must-not-connect.sock", 50)
+        assert call_denied is .Some(s) && s.contains("\"isError\":true") && s.contains("--allow-write") && !s.contains("failed to connect")
+
+        // Opt-in handler exposes and forwards artery_send.
+        let write_server = jsonrpc.Server.new(McpHandler { allow_write: true })
+        let _ = write_server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")
+        let call_allowed = handle_line(mut write_server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"artery_send\",\"arguments\":{\"request\":{\"type\":\"view.focus\",\"id\":1}}}}", "/tmp/artery-mcp-must-not-connect.sock", 50)
+        assert call_allowed is .Some(s) && s.contains("failed to connect")
+    }
+}
+
+test "mcp_request_size_cap_enforced_before_parse_and_forward" {
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        // Intentionally malformed payload larger than cap: must fail on size, not JSON syntax.
+        let big = std.bytes.Bytes.new()
+        big.push_str("{\"request\":\"")
+        for _ in 0..(MAX_MCP_REQUEST_BYTES + 64u64) {
+            big.push_byte('x')
+        }
+        let big_str = big.to_str() catch {
+            std.Malformed { .. } => {
+                assert false
+                return
+            }
+        }
+
+        let action = parse_tool_action("artery_send", big_str, true)
+        assert action is .Err(m) && m.contains("exceeds maximum size") && m.contains("maximum size")
+
+        let q_action = parse_tool_action("artery_query", big_str)
+        assert q_action is .Err(m) && m.contains("exceeds maximum size")
+
+        // send_to_socket must reject oversized req_json before connecting.
+        let sent = send_to_socket("/tmp/artery-mcp-must-not-connect.sock", big_str, reply_mode_for("x"), 50)
+        assert sent is .Err(m) && m.contains("exceeds maximum size") && !m.contains("failed to connect")
+
+        // handle_line caps raw JSON-RPC payload before parsing.
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"artery_query\",\"arguments\":{\"target\":\"views\",\"pad\":\"")
+        for _ in 0..MAX_MCP_REQUEST_BYTES {
+            raw.push_byte('a')
+        }
+        raw.push_str("\"}}}")
+        let raw_str = raw.to_str() catch {
+            std.Malformed { .. } => {
+                assert false
+                return
+            }
+        }
+        let server = jsonrpc.Server.new(McpHandler {})
+        let _ = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")
+        let resp = handle_line(mut server, raw_str, "/tmp/artery-mcp-must-not-connect.sock", 50)
+        assert resp is .Some(s) && s.contains("-32600") && s.contains("exceeds maximum size")
+    }
+}
+
+test "mcp_additional_properties_false_enforced" {
+    let extra_query = parse_tool_action("artery_query", "{\"target\":\"views\",\"extra\":1}")
+    assert extra_query is .Err(m) && m.contains("additionalProperties: false")
+
+    let cross_query = parse_tool_action("artery_query", "{\"target\":\"views\",\"request\":{}}")
+    assert cross_query is .Err(m) && m.contains("additionalProperties: false")
+
+    let trailing = parse_tool_action("artery_query", "{\"target\":\"views\"} {\"x\":1}")
+    assert trailing is .Err(m) && m.contains("trailing data")
+
+    let escaped_extra = parse_tool_action("artery_query", "{\"target\":\"views\",\"\\u0065xtra\":true}")
+    assert escaped_extra is .Err(m) && m.contains("additionalProperties: false")
+
+    let extra_send = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\",\"id\":3},\"extra\":true}", true)
+    assert extra_send is .Err(m) && m.contains("additionalProperties: false")
+
+    // Inner request payload fields are unrestricted (only top-level args are additionalProperties:false).
+    let inner_ok = parse_tool_action("artery_send", "{\"request\":{\"type\":\"view.focus\",\"id\":3}}", true)
+    assert inner_ok is .Ok(a) && a.req_json.contains("\"id\":3")
+
+    assert !is_json_object_text("[1,2]")
+    assert !is_json_object_text("null")
+    assert !is_json_object_text("{\"a\":}")
+    assert is_json_object_text(" {\"a\": [1, {\"b\": 2}]} ")
+}
+
+test "mcp_non_object_arguments_returns_invalid_params" {
+    provide { artery.bridge.BridgeSys, std.sys.Clock.Live } {
+        let server = jsonrpc.Server.new(McpHandler {})
+        let _ = server.handle_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")
+
+        let non_objects: Vec<str> = ["[1,2]", "\"str\"", "42", "true", "false", "null"]
+        let req_id: i64 = 100
+        for arg in non_objects {
+            let line = "{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":\"tools/call\",\"params\":{\"name\":\"artery_query\",\"arguments\":$arg}}"
+            req_id = req_id + 1
+            let resp = handle_line(mut server, line, "/nonexistent.sock", 50)
+            assert resp is .Some(s) && s.contains("-32602") && !s.contains("\"result\"")
+        }
+
+        // Object arguments still flow through normal tool handling (isError:true result, not -32602).
+        let obj_resp = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":200,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}", "/nonexistent.sock", 50)
+        assert obj_resp is .Some(s) && s.contains("\"isError\":true") && !s.contains("-32602")
+    }
+}

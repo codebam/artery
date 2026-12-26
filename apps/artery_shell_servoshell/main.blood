@@ -34,6 +34,9 @@ pub extern service ServoshellSys {
     priv fn write_script(dir_path: std.ffi.CStr, script: [u8]) -> i32 = "artery_servoshell_write_script"
     priv fn remove_script_dir(dir_path: std.ffi.CStr) -> i32 = "artery_servoshell_remove_script_dir"
     priv fn geteuid() -> u32 = "artery_servoshell_geteuid"
+    priv fn recv_chunk(fd: i32, mut buf: [u8]) -> i32 = "artery_servoshell_recv_chunk"
+    priv fn send_all(fd: i32, timeout_ms: i32, buf: [u8]) -> i32 = "artery_servoshell_send_all"
+    priv fn peer_closed(fd: i32) -> i32 = "artery_servoshell_peer_closed"
 }
 
 /// One queued entry delivered via `GET /events`.
@@ -253,6 +256,7 @@ pub struct BridgeRequest {
     pub token: Option<str>
     pub content_length: Option<u64>
     pub keep_alive: bool
+    pub origin: Option<str> = .None
 }
 
 /// HTTP response returned by `handle_bridge_request`.
@@ -262,6 +266,60 @@ pub struct BridgeResponse {
     pub content_type: str
     pub body: str
     pub keep_alive: bool
+    pub allow_origin: str = ""
+}
+
+/// Constant-time byte comparison over a fixed loop bound (`max(a.len(), b.len())`)
+/// with no early exit on byte mismatch and length difference folded into `acc`.
+pub fn token_constant_time_eq(a: str, b: str) -> bool {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let acc: u64 = a.len() ^ b.len()
+    for i in 0..n {
+        let ab: u64 = if i < a.len() { a.byte(i).to_u64() } else { 0u64 }
+        let bb: u64 = if i < b.len() { b.byte(i).to_u64() } else { 0u64 }
+        acc = acc | (ab ^ bb)
+    }
+    acc == 0u64
+}
+
+/// Verify the `X-Viewport-Token` value using a fixed-length XOR accumulator.
+pub fn token_matches(presented: Option<str>, expected: str) -> bool {
+    match presented {
+        .Some(p) => token_constant_time_eq(p, expected),
+        .None => {
+            let _ = token_constant_time_eq("", expected)
+            false
+        }
+    }
+}
+
+/// Whether `origin` is an approved local/loopback `http(s)` origin with no path,
+/// query, fragment, credentials, or control characters (never `*` or `null`).
+pub fn is_allowed_cors_origin(origin: str) -> bool {
+    let sep = origin.find("://") catch { NotFound => return false }
+    let scheme = ascii_lower(origin[0..sep])
+    if scheme != "http" && scheme != "https" {
+        return false
+    }
+    let authority = origin[sep + 3..origin.len()]
+    if authority.is_empty() {
+        return false
+    }
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' {
+            return false
+        }
+    }
+    artery_ipc.shell_url_allowed(origin)
+}
+
+/// Origin value to echo in `Access-Control-Allow-Origin`, or `""` (header omitted).
+pub fn cors_allow_origin(origin: Option<str>) -> str {
+    match origin {
+        .Some(o) if is_allowed_cors_origin(o) => o.clone(),
+        _ => ""
+    }
 }
 
 /// Extract a query parameter value from `target` (e.g. `"/events?after=3&fresh=1"`).
@@ -276,9 +334,43 @@ pub fn query_value(query: str, name: str) -> Option<str> {
     .None
 }
 
+/// Long-poll `GET /events` decision shared by `handle_bridge_request` and the socket driver.
+/// Returns `.None` while the request must stay open: no matching items, bridge not closed,
+/// and `timed_out == false`. The HTTP connection driver passes `timed_out = false` until
+/// `POLL_TIMEOUT_MS` has elapsed so idle polls never get an immediate 204 to spin on.
+priv fn poll_events_response(mut log: EventLog, after: u64, fresh: bool, timed_out: bool, allow_origin: str = "") -> Option<BridgeResponse> {
+    let batch = log.since(after, fresh)
+    if batch.count == 0 {
+        if log.is_closed() {
+            return .Some(BridgeResponse { status: 503, content_type: "text/plain", body: "the compositor bridge is closed", keep_alive: false, allow_origin: allow_origin.clone() })
+        }
+        if batch.next != after {
+            let json = "{\"next\":${batch.next},\"items\":[]}"
+            return .Some(BridgeResponse { status: 200, content_type: "application/json", body: json, keep_alive: false, allow_origin: allow_origin.clone() })
+        }
+        if !timed_out {
+            return .None
+        }
+        return .Some(BridgeResponse { status: 204, content_type: "", body: "", keep_alive: false, allow_origin: allow_origin.clone() })
+    }
+    let json = "{\"next\":${batch.next},\"items\":[${batch.items_json}]}"
+    .Some(BridgeResponse { status: 200, content_type: "application/json", body: json, keep_alive: false, allow_origin: allow_origin.clone() })
+}
+
 /// Enforce header/body/auth/routing rules for one bridge HTTP/1.1 request.
 /// Note: token is accepted ONLY via `X-Viewport-Token` header, never query string.
 pub fn handle_bridge_request(
+    req: BridgeRequest,
+    body: str,
+    expected_token: str,
+    mut log: EventLog,
+) -> (BridgeResponse, Vec<str>) {
+    let (resp, sent) = dispatch_bridge_request(req, body, expected_token, mut log)
+    resp.allow_origin = cors_allow_origin(req.origin)
+    (resp, sent)
+}
+
+priv fn dispatch_bridge_request(
     req: BridgeRequest,
     body: str,
     expected_token: str,
@@ -297,51 +389,53 @@ pub fn handle_bridge_request(
 
     // Answer CORS preflight before token check so mistyped routes fail as 404, not CORS errors.
     if req.method == "OPTIONS" {
-        let keep = req.keep_alive && declared == 0
-        return (BridgeResponse { status: 204, content_type: "", body: "", keep_alive: keep }, sent)
+        return (BridgeResponse { status: 204, content_type: "", body: "", keep_alive: false }, sent)
     }
 
-    if req.token != .Some(expected_token.clone()) {
+    if !token_matches(req.token, expected_token) {
         return (BridgeResponse { status: 403, content_type: "text/plain", body: "forbidden", keep_alive: false }, sent)
     }
 
     if req.method == "POST" && req.path == "/send" {
         if query_value(req.query, "batch") == .Some("1") {
             let lines = body.split("\n")
-            for line in lines {
+            for raw_line in lines {
+                let line = raw_line.replace("\r", "")
                 if !line.is_empty() {
                     sent.push(line.clone())
                 }
             }
         } else {
+            if body.is_empty() || body.contains("\n") || body.contains("\r") {
+                return (BridgeResponse { status: 400, content_type: "text/plain", body: "command must be one non-empty line", keep_alive: false }, sent)
+            }
             sent.push(body.clone())
         }
-        return (BridgeResponse { status: 204, content_type: "", body: "", keep_alive: req.keep_alive }, sent)
+        return (BridgeResponse { status: 204, content_type: "", body: "", keep_alive: false }, sent)
     }
 
     if req.method == "GET" && req.path == "/events" {
         let after_str = query_value(req.query, "after") ?? "0"
         let after = std.num.parse_u64(after_str) ?? 0
         let fresh = query_value(req.query, "fresh") == .Some("1")
-        let batch = log.since(after, fresh)
-        if batch.count == 0 {
-            if log.is_closed() {
-                return (BridgeResponse { status: 503, content_type: "text/plain", body: "the compositor bridge is closed", keep_alive: false }, sent)
-            }
-            if batch.next != after {
-                let json = "{\"next\":${batch.next},\"items\":[]}"
-                return (BridgeResponse { status: 200, content_type: "application/json", body: json, keep_alive: req.keep_alive }, sent)
-            }
-            return (BridgeResponse { status: 204, content_type: "", body: "", keep_alive: req.keep_alive }, sent)
+        // Single-shot entry point evaluates with timed_out = true. The live socket driver
+        // calls poll_events_response with timed_out = false and holds the connection open
+        // until events arrive, the bridge closes (503), or POLL_TIMEOUT_MS elapses.
+        let resp = poll_events_response(mut log, after, fresh, true, cors_allow_origin(req.origin)) ?? BridgeResponse {
+            status: 503
+            content_type: "text/plain"
+            body: "the compositor bridge is closed"
+            keep_alive: false
         }
-        let json = "{\"next\":${batch.next},\"items\":[${batch.items_json}]}"
-        return (BridgeResponse { status: 200, content_type: "application/json", body: json, keep_alive: req.keep_alive }, sent)
+        return (resp, sent)
     }
 
     (BridgeResponse { status: 404, content_type: "text/plain", body: "not found", keep_alive: false }, sent)
 }
 
-/// Format an HTTP/1.1 response with CORS headers allowing `X-Viewport-Token`.
+/// Format an HTTP/1.1 response with CORS headers allowing `X-Viewport-Token`
+/// only for an approved echoed `Origin` (never wildcard). Always `Connection: close`:
+/// the server handles one request per socket and closes it after sending.
 pub fn format_http_response(resp: BridgeResponse) -> str {
     let reason = match resp.status {
         200 => "OK"
@@ -349,21 +443,24 @@ pub fn format_http_response(resp: BridgeResponse) -> str {
         400 => "Bad Request"
         403 => "Forbidden"
         404 => "Not Found"
+        408 => "Request Timeout"
         413 => "Payload Too Large"
         414 => "URI Too Long"
+        431 => "Request Header Fields Too Large"
         503 => "Service Unavailable"
         _ => "Error"
     }
-    let conn = if resp.keep_alive { "keep-alive" } else { "close" }
     let ct_header = if resp.content_type.is_empty() { "" } else { "Content-Type: ${resp.content_type}\r\n" }
+    let acao_header = if resp.allow_origin.is_empty() { "" } else { "Access-Control-Allow-Origin: ${resp.allow_origin}\r\n" }
     let out = std.bytes.Bytes.new()
     out.push_str("HTTP/1.1 ${resp.status} $reason\r\n")
-    out.push_str("Access-Control-Allow-Origin: *\r\n")
+    out.push_str(acao_header)
+    out.push_str("Vary: Origin\r\n")
     out.push_str("Access-Control-Allow-Headers: X-Viewport-Token, Content-Type\r\n")
     out.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
     out.push_str("Access-Control-Max-Age: 86400\r\n")
     out.push_str("Content-Length: ${resp.body.len()}\r\n")
-    out.push_str("Connection: $conn\r\n")
+    out.push_str("Connection: close\r\n")
     out.push_str(ct_header)
     out.push_str("\r\n")
     out.push_str(resp.body)
@@ -391,13 +488,21 @@ pub fn bridge_script(port: u16, token: str) -> str {
     let tail_b = std.bytes.Bytes.new()
     tail_b.push_str("  var after = 0;\n")
     tail_b.push_str("  var fresh = 1;\n")
+    tail_b.push_str("  var stopped = false;\n")
     tail_b.push_str("  function pump() {\n")
+    tail_b.push_str("    if (stopped) return;\n")
     tail_b.push_str("    fetch(ORIGIN + '/events?after=' + after + '&fresh=' + fresh, {\n")
     tail_b.push_str("      cache: 'no-store',\n")
     tail_b.push_str("      headers: { 'X-Viewport-Token': TOKEN },\n")
     tail_b.push_str("    })\n")
-    tail_b.push_str("      .then(function (r) { return r.status === 204 ? null : r.json(); })\n")
+    tail_b.push_str("      .then(function (r) {\n")
+    tail_b.push_str("        if (r.status === 403 || r.status === 503) { stopped = true; return null; }\n")
+    tail_b.push_str("        if (r.status === 200) return r.json();\n")
+    tail_b.push_str("        return r.status === 204 ? null : 'retry-later';\n")
+    tail_b.push_str("      })\n")
     tail_b.push_str("      .then(function (batch) {\n")
+    tail_b.push_str("        if (stopped) return;\n")
+    tail_b.push_str("        if (batch === 'retry-later') { setTimeout(pump, 250); return; }\n")
     tail_b.push_str("        if (batch) {\n")
     tail_b.push_str("          after = batch.next;\n")
     tail_b.push_str("          fresh = 0;\n")
@@ -409,7 +514,7 @@ pub fn bridge_script(port: u16, token: str) -> str {
     tail_b.push_str("        }\n")
     tail_b.push_str("        pump();\n")
     tail_b.push_str("      })\n")
-    tail_b.push_str("      .catch(function () { setTimeout(pump, 250); });\n")
+    tail_b.push_str("      .catch(function () { if (!stopped) { setTimeout(pump, 250); } });\n")
     tail_b.push_str("  }\n")
     tail_b.push_str("  pump();\n")
     let tail = tail_b.to_str() ?? ""
@@ -468,24 +573,77 @@ priv fn ascii_lower(s: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn parse_http_request(raw: str) -> Option<(BridgeRequest, str)> {
-    let hdr_end = raw.find("\r\n\r\n") catch { NotFound => return .None }
-    if hdr_end > MAX_HEADER_BYTES {
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Result of framing one HTTP request from a partial or complete byte buffer.
+/// `Bad(status)` carries the HTTP error status (`400`, `413`, `414`, or `431`).
+@derive(Eq, Show)
+pub enum HttpParse {
+    Incomplete
+    Ready(BridgeRequest, str)
+    Bad(u16)
+}
+
+priv fn find_header_end(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4 {
         return .None
     }
-    let head = raw[0..hdr_end].clone()
-    let body = raw[hdr_end + 4..].clone()
+    for i in 0..(raw.len() - 3) {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bytes_range_str(raw: [u8], start: u64, end: u64) -> Option<str> {
+    let b = std.bytes.Bytes.new()
+    for i in start..end {
+        b.push_byte(raw[i])
+    }
+    let s = b.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+/// Parse one HTTP/1.1 header block into `(request, declared_body_len)` failing closed
+/// with `414` (overlong request line), `431` (header byte/line caps), or `400`.
+priv fn parse_http_head(head: str) -> Result<(BridgeRequest, u64), u16> {
     let lines = head.split("\r\n")
     if lines.is_empty() {
-        return .None
+        return .Err(400)
     }
     let req_line = lines[0]
     if req_line.len() > MAX_REQUEST_LINE {
-        return .None
+        return .Err(414)
     }
-    let parts = artery.bridge.split_args_whitespace(req_line)
-    if parts.len() < 2 {
-        return .None
+    // Fail closed on excess header lines rather than silently dropping them.
+    if lines.len() > MAX_HEADER_LINES + 1 {
+        return .Err(431)
+    }
+    let parts = req_line.split(" ")
+    if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() {
+        return .Err(400)
+    }
+    let version = parts[2]
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .Err(400)
+    }
+    for j in 0..req_line.len() {
+        let b = req_line.byte(j)
+        if b < 32u8 || b == 127u8 {
+            return .Err(400)
+        }
     }
     let method = parts[0].clone()
     let target = parts[1]
@@ -495,50 +653,272 @@ priv fn parse_http_request(raw: str) -> Option<(BridgeRequest, str)> {
 
     let token: Option<str> = .None
     let content_length: Option<u64> = .None
+    let origin: Option<str> = .None
     let keep_alive = true
-    let count = if lines.len() - 1 > MAX_HEADER_LINES { MAX_HEADER_LINES + 1 } else { lines.len() }
-    for i in 1..count {
+    for i in 1..lines.len() {
         let ln = lines[i]
-        let cpos = ln.find(":") catch { NotFound => continue }
+        if ln.is_empty() {
+            return .Err(400)
+        }
+        let first_b = ln.byte(0)
+        if first_b == 32u8 || first_b == 9u8 {
+            return .Err(400)
+        }
+        let cpos = ln.find(":") catch { NotFound => return .Err(400) }
+        if cpos == 0 {
+            return .Err(400)
+        }
         let k = ascii_lower(ln[0..cpos].trim())
         let v = ln[cpos + 1..].trim()
         if k == "x-viewport-token" {
             token = .Some(v.clone())
         } else if k == "content-length" {
-            let n = std.num.parse_u64(v) ?? (MAX_BODY + 1)
+            if content_length.is_some() || !is_ascii_digits(v) {
+                return .Err(400)
+            }
+            let n = std.num.parse_u64(v) catch { _ => return .Err(400) }
             content_length = .Some(n)
+        } else if k == "origin" {
+            origin = .Some(v.clone())
+        } else if k == "transfer-encoding" {
+            return .Err(400)
         } else if k == "connection" {
             keep_alive = ascii_lower(v) != "close"
         }
     }
-    .Some((BridgeRequest { method, path, query, token, content_length, keep_alive }, body))
+    .Ok((BridgeRequest { method, path, query, token, content_length, keep_alive, origin }, content_length ?? 0))
 }
 
-priv fn serve_http_conn(
-    move conn_fd: std.os.Fd,
-    token: str,
-    mut log: EventLog,
+/// Complete-request parser returning `.Err(status)` on header limits (`431`/`414`),
+/// malformed input (`400`), or incomplete/mismatched body (`400`).
+priv fn parse_http_request(raw: str) -> Result<(BridgeRequest, str), u16> {
+    let hdr_end = raw.find("\r\n\r\n") catch { NotFound => return .Err(if raw.len() > MAX_HEADER_BYTES { 431 } else { 400 }) }
+    if hdr_end > MAX_HEADER_BYTES {
+        return .Err(431)
+    }
+    let head = raw[0..hdr_end].clone()
+    let (req, declared) = parse_http_head(head)?
+    let body = raw[hdr_end + 4..].clone()
+    if declared <= MAX_BODY && body.len() != declared {
+        return .Err(400)
+    }
+    .Ok((req, body))
+}
+
+/// Frame one HTTP request from raw socket bytes. `.Incomplete` means more header or body
+/// bytes are still expected; `.Ready` is only returned once `body.len() == content_length`
+/// for any declared length within `MAX_BODY` (slicing exactly `content_length` bytes).
+/// Oversized `Content-Length` returns `.Ready` immediately so the handler answers 413
+/// instead of buffering an oversized body. Byte slicing avoids UTF-8 boundary traps.
+pub fn parse_http_bytes(raw: [u8]) -> HttpParse {
+    let hdr_pos = find_header_end(raw)
+    let .Some(hdr_end) = hdr_pos else {
+        if raw.len() > MAX_HEADER_BYTES { return .Bad(431) }
+        return .Incomplete
+    }
+    if hdr_end > MAX_HEADER_BYTES {
+        return .Bad(431)
+    }
+    let .Some(head) = bytes_range_str(raw, 0, hdr_end) else { return .Bad(400) }
+    let (req, declared) = match parse_http_head(head) {
+        .Ok(pair) => pair
+        .Err(code) => return .Bad(code)
+    }
+    if declared > MAX_BODY {
+        return .Ready(req, "")
+    }
+    let body_start = hdr_end + 4
+    if raw.len() < body_start + declared {
+        return .Incomplete
+    }
+    let .Some(body) = bytes_range_str(raw, body_start, body_start + declared) else { return .Bad(400) }
+    if content_length_matches_body(req, body) {
+        return .Ready(req, body)
+    }
+    .Bad(400)
+}
+
+priv fn content_length_matches_body(req: BridgeRequest, body: str) -> bool {
+    match req.content_length {
+        .Some(n) => n > MAX_BODY || body.len() == n
+        .None => true
+    }
+}
+
+pub const HTTP_READING: u8 = 0
+pub const HTTP_LONG_POLL: u8 = 1
+
+/// One accepted loopback connection driven non-blockingly on each main-loop tick.
+/// Header/body reads are bounded by `read_deadline_ms` (`SOCKET_TIMEOUT_MS`) and idle
+/// `GET /events` requests are held in `HTTP_LONG_POLL` until events arrive, `log` closes
+/// (503), peer disconnects, or `poll_deadline_ms` (`POLL_TIMEOUT_MS`) elapses.
+pub struct HttpConn {
+    pub fd: i32
+    pub buf: std.bytes.Bytes
+    pub state: u8
+    pub after: u64
+    pub fresh: bool
+    pub read_deadline_ms: u64
+    pub poll_deadline_ms: u64
+    pub allow_origin: str = ""
+}
+
+pub fn HttpConn.new(fd: i32, now_ms: u64) -> HttpConn {
+    HttpConn {
+        fd
+        buf: std.bytes.Bytes.new()
+        state: HTTP_READING
+        after: 0
+        fresh: false
+        read_deadline_ms: now_ms + SOCKET_TIMEOUT_MS
+        poll_deadline_ms: 0
+        allow_origin: ""
+    }
+}
+
+priv fn text_response(status: u16, msg: str, allow_origin: str = "") -> BridgeResponse {
+    BridgeResponse { status, content_type: "text/plain", body: msg.clone(), keep_alive: false, allow_origin: allow_origin.clone() }
+}
+
+/// Write one `Connection: close` response (best-effort, bounded by `SOCKET_TIMEOUT_MS`),
+/// queue any outbound compositor messages, and close the client socket.
+priv fn finish_http_conn(
+    fd: i32,
+    resp: BridgeResponse,
+    sent: Vec<str>,
     mut outbound: artery.bridge.Outbound,
-) needs { std.sys.Net } {
-    defer std.sys.Net.close_quiet(move conn_fd)
-    let buf = std.bytes.Bytes.new()
-    let got = std.sys.Net.recv_upto(conn_fd, mut buf, MAX_HEADER_BYTES + MAX_BODY) catch { _ => return }
-    if got == 0 {
-        return
-    }
-    let raw = buf.to_str() catch { std.Malformed { .. } => return }
-    let (resp, sent) = match parse_http_request(raw) {
-        .Some((req, body)) => handle_bridge_request(req, body, token, mut log)
-        .None => {
-            let empty_sent: Vec<str> = []
-            (BridgeResponse { status: 400, content_type: "text/plain", body: "bad request", keep_alive: false }, empty_sent)
-        }
-    }
+) needs { ServoshellSys, artery.bridge.BridgeSys } {
     for i in 0..sent.len() {
         let _ = outbound.send(sent[i])
     }
-    let wire = format_http_response(resp)
-    let _ = try std.sys.Net.send(conn_fd, std.bytes.of_str(wire).view_of())
+    let wire = std.bytes.of_str(format_http_response(resp))
+    let _ = ServoshellSys.send_all(fd, SOCKET_TIMEOUT_MS.to_i32(), wire.view_of())
+    artery.bridge.close_fd(fd)
+}
+
+priv fn http_parse_error_message(code: u16) -> str {
+    if code == 414 { "URI too long" } else if code == 431 { "request header fields too large" } else if code == 413 { "request too large" } else { "bad request" }
+}
+
+/// Advance one non-blocking HTTP connection by one tick. Returns `(.Some(conn), activity)`
+/// if the socket stays open, or `(.None, activity)` once it has been responded to and closed
+/// (or closed silently because the peer disconnected).
+pub fn process_http_conn(
+    move c: HttpConn,
+    token: str,
+    now_ms: u64,
+    mut log: EventLog,
+    mut outbound: artery.bridge.Outbound,
+) -> (Option<HttpConn>, bool) needs { ServoshellSys, artery.bridge.BridgeSys } {
+    let conn = move c
+
+    if conn.state == HTTP_LONG_POLL {
+        if ServoshellSys.peer_closed(conn.fd) != 0 {
+            artery.bridge.close_fd(conn.fd)
+            return (.None, false)
+        }
+        let timed_out = now_ms >= conn.poll_deadline_ms
+        match poll_events_response(mut log, conn.after, conn.fresh, timed_out, conn.allow_origin) {
+            .Some(resp) => {
+                let no_sent: Vec<str> = []
+                finish_http_conn(conn.fd, resp, no_sent, mut outbound)
+                return (.None, true)
+            }
+            .None => return (.Some(conn), false)
+        }
+    }
+
+    let tmp: Vec<u8> = Vec.filled(16384u64, 0u8)
+    let mut_activity = false
+    let mut_eof = false
+    let mut_err = false
+    let rounds: u64 = 0
+    while rounds < 16 {
+        rounds = rounds + 1
+        let n = ServoshellSys.recv_chunk(conn.fd, mut tmp)
+        if n > 0 {
+            let count = n.to_u64()
+            for i in 0..count {
+                conn.buf.push_byte(tmp[i])
+            }
+            mut_activity = true
+        } else if n == 0 {
+            mut_eof = true
+            break
+        } else {
+            if n < -2 { mut_err = true }
+            break
+        }
+    }
+
+    if mut_err {
+        artery.bridge.close_fd(conn.fd)
+        return (.None, true)
+    }
+
+    match parse_http_bytes(conn.buf.view_of()) {
+        .Ready(req, body) => {
+            let acao = cors_allow_origin(req.origin)
+            if !content_length_matches_body(req, body) {
+                finish_http_conn(conn.fd, text_response(400, "body length mismatch", acao), [], mut outbound)
+                return (.None, true)
+            }
+            if req.method == "GET" && req.path == "/events" && token_matches(req.token, token) {
+                let after_str = query_value(req.query, "after") ?? "0"
+                let after = std.num.parse_u64(after_str) ?? 0
+                let fresh = query_value(req.query, "fresh") == .Some("1")
+                match poll_events_response(mut log, after, fresh, false, acao) {
+                    .Some(resp) => {
+                        let no_sent: Vec<str> = []
+                        finish_http_conn(conn.fd, resp, no_sent, mut outbound)
+                        return (.None, true)
+                    }
+                    .None => {
+                        if mut_eof {
+                            artery.bridge.close_fd(conn.fd)
+                            return (.None, true)
+                        }
+                        conn.state = HTTP_LONG_POLL
+                        conn.after = after
+                        conn.fresh = fresh
+                        conn.poll_deadline_ms = now_ms + POLL_TIMEOUT_MS
+                        conn.allow_origin = acao
+                        conn.buf.clear()
+                        return (.Some(conn), true)
+                    }
+                }
+            }
+            let (resp, sent) = handle_bridge_request(req, body, token, mut log)
+            finish_http_conn(conn.fd, resp, sent, mut outbound)
+            return (.None, true)
+        }
+        .Bad(code) => {
+            finish_http_conn(conn.fd, text_response(code, http_parse_error_message(code)), [], mut outbound)
+            return (.None, true)
+        }
+        .Incomplete => {
+            if conn.buf.len() > MAX_HEADER_BYTES + MAX_BODY {
+                finish_http_conn(conn.fd, text_response(413, "request too large"), [], mut outbound)
+                return (.None, true)
+            }
+            if mut_eof {
+                artery.bridge.close_fd(conn.fd)
+                return (.None, mut_activity)
+            }
+            if now_ms >= conn.read_deadline_ms {
+                finish_http_conn(conn.fd, text_response(408, "request timeout"), [], mut outbound)
+                return (.None, true)
+            }
+            return (.Some(conn), mut_activity)
+        }
+    }
+}
+
+/// Close all remaining open HTTP sockets without writing (used on fatal early exit).
+pub fn close_http_conns(conns: Vec<HttpConn>) needs { artery.bridge.BridgeSys } {
+    for c in conns {
+        artery.bridge.close_fd(c.fd)
+    }
 }
 
 /// Entry point for the out-of-process servoshell backend.
@@ -622,6 +1002,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pro
 
         let log = EventLog.new()
         let conns = ConnectionLimit.new()
+        let http_conns: Vec<HttpConn> = []
         let reader = artery.bridge.LineReader.new()
         let outbound = artery.bridge.Outbound.new()
         let _ = artery.bridge.send_startup_queries(ipc_fd, mut outbound)
@@ -649,7 +1030,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pro
                 }
             }
 
-            // Accept pending loopback HTTP bridge requests (bounded by MAX_CONNECTIONS).
+            // Accept loopback HTTP connections and advance them non-blockingly (bounded by MAX_CONNECTIONS).
+            let now_ms = std.sys.Clock.now() / 1000000u64
             loop {
                 if !conns.try_acquire() {
                     break
@@ -660,10 +1042,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pro
                         break
                     }
                 }
-                had_activity = true
-                serve_http_conn(move accepted, token, mut log, mut outbound)
-                conns.release()
+                std.sys.Net.set_nonblocking(accepted, true) catch {
+                    _ => {
+                        std.sys.Net.close_quiet(move accepted)
+                        conns.release()
+                        continue
+                    }
+                }
+                let raw_fd = std.os.into_raw(accepted)
+                http_conns.push(HttpConn.new(raw_fd, now_ms))
             }
+            let next_http: Vec<HttpConn> = []
+            for c in move http_conns {
+                let (kept, active) = process_http_conn(move c, token, now_ms, mut log, mut outbound)
+                if active { had_activity = true }
+                if kept is .Some(c_next) {
+                    next_http.push(move c_next)
+                } else {
+                    conns.release()
+                }
+            }
+            http_conns = move next_http
 
             if !artery.bridge.flush_outbound(ipc_fd, mut outbound) {
                 running = false
@@ -680,6 +1079,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pro
                 if child_failed(ok, asked) {
                     std.sys.Stdio.eprintln("artery_shell_servoshell: child exited unexpectedly ($exit_info)")
                     log.close()
+                    close_http_conns(http_conns)
                     let _ = artery.bridge.PrivateDir.cleanup(move dir)
                     std.sys.Net.close_quiet(move listener)
                     artery.bridge.close_fd(ipc_fd)
@@ -695,10 +1095,164 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pro
         }
 
         log.close()
+        // Wake pending long-polls with 503 on shutdown instead of leaving clients to time out.
+        let no_sent: Vec<str> = []
+        for c in http_conns {
+            if c.state == HTTP_LONG_POLL {
+                finish_http_conn(c.fd, text_response(503, "the compositor bridge is closed"), no_sent, mut outbound)
+            } else {
+                artery.bridge.close_fd(c.fd)
+            }
+        }
         let _ = ServoshellSys.stop_child(pid.value, TERM_GRACE_MS.to_i32())
         let _ = artery.bridge.PrivateDir.cleanup(move dir)
         std.sys.Net.close_quiet(move listener)
         artery.bridge.close_fd(ipc_fd)
         0
+    }
+}
+
+test "POST /send rejects empty bodies and CR/LF NDJSON injection" {
+    let log = EventLog.new()
+    let req = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: ""
+        token: .Some("secret")
+        content_length: .Some(10)
+        keep_alive: true
+    }
+
+    let (r_empty, s_empty) = handle_bridge_request(req, "", "secret", mut log)
+    assert r_empty.status == 400
+    assert s_empty.is_empty()
+
+    let (r_lf, s_lf) = handle_bridge_request(req, "{\"a\":1}\n{\"cmd\":\"evil\"}", "secret", mut log)
+    assert r_lf.status == 400
+    assert !r_lf.keep_alive
+    assert s_lf.is_empty()
+
+    let (r_cr, s_cr) = handle_bridge_request(req, "{\"a\":1}\r\n{\"cmd\":\"evil\"}", "secret", mut log)
+    assert r_cr.status == 400
+    assert s_cr.is_empty()
+
+    let (r_bare_cr, s_bare_cr) = handle_bridge_request(req, "{\"a\":\"x\ry\"}", "secret", mut log)
+    assert r_bare_cr.status == 400
+    assert s_bare_cr.is_empty()
+
+    let (r_ok, s_ok) = handle_bridge_request(req, "{\"a\":1}", "secret", mut log)
+    assert r_ok.status == 204
+    assert s_ok.len() == 1
+    assert s_ok[0] == "{\"a\":1}"
+}
+
+test "POST /send batch=1 strips CR and skips empty lines" {
+    let log = EventLog.new()
+    let req = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: "batch=1"
+        token: .Some("secret")
+        content_length: .Some(20)
+        keep_alive: true
+    }
+
+    let (resp, sent) = handle_bridge_request(req, "\r\n{\"a\":1}\r\n\n{\"b\":\"x\ry\"}\r\r\n\n", "secret", mut log)
+    assert resp.status == 204
+    assert sent.len() == 2
+    assert sent[0] == "{\"a\":1}"
+    assert sent[1] == "{\"b\":\"xy\"}"
+    assert !sent[0].contains("\r")
+    assert !sent[1].contains("\r")
+
+    let (r_blank, s_blank) = handle_bridge_request(req, "\r\n\n\r\n", "secret", mut log)
+    assert r_blank.status == 204
+    assert s_blank.is_empty()
+}
+
+test "parse_http_request accepts HTTP/1.0 and HTTP/1.1 request lines" {
+    match parse_http_request("POST /send?batch=1 HTTP/1.1\r\nX-Viewport-Token: tok\r\nContent-Length: 7\r\n\r\n{\"a\":1}") {
+        .Ok((req, body)) => {
+            assert req.method == "POST"
+            assert req.path == "/send"
+            assert req.query == "batch=1"
+            assert req.content_length == .Some(7u64)
+            assert req.token == .Some("tok")
+            assert body == "{\"a\":1}"
+        }
+        .Err(_) => assert false
+    }
+    match parse_http_request("GET /events HTTP/1.0\r\nConnection: keep-alive\r\n\r\n") {
+        .Ok((req, _)) => {
+            assert req.method == "GET"
+            assert req.content_length.is_none()
+            assert req.keep_alive
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "parse_http_request rejects malformed request lines and versions" {
+    let bad_lines: Vec<str> = [
+        "GET /events",
+        "GET /events HTTP/0.9",
+        "GET /events HTTP/1.2",
+        "GET /events HTTP/2.0",
+        "GET /events http/1.1",
+        "GET /events HTTPS/1.1",
+        "GET /events HTTP/1.1 extra",
+        "GET /events HTTP/1.1 ",
+        " GET /events HTTP/1.1",
+        "GET  /events HTTP/1.1",
+        "GET\t/events\tHTTP/1.1",
+        "GET /events\tHTTP/1.1",
+        "GET /ev\nents HTTP/1.1",
+        "GET /ev\rX HTTP/1.1",
+        " /events HTTP/1.1",
+        "GET  HTTP/1.1",
+    ]
+    for ln in bad_lines {
+        let raw = "$ln\r\nHost: 127.0.0.1\r\n\r\n"
+        assert parse_http_request(raw) is .Err(400)
+        assert parse_http_bytes(std.bytes.of_str(raw).view_of()) == .Bad(400)
+    }
+}
+
+test "parse_http_request rejects duplicate Content-Length and Transfer-Encoding" {
+    let dup_cl: Vec<str> = [
+        "POST /send HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        "POST /send HTTP/1.1\r\nContent-Length: 2\r\ncontent-length: 10\r\n\r\n{}",
+        "POST /send HTTP/1.1\r\nContent-Length: 10\r\nCONTENT-LENGTH: 2\r\n\r\n{}",
+        "POST /send HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+    ]
+    for raw in dup_cl {
+        assert parse_http_request(raw) is .Err(400)
+        assert parse_http_bytes(std.bytes.of_str(raw).view_of()) == .Bad(400)
+    }
+
+    let te_reqs: Vec<str> = [
+        "POST /send HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n",
+        "POST /send HTTP/1.1\r\ntransfer-encoding: identity\r\n\r\n",
+        "POST /send HTTP/1.1\r\nTRANSFER-ENCODING: gzip, chunked\r\nContent-Length: 5\r\n\r\nabcde",
+        "POST /send HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+    ]
+    for raw in te_reqs {
+        assert parse_http_request(raw) is .Err(400)
+        assert parse_http_bytes(std.bytes.of_str(raw).view_of()) == .Bad(400)
+    }
+
+    let bad_cl: Vec<str> = [
+        "POST /send HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length: +5\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length:\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length: 5x\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length: 18446744073709551616\r\n\r\n",
+        "POST /send HTTP/1.1\r\nBrokenHeaderLine\r\n\r\n",
+        "POST /send HTTP/1.1\r\nContent-Length: 5\r\n folded\r\n\r\n",
+    ]
+    for raw in bad_cl {
+        assert parse_http_request(raw) is .Err(400)
+        assert parse_http_bytes(std.bytes.of_str(raw).view_of()) == .Bad(400)
     }
 }

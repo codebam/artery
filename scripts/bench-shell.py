@@ -67,9 +67,10 @@ LOAD = [
 ]
 
 # The marker the compositor writes in front of the gap fields, and the only
-# thing a consumer has to know to find them. `ViewportState::report_shell_rate`
-# is what writes it; what follows is plain `key=value` pairs, and a key that is
-# absent is a statistic the window could not report rather than a zero.
+# thing a consumer has to know to find them. Emitted by the compositor in
+# `apps/artery/state/shell_lifecycle.blood:164`; what follows is plain
+# `key=value` pairs, and a key that is absent is a statistic the window could
+# not report rather than a zero.
 PACING_MARKER = "shell-pacing:"
 
 

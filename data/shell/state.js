@@ -158,7 +158,7 @@ const workspaceCatalog = new Map(); // number -> display name
  * `ensureWorkspace` because a freshly created workspace reads its
  * `default_name` and `on_created_empty` from here. The rest of the fields are
  * the layout policy the other callers read. */
-const workspaceRules = new Map(); // number -> { output, layout, tiling_mode, gaps, ... }
+const workspaceRules = new Map(); // number -> { output, layout, gaps, ... }
 
 function validWorkspaceId(value) {
   return Number.isInteger(value) && value >= 1 && value <= MAX_WORKSPACE_ID;
@@ -287,7 +287,10 @@ let logoHeld = false;
 const views = new Map();
 // id -> { el, viewport, title, app_id, tag, box, naturalWidth, naturalHeight,
 //         floating, special, specialOutput, specialHidden, overview }
-const workspaces = new Map(); // number -> tiling tree root
+const workspaces = new Map(); // number -> scrolling strip root (horizontal split of columns)
+/* Bumped whenever the tree changes shape. A column drag captures the value it
+ * started with and stops if it no longer matches. */
+let treeGeneration = 0;
 
 /* Which monitor each workspace was last shown on. Nothing in the shell needs
  * it — a workspace goes wherever it is asked for — but `ext-workspace-v1` puts
@@ -299,10 +302,13 @@ const workspaceHomes = new Map(); // number -> output name
 /* Changes made by layout commands. Runtime entries are separate from
  * `workspaceRules` so a config reload changes defaults without erasing choices
  * made in this session; both are resolved by workspace at use sites. */
-const workspaceRuntime = new Map(); // number -> { layout, tiling_mode }
+const workspaceRuntime = new Map(); // number -> { layout }
 let renderingWorkspace = null;
+/* Window ids the current render actually put on screen. Anything not in this
+ * set is reported to the compositor as invisible. */
+let renderedIds = new Set();
 
-/* Floating windows sit outside the tiling tree entirely: they keep their own
+/* Floating windows sit outside the column strip entirely: they keep their own
  * position and size and overlap whatever is tiled underneath. Dialogs land here
  * automatically because tiling them squeezes the window they belong to, and the
  * dialog itself usually cannot be resized to fill the slot it was given.
@@ -334,17 +340,13 @@ function* specialEntries() {
 }
 
 let focusedId = null;
-let selectedContainer = null;
 const selectedIds = new Set();
 
 function clearSelection() {
-  selectedContainer = null;
   selectedIds.clear();
 }
 
 let activeOutput = null;
-/* Direction the next new window splits in, like sway's splith/splitv. */
-let pendingSplit = 'horizontal';
 /* Fullscreen is per workspace, not per session: a workspace lives on one
  * monitor at a time, so two monitors can each have something fullscreen and
  * neither cancels the other. A single global here meant fullscreening on the
@@ -454,20 +456,12 @@ let calendarMonth = null;
 let calendarAnchor = null;
 let calendarDrawnDay = '';
 let currentMode = 'default';
-/* The layout models the shell implements. Set by the compositor from the
- * config file, and switched at runtime with `shell layout.model`.
- *
- *   tiling     i3-style splits — tiling.js
- *   scrolling  niri's endless strip of columns — scrolling.js
- *   solar      one window in the middle, the rest in orbit — solar.js
- *   matrix     the focused window large, the focus history halving away
- *              beside it — matrix.js
- *   canvas     an unbounded plane per workspace, panned and zoomed —
- *              canvas.js
- *
+/* The built-in layout model: niri's endless strip of columns (scrolling.js).
+ * Set by the compositor from the config file, and switchable per workspace at
+ * runtime with `shell layout.model` (or to a registered layout extension).
  * Extensions append themselves through registerLayout(), after their explicit
  * scripts have loaded and before the compositor replays any windows. */
-const BUILTIN_LAYOUT_MODES = ['tiling', 'scrolling', 'solar', 'matrix', 'canvas'];
+const BUILTIN_LAYOUT_MODES = ['scrolling'];
 const LAYOUT_MODES = [...BUILTIN_LAYOUT_MODES];
 const layoutRegistry = new Map();
 const layoutSources = new Map();
@@ -653,12 +647,7 @@ function registerNotification(name, descriptor) {
   commitExtensionRegistration('notification', name, descriptor, notificationRegistry, notificationLoadGeneration);
 }
 
-let layoutMode = 'tiling';
-/* How the tiling tree arranges itself: 'manual' is the splits you make, and
- * 'master-stack', 'spiral', 'bsp' and 'grid' derive the shape from which
- * windows are open. Only meaningful while layoutMode is 'tiling' — the
- * scrolling strip is its own model. See dynamic.js. */
-let tilingMode = 'manual';
+let layoutMode = 'scrolling';
 
 /* The animation a switch to this workspace runs, when its rule names one.
    Hyprland's per-workspace `animation`: the named style wins over the motion
@@ -689,12 +678,9 @@ function workspaceRule(n) {
 }
 
 function layoutModeOf(n = renderingWorkspace ?? activeWorkspace()) {
-  return workspaceRuntime.get(n)?.layout ?? workspaceRule(n).layout ?? layoutMode;
-}
-
-function tilingModeOf(n = renderingWorkspace ?? activeWorkspace()) {
-  return workspaceRuntime.get(n)?.tiling_mode
-    ?? workspaceRule(n).tiling_mode ?? tilingMode;
+  const mode = workspaceRuntime.get(n)?.layout
+    ?? workspaceRule(n).layout ?? layoutMode;
+  return mode === 'tiling' ? 'scrolling' : mode;
 }
 
 function setWorkspaceRuntime(n, key, value) {
@@ -793,8 +779,8 @@ const overlays = new Map();
    is on screen only while Mod4 is held — and Mod4 is the modifier every window
    gesture is on, so a bar that took the pointer took every Mod4+click and
    Mod4+drag in the strip it floats over. A window dragged up under it could
-   not be focused, moved or resized again, and the click panned the canvas
-   instead, because the compositor read it as a click on the desktop. Nothing
+   not be focused, moved or resized again, because the compositor read it
+   as a click on the desktop. Nothing
    is lost by declining: while the bar is visible Mod4 is down, and the
    compositor keeps those clicks for the gesture rather than forwarding them
    here.
@@ -907,7 +893,6 @@ function dropOverlaysForOutput(name) {
   if (changed) sendOverlays();
 }
 const screencastEl = document.getElementById('screencast');
-const anrEl = document.getElementById('anr');
 const trayMenuEl = document.getElementById('tray-menu');
 const clipboardEl = document.getElementById('clipboard');
 const launcherEl = document.getElementById('launcher');
@@ -917,7 +902,6 @@ const networkEl = document.getElementById('network-picker');
 const bluetoothEl = document.getElementById('bluetooth-picker');
 const calendarEl = document.getElementById('calendar');
 const settingsEl = document.getElementById('settings');
-const oskEl = document.getElementById('osk');
 const lockEl = document.getElementById('lock');
 const desktopTemplate = document.getElementById('desktop-template');
 const windowTemplate = document.getElementById('window-template');
