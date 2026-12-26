@@ -1,0 +1,288 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Consolidated portal GlobalShortcuts session/consent, chord parser, and key-match tests
+/// (consolidating t_7709c7c7 and t_074318ac; complements global_shortcuts_tests.blood).
+namespace artery.tests
+
+priv fn portal_req(id: str, trigger: str) -> artery.services.RequestedShortcut {
+    artery.services.RequestedShortcut { id: id.clone(), description: "Test shortcut", trigger: trigger.clone() }
+}
+
+priv fn portal_granted(id: str, chord: str) -> artery.services.GrantedShortcut {
+    artery.services.GrantedShortcut { id: id.clone(), description: "Test shortcut", chord: chord.clone(), has_command_mod: true }
+}
+
+test "portal shortcuts create_session enforces session cap and empty path refusal" {
+    let gs = artery.services.GlobalShortcutsState.new(true)
+    assert gs.create_session("", "org.example.app", ":1.10") is .Err(_)
+    assert gs.sessions.is_empty()
+
+    for i in 0..artery.services.MAX_SHORTCUT_SESSIONS {
+        let p = std.text.join(["/portal/sess/", std.text.show(i)], "")
+        assert gs.create_session(p, "org.example.app", ":1.10") is .Ok(())
+    }
+    assert gs.sessions.len() == artery.services.MAX_SHORTCUT_SESSIONS
+    assert gs.create_session("/portal/sess/overflow", "org.example.app", ":1.10") is .Err(_)
+    assert !gs.sessions.contains_str("/portal/sess/overflow")
+
+    // Re-creating an existing session path is allowed at the cap, but rejects empty path still.
+    assert gs.create_session("/portal/sess/0", "org.example.app", ":1.10") is .Ok(())
+    assert gs.create_session("", "org.example.app", ":1.10") is .Err(_)
+    assert gs.sessions.len() == artery.services.MAX_SHORTCUT_SESSIONS
+}
+
+test "portal shortcuts create_session overwrite clears stale held and consent state cleanly" {
+    let gs = artery.services.GlobalShortcutsState.new(true)
+    assert gs.create_session("/portal/sess/a", "org.example.a", ":1.1") is .Ok(())
+    assert gs.create_session("/portal/sess/b", "org.example.b", ":1.2") is .Ok(())
+    let reqs_a: Vec<artery.services.RequestedShortcut> = [portal_req("ptt", "CTRL+a")]
+    let reqs_b: Vec<artery.services.RequestedShortcut> = [portal_req("ptt", "CTRL+b")]
+    assert gs.bind_shortcuts("/portal/req/a1", "/portal/sess/a", ":1.1", reqs_a.view_of()) is .Ok(.Some(_))
+    let appr_a: Vec<artery.services.GrantedShortcut> = [portal_granted("ptt", "CTRL+a")]
+    assert gs.resolve_consent("/portal/req/a1", appr_a.view_of()) is .Ok(_)
+    assert gs.bind_shortcuts("/portal/req/b1", "/portal/sess/b", ":1.2", reqs_b.view_of()) is .Ok(.Some(_))
+    let appr_b: Vec<artery.services.GrantedShortcut> = [portal_granted("ptt", "CTRL+b")]
+    assert gs.resolve_consent("/portal/req/b1", appr_b.view_of()) is .Ok(_)
+
+    assert gs.match_key_event(artery.services.SC_MOD_CTRL, 0x61u32, true, 10u64).len() == 1u64
+    assert gs.match_key_event(artery.services.SC_MOD_CTRL, 0x62u32, true, 11u64).len() == 1u64
+    assert gs.held.len() == 2u64
+
+    // Leave a fresh pending consent on session A (different chord than remembered grant), then overwrite session A.
+    let reqs_a2: Vec<artery.services.RequestedShortcut> = [portal_req("ptt", "CTRL+ALT+a")]
+    assert gs.bind_shortcuts("/portal/req/a2", "/portal/sess/a", ":1.1", reqs_a2.view_of()) is .Ok(.Some(_))
+    assert gs.pending_consents.len() == 1u64
+    assert gs.create_session("/portal/sess/a", "org.example.a", ":1.1") is .Ok(())
+    assert gs.pending_consents.is_empty()
+    // Only session B's held shortcut survives; session A's stale held entry was released.
+    assert gs.held.len() == 1u64 && gs.held[0].session_path == "/portal/sess/b"
+    assert gs.list_shortcuts("/portal/sess/a", ":1.1") is .Ok(l) && l.is_empty()
+
+    // The queued Deactivated for session A's dropped held shortcut drains once and is not repeated on release.
+    let drained = gs.match_key_event(0u32, 0x78u32, false, 20u64)
+    assert drained.len() == 1u64
+    if drained.len() == 1u64 {
+        assert drained[0].session_path == "/portal/sess/a"
+        assert drained[0].shortcut_id == "ptt"
+        assert !drained[0].activated
+    }
+    assert gs.match_key_event(0u32, 0x61u32, false, 30u64).is_empty()
+}
+
+test "portal shortcuts bind_shortcuts rejects empty req_path and covers headless grant fast path and consent queue" {
+    let reqs: Vec<artery.services.RequestedShortcut> = [portal_req("ptt", "CTRL+m")]
+    let granted: Vec<artery.services.GrantedShortcut> = [portal_granted("ptt", "CTRL+m")]
+
+    // Headless shell refuses prompts; empty req_path refused even when shell is live.
+    let headless = artery.services.GlobalShortcutsState.new(false)
+    assert headless.create_session("/portal/sess/h", "org.example.app", ":1.20") is .Ok(())
+    assert headless.bind_shortcuts("/portal/req/h1", "/portal/sess/h", ":1.20", reqs.view_of()) is .Err(_)
+    assert headless.pending_consents.is_empty()
+
+    // Empty req_path refused before any consent queueing or state mutation.
+    let live = artery.services.GlobalShortcutsState.new(true)
+    assert live.create_session("/portal/sess/l", "org.example.app", ":1.20") is .Ok(())
+    assert live.bind_shortcuts("", "/portal/sess/l", ":1.20", reqs.view_of()) is .Err(_)
+    assert live.bind_shortcuts("", "/portal/sess/unknown", ":1.20", reqs.view_of()) is .Err(_)
+    assert live.pending_consents.is_empty()
+    assert live.list_shortcuts("/portal/sess/l", ":1.20") is .Ok(before) && before.is_empty()
+
+    // Persisted-grant fast path binds immediately without prompting even when shell is headless.
+    headless.store.remember("org.example.app", granted.view_of())
+    assert headless.bind_shortcuts("/portal/req/fast", "/portal/sess/h", ":1.20", reqs.view_of()) is .Ok(.None)
+    assert headless.pending_consents.is_empty()
+    assert headless.list_shortcuts("/portal/sess/h", ":1.20") is .Ok(fast) && fast.len() == 1u64 && fast[0].id == "ptt"
+
+    // Live shell without a matching persisted grant queues a consent request.
+    let queued = live.bind_shortcuts("/portal/req/q1", "/portal/sess/l", ":1.20", reqs.view_of())
+    assert queued is .Ok(.Some(_))
+    if queued is .Ok(.Some(c)) {
+        assert c.req_path == "/portal/req/q1"
+        assert c.session_handle == "/portal/sess/l"
+        assert c.app_id == "org.example.app"
+        assert c.requested.len() == 1u64 && c.requested[0].id == "ptt"
+    }
+    assert live.pending_consents.len() == 1u64
+}
+
+test "portal shortcuts resolve_consent filters unrequested and invalid approvals and remembers grants" {
+    let gs = artery.services.GlobalShortcutsState.new(true)
+    assert gs.create_session("/portal/sess/c", "org.example.consent", ":1.30") is .Ok(())
+    assert gs.resolve_consent("/portal/req/does-not-exist", []) is .Err(_)
+
+    let reqs: Vec<artery.services.RequestedShortcut> = [
+        portal_req("ptt", "CTRL+p"),
+        portal_req("mute", "CTRL+m"),
+    ]
+    assert gs.bind_shortcuts("/portal/req/c1", "/portal/sess/c", ":1.30", reqs.view_of()) is .Ok(.Some(_))
+
+    // Inject an unrequested shortcut id plus an invalid chord for the other requested id.
+    let approved: Vec<artery.services.GrantedShortcut> = [
+        portal_granted("evil", "CTRL+e"),
+        portal_granted("ptt", "CTRL+p"),
+        portal_granted("ptt", "CTRL+p"),
+        portal_granted("mute", "CTRL+a+b"),
+    ]
+    let res = gs.resolve_consent("/portal/req/c1", approved.view_of())
+    assert res is .Ok(_)
+    if res is .Ok(list) {
+        assert list.len() == 1u64
+        assert list[0].id == "ptt"
+        assert list[0].chord == "CTRL+p"
+        assert gs.store.covers("org.example.consent", list.view_of())
+        assert !gs.store.covers("org.example.consent", approved.view_of())
+    }
+    assert gs.pending_consents.is_empty()
+    assert gs.list_shortcuts("/portal/sess/c", ":1.30") is .Ok(bound) && bound.len() == 1u64 && bound[0].id == "ptt"
+    assert gs.store.granted.get_view("org.example.consent") is .Some(m) && m.len() == 1u64
+
+    // Resolving when only unrequested/invalid IDs are approved binds nothing and remembers nothing.
+    assert gs.create_session("/portal/sess/c2", "org.example.consent2", ":1.31") is .Ok(())
+    assert gs.bind_shortcuts("/portal/req/c2", "/portal/sess/c2", ":1.31", reqs.view_of()) is .Ok(.Some(_))
+    let only_unrequested: Vec<artery.services.GrantedShortcut> = [
+        portal_granted("injected", "CTRL+i"),
+        portal_granted("ptt", "bogus"),
+    ]
+    let res2 = gs.resolve_consent("/portal/req/c2", only_unrequested.view_of())
+    assert res2 is .Ok(l2) && l2.is_empty()
+    assert !gs.store.granted.contains_str("org.example.consent2")
+
+    // Remembered grant from the first session satisfies a fresh session via the fast path.
+    assert gs.create_session("/portal/sess/c3", "org.example.consent", ":1.32") is .Ok(())
+    let only_ptt: Vec<artery.services.RequestedShortcut> = [portal_req("ptt", "CTRL+p")]
+    assert gs.bind_shortcuts("/portal/req/c3", "/portal/sess/c3", ":1.32", only_ptt.view_of()) is .Ok(.None)
+}
+
+test "portal shortcuts list_shortcuts and close_session releases owned held shortcuts" {
+    let gs = artery.services.GlobalShortcutsState.new(true)
+    assert gs.list_shortcuts("/portal/sess/missing", ":1.40") is .Err(_)
+    assert gs.create_session("/portal/sess/one", "org.example.one", ":1.41") is .Ok(())
+    assert gs.create_session("/portal/sess/two", "org.example.two", ":1.42") is .Ok(())
+    assert gs.list_shortcuts("/portal/sess/one", ":1.41") is .Ok(init) && init.is_empty()
+
+    let req_one: Vec<artery.services.RequestedShortcut> = [portal_req("k1", "CTRL+1")]
+    let req_two: Vec<artery.services.RequestedShortcut> = [portal_req("k2", "CTRL+2")]
+    let app_one: Vec<artery.services.GrantedShortcut> = [portal_granted("k1", "CTRL+1")]
+    let app_two: Vec<artery.services.GrantedShortcut> = [portal_granted("k2", "CTRL+2")]
+    assert gs.bind_shortcuts("/portal/req/one", "/portal/sess/one", ":1.41", req_one.view_of()) is .Ok(.Some(_))
+    assert gs.bind_shortcuts("/portal/req/two", "/portal/sess/two", ":1.42", req_two.view_of()) is .Ok(.Some(_))
+    assert gs.resolve_consent("/portal/req/one", app_one.view_of()) is .Ok(_)
+    assert gs.resolve_consent("/portal/req/two", app_two.view_of()) is .Ok(_)
+    assert gs.list_shortcuts("/portal/sess/one", ":1.41") is .Ok(one_list) && one_list.len() == 1u64 && one_list[0].chord == "CTRL+1"
+
+    let _ = gs.match_key_event(artery.services.SC_MOD_CTRL, 0x31u32, true, 100u64)
+    let _ = gs.match_key_event(artery.services.SC_MOD_CTRL, 0x32u32, true, 101u64)
+    assert gs.held.len() == 2u64
+
+    // Queue a consent for session two to verify close_session also clears its pending consent.
+    let req_two_alt: Vec<artery.services.RequestedShortcut> = [portal_req("k2", "CTRL+ALT+2")]
+    assert gs.bind_shortcuts("/portal/req/two2", "/portal/sess/two", ":1.42", req_two_alt.view_of()) is .Ok(.Some(_))
+    assert gs.pending_consents.len() == 1u64
+
+    let closed = gs.close_session("/portal/sess/one", ":1.41", 555u64)
+    assert closed is .Ok(_)
+    if closed is .Ok(rels) {
+        assert rels.len() == 1u64
+        assert rels[0].session_path == "/portal/sess/one"
+        assert rels[0].shortcut_id == "k1"
+        assert !rels[0].activated
+        assert rels[0].timestamp_ms == 555u64
+    }
+    assert gs.held.len() == 1u64 && gs.held[0].session_path == "/portal/sess/two"
+    assert gs.list_shortcuts("/portal/sess/one", ":1.41") is .Err(_)
+    // Releasing k1's trigger key now emits no duplicate Deactivated.
+    assert gs.match_key_event(0u32, 0x31u32, false, 600u64).is_empty()
+    assert gs.close_session("/portal/sess/one", ":1.41", 601u64) is .Ok(none) && none.is_empty()
+}
+
+test "portal parse_shortcut_chord accepts modifier aliases and folds uppercase ASCII" {
+    assert artery.services.parse_shortcut_chord("CTRL+m") is .Some((artery.services.SC_MOD_CTRL, 0x6du32))
+    assert artery.services.parse_shortcut_chord("Control+m") is .Some((artery.services.SC_MOD_CTRL, 0x6du32))
+    assert artery.services.parse_shortcut_chord("ALT+m") is .Some((artery.services.SC_MOD_ALT, 0x6du32))
+    assert artery.services.parse_shortcut_chord("SHIFT+m") is .Some((artery.services.SC_MOD_SHIFT, 0x6du32))
+    assert artery.services.parse_shortcut_chord("LOGO+m") is .Some((artery.services.SC_MOD_SUPER, 0x6du32))
+    assert artery.services.parse_shortcut_chord("SUPER+m") is .Some((artery.services.SC_MOD_SUPER, 0x6du32))
+    assert artery.services.parse_shortcut_chord("Mod4+m") is .Some((artery.services.SC_MOD_SUPER, 0x6du32))
+
+    assert artery.services.parse_shortcut_chord("CTRL+A") is .Some((artery.services.SC_MOD_CTRL, 0x61u32))
+    assert artery.services.parse_shortcut_chord("Z") is .Some((0u32, 0x7au32))
+
+    let combo = artery.services.SC_MOD_CTRL | artery.services.SC_MOD_ALT | artery.services.SC_MOD_SHIFT | artery.services.SC_MOD_SUPER
+    if artery.services.parse_shortcut_chord("CTRL+ALT+SHIFT+LOGO+X") is .Some((m, ks)) {
+        assert m == combo
+        assert ks == 0x78u32
+    } else {
+        assert false
+    }
+}
+
+test "portal parse_shortcut_chord accepts named keys F1-F12 and rejects invalid chords" {
+    assert artery.services.parse_shortcut_chord("Space") is .Some((0u32, 0x20u32))
+    assert artery.services.parse_shortcut_chord("Return") is .Some((0u32, 0xff0du32))
+    assert artery.services.parse_shortcut_chord("Escape") is .Some((0u32, 0xff1bu32))
+    assert artery.services.parse_shortcut_chord("Tab") is .Some((0u32, 0xff09u32))
+    assert artery.services.parse_shortcut_chord("BackSpace") is .Some((0u32, 0xff08u32))
+    assert artery.services.parse_shortcut_chord("Delete") is .Some((0u32, 0xffffu32))
+    for n in 1u64..13u64 {
+        let chord = std.text.join(["F", std.text.show(n)], "")
+        if artery.services.parse_shortcut_chord(chord) is .Some((m, ks)) {
+            assert m == 0u32
+            assert ks == 0xffbdu32 + n.to_u32()
+        } else {
+            assert false
+        }
+    }
+
+    let bad: Vec<str> = [
+        "HYPER+m", "META+m", "CTRL+a+b", "CTRL+F1+F2", "F13", "F0", "Home",
+        "CTRL+", "CTRL++m", "+m", "", "CTRL", "CTRL+SUPER",
+    ]
+    for c in bad {
+        assert artery.services.parse_shortcut_chord(c) is .None
+    }
+}
+
+test "portal match_key_event dedupes held presses and emits Deactivated after modifiers released first" {
+    let gs = artery.services.GlobalShortcutsState.new(true)
+    assert gs.create_session("/portal/sess/m", "org.example.match", ":1.50") is .Ok(())
+    let req_m: Vec<artery.services.RequestedShortcut> = [portal_req("combo", "CTRL+Shift+m")]
+    let app_m: Vec<artery.services.GrantedShortcut> = [portal_granted("combo", "CTRL+Shift+m")]
+    assert gs.bind_shortcuts("/portal/req/m1", "/portal/sess/m", ":1.50", req_m.view_of()) is .Ok(.Some(_))
+    assert gs.resolve_consent("/portal/req/m1", app_m.view_of()) is .Ok(_)
+
+    let both = artery.services.SC_MOD_CTRL | artery.services.SC_MOD_SHIFT
+    // Wrong modifier set does not trigger.
+    assert gs.match_key_event(artery.services.SC_MOD_CTRL, 0x6du32, true, 100u64).is_empty()
+    // Uppercase incoming keysym folds to lowercase trigger keysym.
+    let first = gs.match_key_event(both, 0x4du32, true, 110u64)
+    assert first.len() == 1u64
+    if first.len() == 1u64 {
+        assert first[0].activated
+        assert first[0].shortcut_id == "combo"
+        assert first[0].session_path == "/portal/sess/m"
+    }
+    assert gs.held.len() == 1u64
+
+    // Repeated press while held is deduplicated.
+    assert gs.match_key_event(both, 0x6du32, true, 120u64).is_empty()
+    assert gs.match_key_event(both, 0x4du32, true, 130u64).is_empty()
+    assert gs.held.len() == 1u64
+
+    // Release Shift modifier first: no Deactivated yet since trigger key is still physically held.
+    assert gs.match_key_event(artery.services.SC_MOD_CTRL, 0xffe1u32, false, 140u64).is_empty()
+    assert gs.held.len() == 1u64
+
+    // Now release trigger key with no modifiers held: Deactivated fires reliably, exactly once.
+    let rel = gs.match_key_event(0u32, 0x6du32, false, 150u64)
+    assert rel.len() == 1u64
+    if rel.len() == 1u64 {
+        assert !rel[0].activated
+        assert rel[0].shortcut_id == "combo"
+        assert rel[0].timestamp_ms == 150u64
+    }
+    assert gs.held.is_empty()
+    assert gs.match_key_event(0u32, 0x6du32, false, 160u64).is_empty()
+
+    // Can re-activate cleanly after full release.
+    assert gs.match_key_event(both, 0x6du32, true, 170u64).len() == 1u64
+    assert gs.held.len() == 1u64
+}

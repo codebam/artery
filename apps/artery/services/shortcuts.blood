@@ -299,11 +299,29 @@ test "global shortcut bind and consent deduplicate cap and release stale held sh
         })
     }
     let bound2 = gs.resolve_consent("/gs/r2", capped_batch.view_of())
-    // Unrequested approvals are refused (subset rule); only requested "b" is granted once.
+    // Unrequested approvals and chord-tampered entries are refused (subset rule); only requested "b" is granted once.
     assert bound2 is .Ok(l) && l.len() == 1u64
     assert gs.held.len() == 1u64
     assert gs.pending_signals.len() == 1u64
     assert gs.pending_signals[0].shortcut_id == "a" && !gs.pending_signals[0].activated
+
+    // Requested-cap check: with 64 distinct requested ids, >64 requested approvals still cap at 64.
+    assert gs.create_session("/gs/d2", "org.example.app2", ":1.1") is .Ok(())
+    let many_reqs: Vec<RequestedShortcut> = []
+    for i in 0..MAX_SHORTCUTS_PER_PICKER {
+        many_reqs.push(RequestedShortcut {
+            id: std.text.join(["s", std.text.show(i)], ""), description: "", trigger: "CTRL+s",
+        })
+    }
+    assert gs.bind_shortcuts("/gs/r-many", "/gs/d2", ":1.1", many_reqs.view_of()) is .Ok(.Some(_))
+    let many_appr: Vec<GrantedShortcut> = []
+    for i in 0..(MAX_SHORTCUTS_PER_PICKER + 20u64) {
+        let idx = if i < MAX_SHORTCUTS_PER_PICKER { i } else { 0u64 }
+        many_appr.push(GrantedShortcut {
+            id: std.text.join(["s", std.text.show(idx)], ""), description: "", chord: "CTRL+s", has_command_mod: true,
+        })
+    }
+    assert gs.resolve_consent("/gs/r-many", many_appr.view_of()) is .Ok(l) && l.len() == MAX_SHORTCUTS_PER_PICKER
 
     // Releasing 'a' after unbind emits no second Deactivated; queued signals flush once.
     let flushed = gs.match_key_event(0u32, 0x78u32, false, 200u64)
@@ -371,6 +389,9 @@ pub fn GlobalShortcutsState.create_session(
     app_id: str,
     owner: str,
 ) -> Result<(), str> {
+    if path.is_empty() {
+        return .Err("empty shortcut session path")
+    }
     if st.sessions.get_view(path) is .Some(existing) {
         if owner.is_empty() || existing.owner != owner {
             return .Err("caller does not own shortcut session")
@@ -380,7 +401,22 @@ pub fn GlobalShortcutsState.create_session(
         return .Err("too many shortcut sessions")
     }
     st.pending_consents.retain { c => c.session_handle != path }
-    st.held.retain { h => h.session_path != path }
+    // Overwriting a session drops its previous bindings and pending consent; release any
+    // held shortcuts it still owned so no stale held state or stuck active shortcut remains.
+    let remaining_held: Vec<HeldShortcut> = []
+    for h in st.held {
+        if h.session_path == path {
+            st.pending_signals.push(ShortcutTriggerSignal {
+                session_path: h.session_path.clone(),
+                shortcut_id: h.shortcut_id.clone(),
+                activated: false,
+                timestamp_ms: 0u64,
+            })
+        } else {
+            remaining_held.push(h.clone())
+        }
+    }
+    st.held = move remaining_held
     st.sessions.insert(path.clone(), ShortcutSession {
         path: path.clone(),
         app_id: app_id.clone(),
@@ -400,6 +436,9 @@ pub fn GlobalShortcutsState.bind_shortcuts(
     sender: str,
     requested: [RequestedShortcut],
 ) -> Result<Option<PendingShortcutConsent>, str> {
+    if req_path.is_empty() {
+        return .Err("empty shortcut request path")
+    }
     let .Some(session) = st.sessions.get_cloned(path) else {
         return .Err("unknown shortcut session")
     }
@@ -468,7 +507,7 @@ pub fn GlobalShortcutsState.resolve_consent(
             description: sc.description.clone(),
             trigger: sc.chord.clone(),
         }) is .Some(g) {
-            // Every granted shortcut must be a subset of what the user was asked to consent to.
+            // Every granted shortcut must be a subset (id and chord) of what the user was asked to consent to.
             for req_sc in consent.requested {
                 if req_sc.id == g.id && req_sc.chord == g.chord {
                     if !has_granted_shortcut_id(clean.view_of(), g.id) {
@@ -633,13 +672,8 @@ pub fn parse_shortcut_chord(chord: str) -> Option<(u32, u32)> {
     .Some((mods, ks))
 }
 
-priv fn is_held(held: [HeldShortcut], session_path: str, shortcut_id: str) -> bool {
-    for h in held {
-        if h.session_path == session_path && h.shortcut_id == shortcut_id {
-            return true
-        }
-    }
-    false
+priv fn held_shortcut_key(session_path: str, shortcut_id: str) -> str {
+    "${session_path}\n${shortcut_id}"
 }
 
 /// Match a keyboard press/release against bound shortcuts, tracking held state so
@@ -661,23 +695,40 @@ pub fn GlobalShortcutsState.match_key_event(
     let norm_ks = keysym_lower_ascii(keysym)
     if pressed {
         let eff_mods = mods & SC_MOD_MASK
+        let already_held: Set<str> = Set.new()
+        for h in st.held {
+            already_held.insert(held_shortcut_key(h.session_path, h.shortcut_id))
+        }
+        // Collect matching candidates first; never mutate st.held while iterating st.sessions.
+        let candidates: Vec<HeldShortcut> = []
         st.sessions.for_each { path, session =>
             for sc in session.bound {
                 if parse_shortcut_chord(sc.chord) is .Some((req_mods, req_ks)) {
-                    if eff_mods == req_mods && norm_ks == req_ks && !is_held(st.held.view_of(), path, sc.id) {
-                        st.held.push(HeldShortcut {
+                    if eff_mods == req_mods && norm_ks == req_ks && !already_held.contains(held_shortcut_key(path, sc.id)) {
+                        candidates.push(HeldShortcut {
                             session_path: path.clone(),
                             shortcut_id: sc.id.clone(),
                             trigger_keysym: req_ks,
                         })
-                        signals.push(ShortcutTriggerSignal {
-                            session_path: path.clone(),
-                            shortcut_id: sc.id.clone(),
-                            activated: true,
-                            timestamp_ms: now_ms,
-                        })
                     }
                 }
+            }
+        }
+        for c in candidates {
+            let key = held_shortcut_key(c.session_path, c.shortcut_id)
+            if !already_held.contains(key) {
+                already_held.insert(move key)
+                st.held.push(HeldShortcut {
+                    session_path: c.session_path.clone(),
+                    shortcut_id: c.shortcut_id.clone(),
+                    trigger_keysym: c.trigger_keysym,
+                })
+                signals.push(ShortcutTriggerSignal {
+                    session_path: c.session_path.clone(),
+                    shortcut_id: c.shortcut_id.clone(),
+                    activated: true,
+                    timestamp_ms: now_ms,
+                })
             }
         }
     } else {
