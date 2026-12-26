@@ -30,6 +30,8 @@ pub struct SessionLockState {
     pub surfaces: Vec<LockSurfaceState>
     pub stale_surfaces: Vec<LockSurfaceState>
     pub refused_locks: Vec<u64>
+    /// Owner client_id for each entry in `refused_locks` (lock_obj_id -> client_id).
+    pub refused_lock_clients: Map<u64, u64>
     pub focused_client_id: u64
     pub focused_surface_id: u64
     pub focus_serial: u32 = 1u32
@@ -113,6 +115,7 @@ pub fn SessionLockState.supersede_for_builtin(mut s: SessionLockState) -> bool n
     if s.active_lock_obj != 0u64 && !s.builtin_locked {
         vein.wl.post_event(s.active_lock_obj, vein.proto.EV_EXT_SESSION_LOCK_V1_FINISHED, [], [])
         s.refused_locks.push(s.active_lock_obj)
+        s.refused_lock_clients.insert(s.active_lock_obj, s.active_lock_client_id)
     }
     for i in 0..s.surfaces.len() {
         let st = s.surfaces[i]
@@ -182,6 +185,19 @@ pub fn SessionLockState.reconfigure_for_output(
 
 pub fn SessionLockState.on_client_disconnect(mut s: SessionLockState, client_id: u64) -> bool {
     s.stale_surfaces.retain { ls => ls.client_id != client_id }
+    let refused_ids: Vec<u64> = []
+    for id in s.refused_locks {
+        refused_ids.push(id)
+    }
+    let keep_refused: Vec<u64> = []
+    for id in refused_ids {
+        if (s.refused_lock_clients.lookup(id) ?? 0u64) == client_id {
+            let _ = s.refused_lock_clients.remove(id)
+        } else {
+            keep_refused.push(id)
+        }
+    }
+    s.refused_locks = keep_refused
     if s.locked && !s.builtin_locked && s.active_lock_client_id == client_id {
         s.surfaces = []
         s.active_lock_obj = 0u64
@@ -282,6 +298,13 @@ pub fn SessionLockState.handle_event_with_checks(
         let _ = s.on_client_disconnect(r.client_id)
         return false
     }
+    if r.kind == vein.wl.EV_OBJ_DESTROY {
+        s.refused_locks.retain { id => id != r.obj_id }
+        let _ = s.refused_lock_clients.remove(r.obj_id)
+        s.surfaces.retain { ls => ls.obj_id != r.obj_id && ls.surface_id != r.obj_id }
+        s.stale_surfaces.retain { ls => ls.obj_id != r.obj_id && ls.surface_id != r.obj_id }
+        return false
+    }
     if r.kind != vein.wl.EV_REQUEST {
         return false
     }
@@ -290,12 +313,14 @@ pub fn SessionLockState.handle_event_with_checks(
         if r.opcode == vein.proto.REQ_EXT_SESSION_LOCK_MANAGER_V1_LOCK {
             if s.locked && s.is_drawing() {
                 s.refused_locks.push(r.new_obj_id)
+                s.refused_lock_clients.insert(r.new_obj_id, r.client_id)
                 vein.wl.post_event(r.new_obj_id, vein.proto.EV_EXT_SESSION_LOCK_V1_FINISHED, [], [])
             } else {
                 // Supersede dead/undrawing lock if one exists.
                 if s.locked && s.active_lock_obj != 0u64 && !s.builtin_locked {
                     vein.wl.post_event(s.active_lock_obj, vein.proto.EV_EXT_SESSION_LOCK_V1_FINISHED, [], [])
                     s.refused_locks.push(s.active_lock_obj)
+                    s.refused_lock_clients.insert(s.active_lock_obj, s.active_lock_client_id)
                 }
                 for i in 0..s.surfaces.len() {
                     let st = s.surfaces[i]
@@ -391,16 +416,8 @@ pub fn SessionLockState.handle_event_with_checks(
                 }
             }
             if !found_out {
-                // Unknown or unmapped output: match Viewport by leaving surface unconfigured (no fake 1920x1080).
-                if space.outputs.len() > 0u64 && mapped_oid == 0u64 && out_id == 0u64 {
-                    real_oid = space.outputs[0].id
-                    let (lw, lh) = space.outputs[0].logical_size()
-                    w = std.num.max(lw, 1i32).to_u32()
-                    h = std.num.max(lh, 1i32).to_u32()
-                    found_out = true
-                }
-            }
-            if !found_out {
+                // Unknown, null (out_id == 0), or unmapped output: leave surface unconfigured
+                // rather than silently binding to space.outputs[0].
                 s.stale_surfaces.push(LockSurfaceState {
                     obj_id: r.new_obj_id,
                     lock_obj_id: r.obj_id,
@@ -452,10 +469,27 @@ pub fn SessionLockState.handle_event_with_checks(
             s.just_locked = false
             s.active_lock_obj = 0u64
             s.active_lock_client_id = 0u64
+            for i in 0..s.surfaces.len() {
+                let st = s.surfaces[i]
+                s.stale_surfaces.push(LockSurfaceState {
+                    obj_id: st.obj_id,
+                    lock_obj_id: st.lock_obj_id,
+                    client_id: st.client_id,
+                    surface_id: st.surface_id,
+                    output_id: st.output_id,
+                    last_serial: st.last_serial,
+                    acked: st.acked,
+                    has_buffer: st.has_buffer,
+                    width: st.width,
+                    height: st.height,
+                    stale: true,
+                })
+            }
             s.surfaces = []
             s.focused_client_id = 0u64
             s.focused_surface_id = 0u64
             s.refused_locks.retain { id => id != r.obj_id }
+            let _ = s.refused_lock_clients.remove(r.obj_id)
             vein.wl.destroy_resource(r.obj_id)
         } else if r.opcode == vein.proto.REQ_EXT_SESSION_LOCK_V1_DESTROY {
             if s.locked && !s.builtin_locked && s.active_lock_obj == r.obj_id {
@@ -467,6 +501,7 @@ pub fn SessionLockState.handle_event_with_checks(
                 return true
             }
             s.refused_locks.retain { id => id != r.obj_id }
+            let _ = s.refused_lock_clients.remove(r.obj_id)
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
