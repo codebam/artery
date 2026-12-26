@@ -139,11 +139,49 @@ pub fn SurfaceAttributes.logical_size(a: SurfaceAttributes) -> vein.util.SizeI32
     if a.viewport_dst is .Some(dst) {
         return dst
     }
+    if a.viewport_src is .Some(src) {
+        let w = vein.util.clamp_i64(src.w.ceil().to_i64(), 0i64, std.i32.MAX.to_i64()).to_i32()
+        let h = vein.util.clamp_i64(src.h.ceil().to_i64(), 0i64, std.i32.MAX.to_i64()).to_i32()
+        return vein.util.SizeI32.new(w, h)
+    }
     let transformed = a.buffer_transform.transform_size(a.buffer_size)
     let scale = std.num.max(a.buffer_scale.to_i64(), 1i64)
     let w = (transformed.w.to_i64() + scale - 1i64) / scale
     let h = (transformed.h.to_i64() + scale - 1i64) / scale
     vein.util.SizeI32.new(w.to_i32(), h.to_i32())
+}
+
+/// Collapse accumulated damage lists into a single bounding rectangle each so repeated
+/// damage appends stay bounded in size while preserving coverage.
+pub fn SurfaceAttributes.collapse_damage(mut a: SurfaceAttributes) {
+    if a.surface_damage.len() > 1u64 {
+        let merged = a.surface_damage[0]
+        for i in 1..a.surface_damage.len() {
+            merged = vein.util.RectI32.union(merged, a.surface_damage[i])
+        }
+        a.surface_damage.clear()
+        if !merged.is_empty() {
+            a.surface_damage.push(merged)
+        }
+    }
+    if a.buffer_damage.len() > 1u64 {
+        let merged_buf = a.buffer_damage[0]
+        for i in 1..a.buffer_damage.len() {
+            merged_buf = vein.util.RectI32.union(merged_buf, a.buffer_damage[i])
+        }
+        a.buffer_damage.clear()
+        if !merged_buf.is_empty() {
+            a.buffer_damage.push(merged_buf)
+        }
+    }
+}
+
+/// Drain accumulated surface and buffer damage, leaving both lists empty.
+pub fn SurfaceAttributes.take_damage(mut a: SurfaceAttributes) -> (Vec<vein.util.RectI32>, Vec<vein.util.RectI32>) {
+    a.collapse_damage()
+    let sd: Vec<vein.util.RectI32> = std.mem.replace(mut a.surface_damage, [])
+    let bd: Vec<vein.util.RectI32> = std.mem.replace(mut a.buffer_damage, [])
+    (sd, bd)
 }
 
 pub fn SurfaceAttributes.alpha_f64(a: SurfaceAttributes) -> f64 {
@@ -197,8 +235,11 @@ pub fn SurfaceAttributes.apply_from(mut dst: SurfaceAttributes, mut src: Surface
         dst.has_buffer_update = true
         src.has_buffer_update = false
     }
-    dst.attach_dx = src.attach_dx
-    dst.attach_dy = src.attach_dy
+    // Offset is one-shot: a subsequent staged commit with no offset preserves what was staged.
+    if src.attach_dx != 0i32 || src.attach_dy != 0i32 {
+        dst.attach_dx = src.attach_dx
+        dst.attach_dy = src.attach_dy
+    }
     src.attach_dx = 0i32
     src.attach_dy = 0i32
 
@@ -210,6 +251,7 @@ pub fn SurfaceAttributes.apply_from(mut dst: SurfaceAttributes, mut src: Surface
         dst.buffer_damage.push(d)
     }
     src.buffer_damage.clear()
+    dst.collapse_damage()
 
     if src.has_opaque_update {
         dst.opaque_region = if src.opaque_region is .Some(r) { .Some(r.clone_region()) } else { .None }
@@ -252,22 +294,38 @@ pub fn SurfaceAttributes.apply_from(mut dst: SurfaceAttributes, mut src: Surface
     dst.color_description_id = src.color_description_id
     dst.color_representation = src.color_representation
 
-    dst.fifo_set_barrier = src.fifo_set_barrier
-    dst.fifo_wait_barrier = src.fifo_wait_barrier
+    // Staged barriers/timing/syncobj points are sticky until overridden so staging a
+    // second commit onto `cached` does not wipe an earlier still-pending blocker.
+    if src.fifo_set_barrier {
+        dst.fifo_set_barrier = true
+    }
+    if src.fifo_wait_barrier {
+        dst.fifo_wait_barrier = true
+    }
     src.fifo_set_barrier = false
     src.fifo_wait_barrier = false
 
-    dst.commit_target_ns = src.commit_target_ns
+    if src.commit_target_ns is .Some(target_ns) {
+        dst.commit_target_ns = .Some(target_ns)
+    }
     src.commit_target_ns = .None
 
-    dst.acquire_timeline_id = src.acquire_timeline_id
-    dst.acquire_point = src.acquire_point
-    dst.has_acquire_point = src.has_acquire_point
+    if src.has_acquire_point {
+        dst.acquire_timeline_id = src.acquire_timeline_id
+        dst.acquire_point = src.acquire_point
+        dst.has_acquire_point = true
+    }
+    src.acquire_timeline_id = 0u64
+    src.acquire_point = 0u64
     src.has_acquire_point = false
 
-    dst.release_timeline_id = src.release_timeline_id
-    dst.release_point = src.release_point
-    dst.has_release_point = src.has_release_point
+    if src.has_release_point {
+        dst.release_timeline_id = src.release_timeline_id
+        dst.release_point = src.release_point
+        dst.has_release_point = true
+    }
+    src.release_timeline_id = 0u64
+    src.release_point = 0u64
     src.has_release_point = false
 }
 
