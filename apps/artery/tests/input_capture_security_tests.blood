@@ -1,0 +1,117 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security regressions for InputCapture session ownership, single EIS handoff, and lock gating.
+namespace artery.tests
+
+test "input capture rejects cross-owner overwrite and fail-open close" {
+    let ic = artery.services.InputCaptureState.new(true)
+    assert ic.create_session2("/s/a", "org.app.A", ":1.10") is .Ok(_)
+    assert ic.request_start("/req/a", "/s/a", "org.app.A", artery.services.IC_SUPPORTED_CAPS) is .Ok(_)
+
+    // Another sender (or an empty sender) cannot overwrite an existing session path.
+    assert ic.create_session2("/s/a", "org.evil", ":1.99") is .Err(_)
+    assert ic.create_session2("/s/a", "org.evil", "") is .Err(_)
+    assert ic.sessions.get_cloned("/s/a") is .Some(existing) && existing.owner == ":1.10" && existing.app_id == "org.app.A"
+    assert ic.pending_consents.len() == 1u64
+
+    // Same owner may recreate its own session handle.
+    assert ic.create_session2("/s/a", "org.app.A", ":1.10") is .Ok(_)
+    assert ic.close_session("/s/a", ":1.99") is .Err(_)
+    assert ic.close_session("/s/a", "") is .Err(_)
+    assert ic.sessions.get_view("/s/a") is .Some(_)
+
+    // A session with empty owner must NOT be closable by an arbitrary non-empty sender.
+    assert ic.create_session2("/s/anon", "org.app.Anon", "") is .Ok(_)
+    assert ic.close_session("/s/anon", ":1.stranger") is .Err(_)
+    assert ic.close_session("/s/anon", "") is .Err(_)
+    assert ic.sessions.get_view("/s/anon") is .Some(_)
+
+    // The registered portal frontend may close an ownerless session.
+    ic.frontend_owner = ":1.50"
+    assert ic.close_session("/s/anon", ":1.50") is .Ok(_)
+    assert ic.sessions.get_view("/s/anon") is .None
+}
+
+test "input capture checks ownership on session-mutating methods" {
+    let ic = artery.services.InputCaptureState.new(true)
+    ic.frontend_owner = ":1.50"
+    let zones: Vec<artery.services.CaptureZone> = [artery.services.CaptureZone {
+        width: 1920u32, height: 1080u32, x: 0i32, y: 0i32,
+    }]
+    let _ = ic.update_zones(zones)
+    assert ic.create_session2("/s/own", "org.owner", ":1.20") is .Ok(_)
+
+    assert !ic.owns_session("/s/own", ":1.21")
+    assert !ic.owns_session("/s/own", "")
+    assert ic.owns_session("/s/own", ":1.20")
+    assert ic.owns_session("/s/own", ":1.50")
+
+    // Stranger / empty sender cannot mutate the session via sender-aware entry points.
+    assert !ic.request_clipboard_for("/s/own", ":1.21")
+    assert !ic.request_clipboard_for("/s/own", "")
+    assert ic.request_start_for("/req/bad", "/s/own", "org.owner", artery.services.IC_SUPPORTED_CAPS, ":1.21") is .Err(_)
+    assert ic.request_start_for("/req/ok", "/s/own", "org.owner", artery.services.IC_SUPPORTED_CAPS, ":1.20") is .Ok(_)
+    assert ic.resolve_consent("/req/ok", true, artery.services.IC_SUPPORTED_CAPS, true) is .Ok((_, 0u32, _, _))
+    assert ic.set_barriers_for("/s/own", ic.zone_set, [], ":1.21") is .Err(_)
+    assert ic.authorize_eis_for("/s/own", ":1.21") == .None
+    assert ic.authorize_eis_for("/s/own", ":1.20") == .Some(artery.services.IC_SUPPORTED_CAPS)
+    assert ic.enable_session_for("/s/own", ":1.21") is .Err(_)
+    assert ic.enable_session_for("/s/own", ":1.20") is .Ok(())
+
+    let bar: Vec<artery.services.CaptureBarrier> = [artery.services.CaptureBarrier {
+        id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32,
+    }]
+    assert ic.set_barriers_for("/s/own", ic.zone_set, bar.view_of(), ":1.20") is .Ok(_)
+    let .Some(act) = ic.check_pointer_crossing(1910.0, 500.0, 1925.0, 500.0) else {
+        assert false
+        return
+    }
+    assert ic.release_capture_for("/s/own", act.activation_id, ":1.21") is .None
+    assert ic.disable_session_for("/s/own", ":1.21") is .None
+    assert ic.sessions.get_cloned("/s/own") is .Some(still_en) && still_en.enabled
+    assert ic.release_capture_for("/s/own", act.activation_id, ":1.20") is .Some(_)
+
+    assert ic.enable_session_for("/s/own", ":1.50") is .Ok(())
+    assert ic.check_pointer_crossing(1910.0, 500.0, 1925.0, 500.0) is .Some(_)
+    assert ic.disable_session_for("/s/own", ":1.50") is .Some(_)
+}
+
+test "input capture rejects duplicate EIS and already-started start or consent" {
+    let ic = artery.services.InputCaptureState.new(true)
+    assert ic.create_session2("/s/eis", "org.deskflow", ":1.30") is .Ok(_)
+    assert ic.request_start("/req/eis1", "/s/eis", "org.deskflow", artery.services.IC_SUPPORTED_CAPS) is .Ok(_)
+    assert ic.resolve_consent("/req/eis1", true, artery.services.IC_SUPPORTED_CAPS, false) is .Ok((_, 0u32, _, _))
+    assert ic.sessions.get_cloned("/s/eis") is .Some(st) && st.started
+
+    // Cannot request a fresh start for a session that already started.
+    assert ic.request_start("/req/eis2", "/s/eis", "org.deskflow", artery.services.IC_SUPPORTED_CAPS) is .Err(_)
+
+    // Single EIS handoff per session.
+    assert ic.authorize_eis("/s/eis") == .Some(artery.services.IC_SUPPORTED_CAPS)
+    assert ic.authorize_eis("/s/eis") == .None
+    assert ic.authorize_eis_for("/s/eis", ":1.30") == .None
+
+    // A stale consent prompt resolved after legacy start cannot re-start/re-grant the session.
+    assert ic.create_session2("/s/stale", "org.deskflow", ":1.30") is .Ok(_)
+    assert ic.request_start("/req/stale", "/s/stale", "org.deskflow", artery.services.IC_CAP_KEYBOARD) is .Ok(_)
+    assert ic.start_session("/s/stale", artery.services.IC_CAP_POINTER, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_SUCCESS
+    assert ic.resolve_consent("/req/stale", true, artery.services.IC_SUPPORTED_CAPS, true) is .Ok(("/s/stale", 2u32, 0u32, false))
+    assert ic.sessions.get_cloned("/s/stale") is .Some(st2) && st2.capabilities == artery.services.IC_CAP_POINTER
+}
+
+test "input capture legacy start_session fails closed when locked or suspended" {
+    let ic = artery.services.InputCaptureState.new(true)
+    assert ic.create_session2("/s/lock", "org.app.Lock", ":1.40") is .Ok(_)
+
+    ic.locked = true
+    assert ic.start_session("/s/lock", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_FAILED
+    assert ic.sessions.get_cloned("/s/lock") is .Some(s0) && !s0.started
+
+    ic.locked = false
+    ic.suspended = true
+    assert ic.start_session("/s/lock", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_FAILED
+    assert ic.sessions.get_cloned("/s/lock") is .Some(s1) && !s1.started
+
+    ic.suspended = false
+    assert ic.start_session("/s/lock", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_SUCCESS
+    assert ic.request_start("/req/after", "/s/lock", "org.app.Lock", artery.services.IC_SUPPORTED_CAPS) is .Err(_)
+}
