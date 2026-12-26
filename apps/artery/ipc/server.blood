@@ -389,12 +389,12 @@ const MAX_ENVELOPE_JSON_DEPTH: u64 = artery_ipc.MAX_CONFIG_VALUE_DEPTH + 2
 
 /// Desktop-entry ids emitted by `scan_desktop_apps` are bare `.desktop` file names
 /// passed verbatim into `launch_desktop_app` (`<dir>/<app_id>`); refuse path
-/// separators, traversal segments, NUL, and control characters before FFI.
+/// separators, `..` sequences, NUL, control characters, and non-`.desktop` names.
 priv fn valid_desktop_app_id(id: str) -> bool {
-    if id.is_empty() || id == "." || id == ".." {
+    if id.len() <= 8 || !id.ends_with(".desktop") {
         return false
     }
-    if id.contains("/") || id.contains("\\") || id.contains("\0") {
+    if id.contains("..") || id.contains("/") || id.contains("\\") || id.contains("\0") {
         return false
     }
     let bytes = std.bytes.of_str(id)
@@ -405,6 +405,12 @@ priv fn valid_desktop_app_id(id: str) -> bool {
         }
     }
     true
+}
+
+/// Verify `scan_desktop_apps` byte count fits inside `cap` before slicing `buf[0..n]`.
+/// Non-positive or over-capacity return values yield 0 (caller falls back to `[]`).
+priv fn launcher_scan_json_len(n: i32, cap: u64) -> u64 {
+    if n > 0i32 && n.to_u64() <= cap { n.to_u64() } else { 0u64 }
 }
 
 /// Parses `apps_json` from `scan_desktop_apps` as a single-line JSON array only.
@@ -820,24 +826,31 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             let _ = artery.sys.status_async_set_volume(tgt, delta, mute)
         }
     } else if req_type == "launcher.query" {
-        state.launcher_gen += 1u64
-        let gen = state.launcher_gen
         let filt = (cur.opt_str("filter") catch { std.json.Bad { .. } => .None }) ?? ""
-        let buf: Vec<u8> = std.Vec.filled(524288u64, 0u8)
-        let n = provide { std.mem.Arena } {
-            let cf = std.ffi.CStr.from_str(filt) catch { std.Malformed { .. } => c"" }
-            artery.sys.ArterySys.scan_desktop_apps(cf, mut buf.slice_mut(0u64, 524288u64), 524288u64)
-        }
-        let apps_json = if n > 0i32 {
-            std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+        if filt.contains("\0") {
+            send_err(mut state, client_id, "launcher.query", "launcher.query: filter must not contain NUL")
         } else {
-            ""
+            state.launcher_gen += 1u64
+            let gen = state.launcher_gen
+            let buf: Vec<u8> = std.Vec.filled(524288u64, 0u8)
+            let n = provide { std.mem.Arena } {
+                let cf = std.ffi.CStr.from_str(filt) catch { std.Malformed { .. } => c"" }
+                artery.sys.ArterySys.scan_desktop_apps(cf, mut buf.slice_mut(0u64, 524288u64), 524288u64)
+            }
+            let json_len = launcher_scan_json_len(n, buf.len())
+            let apps_json = if json_len > 0u64 {
+                std.text.from_utf8_slice(buf.view_of()[0..json_len]) ?? ""
+            } else {
+                ""
+            }
+            state.ipc.send_to(client_id, encode_launcher_list(gen, apps_json))
         }
-        state.ipc.send_to(client_id, encode_launcher_list(gen, apps_json))
     } else if req_type == "launcher.launch" {
         let req_gen = (cur.opt_u64("generation") catch { std.json.Bad { .. } => .None }) ?? 0u64
         let app_id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? ""
-        if req_gen != state.launcher_gen {
+        if !valid_desktop_app_id(app_id) {
+            send_err(mut state, client_id, "launcher.launch", "no such application")
+        } else if req_gen != state.launcher_gen {
             send_err(mut state, client_id, "launcher.launch", "the list $req_gen is no longer current")
         } else {
             let lrc = provide { std.mem.Arena } {
@@ -1959,5 +1972,90 @@ test "control_socket status.volume clamps wide delta before narrowing" {
         assert take_test_ipc_lines(mut state, 1).is_empty()
         dispatch_line(mut state, 1, "{\"type\":\"status.volume\",\"target\":\"sink\",\"delta\":-42}")
         assert take_test_ipc_lines(mut state, 1).is_empty()
+    }
+}
+
+test "control_socket launcher rejects traversal non-desktop ids and NUL query filters" {
+    provide { artery.sys.ArterySys } {
+        assert valid_desktop_app_id("foo.desktop")
+        assert valid_desktop_app_id("org.example.App.desktop")
+        for bad_id in [
+            "",
+            ".desktop",
+            "foo",
+            "foo.txt",
+            "foo.desktop.txt",
+            "../../evil.desktop",
+            "../evil.desktop",
+            "sub/app.desktop",
+            "a\\b.desktop",
+            "foo..desktop",
+            "..foo.desktop",
+            "foo.desktop..",
+            "foo\0bar.desktop",
+            "foo\nbar.desktop",
+        ] {
+            assert !valid_desktop_app_id(bad_id)
+        }
+
+        assert launcher_scan_json_len(-1, 1024) == 0u64
+        assert launcher_scan_json_len(0, 1024) == 0u64
+        assert launcher_scan_json_len(10, 1024) == 10u64
+        assert launcher_scan_json_len(1024, 1024) == 1024u64
+        assert launcher_scan_json_len(1025, 1024) == 0u64
+        assert launcher_scan_json_len(2_147_483_647, 524_288) == 0u64
+
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        state.launcher_gen = 7
+
+        let wnul = std.json.Writer.new()
+        wnul.begin_object()
+        wnul.field_str("type", "launcher.launch")
+        wnul.field_str("id", "foo\0bar.desktop")
+        wnul.field_u64("generation", 7)
+        wnul.end_object()
+
+        let wid = std.json.Writer.new()
+        wid.begin_object()
+        wid.field_str("type", "launcher.launch")
+        wid.field_str("id", "evil..name.desktop")
+        wid.field_u64("generation", 7)
+        wid.end_object()
+
+        for bad_line in [
+            wnul.finish(),
+            wid.finish(),
+            "{\"type\":\"launcher.launch\",\"id\":\"foo\",\"generation\":7}",
+            "{\"type\":\"launcher.launch\",\"id\":\"foo.conf\",\"generation\":7}",
+            "{\"type\":\"launcher.launch\",\"id\":\"..desktop\",\"generation\":7}",
+        ] {
+            dispatch_line(mut state, 1, bad_line)
+            let lines = take_test_ipc_lines(mut state, 1)
+            assert lines.len() == 1
+            assert lines[0].contains("no such application")
+        }
+        assert state.launcher_gen == 7u64
+
+        let wq = std.json.Writer.new()
+        wq.begin_object()
+        wq.field_str("type", "launcher.query")
+        wq.field_str("filter", "firefox\0")
+        wq.end_object()
+        dispatch_line(mut state, 1, wq.finish())
+        let qlines = take_test_ipc_lines(mut state, 1)
+        assert qlines.len() == 1
+        assert qlines[0].contains("launcher.query")
+        assert qlines[0].contains("NUL")
+        assert !qlines[0].contains("launcher.list")
+        assert state.launcher_gen == 7u64
+
+        // Non-NUL filters still scan and emit launcher.list with bumped generation.
+        dispatch_line(mut state, 1, "{\"type\":\"launcher.query\",\"filter\":\"zz-no-such-app-7f3a91c2\"}")
+        let ok_lines = take_test_ipc_lines(mut state, 1)
+        assert ok_lines.len() == 1
+        assert ok_lines[0].contains("\"type\":\"launcher.list\"")
+        assert ok_lines[0].contains("\"generation\":8")
+        assert state.launcher_gen == 8u64
     }
 }
